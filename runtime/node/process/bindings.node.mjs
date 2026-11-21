@@ -348,13 +348,13 @@ host.on("unhandledRejection", (reason, promise) => {
 // the subject: `internal/bindings.node.mjs` keeps the plain forwarding, so
 // every other module's ticks reach the callback with no frame in between.
 const plainNextTick = globalThis.nts_next_tick;
-globalThis.nts_next_tick = (callback, args) => {
-  plainNextTick((...received) => {
+globalThis.nts_next_tick = (callback) => {
+  plainNextTick(() => {
     try {
-      callback(...received);
+      callback();
     } catch (e) {
       // Rethrown when nothing took it, so an unhandled error is still fatal.
       if (!globalThis.process?._fatalException?.(e)) throw e;
     }
-  }, args);
+  });
 };

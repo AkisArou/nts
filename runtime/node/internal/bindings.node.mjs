@@ -63,7 +63,7 @@ globalThis.nts_process_emit_warning_object = (_message, _name, _code, warning) =
 
 globalThis.nts_hrtime_ns = () => process.hrtime.bigint();
 globalThis.nts_process_is_exiting = () => Boolean(process._exiting);
-globalThis.nts_next_tick = (callback, args) => { process.nextTick(callback, ...(args ?? [])); };
+globalThis.nts_next_tick = (callback) => { process.nextTick(callback); };
 globalThis.nts_sleep = (milliseconds) => { Atomics.wait(sleepCell, 0, 0, milliseconds); };
 
 globalThis.nts_debug_write = (text) => { process.stderr.write(text); return 0; };

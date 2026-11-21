@@ -17,11 +17,16 @@ import {
   newAsyncId,
 } from "./async-hooks.ts";
 
-/** Queue `callback` to run once the current stack unwinds. */
-declare function nts_next_tick<Args extends unknown[]>(
-  callback: (...args: Args) => void,
-  args: Args,
-): void;
+/**
+ * Queue `callback` on the runtime's tick queue, which drains ahead of the
+ * microtasks at every checkpoint (`tick.c`).
+ *
+ * The callback takes nothing: the runtime calls a closure through its call
+ * slot alone, and only the program knows a callback's parameters, so the
+ * arguments travel in the closure rather than beside it.
+ */
+/** @ntsAbi managed */
+declare function nts_next_tick(callback: () => void): void;
 
 /**
  * Queue `callback`, carrying the current context to it.
@@ -32,9 +37,9 @@ declare function nts_next_tick<Args extends unknown[]>(
  * and put back there by hand. Anything reading `AsyncLocalStorage` inside a
  * `nextTick` depends on this, and so does every hook that wants to see one.
  *
- * The arguments still travel beside the callback rather than in the closure,
- * because the queue passes them through and copying them here would be a
- * second array for no gain.
+ * The same closure carries the arguments. It exists for the context anyway,
+ * so holding `args` costs one more capture, not a second allocation; the
+ * array itself is the rest parameter's, never copied.
  */
 export function nextTick<A extends unknown[]>(
   callback: (...args: A) => void,
@@ -53,23 +58,20 @@ export function nextTick<A extends unknown[]>(
   };
   if (initHooksExist()) emitInit(asyncId, "TickObject", trigger, resource);
 
-  nts_next_tick(
-    (...received: A) => {
-      const prior = AsyncContextFrame.exchange(frame);
-      emitBefore(asyncId, trigger, resource);
-      try {
-        callback(...received);
-      } finally {
-        // In this order: `after` closes the scope the callback ran in, and
-        // `destroy` says the tick is finished. Reversing them would report a
-        // resource destroyed while its own scope was still open.
-        emitAfter(asyncId);
-        emitDestroy(asyncId);
-        AsyncContextFrame.setCurrent(prior);
-      }
-    },
-    args,
-  );
+  nts_next_tick(() => {
+    const prior = AsyncContextFrame.exchange(frame);
+    emitBefore(asyncId, trigger, resource);
+    try {
+      callback(...args);
+    } finally {
+      // In this order: `after` closes the scope the callback ran in, and
+      // `destroy` says the tick is finished. Reversing them would report a
+      // resource destroyed while its own scope was still open.
+      emitAfter(asyncId);
+      emitDestroy(asyncId);
+      AsyncContextFrame.setCurrent(prior);
+    }
+  });
 }
 
 /**

@@ -76,4 +76,8 @@ void nts_node_set_loop(struct uv_loop_s *loop);
  * the incompatible-pointer clang error in three modules. See `microtask.c`. */
 void nts_node_enqueue_microtask(NtsHeader *callback);
 
+/* `process.nextTick`: queue a compiled callback taking nothing on the
+ * runtime's tick queue. See `tick.c`. */
+void nts_next_tick(NtsHeader *callback);
+
 #endif
