@@ -20,9 +20,9 @@ import {STEP_CPU_MEASURE,GNU_CPU_MEASURE,readStepBaseline} from '../gate/step-ti
 //
 //   build + max(work / slots, the longest step)
 //
-// because the landing check builds the compiler before any step runs (the
-// steps drive it), and the rest share the run's slots. A step never measured
-// costs what the gate assumes of one, a minute at its full width.
+// The build runs before the other steps share the run's slots. When only
+// doctests need preparation, their measured preparation supplies the serial
+// term. Unmeasured work costs a minute at its full width by default.
 //
 // **A prerequisite runs with every step that needs it** (a row's `needs`):
 // it joins the landing steps, it cannot move while a step that never moves
@@ -153,6 +153,8 @@ export function testsShare(text: string | null, owed: readonly string[]): TestsS
 /** The steps that never move to the full check. */
 const FIXED = new Set(["tree", "as-is"]);
 
+export const DOCTEST_PREPARATION = "doctest-preparation";
+
 export function landingSelection(input: SelectionInput): Selection {
   const owed = input.owed.steps === "all" ? [...input.catalogue] : [...input.owed.steps];
   const deferred: Deferred[] = [];
@@ -202,7 +204,7 @@ export function landingSelection(input: SelectionInput): Selection {
   for (const s of chosen.values()) if (FIXED.has(s.form)) fix(s.step);
 
   const steps = [...chosen.values()];
-  const cost = (names: ReadonlySet<string>) => estimate(steps.filter(s => names.has(s.step)), input.budget);
+  const cost = (names: ReadonlySet<string>) => estimate(steps.filter(s => names.has(s.step)), input);
   // Moving `step` moves what needs it, and the prerequisites nothing kept needs.
   const without = (step: string, kept: ReadonlySet<string>): Set<string> => {
     const gone = new Set([step]);
@@ -254,8 +256,8 @@ export function landingSelection(input: SelectionInput): Selection {
     if (!owed.includes(step) && !kept.has(step) && !final.some(d => d.step === step)) final.push({ step, why: "after landing" });
   }
   if (slow.length) final.push({ step: "tooling", why: "slow tests", files: [...slow] });
-  const total = estimate(landing, input.budget);
-  const alone = estimate(landing.filter(s => fixed.has(s.step)), input.budget).seconds;
+  const total = estimate(landing, input);
+  const alone = cost(fixed).seconds;
   return { owed, landing, deferred: final, estimate: { ...total, fixed: alone }, budget: input.budget, fits: total.seconds <= input.budget.seconds };
 }
 
@@ -267,8 +269,9 @@ export function stepSeconds(cost: StepCost, row: StepRow | undefined, budget: Bu
   return cost.cpu / (cost.source === "landing" && observed > 0 ? observed : Math.max(granted, observed));
 }
 
-function estimate(steps: readonly Landing[], budget: Budget): Omit<Estimate, "fixed"> {
-  const build = steps.find(s => s.step === "build")?.seconds ?? 0;
+function estimate(steps: readonly Landing[], { budget, cost, rows }: SelectionInput): Omit<Estimate, "fixed"> {
+  const build = steps.find(s => s.step === "build")?.seconds ?? (steps.some(s => s.step === "doctests")
+    ? stepSeconds(cost(DOCTEST_PREPARATION), rows.get("build"), budget) : 0);
   const rest = steps.filter(s => s.step !== "build");
   const work = rest.reduce((sum, s) => sum + s.cost.cpu, 0) / budget.slots;
   let longest = 0, longestStep: string | null = null;
@@ -298,14 +301,14 @@ export function landingSteps(selection: Pick<Selection, "landing">): string[] {
 // ---------------------------------------------------------------------------
 
 /** The steps whose cost depends on whether the change recompiles Rust. */
-export const COMPILES = new Set(["build", "clippy", "tests", "doctests"]);
+export const COMPILES = new Set(["build", "clippy", "tests", "doctests", DOCTEST_PREPARATION]);
 export type ChangeKind = "rust" | "other";
 type Measured = { cpu: number; wall?: number };
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
 /** A measured CPU: a check that takes no measurable time measured 0. */
 const measuredCpu = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-/** The landing check's own record: `{ version: 2, steps: { "<step>" | "<step>:<kind>": { cpu, wall } } }`. */
+/** The landing check's own record: `{ version: 2, steps: { "<step>" | "<step>:<kind>": { cpu, cpu_measure, wall } } }`. */
 export function readLandingCosts(file: string,report:(warning:string)=>void=console.error,read:(file:string,encoding:"utf8")=>string=readFileSync): Map<string, Measured> {
   try {
     const value = JSON.parse(read(file, "utf8")) as { version?: unknown; steps?: Record<string, unknown> };
@@ -327,7 +330,10 @@ export function costKey(step: string, kind: ChangeKind): string {
 }
 
 /** The compatible CPU baseline; wall-only readers use readStepBaseline. */
-export function landingCpuMeasure(key:string):string { return key.split(':')[0]==='build'?GNU_CPU_MEASURE:STEP_CPU_MEASURE; }
+export function landingCpuMeasure(key: string): string {
+  const name = key.split(":")[0];
+  return name === "build" || name === DOCTEST_PREPARATION ? GNU_CPU_MEASURE : STEP_CPU_MEASURE;
+}
 export function readBaseline(text: string): Map<string, Measured> {
   return new Map([...readStepBaseline(text)].filter(([name,row])=>row.cpu_measure===landingCpuMeasure(name)).map(([name,row])=>[name,{cpu:row.cpu,...(positive(row.wall)?{wall:row.wall}:{})}]));
 }
@@ -344,7 +350,7 @@ export function costLookup(own: ReadonlyMap<string, Measured>, baseline: Readonl
     if (mine) return { ...mine, measured: true, source: "landing" };
     const base = baseline.get(step);
     if (base) return { ...base, measured: true, source: "baseline" };
-    const row = rows.get(step);
+    const row = rows.get(step === DOCTEST_PREPARATION ? "build" : step);
     return { cpu: row?.treeOnly ? 5 : 60 * usableWidth(row ?? {}, budget), measured: false, source: "default" };
   };
 }
@@ -387,7 +393,8 @@ export function describeSelection(selection: Selection): string {
   if (!selection.deferred.length) lines.push("  none");
   for (const [why, rows] of groups) lines.push(`  ${why}: ${rows.map(d => d.sample && why !== "after landing" ? `${d.step} (${d.sample})` : d.step).join(" ")}`);
   for (const d of selection.deferred) for (const file of d.files ?? []) lines.push(`    ${file}`);
-  const parts = [`build ${minutes(e.build)}`, `work ${minutes(e.work)} on ${budget.slots} slots`, `longest ${e.longestStep ?? "none"} ${minutes(e.longest)}`];
+  const preparation = !selection.landing.some(s => s.step === "build") && selection.landing.some(s => s.step === "doctests");
+  const parts = [`${preparation ? "doctest preparation" : "build"} ${minutes(e.build)}`, `work ${minutes(e.work)} on ${budget.slots} slots`, `longest ${e.longestStep ?? "none"} ${minutes(e.longest)}`];
   lines.push(`estimate: ${minutes(e.seconds)} of ${minutes(budget.seconds)} (${parts.join(", ")})`);
   if (!selection.fits) lines.push(`  over the budget: the steps that never move take ~${minutes(e.fixed)} on their own`);
   lines.push(`ceiling: ${minutes(landingCeiling(e.seconds))} per step (step-bound.ts): a step still running then is stopped and held`);

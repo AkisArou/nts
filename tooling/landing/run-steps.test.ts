@@ -13,6 +13,7 @@ import { FAIL_FAST_STOP } from "../gate/fail-fast.ts";
 import { plannedGateSteps } from "../gate/program-oracle-consumers.ts";
 import { waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
 import { STEPS } from "../gate/step-table.mjs";
+import { GNU_CPU_MEASURE, STEP_CPU_MEASURE } from "../gate/step-time.ts";
 import { assertTestArtifact, testInvocation } from "../gate/test-profile.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { newWorkerTerminal, workerLifecycle } from "../gate/worker-lifecycle.ts";
@@ -22,7 +23,7 @@ import { runnerCanary } from "./run-fixture.ts";
 import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
 import { writeLandingVerdict, readLandingVerdict } from "./verdict.ts";
 import { updateLandingCosts } from "./service.ts";
-import type { Selection } from "./selection.ts";
+import { costLookup, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
 
 test("the compiler builds first in nts-dev, and the steps drive it through the gate's own runner", async t => {
   const f = runnerCanary(t);
@@ -121,7 +122,9 @@ test("a doctests-only landing prepares before its execution, and retains prepara
     assert.equal(f.files.existsSync(join(f.run, "doctest-build.json")), true);
     const first = request.run === f.run;
     f.files.writeFileSync(join(request.run, "doctests.log"), first ? "not measured\n" : "pass\n");
-    return runner(request, first ? [{ name: "doctests", verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } }] : undefined);
+    return runner(request, first
+      ? [{ name: "doctests", verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } }]
+      : [{ name: "doctests", verdict: "PASS", cpu: 8, cpu_measure: STEP_CPU_MEASURE, wall: 2 }]);
   };
   const ran = await f.execute(["doctests"], { doctests: "nts-core" });
   assert.equal(ran.state, "green", ran.message);
@@ -154,7 +157,23 @@ test("a doctests-only landing prepares before its execution, and retains prepara
   assert.deepEqual(receipt.steps.map(row => row.outcome.name), ["doctests"]);
   assert.deepEqual(receipt.binaries, {});
   assert.deepEqual(readLandingVerdict(f.root, f.commit, f.commit, ran.contract!, ["doctests"], store).receipt, receipt);
-  assert.equal(Object.keys(updateLandingCosts(new Map(), ran, "other").steps).includes("build:other"), false);
+  const preparation = ran.steps[0]!.preparation!;
+  assert.equal(preparation.cpu_measure, GNU_CPU_MEASURE);
+  const file = join(f.root, "costs.json");
+  store.record(file, 2, updateLandingCosts(new Map(), ran, "other"));
+  const costs = readLandingCosts(file, assert.fail, store.read);
+  assert.deepEqual([...costs], [
+    ["doctest-preparation:other", { cpu: preparation.cpu, wall: preparation.wall }],
+    ["doctests:other", { cpu: 8, wall: 2 }],
+  ]);
+  const rows = new Map(STEPS.map(row => [row.name as string, row]));
+  const next = landingSelection({
+    owed: { steps: ["doctests"] }, paths: [], catalogue: [...rows.keys()], table: { doctests: { form: "as-is" } },
+    inCorpus: () => false, rows, budget: selection.budget,
+    cost: costLookup(costs, new Map(), "other", rows, selection.budget),
+  });
+  assert.equal(next.estimate.build, 0.125);
+  assert.equal(next.estimate.seconds, 2.125);
 });
 
 test("failed doctest-only preparation reports the selected step and never reports a compiler build", async () => {
@@ -189,6 +208,7 @@ test("build and doctests both owed: one preparation builds the compiler and doct
   assert.deepEqual(f.runners.map(call => call.owned.NTS_GATE_STEPS), ["doctests"]);
   assert.ok(f.trace.indexOf(f.building[0]!) < f.trace.indexOf(f.runners[0]!), "preparation before the gate run");
   assert.equal(ran.steps.find(row => row.name === "doctests")!.preparation, undefined, "the build row carries the shared preparation");
+  assert.deepEqual(Object.keys(updateLandingCosts(new Map(), ran, "rust").steps), ["build:rust"]);
 });
 
 test("build and doctests both owed: a failed build stops doctests by name, their libraries came from that preparation", async () => {

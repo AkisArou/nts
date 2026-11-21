@@ -208,6 +208,45 @@ test("recorded costs: the landing check's own by kind of change, then the baseli
   assert.equal(readBaseline('tests\t2\t0.1\t1\n').size,0,'a legacy CPU baseline cannot estimate cgroup work');
 });
 
+test("doctest preparation is serial only when doctests run without a build", () => {
+  for (const kind of ["rust", "other"] as const) {
+    const own = new Map([
+      [costKey("doctest-preparation", kind), { cpu: 80, wall: 20 }],
+      [costKey("doctests", kind), { cpu: 8, wall: 2 }],
+      [costKey("build", kind), { cpu: 160, wall: 40 }],
+    ]);
+    const cost = costLookup(own, new Map(), kind, rows, budget);
+    const only = select(["doctests"], [], { cost });
+    assert.equal(only.estimate.build, 20);
+    assert.equal(only.estimate.seconds, 22);
+    assert.equal(only.estimate.fixed, 22);
+    assert.deepEqual(names(only), ["doctests"]);
+    assert.match(describeSelection(only), /doctest preparation 20 s/);
+    assert.equal(select(["doctests"], [], { cost, budget: { ...budget, seconds: 21 } }).fits, false);
+    const both = select(["build", "doctests"], [], { cost });
+    assert.equal(both.estimate.build, 40);
+    assert.equal(both.estimate.seconds, 42);
+    assert.equal(select(["build"], [], { cost }).estimate.seconds, 40);
+    assert.equal(select([], [], { cost }).estimate.seconds, 0);
+    const unknown = costLookup(new Map(), new Map(), kind, rows, budget);
+    assert.deepEqual(unknown("doctest-preparation"), { cpu: 60 * 8, measured: false, source: "default" });
+    assert.equal(select(["doctests"], [], { cost: unknown }).estimate.build, 60);
+  }
+});
+
+test("doctest preparation costs retain their GNU basis apart from execution", () => {
+  for (const kind of ["rust", "other"] as const) {
+    const preparation = `doctest-preparation:${kind}`, execution = `doctests:${kind}`;
+    const read = (preparationBasis: string, executionBasis: string) => readLandingCosts("/observed/costs.json", assert.fail, () =>
+      JSON.stringify({ version: 2, steps: {
+        [preparation]: { cpu: 80, wall: 20, cpu_measure: preparationBasis },
+        [execution]: { cpu: 8, wall: 2, cpu_measure: executionBasis },
+      } }));
+    assert.deepEqual([...read(GNU_CPU_MEASURE, STEP_CPU_MEASURE).keys()], [preparation, execution]);
+    assert.equal(read(STEP_CPU_MEASURE, GNU_CPU_MEASURE).size, 0);
+  }
+});
+
 test("a change recompiles Rust when it touches a crate, a Rust source, the lock or a vendored source", () => {
   const inCrate = (path: string) => path.startsWith("compiler/");
   assert.ok(recompilesRust(["compiler/core/src/landing-example.rs"], inCrate));
@@ -255,17 +294,19 @@ test("a comment-only Rust change owes its crate's doctests alone: they never bri
   observations.testDependents = observations.dependents;
   const selectFor = (change: { path: string; added?: boolean; before?: string; after?: string; sameMode?: boolean }) => {
     const rules = owed([{ added: false, ...change }], undefined, observations);
-    return landingSelection({ owed: { steps: gateSteps(rules), reach: owedReach(rules, catalogue) }, paths: [path], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });
+    const cost = fromHistory({ "doctest-preparation": { ...measured(80, 20), source: "landing" } });
+    return landingSelection({ owed: { steps: gateSteps(rules), reach: owedReach(rules, catalogue) }, paths: [path], catalogue, table, inCorpus, rows, cost, budget });
   };
   const prose = selectFor({ path, before: "/// The old prose.\npub fn f() {}\n", after: "/// The new prose.\npub fn f() {}\n", sameMode: true });
   assert.ok(prose.owed.includes("doctests") && !prose.owed.includes("build"), prose.owed.join(" "));
   assert.ok(names(prose).includes("doctests"), describeSelection(prose));
   assert.ok(!names(prose).includes("build"), describeSelection(prose));
   assert.equal(prose.landing.find(l => l.step === "doctests")?.form, "as-is");
-  assert.equal(prose.estimate.build, 0);
+  assert.equal(prose.estimate.build, 20);
   // A change that owes the build too runs both, each as owed, neither as the other's prerequisite.
   const code = selectFor({ path });
   for (const step of ["build", "doctests"]) assert.ok(names(code).includes(step), describeSelection(code));
+  assert.equal(code.estimate.build, HISTORY.build! / rows.get("build")!.slots!);
   assert.ok(code.landing.every(l => l.form !== "prerequisite"), describeSelection(code));
   // The step table states no dependency: doctests only follow build in a gate run that plans both.
   assert.equal(rows.get("doctests")?.needs, undefined);

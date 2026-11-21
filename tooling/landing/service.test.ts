@@ -19,7 +19,7 @@ import { createWithdrawalWatch, WithdrawalWatch } from "./withdrawal-watch.ts";
 import { recordLines, recoverLandingCancellation, type Ran, type RunOptions } from "./run.ts";
 import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
 import { selectionJob } from "./selection-memory.ts";
-import { landingCpuMeasure, landingSelection, type Selection } from "./selection.ts";
+import { landingCpuMeasure, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
 import { describeLandingStatus, statusText } from "./status.ts";
 import { drain, machineConfig, ownCode, prune, updateLandingCosts, type Config, type ServiceEffects } from "./service.ts";
 import { verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
@@ -721,6 +721,28 @@ test("a second service finds the first draining and leaves", async t => {
   f.submit("fix/a", a.sha);
   await drain(f.config);
   assert.equal(inner, "busy");
+});
+
+test("doctest preparation is recorded independently of execution, by kind and basis", () => {
+  for (const kind of ["rust", "other"] as const) {
+    const ran: Ran = { state: "red", message: "", run: "", pending: [], refresh: [], wall_s: 1, steps: [
+      { name: "doctests", verdict: "FAIL", cpu: 999, cpu_measure: STEP_CPU_MEASURE,
+        preparation: { verdict: "PASS", cpu: 80, cpu_measure: GNU_CPU_MEASURE, wall: 20 } },
+    ] };
+    const saved = updateLandingCosts(new Map(), ran, kind);
+    assert.deepEqual(saved.steps, {
+      [`doctest-preparation:${kind}`]: { cpu: 80, cpu_measure: GNU_CPU_MEASURE, wall: 20 },
+    });
+    const current = readLandingCosts("/observed/costs.json", assert.fail, () => JSON.stringify(saved));
+    for (const preparation of [
+      { verdict: "FAIL" as const, cpu: 900, cpu_measure: GNU_CPU_MEASURE, wall: 100 },
+      { verdict: "PASS" as const, cpu: 900, cpu_measure: STEP_CPU_MEASURE, wall: 100 },
+      { verdict: "PASS" as const, cpu: -1, cpu_measure: GNU_CPU_MEASURE, wall: 100 },
+    ]) {
+      ran.steps[0]!.preparation = preparation;
+      assert.deepEqual(updateLandingCosts(current, ran, kind), saved);
+    }
+  }
 });
 
 test("the costs of passing steps are kept by kind of change, and old runs are pruned", t => {

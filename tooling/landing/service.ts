@@ -35,11 +35,11 @@ import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
 import { Queue, type Checking, type Entry, type Result } from "./queue.ts";
 import {createWithdrawalWatch,type WithdrawalWatch} from './withdrawal-watch.ts';
 import {landingLayout} from './layout.ts';
-import { recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions } from "./run.ts";
+import { recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { closeSelection, holdSelection } from "./selection-memory.ts";
 import type { Reservation } from "../gate/memory-ledger.ts";
-import { landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
+import { DOCTEST_PREPARATION, landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { selectionInfrastructure } from "../gate/owed-range.ts";
 import { linkTree } from "../inputs/linker.ts";
@@ -388,10 +388,13 @@ export function updateLandingCosts(current: LandingCosts, ran: Ran, kind: Change
   const steps = Object.fromEntries([...current].map(([key,row])=>[key,{...row,cpu_measure:landingCpuMeasure(key)}]));
   // A scoped step ran only part of its work. The estimate scales the full step's cost.
   const narrowed = new Set([...(ran.scopes?.tooling?.files ? ["tooling"] : []), ...(ran.scopes?.rust?.length ? ["tests"] : [])]);
+  const record = (name: string, { verdict, cpu, cpu_measure, wall }: Pick<StepResult, "verdict" | "cpu" | "cpu_measure" | "wall">) => {
+    if (verdict !== "PASS" || cpu_measure !== landingCpuMeasure(name) || !(typeof cpu === "number" && Number.isFinite(cpu) && cpu >= 0)) return;
+    steps[costKey(name, kind)] = { cpu, cpu_measure, ...(typeof wall === "number" && wall > 0 ? { wall } : {}) };
+  };
   for (const step of ran.steps) {
-    if (narrowed.has(step.name)) continue;
-    if (step.verdict !== "PASS" || step.cpu_measure!==landingCpuMeasure(step.name)||!(typeof step.cpu === "number" && Number.isFinite(step.cpu) && step.cpu >= 0)) continue;
-    steps[costKey(step.name, kind)] = { cpu: step.cpu,cpu_measure:step.cpu_measure, ...(typeof step.wall === "number" && step.wall > 0 ? { wall: step.wall } : {}) };
+    if (!narrowed.has(step.name)) record(step.name, step);
+    if (step.name === "doctests" && step.preparation) record(DOCTEST_PREPARATION, step.preparation);
   }
   return { version: 2, steps: Object.fromEntries(Object.entries(steps).sort(([a], [b]) => a < b ? -1 : 1)) };
 }
