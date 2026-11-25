@@ -17,8 +17,10 @@ use rustc_hash::FxHashSet;
 
 use super::{BlockId, Func, Op, OpKind, Terminator, ValueId};
 
+mod blocks;
 mod liveness;
 mod retain;
+pub(super) use blocks::merge_straight_lines;
 #[cfg(test)]
 mod work;
 

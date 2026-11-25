@@ -401,3 +401,116 @@ fn the_operation_only_and_parameter_only_entry_points_keep_their_contracts() {
     assert_eq!(super::eliminate(&mut func), 1);
     assert_eq!(func.blocks[1].params.len(), 1);
 }
+
+#[test]
+fn straight_line_merging_preserves_effect_order_and_handles_long_chains() {
+    for count in [1u32, 16, 4_000, 32_000] {
+        let mut func = function();
+        for at in 0..count {
+            let effect = value(
+                &mut func,
+                OpKind::Call {
+                    callee: crate::hir::Callee::External(format!("effect{at}")),
+                    args: Vec::new(),
+                    frame: None,
+                },
+            );
+            func.blocks.push(Block {
+                params: Vec::new(),
+                ops: vec![effect],
+                terminator: if at + 1 == count {
+                    Terminator::Return(None)
+                } else {
+                    Terminator::Jump {
+                        target: BlockId(at + 1),
+                        args: Vec::new(),
+                    }
+                },
+            });
+        }
+        assert_eq!(super::merge_straight_lines(&mut func), (count - 1) as usize);
+        assert_eq!(func.blocks.len(), 1);
+        assert_eq!(
+            func.blocks[0].ops,
+            (0..count).map(ValueId).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            super::merge_straight_lines(&mut func),
+            0,
+            "canonicalisation is idempotent"
+        );
+    }
+}
+
+#[test]
+fn straight_line_merging_preserves_branches_loop_headers_and_parameters() {
+    let jump = |target| Terminator::Jump {
+        target: BlockId(target),
+        args: Vec::new(),
+    };
+    let branch = |yes, no| Terminator::Branch {
+        cond: ValueId(0),
+        then_target: BlockId(yes),
+        then_args: Vec::new(),
+        else_target: BlockId(no),
+        else_args: Vec::new(),
+    };
+    for terminators in [
+        vec![branch(1, 2), jump(3), jump(3), Terminator::Return(None)],
+        vec![jump(1), branch(2, 3), jump(1), Terminator::Return(None)],
+    ] {
+        let mut func = function();
+        value(&mut func, OpKind::ConstBool(true));
+        func.blocks = terminators
+            .into_iter()
+            .map(|terminator| Block {
+                params: Vec::new(),
+                ops: Vec::new(),
+                terminator,
+            })
+            .collect();
+        assert_eq!(super::merge_straight_lines(&mut func), 0);
+        assert_eq!(func.blocks.len(), 4);
+    }
+    let mut func = alternating(16, true);
+    assert_eq!(super::merge_straight_lines(&mut func), 0);
+    assert_eq!(
+        func.blocks.len(),
+        17,
+        "parameterised edges are not concatenated"
+    );
+}
+
+#[test]
+fn straight_line_merging_preserves_an_implicit_rejection_entry() {
+    let mut func = function();
+    let promise = value(&mut func, OpKind::ConstNull);
+    let await_value = value(
+        &mut func,
+        OpKind::Await {
+            promise,
+            rejects_to: Some(crate::hir::Rejection {
+                handler: BlockId(1),
+                args: Vec::new(),
+                reason_at: 0,
+            }),
+        },
+    );
+    func.blocks = vec![
+        Block {
+            params: Vec::new(),
+            ops: vec![promise, await_value],
+            terminator: Terminator::Jump {
+                target: BlockId(1),
+                args: Vec::new(),
+            },
+        },
+        Block {
+            params: Vec::new(),
+            ops: Vec::new(),
+            terminator: Terminator::Return(None),
+        },
+    ];
+    assert_eq!(super::merge_straight_lines(&mut func), 0);
+    assert_eq!(func.blocks.len(), 2);
+}

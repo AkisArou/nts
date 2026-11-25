@@ -9069,6 +9069,16 @@ fn prepare_lowered(
         foreign_counts,
     );
 
+    // A decided test leaves a jump, not a lifetime boundary. Canonicalize all
+    // straight-line chains before escape, ownership and counting: retaining a
+    // field load only because its proved-away guard split a block is wasted
+    // work that a backend cannot remove once the counts are explicit.
+    simplified += program
+        .funcs
+        .iter_mut()
+        .map(dce::merge_straight_lines)
+        .sum::<usize>();
+
     // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
     // detaching the report before legacy placement mutates this revision.
     let mut memory = (matches!(
