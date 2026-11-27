@@ -4235,6 +4235,8 @@ typedef struct NtsHost {
   NtsTimerId (*post_delayed)(void *state, NtsTask task, double delay_ms,
                              bool repeating);
   void (*cancel_delayed)(void *state, NtsTimerId id);
+  double (*timer_now)(void *state);
+  void (*timer_refer)(void *state, NtsTimerId id, bool referenced);
 
   /* The only operation callable from a thread the runtime does not own.
    * Every foreign completion goes through it before touching the heap:
@@ -4857,6 +4859,11 @@ extern const uint32_t nts_closure_call_slot;
 double nts_set_timeout(NtsHeader *callback, double slot, double delay_ms,
                        bool repeating);
 void nts_clear_timeout(double id);
+void nts_node_timer_arm(NtsHeader *drain, double slot, double delay,
+                        bool referenced);
+void nts_node_timer_disarm(void);
+void nts_node_timer_refer(bool referenced);
+double nts_node_timer_now(void);
 /* `setImmediate` is `nts_post_task` with the same callback object, and is not
  * here because nothing can reach it: it is a Node global, absent from the
  * default library, so no program this compiler accepts today can call it. It

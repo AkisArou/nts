@@ -2017,6 +2017,7 @@ const ERASES_CLASS: &[(&str, usize)] = &[
     ("nts_enqueue_job", 0),
     ("nts_environment_install_platform", 0),
     ("nts_function_to_string", 0),
+    ("nts_node_timer_arm", 0),
     ("nts_number_to_string_into", 0),
     ("nts_object_reclaim", 0),
     ("nts_object_to_string", 0),
@@ -2622,8 +2623,8 @@ fn erased_comparison(
 /// pointer; the middle end no longer offers a width for it, and this is the
 /// other half.
 ///
-/// Not strings, which compare by value and were taken above; not the absent
-/// reference, which was taken above that.
+/// Ordinary string comparisons go through the value comparison first.
+/// `null_comparison` also uses this for differently typed pointers.
 fn reference_comparison(
     func: &Func,
     name: &str,
@@ -2684,6 +2685,9 @@ fn null_comparison(
         || matches!(func.values[rhs.0 as usize].ty, HirType::Erased)
     {
         return None;
+    }
+    if let Some(text) = reference_comparison(func, name, bin, lhs, rhs) {
+        return Some(text);
     }
     let operator = if matches!(bin, BinOp::Ne) { "!=" } else { "==" };
     Some(format!(

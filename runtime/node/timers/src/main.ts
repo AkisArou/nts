@@ -138,10 +138,8 @@ export {
   active,
   cleanTimer,
   decRefCount,
-  getTimerDuration,
   insert,
   kRefed,
-  setUnrefTimeout,
   TIMEOUT_MAX,
   timerListMap,
   timerListQueue,
@@ -162,3 +160,5 @@ export {
 } from "./linkedlist.ts";
 export { PriorityQueue } from "./priority-queue.ts";
 export { now } from "./host.ts";
+
+export { getTimerDuration, setUnrefTimeout } from "./duration.ts";

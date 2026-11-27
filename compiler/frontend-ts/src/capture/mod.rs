@@ -182,8 +182,9 @@ impl<'p, 'r> Capture<'p, 'r> {
 
     /// Planning borrows this capture's syntax instead of decoding every file
     /// again. When it adds no roots, `finish` consumes this exact arena.
-    pub(crate) fn world(&self) -> crate::planning::SourceWorld<'_> {
+    pub(crate) fn world(&self, has_node_timers: bool) -> crate::planning::SourceWorld<'_> {
         crate::planning::SourceWorld {
+            has_node_timers,
             nodes: &self.snapshot.nodes,
             sources: &self.snapshot.sources,
             modules: &self.snapshot.modules,

@@ -624,6 +624,15 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         // nothing. Declaring the interface moves the same question to the
         // verifier, where it is answered for every call before any of them
         // runs, and deletes the check rather than adding a second one.
+        "nts_node_timer_arm" => (
+            types::ENV,
+            "armNodeTimer",
+            "(Lnts/rt/NtsNumberCallback;DDZ)V",
+        ),
+        "nts_node_timer_disarm" => (types::ENV, "disarmNodeTimer", "()V"),
+        "nts_node_timer_now" => (types::ENV, "nodeTimerNow", "()D"),
+        "nts_node_timer_refer" => (types::ENV, "referNodeTimer", "(Z)V"),
+        "nts_checkpoint" => (types::ENV, "nodeTimerCheckpoint", "()V"),
         "nts_set_timeout" => (RUNTIME, "setTimeout", "(Lnts/rt/NtsCallback;DDZ)D"),
         "nts_clear_timeout" => (RUNTIME, "clearTimeout", "(D)V"),
         // `ArrayBuffer`. One class for fixed and resizable both, and the

@@ -74,7 +74,8 @@ use crate::origin::Origin;
 /// 56: `declared_signatures`, an implementation's own signature where its
 /// overloads' first differs.
 /// 57: checked value declaration provenance and compatible ambient-global links.
-pub const SCHEMA_VERSION: u32 = 57;
+/// 58: checked Node timer provider type and entry points.
+pub const SCHEMA_VERSION: u32 = 58;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -242,6 +243,8 @@ pub struct SemanticSnapshot {
     /// backend that does not know the callee has to go through a function value;
     /// one that does can emit `call helper` and inline it.
     pub call_targets: FxHashMap<NodeId, CallTarget>,
+    /// The checked source implementation selected for the Node timer globals.
+    pub node_timers: Option<NodeTimerProvider>,
     /// What the checker said about this program.
     ///
     /// A snapshot is produced even when the program does not typecheck, because
@@ -477,6 +480,21 @@ pub struct CallTarget {
     pub callee: Option<NodeId>,
     /// Selected overload, including declarations outside the captured AST.
     pub declaration: Option<crate::DeclarationSite>,
+}
+
+/// Entries and layout from the same checked source provider revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeTimerProvider {
+    pub timeout: TypeId,
+    pub schedule: NodeId,
+    pub cancel: NodeId,
+}
+
+/// The declaration files that supply the Node timer globals across versions
+/// of `@types/node`. The package identity is part of the match.
+#[must_use]
+pub fn is_node_timer_declaration(path: &str) -> bool {
+    path.rsplit('/').next() == Some("timers.d.ts") && Library::of_path(path) == Some(Library::Node)
 }
 
 /// One module in the source graph.
@@ -1444,6 +1462,27 @@ pub enum SnapshotError {
 }
 
 impl SemanticSnapshot {
+    /// The Node-owned Timeout interface, including type aliases that resolve
+    /// to it. Its namespace and package are checked declaration properties.
+    #[must_use]
+    pub fn is_node_timeout(&self, ty: TypeId) -> bool {
+        let Some(symbol) = self
+            .types
+            .get(ty.0 as usize)
+            .and_then(|record| record.symbol)
+            .and_then(|id| self.symbols.get(id.0 as usize))
+        else {
+            return false;
+        };
+        symbol.name.is_name("Timeout")
+            && symbol.library == Some(Library::Node)
+            && symbol
+                .owner
+                .and_then(|id| self.symbols.get(id.0 as usize))
+                .is_some_and(|owner| {
+                    owner.name.is_name("NodeJS") && owner.library == Some(Library::Node)
+                })
+    }
     /// The receiver bound of a checker-identified polymorphic `this`.
     /// A matching name or a constraint alone does not establish this fact.
     #[must_use]
@@ -1684,6 +1723,11 @@ impl SemanticSnapshot {
         }
 
         self.validate_symbols()?;
+        if let Some(timers) = self.node_timers {
+            check(timers.timeout.0, "type", self.types.len())?;
+            self.check_node(timers.schedule.0)?;
+            self.check_node(timers.cancel.0)?;
+        }
 
         for (index, record) in self.types.iter().enumerate() {
             if let TypeKind::Object { properties } = &record.kind {
@@ -1829,6 +1873,7 @@ impl SemanticSnapshot {
             reference_parameter_counts,
             constants,
             call_targets,
+            node_timers,
             diagnostics,
             node_types,
             declared_signatures,
@@ -1853,6 +1898,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, &by_key(reference_parameter_counts))?;
         encode(&mut bytes, &by_key(constants))?;
         encode(&mut bytes, &by_key(call_targets))?;
+        encode(&mut bytes, node_timers)?;
         encode(&mut bytes, &by_key(node_types))?;
         encode(&mut bytes, &by_key(declared_signatures))?;
         encode(&mut bytes, &by_key(bound_types))?;

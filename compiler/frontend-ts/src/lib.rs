@@ -18,6 +18,7 @@ mod inclusion;
 mod link;
 mod native_ast;
 pub mod native_syntax;
+mod node_timers;
 pub mod planning;
 pub mod provided;
 pub mod source;

@@ -1,8 +1,8 @@
 //! Lower console inspection and timers into the supplied runtime operations.
 
 use super::{
-    Absent, BinOp, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeKind,
-    ValueId, syntax,
+    Absent, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    TypeKind, ValueId, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -318,12 +318,17 @@ impl FuncBuilder<'_> {
             // arguments have to outlive the call in something.
             _ => return Err(self.unsupported(id, "a timer that forwards arguments")),
         };
-        // `@types/node` types this `NodeJS.Timeout`, an object with `unref`.
-        // The default library says `number`, which is what the runtime returns,
-        // and guessing across that difference would hand a program an object it
-        // could not use.
         let returns = self.type_of(id).unwrap_or(HirType::Void);
-        if !matches!(returns, HirType::Float { .. } | HirType::Int { .. }) {
+        let node_provider = self.snapshot.node_timers.filter(|provider| {
+            self.snapshot
+                .node_types
+                .get(&id)
+                .is_some_and(|ty| self.snapshot.is_node_timeout(*ty))
+                && returns == HirType::Managed(ManagedType::Object(provider.timeout))
+        });
+        if node_provider.is_none()
+            && !matches!(returns, HirType::Float { .. } | HirType::Int { .. })
+        {
             return Err(self.unsupported(id, "a timer whose id is not a number"));
         }
         let closure = self.lower_expression(callback)?;
@@ -333,20 +338,32 @@ impl FuncBuilder<'_> {
         ) {
             return Err(self.unsupported(id, "a timer callback that is not a function"));
         }
-        let Some(slot) = self.hierarchy.closure_slot else {
-            return Err(self.unsupported(id, "a timer in a program with no closures"));
-        };
         let origin = self.origin(id);
-        let slot = self.push(OpKind::DispatchSlot(slot), HirType::NUMBER, origin.clone());
+        let numeric_slot = if node_provider.is_none() {
+            let Some(slot) = self.hierarchy.closure_slot else {
+                return Err(self.unsupported(id, "a timer in a program with no closures"));
+            };
+            Some(self.push(OpKind::DispatchSlot(slot), HirType::NUMBER, origin.clone()))
+        } else {
+            None
+        };
         let delay = match delay {
             Some(node) => self.lower_expression(node)?,
             // `setTimeout(fn)` is `setTimeout(fn, 0)`.
             None => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
         };
         let repeating = self.push(OpKind::ConstBool(repeating), HirType::Bool, origin.clone());
+        if let Some(provider) = node_provider {
+            return self.call_node_timer(id, provider.schedule, vec![closure, delay, repeating]);
+        }
         Ok(self.runtime_call(
             "nts_set_timeout",
-            vec![closure, slot, delay, repeating],
+            vec![
+                closure,
+                numeric_slot.expect("numeric timer has a closure slot"),
+                delay,
+                repeating,
+            ],
             returns,
             origin,
         ))
@@ -368,7 +385,29 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "a `clearTimeout` with no timer"));
         };
         let timer = self.lower_expression(*timer)?;
+        if let Some(provider) = self.snapshot.node_timers
+            && self.values[timer.0 as usize].ty
+                == HirType::Managed(ManagedType::Object(provider.timeout))
+        {
+            return self.call_node_timer(id, provider.cancel, vec![timer]);
+        }
         let origin = self.origin(id);
         Ok(self.runtime_call("nts_clear_timeout", vec![timer], HirType::Void, origin))
+    }
+
+    fn call_node_timer(
+        &mut self,
+        id: NodeId,
+        declaration: NodeId,
+        arguments: Vec<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let name = self.emitted_callee_name(Some(declaration), id)?;
+        self.finish_call(
+            id,
+            Callee::Direct(name),
+            arguments,
+            Vec::new(),
+            Some(declaration),
+        )
     }
 }

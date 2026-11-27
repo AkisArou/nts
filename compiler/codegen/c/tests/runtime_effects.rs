@@ -17,6 +17,7 @@ fn callback_raises(owner: &str, target: &str) -> Option<bool> {
         ("nts_value_to_string", "to_string")
         | ("nts_process_ticks_and_rejections" | "nts_task_run", "run")
         | ("nts_callback_call", "methods")
+        | ("nts_node_timer_drain", "drain")
         | ("nts_promise_join", "pump_one") => Some(true),
         ("nts_free_storage", "free")
         | ("nts_each_erased_slot", "each")
@@ -55,6 +56,8 @@ fn callback_raises(owner: &str, target: &str) -> Option<bool> {
         | ("nts_post_task", "post_task")
         | ("nts_post_delayed", "post_delayed")
         | ("nts_cancel_delayed", "cancel_delayed")
+        | ("nts_node_timer_now", "timer_now")
+        | ("nts_node_timer_refer", "timer_refer")
         | ("nts_post_from_any_thread", "post_from_any_thread") => Some(false),
         _ => None,
     }

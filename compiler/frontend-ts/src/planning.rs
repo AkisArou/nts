@@ -34,6 +34,7 @@ pub struct SourceWorld<'a> {
     pub(crate) modules: &'a [ModuleRecord],
     pub(crate) semantics: &'a ProjectSemantics,
     pub(crate) types: NodeTypes<'a>,
+    pub(crate) has_node_timers: bool,
 }
 
 impl SourceWorld<'_> {
@@ -82,6 +83,12 @@ pub trait CapturePlanner: Send {
     type Error: From<SnapshotError> + Send;
 
     fn plan(&mut self, world: &SourceWorld<'_>) -> Result<Planned<Self::Plan>, Self::Error>;
+
+    /// Bundled source for a root supplied by this planner. Physical source
+    /// remains the default, including for external source packages.
+    fn bundled_text(&self, _root: &Utf8Path) -> Option<String> {
+        None
+    }
 
     /// Called only when the plan added source roots. Reclassify the complete
     /// final supplier/requirement set, including ambient merges and overloads,

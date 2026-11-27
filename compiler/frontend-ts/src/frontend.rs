@@ -23,6 +23,27 @@ pub struct Frontend {
 }
 
 impl Frontend {
+    /// Capture a program and the source provider needed by its Node timers.
+    ///
+    /// # Errors
+    /// Native capture or selection of the timer implementation failed.
+    pub fn snapshot_for_compilation(
+        &mut self,
+        config: &Utf8Path,
+    ) -> Result<SemanticSnapshot, SnapshotError> {
+        let started = Instant::now();
+        let config = self.options.cwd.join(config);
+        let snapshot = native::run(self.options.clone(), |session| {
+            let mut planner = crate::node_timers::TimerPlanner::new();
+            let mut captured =
+                driver::capture_with_plan(self, session, &config, &mut planner, false)?;
+            planner.bind(&mut captured.snapshot, &captured.plan)?;
+            Ok::<_, SnapshotError>(captured.snapshot)
+        })?;
+        self.stats = driver::stats(&snapshot, started.elapsed());
+        Ok(snapshot)
+    }
+
     /// Inspect the checked syntax and request rendered types only where a
     /// consumer needs them. No semantic type graph is built. Each callback
     /// runs on the native session thread; only its owned result leaves it.
@@ -151,7 +172,7 @@ impl Frontend {
             self.options.cwd.join(config)
         };
         let result = native::run(self.options.clone(), |session| {
-            driver::capture_with_plan(self, session, &config, planner)
+            driver::capture_with_plan(self, session, &config, planner, true)
         })?;
         self.stats = driver::stats(&result.snapshot, started.elapsed());
         Ok(result)

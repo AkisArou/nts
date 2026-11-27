@@ -167,6 +167,7 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
     session: &mut Session,
     config: &camino::Utf8Path,
     planner: &mut P,
+    observe: bool,
 ) -> Result<PlannedSnapshot<P::Plan>, P::Error> {
     let session_identity = session.cache_identity();
     let mut selected = None;
@@ -174,19 +175,24 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
         frontend,
         session,
         config,
-        true,
+        observe,
         |driver, frontend, checked| {
             let project = checked.projects().next().ok_or_else(|| {
                 SnapshotError::Project("the requested native program is missing".into())
             })?;
             let files = driver.inclusion.files(project)?;
             let capture = Capture::syntax(&driver.project_root, files, project.semantics())?;
+            let has_node_timers = project.files().any(|file| {
+                nts_semantic_schema::schema::is_node_timer_declaration(file.path().as_str())
+            });
+            let world = capture.world(has_node_timers);
             let plan = if let Some(plan) = selected.take() {
-                planner.verify(&capture.world(), &plan)?;
+                planner.verify(&world, &plan)?;
                 plan
             } else {
-                let decision = planner.plan(&capture.world())?;
+                let decision = planner.plan(&world)?;
                 let mut roots = Vec::with_capacity(decision.source_roots.len());
+                let mut overlays = BTreeMap::new();
                 for path in decision.source_roots {
                     if !path.is_absolute() {
                         return Err(SnapshotError::Project(format!(
@@ -194,11 +200,22 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                         ))
                         .into());
                     }
-                    roots.push(path.canonicalize_utf8().map_err(|error| {
-                        SnapshotError::Project(format!(
-                            "cannot resolve planned source {path}: {error}"
-                        ))
-                    })?);
+                    if let Some(text) = planner.bundled_text(&path) {
+                        if std::fs::symlink_metadata(&path).is_ok() {
+                            return Err(SnapshotError::Project(format!(
+                                "a physical file occupies bundled source {path}"
+                            ))
+                            .into());
+                        }
+                        overlays.insert(path.clone(), Some(text));
+                        roots.push(path);
+                    } else {
+                        roots.push(path.canonicalize_utf8().map_err(|error| {
+                            SnapshotError::Project(format!(
+                                "cannot resolve planned source {path}: {error}"
+                            ))
+                        })?);
+                    }
                 }
                 roots.sort_unstable();
                 roots.dedup();
@@ -207,15 +224,13 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                 // deliberately not enough to take this path.
                 let all_present = crate::planning::roots_present(
                     &roots,
-                    capture
-                        .world()
+                    world
                         .sources()
                         .iter()
                         .map(|source| source.display_path.as_path()),
                 );
-                if !all_present {
-                    let existing_sources = capture
-                        .world()
+                if !all_present || !overlays.is_empty() {
+                    let existing_sources = world
                         .sources()
                         .iter()
                         .map(|source| source.display_path.clone())
@@ -228,6 +243,7 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                         frontend,
                         roots,
                         existing_sources,
+                        overlays,
                     )));
                 }
                 decision.plan
@@ -340,13 +356,16 @@ impl Driver {
         frontend: &Frontend,
         roots: Vec<Utf8PathBuf>,
         existing_sources: Vec<Utf8PathBuf>,
+        mut overlays: BTreeMap<Utf8PathBuf, Option<String>>,
     ) -> SourceChanges {
         self.planned_roots = roots;
         self.inclusion
             .allow_sources(&self.planned_roots, existing_sources);
         // SourceTransform is deterministic, not idempotent. Re-run its source
         // stages on physical/generated inputs, never on its own prior output.
-        let overlays = self.rewritten.drain(..).map(|path| (path, None)).collect();
+        for path in self.rewritten.drain(..) {
+            overlays.entry(path).or_insert(None);
+        }
         self.phase = Phase::Generated;
         self.generation_rounds = 0;
         self.revision_rounds = 0;

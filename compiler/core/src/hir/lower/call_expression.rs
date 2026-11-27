@@ -567,10 +567,17 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         callee: Callee,
-        args: Vec<ValueId>,
+        mut args: Vec<ValueId>,
         lent: Vec<Lent>,
         declaration: Option<NodeId>,
     ) -> Result<ValueId, Diagnostic> {
+        if matches!(&callee, Callee::External(name) if name == "nts_node_timer_arm") {
+            let slot = self.hierarchy.closure_slot.ok_or_else(|| {
+                self.unsupported(id, "a Node timer drain in a program with no closures")
+            })?;
+            let slot = self.push(OpKind::DispatchSlot(slot), HirType::NUMBER, self.origin(id));
+            args.insert(1, slot);
+        }
         self.finish_call_typed(id, callee, args, lent, declaration, None)
     }
 

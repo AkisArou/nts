@@ -1481,7 +1481,7 @@ fn capture_project(
     source: &mut Frontend,
     tsconfig: &Utf8Path,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = capture_native_project(source, tsconfig)?;
+    let snapshot = record_compilation(source.snapshot_for_compilation(tsconfig)?, tsconfig)?;
     let rejected = hir::project_policy::strict_rejections(&snapshot);
     if !rejected.is_empty() {
         let mut locations = SourceLocations::new(&snapshot.sources);
@@ -1498,7 +1498,13 @@ fn capture_native_project(
     source: &mut Frontend,
     tsconfig: &Utf8Path,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = source.snapshot(tsconfig)?;
+    record_compilation(source.snapshot(tsconfig)?, tsconfig)
+}
+
+fn record_compilation(
+    snapshot: nts_semantic_schema::SemanticSnapshot,
+    tsconfig: &Utf8Path,
+) -> Result<nts_semantic_schema::SemanticSnapshot> {
     let diagnostics: Vec<_> = snapshot
         .diagnostics
         .iter()

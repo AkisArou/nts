@@ -890,6 +890,11 @@ fn representation_of(
     path: &mut Vec<TypeId>,
     subst: &Representation<'_>,
 ) -> Option<HirType> {
+    if let Some(provider) = snapshot.node_timers
+        && snapshot.is_node_timeout(ty)
+    {
+        return Some(HirType::Managed(ManagedType::Object(provider.timeout)));
+    }
     // A template this copy instantiates -- `Inner<T>` in `Outer<number>`'s
     // copy -- is the instantiation `instantiate::materialise` made for it,
     // `Inner<number>`, which has a record, a layout and copies of its own.

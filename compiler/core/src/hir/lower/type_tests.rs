@@ -637,6 +637,22 @@ impl FuncBuilder<'_> {
             .filter_map(|(at, _)| u32::try_from(at).ok().map(TypeId))
             .collect();
         named.sort_unstable_by_key(|ty| ty.0);
+        // A nongeneric class can still have multiple checker records, for
+        // example its declared instance and an inherited polymorphic `this`.
+        // The declaration supplies the one nominal layout for the proven arm.
+        let declared_instance = self.snapshot.symbols[symbol.0 as usize]
+            .declarations
+            .iter()
+            .copied()
+            .find(|declaration| {
+                self.kind_of(*declaration)
+                    .is_some_and(super::declares_a_class)
+                    && !self
+                        .children(*declaration)
+                        .iter()
+                        .any(|node| self.kind_of(*node) == Some(syntax::TYPE_PARAMETER))
+            })
+            .and_then(|declaration| super::instance_type_of(self.snapshot, declaration));
         // **Whether the class has one instance type or several**, which decides
         // whether a narrowing has a single answer. A generic class has one record
         // per instantiation, all sharing the symbol, so `named.first()` below is an
@@ -646,17 +662,19 @@ impl FuncBuilder<'_> {
         // refusals over the two corpora, at two sites in web-platform's streams,
         // reading `a ReadableStreamDefaultReader where a ReadableStreamDefaultReader
         // is wanted`, which is the same name printed for two type ids.
-        let one_instance_type = named.len() == 1;
+        let one_instance_type = declared_instance.is_some() || named.len() == 1;
         // A provided error class is found by *name*. `lib.d.ts` declares
         // `TypeError` as a variable of type `TypeErrorConstructor`, so the
         // symbol the right operand resolves to is the constructor's and never
         // the instance's -- there is no symbol the two share. Name is what
         // [`super::builtin`] identifies these four by everywhere else, and they
         // are global, so there is nothing else they could be.
-        let class = named.first().copied().or_else(|| {
-            let global = self.instanceof_global(rhs)?;
-            self.provided_error_class(&global)
-        });
+        let class = declared_instance
+            .or_else(|| named.first().copied())
+            .or_else(|| {
+                let global = self.instanceof_global(rhs)?;
+                self.provided_error_class(&global)
+            });
         // A typed array is not a class here and never will be: all nine share
         // one struct and one descriptor, differing only in how their bytes are
         // read, so there is no per-class layout for the search above to find.

@@ -107,6 +107,8 @@ public final class NtsEnv {
     private double now;
     private long sequence;
     private double nextId = 1.0;
+    private double nodeTimer;
+    private boolean nodeTimerReferenced;
 
     private final boolean monotonic;
     private final long origin;
@@ -310,6 +312,51 @@ public final class NtsEnv {
         env.removeHeap(timer.heapIndex);
     }
 
+    /** One host timer drives the source provider's duration queues. */
+    public static void armNodeTimer(NtsNumberCallback drain, double slot, double delay,
+                                    boolean referenced) {
+        NtsEnv env = current();
+        disarmNodeTimer();
+        env.nodeTimerReferenced = referenced;
+        env.nodeTimer = postDelayed(env, new TimerDrain(env, drain), delay, false);
+    }
+
+    private static final class TimerDrain implements NtsCallback {
+        private final NtsEnv env;
+        private final NtsNumberCallback drain;
+
+        TimerDrain(NtsEnv env, NtsNumberCallback drain) {
+            this.env = env;
+            this.drain = drain;
+        }
+
+        @Override
+        public void call() {
+            env.nodeTimer = 0;
+            drain.call(now(env));
+        }
+    }
+
+    public static void disarmNodeTimer() {
+        NtsEnv env = current();
+        if (env.nodeTimer != 0) {
+            cancelDelayed(env, env.nodeTimer);
+            env.nodeTimer = 0;
+        }
+    }
+
+    public static void referNodeTimer(boolean referenced) {
+        current().nodeTimerReferenced = referenced;
+    }
+
+    public static double nodeTimerNow() { return now(current()); }
+
+    public static void nodeTimerCheckpoint() { checkpoint(current()); }
+
+    private boolean hasTimerWork() {
+        return size != 0 && (nodeTimer == 0 || nodeTimerReferenced || size > 1 || outstanding > 0);
+    }
+
     private static int idHash(double id) {
         long x = (long) id;
         int h = (int) (x ^ (x >>> 32));
@@ -413,7 +460,7 @@ public final class NtsEnv {
      * waits instead -- see {@link #waitUntilDue}.
      */
     private boolean fireEarliest() {
-        if (size == 0) { return false; }
+        if (!hasTimerWork()) { return false; }
         Timer timer = heap[0];
         if (!monotonic) {
             if (timer.due > now) { now = timer.due; }
@@ -564,7 +611,7 @@ public final class NtsEnv {
             leave(env);
             return true;
         }
-        if (!env.monotonic || (env.outstanding == 0 && env.size == 0)) { return false; }
+        if (!env.monotonic || (env.outstanding == 0 && !env.hasTimerWork())) { return false; }
         // A real-time lane can still have a timer that is not due yet, or a
         // completion that has not been published. Wait for the next turn.
         env.waitUntilDue();

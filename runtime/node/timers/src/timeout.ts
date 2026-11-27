@@ -24,14 +24,12 @@
 // the same `node:async_hooks` instance that registered the hook.
 
 import * as L from "./linkedlist.ts";
-import type { ListNode } from "./linkedlist.ts";
+import { ListNode } from "./linkedlist.ts";
 import { PriorityQueue } from "./priority-queue.ts";
 import * as host from "./host.ts";
-import { ERR_OUT_OF_RANGE } from "../../internal/errors.ts";
-import { validateFunction, validateNumber } from "../../internal/validators.ts";
-import { AsyncContextFrame } from "../../internal/async-context.ts";
-import { emitWarning } from "../../internal/process-warning.ts";
 import {
+  AsyncContextFrame,
+  emitWarning,
   emitAfter,
   emitBefore,
   emitDestroy,
@@ -39,7 +37,7 @@ import {
   getDefaultTriggerAsyncId,
   initHooksExist,
   newAsyncId,
-} from "../../internal/async-hooks.ts";
+} from "./activity.ts";
 
 /** Above this a delay does not fit in the signed 32-bit field the loop uses. */
 export const TIMEOUT_MAX = 2 ** 31 - 1;
@@ -56,28 +54,28 @@ export const kRefed = Symbol("refed");
 export type TimerCallback<Args extends unknown[] = []> = (...args: Args) => void;
 
 /**
- * The type-erased view held by the duration lists.
- *
- * Each `Timeout` constructor checks one callback against one argument tuple.
- * A duration list is deliberately heterogeneous, so it retains only the
- * operations the scheduler needs and asks the handle to invoke its own tuple.
- * This avoids both an unsound bottom-type callback and a wrapper allocation
- * for every timer.
+ * The layout shared by every timer in the duration queues. The callback
+ * and argument tuple belong to the concrete Timeout instantiation.
  */
-export interface TimeoutHandle extends ListNode {
-  _idleTimeout: number;
-  _idleStart: number | null;
-  // Opaque on the erased scheduler view: only the concrete generic handle
-  // invokes this value, through its typed `invoke()` method.
-  _onTimeout: object | null | undefined;
-  _timerArgs: unknown[] | undefined;
-  _repeat: number | null;
-  _destroyed: boolean;
-  [kRefed]: boolean | null;
-  _asyncId: number;
-  _triggerAsyncId: number;
-  _contextFrame: AsyncContextFrame | undefined;
-  invoke(): void;
+export abstract class TimeoutHandle extends ListNode {
+  _idleTimeout = 0;
+  _idleStart: number | null = null;
+  _repeat: number | null = null;
+  _destroyed = false;
+  [kRefed]: boolean;
+  _asyncId = 0;
+  _triggerAsyncId = 0;
+  _contextFrame: AsyncContextFrame | undefined = undefined;
+
+  constructor(refed: boolean) {
+    super();
+    this[kRefed] = refed;
+  }
+
+  abstract hasCallback(): boolean;
+  abstract cancelCallback(): void;
+  abstract cleanCallback(): void;
+  abstract invoke(): void;
 }
 
 // A delay outside the representable range is clamped to 1ms, and the program
@@ -105,19 +103,9 @@ function initAsyncResource(timer: TimeoutHandle): void {
   if (initHooksExist()) emitInit(asyncId, "Timeout", trigger, timer);
 }
 
-export class Timeout<Args extends unknown[] = []> implements TimeoutHandle {
-  _idleTimeout: number;
-  _idlePrev: ListNode | null;
-  _idleNext: ListNode | null;
-  _idleStart: number | null;
+export class Timeout<Args extends unknown[] = []> extends TimeoutHandle {
   _onTimeout: TimerCallback<Args> | null | undefined;
   _timerArgs: Args | undefined;
-  _repeat: number | null;
-  _destroyed: boolean;
-  [kRefed]: boolean | null;
-  _asyncId = 0;
-  _triggerAsyncId = 0;
-  _contextFrame: AsyncContextFrame | undefined = undefined;
 
   constructor(
     callback: TimerCallback<Args>,
@@ -126,6 +114,7 @@ export class Timeout<Args extends unknown[] = []> implements TimeoutHandle {
     isRepeat: boolean,
     isRefed: boolean,
   ) {
+    super(isRefed);
     let delay: number;
     if (after === undefined) {
       // Not coerced, which is why `setTimeout(fn)` and `setTimeout(fn, {})`
@@ -175,12 +164,24 @@ export class Timeout<Args extends unknown[] = []> implements TimeoutHandle {
     this._destroyed = false;
 
     if (isRefed) incRefCount();
-    this[kRefed] = isRefed;
     initAsyncResource(this);
   }
 
   /** Invoke the callback with the tuple checked when this handle was built. */
-  invoke(): void {
+  override hasCallback(): boolean {
+    return this._onTimeout !== null && this._onTimeout !== undefined;
+  }
+
+  override cancelCallback(): void {
+    this._onTimeout = null;
+  }
+
+  override cleanCallback(): void {
+    this._onTimeout = undefined;
+    this._timerArgs = undefined;
+  }
+
+  override invoke(): void {
     const callback = this._onTimeout;
     const args = this._timerArgs;
     if (callback === null || callback === undefined || args === undefined) return;
@@ -218,7 +219,7 @@ export class Timeout<Args extends unknown[] = []> implements TimeoutHandle {
   }
 
   hasRef(): boolean {
-    return Boolean(this[kRefed]);
+    return this[kRefed];
   }
 
   close(): this {
@@ -243,10 +244,10 @@ export class Timeout<Args extends unknown[] = []> implements TimeoutHandle {
  * anything to clean is one every caller gets wrong somewhere.
  */
 export function clearTimeout(timer: TimeoutHandle | number | string | null | undefined): void {
-  if (timer !== null && typeof timer === "object" && timer._onTimeout) {
+  if (timer instanceof TimeoutHandle && timer.hasCallback()) {
     // Nulled rather than left alone, so that a batch already in flight sees
     // this timer as cancelled when it reaches it.
-    timer._onTimeout = null;
+    timer.cancelCallback();
     unenroll(timer);
   }
 }
@@ -258,15 +259,14 @@ export function clearTimeout(timer: TimeoutHandle | number | string | null | und
  * by. `id` breaks a tie between two lists due at the same instant, so that the
  * one created first goes first and the order is total rather than arbitrary.
  */
-export class TimersList implements ListNode {
-  _idleNext: ListNode;
-  _idlePrev: ListNode;
+export class TimersList extends ListNode {
   expiry: number;
   id: number;
   msecs: number;
   priorityQueuePosition: number | null;
 
   constructor(expiry: number, msecs: number) {
+    super();
     this._idleNext = this;
     this._idlePrev = this;
     this.expiry = expiry;
@@ -440,51 +440,7 @@ export function unenroll(item: TimeoutHandle): void {
  * became unreachable.
  */
 export function cleanTimer(timer: TimeoutHandle): void {
-  timer._onTimeout = undefined;
-  timer._timerArgs = undefined;
-}
-
-/**
- * Validate a duration given to an API that takes one directly, such as a
- * socket's idle timeout.
- *
- * Stricter than the `Timeout` constructor, which clamps: here a bad duration
- * is the caller's mistake rather than a value to rescue, so it throws. An
- * overflow is still clamped, because a very large idle timeout means "never"
- * and refusing it would be less useful than truncating it.
- */
-export function getTimerDuration(msecs: unknown, name: string): number {
-  validateNumber(msecs, name);
-  const value = msecs;
-  if (value < 0 || !Number.isFinite(value)) {
-    throw new ERR_OUT_OF_RANGE(name, "a non-negative finite number", value);
-  }
-
-  if (value > TIMEOUT_MAX) {
-    emitWarning(
-      `${value} does not fit into a 32-bit signed integer.\nTimer duration was truncated to ${TIMEOUT_MAX}.`,
-      "TimeoutOverflowWarning",
-      "",
-    );
-    return TIMEOUT_MAX;
-  }
-
-  return value;
-}
-
-/** A timeout that does not hold the process open, for internal use. */
-export function setUnrefTimeout<Args extends unknown[]>(
-  callback: TimerCallback<Args>,
-  after?: number,
-  ...args: Args
-): Timeout<Args> {
-  // Checked even though the caller is internal: this is the entry point other
-  // subsystems reach for, and a non-function stored now fails much later, in
-  // the drain, where nothing points back at who scheduled it.
-  validateFunction(callback, "callback");
-  const timer = new Timeout(callback, after, args, false, false);
-  insert(timer, timer._idleTimeout);
-  return timer;
+  timer.cleanCallback();
 }
 
 /**
@@ -551,7 +507,7 @@ function listOnTimeout(list: TimersList, now: number): void {
   for (;;) {
     const node = L.peek(list);
     if (node === null) break;
-    if (!(node instanceof Timeout)) {
+    if (!(node instanceof TimeoutHandle)) {
       throw new Error("timer list contains a non-timeout node");
     }
     const timer: TimeoutHandle = node;
@@ -577,7 +533,7 @@ function listOnTimeout(list: TimersList, now: number): void {
 
     L.remove(timer);
 
-    if (!timer._onTimeout) {
+    if (!timer.hasCallback()) {
       // Cleared while this batch was running, by an earlier callback in it.
       if (!timer._destroyed) {
         timer._destroyed = true;
@@ -613,8 +569,7 @@ function listOnTimeout(list: TimersList, now: number): void {
           // would have relinked it, and then it is live and must not be
           // destroyed.
           if (timer._destroyed) {
-            timer._onTimeout = undefined;
-            timer._timerArgs = undefined;
+            timer.cleanCallback();
           } else {
             timer._destroyed = true;
             if (timer[kRefed]) decRefCount();

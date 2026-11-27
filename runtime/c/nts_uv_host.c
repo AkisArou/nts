@@ -322,6 +322,19 @@ static void nts_uv_cancel_delayed(void *state, NtsTimerId id) {
   nts_uv_dropped++;
 }
 
+static void nts_uv_timer_refer(void *state, NtsTimerId id, bool referenced) {
+  (void)state;
+  NtsUvTimer *timer = nts_uv_slot_find(id);
+  if (!timer)
+    return;
+  uv_handle_t *handle = (uv_handle_t *)&timer->handle;
+  if (referenced) {
+    uv_ref(handle);
+  } else {
+    uv_unref(handle);
+  }
+}
+
 static bool nts_uv_run_foreign(void) {
   /* Move the whole batch out under the lock, then run it without one: a task
    * runs compiled code, which can post again from this thread, and holding
@@ -439,10 +452,16 @@ static uv_loop_t *nts_uv_native_loop(void *state) {
   return nts_uv_host_loop();
 }
 
+static double nts_uv_timer_now(void *state) {
+  return (double)uv_now(nts_uv_native_loop(state));
+}
+
 static const NtsHost nts_uv_host = {
     .post_task = nts_uv_post_task,
     .post_delayed = nts_uv_post_delayed,
     .cancel_delayed = nts_uv_cancel_delayed,
+    .timer_now = nts_uv_timer_now,
+    .timer_refer = nts_uv_timer_refer,
     .post_from_any_thread = nts_uv_post_from_any_thread,
     .is_owner_thread = nts_uv_is_owner,
     .enqueue_microtask = 0,

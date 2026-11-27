@@ -15,6 +15,7 @@ typedef struct {
   double interval; /* repeating period, or 0 */
   NtsTimerId id;   /* 0 for an immediate */
   bool live;
+  bool referenced;
 } NtsTestSlot;
 
 static NtsTestSlot nts_test_slots[NTS_TEST_CAPACITY];
@@ -33,7 +34,7 @@ static void nts_test_push(NtsTestSlot slot) {
 
 static void nts_test_post(void *state, NtsTask task) {
   (void)state;
-  NtsTestSlot slot = {task, 0.0, 0.0, 0, true};
+  NtsTestSlot slot = {task, 0.0, 0.0, 0, true, true};
   nts_test_push(slot);
 }
 
@@ -44,8 +45,8 @@ static NtsTimerId nts_test_post_delayed(void *state, NtsTask task,
    * that decides, so a host cannot decide differently. */
   double delay = delay_ms;
   NtsTimerId id = ++nts_test_next_id;
-  NtsTestSlot slot = {task, nts_test_clock + delay, repeating ? delay : 0.0, id,
-                      true};
+  NtsTestSlot slot = {
+      task, nts_test_clock + delay, repeating ? delay : 0.0, id, true, true};
   nts_test_push(slot);
   return id;
 }
@@ -78,6 +79,21 @@ static bool nts_test_is_owner(void *state) {
   return true;
 }
 
+static double nts_test_timer_now(void *state) {
+  (void)state;
+  return nts_test_clock;
+}
+
+static void nts_test_timer_refer(void *state, NtsTimerId id, bool referenced) {
+  (void)state;
+  for (uint32_t at = 0; at < nts_test_len; ++at) {
+    if (nts_test_slots[at].live && nts_test_slots[at].id == id) {
+      nts_test_slots[at].referenced = referenced;
+      return;
+    }
+  }
+}
+
 void nts_test_host_drain(void) {
   for (uint32_t i = 0; i < nts_test_len; i++) {
     if (nts_test_slots[i].live && nts_test_slots[i].task.drop) {
@@ -103,6 +119,8 @@ void nts_test_host_install(void) {
   host.post_task = nts_test_post;
   host.post_delayed = nts_test_post_delayed;
   host.cancel_delayed = nts_test_cancel;
+  host.timer_now = nts_test_timer_now;
+  host.timer_refer = nts_test_timer_refer;
   host.post_from_any_thread = nts_test_post_any;
   host.is_owner_thread = nts_test_is_owner;
   host.enqueue_microtask = 0; /* we are not Blink; the runtime checkpoints */
@@ -126,6 +144,7 @@ uint32_t nts_test_host_dropped(void) { return nts_test_dropped; }
  * neither does this. What it does promise is that both eventually run. */
 static int nts_test_next(void) {
   int chosen = -1;
+  bool has_reference = false;
   for (uint32_t i = 0; i < nts_test_len; i++) {
     if (nts_test_slots[i].live && nts_test_slots[i].id == 0) {
       return (int)i;
@@ -135,10 +154,13 @@ static int nts_test_next(void) {
     if (!nts_test_slots[i].live) {
       continue;
     }
+    has_reference |= nts_test_slots[i].referenced;
     if (chosen < 0 || nts_test_slots[i].due < nts_test_slots[chosen].due) {
       chosen = (int)i;
     }
   }
+  if (!has_reference && nts_pending_count() == 0)
+    return -1;
   if (chosen >= 0 && nts_test_slots[chosen].due > nts_test_clock) {
     nts_test_clock = nts_test_slots[chosen].due;
   }

@@ -3019,7 +3019,7 @@ fn capture_snapshot(tsconfig: &Utf8Path) -> Result<nts_semantic_schema::Semantic
         .map_err(|_| anyhow::anyhow!("the benchmark directory is not UTF-8"))?;
     let snapshot = Frontend::new(cwd)
         .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot(tsconfig)
+        .snapshot_for_compilation(tsconfig)
         .with_context(|| format!("capturing {tsconfig}"))?;
     if snapshot.has_errors() {
         // Every error where it is: a corpus captured as one program would
@@ -3643,11 +3643,7 @@ const SPREAD_WORTH_SAYING: f64 = 1.10;
 /// issue that owns it, and each comes off this list in the commit that
 /// compiles it.
 const REFUSES_TODAY: &[(&str, &str)] = &[
-    (
-        "event-loop-timers",
-        "a timer under @types/node, whose id is node's `Timeout` (#940), then \
-         `setImmediate` (#939)",
-    ),
+    ("event-loop-timers", "`setImmediate` (#939)"),
     (
         "event-loop-files",
         "`node:path`, `node:os` and `node:fs/promises` for native programs: \

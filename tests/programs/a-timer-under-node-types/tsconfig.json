@@ -1,5 +1,5 @@
 {
-  "//": "Node's types, as runtime/react/tsconfig.native.json asks for them: the condition this blocker is about.",
+  "//": "Node's types select the overload that returns a Timeout.",
   "extends": "../../../tsconfig.fixtures.json",
   "compilerOptions": { "lib": ["ESNext", "DOM"], "types": ["node"] },
   "include": ["src"]

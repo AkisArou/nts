@@ -85,6 +85,33 @@ pub struct NodeReferences {
 }
 
 impl<'a> NodeTypes<'a> {
+    pub(crate) fn node_timer_call(
+        &self,
+        node: NodeId,
+    ) -> Result<Option<(DeclarationIdentity, DeclarationIdentity)>, SnapshotError> {
+        use nts_frontend_tsrs::ChildRole;
+        let Some(native) = self.nodes.get(node.0 as usize).copied().flatten() else {
+            return Ok(None);
+        };
+        let Some(declaration) = native
+            .resolved_signature()
+            .and_then(nts_frontend_tsrs::Signature::declaration)
+        else {
+            return Ok(None);
+        };
+        if !nts_semantic_schema::schema::is_node_timer_declaration(
+            declaration.source_file().path().as_str(),
+        ) || !matches!(
+            declaration
+                .child(ChildRole::FunctionDeclarationName)
+                .and_then(nts_frontend_tsrs::Node::name_text),
+            Some("setTimeout" | "setInterval" | "clearTimeout" | "clearInterval")
+        ) {
+            return Ok(None);
+        }
+        Ok(self.identity(native)?.zip(self.identity(declaration)?))
+    }
+
     pub(crate) fn new(nodes: &'a [Option<nts_frontend_tsrs::Node<'a>>]) -> Self {
         Self {
             nodes,

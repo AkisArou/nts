@@ -1719,6 +1719,30 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &["noreturn"],
     },
     Signature {
+        name: "nts_node_timer_arm",
+        returns: "void",
+        params: &["ptr", "double", "double", "i1"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_node_timer_disarm",
+        returns: "void",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_node_timer_now",
+        returns: "double",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_node_timer_refer",
+        returns: "void",
+        params: &["i1"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_nsarray_of_objects",
         returns: "ptr",
         params: &["ptr"],

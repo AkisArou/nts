@@ -869,7 +869,7 @@ fn capture(
     tsconfig: &Utf8Path,
     source: &mut Frontend,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = case_costs::measure("capture", || source.snapshot(tsconfig))
+    let snapshot = case_costs::measure("capture", || source.snapshot_for_compilation(tsconfig))
         .map_err(|error| annotate(error.into(), FailureKind::Capture))?;
     if snapshot.has_errors() {
         for diagnostic in &snapshot.diagnostics {

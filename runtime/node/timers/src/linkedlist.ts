@@ -26,13 +26,13 @@
  * one have the same shape and no operation needs a null check for "is this the
  * first element".
  */
-export interface ListNode {
-  _idleNext: ListNode | null;
-  _idlePrev: ListNode | null;
+export class ListNode {
+  _idleNext: ListNode | null = null;
+  _idlePrev: ListNode | null = null;
 }
 
 /** Make `list` an empty list, pointing at itself in both directions. */
-export function init<T extends ListNode>(list: T): T {
+export function init(list: ListNode): ListNode {
   list._idleNext = list;
   list._idlePrev = list;
   return list;

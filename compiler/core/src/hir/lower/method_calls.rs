@@ -1105,8 +1105,23 @@ impl FuncBuilder<'_> {
         let reserved = self
             .member_declaration(type_id, &member_key.key)
             .and_then(|declaration| self.generators.get(&declaration).copied());
+        // A provider's generic implementation declares a template receiver.
+        // Node's polymorphic `this` result describes the selected Timeout
+        // instance, so take its checked representation before that template.
+        let provided_result = self
+            .snapshot
+            .node_timers
+            .filter(|provider| provider.timeout == type_id)
+            .filter(|_| {
+                self.snapshot
+                    .node_types
+                    .get(&id)
+                    .is_some_and(|ty| self.snapshot.is_node_timeout(*ty))
+            })
+            .map(|provider| HirType::Managed(ManagedType::Object(provider.timeout)));
         let ty = reserved
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
+            .or(provided_result)
             .or(declared_result)
             .or_else(|| self.type_of(id))
             .ok_or_else(|| {

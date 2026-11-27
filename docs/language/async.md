@@ -174,7 +174,13 @@ reactions run on the host's queue (register
 `setTimeout`, `setInterval`, `clearTimeout` and `clearInterval` are provided on
 C, LLVM and the JVM, and designed for Wasm.
 
-- **The delay**, on native targets and the JVM, is truncated to whole
+- **The timer handle** follows the checked declaration. The DOM overloads use
+  numeric handles. Node's overloads use the runtime's `Timeout` class, with
+  object identity and the same storage and method dispatch as other classes.
+  Either clearing function accepts a `Timeout` from either scheduling
+  function. The Node source provider owns timer policy, including reference
+  state and refresh, and drives its duration queues with one host timer.
+- **The numeric timer delay**, on native targets and the JVM, is truncated to whole
   milliseconds, with `NaN` or a negative read as 0 and a cap at 2^53, by one
   rule in the runtime (`nts_delay`) rather than in each host. There is no
   floor of 1 ms, so `setTimeout(a, 1); setTimeout(b, 0)` runs `b` first, where
@@ -183,9 +189,8 @@ C, LLVM and the JVM, and designed for Wasm.
   to the JavaScript host, and Chromium applies HTML's rule.
 - **Equal deadlines** fire in the order the timers were created.
 - **Refused:** a timer that forwards arguments to its callback
-  (`setTimeout(f, 10, x)`), a callback that is not a function, a timer id that
-  is not a number (such as node's `Timeout` object under `@types/node`), and a
-  `clearTimeout` with no timer.
+  (`setTimeout(f, 10, x)`), a callback that is not a function, and a
+  `clearTimeout` with no argument.
 
 `setImmediate` is a node global, absent from the default library.
 

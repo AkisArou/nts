@@ -294,6 +294,7 @@ struct NtsEnvironment {
   /* -- host, scheduling and interning -- */
   NtsHost host;
   bool host_installed;
+  NtsTimerId node_timer;
   /* Operations the program awaits that are outstanding (`nts_pending_*`). */
   uint32_t pending;
   uint32_t depth;
@@ -11717,6 +11718,7 @@ double nts_str_point_width(const NtsString *s, double at) {
 void nts_host_install(const NtsHost *host) {
   nts_env->host = *host;
   nts_env->host_installed = true;
+  nts_env->node_timer = 0;
 }
 
 static void nts_require_host(const char *what) {
@@ -13239,6 +13241,50 @@ void nts_clear_timeout(double id) {
    * table says so and this is a no-op, which is what `clearTimeout`
    * specifies. */
   nts_cancel_delayed((NtsTimerId)id);
+}
+
+double nts_node_timer_now(void) {
+  nts_require_host("Node timer clock");
+  if (!nts_env->host.timer_now) {
+    fprintf(stderr, "nts: this host does not supply a Node timer clock\n");
+    abort();
+  }
+  return nts_env->host.timer_now(nts_env->host.state);
+}
+
+static void nts_node_timer_drain(void *state) {
+  NtsCallback *entry = state;
+  NtsHeader *callback = entry->callback;
+  nts_env->node_timer = 0;
+  void (*drain)(NtsHeader *, double) =
+      (void (*)(NtsHeader *, double))callback->descriptor->methods[entry->slot];
+  drain(callback, nts_node_timer_now());
+  nts_callback_drop(state);
+}
+
+void nts_node_timer_refer(bool referenced) {
+  if (nts_env->node_timer && nts_env->host.timer_refer) {
+    nts_env->host.timer_refer(nts_env->host.state, nts_env->node_timer,
+                              referenced);
+  }
+}
+
+void nts_node_timer_disarm(void) {
+  if (nts_env->node_timer) {
+    NtsTimerId timer = nts_env->node_timer;
+    nts_env->node_timer = 0;
+    nts_cancel_delayed(timer);
+  }
+}
+
+void nts_node_timer_arm(NtsHeader *drain, double slot, double delay,
+                        bool referenced) {
+  nts_node_timer_disarm();
+  NtsTask task = nts_callback_task(drain, slot, false);
+  task.run = nts_node_timer_drain;
+  nts_env->node_timer = nts_post_delayed(task, delay, false);
+  if (!referenced)
+    nts_node_timer_refer(false);
 }
 
 NTS_RUNTIME_SYMBOLS_END

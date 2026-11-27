@@ -12138,6 +12138,38 @@
       }
     },
     {
+      "source": "compiler/frontend-ts/src/node_timers.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/bundled/activity.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/bundled/host.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/bundled/native.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/src/linkedlist.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/src/priority-queue.ts"
+          },
+          {
+            "kind": "file",
+            "path": "../../../runtime/node/timers/src/timeout.ts"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/frontend-ts/src/planning.rs",
       "declarations": {
         "imports": [],
