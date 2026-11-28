@@ -12,7 +12,7 @@ import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { MEASUREMENT_HOLD, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
-import { hostObservations } from "../gate/host-observations.ts";
+import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {nodeToolchain} from "../gate/toolchain.ts";
 import {candidateCommand} from '../landing/candidate-environment.ts';
@@ -284,11 +284,16 @@ export function fullCheckBound(lastGreen: RunRecord | undefined, steps: readonly
 }
 
 /** The production gate: pinned.sh from the controller's tree, measuring in the full check's. */
-export function pinnedGate(layout: Layout, controller: string, log: (line: string) => void, options:{nodeInstallations?:string;env?:NodeJS.ProcessEnv;owned?:Readonly<Record<string,string>>;landingHome?:string}={}): Gate {
+export function pinnedGate(layout: Layout, controller: string, log: (line: string) => void, options:{
+  nodeInstallations?:string;env?:NodeJS.ProcessEnv;owned?:Readonly<Record<string,string>>;landingHome?:string;
+  host?:HostObservations;pin?:typeof nodePin;
+}={}): Gate {
   const pinned = join(controller, "tooling/gate/pinned.sh");
+  const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
+  const pin=options.pin??nodePin;
   const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[]) => {
     mkdirSync(run, { recursive: true });
-    const selected = nodeToolchain(nodePin(controller, commit), options.env ?? process.env, options.nodeInstallations);
+    const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
     // execution, so no other user of this tree can change the imported code.
     const lock = GateResource.tryAcquire(layout.tree + '.lock');
@@ -401,7 +406,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       // After the run, still under the gate-tree lock its builds ran in:
       // evict incremental state the last builds did not use. It never
       // throws, so the run's verdict stands whatever it finds.
-      try { retainTarget(layout.target, { host: hostObservations({ ...options.env ?? process.env, ...options.owned }), log }); }
+      try { retainTarget(layout.target, { host: host(), log }); }
       catch (error) { log(`incremental retention failed: ${String(error)}; the run's verdict stands`); }
       finally { if (out !== undefined) closeSync(out); lock.close(); }
     }
@@ -413,7 +418,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     let result:ReturnType<typeof spawnSync>;
     try {
       const file = join(controller, "tooling/gate/times.tsv");
-      const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", hostObservations({...options.env??process.env,...options.owned}).machineWidth());
+      const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
       result = launch(commit, run, steps, bounds, false, rank, tooling);
     }
     catch(error) {
@@ -434,7 +439,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const setup = join(layout.runs, `setup-${commit.slice(0, 12)}-${stamp()}`);
       const ready = launch(commit, setup, []);
       if (ready.status !== 0) throw new Error(`pinned.sh could not set ${commit.slice(0, 12)} up (exit ${ready.status}); see ${setup}`);
-      const selected=nodeToolchain(nodePin(layout.tree),options.env??process.env,options.nodeInstallations);
+      const selected=nodeToolchain(pin(layout.tree),options.env??process.env,options.nodeInstallations);
       const result=withCargoConfigurationSync([layout.tree,join(setup,'tmp')],selected.env,()=>{
       const list = spawnSync("sh", ["tooling/gate/all.sh", "--list"], { cwd: layout.tree, env:selected.env, encoding: "utf8" });
       if (list.status !== 0) throw new Error(`all.sh --list at ${commit.slice(0, 12)}: ${list.stderr.trim()}`);

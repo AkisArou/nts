@@ -237,7 +237,7 @@ class History {
 const fixtures=new WeakMap<TestContext,{disk:ReturnType<typeof observeFilesystem>;histories:History[];count:number}>();
 
 /** Git command answers backed by a private commit graph, shared only by this test's worktrees. */
-export function repository(t:TestContext):Repository&{commands:ReturnType<typeof observeFilesystem>['commands']}{
+export function repository(t:TestContext):Repository&Pick<ReturnType<typeof observeFilesystem>,'commands'|'absent'>{
   let fixture=fixtures.get(t);
   if(!fixture){
     fixture={disk:observeFilesystem(t),histories:[],count:0};
@@ -255,7 +255,7 @@ export function repository(t:TestContext):Repository&{commands:ReturnType<typeof
   const history=new History(dir);
   fixture.histories.push(history);
   const git=new Git(dir,{});
-  return {root,dir,origin,git,commands:fixture.disk.commands,layout:layout(join(root,'cache')),commit(files,subject){
+  return {root,dir,origin,git,commands:fixture.disk.commands,absent:fixture.disk.absent,layout:layout(join(root,'cache')),commit(files,subject){
     for(const [path,text] of Object.entries(files)){
       history.write(dir,path,text??undefined);
       git.run(['add','--',path]);

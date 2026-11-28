@@ -54,6 +54,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import type { ChildProcess } from "node:child_process";
 
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
@@ -114,9 +115,9 @@ export function readMeasurementProgress(run: string): MeasurementProgress | null
 }
 
 /** Whether the measurement that wrote `progress` is still running. */
-export function measuring(progress: MeasurementProgress): boolean {
+export function measuring(progress: MeasurementProgress, identify = processIdentity): boolean {
   if (!progress.live) return false;
-  const now = processIdentity(progress.writer.pid);
+  const now = identify(progress.writer.pid);
   return now !== null && now.boot === progress.writer.boot && now.start === progress.writer.start;
 }
 
@@ -182,6 +183,42 @@ export class MeasurementBound {
     return { version: 1, ...identity, bounds: this.#bounds, ...state, waiting: this.#waiting, disk: this.#disk, disk_stalled_s: this.#diskStalled };
   }
 }
+
+/** Ready is observed by the pipe, and the setup deadline belongs only to that pipe. */
+export async function scopeStatus(child:Pick<ChildProcess,"once"|"kill">,ready:Pick<Readable,"once"|"resume">,fx:{
+  now:()=>number;asked:number;
+  onReady:()=>void;
+  sample:()=>void;
+  expired:()=>boolean;
+  watch:(sample:()=>void)=>()=>void;
+}):Promise<number>{
+  let running=false;
+  let stop=()=>{};
+  try {
+    return await new Promise<number>((resolve,reject)=>{
+      ready.once("data",()=>{
+        running=true;
+        fx.onReady();
+        fx.sample();
+      });
+      ready.resume();
+      stop=fx.watch(()=>{
+        if(fx.expired())return;
+        if(running){fx.sample();return;}
+        if(fx.now()-fx.asked<MEASUREMENT_SETUP_HANG_MS)return;
+        stop();
+        child.kill("SIGKILL");
+        reject(new HostStateError("tooling-setup",`the run's command did not reach its slice within ${MEASUREMENT_SETUP_HANG_MS / 1000} s of asking the user manager for its scope`));
+      });
+      child.once("error",reject);
+      child.once("close",(code,signal)=>running?resolve(code??1)
+        :reject(new ToolingInstrumentError("tooling-setup",`systemd-run ended (${signal??`exit ${code}`}) before the run's command reached its slice`)));
+    });
+  } finally { stop(); }
+}
+
+export const measurementFailure=(stage:string,error:unknown):string=>
+  `full check measurement ${stage === "running" ? "scope" : `setup, ${stage}`}: ${String(error)}`;
 
 async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, command: string[]): Promise<number> {
   if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !command.length) {
@@ -261,7 +298,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (reason) expire(reason);
     if (expired || now - written >= RECEIPT_MS) { receipt(!expired); written = now; }
   };
-  let timer:NodeJS.Timeout|undefined,acquired=false;
+  let acquired=false;
   let status = 124;
   let cleanupFailed = false;
   // The setup stage reached, which a setup that ends without the run names.
@@ -304,32 +341,18 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
       `--unit=${unit}`, `--slice=${slice}`, "--property=TimeoutStopSec=5s",
       `--property=BindsTo=${owner}`, `--property=After=${owner}`,
       "--", "sh", "-c", `printf r >&${READY_FD}; exec ${READY_FD}>&-; exec "$@"`, "sh", ...command], { stdio });
-    status = await new Promise<number>((resolve, reject) => {
-      const ready = (child.stdio as readonly (Readable | Writable | null | undefined)[])[READY_FD] as Readable;
-      ready.once("data", () => {
+    const ready = (child.stdio as readonly (Readable | Writable | null | undefined)[])[READY_FD] as Readable;
+    status = await scopeStatus(child,ready,{
+      now:()=>host.now(),asked,expired:()=>expired,
+      onReady:()=>{
         bound = new MeasurementBound(bounds, host.now()); stage = "running";
+      },
+      sample:()=>{
         try { sample(); }
         catch (error) { expire(`full check run bound cannot observe its slice: ${String(error)}`); }
-      });
-      ready.resume();
-      timer = setInterval(() => {
-        if (expired) return;
-        if (!bound) {
-          if (host.now() - asked < MEASUREMENT_SETUP_HANG_MS) return;
-          clearInterval(timer); timer = undefined;
-          child.kill("SIGKILL");
-          reject(new HostStateError("tooling-setup", `the run's command did not reach its slice within ${MEASUREMENT_SETUP_HANG_MS / 1000} s of asking the user manager for its scope`));
-          return;
-        }
-        try { sample(); }
-        catch (error) { expire(`full check run bound cannot observe its slice: ${String(error)}`); }
-      }, SAMPLE_MS);
-      child.once("error", reject);
-      // Every descriptor has closed, the readiness byte's included.
-      child.once("close", (code, signal) => bound ? resolve(code ?? 1)
-        : reject(new ToolingInstrumentError("tooling-setup", `systemd-run ended (${signal ?? `exit ${code}`}) before the run's command reached its slice`)));
+      },
+      watch:tick=>{const timer=setInterval(tick,SAMPLE_MS);return ()=>clearInterval(timer);},
     });
-    clearInterval(timer); timer = undefined;
     if (!expired) sample();
     follow?.observe(group);
     // The candidate process owns resolution services. Give them time to
@@ -338,9 +361,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (status === 124) status = 1;
   } catch (error) {
     cleanupFailed = true;
-    if (!expired) hold(`full check measurement ${stage === "running" ? "scope" : `setup, ${stage}`}: ${String(error)}`);
+    if (!expired) hold(measurementFailure(stage,error));
   } finally {
-    clearInterval(timer);
     receipt(false);
     // Before the slice goes, failed or held runs included; a slice a bound
     // already stopped ends with what its samples last read.

@@ -111,6 +111,20 @@ function strings(values: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(values).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
+/** Standalone overrides are reported even when code owns a value of the same name. */
+export function standalonePolicy(launcher:NodeJS.ProcessEnv,owned:Record<string,string>,explicit?:NodeJS.ProcessEnv):EnvironmentReport['experiments']{
+  const overrides:EnvironmentReport['experiments']=[];
+  for(const name of launcherPolicyNames(launcher)){
+    if(INFRASTRUCTURE.has(name)){if(!(name in owned))owned[name]=launcher[name]!;continue;}
+    if(name===ENVIRONMENT_EXPERIMENT)continue;
+    if(!EXPERIMENTS.has(name)&&!/^CARGO_(?:PROFILE|TARGET)_/.test(name)&&explicit?.[name]!==launcher[name])
+      throw Error(`unknown standalone policy override: ${name}`);
+    overrides.push({name,value:launcher[name]!});
+    if(!(name in owned))owned[name]=launcher[name]!;
+  }
+  return overrides;
+}
+
 /** `owned` is supplied by the runner's code, never copied wholesale from a launcher. */
 export function gateEnvironment(
   launcher: NodeJS.ProcessEnv,
@@ -134,16 +148,7 @@ export function gateEnvironment(
   }
   const selected = options.experiment ?? (!prior && options.standalone ? launcher[ENVIRONMENT_EXPERIMENT] : undefined);
   if (selected && selected !== "today") throw new Error(`unknown environment experiment: ${selected}`);
-  const overrides: { name: string; value: string }[] = [];
-  if (!prior && options.standalone) {
-    for (const name of launcherPolicyNames(launcher)) {
-      if (INFRASTRUCTURE.has(name)) { if (!(name in owned)) owned[name] = launcher[name]!; continue; }
-      if (name === ENVIRONMENT_EXPERIMENT) continue;
-      if (!EXPERIMENTS.has(name) && !/^CARGO_(?:PROFILE|TARGET)_/.test(name) && options.owned?.[name]!==launcher[name]) throw new Error(`unknown standalone policy override: ${name}`);
-      overrides.push({ name, value: launcher[name]! });
-      if (!(name in owned)) owned[name] = launcher[name]!;
-    }
-  }
+  const overrides=!prior&&options.standalone?standalonePolicy(launcher,owned,options.owned):[];
   const legacy = selected === "today" || prior?.report.experiments.some(e => e.name === ENVIRONMENT_EXPERIMENT && e.value === "today");
   const host = hostEnvironment(launcher);
   const toolingRoot=realpathSync(options.oracleRoot??resolve(dirname(fileURLToPath(import.meta.url)),"../.."));

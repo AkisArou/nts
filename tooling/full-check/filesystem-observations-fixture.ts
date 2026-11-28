@@ -17,6 +17,7 @@ export function observeFilesystem(t:TestContext){
   const entries=new Map<string,Entry>(),descriptors=new Map<number,string>();
   const cursor=new Map<number,number>();
   const commands=new Map<string,ObservedCommand>();
+  const absent=new Set<string>();
   const locks=new Map<number,'shared'|'exclusive'>();
   let nextInode=1,nextFd=10,nextTemporary=0;
   const fresh=(kind:Entry['kind'],mode:number):Entry=>({kind,mode,inode:nextInode++,mtimeMs:FIXTURE_MTIME,bytes:Buffer.alloc(0)});
@@ -30,7 +31,7 @@ export function observeFilesystem(t:TestContext){
     }
     assert.ok(typeof path==='string'||Buffer.isBuffer(path),'a live source asset cannot be opened by the filesystem fixture');
     const name=resolve(path.toString());
-    assert.ok(name==='/'||name===ROOT||below(name,ROOT),'no filesystem observation owns '+name);
+    assert.ok(name==='/'||name===ROOT||below(name,ROOT)||absent.has(name),'no filesystem observation owns '+name);
     return name;
   };
   const has=(path:Path)=>entries.has(pathOf(path));
@@ -50,7 +51,8 @@ export function observeFilesystem(t:TestContext){
     if(!entry&&options?.throwIfNoEntry===false)return undefined;
     const row=get(name),inode=options?.bigint?BigInt(row.inode):row.inode,dev=options?.bigint?1n:1;
     return {
-      dev,ino:inode,uid:process.getuid?.(),mode:row.mode,size:row.bytes.length,mtimeMs:row.mtimeMs,ctimeMs:row.mtimeMs,
+      dev,ino:inode,uid:process.getuid?.(),mode:row.mode,size:row.bytes.length,blocks:Math.ceil(row.bytes.length/512),nlink:1,
+      mtimeMs:row.mtimeMs,ctimeMs:row.mtimeMs,
       isFile:()=>row.kind==='file',isDirectory:()=>row.kind==='directory',isSymbolicLink:()=>row.kind==='symlink',
     };
   };
@@ -146,5 +148,5 @@ export function observeFilesystem(t:TestContext){
     if(!occupied)locks.set(lockFd,mode);
     return {status:occupied?75:0,signal:null,stdout:'',stderr:''};
   }});
-  return {root:ROOT,commands};
+  return {root:ROOT,commands,absent};
 }

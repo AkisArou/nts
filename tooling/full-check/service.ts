@@ -1932,14 +1932,14 @@ export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>):
  * The measurement running now: the newest progress receipt, among the run
  * folders of the commit the controller is measuring, whose writer still runs.
  */
-export function liveMeasurement(runs: string, commit: string | undefined): { run: string; progress: MeasurementProgress } | null {
+export function liveMeasurement(runs: string, commit: string | undefined, active = measuring): { run: string; progress: MeasurementProgress } | null {
   if (!commit) return null;
   let names: string[];
   try { names = readdirSync(runs); } catch { return null; }
   let found: { run: string; progress: MeasurementProgress } | null = null;
   for (const name of names.filter(name => name.includes(`-${commit.slice(0, 12)}-`))) {
     const run = join(runs, name), progress = readMeasurementProgress(run);
-    if (progress && measuring(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
+    if (progress && active(progress) && (!found || progress.updated_at > found.progress.updated_at)) found = { run, progress };
   }
   return found;
 }

@@ -13,7 +13,7 @@ import {censusReport} from "./census-log-fixture.ts";
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
+import {chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";

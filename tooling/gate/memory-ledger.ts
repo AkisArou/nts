@@ -200,16 +200,18 @@ export function rankForOom(priority: Priority, report: (line: string) => void = 
  * that it says why, and the work runs at the score it has, which the OOM
  * killer reaches sooner, never later.
  */
-export function placeForOom(priority: Priority, report: (line: string) => void = () => {}): void {
-  adjustOom(priority, "place", report);
+export function placeForOom(priority: Priority, report: (line: string) => void = () => {},score?:{read:()=>string;write:(score:string)=>void}): void {
+  adjustOom(priority, "place", report,score);
 }
 
 /** The one owner of this process's OOM score: `raise` only ever raises it; `place` sets it exactly. */
-function adjustOom(priority: Priority, how: "raise" | "place", report: (line: string) => void): void {
+function adjustOom(priority: Priority, how: "raise" | "place", report: (line: string) => void,score?:{read:()=>string;write:(score:string)=>void}): void {
   const path = "/proc/self/oom_score_adj", wanted = OOM_SCORE[priority];
   try {
-    const now = Number(readFileSync(path, "utf8"));
-    if (how === "raise" ? now < wanted : now !== wanted) writeFileSync(path, String(wanted));
+    const now = Number(score?score.read():readFileSync(path, "utf8"));
+    if (how === "raise" ? now < wanted : now !== wanted) {
+      if(score)score.write(String(wanted));else writeFileSync(path, String(wanted));
+    }
   } catch (error) {
     report(`memory: cannot ${how === "raise" ? "raise this process's OOM score to" : "place this process's OOM score at"} its ${priority} priority's ${wanted}: ${(error as Error).message}`);
   }
@@ -849,7 +851,7 @@ function outrankedIn(dir: string, self: LedgerEntry): boolean {
 
 /** A live waiting request a job of `priority` yields to: one of higher priority that could fit were every admitted job to end. */
 function outranks(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>, priority: Priority): boolean {
-  return rank(reservationOrder(entry, admitted).priority) < rank(priority) && entry.fits !== false && alive(entry.waiter) && alive(entry.owner);
+  return rank(reservationOrder(entry, admitted).priority) < rank(priority) && entry.fits !== false;
 }
 
 /** What a group of work waits for in the ledger: a request of its own, with what is queued ahead of it, or one it yields to. */
@@ -878,11 +880,31 @@ export type LedgerWait = { kind: "memory" | "priority"; id: string; what: string
  */
 export function ledgerWait(dir: string, group: string, priority: Priority, env: NodeJS.ProcessEnv = process.env): LedgerWait | null {
   const admitted = liveReservations(dir);
-  const waiting = readEntries(dir, "waiting").filter(entry => alive(entry.waiter) && alive(entry.owner))
-    .map(entry => ({ entry, order: reservationOrder(entry, admitted) }))
-    .sort((a, b) => queueOrder({ priority: a.order.priority, seq: a.entry.seq, order: a.order.order }, { priority: b.order.priority, seq: b.entry.seq, order: b.order.order }));
+  const waiting = readEntries(dir, "waiting").filter(entry => alive(entry.waiter) && alive(entry.owner));
   const inGroup = (entry: LedgerEntry) => (entry.measure.cgroup !== null && within(entry.measure.cgroup.path, group))
     || [entry.waiter.pid, entry.owner.pid].some(pid => { const own = cgroupOf(pid); return own !== null && within(own, group); });
+  return observedLedgerWait(admitted,waiting,priority,inGroup,(queued,yields)=>{
+    // Were the group's reservations and requests to end, would the decision of
+    // any request it yields to admit it? Then that request waits on the group.
+    const host = hostObservations(env), { availableBytes } = host.memory();
+    let table: Table | undefined;
+    const read = () => table ??= processTable();
+    const accounts = accountsOf(admitted, (entry, exclude) => measuredParts(entry, read, exclude, host, false), read, host);
+    const freed = [...admitted.values()].filter(inGroup).reduce((sum, entry) => sum + accounts.get(entry.id)!.used, 0);
+    const others = new Map([...admitted].filter(([, entry]) => !inGroup(entry)));
+    return yields.some(self=>admissionPlan({ admitted: others, waiting: queued.filter(entry => entry.id !== self.id), self: { ...self },
+      accounts, availableBytes: availableBytes + freed, liveUse: entry => usedOf(measuredParts(entry, read, NONE, host, false)) }).memoryFits);
+  });
+}
+
+/** Receipts of live waiters and admitted jobs, with the admission counterfactual. */
+export function observedLedgerWait(
+  admitted:ReadonlyMap<string,LedgerEntry>,requests:readonly LedgerEntry[],priority:Priority,inGroup:(entry:LedgerEntry)=>boolean,
+  withoutGroup:(queued:readonly LedgerEntry[],yielding:readonly LedgerEntry[])=>boolean,
+):LedgerWait|null{
+  const waiting = requests
+    .map(entry => ({ entry, order: reservationOrder(entry, admitted) }))
+    .sort((a, b) => queueOrder({ priority: a.order.priority, seq: a.entry.seq, order: a.order.order }, { priority: b.order.priority, seq: b.entry.seq, order: b.order.order }));
   const ours = (entry: LedgerEntry) => inGroup(entry) || (entry.grows !== null && admitted.has(entry.grows) && inGroup(admitted.get(entry.grows)!));
   const at = waiting.findIndex(({ entry }) => ours(entry) && entry.fits !== false);
   if (at >= 0) {
@@ -892,18 +914,8 @@ export function ledgerWait(dir: string, group: string, priority: Priority, env: 
   }
   const yields = waiting.filter(({ entry }) => !ours(entry) && outranks(entry, admitted, priority));
   if (!yields.length) return null;
-  // Were the group's reservations and requests to end, would the decision of
-  // any request it yields to admit it? Then that request waits on the group.
-  const host = hostObservations(env), { availableBytes } = host.memory();
-  let table: Table | undefined;
-  const read = () => table ??= processTable();
-  const accounts = accountsOf(admitted, (entry, exclude) => measuredParts(entry, read, exclude, host, false), read, host);
-  const freed = [...admitted.values()].filter(inGroup).reduce((sum, entry) => sum + accounts.get(entry.id)!.used, 0);
-  const others = new Map([...admitted].filter(([, entry]) => !inGroup(entry)));
   const queued = waiting.map(({ entry }) => entry).filter(entry => !ours(entry));
-  const admits = (self: LedgerEntry) => admissionPlan({ admitted: others, waiting: queued.filter(entry => entry.id !== self.id), self: { ...self },
-    accounts, availableBytes: availableBytes + freed, liveUse: entry => usedOf(measuredParts(entry, read, NONE, host, false)) }).memoryFits;
-  if (yields.some(({ entry }) => admits(entry))) return null;
+  if (withoutGroup(queued,yields.map(({entry})=>entry))) return null;
   const { entry, order } = yields[0]!;
   return { kind: "priority", id: entry.id, what: entry.what, priority: order.priority, since: entry.since, behind: null };
 }

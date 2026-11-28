@@ -367,6 +367,8 @@ export type LiveAdmissionOptions = {
   signal?: AbortSignal;
   report?: (line: string) => void;
   everyMs?: number;
+  /** Await the next observation during an admission replay. */
+  wait?: () => Promise<void>;
   /** The decision's observation; production reads the machine through `host`. */
   observe?: () => AdmissionObservation;
   /** This process, as its waiter names it, and whether a waiter's process still runs (memory-ledger.ts's processIdentity). */
@@ -398,7 +400,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const { pid, boot, start } = options.self;
   const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
   const observe = options.observe ?? (() => liveObservation(host, dir));
-  const every = options.everyMs ?? ADMISSION_POLL_MS;
+  const wait = options.wait ?? (()=>pause(options.everyMs ?? ADMISSION_POLL_MS,undefined,{signal:options.signal}));
   const from = host.now();
   let file: string | undefined, reportedAt: number | undefined, prepared = false;
   try {
@@ -411,7 +413,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         if (!(error instanceof HostObservationError)) throw error;
         // A missing observation is named; the job waits for it rather than starting blind.
         if (reportedAt === undefined) { reportedAt = host.now(); report(`memory: ${what} waits: admission cannot read the machine: ${error.message}`); }
-        await pause(every, undefined, { signal: options.signal });
+        await wait();
         continue;
       }
       if (!prepared && options.prepare) { options.prepare(observation); prepared = true; }
@@ -432,7 +434,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         report(`memory: ${what} ${reportedAt === undefined ? "waits" : `still waits after ${Math.round((now - from) / 1000)} s`} (${rank}): ${decision.reason}`);
         reportedAt = now;
       }
-      await pause(every, undefined, { signal: options.signal });
+      await wait();
     }
   } catch (error) {
     // Withdrawn: the caller's own reason, not the timer's.
