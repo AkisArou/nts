@@ -21,7 +21,7 @@ import { launcherEnvironment } from "../landing/run.ts";
 import { appliedIn, countsText } from "../records/delta.ts";
 import type { Git } from "./git.ts";
 import type { Part } from "./state.ts";
-import type {HostObservations} from "../gate/host-observations.ts";
+import {hostObservations,type HostObservations} from "../gate/host-observations.ts";
 
 /**
  * The run's compiler as a pin (tooling/conformance/pin.ts): a recorded pin of
@@ -29,12 +29,12 @@ import type {HostObservations} from "../gate/host-observations.ts";
  * its provenance. Under the pin builder's lock, so a pin.ts build of the same
  * commit and this never write one directory at once.
  */
-export function runPin(pins: string, commit: string, subject: string, binary: string, run: string, host?:Pick<HostObservations,"wallNow"|"now">): string {
+export function runPin(pins: string, commit: string, subject: string, binary: string, run: string, host:Pick<HostObservations,"wallNow"|"now">=hostObservations()): string {
   const dir = join(pins, keyOf(commit, null)), pinned = join(dir, "nts");
   mkdirSync(pins, { recursive: true });
   return withBuildLock(
     () => isRecordedBinary(pinned, commit) ? pinned : publishPin(binary, dir, {
-      sha: commit, subject, clean: true, applied: null, built_at: new Date(host?.wallNow()??Date.now()).toISOString(), built_by: "full-check", run,
+      sha: commit, subject, clean: true, applied: null, built_at: new Date(host.wallNow()).toISOString(), built_by: "full-check", run,
     }),
     { lock: join(pins, "build.lock"), host },
   );
