@@ -85,7 +85,9 @@ export function observePinnedPrograms(){
       try{
         const checkingDiagnostics=diagnostics(checking).flat();
         const {target,module,moduleResolution}=parsed.options;
-        const options={target,module,moduleResolution,sourceMap:parsed.options.sourceMap,useDefineForClassFields:parsed.options.useDefineForClassFields};
+        const {sourceMap,useDefineForClassFields}=parsed.options;
+        const options={target,module,moduleResolution,...(sourceMap===undefined?{}:{sourceMap}),
+          ...(useDefineForClassFields===undefined?{}:{useDefineForClassFields})};
         if(sample.expectedDiagnostic!==undefined){
           const codes=checkingDiagnostics.map(diagnostic=>diagnostic.code);
           assert.ok(codes.includes(sample.expectedDiagnostic),name+' did not report its expected diagnostic');

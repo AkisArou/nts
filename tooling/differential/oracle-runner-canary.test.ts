@@ -397,5 +397,11 @@ test('the owned oracle runner prepares, accounts for and hands off a real depend
   await checkCommonJsSyntax(t);
   await checkApplicationEvents(t);
   await checkDynamicImportErrors(t);
-  assert.deepEqual(observePinnedPrograms(),programObservations,'oracle Program observations changed. Regenerate with oracle-program-observations.ts --record.');
+  const current=observePinnedPrograms(),regenerate=' Regenerate with oracle-program-observations.ts --record.';
+  assert.equal(current.version,programObservations.version,'oracle Program observation schema changed.'+regenerate);
+  assert.equal(current.typescript,programObservations.typescript,'oracle Program TypeScript pin changed.'+regenerate);
+  assert.deepEqual(current.defaults,programObservations.defaults,'oracle Program option defaults changed.'+regenerate);
+  assert.deepEqual(Object.keys(current.samples),Object.keys(programObservations.samples),'oracle Program sample population changed.'+regenerate);
+  for(const [name,observation] of Object.entries(programObservations.samples))
+    assert.deepEqual(current.samples[name],observation,'oracle Program observation changed for '+name+'.'+regenerate);
 });
