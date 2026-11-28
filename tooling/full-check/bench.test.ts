@@ -10,7 +10,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -22,8 +22,11 @@ import { candidateEnvironmentFixture } from "./run-environment-fixture.ts";
 import {hostEnvironment} from '../gate/host-environment.ts';
 import { readLedger } from "../gate/memory-ledger.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
+import { hostObservations } from "../gate/host-observations.ts";
 import { ownMemory } from "../gate/test-memory.ts";
+import { closeRunTemporary } from "../gate/run-temporary-lifetime.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
+import { treeProcessFixture } from "../landing/tree-users-fixture.ts";
 import { COLUMNS, COMPARATORS, POLICY, renderFull, sealRun, type Cell } from "../bench/run-record.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
@@ -299,7 +302,7 @@ test("a record is published on main as a results-only commit there; once main ha
   assert.deepEqual(stray, { kind: "failed", why: "the results commit also changes stray.txt" });
 });
 
-test("main's own run-record.ts publishes in the gate's canonical environment, with main's Node, in a temporary folder of its own", t => {
+test("main's own run-record.ts publishes in the gate's canonical environment, with main's Node, in a temporary folder of its own", async t => {
   const repo = repository(t), tree = join(repo.root, "tree"), run = join(repo.root, "run");
   mkdirSync(join(tree, "tooling/bench"), { recursive: true });
   mkdirSync(run);
@@ -309,11 +312,48 @@ test("main's own run-record.ts publishes in the gate's canonical environment, wi
 console.log(JSON.stringify({ canonical: !!process.env.NTS_GATE_ENV_CONTEXT, tmp: process.env.TMPDIR, there: existsSync(process.env.TMPDIR ?? ""), argv: process.argv.slice(2) }));
 console.log(process.argv[3] + "/results/benchmarks/runs/x.json");
 `);
-  const record = join(run, "x.json"), log = join(run, "publish-1.log");
-  const result = publishRecord(tree, record, log, { env: { ...hostEnvironment(process.env), HOME: repo.root } });
-  assert.equal(result.status, 0, result.output);
-  assert.deepEqual(JSON.parse(result.output.split("\n")[0]!), { canonical: true, tmp: join(run, "publish", "tmp"), there: true, argv: ["publish", tree, record, "commit"] });
-  assert.equal(readFileSync(log, "utf8"), result.output, "its output is its log");
-  assert.equal(existsSync(join(run, "publish", "tmp")), false, "its temporary folder goes after it");
-  assert.deepEqual(publishRecord(join(repo.root, "nowhere"), record, log), { status: 2, output: "no tooling/bench/run-record.ts at main" });
+  const record = join(run, "x.json"), env = { ...hostEnvironment(process.env), HOME: repo.root };
+  const foreign = treeProcessFixture(t), unreadable = join(foreign.task, "cwd");
+  // A malformed proc link supplies a deterministic readlink failure (EINVAL).
+  rmSync(unreadable);
+  writeFileSync(unreadable, "unreadable process cwd");
+  const foreignObservations = ownMemory(join(run, "foreign-observations"), { processUsers: { kind: "proc", root: foreign.proc } });
+
+  await t.test("an unreadable process outside the owned view leaves publication and cleanup green", () => {
+    const log = join(run, "publish.log"), temporary = join(run, "publish", "tmp");
+    const result = publishRecord(tree, record, log, {
+      env: { ...env, ...foreignObservations },
+      owned: ownMemory(join(run, "observations")),
+    });
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(JSON.parse(result.output.split("\n")[0]!), { canonical: true, tmp: temporary, there: true, argv: ["publish", tree, record, "commit"] });
+    assert.equal(readFileSync(log, "utf8"), result.output, "its output is its log");
+    assert.equal(existsSync(temporary), false, "its temporary folder goes after it");
+    assert.deepEqual(publishRecord(join(repo.root, "nowhere"), record, log), { status: 2, output: "no tooling/bench/run-record.ts at main" });
+  });
+
+  const reader = treeProcessFixture(t), readerPath = join(reader.task, "fd/3");
+  for (const { name, proc, release, reason } of [
+    { name: "owned reader", proc: reader.proc, release: readerPath, reason: /process 42 owns fd\/3/ },
+    { name: "owned unreadable process", proc: foreign.proc, release: unreadable, reason: /live unreadable tool process 42.*EINVAL/ },
+  ]) await t.test(name + " keeps the run temporary", () => {
+    const folder = join(run, name), publish = join(folder, "publish"), temporary = join(publish, "tmp");
+    const owned = ownMemory(join(folder, "observations"), { processUsers: { kind: "proc", root: proc } });
+    if (release === readerPath) symlinkSync(temporary, readerPath);
+    try {
+      const result = publishRecord(tree, record, join(folder, "publish.log"), { env, owned });
+      assert.equal(result.status, 2, result.output);
+      assert.match(result.output, reason);
+      assert.equal(existsSync(temporary), true);
+    } finally {
+      rmSync(release);
+      const receipt = existsSync(publish) && readdirSync(publish).find(name => /^temporary-owner-[a-f0-9-]+\.json$/.test(name));
+      if (receipt) {
+        const token = receipt.slice("temporary-owner-".length, -".json".length);
+        closeRunTemporary(join(publish, receipt), token, repo.root, true, hostObservations(owned));
+        const stopped = spawnSync("systemctl", ["--user", "stop", `nts-tmp${token.replaceAll("-", "")}.service`], { env: fixtureEnvironment(t), encoding: "utf8" });
+        assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+      }
+    }
+  });
 });

@@ -27,6 +27,7 @@ import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } 
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nodePin } from "../bootstrap/node.ts";
+import type { HOST_OBSERVATION_ENVIRONMENT } from "../gate/host-observations.ts";
 import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommand } from "../landing/candidate-environment.ts";
 import { launcherEnvironment } from "../landing/run.ts";
@@ -168,7 +169,11 @@ export type Publisher = (tree: string, record: string, log: string) => { status:
  * two on main. Its output goes to `log`, whose folder also holds its run's
  * temporary folder while it runs.
  */
-export function publishRecord(tree: string, record: string, log: string, options: { nodeInstallations?: string; env?: NodeJS.ProcessEnv } = {}): { status: number; output: string } {
+export function publishRecord(tree: string, record: string, log: string, options: {
+  nodeInstallations?: string;
+  env?: NodeJS.ProcessEnv;
+  owned?: Readonly<Record<(typeof HOST_OBSERVATION_ENVIRONMENT)[number], string>>;
+} = {}): { status: number; output: string } {
   const script = join(tree, "tooling/bench/run-record.ts");
   if (!existsSync(script)) return { status: 2, output: "no tooling/bench/run-record.ts at main" };
   const selected = nodeToolchain(nodePin(tree), launcherEnvironment(options.env ?? process.env), options.nodeInstallations);
@@ -176,7 +181,7 @@ export function publishRecord(tree: string, record: string, log: string, options
   let r: ReturnType<typeof candidateCommand>;
   try {
     r = candidateCommand(selected.node, {
-      tree, run: join(dirname(log), "publish"), owned: {}, command: [selected.node, script, "publish", tree, record, "commit"], discardTemporary: true,
+      tree, run: join(dirname(log), "publish"), owned: options.owned ?? {}, command: [selected.node, script, "publish", tree, record, "commit"], discardTemporary: true,
     }, selected.env, { output: out });
   } finally { closeSync(out); }
   const output = readFileSync(log, "utf8");
