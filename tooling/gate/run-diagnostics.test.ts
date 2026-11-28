@@ -71,7 +71,7 @@ test('an explicitly live native delay meter reports readiness and closes without
   meter.reset();assert.deepEqual(meter.read(),{count:0,maxMs:null,p99Ms:null});
 });
 
-test('explicit live PSI retains machine and own cgroup identities without a substitute reading',t=>{
+test('explicit live PSI reads its own cgroup from the kernel and retains it beside the owned machine reading',t=>{
   const env=ownMemory(testScratch(t,'pressure-live'),{pressure:{kind:'live'}}),host=hostObservations(env);
   const machine=host.machinePressure(),group=host.ownCgroup(),own=host.cgroupPressure(group);
   assert.notEqual(machine.identity,own.identity);assert.ok(own.identity.includes(group));

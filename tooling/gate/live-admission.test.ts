@@ -11,15 +11,15 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, readLine, recordRunPeak, START_FLOOR_BYTES, PRESSURE_FULL_MAX,
-  TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, type AdmissionObservation, type Waiter,
+  admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, liveObservation, readLine, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler,
+  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, type AdmissionObservation, type Waiter,
 } from "./live-admission.ts";
 import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservations } from "./host-observations.ts";
 import { alive, processIdentity, reserve } from "./memory-ledger.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { hostObservations } from "./host-observations.ts";
+import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
@@ -148,7 +148,7 @@ test("a withdrawn waiter leaves the line", async t => {
 test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
   const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, TRIAL_LOG_DIR);
   mkdirSync(log, { recursive: true });
-  const peak = (bytes: number, rank = "landing") => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", peak_bytes: bytes, at: "x" });
+  const peak = (bytes: number, rank = "landing") => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", basis: RUN_PEAK_BASIS, peak_bytes: bytes, at: "x" });
   writeFileSync(join(log, "2026-11-20.jsonl"), [peak(5 * GiB), peak(6 * GiB)].join("\n") + "\n");
   writeFileSync(join(log, "2026-11-26.jsonl"), JSON.stringify({ version: 1, kind: "start", id: "a" }) + "\n");
   writeFileSync(join(log, "2026-11-27.jsonl"), peak(9 * GiB, "agent") + "\n");
@@ -159,11 +159,101 @@ test("the landing headroom reads the newest twenty landing peaks however many da
 
 test("the landing's run peaks in the trial log size its headroom; other ranks' do not", t => {
   const dir = testScratch(t, "live-admission-peaks");
-  recordRunPeak(dir, "landing", "landing run", 9 * GiB, () => {});
-  recordRunPeak(dir, "agent", "agent run", 20 * GiB, () => {});
-  recordRunPeak(dir, "landing", "landing run", 7 * GiB, () => {});
-  assert.deepEqual(landingPeaks(dir), [9 * GiB, 7 * GiB]);
+  recordRunPeak(dir, "landing", "landing run", 9 * GiB, 11 * GiB, () => {});
+  recordRunPeak(dir, "agent", "agent run", 20 * GiB, null, () => {});
+  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {});
+  assert.deepEqual(landingPeaks(dir), [9 * GiB, 7 * GiB], "the basis's peaks, never the cache-inclusive memory.peak beside them");
   assert.equal(landingP90(landingPeaks(dir)), 9 * GiB);
+});
+
+test("a landing peak on any other basis is excluded by its basis: the trial's first, cache-inclusive memory.peak record never sizes the headroom", t => {
+  const dir = testScratch(t, "live-admission-basis"), log = join(dir, TRIAL_LOG_DIR);
+  mkdirSync(log, { recursive: true });
+  // As the trial's first landing wrote it (2026-11-28, 13:22:54Z): memory.peak, no basis.
+  const first = { version: 1, kind: "run-peak", rank: "landing", what: "gate run first", peak_bytes: 17_453_801_472, at: "2026-11-28T13:22:54.000Z" };
+  writeFileSync(join(log, "2026-11-28.jsonl"), [JSON.stringify(first), JSON.stringify({ ...first, basis: "memory.peak" })].join("\n") + "\n");
+  assert.deepEqual(landingPeaks(dir), [], "no peak on the basis yet");
+  assert.equal(landingP90(landingPeaks(dir)), 0);
+  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {});
+  assert.deepEqual(landingPeaks(dir), [7 * GiB]);
+  const records = readFileSync(join(log, readdirSync(log).sort().at(-1)!), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(records.filter(r => r.basis === RUN_PEAK_BASIS).map(r => [r.peak_bytes, r.cgroup_peak_bytes]), [[7 * GiB, 17 * GiB]]);
+});
+
+// memory.stat as the kernel writes it (a landing slice's, 2026-11-28), with its cache.
+const STAT = (anon: number, kernel: number, shmem: number, file = 5 * GiB) =>
+  `anon ${anon}\nfile ${file}\nkernel ${kernel}\nkernel_stack 1048576\npagetables 2097152\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem ${shmem}\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\n` +
+  `active_anon ${anon}\ninactive_anon 0\nactive_file ${file}\ninactive_file 0\nslab_reclaimable 1048576\nslab_unreclaimable 1048576\nslab 2097152\n`;
+
+test("the p90's basis is memory.stat's anon, kernel and shmem: page cache is left out, and a missing field is named", () => {
+  assert.equal(parseUnreclaimed(STAT(6 * GiB, GiB / 2, GiB / 4)), 6.75 * GiB);
+  assert.equal(parseUnreclaimed(STAT(6 * GiB, GiB / 2, GiB / 4, 20 * GiB)), 6.75 * GiB, "however much cache it holds");
+  assert.throws(() => parseUnreclaimed("anon 1\nfile 2\n"), /memory\.stat has no kernel/);
+});
+
+// A host whose landing slice holds a process and `stat`, whose cgroups' memory
+// pressure is `full`, and whose machine's is `machineFull`.
+function landingHost(state: { stat: string; full: number; machineFull: number; fail?: boolean }) {
+  const own = "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope";
+  const reading = (full: number, total: number) => ({ identity: "x", resources: { memory: { some: { avg10: full * 2, totalUsec: total * 2 }, full: { avg10: full, totalUsec: total } } } });
+  const host = {
+    ownCgroup: () => own,
+    memory: () => ({ availableBytes: 20 * GiB, totalBytes: 32 * GiB }),
+    machinePressure: () => reading(state.machineFull, 9),
+    cgroupPressure: () => { if (state.fail) throw new Error("gone"); return reading(state.full, 1000 * state.full); },
+    cgroupText: (_group: string, file: string) => { if (state.fail || file !== "memory.stat") throw new Error("gone"); return state.stat; },
+    cgroupChildren: () => [rankGroup({ ownCgroup: () => own }, "landing")],
+    cgroupPopulation: () => ({ pids: [1], unnamed: 0 }),
+    cgroupCharge: () => { throw new Error("the charge is not the p90's basis"); },
+  } as unknown as HostObservations;
+  return host;
+}
+
+test("a running landing's holding is subtracted on the p90's own basis", t => {
+  const dir = testScratch(t, "live-admission-held-basis");
+  recordRunPeak(dir, "landing", "landing run", 10 * GiB, 18 * GiB, () => {});
+  const observation = liveObservation(landingHost({ stat: STAT(3 * GiB, GiB / 2, GiB / 2, 8 * GiB), full: 0, machineFull: 0 }), dir);
+  assert.equal(observation.landingChargeBytes, 4 * GiB, "anon + kernel + shmem, not memory.current");
+  assert.equal(landingHeadroom(observation, []), 6 * GiB);
+});
+
+test("a landing run samples its rank slice's most held and most stalled, and writes landing-pressure at its start and end; another rank's samples its own group and writes none", t => {
+  const dir = testScratch(t, "live-admission-sampler");
+  const state = { stat: STAT(2 * GiB, GiB / 2, 0), full: 0.5, machineFull: 1.5, fail: false };
+  const host = landingHost(state);
+  const landing = new RunPeakSampler(host, "landing", "/the/run.slice");
+  assert.equal(landing.group, rankGroup(host, "landing"), "the slice the headroom subtracts");
+  assert.equal(landing.peakBytes(), null, "nothing before a reading");
+  landing.sample(); landing.pressure(dir, "run-1", "start", () => {});
+  state.stat = STAT(5 * GiB, GiB, 0); state.full = 7; landing.sample();
+  state.stat = STAT(3 * GiB, GiB, 0); state.full = 2; landing.sample();
+  state.fail = true; landing.sample();
+  assert.equal(landing.peakBytes(), 6 * GiB, "the most it held; a failed reading keeps the last");
+  state.fail = false; landing.pressure(dir, "run-1", "end", () => {});
+  const records = readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+    .filter(r => r.kind === "landing-pressure");
+  assert.deepEqual(records.map(r => [r.id, r.phase, r.cgroup, r.slice.full_avg10, r.slice.full_total_usec, r.machine.full_avg10, r.slice_full_avg10_max]),
+    [["run-1", "start", landing.group, 0.5, 500, 1.5, undefined], ["run-1", "end", landing.group, 2, 2000, 1.5, 7]]);
+  const agent = new RunPeakSampler(host, "agent", "/the/run.slice");
+  assert.equal(agent.group, "/the/run.slice");
+  agent.sample(); agent.pressure(dir, "run-2", "start", () => {});
+  assert.equal(agent.peakBytes(), 3 * GiB + GiB);
+  assert.equal(readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n")).filter(line => line.includes("run-2")).length, 0);
+});
+
+test("a fixture's live pressure reads its own cgroups from the kernel and the machine only from its owned reading", t => {
+  const root = testScratch(t, "live-admission-owned-psi");
+  const owned = { identity: "owned-machine", resources: Object.fromEntries((["cpu", "memory", "io"] as const).map(name => [name, { some: { avg10: 42, totalUsec: 7 }, full: { avg10: 42, totalUsec: 7 } }])) } as never;
+  const host = hostObservations(ownMemory(join(root, "memory"), { pressure: { kind: "live", machine: owned } }));
+  assert.equal(host.machinePressure().identity, "owned-machine");
+  assert.equal(liveObservation(host, join(root, "ledger")).memoryFullAvg10, 42, "admission reads the owned machine, whatever the host's PSI");
+  const group = host.ownCgroup();
+  assert.match(host.cgroupPressure(group).identity, /^\/sys\/fs\/cgroup\//, "its own cgroup is the kernel's");
+  const defaulted = hostObservations(ownMemory(join(root, "defaulted"), { pressure: { kind: "live" } }));
+  assert.equal(defaulted.machinePressure().resources.memory.full.avg10, 0, "a live fixture that names no machine reading is given an empty owned one");
+  const capability = join(root, "bare.json");
+  writeFileSync(capability, JSON.stringify({ ...JSON.parse(readFileSync(ownMemory(join(root, "bare")).NTS_HOST_OBSERVATIONS, "utf8")), pressure: { kind: "live" } }));
+  assert.throws(() => hostObservations({ NTS_HOST_OBSERVATIONS: capability }), /pressure\.machine/, "no capability reaches the host's PSI");
 });
 
 test("in the trial the machine's ledger admits at once and records that it would have held the job", async t => {

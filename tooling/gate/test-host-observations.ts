@@ -12,7 +12,7 @@ export type OwnMemory = Record<(typeof HOST_OBSERVATION_ENVIRONMENT)[number],str
  * it: whole, never half written.
  */
 export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = Math.max(availableKiB, 64_000_000), disk, allocated, resident, clock, cpu, selfCpu, scopePeak, pressure, loopDelay, wallClock, processUsers, unitUsers, memberScopes }:
-  {availableKiB?:number;totalKiB?:number;disk?:HostObservationFixture['disk'];allocated?:HostObservationFixture['allocated'];resident?:HostObservationFixture['resident'];clock?:HostObservationFixture['clock'];cpu?:HostObservationFixture['cpu'];selfCpu?:HostObservationFixture['selfCpu'];scopePeak?:HostObservationFixture['scopePeak'];pressure?:HostObservationFixture['pressure'];loopDelay?:HostObservationFixture['loopDelay'];wallClock?:HostObservationFixture['wallClock'];processUsers?:HostObservationFixture['processUsers'];unitUsers?:HostObservationFixture['unitUsers'];memberScopes?:string[]} = {}): OwnMemory {
+  {availableKiB?:number;totalKiB?:number;disk?:HostObservationFixture['disk'];allocated?:HostObservationFixture['allocated'];resident?:HostObservationFixture['resident'];clock?:HostObservationFixture['clock'];cpu?:HostObservationFixture['cpu'];selfCpu?:HostObservationFixture['selfCpu'];scopePeak?:HostObservationFixture['scopePeak'];pressure?:HostObservationFixture['pressure']|{kind:'live'};loopDelay?:HostObservationFixture['loopDelay'];wallClock?:HostObservationFixture['wallClock'];processUsers?:HostObservationFixture['processUsers'];unitUsers?:HostObservationFixture['unitUsers'];memberScopes?:string[]} = {}): OwnMemory {
   mkdirSync(dir, { recursive: true });
   const meminfo = join(dir, "meminfo"), vmstat = join(dir, "vmstat");
   writeFileSync(`${meminfo}.next`, `MemTotal:       ${totalKiB} kB\nMemFree:        ${availableKiB} kB\nMemAvailable:   ${availableKiB} kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n`);
@@ -32,7 +32,8 @@ export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = M
     cpu:cpu??previous?.cpu??{kind:'fixed',default:{usageUsec:0,userUsec:0,systemUsec:0}},
     selfCpu:selfCpu??previous?.selfCpu??{kind:'fixed',value:{userUsec:0,systemUsec:0}},
     scopePeak:scopePeak??previous?.scopePeak??{kind:'fixed',bytes:0,resettable:true},
-    pressure:pressure??previous?.pressure??{kind:'fixed',ownGroup:'/fixture-runner',machine:emptyPressure('machine'),default:emptyPressure('cgroup')},
+    // Live pressure is the fixture's own cgroups'; the machine's stays owned.
+    pressure:pressure?.kind==='live'?{machine:emptyPressure('machine'),...pressure}:pressure??previous?.pressure??{kind:'fixed',ownGroup:'/fixture-runner',machine:emptyPressure('machine'),default:emptyPressure('cgroup')},
     loopDelay:loopDelay??previous?.loopDelay??{kind:'fixed',value:{count:0,maxMs:null,p99Ms:null}},
     wallClock:wallClock??previous?.wallClock??{kind:'fixed',now:0},
     processUsers:processes,

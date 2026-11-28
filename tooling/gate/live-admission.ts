@@ -16,11 +16,15 @@
 // ranks' slices are reclaimed first; the OOM scores (ranks.ts) order kills.
 //
 // **The landing headroom** is what a landing is expected to take that it does
-// not hold yet: the p90 of its runs' measured cgroup peaks (`run-peak`
-// records, written by the gate runner at a landing run's end), less what the
-// landing's slice holds now while it holds any process, or the whole p90 while
-// a landing only waits. With fewer than LANDING_MIN_SAMPLES peaks it is the
-// largest so far, and zero before the first.
+// not hold yet: the p90 of its runs' measured peaks (`run-peak` records,
+// written by the gate runner at a landing run's end), less what the landing's
+// slice holds now while it holds any process, or the whole p90 while a landing
+// only waits. With fewer than LANDING_MIN_SAMPLES peaks it is the largest so
+// far, and zero before the first. The peak and what is held are one basis
+// (RUN_PEAK_BASIS): memory.stat's anon + kernel + shmem, page cache left out,
+// which the kernel can drop for anyone. A peak recorded on any other basis
+// (the first trial records were cgroup memory.peak, cache included) is not a
+// landing peak and is never counted.
 //
 // **The line.** One file per waiting job under `<ledger>/waiters/`, naming its
 // rank, its arrival and its process (pid, boot, start time). Waiters are
@@ -32,7 +36,9 @@
 // **The trial log** is `<ledger>/live/<UTC day>.jsonl`, one JSON line per
 // event: each `start` (its wait, the room and pressure it saw, the landing
 // slice's protection and events, the rank slices' memory stall counters),
-// each ledger `counterfactual`, and each `run-peak`. A started job is
+// each ledger `counterfactual`, each `run-peak`, and a landing run's
+// `landing-pressure` at its start and end (the landing slice's own memory
+// stall, for whether MemoryLow alone keeps a landing out of reclaim). A started job is
 // followed by a process that outlives its start (`TrialFollow`): a `settled`
 // sample sixty seconds after it, and an `end` with its peak, its memory stall
 // and the kernel's kills in its cgroup. A start's id is the id of the ledger
@@ -43,7 +49,7 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { HostObservationError, type HostObservations } from "./host-observations.ts";
+import { HostObservationError, parseUnreclaimed, type HostObservations, type PressureReading } from "./host-observations.ts";
 import { PRIORITIES, RANK_SLICE, RANK_SLICES, type Priority } from "./ranks.ts";
 
 /** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
@@ -64,6 +70,8 @@ const WAIT_REPORT_MS = 300_000;
 export const WAITERS_DIR = "waiters";
 export const TRIAL_LOG_DIR = "live";
 export const TRIAL_LOG_VERSION = 1;
+/** The one basis of a landing peak and of what the landing's slice holds (host-observations.ts's parseUnreclaimed). */
+export const RUN_PEAK_BASIS = "anon+kernel+shmem";
 
 /** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
@@ -73,7 +81,7 @@ export type AdmissionObservation = {
   availableBytes: number;
   /** Memory PSI `full` avg10 of the whole machine, in percent. */
   memoryFullAvg10: number;
-  /** What the landing's slice holds while it holds any process; null while it holds none. */
+  /** What the landing's slice holds (RUN_PEAK_BASIS) while it holds any process; null while it holds none. */
   landingChargeBytes: number | null;
   landingP90Bytes: number;
   /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
@@ -189,7 +197,7 @@ export function readLine(dir: string, alive: (waiter: WaiterProcess) => boolean)
 // The trial log.
 // ---------------------------------------------------------------------------
 
-export type TrialRecord = { version: typeof TRIAL_LOG_VERSION; kind: "start" | "settled" | "end" | "counterfactual" | "run-peak"; at: string } & Record<string, unknown>;
+export type TrialRecord = { version: typeof TRIAL_LOG_VERSION; kind: "start" | "settled" | "end" | "counterfactual" | "run-peak" | "landing-pressure"; at: string } & Record<string, unknown>;
 
 const unwritable = new Set<string>();
 
@@ -207,7 +215,11 @@ export function appendTrial(dir: string, record: Omit<TrialRecord, "version" | "
   }
 }
 
-/** The newest LANDING_PEAK_SAMPLES landing runs' peaks the trial log holds, oldest first, however old: day files are read newest first until there are enough. */
+/**
+ * The newest LANDING_PEAK_SAMPLES landing runs' peaks on RUN_PEAK_BASIS the
+ * trial log holds, oldest first, however old: day files are read newest first
+ * until there are enough.
+ */
 export function landingPeaks(dir: string): number[] {
   const log = join(dir, TRIAL_LOG_DIR);
   let days: string[];
@@ -220,7 +232,7 @@ export function landingPeaks(dir: string): number[] {
       if (!line.includes('"run-peak"')) continue;
       try {
         const record = JSON.parse(line) as TrialRecord;
-        if (record.kind === "run-peak" && record.rank === "landing" && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) found.push(record.peak_bytes as number);
+        if (record.kind === "run-peak" && record.rank === "landing" && record.basis === RUN_PEAK_BASIS && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) found.push(record.peak_bytes as number);
       } catch { /* a torn line from a crashed writer */ }
     }
     peaks.unshift(...found);
@@ -229,9 +241,54 @@ export function landingPeaks(dir: string): number[] {
   return peaks.slice(-LANDING_PEAK_SAMPLES);
 }
 
-/** Records a run's root-slice peak at its end; a landing run's sizes the landing headroom. */
-export function recordRunPeak(dir: string, rank: Priority, what: string, peakBytes: number, report?: (line: string) => void): void {
-  appendTrial(dir, { kind: "run-peak", rank, what, peak_bytes: peakBytes }, report);
+/**
+ * Records a run's peak at its end on RUN_PEAK_BASIS, and its cgroup's
+ * memory.peak (cache included) beside it as evidence; a landing run's peak
+ * sizes the landing headroom.
+ */
+export function recordRunPeak(dir: string, rank: Priority, what: string, peakBytes: number, cgroupPeakBytes: number | null, report?: (line: string) => void): void {
+  appendTrial(dir, { kind: "run-peak", rank, what, basis: RUN_PEAK_BASIS, peak_bytes: peakBytes, cgroup_peak_bytes: cgroupPeakBytes }, report);
+}
+
+/**
+ * A gate run's own sampler of what it holds, on RUN_PEAK_BASIS, run on the
+ * runner's memory clock. A landing run samples the landing's rank slice, the
+ * slice whose holding the headroom subtracts, so the p90 and what is
+ * subtracted from it are one measure; any other run samples its own group.
+ * A landing run also keeps the most memory stall (`full` avg10) its slice
+ * showed, and writes `landing-pressure` at its start and end. Evidence and
+ * sizing only: a reading that fails is skipped, never the run's failure.
+ */
+export class RunPeakSampler {
+  readonly group: string;
+  private readonly host: HostObservations;
+  private readonly landing: boolean;
+  private peak: number | null = null;
+  private fullAvg10Max: number | null = null;
+  constructor(host: HostObservations, rank: Priority, runGroup: string) {
+    this.host = host; this.landing = rank === "landing";
+    this.group = this.landing ? rankGroup(host, "landing") : runGroup;
+  }
+  sample(): void {
+    try { const held = parseUnreclaimed(this.host.cgroupText(this.group, "memory.stat")); this.peak = Math.max(this.peak ?? 0, held); }
+    catch { /* the last reading stands */ }
+    if (!this.landing) return;
+    try { const full = this.host.cgroupPressure(this.group).resources.memory.full.avg10; this.fullAvg10Max = Math.max(this.fullAvg10Max ?? 0, full); }
+    catch { /* the last reading stands */ }
+  }
+  /** The most it held, or null before any reading. */
+  peakBytes(): number | null { return this.peak; }
+  /** A landing run's `landing-pressure` record for `phase`, in `dir`'s trial log; none for any other run. */
+  pressure(dir: string, id: string, phase: "start" | "end", report?: (line: string) => void): void {
+    if (!this.landing) return;
+    const quiet = <T>(read: () => T): T | null => { try { return read(); } catch { return null; } };
+    const reading = (read: () => PressureReading) => quiet(() => {
+      const { some, full } = read().resources.memory;
+      return { some_avg10: some.avg10, full_avg10: full.avg10, some_total_usec: some.totalUsec, full_total_usec: full.totalUsec };
+    });
+    appendTrial(dir, { kind: "landing-pressure", id, phase, cgroup: this.group, slice: reading(() => this.host.cgroupPressure(this.group)),
+      machine: reading(() => this.host.machinePressure()), ...(phase === "end" ? { slice_full_avg10_max: this.fullAvg10Max } : {}) }, report);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +318,7 @@ export function liveObservation(host: HostObservations, dir: string): AdmissionO
   try {
     if (host.cgroupChildren(rankParentGroup(host)).includes(landing)) {
       const population = host.cgroupPopulation(landing);
-      if (population.pids.length + population.unnamed > 0) landingChargeBytes = host.cgroupCharge(landing);
+      if (population.pids.length + population.unnamed > 0) landingChargeBytes = parseUnreclaimed(host.cgroupText(landing, "memory.stat"));
     }
   } catch (error) {
     if (!(error instanceof HostObservationError)) throw error;

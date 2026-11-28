@@ -177,7 +177,10 @@ export type HostObservationFixture = {
   load:[number,number,number];
   clock:{kind:'live'}|{kind:'fixed';now:number}|{kind:'file';file:string};
   wallClock:{kind:'live'}|{kind:'fixed';now:number};
-  pressure:{kind:'live'}|{kind:'fixed';ownGroup:string;machine:PressureReading;default:PressureReading;cgroups?:Record<string,PressureReading>};
+  /** `live`: the own cgroup and each cgroup's pressure are read from the kernel,
+   * while the machine's pressure is always the fixture's own reading: no
+   * fixture's decision reads the host's PSI (#1144). */
+  pressure:{kind:'live';machine:PressureReading}|{kind:'fixed';ownGroup:string;machine:PressureReading;default:PressureReading;cgroups?:Record<string,PressureReading>};
   loopDelay:{kind:'live'}|{kind:'fixed';value:LoopDelay};
   processUsers:{kind:'proc';root:string}|{kind:'live';pids:number[]};
   unitUsers:UnitOwnershipObservation;
@@ -279,6 +282,17 @@ export function parseMemory(text:string):MachineMemory|null {
 export function parseProcessCharge(text:string):number {
   const read=(name:string)=>Number(new RegExp(`^${name}:\\s+(\\d+) kB$`,'m').exec(text)?.[1]??0)*1024;
   return read('RssAnon')+read('RssShmem');
+}
+/** What memory.stat says a cgroup holds that reclaim cannot simply drop:
+ * anonymous memory, kernel memory and shared memory (#1144's landing p90
+ * basis, RUN_PEAK_BASIS in live-admission.ts). Page cache is left out. */
+export function parseUnreclaimed(stat:string):number {
+  const read=(name:string)=>{
+    const value=new RegExp(`^${name} (\\d+)$`,'m').exec(stat)?.[1];
+    if(value===undefined)throw new HostObservationError(`memory.stat has no ${name}`);
+    return Number(value);
+  };
+  return read('anon')+read('kernel')+read('shmem');
 }
 export function parseCgroupCharge(current:string,stat:string):number {
   const read=(name:string)=>{
@@ -451,7 +465,8 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
       else if(value.wallClock?.kind!=='live')throw new HostObservationError('host observation wallClock is missing or invalid');
       if(value.pressure?.kind==='fixed'){
         checkedGroup(value.pressure.ownGroup);pressureReading(value.pressure.machine,'pressure.machine');pressureReading(value.pressure.default,'pressure.default');
-      }else if(value.pressure?.kind!=='live')throw new HostObservationError('host observation pressure is missing or invalid');
+      }else if(value.pressure?.kind==='live')pressureReading(value.pressure.machine,'pressure.machine');
+      else throw new HostObservationError('host observation pressure is missing or invalid');
       if(value.loopDelay?.kind==='fixed')loopDelay(value.loopDelay.value);
       else if(value.loopDelay?.kind!=='live')throw new HostObservationError('host observation loopDelay is missing or invalid');
       if(value.processUsers?.kind==='proc'){
@@ -630,7 +645,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
       now:()=>nowOf(read()),
       wallNow:()=>{const value=read().wallClock;return value.kind==='live'?Date.now():number(value.now,'wallClock.now');},
       ownCgroup:()=>{const value=read().pressure;return value.kind==='live'?liveOwnCgroup():checkedGroup(value.ownGroup);},
-      machinePressure:()=>{const value=read().pressure;return value.kind==='live'?livePressure(cgroups):pressureReading(value.machine,'pressure.machine');},
+      machinePressure:()=>pressureReading(read().pressure.machine,'pressure.machine'),
       cgroupPressure:group=>pressureOf(read(),group),
       // One read: the counters and the clock of one version of the file.
       cgroupCpuSample:group=>{const value=read(),cpu=cpuOf(value,group),pressure=pressureOf(value,group);return {cpu,pressure,atMs:nowOf(value)};},

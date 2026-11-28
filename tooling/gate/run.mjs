@@ -104,7 +104,7 @@ import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
 import {CaseBudgetError, ToolingInstrumentError, instrumentPolicy, readStepInstrument} from "./step-result.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
-import {recordRunPeak} from "./live-admission.ts";
+import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
 import {RESERVATION_PER_PEAK, diskClaim, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
@@ -946,6 +946,8 @@ const SAMPLE_MS = 250;
 let reservation = null;
 /** The admission trial's follow of this run's start (live-admission.ts's TrialFollow), on the machine's ledger. @type {import('./live-admission.ts').TrialFollow | undefined} */
 let runFollow;
+/** What the run holds on the landing p90's basis, sampled on the memory clock (live-admission.ts). @type {RunPeakSampler | undefined} */
+let runPeaks;
 // What the machine could ever give this run: MemTotal less the floor the
 // ledger keeps for the system. No step reserves more: one that needs it all
 // runs alone.
@@ -1281,6 +1283,7 @@ const memoryClock = setInterval(watchMemory, SAMPLE_MS);
 memoryClock.unref();
 function watchMemory() {
   if (stopping || summaryWritten) return;
+  runPeaks?.sample();
   if (reservation && !reservation.active()) {
     stop(`memory: gate run reservation ${reservation.id} ended while the run was active`);
     return;
@@ -1411,6 +1414,11 @@ async function reserveMemory() {
   // Its end, under the id its start was given: the reservation's (live-admission.ts).
   runFollow = trialFollow(reservation.ledger, reservation.id, env, { settle: false, report: (line) => process.stderr.write(`run.mjs: ${line}\n`) });
   runFollow?.observe(scopes ? scopes.group : null);
+  if (scopes) {
+    runPeaks = new RunPeakSampler(host, PRIORITY, scopes.group);
+    runPeaks.sample();
+    runPeaks.pressure(reservation.ledger, reservation.id, "start", (line) => process.stderr.write(`run.mjs: ${line}\n`));
+  }
   noteSize();
 }
 
@@ -2138,13 +2146,22 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     }
     try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
     try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    // The run's whole peak, for the trial's log: a landing run's sizes the
-    // landing headroom (live-admission.ts). Evidence only; it never fails the run.
+    // The run's whole peak, for the trial's log: a landing run's, on the
+    // sampler's basis, sizes the landing headroom (live-admission.ts); the
+    // cgroup's memory.peak, cache included, goes beside it as evidence.
+    // Evidence only; it never fails the run.
     if(scopes&&reservation){
       /** @type {number | null} */
       let peak=null;
-      try{peak=host.cgroupMemoryPeak(scopes.group);recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,peak,line=>process.stderr.write(`run.mjs: ${line}\n`));}
+      const trialReport=(/** @type {string} */ line)=>process.stderr.write(`run.mjs: ${line}\n`);
+      try{peak=host.cgroupMemoryPeak(scopes.group);}
       catch(error){if(isCommandExit(error))throw error;}
+      try{
+        runPeaks?.sample();
+        const held=runPeaks?.peakBytes()??null;
+        if(held!==null)recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,held,peak,trialReport);
+        runPeaks?.pressure(reservation.ledger,reservation.id,"end",trialReport);
+      }catch(error){if(isCommandExit(error))throw error;}
       try{runFollow?.observe(scopes.group);runFollow?.end(peak);}
       catch(error){if(isCommandExit(error))throw error;}
     }
