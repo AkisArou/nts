@@ -8,7 +8,7 @@ export type OwnerEmissionReport=
   |{status:'complete'|'in-progress'|'incomplete';ledger:string;emits:number;hits:number;held:number;owners:OwnerEmissionCount[]};
 type RawObservation={version?:unknown;project?:unknown;directory?:unknown;step?:unknown;nodeVersion?:unknown;mode?:unknown;inputsSha256?:unknown};
 
-export function ownerEmissionCalls(capability:unknown, { step, drained = false }:{step?:string|null;drained?:boolean} = {}):OwnerEmissionReport {
+export function ownerEmissionCalls(capability:unknown, { step, drained = false }:{step?:string|null;drained?:boolean} = {},read=(file:string)=>readFileSync(file,"utf8")):OwnerEmissionReport {
   const capture=capability as {directory?:unknown;admission?:{kind?:string}}|undefined;
   let ledger;
   try {
@@ -18,7 +18,7 @@ export function ownerEmissionCalls(capability:unknown, { step, drained = false }
     if (typeof directory !== "string" || !isAbsolute(directory))
       return { status: "invalid", reason: "invalid owner capture directory" };
     ledger = join(directory, "oracle-owner-calls.jsonl");
-    const lines = readFileSync(ledger, "utf8").split("\n"), trailing = lines.pop(), owners = new Map<string,Omit<OwnerEmissionCount,"inputIdentities">&{inputIdentities:Set<string>}>();
+    const lines = read(ledger).split("\n"), trailing = lines.pop(), owners = new Map<string,Omit<OwnerEmissionCount,"inputIdentities">&{inputIdentities:Set<string>}>();
     for (const line of lines) {
       const row = JSON.parse(line) as RawObservation, part = typeof row.directory === "string" ? relative(directory, row.directory) : "..";
       if (row.version !== 1 || typeof row.project !== "string" || !isAbsolute(row.project) ||

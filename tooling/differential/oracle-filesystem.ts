@@ -13,7 +13,10 @@ export type {ObservationKind,DirectoryEntries,HostObservation,CapturedModulePath
 
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 export function capturedPackageMetadata(directory:string):{valid:boolean;main:string|null;name:string|null;exports:unknown}{
-  const text=readFileSync(join(directory,'package.json'),'utf8').replace(/^\uFEFF/,'');
+  return parseOraclePackageMetadata(readFileSync(join(directory,'package.json'),'utf8'));
+}
+export function parseOraclePackageMetadata(bytes:string):{valid:boolean;main:string|null;name:string|null;exports:unknown}{
+  const text=bytes.replace(/^\uFEFF/,'');
   let data:unknown;try{data=JSON.parse(text);}catch{return {valid:false,main:null,name:null,exports:null};}
   const value=data&&typeof data==='object'?data as {main?:unknown;name?:unknown;exports?:unknown}:{};
   return {valid:true,main:typeof value.main==='string'?value.main:null,name:typeof value.name==='string'?value.name:null,exports:value.exports??null};
@@ -156,8 +159,10 @@ export class OracleFilesystem{
       if(dir===resolve(dir,'..'))return null;
     }
   }
+  observe=(kind:ObservationKind,path:string):HostObservation['value']=>query(this.queries,kind,path);
+  validate(observations:HostObservation[]){return validateHostObservations(observations,this.observe,this.queries.now);}
   merge(observations:HostObservation[]){
-    validateHostObservations(observations,(kind,path)=>query(this.queries,kind,path),this.queries.now);
+    this.validate(observations);
     for(const observation of observations)this.record(observation.kind,observation.path,observation.value);
   }
   captured(exclude:readonly string[]|((path:string)=>boolean)=[]):HostObservation[]{

@@ -616,6 +616,75 @@ type RuntimeHookRoute=Pick<OracleRuntimeRoute,'source'|'execution'|'map'>;
 type RuntimeHookTree={root:string;identity:(path:string)=>string|null};
 type RuntimeRouteLookup={get(path:string):RuntimeHookRoute|undefined;has(path:string):boolean};
 
+export function oracleBootstrapURL(value:URL|string,files:ReadonlyMap<string,string>,read:(file:string)=>Buffer,instrument:(error:unknown)=>never):string|undefined{
+  const url=typeof value==='string'?new URL(value):value;
+  if(url.protocol!=='file:'||url.search||url.hash)return;
+  const file=fileURLToPath(url),expected=files.get(file);
+  if(!expected)return;
+  if(snapshotHash(read(file)).toString('hex')!==expected)return instrument(Error('oracle bootstrap asset changed: '+file));
+  const compiled=file.replace(/\.(?:m?ts|m?js)$/,'.mjs');
+  return pathToFileURL(files.has(compiled)?compiled:file).href;
+}
+
+type PlainNodeQualification={
+  captured(path:string):string|undefined;
+  governed(path:string):boolean;
+  originalHash(path:string):string|undefined;
+  runtimeHash(path:string):string|undefined;
+};
+export function oraclePlainNodeInputs(record:unknown,manifestSha256:string,observed:PlainNodeQualification):Set<string>{
+  const value=record as {version?:unknown;manifestSha256?:unknown;inputs?:{path:string;sha256:string}[]}|null;
+  if(!value||value.version!==1||Object.keys(value).sort().join(',')!=='inputs,manifestSha256,version'||value.manifestSha256!==manifestSha256||!Array.isArray(value.inputs))throw Error('oracle plain Node input identity mismatch');
+  const authored=new Set<string>();
+  for(const input of value.inputs){
+    const captured=typeof input?.path==='string'?observed.captured(input.path):undefined;
+    if(!input||Object.keys(input).sort().join(',')!=='path,sha256'||!isAbsolute(input.path)||!captured||observed.governed(input.path)||
+       authored.has(input.path)||observed.originalHash(input.path)!==input.sha256||observed.runtimeHash(captured)!==input.sha256)
+      throw Error('oracle plain Node input has no matching captured original: '+String(input?.path));
+    authored.add(input.path);
+  }
+  return authored;
+}
+
+export function qualifiesAuthoredCommonJS(source:string,parent:string|undefined,inputs:{governed:(source:string)=>boolean;captured:(source:string)=>boolean;authored:ReadonlySet<string>;plainParents:ReadonlySet<string>}):boolean{
+  return !inputs.governed(source)&&inputs.captured(source)&&(inputs.authored.has(source)||!!parent&&inputs.plainParents.has(pathToFileURL(parent).href));
+}
+
+export function oracleHarnessConsumer<T>(eligible:()=>boolean,grant:()=>T,instrument:(error:unknown)=>never):()=>T{
+  let issued=false;
+  return ()=>{
+    if(issued||!eligible())return instrument(Error('oracle harness capability is unavailable or already consumed'));
+    issued=true;return grant();
+  };
+}
+
+export function oracleModuleProducerSource(url:string,lookup:(file:string)=>{source:string}|undefined):string|null{
+  return url.startsWith('file:')?lookup(fileURLToPath(url))?.source??null:null;
+}
+
+export function verifiedOwnerImportRoutes(source:string,records:readonly (OwnerImportRoute&{relation:CheckerImportRelation})[],
+  owned:(route:OwnerImportRoute)=>boolean,sourceHash:()=>string|undefined,instrument:(error:unknown)=>never):Map<string,OwnerImportRoute>{
+  const routes=new Map<string,OwnerImportRoute>();
+  for(const item of records){
+    const relation=item.relation,selected=owned(item);
+    if(!relation||checkerImportIdentity(relation)!==item.relationSha256||relation.file!==source||relation.specifier!==item.specifier||relation.target!==item.target||sourceHash()!==relation.sourceSha256||!selected)return instrument(Error('oracle checker import relation differs from its owner route: '+item.specifier));
+    const same=routes.get(item.specifier);
+    if(same&&(same.target!==item.target||same.project!==item.project||same.execution!==item.execution))return instrument(Error('oracle owner import route is ambiguous: '+item.specifier));
+    routes.set(item.specifier,item);
+  }
+  return routes;
+}
+
+export function oracleCapturedRuntimeFile(source:string,roots:readonly string[],query:(root:string,path:string)=>ResolutionProof&{file?:boolean},
+  asset:(source:string)=>string|undefined,verify:(root:string,queries:ResolutionQuery[])=>void):string|null{
+  const plans=roots.map(root=>({root,proof:query(root,join(root,relative(parse(source).root,source)))})).filter(item=>item.proof.complete);
+  if(!plans.length||plans.some(item=>item.proof.file!==plans[0]!.proof.file))throw Error('oracle captured asset query was not observed: '+source);
+  const file=asset(source);
+  if(plans[0]!.proof.file&&!file)throw Error('oracle captured asset query has no published file: '+source);
+  for(const {root,proof} of plans)verify(root,proof.queries);
+  return plans[0]!.proof.file?file!:null;
+}
+
 /** Snapshot facts and Node's public hooks are separate inputs. The runtime
  * bootstrap authenticates the former and supplies live checks for each query. */
 export interface OracleHookInputs{

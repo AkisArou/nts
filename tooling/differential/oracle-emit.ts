@@ -294,6 +294,11 @@ export function emitOptions(output:string,options:EmitOptions):EmitOptions{
 }
 type DeferredImport={file:string;specifier:string;target:string;diagnostic:Diagnostic;relationSha256:string};
 type PlacementOverlay={path:string;originalSha256:string;bytes:string;changedKeys:string[]};
+export function assertCompilerConfigOwnership(beforeFiles:readonly string[],project:string,placement:readonly Pick<PlacementOverlay,'path'>[],physical:(path:string)=>string):void{
+  const overlaid=new Set([physical(project),...placement.map(item=>item.path)]);
+  const input=beforeFiles.find(file=>overlaid.has(physical(file)));
+  if(input)throw Error('oracle checking overlay config is a program input: '+input);
+}
 export type ProgramEmission={version:1;requestSha256:string;project:string;options:EmitOptions;inventory:EmitGroup['sourceInventory'];observations:HostObservation[];
   outputs:{path:string;text:string;sourceFileName?:string}[];inputHashes:{checking:Record<string,string>;emission:Record<string,string>};overlay?:{path:string;originalSha256:string;bytes:string;changedKey:'compilerOptions.noEmit'};placementOverlays:PlacementOverlay[];checkerImports:CheckerImportRelation[];deferredImports:DeferredImport[];emitSkipped:boolean;diagnostics:string;instrument?:string;proof?:unknown};
 interface ProgramAcceptance {
@@ -374,9 +379,9 @@ type OwnerEmission=ProgramEmission|TranspileEmission;
 const sourceEdges=(record:OwnerEmission):SourceEdge[]=>'producer' in record?record.proof.sourceEdges:(record.proof as {beforeEdges:SourceEdge[]}).beforeEdges;
 const ownerImports=(record:OwnerEmission):TranspileImport[]=>'producer' in record?record.transpileImports:record.deferredImports;
 type OwnerCapability=Parameters<typeof dependencySealReady>[0]&{admission:{kind:'gate';temporary:{path:string;parent:string}}|{kind:'standalone'}};
-export function ownerRunScope(cap:OwnerCapability,env:NodeJS.ProcessEnv=process.env):{directory:string;ledger:string}|undefined{
+export function ownerRunScope(cap:OwnerCapability,env:NodeJS.ProcessEnv=process.env,sealReady=dependencySealReady):{directory:string;ledger:string}|undefined{
   if(!ownsDependencyRun(cap,env))return;
-  dependencySealReady(cap,env);
+  sealReady(cap,env);
   if(cap.admission?.kind==='standalone')return {directory:cap.directory,ledger:cap.directory};
   if(cap.admission?.kind==='gate'){
     const temporary=cap.admission.temporary;
@@ -398,29 +403,51 @@ function ownerLock<T>(path:string,run:()=>T):T{
     return run();
   }finally{closeSync(descriptor);}
 }
-function emitProgram(requestFile:string,requestSha256:string):ProgramEmission{
-  const bytes=readFileSync(requestFile);if(hash(bytes)!==requestSha256)throw Error('oracle public emit request changed');
-  const request=JSON.parse(bytes.toString('utf8'));
-  if(request?.version!==1||['project','output','toolchain','compiler'].some(key=>typeof request[key]!=='string'||!isAbsolute(request[key]))||request.mirror!==undefined&&(typeof request.mirror!=='string'||!isAbsolute(request.mirror)))throw Error('invalid oracle public emit request');
-  if(typeof request.cache!=='string'||!isAbsolute(request.cache))return produceProgram(requestFile,requestSha256);
-  const directory=join(request.cache,'programs',hash(JSON.stringify([request.project,request.identity,process.versions.node]))),ready=join(directory,'ready.json');
-  const observed=(mode:'emit'|'hit'|'held',record:ProgramEmission)=>{
+type OwnerCacheMode='emit'|'hit'|'held';
+type OwnerCacheCall={mode:OwnerCacheMode;record:ProgramEmission;directory:string;cache:string;project:string};
+export interface OracleOwnerCacheIO {
+  nodeVersion:string;
+  read(file:string):Buffer;
+  exists(file:string):boolean;
+  lock<T>(path:string,run:()=>T):T;
+  validate(rows:HostObservation[]):void;
+  produce(file:string,sha256:string):ProgramEmission;
+  writeImmutable(file:string,data:string):void;
+  publish(file:string,data:string):void;
+  remove(file:string):void;
+  report(call:OwnerCacheCall):void;
+}
+const liveOwnerCache:OracleOwnerCacheIO={
+  nodeVersion:process.versions.node,read:readFileSync,exists:existsSync,lock:ownerLock,
+  validate:validateHostObservations,produce:produceProgram,
+  writeImmutable:(file,data)=>writeFileSync(file,data,{flag:'wx',mode:0o444}),
+  publish(file,data){const pending=file+'.'+process.pid;writeFileSync(pending,data,{flag:'wx'});renameSync(pending,file);},
+  remove:rmSync,
+  report({mode,record,directory,cache,project}){
     try{
       const raw=process.env.NTS_ORACLE_DEPENDENCIES,cap=raw?JSON.parse(raw):null,scope=cap&&ownerRunScope(cap);
-      appendFileSync(join(scope?.ledger??request.cache,'oracle-owner-calls.jsonl'),JSON.stringify({version:1,step:scope?cap.ownerStep:null,nodeVersion:process.versions.node,project:request.project,directory,mode,inputsSha256:hash(JSON.stringify(record.observations))})+'\n');
+      appendFileSync(join(scope?.ledger??cache,'oracle-owner-calls.jsonl'),JSON.stringify({version:1,step:scope?cap.ownerStep:null,nodeVersion:process.versions.node,project,directory,mode,inputsSha256:hash(JSON.stringify(record.observations))})+'\n');
     }catch{/* Cost evidence never changes a program verdict. */}
-  };
-  return ownerLock(join(directory,'owner.lock'),()=>{
+  },
+};
+export function emitProgram(requestFile:string,requestSha256:string,io=liveOwnerCache):ProgramEmission{
+  const bytes=io.read(requestFile);if(hash(bytes)!==requestSha256)throw Error('oracle public emit request changed');
+  const request=JSON.parse(bytes.toString('utf8'));
+  if(request?.version!==1||['project','output','toolchain','compiler'].some(key=>typeof request[key]!=='string'||!isAbsolute(request[key]))||request.mirror!==undefined&&(typeof request.mirror!=='string'||!isAbsolute(request.mirror)))throw Error('invalid oracle public emit request');
+  if(typeof request.cache!=='string'||!isAbsolute(request.cache))return io.produce(requestFile,requestSha256);
+  const directory=join(request.cache,'programs',hash(JSON.stringify([request.project,request.identity,io.nodeVersion]))),ready=join(directory,'ready.json');
+  const observed=(mode:OwnerCacheMode,record:ProgramEmission)=>io.report({mode,record,directory,cache:request.cache,project:request.project});
+  return io.lock(join(directory,'owner.lock'),()=>{
     let previousFile:string|undefined;
-    if(existsSync(ready)){
-      const stored=JSON.parse(readFileSync(ready,'utf8'));
+    if(io.exists(ready)){
+      const stored=JSON.parse(io.read(ready).toString('utf8'));
       if(stored.version!==1||! /^[a-f0-9]{64}$/.test(stored.record)||stored.identity!==hash(JSON.stringify(request.identity)))throw Error('oracle owner cache identity changed: '+directory);
-      const file=join(directory,stored.record+'.json'),bytes=readFileSync(file);
+      const file=join(directory,stored.record+'.json'),bytes=io.read(file);
       previousFile=file;
       if(hash(bytes)!==stored.sha256)throw Error('oracle owner cache record changed: '+file);
       const previous:ProgramEmission=JSON.parse(bytes.toString('utf8'));
       if(previous.project!==request.project)throw Error('oracle owner cache request changed: '+directory);
-      let unchanged=false;try{validateHostObservations(previous.observations);unchanged=true;}catch(error){
+      let unchanged=false;try{io.validate(previous.observations);unchanged=true;}catch(error){
         if(!/^Error: oracle filesystem .* changed:/.test(String(error)))throw error;
       }
       // Configured root/output changes alter the request as well as its
@@ -430,15 +457,15 @@ function emitProgram(requestFile:string,requestSha256:string):ProgramEmission{
         observed('hit',previous);return previous;
       }
     }
-    const record=produceProgram(requestFile,requestSha256);observed(record.proof&&Object.hasOwn(record.proof,'emitDiagnostics')?'emit':'held',record);
+    const record=io.produce(requestFile,requestSha256);observed(record.proof&&Object.hasOwn(record.proof,'emitDiagnostics')?'emit':'held',record);
     if(!record.instrument&&record.proof&&(record.diagnostics||!record.emitSkipped)){
       const name=hash(JSON.stringify(record.observations)),file=join(directory,name+'.json'),data=JSON.stringify(record)+'\n';
-      if(existsSync(file)){if(readFileSync(file,'utf8')!==data)throw Error('oracle owner cache conflicting producer result: '+file);}
-      else writeFileSync(file,data,{flag:'wx',mode:0o444});
-      const pending=ready+'.'+process.pid;writeFileSync(pending,JSON.stringify({version:1,identity:hash(JSON.stringify(request.identity)),record:name,sha256:hash(data)})+'\n',{flag:'wx'});renameSync(pending,ready);
+      if(io.exists(file)){if(io.read(file).toString('utf8')!==data)throw Error('oracle owner cache conflicting producer result: '+file);}
+      else io.writeImmutable(file,data);
+      io.publish(ready,JSON.stringify({version:1,identity:hash(JSON.stringify(request.identity)),record:name,sha256:hash(data)})+'\n');
       // Published snapshots carry their own complete proof and output bytes.
       // Only the latest cache record is consulted by future owner requests.
-      if(previousFile&&previousFile!==file)rmSync(previousFile);
+      if(previousFile&&previousFile!==file)io.remove(previousFile);
     }
     return record;
   });
@@ -537,9 +564,7 @@ function produceProgram(requestFile:string,requestSha256:string):ProgramEmission
     const libraryRoots=parsed.options.lib===undefined&&!parsed.options.noLib
       ?beforeFiles.filter(file=>dirname(file)===dirname(request.compiler)&&/\.d\.ts$/i.test(file)):[];
     const emissionRoots=[...new Set([...parsed.fileNames,...libraryRoots])];
-    const overlaid=new Set([filesystem.realpath(request.project),...record.placementOverlays.map(item=>item.path)]);
-    const configInput=beforeFiles.find(file=>overlaid.has(filesystem.realpath(file)));
-    if(configInput)throw Error('oracle checking overlay config is a program input: '+configInput);
+    assertCompilerConfigOwnership(beforeFiles,request.project,record.placementOverlays,filesystem.realpath);
     const beforeDiagnostics=diagnostics(owner),beforeEdges=edges(owner,beforeFiles,record.inputHashes.checking);
     for(const file of beforeFiles){
       const metadata=owner.getSourceFileMetadata(file);if(!metadata)throw Error('oracle configured source metadata is missing: '+file);
@@ -890,6 +915,76 @@ async function publishRuntimeSnapshot(directory:string,stored:OracleManifest,ind
 type Job={request:OracleOptions;directory:string;entry:string;project:string|null;ownerOverride:{physical:string;project:string}|null;groups:EmitGroup[];ownerOrder:EmitGroup[];originalOutputs:Set<string>;inputs:Record<string,string>;files:Map<EmitGroup,string[]>};
 
 /** One run-scoped worker; the batch owner supervises its compiler commands. */
+function openOracleWorker(directory:string,toolchain:string|undefined,filesystem:OracleFilesystem,cap:OwnerCapability){
+  const binding=captureToolchain(toolchain);
+  // No directory is published before the capability is verified.
+  const identity=oracleIdentityFor(binding.identity);
+  mkdirSync(directory,{recursive:true});
+  const scope=ownerRunScope(cap);
+  const privateCache=!scope;
+  const ownerCache=scope?join(scope.directory,'oracle-owners','node-'+process.versions.node,hash(JSON.stringify(identity))):mkdtempSync(join(resolve(directory),'owners-'));
+  mkdirSync(ownerCache,{recursive:true});const snapshot=join(ownerCache,'toolchain');
+  try{writeFileSync(join(directory,'owner-cache.json'),JSON.stringify({version:1,directory:ownerCache,shared:!!scope,ledger:scope?.ledger??ownerCache})+'\n');}catch{/* Observation only. */}
+  const root=join(snapshot,'node_modules/typescript');
+  const compiler=join(snapshot,'node_modules',binding.nativePackage,binding.executable);
+  ownerLock(join(ownerCache,'toolchain.lock'),()=>{
+    if(existsSync(root)){captureToolchain(root);return;}
+    for(const [key,bytes] of binding.files){const path=join(root,key);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,bytes);}
+    for(const [key,bytes] of binding.nativeFiles){const path=join(snapshot,'node_modules',binding.nativePackage,key);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,bytes);}
+    protect(snapshot);
+  });
+  const toolchainInputs=new Map([
+    ...[...binding.files].map(([key,bytes])=>[join(snapshot,'node_modules/typescript',key),hash(bytes)] as const),
+    ...[...binding.nativeFiles].map(([key,bytes])=>[join(snapshot,'node_modules',binding.nativePackage,key),hash(bytes)] as const),
+  ]);
+  try{
+    const require=createRequire(pathToFileURL(join(root,'package.json')));
+    const {API}=require('typescript/sync') as typeof import('typescript/sync');
+    const {serverFS}=require('typescript/fs') as typeof import('typescript/fs');
+    const runtimeSyntax=require('typescript/ast') as typeof import('typescript/ast');
+    const api=new API({cwd:REPOSITORY,tsserverPath:compiler,fs:{
+      readFile:(path:string)=>filesystem.readFile(path)??undefined,fileExists:filesystem.fileExists,
+      directoryExists:filesystem.directoryExists,getAccessibleEntries:(path:string)=>({...filesystem.getAccessibleEntries(path),symlinks:undefined}),realpath:filesystem.realpath,
+      stat:serverFS.fakeStat,writeFile:serverFS.error,removeFile:serverFS.error,
+    }});
+    return {binding,identity,compiler,ownerCache,privateCache,snapshot,toolchainInputs,api,runtimeSyntax};
+  }catch(error){if(privateCache)removeSnapshot(ownerCache);throw error;}
+}
+type WorkerBinding=ReturnType<typeof openOracleWorker>;
+const liveWorkerFiles={
+  ...liveMapIO,
+  mkdir:(path:string,options?:{recursive?:boolean}):void=>{mkdirSync(path,options);},
+  privateDirectory:(prefix:string):string=>mkdtempSync(prefix),
+  realpath:(path:string):string=>realpathSync(path),
+  link:(target:string,path:string):void=>symlinkSync(target,path),
+  stat:(path:string)=>lstatSync(path),
+  directory:(path:string)=>readdirSync(path,{withFileTypes:true}),
+  rename:(from:string,to:string):void=>renameSync(from,to),
+  entries,protect,remove:removeSnapshot,
+  packageMetadata:capturedPackageMetadata,
+};
+export interface OracleWorkerIO {
+  filesystem():OracleFilesystem;
+  open(directory:string,toolchain:string|undefined,filesystem:OracleFilesystem,cap:OwnerCapability):WorkerBinding;
+  sealReady:typeof dependencySealReady;
+  files:typeof liveWorkerFiles;
+  environment():NodeJS.ProcessEnv;
+  nodeVersion:string;
+  platform:string;
+  executable:string;
+  now():number;
+  cpu(previous?:NodeJS.CpuUsage):NodeJS.CpuUsage;
+  dependencies:typeof dependencies;
+  ownerScope:typeof ownerRunScope;
+  publishSnapshot:typeof publishRuntimeSnapshot;
+  run:OracleCompilerRun;
+}
+const liveWorkerIO:OracleWorkerIO={
+  filesystem:()=>new OracleFilesystem(),open:openOracleWorker,sealReady:dependencySealReady,files:liveWorkerFiles,
+  environment:()=>process.env,nodeVersion:process.versions.node,platform:process.platform,executable:process.execPath,
+  now:()=>performance.now(),cpu:process.cpuUsage,dependencies,ownerScope:ownerRunScope,publishSnapshot:publishRuntimeSnapshot,run:invoke,
+};
+
 export class OracleWorker{
   readonly identity:OracleIdentity;
   readonly compiler:string;
@@ -901,48 +996,24 @@ export class OracleWorker{
   private api:API;
   private runtimeSyntax:typeof import('typescript/ast');
   private readonly toolchainInputs:ReadonlyMap<string,string>;
-  private filesystem=new OracleFilesystem();
+  private filesystem:OracleFilesystem;
   private readonly outputRoots:OraclePathPrefixes;
   private closed=false;
   private released=false;
   private busy=false;
   // A command's snapshot can outlive its helper. A canonical run still wins.
   private readonly resolutionOwnerPid:number;
-  constructor(directory:string,toolchain=process.env.NTS_ORACLE_TYPESCRIPT,outputRoots:Iterable<string>=[],resolutionOwnerPid=process.pid){
-    const raw=process.env.NTS_ORACLE_DEPENDENCIES,cap=raw?JSON.parse(raw):null;
-    if(!cap||!dependencySealReady(cap))throw Error(UNPREPARED_ORACLE_IMAGE);
+  private readonly io:OracleWorkerIO;
+  constructor(directory:string,toolchain=process.env.NTS_ORACLE_TYPESCRIPT,outputRoots:Iterable<string>=[],resolutionOwnerPid=process.pid,io=liveWorkerIO){
+    this.io=io;
+    const env=io.environment(),raw=env.NTS_ORACLE_DEPENDENCIES,cap:OwnerCapability|null=raw?JSON.parse(raw):null;
+    if(!cap||!io.sealReady(cap,env))throw Error(UNPREPARED_ORACLE_IMAGE);
     this.resolutionOwnerPid=resolutionOwnerPid;
     this.outputRoots=new OraclePathPrefixes(outputRoots);
-    this.binding=captureToolchain(toolchain);
-    // No directory is published before the capability is verified.
-    this.identity=oracleIdentityFor(this.binding.identity);
-    mkdirSync(directory,{recursive:true});
-    const scope=ownerRunScope(cap);
-    this.privateCache=!scope;
-    this.ownerCache=scope?join(scope.directory,'oracle-owners','node-'+process.versions.node,hash(JSON.stringify(this.identity))):mkdtempSync(join(resolve(directory),'owners-'));
-    mkdirSync(this.ownerCache,{recursive:true});this.snapshot=join(this.ownerCache,'toolchain');
-    try{writeFileSync(join(directory,'owner-cache.json'),JSON.stringify({version:1,directory:this.ownerCache,shared:!!scope,ledger:scope?.ledger??this.ownerCache})+'\n');}catch{/* Observation only. */}
-    const root=join(this.snapshot,'node_modules/typescript');
-    this.compiler=join(this.snapshot,'node_modules',this.binding.nativePackage,this.binding.executable);
-    ownerLock(join(this.ownerCache,'toolchain.lock'),()=>{
-      if(existsSync(root)){captureToolchain(root);return;}
-      for(const [key,bytes] of this.binding.files){const path=join(root,key);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,bytes);}
-      for(const [key,bytes] of this.binding.nativeFiles){const path=join(this.snapshot,'node_modules',this.binding.nativePackage,key);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,bytes);}
-      protect(this.snapshot);
-    });
-    this.toolchainInputs=new Map([
-      ...[...this.binding.files].map(([key,bytes])=>[join(this.snapshot,'node_modules/typescript',key),hash(bytes)] as const),
-      ...[...this.binding.nativeFiles].map(([key,bytes])=>[join(this.snapshot,'node_modules',this.binding.nativePackage,key),hash(bytes)] as const),
-    ]);
-    try{
-      const require=createRequire(pathToFileURL(join(root,'package.json'))),{API}=require('typescript/sync'),{serverFS}=require('typescript/fs');
-      this.runtimeSyntax=require('typescript/ast');
-      this.api=new API({cwd:REPOSITORY,tsserverPath:this.compiler,fs:{
-        readFile:(path:string)=>this.filesystem.readFile(path)??undefined,fileExists:this.filesystem.fileExists,
-        directoryExists:this.filesystem.directoryExists,getAccessibleEntries:(path:string)=>({...this.filesystem.getAccessibleEntries(path),symlinks:undefined}),realpath:this.filesystem.realpath,
-        stat:serverFS.fakeStat,writeFile:serverFS.error,removeFile:serverFS.error,
-      }});
-    }catch(error){if(this.privateCache)removeSnapshot(this.ownerCache);throw error;}
+    this.filesystem=io.filesystem();
+    const opened=io.open(directory,toolchain,this.filesystem,cap);
+    this.binding=opened.binding;this.snapshot=opened.snapshot;this.ownerCache=opened.ownerCache;this.privateCache=opened.privateCache;
+    this.identity=opened.identity;this.compiler=opened.compiler;this.api=opened.api;this.runtimeSyntax=opened.runtimeSyntax;this.toolchainInputs=opened.toolchainInputs;
   }
   /** Runtime publication borrows this owner's captured SDK, never an ambient
    * package next to copied source assets. It returns no SDK-backed objects. */
@@ -979,7 +1050,7 @@ export class OracleWorker{
       return {text:output.outputText,...(output.sourceMapText?{map:output.sourceMapText}:{}),observations:this.filesystem.captured()};
     }finally{this.busy=false;this.finishClose();}
   }
-  private finishClose(){if(this.closed&&!this.released){this.released=true;this.api.close();if(this.privateCache)removeSnapshot(this.ownerCache);}}
+  private finishClose(){if(this.closed&&!this.released){this.released=true;this.api.close();if(this.privateCache)this.io.files.remove(this.ownerCache);}}
   /** NodeNext's per-file module goal depends on extension and package bytes,
    * never on types. Every scope lookup goes through the capture adapter. */
   private transpileFileName(file:string,options:EmitOptions):string{
@@ -1070,7 +1141,7 @@ export class OracleWorker{
     }}finally{resolver.dispose();}
     context.record={producer:'transpileModule',project:group.project,options:group.options,inventory,outputs,checkerImports:relations,deferredImports:[],transpileImports:imports,proof:{sourceEdges:edges}};
     group.sourceInventory=inventory;group.compilerStatus=0;
-    writeFileSync(join(context.directory,'transpile-result.json'),JSON.stringify(context.record)+'\n');
+    this.io.files.write(join(context.directory,'transpile-result.json'),JSON.stringify(context.record)+'\n');
   }
   /** A source-resolution graph and standalone emits, with no checked Program.
    * Callers select the separate Program producer for type-directed projects. */
@@ -1105,7 +1176,7 @@ export class OracleWorker{
     if(roots&&JSON.stringify([...new Set(roots.map(path=>this.filesystem.realpath(path)))].sort())!==JSON.stringify([...new Set(files)].sort()))throw Error('oracle requested roots differ from the original project: '+configured);
     const previous=job.groups.find(group=>group.project===configured);
     if(previous){this.contexts.get(previous)!.targets.add(file);return previous;}
-    const directory=join(job.directory,name),output=join(directory,'javascript');mkdirSync(output,{recursive:true});
+    const directory=join(job.directory,name),output=join(directory,'javascript');this.io.files.mkdir(output,{recursive:true});
     const producerOutput=join(this.ownerCache,'mirror',relative(parse(configured).root,effectiveOriginalRoot(parsed.options)));
     const options={...parsed.options,...emitOptions(producerOutput,parsed.options)};
     const group:EmitGroup={entry:file,project:configured,output,options,compilerStatus:null,files,emitted:{},maps:{},compilerOutputs:[],sourceInventory:[]};
@@ -1113,13 +1184,13 @@ export class OracleWorker{
   }
   private stage(request:OracleOptions):Job{
     if(this.closed)throw Error('oracle preparation worker is closed');
-    if(request.toolchain&&realpathSync(request.toolchain)!==this.binding.root)throw Error('oracle worker toolchain capability mismatch');
+    if(request.toolchain&&this.io.files.realpath(request.toolchain)!==this.binding.root)throw Error('oracle worker toolchain capability mismatch');
     if(request.declarations)this.filesystem.merge(request.declarations.observations);
     if(request.observations)this.filesystem.merge(request.observations);
     if(!this.filesystem.fileExists(request.entry))throw Error('oracle entry is missing: '+request.entry);
     const entry=this.filesystem.realpath(request.entry),project=request.project===undefined?this.filesystem.projectFor(entry):request.project===null?null:resolve(request.project);
     this.filesystem.readBytes(entry);
-    mkdirSync(request.directory,{recursive:true});const directory=mkdtempSync(join(resolve(request.directory),'emit-'));
+    this.io.files.mkdir(request.directory,{recursive:true});const directory=this.io.files.privateDirectory(join(resolve(request.directory),'emit-'));
     const physical=project&&request.project!==undefined?this.filesystem.projectFor(entry):null;
     const ownerOverride=physical&&project&&this.filesystem.realpath(physical)!==this.filesystem.realpath(project)
       ?{physical:this.filesystem.realpath(physical),project:this.filesystem.realpath(project)}:null;
@@ -1148,15 +1219,15 @@ export class OracleWorker{
   private command(group:EmitGroup){
     const context=this.contexts.get(group)!;
     const request={version:1,project:group.project,output:context.producerOutput,mirror:join(this.ownerCache,'mirror'),cache:this.ownerCache,identity:this.identity,toolchain:join(this.snapshot,'node_modules/typescript'),compiler:this.compiler};
-    const file=join(context.directory,'program-request.json'),bytes=JSON.stringify(request)+'\n';writeFileSync(file,bytes);
+    const file=join(context.directory,'program-request.json'),bytes=JSON.stringify(request)+'\n';this.io.files.write(file,bytes);
     return [fileURLToPath(import.meta.url),'--emit-program',file,hash(bytes)];
   }
   private acceptProgram(group:EmitGroup,result:CompilerResult){
     const context=this.contexts.get(group)!;
     const record=acceptOracleProgram(result,{
-      requestSha256:()=>hash(readFileSync(join(context.directory,'program-request.json'))),project:group.project,entry:group.entry,
+      requestSha256:()=>hash(this.io.files.read(join(context.directory,'program-request.json'))),project:group.project,entry:group.entry,
       output:context.producerOutput,filesystem:this.filesystem,toolchainInputs:this.toolchainInputs,
-      recordResult:record=>writeFileSync(join(context.directory,'program-result.json'),JSON.stringify(record,null,2)+'\n'),
+      recordResult:record=>this.io.files.write(join(context.directory,'program-result.json'),JSON.stringify(record,null,2)+'\n'),
     });
     group.sourceInventory=record.inventory;context.record=record;group.options=record.options;group.compilerStatus=0;
     return record.inventory.filter(f=>!f.declaration&&!f.external&&!f.defaultLibrary).map(f=>f.path);
@@ -1209,10 +1280,10 @@ export class OracleWorker{
         const part=relative(context.producerOutput,item.path),file=join(group.output,part);
         if(item.sourceFileName&&(/\.[cm]?jsx?$/.test(file)||file.endsWith('.json'))){
           const previous=published.get(item.sourceFileName);
-          if(previous&&hash(readFileSync(previous))!==hash(item.text))throw Error('oracle conflicting emitted TypeScript source: '+item.sourceFileName);
+          if(previous&&hash(this.io.files.read(previous))!==hash(item.text))throw Error('oracle conflicting emitted TypeScript source: '+item.sourceFileName);
           group.emitted[item.sourceFileName]=part;published.set(item.sourceFileName,file);
         }
-        mkdirSync(dirname(file),{recursive:true});writeFileSync(file,item.text);group.compilerOutputs.push(file);
+        this.io.files.mkdir(dirname(file),{recursive:true});this.io.files.write(file,item.text);group.compilerOutputs.push(file);
       }
       // Every selected checked, non-declaration, non-external TypeScript source must have its owner's executable output.
       for(const file of context.targets)if(/\.[cm]?tsx?$/.test(file)&&!group.emitted[file])throw Error('oracle owner closure has no emitted output: '+file+'; project: '+group.project);
@@ -1225,8 +1296,8 @@ export class OracleWorker{
   }
   /** Runtime files keep their original relative positions; Node owns all resolution. */
   private runtimeTree(job:Job,name:string){
-    const began=performance.now(),cpu=process.cpuUsage();
-    const root=join('tree',name),tree=join(job.directory,root);mkdirSync(tree,{recursive:true});
+    const began=this.io.now(),cpu=this.io.cpu();
+    const root=join('tree',name),tree=join(job.directory,root);this.io.files.mkdir(tree,{recursive:true});
     const copied=new Map<string,string>(),directories=new Set<string>(),visited=new Set<string>(),links:{output:string;target:string;text?:string;present?:boolean}[]=[];
     let dependency:DependencyHandle|undefined;
     const localExcluded=new OraclePathPrefixes([...(job.request.outputRoots??[]),...job.originalOutputs,job.request.directory,dirname(this.snapshot),job.directory]);
@@ -1258,7 +1329,7 @@ export class OracleWorker{
         packages.add(name.split('/').slice(0,name.startsWith('@')?2:1).join('/'));
       }}finally{lease.dispose();}
     };
-    for(const group of job.groups)for(const file of group.compilerOutputs)requests(file,readFileSync(file,'utf8'));
+    for(const group of job.groups)for(const file of group.compilerOutputs)requests(file,this.io.files.read(file).toString('utf8'));
     // A project's build-only node_modules is not an installed dependency.
     // Inspect directory/kind answers only, never the excluded product bytes.
     const onlyBuildOutputs=(source:string):boolean=>excluded(source)||
@@ -1266,7 +1337,7 @@ export class OracleWorker{
     const put=(source:string,bytes:Buffer)=>{
       const file=destination(source),digest=hash(bytes),old=copied.get(file);
       if(old&&old!==digest)throw Error('oracle conflicting captured runtime file: '+source);
-      if(!old){requests(source,bytes.toString('utf8'));mkdirSync(dirname(file),{recursive:true});writeFileSync(file,bytes);copied.set(file,digest);}
+      if(!old){requests(source,bytes.toString('utf8'));this.io.files.mkdir(dirname(file),{recursive:true});this.io.files.write(file,bytes);copied.set(file,digest);}
     };
     const copy=(source:string,modules=false)=>{
       if(excluded(source)||visited.has(source))return;
@@ -1278,25 +1349,26 @@ export class OracleWorker{
         const target=resolve(dirname(source),text),output=destination(source),captured=destination(target);
         if(resolve(dirname(output),text)!==captured||![...roots].some(root=>inside(target,root))||excluded(target))throw Error('oracle runtime asset link escapes its captured roots: '+source);
         const present=this.filesystem.runtimeKind(target)!==null;
-        mkdirSync(dirname(output),{recursive:true});symlinkSync(text,output);
+        this.io.files.mkdir(dirname(output),{recursive:true});this.io.files.link(text,output);
         links.push({output:relative(job.directory,output),target:'@runtime/'+relative(job.directory,captured),text,present});
         if(present)copy(target);return;
       }
       const physical=this.filesystem.realpath(source);
       if(this.filesystem.directoryExists(source)){
+        const dependencyRaw=source.endsWith(sep+'node_modules')?this.io.environment().NTS_ORACLE_DEPENDENCIES:undefined;
         if(source.endsWith(sep+'node_modules')){
           const lock=this.filesystem.readBytes(join(dirname(source),'pnpm-lock.yaml'));
-          if(lock&&!process.env.NTS_ORACLE_DEPENDENCIES)throw Error('oracle dependency capability NTS_ORACLE_DEPENDENCIES is missing: '+source);
-          if(lock&&process.env.NTS_ORACLE_DEPENDENCIES&&!inside(source,JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES).source))throw Error('oracle dependency capability does not own locked modules: '+source);
+          if(lock&&!dependencyRaw)throw Error('oracle dependency capability NTS_ORACLE_DEPENDENCIES is missing: '+source);
+          if(lock&&dependencyRaw&&!inside(source,JSON.parse(dependencyRaw).source))throw Error('oracle dependency capability does not own locked modules: '+source);
         }
-        if(source.endsWith(sep+'node_modules')&&process.env.NTS_ORACLE_DEPENDENCIES){
-          const cap=JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES);
+        if(dependencyRaw){
+          const cap=JSON.parse(dependencyRaw);
           const origin=inside(source,cap.source)?source:physical;
           if(inside(origin,cap.source)){
-            dependency=dependencies();const target=join(dirname(dependency.record),'tree',relative(cap.source,origin));
+            dependency=this.io.dependencies();const target=join(dirname(dependency.record),'tree',relative(cap.source,origin));
             if(!dependency.image.entries.some(item=>item.path===relative(cap.source,origin)&&item.kind==='directory')){
               if(!onlyBuildOutputs(source))throw Error('oracle dependency directory was not captured: '+source);
-              directories.add(source);mkdirSync(destination(source),{recursive:true});
+              directories.add(source);this.io.files.mkdir(destination(source),{recursive:true});
               for(const name of this.filesystem.runtimeEntries(source))copy(join(source,name));
               return;
             }
@@ -1319,25 +1391,25 @@ export class OracleWorker{
                 if(!selected.some(file=>inside(file,workspace.target))){unobserved.add(origin);return;}
                 if(this.filesystem.readlink(origin)!==workspace.text||this.filesystem.realpath(origin)!==workspace.target)throw Error('oracle workspace dependency alias changed: '+origin);
                 const captured=destination(workspace.target),text=relative(dirname(output),captured);
-                mkdirSync(dirname(output),{recursive:true});symlinkSync(text,output);
+                this.io.files.mkdir(dirname(output),{recursive:true});this.io.files.link(text,output);
                 links.push({output:relative(job.directory,output),target:'@runtime/'+relative(job.directory,captured),text,present:true});return;
               }
               const emitted=selected.some(file=>inside(file,origin)),projectsWorkspace=[...workspaceLinks.keys()].some(path=>inside(path,origin));
               if((emitted||projectsWorkspace)&&this.filesystem.directoryExists(origin)){
-                mkdirSync(output,{recursive:true});
+                this.io.files.mkdir(output,{recursive:true});
                 const names=emitted?this.filesystem.runtimeEntries(origin):[...(children.get(origin)??[])].sort();
                 for(const name of names)project(join(origin,name),join(output,name),join(target,name));
-              }else{mkdirSync(dirname(output),{recursive:true});symlinkSync(target,output);links.push({output:relative(job.directory,output),target:'@dependencies/'+relative(join(dirname(dependency!.record),'tree'),target)});}
+              }else{this.io.files.mkdir(dirname(output),{recursive:true});this.io.files.link(target,output);links.push({output:relative(job.directory,output),target:'@dependencies/'+relative(join(dirname(dependency!.record),'tree'),target)});}
             };
             project(source,destination(source),target);completeNamespaces.add(source);return;
           }
         }
-        directories.add(source);mkdirSync(destination(source),{recursive:true});
+        directories.add(source);this.io.files.mkdir(destination(source),{recursive:true});
         if(modules){
           for(const name of packages){
             const file=join(source,name);
             if(!this.filesystem.directoryExists(file)&&!this.filesystem.fileExists(file))continue;
-            if(name.startsWith('@')){const scope=dirname(file);directories.add(scope);mkdirSync(destination(scope),{recursive:true});}
+            if(name.startsWith('@')){const scope=dirname(file);directories.add(scope);this.io.files.mkdir(destination(scope),{recursive:true});}
             copy(file);
           }
         }else for(const name of this.filesystem.runtimeEntries(source))copy(join(source,name));
@@ -1372,7 +1444,7 @@ export class OracleWorker{
         // unrelated siblings remain outside this finite closure.
         const javascript=emitted.get(file);
         if(javascript||/\.[cm]?jsx?$/.test(file)){
-          const text=javascript?readFileSync(javascript,'utf8'):this.filesystem.readFile(file);
+          const text=javascript?this.io.files.read(javascript).toString('utf8'):this.filesystem.readFile(file);
           if(text!==null){
             const lease=this.api.createSourceFile(javascript??file,text);
             try{for(const literal of lease.sourceFile.imports){
@@ -1391,7 +1463,7 @@ export class OracleWorker{
         if(![...roots].some(root=>inside(file,root)))roots.add(dirname(file));
         for(let directory=dirname(file);[...roots].some(root=>inside(directory,root));directory=dirname(directory)){
           if(!this.filesystem.directoryExists(directory))throw Error('oracle runtime parent disappeared: '+directory);
-          directories.add(directory);mkdirSync(destination(directory),{recursive:true});
+          directories.add(directory);this.io.files.mkdir(destination(directory),{recursive:true});
           if(directory===dirname(directory))break;
         }
         copy(file);
@@ -1401,9 +1473,9 @@ export class OracleWorker{
     for(const {source,physical} of declared){
       if(source!==physical){
         const output=destination(source),target=destination(physical);
-        mkdirSync(dirname(output),{recursive:true});
-        if(existsSync(output))throw Error('oracle runtime alias namespace is occupied: '+source);
-        symlinkSync(relative(dirname(output),target),output);
+        this.io.files.mkdir(dirname(output),{recursive:true});
+        if(this.io.files.exists(output))throw Error('oracle runtime alias namespace is occupied: '+source);
+        this.io.files.link(relative(dirname(output),target),output);
         links.push({output:relative(job.directory,output),target:'@runtime/'+relative(job.directory,target)});
       }
     }
@@ -1443,25 +1515,25 @@ export class OracleWorker{
     }
     // An empty package scope has no type and preserves Node syntax detection,
     // while stopping an unrelated scratch ancestor's package from leaking in.
-    const shield=join(tree,'package.json');if(!copied.has(shield))writeFileSync(shield,'{}\n');
+    const shield=join(tree,'package.json');if(!copied.has(shield))this.io.files.write(shield,'{}\n');
     const files:{source:string;output:string;group:string;execution:string;tree:string}[]=[],sources:Record<string,string>={};
     for(const group of job.groups)for(const [source,output] of Object.entries(group.emitted)){
-      const file=join(group.output,output),bytes=readFileSync(file);
+      const file=join(group.output,output),bytes=this.io.files.read(file);
       if(!(job.files.get(group)??[]).includes(source))throw Error('oracle emitted source is outside its captured program: '+source);
       const original=destination(source),execution=original.slice(0,-extname(source).length)+extname(file),route=relative(job.directory,execution),previous=sources[source];
-      if(previous&&(previous!==route||hash(readFileSync(join(job.directory,previous)))!==hash(bytes)))throw Error('oracle conflicting emitted TypeScript source: '+source);
+      if(previous&&(previous!==route||hash(this.io.files.read(join(job.directory,previous)))!==hash(bytes)))throw Error('oracle conflicting emitted TypeScript source: '+source);
       if(previous)continue;
-      mkdirSync(dirname(execution),{recursive:true});writeFileSync(execution,bytes);
+      this.io.files.mkdir(dirname(execution),{recursive:true});this.io.files.write(execution,bytes);
       const map=group.maps[output];
       if(map?.kind==='file'){
         const target=execution+'.oracle.map';
-        if(existsSync(target))throw Error('oracle runtime source-map namespace is occupied: '+target);
-        if(map.input.sha256!==null)writeFileSync(target,readFileSync(join(group.output,map.output)));
+        if(this.io.files.exists(target))throw Error('oracle runtime source-map namespace is occupied: '+target);
+        if(map.input.sha256!==null)this.io.files.write(target,this.io.files.read(join(group.output,map.output)));
       }
       sources[source]=route;files.push({source,output:relative(job.directory,file),group:relative(job.directory,group.output),execution:route,tree:root});
     }
-    const paths:string[]=[];let bytes=0,allocatedBytes=lstatSync(tree).blocks*512,regularFiles=0;
-    const inventory=(directory:string)=>{for(const item of readdirSync(directory,{withFileTypes:true})){const file=join(directory,item.name),info=lstatSync(file);allocatedBytes+=info.blocks*512;if(info.isFile()){bytes+=info.size;regularFiles++;}paths.push(relative(tree,file));if(item.isDirectory())inventory(file);}};
+    const paths:string[]=[];let bytes=0,allocatedBytes=this.io.files.stat(tree).blocks*512,regularFiles=0;
+    const inventory=(directory:string)=>{for(const item of this.io.files.directory(directory)){const file=join(directory,item.name),info=this.io.files.stat(file);allocatedBytes+=info.blocks*512;if(info.isFile()){bytes+=info.size;regularFiles++;}paths.push(relative(tree,file));if(item.isDirectory())inventory(file);}};
     inventory(tree);
     // Logical corpus paths keep their realpath relation inside the capture.
     // The read guard also knows every captured descendant through each alias.
@@ -1477,15 +1549,15 @@ export class OracleWorker{
     const identity=capturedModuleIdentity(aliases),owner=(path:string)=>{const key=identity(path);if(key===null)throw Error('oracle coverage has a cyclic module identity: '+path);return key;};
     const packageFacts=new Map<CapturedModulePath,RuntimeCoverage['packages'][number]>();
     for(const [file,sha256] of copied)if(basename(file)==='package.json'){
-      const directory=owner(original(dirname(file))),fact={directory,sha256,...capturedPackageMetadata(dirname(file))},previous=packageFacts.get(directory);
+      const directory=owner(original(dirname(file))),fact={directory,sha256,...this.io.files.packageMetadata(dirname(file))},previous=packageFacts.get(directory);
       if(previous&&JSON.stringify(previous)!==JSON.stringify(fact))throw Error('oracle conflicting package owner: '+directory);
       packageFacts.set(directory,fact);
     }
     const canonical=(paths:Iterable<string>)=>[...new Set([...paths].map(owner))].sort();
     const relevantExcluded=new OraclePathPrefixes([...this.outputRoots.overlapping(copyRoots),...localExcluded.overlapping(copyRoots),...unobserved]);
     const coverage:RuntimeCoverage={version:3,recipe:ORACLE_NODE_RESOLUTION_RECIPE,aliases,roots:canonical([...roots].filter(root=>directories.has(root))),excluded:canonical(relevantExcluded.paths),directories:canonical(directories),packages:[...packageFacts.values()].sort((a,b)=>a.directory.localeCompare(b.directory,'en'))};
-    const usage=process.cpuUsage(cpu);
-    return {root,files,sources,paths,links,coverage,dependency,cost:{wallMs:performance.now()-began,cpuUsec:usage.user+usage.system,bytes,allocatedBytes,regularFiles}};
+    const usage=this.io.cpu(cpu);
+    return {root,files,sources,paths,links,coverage,dependency,cost:{wallMs:this.io.now()-began,cpuUsec:usage.user+usage.system,bytes,allocatedBytes,regularFiles}};
   }
   private runtimeTrees(job:Job){
     const localOutputRoots=new OraclePathPrefixes(job.request.outputRoots??[]);
@@ -1496,20 +1568,20 @@ export class OracleWorker{
     const sources:Record<string,string>={};
     for(const tree of trees)for(const [source,execution] of Object.entries(tree.sources)){
       const previous=sources[source];
-      if(previous&&hash(readFileSync(join(job.directory,previous)))!==hash(readFileSync(join(job.directory,execution))))throw Error('oracle conflicting emitted TypeScript source: '+source);
+      if(previous&&hash(this.io.files.read(join(job.directory,previous)))!==hash(this.io.files.read(join(job.directory,execution))))throw Error('oracle conflicting emitted TypeScript source: '+source);
       sources[source]??=execution;
     }
     return {trees:trees.map(tree=>({root:tree.root,paths:tree.paths,coverage:tree.coverage})),files:trees.flatMap(tree=>tree.files),links:trees.flatMap(tree=>tree.links),sources,dependency:trees.find(tree=>tree.dependency)?.dependency,
       application:trees.find(tree=>tree.root==='tree/application')?.cost};
   }
   private async publish(jobs:Job[],run:CompilerResult):Promise<OraclePrepared[]>{
-    const publicationBegan=performance.now(),publicationCpu=process.cpuUsage();
+    const publicationBegan=this.io.now(),publicationCpu=this.io.cpu();
     const trees=new Map<Job,ReturnType<OracleWorker['runtimeTrees']>>();
     const inputs:Record<string,string>={};
     if(this.closed)throw Error('oracle preparation canceled before publication');
     for(const job of jobs)for(const group of job.groups){
       if(group.compilerStatus!==0)throw Error('oracle TypeScript project did not complete: '+group.project);
-      sourceMaps(group,this.filesystem,this.contexts.get(group)!.producerOutput);
+      sourceMaps(group,this.filesystem,this.contexts.get(group)!.producerOutput,this.io.files);
       if(!emittedPath(group,group.entry))throw Error('oracle TypeScript did not emit '+group.entry);
     }
     for(const job of jobs)trees.set(job,this.runtimeTrees(job));
@@ -1517,15 +1589,15 @@ export class OracleWorker{
       if(this.filesystem.readlink(file)!==null||this.filesystem.fileExists(file)||this.filesystem.directoryExists(file))throw Error('oracle declared absent input appeared: '+file);
     const localExcluded=new OraclePathPrefixes([this.ownerCache,...jobs.flatMap(job=>[job.request.directory,...job.request.outputRoots??[]])]);
     const observations=this.filesystem.captured(path=>this.outputRoots.has(path)||localExcluded.has(path));
-    const validation=validateHostObservations(observations);
+    const validation=this.filesystem.validate(observations);
     for(const observation of observations)if(observation.kind==='file'&&typeof observation.value==='string')inputs[observation.path]=observation.value;
     const pending:OraclePrepared[]=[];
     for(const job of jobs){
-      const {directory}=job,assets=join(directory,'assets');mkdirSync(assets);
+      const {directory}=job,assets=join(directory,'assets');this.io.files.mkdir(assets);
       for(const file of ORACLE_RUNTIME_FILES){
-        const target=join(assets,file);mkdirSync(dirname(target),{recursive:true});writeFileSync(target,readFileSync(join(HERE,file)));
+        const target=join(assets,file);this.io.files.mkdir(dirname(target),{recursive:true});this.io.files.write(target,this.io.files.read(join(HERE,file)));
       }
-      writeFileSync(join(assets,'package.json'),'{"type":"module"}\n');
+      this.io.files.write(join(assets,'package.json'),'{"type":"module"}\n');
       const outputs:Record<string,string>={};
       const tree=trees.get(job)!,sources=tree.sources;
       const imports=job.groups.flatMap(group=>ownerImports(this.contexts.get(group)!.record!).filter(item=>this.contexts.get(group)!.targets.has(item.file)).map(item=>{
@@ -1534,54 +1606,54 @@ export class OracleWorker{
         return {file:item.file,specifier:item.specifier,target,project:this.filesystem.realpath(project),execution,relationSha256:item.relationSha256};
       }));
       for(const group of job.groups){
-        for(const file of entries(group.output))outputs[relative(directory,file)]=hash(readFileSync(file));
+        for(const file of this.io.files.entries(group.output))outputs[relative(directory,file)]=hash(this.io.files.read(file));
       }
-      for(const runtime of tree.trees)for(const file of entries(join(directory,runtime.root)))if(!tree.links.some(link=>join(directory,link.output)===file))outputs[relative(directory,file)]=hash(readFileSync(file));
-      for(const source of Object.keys(sources))if(inputs[source]!==hash(readFileSync(source)))throw Error('oracle emitted source has no matching filesystem observation: '+source);
+      for(const runtime of tree.trees)for(const file of this.io.files.entries(join(directory,runtime.root)))if(!tree.links.some(link=>join(directory,link.output)===file))outputs[relative(directory,file)]=hash(this.io.files.read(file));
+      for(const source of Object.keys(sources))if(inputs[source]!==hash(this.io.files.read(source)))throw Error('oracle emitted source has no matching filesystem observation: '+source);
       const runtimeTrees=tree.trees.map(tree=>({...tree,absent:(job.request.declarations?.absent??[]).map(file=>relative(parse(file).root,file)).filter(file=>!tree.paths.includes(file))}));
       const checkerImports=job.groups.flatMap(group=>this.contexts.get(group)!.record!.checkerImports.filter(item=>this.contexts.get(group)!.targets.has(item.file)));
       const runtimeIndex={trees:runtimeTrees,files:tree.files,links:tree.links,checkerImports};
       const index=Buffer.from(JSON.stringify({version:9,...runtimeIndex})+'\n');
-      writeFileSync(join(directory,'source-index.json'),index);outputs['source-index.json']=hash(index);
+      this.io.files.write(join(directory,'source-index.json'),index);outputs['source-index.json']=hash(index);
       const manifest=join(directory,'manifest.json'),loaderState=join(directory,'loader-state.json');
       const groups=job.groups.map(group=>({...group,output:relative(directory,group.output),compilerOutputs:group.compilerOutputs.map(file=>relative(directory,file)),
         sourceInventory:group.sourceInventory.map(file=>({...file,path:file.path.startsWith(this.snapshot+sep)?'@toolchain/'+relative(this.snapshot,file.path):file.path})),
         options:{...group.options,...emitOptions(relative(directory,group.output),group.options)}}));
       const declaration=job.request.declarations;
       const declarations=declaration?JSON.stringify(declaration):undefined;
-      if(declaration)for(const [file,expected] of Object.entries(declaration.files))if(hash(readFileSync(file))!==expected)throw Error('oracle declared input changed during preparation: '+file);
-      if(declaration){for(const file of declaration.absent)if(existsSync(file))throw Error('oracle declared absent input appeared: '+file);}
+      if(declaration)for(const [file,expected] of Object.entries(declaration.files))if(hash(this.io.files.read(file))!==expected)throw Error('oracle declared input changed during preparation: '+file);
+      if(declaration){for(const file of declaration.absent)if(this.io.files.exists(file))throw Error('oracle declared absent input appeared: '+file);}
       const identity={...this.identity,...(declarations?{declarationsSha256:hash(declarations)}:{})};
       const preloads=(job.request.preloads??[]).map(item=>this.filesystem.realpath(resolve(typeof item==='string'?item:item.entry)));
-      const stored:OracleManifest={version:3,preloads,imports,observations,status:'complete',identity,...(tree.dependency?{dependencies:{semanticSha256:tree.dependency.sha256,nodeVersion:process.versions.node}}:{}),entry:job.entry,project:job.project,roots:job.request.roots?.map(path=>this.filesystem.realpath(path))??null,groups,inputs,outputs,sources,...(declarations?{declarations}:{})};
-      try{writeFileSync(join(directory,'validation.json'),JSON.stringify(validation)+'\n');}catch{/* Missing cost evidence is not a semantic verdict. */}
-      writeFileSync(join(directory,'emit.stdout'),run.stdout);writeFileSync(join(directory,'emit.stderr'),run.stderr);
-      const raw=process.env.NTS_ORACLE_DEPENDENCIES,cap=raw?JSON.parse(raw):null,scope=cap&&ownerRunScope(cap);
-      const owner=scope?JSON.parse(process.env.NTS_GATE_ENV_CONTEXT??'null')?.resolutionOwner:undefined;
-      const sessionDirectory=scope&&process.platform==='linux'?nodeResolutionDirectory(owner):join(directory,'resolution');
-      stored.runtimeIndex=await publishRuntimeSnapshot(directory,stored,runtimeIndex,{api:this.api,ast:this.runtimeSyntax},sessionDirectory,owner?.pid??this.resolutionOwnerPid,tree.dependency);
+      const stored:OracleManifest={version:3,preloads,imports,observations,status:'complete',identity,...(tree.dependency?{dependencies:{semanticSha256:tree.dependency.sha256,nodeVersion:this.io.nodeVersion}}:{}),entry:job.entry,project:job.project,roots:job.request.roots?.map(path=>this.filesystem.realpath(path))??null,groups,inputs,outputs,sources,...(declarations?{declarations}:{})};
+      try{this.io.files.write(join(directory,'validation.json'),JSON.stringify(validation)+'\n');}catch{/* Missing cost evidence is not a semantic verdict. */}
+      this.io.files.write(join(directory,'emit.stdout'),run.stdout);this.io.files.write(join(directory,'emit.stderr'),run.stderr);
+      const raw=this.io.environment().NTS_ORACLE_DEPENDENCIES,cap=raw?JSON.parse(raw):null,scope=cap&&this.io.ownerScope(cap);
+      const owner=scope?JSON.parse(this.io.environment().NTS_GATE_ENV_CONTEXT??'null')?.resolutionOwner:undefined;
+      const sessionDirectory=scope&&this.io.platform==='linux'?nodeResolutionDirectory(owner):join(directory,'resolution');
+      stored.runtimeIndex=await this.io.publishSnapshot(directory,stored,runtimeIndex,{api:this.api,ast:this.runtimeSyntax},sessionDirectory,owner?.pid??this.resolutionOwnerPid,tree.dependency);
       const manifestBytes=Buffer.from(JSON.stringify(stored,null,2)+'\n');
-      writeFileSync(manifest+'.pending',manifestBytes);
+      this.io.files.write(manifest+'.pending',manifestBytes);
       const snapshot:OracleSnapshotIdentity={version:1,index:stored.runtimeIndex,manifestSha256:hash(manifestBytes),assets:stored.runtimeAssets};
-      pending.push({manifest,loaderState,identity,snapshot,args:JSON.parse(readFileSync(fileURLToPath(new URL('./oracle-toolchain.json',import.meta.url)),'utf8')).execution.args,
+      pending.push({manifest,loaderState,identity,snapshot,args:JSON.parse(this.io.files.read(fileURLToPath(new URL('./oracle-toolchain.json',import.meta.url))).toString('utf8')).execution.args,
         env:{NTS_ORACLE_EMIT_MANIFEST:manifest,NTS_ORACLE_EMIT_STATUS:loaderState,NTS_ORACLE_TYPESCRIPT:this.binding.root,NTS_ORACLE_SNAPSHOT:JSON.stringify(snapshot)}});
     }
     // Conflicting roots, changed declarations or a missing output invalidate
     // the whole batch before any member becomes consumable.
-    validateHostObservations(observations);
+    this.filesystem.validate(observations);
     for(const prepared of pending){
       const directory=dirname(prepared.manifest);
-      for(const file of ['tree','runtime-index','assets'])protect(join(directory,file));
-      const stored:OracleManifest=JSON.parse(readFileSync(prepared.manifest+'.pending','utf8'));
-      for(const group of stored.groups)protect(join(directory,group.output));
-      renameSync(prepared.manifest+'.pending',prepared.manifest);
+      for(const file of ['tree','runtime-index','assets'])this.io.files.protect(join(directory,file));
+      const stored:OracleManifest=JSON.parse(this.io.files.read(prepared.manifest+'.pending').toString('utf8'));
+      for(const group of stored.groups)this.io.files.protect(join(directory,group.output));
+      this.io.files.rename(prepared.manifest+'.pending',prepared.manifest);
     }
-    const publicationUsage=process.cpuUsage(publicationCpu);
-    const publication={wallMs:performance.now()-publicationBegan,cpuUsec:publicationUsage.user+publicationUsage.system,scope:'whole batch publication including all runtime copies, inventories, output hashing and both host replays; own process only'};
+    const publicationUsage=this.io.cpu(publicationCpu);
+    const publication={wallMs:this.io.now()-publicationBegan,cpuUsec:publicationUsage.user+publicationUsage.system,scope:'whole batch publication including all runtime copies, inventories, output hashing and both host replays; own process only'};
     for(const job of jobs){
       const application=trees.get(job)!.application;if(!application)continue;
-      const index=readFileSync(join(job.directory,'source-index.json'));
-      writeFileSync(join(job.directory,'application-capture.json'),JSON.stringify({version:1,sourceIndexSha256:hash(index),treeCopy:application,publication,
+      const index=this.io.files.read(join(job.directory,'source-index.json'));
+      this.io.files.write(join(job.directory,'application-capture.json'),JSON.stringify({version:1,sourceIndexSha256:hash(index),treeCopy:application,publication,
         wallMs:publication.wallMs,cpuUsec:publication.cpuUsec,bytes:application.bytes,allocatedBytes:application.allocatedBytes,regularFiles:application.regularFiles})+'\n');
     }
     return pending;
@@ -1589,7 +1661,7 @@ export class OracleWorker{
   /** All preparation uses the same asynchronous batch path. Schedulers can
    * continue draining existing child pipes during compiler and probe work. */
   async prepare(request:OracleOptions):Promise<OraclePrepared>{
-    const [prepared]=await this.prepareBatch([request],invoke);
+    const [prepared]=await this.prepareBatch([request],this.io.run);
     if(!prepared)throw Error('oracle request did not publish its prepared member');
     return prepared;
   }
@@ -1608,10 +1680,10 @@ export class OracleWorker{
         if(this.contexts.get(group)!.record)continue;
         if(signal?.aborted)throw Error('oracle preparation canceled before project start');
         project=group.project;
-        const args=this.command(group),cwd=dirname(group.project),started=performance.now();
-        const result=await run(process.execPath,args,cwd);
-        writeFileSync(join(dirname(group.output),'command.json'),JSON.stringify({compiler:process.execPath,args,cwd,status:result.status,wallMs:performance.now()-started})+'\n');
-        writeFileSync(join(dirname(group.output),'compiler.stdout'),result.stdout);writeFileSync(join(dirname(group.output),'compiler.stderr'),result.stderr);
+        const args=this.command(group),cwd=dirname(group.project),started=this.io.now();
+        const result=await run(this.io.executable,args,cwd);
+        this.io.files.write(join(dirname(group.output),'command.json'),JSON.stringify({compiler:this.io.executable,args,cwd,status:result.status,wallMs:this.io.now()-started})+'\n');
+        this.io.files.write(join(dirname(group.output),'compiler.stdout'),result.stdout);this.io.files.write(join(dirname(group.output),'compiler.stderr'),result.stderr);
         const completed=this.completed(result);results.push(completed);this.acceptProgram(group,completed);
       }
       for(const group of job.groups)if(this.contexts.get(group)!.record)this.expandOwners(job,group);
@@ -1620,7 +1692,7 @@ export class OracleWorker{
       this.finishOwners(job);
       }catch(error){
         failures.push(error);
-        try{writeFileSync(join(job.directory,'member-result.json'),JSON.stringify({entry:job.entry,project,status:error instanceof TypeScriptDiagnosticError?'diagnostic':'instrument',reason:String(error),...(error instanceof TypeScriptDiagnosticError?{compilerStatus:error.status,diagnostics:error.diagnostics}:{})})+'\n');}catch(recordError){failures.push(recordError);}
+        try{this.io.files.write(join(job.directory,'member-result.json'),JSON.stringify({entry:job.entry,project,status:error instanceof TypeScriptDiagnosticError?'diagnostic':'instrument',reason:String(error),...(error instanceof TypeScriptDiagnosticError?{compilerStatus:error.status,diagnostics:error.diagnostics}:{})})+'\n');}catch(recordError){failures.push(recordError);}
       }}
       if(signal?.aborted)throw Error('oracle preparation canceled before publication');
       if(failures.length){

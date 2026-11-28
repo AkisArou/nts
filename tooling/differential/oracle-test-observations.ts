@@ -1,9 +1,9 @@
 import {createHash} from 'node:crypto';
 import {dirname,join,resolve,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {acceptOracleProgram,emitOptions,type EmitOptions,type OracleExecutionIO,type OracleIdentity,type OraclePrepared,type OracleRuntimeNode,type ProgramEmission} from './oracle-emit.ts';
+import {acceptOracleProgram,emitOptions,emitProgram,type EmitOptions,type OracleExecutionIO,type OracleIdentity,type OracleOwnerCacheIO,type OraclePrepared,type OracleRuntimeNode,type ProgramEmission} from './oracle-emit.ts';
 import {OracleFilesystem,type OracleFilesystemQueries} from './oracle-filesystem.ts';
-import {capturedModuleIdentity,oracleModuleHooks,OracleResolutionDomain,ORACLE_NODE_RESOLUTION_RECIPE,oracleRuntimeQueryFacts,type OracleHookInputs} from './oracle-runtime.ts';
+import {capturedModuleIdentity,oracleModuleHooks,OracleResolutionDomain,ORACLE_NODE_RESOLUTION_RECIPE,oracleRuntimeQueryFacts,validateRuntimeObservations,type HostObservation,type ObservationKind,type OracleHookInputs} from './oracle-runtime.ts';
 
 /** Supply only observed operations. Unexpected access fails at its owner. */
 export function observed<T extends object>(owner:string,answers:Partial<T>):T{
@@ -57,6 +57,7 @@ export function executionObservations(){
   });
   return {
     prepared,io,count:()=>streams.size,
+    text:(path:string)=>requiredObservation('execution file',files,path).text,
     write(path:string,text:string){
       const file=files.get(path);
       if(file)file.text=text;else create(path,text);
@@ -137,7 +138,7 @@ export function hookObservations(){
   };
   const hook=oracleModuleHooks(io);
   const context=(parent=root+'/app/main.mjs',conditions=['node','import'])=>({parentURL:pathToFileURL(parent).href,conditions,importAttributes:{}});
-  return {root,roots,io,hook,context,dir,file,packageFile,put,domains,nodes,current,currentBytes,capturedBytes,extensions,events,live:()=>live,routes,sources,assets,entries};
+  return {root,roots,io,hook,context,dir,file,packageFile,put,domains,identity,nodes,current,currentBytes,capturedBytes,extensions,events,live:()=>live,routes,sources,assets,entries};
 }
 
 /** The producer announces the bytes it actually checked and emitted. The
@@ -150,7 +151,7 @@ export function programAcceptanceObservations(source='console.log(19);\n',declar
   const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
   const observedBytes=Object.fromEntries([...files].map(([path,bytes])=>[path,hash(bytes)]));
   const requestSha256='1'.repeat(64);
-  const options:EmitOptions={configFilePath:project,target:13,module:7,moduleResolution:3,noEmit:true};
+  const options:EmitOptions={configFilePath:project as EmitOptions['configFilePath'],target:13,module:7,moduleResolution:3,noEmit:true};
   const preparedOptions={...options,...emitOptions(output,options)};
   const proof={
     beforeFiles:[...files.keys()],afterFiles:[...files.keys()],beforeEdges:[],afterEdges:[],
@@ -181,4 +182,52 @@ export function programAcceptanceObservations(source='console.log(19);\n',declar
     });
   };
   return {root,entry,project,types,compile,accept,reported,files,proof};
+}
+
+export function diagnostics(text:string,cwd:string){
+    try{const record=JSON.parse(text);if(record?.version===1&&'emitSkipped' in record)text=record.diagnostics||record.instrument||text;}catch{}
+    const result:unknown[]=[];
+    for(const line of text.split(/\r?\n/)){
+      const at=/^(.*?)\((\d+),(\d+)\): (error TS\d+:.*)$/.exec(line);
+      if(at)result.push({file:resolve(cwd,at[1]!),line:Number(at[2]),column:Number(at[3]),message:at[4]});
+      else if(/^error TS\d+:/.test(line)||/^\s+\S/.test(line))result.push(line);
+    }
+    return result;
+}
+
+export function ownerEmissionObservations(rows:HostObservation[]){
+  const files=new Map<string,Buffer>(),current=new Map<string,HostObservation>();
+  const key=(kind:ObservationKind,path:string)=>JSON.stringify([kind,path]);
+  for(const row of rows)current.set(key(row.kind,row.path),row);
+  const template=programAcceptanceObservations().compile,records:ProgramEmission[]=[];
+  const calls:Parameters<OracleOwnerCacheIO['report']>[0][]=[];
+  const io:OracleOwnerCacheIO={
+    nodeVersion:'26.13.0',
+    read:file=>requiredObservation('owner cache bytes',files,file),
+    exists:file=>files.has(file),
+    lock:(_path,run)=>run(),
+    validate:rows=>{validateRuntimeObservations(rows,(kind,path)=>requiredObservation('owner input',current,key(kind,path)).value,()=>0);},
+    produce(file,sha256){
+      const request=JSON.parse(io.read(file).toString('utf8'));
+      const record={...structuredClone(template),requestSha256:sha256,project:request.project,
+        options:{...template.options,outDir:request.output},observations:structuredClone([...current.values()])};
+      records.push(record);return record;
+    },
+    writeImmutable(file,text){
+      if(files.has(file))throw Error('owner record already exists: '+file);
+      files.set(file,Buffer.from(text));
+    },
+    publish:(file,text)=>{files.set(file,Buffer.from(text));},
+    remove:file=>{files.delete(file);},
+    report:call=>{calls.push(call);},
+  };
+  const project='/project/tsconfig.json',cache='/owner-cache';
+  const run=(output='/mirror/output',owner=cache)=>{
+    const file='/program-request.json',data=Buffer.from(JSON.stringify({version:1,project,output,cache:owner,
+      compiler:'/typescript/tsc',toolchain:'/typescript',identity:observedOracleIdentity}));
+    const sha=createHash('sha256').update(data).digest('hex');
+    files.set(file,data);
+    return emitProgram(file,sha,io);
+  };
+  return {run,project,calls,records,files,change:(row:HostObservation)=>{current.set(key(row.kind,row.path),row);}};
 }

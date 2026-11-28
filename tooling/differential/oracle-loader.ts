@@ -10,7 +10,7 @@ import {runtimeAssets} from './runtime-paths/main.ts';
 import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
 export * as oracleNodeHarness from './oracle-node-harness.ts';
 import {observeOracleAssets} from './oracle-assets.ts';
-import {dependencySealReady,dependencySealError,checkerImportIdentity,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
+import {dependencySealReady,dependencySealError,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,oracleBootstrapURL,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleModuleProducerSource,verifiedOwnerImportRoutes,oracleCapturedRuntimeFile,oracleHarnessConsumer,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
 import type {OracleSnapshotIdentity,OracleRuntimeNode,OracleRuntimeDescriptor,OracleRuntimeRoute,OwnerImportRoute} from './oracle-emit.ts';
 
 let originalPath:(file:string)=>string=()=>{throw Error('oracle loader has not completed bootstrap');};
@@ -84,7 +84,7 @@ for(const [file,sha256] of Object.entries(descriptor.runtimeAssets??{})){
   if(!file.startsWith('assets/')||!/^[a-f0-9]{64}$/.test(sha256))throw Error('oracle generated bootstrap record is invalid');
   bootstrapFiles.set(route(file),sha256);
 }
-const bootstrap=(value:URL|string)=>{const url=typeof value==='string'?new URL(value):value;if(url.protocol!=='file:'||url.search||url.hash)return undefined;const file=fileURLToPath(url),expected=bootstrapFiles.get(file);if(!expected)return undefined;if(hash(readFileSync(file))!==expected)return instrument(Error('oracle bootstrap asset changed: '+file));const compiled=file.replace(/\.(?:m?ts|m?js)$/, '.mjs');return pathToFileURL(bootstrapFiles.has(compiled)?compiled:file).href;};
+const bootstrap=(value:URL|string)=>oracleBootstrapURL(value,bootstrapFiles,readFileSync,instrument);
 const bootstrapURLs=records.execution.args.filter((argument:string,index:number,args:string[])=>index>0&&args[index-1]==='--import'&&argument.startsWith('data:')) as string[];
 if(bootstrapURLs.length!==1)throw Error('oracle pinned bootstrap identity is ambiguous');
 const bootstrapURL=bootstrapURLs[0]!;
@@ -179,13 +179,9 @@ const assetsBySource={get:(source:string)=>assetRecord(source)?.path,has:(source
 const importsCache=new Map<string,Map<string,OwnerImportRoute>>();
 const ownerImports={get:(source:string)=>{
   let previous=importsCache.get(source);if(previous)return previous;
-  const records=index.get('imports\0'+source) as (OwnerImportRoute&{relation:CheckerImportRelation})[]|undefined;previous=new Map();
-  for(const item of records??[]){
-    const relation=item.relation,selected=getSources(item.target)?.find(value=>value.project===item.project&&value.execution===route(item.execution));
-    if(!relation||checkerImportIdentity(relation)!==item.relationSha256||relation.file!==source||relation.specifier!==item.specifier||relation.target!==item.target||assetRecord(source)?.sha256!==relation.sourceSha256||!selected)return instrument(Error('oracle checker import relation differs from its owner route: '+item.specifier));
-    const same=previous.get(item.specifier);if(same&&(same.target!==item.target||same.project!==item.project||same.execution!==item.execution))return instrument(Error('oracle owner import route is ambiguous: '+item.specifier));
-    previous.set(item.specifier,item);
-  }
+  const records=index.get('imports\0'+source) as (OwnerImportRoute&{relation:CheckerImportRelation})[]|undefined;
+  previous=verifiedOwnerImportRoutes(source,records??[],item=>
+    !!getSources(item.target)?.find(value=>value.project===item.project&&value.execution===route(item.execution)),()=>assetRecord(source)?.sha256,instrument);
   importsCache.set(source,previous);return previous;
 }};
 const domains=new Map<string,OracleResolutionDomain>();
@@ -213,20 +209,12 @@ const queryInputs={runtimeRoots,identity:runtimeIdentity,runtimeKinds,runtimeLin
 const runtimeQueryFacts=(_treeRoot:string,queries:{path:string}[],assetBytes=false)=>oracleRuntimeQueryFacts(queryInputs,queries,assetBytes);
 // An explicit site names an authored input. This qualifies scope only; Node's
 // actual load format still decides whether it is CommonJS outside capture.
-const authoredInputs=new Set<string>(),plainParents=new Set<string>(),plainLoads=new Set<string>();
+const plainParents=new Set<string>(),plainLoads=new Set<string>();
 const governedOriginals=new Map<string,string>();
 const plainInputs=join(dirname(state),'plain-node-inputs.json');
-if(existsSync(plainInputs)){
-  const record=JSON.parse(readFileSync(plainInputs,'utf8'));
-  if(!record||record.version!==1||Object.keys(record).sort().join(',')!=='inputs,manifestSha256,version'||record.manifestSha256!==manifestSha256||!Array.isArray(record.inputs))throw Error('oracle plain Node input identity mismatch');
-  for(const input of record.inputs){
-    const captured=typeof input?.path==='string'?assetsBySource.get(input.path):undefined;
-    if(!input||Object.keys(input).sort().join(',')!=='path,sha256'||!isAbsolute(input.path)||!captured||sources.has(input.path)||
-       authoredInputs.has(input.path)||assetRecord(input.path)?.sha256!==input.sha256||runtimeHashes.get(captured)!==input.sha256)
-      throw Error('oracle plain Node input has no matching captured original: '+String(input?.path));
-    authoredInputs.add(input.path);
-  }
-}
+const authoredInputs=existsSync(plainInputs)?oraclePlainNodeInputs(JSON.parse(readFileSync(plainInputs,'utf8')),manifestSha256,{
+  captured:assetsBySource.get,governed:sources.has,originalHash:path=>assetRecord(path)?.sha256,runtimeHash:runtimeHashes.get,
+}):new Set<string>();
 const plainReceipt=(file:string)=>{
   if(plainParents.has(pathToFileURL(file).href))return;
   plainParents.add(pathToFileURL(file).href);
@@ -236,24 +224,16 @@ originalPath=(file:string)=>{
   const tree=treeFor(file);
   return tree?resolve(parse(descriptor.entry).root,relative(tree.root,file)):file;
 };
-moduleSource=(url:string)=>{
-  if(!url.startsWith('file:'))return null;
-  const file=fileURLToPath(url);
-  return executions.get(file)?.source??outputOwners.get(file)?.source??null;
-};
+moduleSource=(url:string)=>oracleModuleProducerSource(url,file=>executions.get(file)??outputOwners.get(file));
 capturedFile=(source:string)=>{
   try{
-    const plans=[...trees.values()].map(tree=>({tree,proof:domainFiles.get(tree.root)!(join(tree.root,relative(parse(source).root,source)))})).filter(item=>item.proof.complete);
-    if(!plans.length||plans.some(item=>item.proof.file!==plans[0]!.proof.file))throw Error('oracle captured asset query was not observed: '+source);
-    const file=assetsBySource.get(source);
-    if(plans[0]!.proof.file&&!file)throw Error('oracle captured asset query has no published file: '+source);
-    for(const {tree,proof} of plans)validateHostObservations(runtimeQueryFacts(tree.root,proof.queries,true),replayRuntime);
-    return plans[0]!.proof.file?file!:null;
+    return oracleCapturedRuntimeFile(source,[...trees.keys()],(root,path)=>domainFiles.get(root)!(path),assetsBySource.get,
+      (root,queries)=>validateHostObservations(runtimeQueryFacts(root,queries,true),replayRuntime));
   }catch(error){return instrument(error);}
 };
 const authoredCommonJS=(file:string,parent?:string)=>{
   const source=originalPath(file),from=parent&&originalPath(parent);
-  if(sources.has(source)||!assetsBySource.has(source)||!authoredInputs.has(source)&&!(from&&plainParents.has(pathToFileURL(from).href)))
+  if(!qualifiesAuthoredCommonJS(source,from,{governed:sources.has,captured:assetsBySource.has,authored:authoredInputs,plainParents}))
     return instrument(Error('oracle authored CommonJS input is not qualified: '+source));
   plainReceipt(source);return source;
 };
@@ -313,13 +293,11 @@ const workerLaunch=(file:string|null,parent:string,args:unknown,kind:'file'|'eva
   }
   return Object.freeze({context:child.context,args:execution,failed:(error:unknown)=>finish(error,true),ended:(error?:unknown)=>finish(error)});
 };
-let issuedHarnessCapability=false;
-takeHarnessCapability=()=>{
-  if(issuedHarnessCapability||!authoredInputs.size||!executionDriver||!treeFor(executionDriver.path)||!delegatedWorker&&originalPath(executionDriver.path)!==descriptor.entry||runtimeHashes.get(executionDriver.path)!==executionDriver.sha256)
-    return instrument(Error('oracle harness capability is unavailable or already consumed'));
-  issuedHarnessCapability=true;
-  return Object.freeze({commonJS:authoredCommonJS,child:(file:string,parent:string)=>prepareChild(file,parent).context,worker:workerLaunch});
-};
+takeHarnessCapability=oracleHarnessConsumer(
+  ()=>!!(authoredInputs.size&&executionDriver&&treeFor(executionDriver.path)&&(delegatedWorker||originalPath(executionDriver.path)===descriptor.entry)&&runtimeHashes.get(executionDriver.path)===executionDriver.sha256),
+  ()=>Object.freeze({commonJS:authoredCommonJS,child:(file:string,parent:string)=>prepareChild(file,parent).context,worker:workerLaunch}),
+  instrument,
+);
 registerHooks(oracleModuleHooks({
   descriptor,index,trees,treeFor,sources,executions,outputOwners,ownerImports,assetsBySource,runtimeHashes,bootstrapFiles,
   bootstrapURL,bootstrap,plainParents,plainLoads,authoredInputs,governedOriginals,dependencyRoot,dependencySource,dependencyFiles,

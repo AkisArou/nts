@@ -16,7 +16,7 @@ import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {chmodSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {dirname,join,relative,resolve} from "node:path";
+import {dirname,join,relative} from "node:path";
 import {before,afterEach,type TestContext} from "node:test";
 import {OracleWorker,prepareOracle as prepareOracleTemplate,oracleExecution as newOracleExecution,oracleLoaderReady,type OracleOptions,type OraclePrepared} from "./oracle-emit.ts";
 import {REPOSITORY} from "./oracle-services.ts";
@@ -101,16 +101,7 @@ export function ordinaryProject(root:string,files:string[],name='tsconfig.json')
   writeFileSync(file,JSON.stringify({...config,files,include:[]}));return file;
 }
 
-export function diagnostics(text:string,cwd:string){
-    try{const record=JSON.parse(text);if(record?.version===1&&'emitSkipped' in record)text=record.diagnostics||record.instrument||text;}catch{}
-    const result:unknown[]=[];
-    for(const line of text.split(/\r?\n/)){
-      const at=/^(.*?)\((\d+),(\d+)\): (error TS\d+:.*)$/.exec(line);
-      if(at)result.push({file:resolve(cwd,at[1]!),line:Number(at[2]),column:Number(at[3]),message:at[4]});
-      else if(/^error TS\d+:/.test(line)||/^\s+\S/.test(line))result.push(line);
-    }
-    return result;
-}
+export {diagnostics} from './oracle-test-observations.ts';
 
 export async function boundedCompiler(compiler:string,args:string[],cwd:string){
   const run=await activeCommand(compiler,args,{cwd,env:testEnvironment(),idleMs:120_000,cpuBudgetSeconds:120,maxBuffer:32*2**20});

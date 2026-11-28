@@ -286,5 +286,263 @@
         "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
       }
     }
-  ]
+  ],
+  "samples": {
+    "strict-rewrite": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "import { value } from './value.js';\nconsole.log(value);\n",
+          "imports": [
+            "./value.js"
+          ],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/value.js",
+          "text": "export const value = 17;\n",
+          "imports": [],
+          "source": "src/value.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "mts-import": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.mjs",
+          "text": "import { value } from './value.mjs';\nconsole.log(value);\n",
+          "imports": [
+            "./value.mjs"
+          ],
+          "source": "src/main.mts"
+        },
+        {
+          "file": "src/value.mjs",
+          "text": "export const value = 19;\n",
+          "imports": [],
+          "source": "src/value.mts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "cts-import": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.cjs",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst value_cts_1 = require(\"./value.cjs\");\nconsole.log(value_cts_1.value);\n",
+          "imports": [
+            "./value.cjs"
+          ],
+          "source": "src/main.cts"
+        },
+        {
+          "file": "src/value.cjs",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.value = void 0;\nexports.value = 19;\n",
+          "imports": [],
+          "source": "src/value.cts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "nodenext-commonjs": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst value_ts_1 = require(\"./value.js\");\nconsole.log(value_ts_1.value);\n",
+          "imports": [
+            "./value.js"
+          ],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/value.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.value = void 0;\nexports.value = 19;\n",
+          "imports": [],
+          "source": "src/value.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "nodenext-module": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "import { value } from './value.js';\nconsole.log(value);\n",
+          "imports": [
+            "./value.js"
+          ],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/value.js",
+          "text": "export const value = 19;\n",
+          "imports": [],
+          "source": "src/value.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "preserve-types": {
+      "options": {
+        "target": 13,
+        "module": 200,
+        "moduleResolution": 100
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "console.log(this === undefined);\n",
+          "imports": [],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/types.js",
+          "text": "",
+          "imports": [],
+          "source": "src/types.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "preserve-script": {
+      "options": {
+        "target": 13,
+        "module": 200,
+        "moduleResolution": 100
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nconsole.log(this === undefined);\n",
+          "imports": [],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/types.js",
+          "text": "",
+          "imports": [],
+          "source": "src/types.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "decorated": {
+      "options": {
+        "target": 99,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nvar __runInitializers = (this && this.__runInitializers) || function (thisArg, initializers, value) {\n    var useValue = arguments.length > 2;\n    for (var i = 0; i < initializers.length; i++) {\n        value = useValue ? initializers[i].call(thisArg, value) : initializers[i].call(thisArg);\n    }\n    return useValue ? value : void 0;\n};\nvar __esDecorate = (this && this.__esDecorate) || function (ctor, descriptorIn, decorators, contextIn, initializers, extraInitializers) {\n    function accept(f) { if (f !== void 0 && typeof f !== \"function\") throw new TypeError(\"Function expected\"); return f; }\n    var kind = contextIn.kind, key = kind === \"getter\" ? \"get\" : kind === \"setter\" ? \"set\" : \"value\";\n    var target = !descriptorIn && ctor ? contextIn[\"static\"] ? ctor : ctor.prototype : null;\n    var descriptor = descriptorIn || (target ? Object.getOwnPropertyDescriptor(target, contextIn.name) : {});\n    var _, done = false;\n    for (var i = decorators.length - 1; i >= 0; i--) {\n        var context = {};\n        for (var p in contextIn) context[p] = p === \"access\" ? {} : contextIn[p];\n        for (var p in contextIn.access) context.access[p] = contextIn.access[p];\n        context.addInitializer = function (f) { if (done) throw new TypeError(\"Cannot add initializers after decoration has completed\"); extraInitializers.push(accept(f || null)); };\n        var result = (0, decorators[i])(kind === \"accessor\" ? { get: descriptor.get, set: descriptor.set } : descriptor[key], context);\n        if (kind === \"accessor\") {\n            if (result === void 0) continue;\n            if (result === null || typeof result !== \"object\") throw new TypeError(\"Object expected\");\n            if (_ = accept(result.get)) descriptor.get = _;\n            if (_ = accept(result.set)) descriptor.set = _;\n            if (_ = accept(result.init)) initializers.unshift(_);\n        }\n        else if (_ = accept(result)) {\n            if (kind === \"field\") initializers.unshift(_);\n            else descriptor[key] = _;\n        }\n    }\n    if (target) Object.defineProperty(target, contextIn.name, descriptor);\n    done = true;\n};\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.Thing = void 0;\nfunction doubled(target) { return function () { return target() * 2; }; }\nlet Thing = (() => {\n    let _instanceExtraInitializers = [];\n    let _value_decorators;\n    return class Thing {\n        static {\n            const _metadata = typeof Symbol === \"function\" && Symbol.metadata ? Object.create(null) : void 0;\n            _value_decorators = [doubled];\n            __esDecorate(this, null, _value_decorators, { kind: \"method\", name: \"value\", static: false, private: false, access: { has: obj => \"value\" in obj, get: obj => obj.value }, metadata: _metadata }, null, _instanceExtraInitializers);\n            if (_metadata) Object.defineProperty(this, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });\n        }\n        value() { return 5; }\n        constructor() {\n            __runInitializers(this, _instanceExtraInitializers);\n        }\n    };\n})();\nexports.Thing = Thing;\nconsole.log(new Thing().value());\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "undecorated": {
+      "options": {
+        "target": 99,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.Thing = void 0;\nfunction doubled(target) { return function () { return target() * 2; }; }\nclass Thing {\n    value() { return 5; }\n}\nexports.Thing = Thing;\nconsole.log(new Thing().value());\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "set-fields": {
+      "options": {
+        "target": 8,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nclass Base {\n}\nObject.defineProperty(Base.prototype, 'item', { configurable: true, get() { return 0; }, set(value) { console.log('setter', value); } });\nclass Derived extends Base {\n    constructor() {\n        super(...arguments);\n        this.item = 7;\n    }\n}\nnew Derived();\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "define-fields": {
+      "options": {
+        "target": 9,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nclass Base {\n}\nObject.defineProperty(Base.prototype, 'item', { configurable: true, get() { return 0; }, set(value) { console.log('setter', value); } });\nclass Derived extends Base {\n    item = 7;\n}\nnew Derived();\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "runtime-syntax": {
+      "options": {
+        "target": 99,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nvar __runInitializers = (this && this.__runInitializers) || function (thisArg, initializers, value) {\n    var useValue = arguments.length > 2;\n    for (var i = 0; i < initializers.length; i++) {\n        value = useValue ? initializers[i].call(thisArg, value) : initializers[i].call(thisArg);\n    }\n    return useValue ? value : void 0;\n};\nvar __esDecorate = (this && this.__esDecorate) || function (ctor, descriptorIn, decorators, contextIn, initializers, extraInitializers) {\n    function accept(f) { if (f !== void 0 && typeof f !== \"function\") throw new TypeError(\"Function expected\"); return f; }\n    var kind = contextIn.kind, key = kind === \"getter\" ? \"get\" : kind === \"setter\" ? \"set\" : \"value\";\n    var target = !descriptorIn && ctor ? contextIn[\"static\"] ? ctor : ctor.prototype : null;\n    var descriptor = descriptorIn || (target ? Object.getOwnPropertyDescriptor(target, contextIn.name) : {});\n    var _, done = false;\n    for (var i = decorators.length - 1; i >= 0; i--) {\n        var context = {};\n        for (var p in contextIn) context[p] = p === \"access\" ? {} : contextIn[p];\n        for (var p in contextIn.access) context.access[p] = contextIn.access[p];\n        context.addInitializer = function (f) { if (done) throw new TypeError(\"Cannot add initializers after decoration has completed\"); extraInitializers.push(accept(f || null)); };\n        var result = (0, decorators[i])(kind === \"accessor\" ? { get: descriptor.get, set: descriptor.set } : descriptor[key], context);\n        if (kind === \"accessor\") {\n            if (result === void 0) continue;\n            if (result === null || typeof result !== \"object\") throw new TypeError(\"Object expected\");\n            if (_ = accept(result.get)) descriptor.get = _;\n            if (_ = accept(result.set)) descriptor.set = _;\n            if (_ = accept(result.init)) initializers.unshift(_);\n        }\n        else if (_ = accept(result)) {\n            if (kind === \"field\") initializers.unshift(_);\n            else descriptor[key] = _;\n        }\n    }\n    if (target) Object.defineProperty(target, contextIn.name, descriptor);\n    done = true;\n};\nvar __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {\n    if (value !== null && value !== void 0) {\n        if (typeof value !== \"object\" && typeof value !== \"function\") throw new TypeError(\"Object expected.\");\n        var dispose, inner;\n        if (async) {\n            if (!Symbol.asyncDispose) throw new TypeError(\"Symbol.asyncDispose is not defined.\");\n            dispose = value[Symbol.asyncDispose];\n        }\n        if (dispose === void 0) {\n            if (!Symbol.dispose) throw new TypeError(\"Symbol.dispose is not defined.\");\n            dispose = value[Symbol.dispose];\n            if (async) inner = dispose;\n        }\n        if (typeof dispose !== \"function\") throw new TypeError(\"Object not disposable.\");\n        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };\n        env.stack.push({ value: value, dispose: dispose, async: async });\n    }\n    else if (async) {\n        env.stack.push({ async: true });\n    }\n    return value;\n};\nvar __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {\n    return function (env) {\n        function fail(e) {\n            env.error = env.hasError ? new SuppressedError(e, env.error, \"An error was suppressed during disposal.\") : e;\n            env.hasError = true;\n        }\n        var r, s = 0;\n        function next() {\n            while (r = env.stack.pop()) {\n                try {\n                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);\n                    if (r.dispose) {\n                        var result = r.dispose.call(r.value);\n                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });\n                    }\n                    else s |= 1;\n                }\n                catch (e) {\n                    fail(e);\n                }\n            }\n            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();\n            if (env.hasError) throw env.error;\n        }\n        return next();\n    };\n})(typeof SuppressedError === \"function\" ? SuppressedError : function (error, suppressed, message) {\n    var e = new Error(message);\n    return e.name = \"SuppressedError\", e.error = error, e.suppressed = suppressed, e;\n});\nObject.defineProperty(exports, \"__esModule\", { value: true });\nfunction doubled(target) { return function () { return target() * 2; }; }\nlet Thing = (() => {\n    let _instanceExtraInitializers = [];\n    let _value_decorators;\n    return class Thing {\n        static {\n            const _metadata = typeof Symbol === \"function\" && Symbol.metadata ? Object.create(null) : void 0;\n            _value_decorators = [doubled];\n            __esDecorate(this, null, _value_decorators, { kind: \"method\", name: \"value\", static: false, private: false, access: { has: obj => \"value\" in obj, get: obj => obj.value }, metadata: _metadata }, null, _instanceExtraInitializers);\n            if (_metadata) Object.defineProperty(this, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });\n        }\n        value() { return 5; }\n        constructor() {\n            __runInitializers(this, _instanceExtraInitializers);\n        }\n    };\n})();\nvar resource;\nconst env_1 = { stack: [], error: void 0, hasError: false };\ntry {\n    resource = __addDisposableResource(env_1, null, false);\n    console.log(JSON.stringify([new Thing().value(), resource === null, /[a&&a]/v.test('a'), /(?i:a)/.test('A')]));\n}\ncatch (e_1) {\n    env_1.error = e_1;\n    env_1.hasError = true;\n}\nfinally {\n    __disposeResources(env_1);\n}\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "diagnostics": []
+    },
+    "old-runtime-syntax": {
+      "options": {
+        "target": 11,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [],
+      "diagnostics": [
+        2318,
+        18062
+      ]
+    }
+  }
 }
