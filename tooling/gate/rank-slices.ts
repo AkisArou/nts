@@ -5,8 +5,10 @@
 // `nts.slice` carries the same protection: the kernel caps a child's effective
 // protection at its parent's (mm/memcontrol.c's effective_protection). The
 // ancestors above `nts.slice` belong to the system manager; their MemoryLow is
-// the owner's drop-in. Each lower rank's slice is reclaimed into swap before
-// it may take the room a landing needs (MemoryHigh = MemTotal - p90 - floor).
+// the owner's drop-in. The lower ranks carry no MemoryHigh: under pressure the
+// kernel already reclaims them before the protected landing, while a fixed cap
+// throttled every agent job and full-check run into swap with no landing running
+// (2026-11-28: a 10.24 GiB cap stalled the machine and turned a core run red).
 //
 // The properties are set with `systemctl --user set-property --runtime`, a
 // drop-in the user manager keeps until reboot, whether the slice is running
@@ -15,21 +17,19 @@
 // holds, so each admission costs one read.
 import { spawnSync } from "node:child_process";
 import { CPU_WEIGHT, PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
-import { START_FLOOR_BYTES } from "./live-admission.ts";
 
 export type SliceProperties = { CPUWeight?: string; MemoryLow: string; MemoryHigh: string };
 
 const MiB = 2 ** 20;
 const mib = (bytes: number) => String(Math.ceil(Math.max(0, bytes) / MiB) * MiB);
 
-/** What each rank slice, and `nts.slice`, should carry for a landing p90 of `landingP90Bytes` on a machine of `totalBytes`. */
-export function rankSliceProperties(landingP90Bytes: number, totalBytes: number): Record<string, SliceProperties> {
+/** What each rank slice, and `nts.slice`, should carry for a landing p90 of `landingP90Bytes`. */
+export function rankSliceProperties(landingP90Bytes: number): Record<string, SliceProperties> {
   const low = mib(landingP90Bytes);
-  const high = mib(Math.max(START_FLOOR_BYTES, totalBytes - landingP90Bytes - START_FLOOR_BYTES));
   const properties: Record<string, SliceProperties> = { [RANK_SLICE]: { MemoryLow: low, MemoryHigh: "infinity" } };
   for (const rank of PRIORITIES) properties[RANK_SLICES[rank]] = rank === "landing"
     ? { CPUWeight: String(CPU_WEIGHT[rank]), MemoryLow: low, MemoryHigh: "infinity" }
-    : { CPUWeight: String(CPU_WEIGHT[rank]), MemoryLow: "0", MemoryHigh: high };
+    : { CPUWeight: String(CPU_WEIGHT[rank]), MemoryLow: "0", MemoryHigh: "infinity" };
   return properties;
 }
 
@@ -65,8 +65,8 @@ const systemctl: Run = args => {
  * Returns the units it changed. A failure is named and thrown: the caller
  * reports it and admits on, since the slices still hold their last values.
  */
-export function ensureRankSlices(landingP90Bytes: number, totalBytes: number, run: Run = systemctl): string[] {
-  const wanted = rankSliceProperties(landingP90Bytes, totalBytes), units = Object.keys(wanted);
+export function ensureRankSlices(landingP90Bytes: number, run: Run = systemctl): string[] {
+  const wanted = rankSliceProperties(landingP90Bytes), units = Object.keys(wanted);
   const shown = run(["show", "--property=Id,CPUWeight,MemoryLow,MemoryHigh", ...units]);
   if (shown.status !== 0) throw new Error(`systemctl show of the rank slices failed: ${shown.stderr.trim()}`);
   const changes = sliceChanges(wanted, parseShown(shown.stdout, units));
@@ -79,18 +79,18 @@ export function ensureRankSlices(landingP90Bytes: number, totalBytes: number, ru
 
 /** How long a process trusts the rank slices to keep what it last set, before it reads them again. */
 export const RANK_SLICES_KEPT_MS = 10 * 60_000;
-let kept: { landingP90Bytes: number; totalBytes: number; at: number } | undefined;
+let kept: { landingP90Bytes: number; at: number } | undefined;
 
 /**
- * `ensureRankSlices`, once per process for the same landing p90 and machine
+ * `ensureRankSlices`, once per process for the same landing p90
  * until RANK_SLICES_KEPT_MS have passed on the caller's monotonic clock (`now`, HostObservations): a gate run admits each step start,
  * and must not wait on the user manager each time. Null when it trusted
  * what it set before; else the units it changed.
  */
-export function keepRankSlices(landingP90Bytes: number, totalBytes: number, now: number,
-  ensure: (landingP90Bytes: number, totalBytes: number) => string[] = ensureRankSlices): string[] | null {
-  if (kept && kept.landingP90Bytes === landingP90Bytes && kept.totalBytes === totalBytes && now - kept.at < RANK_SLICES_KEPT_MS) return null;
-  const changed = ensure(landingP90Bytes, totalBytes);
-  kept = { landingP90Bytes, totalBytes, at: now };
+export function keepRankSlices(landingP90Bytes: number, now: number,
+  ensure: (landingP90Bytes: number) => string[] = ensureRankSlices): string[] | null {
+  if (kept && kept.landingP90Bytes === landingP90Bytes && now - kept.at < RANK_SLICES_KEPT_MS) return null;
+  const changed = ensure(landingP90Bytes);
+  kept = { landingP90Bytes, at: now };
   return changed;
 }

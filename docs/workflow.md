@@ -2264,8 +2264,9 @@ the tooling strict checker owns the source's type checking.
   - Each rank's work runs in its own slice under `nts.slice` (ranks.ts's
     `RANK_SLICES`). `tooling/gate/rank-slices.ts` gives each slice its rank's
     CPU weight. It gives the landing's slice and `nts.slice` MemoryLow at the
-    landing p90, and each lower rank MemoryHigh at MemTotal less that p90 and
-    the floor. The system units above carry the owner's MemoryLow.
+    landing p90, so under pressure the kernel reclaims the lower ranks first;
+    no rank carries a MemoryHigh. The system units above carry the owner's
+    MemoryLow.
   - A step the kernel killed with no cgroup limit reached is a
     `memory-pressure` instrument result (`killCause`), run again like any
     other.

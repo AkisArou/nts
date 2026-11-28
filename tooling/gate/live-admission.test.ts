@@ -195,19 +195,19 @@ test("a ledger in a test's own directory keeps its queue unless the trial is ask
   assert.equal(readLine(dir, alive).length, 0, "nothing joined the live line");
 });
 
-test("the rank slices: weights by rank, the landing and nts.slice protected to the p90, lower ranks reclaimed above the rest", () => {
-  const wanted = rankSliceProperties(10 * GiB + 1, 32 * GiB);
+test("the rank slices: weights by rank, the landing and nts.slice protected to the p90, and no rank capped", () => {
+  const wanted = rankSliceProperties(10 * GiB + 1);
   const p90 = String(10 * GiB + 2 ** 20);
   assert.deepEqual(wanted[RANK_SLICE], { MemoryLow: p90, MemoryHigh: "infinity" });
   assert.deepEqual(wanted[RANK_SLICES.landing], { CPUWeight: "1000", MemoryLow: p90, MemoryHigh: "infinity" });
-  assert.deepEqual(wanted[RANK_SLICES.agent], { CPUWeight: "100", MemoryLow: "0", MemoryHigh: String(18 * GiB) }, "MemTotal - p90 - floor, rounded up to the MiB");
+  assert.deepEqual(wanted[RANK_SLICES.agent], { CPUWeight: "100", MemoryLow: "0", MemoryHigh: "infinity" }, "a lower rank is reclaimed first under pressure, never capped");
   assert.equal(wanted[RANK_SLICES["full-check"]]!.CPUWeight, "10");
-  assert.equal(rankSliceProperties(30 * GiB, 32 * GiB)[RANK_SLICES.agent]!.MemoryHigh, String(START_FLOOR_BYTES), "never below the start floor");
+  for (const rank of ["agent", "full-check", "culprit-search"] as const) assert.equal(rankSliceProperties(30 * GiB)[RANK_SLICES[rank]]!.MemoryHigh, "infinity", `${rank} is never capped, whatever the landing p90`);
   const shown = parseShown(`Id=nts.slice\nCPUWeight=[not set]\nMemoryLow=0\nMemoryHigh=infinity\n\nId=${RANK_SLICES.landing}\nCPUWeight=1000\nMemoryLow=${p90}\nMemoryHigh=infinity\n`, Object.keys(wanted));
   const changes = sliceChanges(wanted, shown);
   assert.deepEqual(changes.get(RANK_SLICE), [`MemoryLow=${p90}`]);
   assert.equal(changes.has(RANK_SLICES.landing), false, "a slice that already carries its properties is not written");
-  assert.deepEqual(changes.get(RANK_SLICES.agent), ["CPUWeight=100", "MemoryLow=0", `MemoryHigh=${18 * GiB}`], "a slice the manager does not show yet");
+  assert.deepEqual(changes.get(RANK_SLICES.agent), ["CPUWeight=100", "MemoryLow=0", "MemoryHigh=infinity"], "a slice the manager does not show yet");
 });
 
 test("a step killed with no cgroup limit reached was killed by the machine running out; any limit that could have reached keeps it the step's", () => {
@@ -249,13 +249,13 @@ test("a started job's follow writes its settled sample once a minute has passed,
   assert.equal(records().filter(r => r.kind === "settled").length, 1, "a follow told not to settle never does");
 });
 
-test("a process trusts the rank slices it set for the same p90 and machine, and reads them again after ten minutes or a change", () => {
+test("a process trusts the rank slices it set for the same p90, and reads them again after ten minutes or a change", () => {
   const calls: number[] = [];
   const ensure = (p90: number) => { calls.push(p90); return []; };
-  assert.deepEqual(keepRankSlices(7 * GiB, 32 * GiB, 0, ensure), []);
-  assert.equal(keepRankSlices(7 * GiB, 32 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), null);
-  assert.deepEqual(keepRankSlices(8 * GiB, 32 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), [], "a new p90");
-  assert.deepEqual(keepRankSlices(8 * GiB, 32 * GiB, 2 * RANK_SLICES_KEPT_MS, ensure), [], "ten minutes on");
+  assert.deepEqual(keepRankSlices(7 * GiB, 0, ensure), []);
+  assert.equal(keepRankSlices(7 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), null);
+  assert.deepEqual(keepRankSlices(8 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), [], "a new p90");
+  assert.deepEqual(keepRankSlices(8 * GiB, 2 * RANK_SLICES_KEPT_MS, ensure), [], "ten minutes on");
   assert.deepEqual(calls, [7 * GiB, 8 * GiB, 8 * GiB]);
 });
 

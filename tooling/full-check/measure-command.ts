@@ -239,7 +239,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     stage = "waiting in the memory line";
     const machine = line === LEDGER_DIR;
     const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
-      ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.memory().totalBytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
+      ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
         sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).

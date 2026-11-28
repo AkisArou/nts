@@ -65,8 +65,8 @@ export const RANK_SLICE = "nts.slice";
  * Each rank's own slice under `nts.slice`, where every unit and run of that
  * rank is placed (tooling-slice.ts's `newToolingSlice` and `toolingSliceArgs`,
  * the landing service, an agent's unit, the full check's units). Its
- * properties -- the rank's CPU weight, and the landing's MemoryLow or a lower
- * rank's MemoryHigh -- are set by one owner (rank-slices.ts). The rank's
+ * properties -- the rank's CPU weight, and the landing's MemoryLow -- are set
+ * by one owner (rank-slices.ts). The rank's
  * weight therefore shares a contended CPU between ranks, not between runs.
  *
  * Each name is one slice component of the form every slice grammar since

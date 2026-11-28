@@ -1056,7 +1056,7 @@ const slicesFailed = new Set<string>();
 async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal: AbortSignal | undefined, id: string, settle: boolean): Promise<void> {
   const { dir, host, report } = context;
   const prepare = (observation: AdmissionObservation) => {
-    try { keepRankSlices(observation.landingP90Bytes, host.memory().totalBytes, host.now()); }
+    try { keepRankSlices(observation.landingP90Bytes, host.now()); }
     catch (error) {
       if (slicesFailed.has(dir)) return;
       slicesFailed.add(dir);

@@ -12,8 +12,8 @@
 //
 // The floor is the same for every job: nothing here knows or forecasts a
 // job's size. The kernel enforces what admission cannot: the landing's slice
-// is protected (MemoryLow) and the lower ranks' slices are reclaimed first
-// (MemoryHigh), set by rank-slices.ts; the OOM scores (ranks.ts) order kills.
+// is protected (MemoryLow, set by rank-slices.ts), so under pressure the lower
+// ranks' slices are reclaimed first; the OOM scores (ranks.ts) order kills.
 //
 // **The landing headroom** is what a landing is expected to take that it does
 // not hold yet: the p90 of its runs' measured cgroup peaks (`run-peak`
