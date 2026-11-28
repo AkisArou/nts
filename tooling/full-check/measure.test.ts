@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {spawn} from "node:child_process";
-import { candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
+import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, runDiskCapacity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
 import { MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { enterLine, readLine } from "../gate/live-admission.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
@@ -752,6 +752,21 @@ test("a measured candidate reserves in its run folder's own ledger, an owned val
   assert.equal(owned.env.NTS_MEMORY_LEDGER,runLedger(dir));
   const shell=gateEnvironment({...launcher,NTS_MEMORY_LEDGER:runLedger(dir)},{run:join(dir,"launcher"),standalone:true});
   assert.deepEqual(shell.report.experiments.map(experiment=>experiment.name),["NTS_MEMORY_LEDGER"],"the same value from a shell makes the run an experiment");
+});
+
+test("a measured candidate admits disk by a capability of its run folder's that names no pool, an owned value that keeps the run canonical",t=>{
+  const dir=newTestScratch("measure-candidate-disk");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const packet=candidateDiskCapacity(undefined,dir);
+  assert.equal(packet,runDiskCapacity(dir));
+  assert.deepEqual(JSON.parse(readFileSync(packet,"utf8")),{version:1,pool:null},"no pool: a candidate never charges or reclaims the machine's trees");
+  assert.equal(candidateDiskCapacity({NTS_DISK_CAPACITY:"/test/disk.json"},dir),"/test/disk.json","a test's owned capability stands");
+  const launcher={PATH:process.env.PATH,HOME:process.env.HOME};
+  const owned=gateEnvironment(launcher,{run:join(dir,"owned"),standalone:true,owned:{NTS_DISK_CAPACITY:packet,NTS_MEMORY_PRIORITY:"culprit-search"}});
+  assert.equal(owned.report.canonical,true);
+  assert.equal(owned.env.NTS_DISK_CAPACITY,packet);
+  const shell=gateEnvironment({...launcher,NTS_DISK_CAPACITY:packet},{run:join(dir,"launcher"),standalone:true});
+  assert.deepEqual(shell.report.experiments.map(experiment=>experiment.name),["NTS_DISK_CAPACITY"],"the same value from a shell makes the run an experiment");
 });
 
 test("the tooling step's failure identity is its failed and unfinished files, from a complete times report", () => {

@@ -3,7 +3,7 @@
 // canonical environment -- and read back from the run's summary.json.
 import { stripVTControlCharacters } from "node:util";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
@@ -34,6 +34,27 @@ import { RANK_SLICES, type Priority } from "../gate/ranks.ts";
  * `runLedger`), which no other job writes.
  */
 export const candidateLedger = (owned: Readonly<Record<string, string>> | undefined, run: string) => owned?.NTS_MEMORY_LEDGER ?? runLedger(run);
+
+/** Where a measured run's own disk capability sits (`candidateDiskCapacity`). */
+export const runDiskCapacity = (run: string) => join(run, "disk-capacity.json");
+
+/**
+ * The disk capability a measured candidate's own code admits by, an owned
+ * value like its ledger: one a test supplies, else the run folder's own,
+ * which names no pool. The pool and its trees are the machine's, kept by
+ * main's upkeep, never a probe's. A candidate whose code predates admission
+ * by free space (d895f9be0a62) otherwise charges a cold-build promise for
+ * every attached pool tree it reads, live workers' included: on 2026-11-28
+ * that held culprit probes at 0cd07c4baf18, 158ea41a14c7 and 213b5c638852
+ * with 50-60 GiB free above a 40 GiB floor (#1156). Without a pool it admits
+ * by free space and its floor alone, as today's code does with one.
+ */
+export function candidateDiskCapacity(owned: Readonly<Record<string, string>> | undefined, run: string): string {
+  if (owned?.NTS_DISK_CAPACITY) return owned.NTS_DISK_CAPACITY;
+  const path = runDiskCapacity(run);
+  writeFileSync(path, JSON.stringify({ version: 1, pool: null }) + "\n");
+  return path;
+}
 
 /**
  * A step's result as the full check reads it: a skip the policy accepts is a
@@ -354,10 +375,10 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         if (named.status !== 0 || named.error || named.signal) return named;
         slice = toolingSlice({ NTS_TOOLING_SLICE: readFileSync(receipt, "utf8") })!;
       } else slice = newToolingSlice(false, { NTS_TOOLING_SLICE: parentSlice }, placed);
-      // Its own ledger in its run folder (a test's owned one stands): no stale
-      // file of a machine ledger holds it, and the controller has admitted it
-      // (measure-command.ts).
-      const ranked = { ...owned, NTS_MEMORY_PRIORITY: placed, NTS_MEMORY_LEDGER: candidateLedger(options.owned, run) };
+      // Its own ledger and disk capability in its run folder (a test's owned
+      // ones stand): no stale file of a machine ledger and no pool tree holds
+      // it, and the controller has admitted it (measure-command.ts).
+      const ranked = { ...owned, NTS_MEMORY_PRIORITY: placed, NTS_MEMORY_LEDGER: candidateLedger(options.owned, run), NTS_DISK_CAPACITY: candidateDiskCapacity(options.owned, run) };
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
