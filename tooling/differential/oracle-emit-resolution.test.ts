@@ -8,7 +8,7 @@ import * as oracleOwner from './oracle-emit.ts';
 import {closeOracleExecution,oracleExecution,oracleLoaderReady,TypeScriptDiagnosticError,type OracleRuntimeRoute} from './oracle-emit.ts';
 import {parseOraclePackageMetadata} from './oracle-filesystem.ts';
 import {
-  oracleBootstrapURL,oracleModuleHooks,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleHarnessConsumer,parseOracleLoaderEvents,
+  oracleBootstrapURL,oracleModuleHooks,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleHarnessConsumer,parseOracleLoaderEvents,validateRuntimeObservations,
 } from './oracle-runtime.ts';
 import {executionObservations,hookObservations,ownerEmissionObservations} from './oracle-test-observations.ts';
 import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
@@ -142,14 +142,20 @@ test('an uncaptured main target cannot select a captured package fallback',()=>{
   }
 });
 
-test('a package main escape needs complete captured target authority for an ordinary failure',()=>{
-  for(const captured of [false,true]){
-    const f=packageMainObservations(captured,false);
+test('a package main escape needs complete captured target authority for an ordinary failure',async t=>{
+  for(const captured of [true,false])await t.test(captured?'captured missing target':'uncaptured missing target',()=>{
+    const f=packageMainObservations(captured,false),target=f.outside+'/value.cjs';
     const missing=Object.assign(Error('main target does not exist'),{code:'MODULE_NOT_FOUND'});
     const run=()=>f.hook.resolve(f.pkg,f.context,()=>{assert.ok(captured);throw missing;});
-    if(captured){assert.throws(run,error=>error===missing);assert.deepEqual(f.events,[]);}
-    else assert.throws(run,/resolution context was not captured/);
-  }
+    if(captured){
+      assert.throws(run,error=>error===missing);
+      assert.deepEqual(f.events,[]);
+      const facts=f.io.runtimeQueryFacts(f.root,[{path:target}]);
+      assert.ok(facts.some(row=>row.path===target&&row.kind==='runtimeKind'&&row.value===null));
+      f.current.set(target,{kind:'file'});
+      assert.throws(()=>validateRuntimeObservations(facts,f.io.replayRuntime,f.io.now),/runtimeKind changed: .*value.cjs/);
+    }else assert.throws(run,/resolution context was not captured/);
+  });
 });
 
 test('shared imports publish one owner and computed requests cannot borrow an unselected root',async()=>{
@@ -341,18 +347,20 @@ test('authored CommonJS transitions keep TypeScript providers governed',()=>{
   f.sources.delete(source);assert.throws(run,/TypeScript import was not prepared/);
 });
 
-test('authored CommonJS admits its literal ESM closure and holds an unobserved computed target',()=>{
-  const f=hookObservations(),parent='/app/plain.cjs',literal='/app/literal.mjs',unobserved='/app/unknown.mjs';
-  const target=f.root+literal,body='export const value=19;';
-  f.file(target,body);f.assets.set(literal,target);
-  const hooks=oracleModuleHooks({...f.io,plainParents:new Set([pathToFileURL(parent).href])});
-  const load=(source:string)=>{
+test('authored CommonJS admits its literal ESM closure and holds an unobserved computed target',async t=>{
+  for(const literal of [true,false])await t.test(literal?'captured literal':'unobserved computed request',()=>{
+    const f=hookObservations(),parent='/app/plain.cjs',source='/app/outside.mjs';
+    const target=f.root+source,body='export const value=19;';
+    if(literal){f.file(target,body);f.assets.set(source,target);}
+    const hooks=oracleModuleHooks({...f.io,plainParents:new Set([pathToFileURL(parent).href])});
     const selected=hooks.resolve(source,f.context(parent,['node','require']),()=>({url:pathToFileURL(source).href,format:'module'}));
-    return hooks.load(selected.url,{format:'module',conditions:['node','import'],importAttributes:{}},()=>({format:'module',source:body}));
-  };
-  assert.equal(load(literal).source,body);
-  assert.equal(f.io.governedOriginals.get(pathToFileURL(literal).href),pathToFileURL(target).href);
-  assert.throws(()=>load(unobserved),/plain Node transition has no captured owner/);
+    const load=()=>hooks.load(selected.url,{format:'module',conditions:['node','import'],importAttributes:{}},()=>({format:'module',source:body}));
+    if(literal){
+      assert.equal(load().source,body);
+      assert.equal(f.io.governedOriginals.get(pathToFileURL(source).href),pathToFileURL(target).href);
+      assert.deepEqual(f.events,[]);
+    }else assert.throws(load,/plain Node transition has no captured owner/);
+  });
 });
 
 test('non-file ESM transitions hold before either authored or emitted code can run',()=>{
