@@ -36,7 +36,7 @@ import {readRustInputValidation,decodeRustInputSubject} from './rust-input-repor
 import {readRustTestExecution} from './rust-test-execution.ts';
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {durableRecord} from './durable-record.ts';
-import {owingByReach} from './owed.mjs';
+import {owingRulesByReach,targetsOwing} from './owed.mjs';
 
 /** One repository path a test opened without a claim of its target. */
 export type CoverageCandidate={path:string;tracked:'file'|'directory'|null;kind:'endpoint'|'component';source:string;phase:string;requirements:string[];reason:string|null};
@@ -52,8 +52,10 @@ export type UntrackedCandidate=CoverageCandidate&{state:'ignored'|'untracked'|'a
 export type CoverageResult={missed:CoverageDecision[];reached:CoverageDecision[];untracked:UntrackedCandidate[];captures:CaptureReport[]};
 /** The rules a change owes the Rust tests by: owed.mjs's reach, in production. */
 export type ReachChange={path:string;added:boolean;deleted?:boolean;sameMode?:boolean;least?:boolean};
-/** The rules a commit holding these changes owes the Rust tests by. */
-export type TestReach=(changes:readonly ReachChange[])=>readonly string[];
+/** The rules a commit holding these changes owes the Rust tests by; with a
+ * target, only those owing that target: a test's open counts as reached
+ * only when the change runs the test that opened it. */
+export type TestReach=(changes:readonly ReachChange[],target?:string)=>readonly string[];
 /** Requirements a change to the file's bytes alone can alter: a content read,
  * a write that may read, and what the validator could not classify. Each is
  * decided by the least-owing edit of those bytes. A stat is not: what it
@@ -162,11 +164,14 @@ function entries(directory:string,tracked:TrackedPaths):Map<string,string[]>{
 /** Ask selection whether a change to each tracked candidate owes the tests. */
 export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPaths,reach:TestReach):Omit<CoverageResult,'captures'>{
   const memo=new Map<string,string|null>();
+  // The target whose test opened the candidate: a test-runtime open is
+  // reached only by a change that owes that target, never the step alone.
+  let target:string|undefined;
   // `bytes` is the least-owing edit of a file's bytes (a comment, prose), with
   // its mode kept; `edit` is any change of the file in place.
   const owes=(path:string,change:'edit'|'bytes'|'add'='edit')=>{
-    const key=change+':'+path;
-    if(!memo.has(key))memo.set(key,reach([{path,added:change==='add',...(change==='bytes'?{sameMode:true,least:true}:{})}])[0]??null);
+    const key=change+':'+path+':'+(target??'');
+    if(!memo.has(key))memo.set(key,reach([{path,added:change==='add',...(change==='bytes'?{sameMode:true,least:true}:{})}],target)[0]??null);
     return memo.get(key)!;
   };
   // Removing an entry deletes every tracked file under it, in one commit.
@@ -176,15 +181,16 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
   // zero, which more deletions cannot undo. So one file's deletion that owes
   // answers for the entry, and only an entry none of whose first file's
   // deletion owes is asked whole (the `whole` control in its test).
-  const deleting=(path:string)=>reach([{path,added:false,deleted:true}])[0]??null;
+  const deleting=(path:string)=>reach([{path,added:false,deleted:true}],target)[0]??null;
   const removing=(entry:string,files:readonly string[])=>{
-    const key='remove:'+entry;
-    if(!memo.has(key))memo.set(key,(files.length>1?deleting(files[0]!):null)??(reach(files.map(path=>({path,added:false,deleted:true})))[0]??null));
+    const key='remove:'+entry+':'+(target??'');
+    if(!memo.has(key))memo.set(key,(files.length>1?deleting(files[0]!):null)??(reach(files.map(path=>({path,added:false,deleted:true})),target)[0]??null));
     return memo.get(key)!;
   };
   const missed:CoverageDecision[]=[],reached:CoverageDecision[]=[],untracked:UntrackedCandidate[]=[];
   const outside=candidates.filter(candidate=>!candidate.tracked),ignored=tracked.ignored([...new Set(outside.map(candidate=>candidate.path))]);
   for(const candidate of candidates){
+    target=candidate.phase==='test-runtime'?candidate.source:undefined;
     let reachedBy:string|null=null,via:string|null=null;
     if(!candidate.tracked){
       const present=tracked.present(candidate.path);
@@ -276,7 +282,13 @@ export function declaredRustInputs(root:string):Map<string,RuntimeTargetInputs>{
 }
 
 /** Selection's own answer: the rules other than the every-change policy. */
-export const testReach:TestReach=changes=>owingByReach(changes,'tests');
+const selected=new Map<string,ReturnType<typeof owingRulesByReach>>();
+/** Each change is selected once, whichever targets ask about it. */
+export const testReach:TestReach=(changes,target)=>{
+  const key=JSON.stringify(changes);let rules=selected.get(key);
+  if(!rules){rules=owingRulesByReach(changes,'tests');selected.set(key,rules);}
+  return targetsOwing(rules,'tests',target);
+};
 
 export function describeCoverage(result:CoverageResult,limit=40):string[]{
   const line=(gap:CoverageDecision)=>`    ${gap.path||'(the repository root)'} (${gap.tracked??'absent'}, ${gap.requirements.join('+')}, ${gap.phase} of ${gap.source}${gap.reason?': '+gap.reason:''}${gap.removal?'; removing '+gap.removal+' owes nothing':''})`;

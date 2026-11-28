@@ -100,6 +100,8 @@ import {withRustSelectorSource} from './rust-selector-write.ts';
 import {sameOracleObservation} from '../differential/oracle-runtime.ts';
 import {matchesModuleMember,selectionInput} from "./reader-inputs/main.ts";
 import {collectFullGateCensus,runFullGateCensus} from "./full-gate-census.ts";
+import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
+import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** @typedef {import('./rust-selector-selection.ts').RustSelectorOptions&{readonly projectBase?:Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>}} StepSelectorOptions */
 /** @typedef {import('./module-closure.ts').InputSnapshot['projectMatches'][number]&{steps:Set<string>}} StepProjectMatch */
@@ -687,6 +689,8 @@ export const RULES = [
     name: "shared Rust test fixtures",
     when: (/** @type {string} */ p) => p.startsWith("compiler/test-support/"),
     steps: ["tests"],
+    // Its targets are exactly the harnesses and libraries that include it.
+    rustTargets: "reach",
     arms: [{ kind: "valid", asks: "shared source included by integration-test harnesses across crates", run: "the workspace tests" }],
   },
   {
@@ -1407,6 +1411,10 @@ const RUST_INPUT = "a Rust input";
 const TIMING_LINT = "the test timing lint", TIMING_LINT_TEST = "tooling/gate/test-timing.test.ts";
 /** The rule naming the paths that owe every tooling test file: the step's runner reaches them, or no test file does. */
 const WHOLE_TOOLING_SUITE = "the whole tooling suite: the tooling runner reaches the path, or no test file's declared reach does";
+/** The rule naming the paths that owe every Rust test target: no source, manifest or runtime declaration attributes them to one. */
+const ALL_RUST_TARGETS = "every Rust test target: no Cargo source, manifest or runtime declaration attributes the path to a target";
+/** Cargo inputs every target compiles with: the workspace manifest, lock and configuration, and the toolchain. */
+const WORKSPACE_CARGO_INPUT = /^(?:Cargo\.toml|Cargo\.lock|\.cargo\/.*|rust-toolchain(?:\.toml)?|\.?rustfmt\.toml|\.?clippy\.toml)$/;
 /**
  * A path Cargo compiles or configures: the compiler and its runtime, any
  * workspace package's directory (tooling/cli, tooling/bench, ...), Rust
@@ -1489,9 +1497,12 @@ function cargoCrates(execute) {
       const dir = p.directory;
       const targets=runtimeTargets.get(dir)??[];
       const ownedTargets=Object.freeze(targets.map(target=>Object.freeze({...target,kind:Object.freeze([...target.kind])})));
-      out.set(dir, { name: p.name, runtimeTargets:ownedTargets, doctests:targets.some(target=>target.doctests), deps: [...new Set(p.dependencies.filter((d) => d.kind !== "dev").map((d) => d.directory))], users: [] });
+      out.set(dir, { name: p.name, runtimeTargets:ownedTargets, doctests:targets.some(target=>target.doctests), deps: [...new Set(p.dependencies.filter((d) => d.kind !== "dev").map((d) => d.directory))],
+        // A test links its package's dev-dependencies too: what the tests see.
+        linked: [...new Set(p.dependencies.map((d) => d.directory))], users: [], testUsers: [] });
     }
     for (const [dir, c] of out) for (const d of c.deps) out.get(d)?.users.push(dir);
+    for (const [dir, c] of out) for (const d of c.linked) if (d !== dir) out.get(d)?.testUsers.push(dir);
     return out;
   } catch (error) {
     if(error instanceof ToolingInstrumentError)throw error;
@@ -1541,6 +1552,93 @@ export function cargoDirOf(path) {
  * the suite) call into it in their own code, and keep their reach.
  */
 const SELECTED_BY_THE_CLI = new Set(["compiler/codegen/llvm", "compiler/codegen/jvm", "compiler/codegen/napi", "compiler/jvm-emitter"]);
+
+/**
+ * `dir` and every crate whose tests or doc tests link it, by any Cargo kind:
+ * a dev-dependency links into the dependent's tests though not its
+ * production code, so it owes those tests and never the dependent's rules.
+ * No backend exception: the CLI's own tests run every backend it selects.
+ */
+export function testDependents(dir) {
+  const all = crates();
+  const seen = new Set([dir]);
+  const queue = [dir];
+  while (queue.length) for (const u of all.get(queue.shift())?.testUsers ?? []) if (!seen.has(u)) { seen.add(u); queue.push(u); }
+  return [...seen];
+}
+
+/**
+ * The Cargo test targets a change can reach (rust-target-reach.ts), from this
+ * tree's crate graph, harness layout and two source scans: the `.rs` files a
+ * `#[path]` attribute includes, and the binaries a file runs without a Cargo
+ * edge to their package (NTS_BIN, CARGO_BIN_EXE_*, target/<profile>/<bin>).
+ * Fresh every run; nothing is stored.
+ * @returns {import('./rust-target-reach.ts').RustTargetReach}
+ */
+export function rustTargets() {
+  return once("rust-targets", () => rustTargetReach(rustTargetGraph()));
+}
+
+/**
+ * `rustTargets` with the binaries the Rust tests' declared runtime inputs run:
+ * a test that executes a module (a Node tool, a build script) which runs the
+ * compiler binary depends on that binary's whole closure too. A module the
+ * declarations execute that names a binary (`binariesRun`) adds the run to
+ * every source whose declarations reach it; data they only read does not.
+ * @param {{rustModules:InputMap}} graph @returns {import('./rust-target-reach.ts').RustTargetReach}
+ */
+const declaredReach = new WeakMap();
+function rustReachOf(graph) {
+  const known = declaredReach.get(graph);
+  if (known) return known;
+  const reach = (() => {
+    const base = rustTargetGraph(), binaryRuns = new Map(base.binaryRuns);
+    const marked = spawnSync("git", gitArguments(["grep", "-lE", "CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/"]), { cwd: TREE, encoding: "utf8", maxBuffer: 1 << 26 });
+    if (marked.status !== 0 && marked.status !== 1) throw new SelectionInfrastructureError(`git grep for binary runs exited ${marked.status}: ${marked.stderr}`);
+    for (const file of marked.stdout.split("\n").filter(Boolean)) {
+      const sources = graph.rustModules.covering(file);
+      if (!sources.size) continue;
+      const runs = binariesRun(readFileSync(join(TREE, file), "utf8"));
+      for (const source of sources) if (runs.length) binaryRuns.set(source, [...new Set([...(binaryRuns.get(source) ?? []), ...runs])].sort());
+    }
+    return rustTargetReach({ ...base, binaryRuns });
+  })();
+  declaredReach.set(graph, reach);
+  return reach;
+}
+
+/** The inputs `rustTargets` reaches over, read fresh from this tree.
+ * @returns {import('./rust-target-reach.ts').RustTargetGraph} */
+export function rustTargetGraph() {
+  return once("rust-target-graph", () => {
+    const all = crates();
+    const packages = [...all].map(([directory, crate]) => ({ name: crate.name, directory,
+      targets: crate.runtimeTargets.filter((/** @type {{unitTests:boolean}} */ target) => target.unitTests)
+        .map((/** @type {{name:string,kind:string[],source:string}} */ target) => ({ package: crate.name, kind: target.kind[0] ?? "", name: target.name, source: target.source })),
+      dependencies: crate.linked.map((/** @type {string} */ dependency) => ({ directory: dependency, kind: "linked" })) }));
+    const metadata = cargoMetadata(TREE), workspace = new Set(metadata.workspace_members);
+    const members = metadata.packages.filter(row => workspace.has(row.id));
+    const layout = checkTestLayout(TREE, /** @type {import('./test-layout.ts').CargoPackage[]} */ (/** @type {unknown} */ (members)));
+    // A layout defect is the tests step's own red (tests.mjs checks the
+    // layout first); here it only means no file can be attributed.
+    const problem = layout.problems.length ? `the Rust test layout: ${layout.problems.join("; ")}` : undefined;
+    /** @type {Map<string,string[]>} */
+    const harnessFiles = new Map();
+    for (const harness of layout.harnesses) for (const file of [harness.file, ...harness.cases.map(row => row.file), ...harness.helpers.map(row => row.file)])
+      harnessFiles.set(file, [...new Set([...(harnessFiles.get(file) ?? []), harness.file])]);
+    /** @type {Map<string,string[]>} */
+    const includers = new Map(), binaryRuns = new Map();
+    const marked = spawnSync("git", gitArguments(["grep", "-lE", "#\\[path|CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/", "--", "*.rs"]), { cwd: TREE, encoding: "utf8", maxBuffer: 1 << 26 });
+    if (marked.status !== 0 && marked.status !== 1) throw new SelectionInfrastructureError(`git grep for Rust includes and binary runs exited ${marked.status}: ${marked.stderr}`);
+    for (const file of marked.stdout.split("\n").filter(Boolean)) {
+      const source = readFileSync(join(TREE, file), "utf8");
+      for (const included of pathAttributes(file, source)) includers.set(included, [...(includers.get(included) ?? []), file]);
+      const runs = binariesRun(source);
+      if (runs.length) binaryRuns.set(file, runs);
+    }
+    return { packages, harnessFiles, includers, binaryRuns, ...(problem ? { problem } : {}) };
+  });
+}
 
 /**
  * `dir` and every crate that depends on it, directly or not -- except the CLI
@@ -1775,6 +1873,12 @@ function stepInputGraph(options) {
     // `toolingHarness`: what the step's own runner reaches (the commands all.sh
     // names for it); a change there changes how every test file runs.
     const map = new InputMap(), byteReaders = new InputMap(), toolingReach = new InputMap(), toolingHarness = new InputMap();
+    // `rustReach`: what each Rust runtime declaration's source reaches, so a
+    // path owes the test targets that source runs in (rust-target-reach.ts).
+    const rustReach = new InputMap(), rustModules = new InputMap();
+    /** An entry's reach map: the tests step's entries are Rust sources, the
+     * tooling step's are test files. @param {string} step */
+    const entryReach = (step) => step === "tests" ? rustReach : toolingReach;
     const declared = new Set();
     const membership = new Set();
     const directories = new Map();
@@ -1793,46 +1897,46 @@ function stepInputGraph(options) {
     const modules = moduleGraph({sourceRoot:TREE,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
     /** The tooling test files each structural fact was read for, beside its
      * steps (`entries` is a membership row's own field).
-     * @param {{steps:Set<string>,testFiles?:Set<string>}} fact @param {string|undefined} entry */
-    const credit=(fact,entry)=>{if(entry!==undefined)(fact.testFiles??=new Set()).add(entry);};
+     * @param {{steps:Set<string>,testFiles?:Set<string>,rustSources?:Set<string>}} fact @param {string|undefined} entry @param {string} step */
+    const credit=(fact,entry,step)=>{if(entry!==undefined)(step==="tests"?(fact.rustSources??=new Set()):(fact.testFiles??=new Set())).add(entry);};
     const directory = (/** @type {import('./module-closure.ts').DirectoryDeclaration|import('./rust-selector-record.ts').RustSelectorRoles['directories'][number]} */ row,/** @type {string} */ step,/** @type {string|undefined} */ entry=undefined) => {
       const reader=row.reader==="<entry>"?"tooling/gate/all.sh":row.reader;
       const key=[reader,row.directory,row.kind,row.member??"",row.fixture?.entry??"",row.fixture?.owner??"",JSON.stringify(row.context??null)].join("\0");
-      if(row.member){map.declareMember(row.directory,row.member,step);if(entry!==undefined)toolingReach.declareMember(row.directory,row.member,entry);}
+      if(row.member){map.declareMember(row.directory,row.member,step);if(entry!==undefined)entryReach(step).declareMember(row.directory,row.member,entry);}
       // A declared data population includes future members. Private grants
       // suppress only their production population and never claim it here.
       if((row.kind==='data'||row.kind==='inspection'||row.kind==='conservative')&&!row.fixture){
-        map.add(row.directory,step);byteReaders.add(row.directory,step);if(entry!==undefined)toolingReach.add(row.directory,entry);
+        map.add(row.directory,step);byteReaders.add(row.directory,step);if(entry!==undefined)entryReach(step).add(row.directory,entry);
       }
       const declaration=directories.get(key)??{...row,reader,steps:new Set()};
-      declaration.steps.add(step);credit(declaration,entry);directories.set(key,declaration);
+      declaration.steps.add(step);credit(declaration,entry,step);directories.set(key,declaration);
     };
     const metadata=(/** @type {Pick<import('./module-closure.ts').InputSnapshot,'optionalFiles'|'memberships'|'observations'|'unavailableInputs'>&Partial<Pick<import('./module-closure.ts').InputSnapshot,'projectMatches'>>} */ snapshot,/** @type {string} */ step,/** @type {string|undefined} */ entry=undefined)=>{
-      const bytes=(/** @type {string} */ path)=>{map.add(path,step);byteReaders.add(path,step);if(entry!==undefined)toolingReach.add(path,entry);};
+      const bytes=(/** @type {string} */ path)=>{map.add(path,step);byteReaders.add(path,step);if(entry!==undefined)entryReach(step).add(path,entry);};
       for(const row of snapshot.unavailableInputs??[]){
         const key=JSON.stringify(row),fact=unavailableInputs.get(key)??{...structuredClone(row),steps:new Set()};
-        fact.steps.add(step);credit(fact,entry);unavailableInputs.set(key,fact);
+        fact.steps.add(step);credit(fact,entry,step);unavailableInputs.set(key,fact);
       }
       for(const row of snapshot.optionalFiles.filter(selectionInput)){
         const key=JSON.stringify([row.reader,row.path,row.context.entry,Object.entries(row.context.dataNamespaces).sort()]);
-        const fact=optionalFiles.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);optionalFiles.set(key,fact);
+        const fact=optionalFiles.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry,step);optionalFiles.set(key,fact);
         bytes(row.path);
       }
       for(const row of snapshot.memberships){
         const key=JSON.stringify([row.reader,row.directory,row.context.entry,Object.entries(row.context.dataNamespaces).sort()]);
-        const fact=memberships.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);memberships.set(key,fact);
+        const fact=memberships.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry,step);memberships.set(key,fact);
       }
       for(const row of snapshot.projectMatches??[]){
         const key=JSON.stringify([row.reader,row.context.entry,Object.entries(row.context.dataNamespaces).sort(),row.request]);
         const previous=projectMatches.get(key);
         if(previous&&!sameOracleObservation(previous.files,row.files))throw Error('project matches changed during selection: '+row.request.path);
-        const fact=previous??{...structuredClone(row),steps:new Set()};fact.steps.add(step);credit(fact,entry);projectMatches.set(key,fact);
+        const fact=previous??{...structuredClone(row),steps:new Set()};fact.steps.add(step);credit(fact,entry,step);projectMatches.set(key,fact);
       }
       for(const row of snapshot.observations){
         const key=JSON.stringify([row.reader,row.protocol,row.observation.kind,row.observation.path,row.context.entry,Object.entries(row.context.dataNamespaces).sort(),row.capability??null]);
         const previous=observations.get(key);
         if(previous&&!sameOracleObservation(previous.observation.value,row.observation.value))throw Error('reader observation changed during selection: '+row.observation.path);
-        const fact=previous??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);observations.set(key,fact);
+        const fact=previous??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry,step);observations.set(key,fact);
         if(!row.observationOnly)delete fact.observationOnly;
         if(previous){
           const causes=new Map(fact.causes.map(value=>[JSON.stringify(value),value]));
@@ -1981,11 +2085,17 @@ function stepInputGraph(options) {
       const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(TREE,RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
       const rust=moduleGraph({sourceRoot:TREE,declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
       try{
+        // One description per declaring source, so each reached path keeps
+        // the sources whose test targets read it.
         rust.withDescriptions(describeRust=>{
-          const snapshot=describeRust([...declarations.keys()].sort(),row=>directory(row,'tests'),row=>byteReaders.add(row.path,'tests'));
-          metadata(snapshot,'tests');
-          for(const path of snapshot.placingFiles)declared.add(path);
-          for(const path of snapshot.files)map.add(path,'tests');
+          for(const source of [...declarations.keys()].sort()){
+            const snapshot=describeRust([source],row=>directory(row,'tests',source),row=>{byteReaders.add(row.path,'tests');rustReach.add(row.path,source);});
+            metadata(snapshot,'tests',source);
+            for(const path of snapshot.placingFiles)declared.add(path);
+            for(const path of snapshot.files){map.add(path,'tests');rustReach.add(path,source);}
+            // The modules it executes, which may run a binary themselves.
+            for(const path of [...snapshot.moduleFiles,...snapshot.hostFiles])rustModules.add(path,source);
+          }
         });
       }finally{rust.close();}
     }
@@ -2001,7 +2111,7 @@ function stepInputGraph(options) {
       for(const inputs of [map,byteReaders])for(const steps of inputs.values())if(steps.has(giver))steps.add(taker);
       for(const facts of [directories,optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs])for(const row of facts.values())if(row.steps.has(giver))row.steps.add(taker);
     }
-    return { reach: map, byteReaders, toolingReach, toolingHarness, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
+    return { reach: map, byteReaders, toolingReach, toolingHarness, rustReach, rustModules, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
       observationIndex:observations.size?readerObservationIndex(TREE,observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
       projectedIndex:projectedDependencies.size?readerDependencyIndex(projectedDependencies.values(),row=>row.dependency,trackedFiles(),modules.membershipIndex()):undefined,
       membershipIndex:memberships.size?modules.membershipIndex():undefined,tracked:new Set(trackedFiles()) };
@@ -2197,13 +2307,47 @@ export function owed(changes,options) {
     if (isToolingTest(path) && toolingTestStep(path, once("tooling-test-exclusions",()=>readToolingTestExclusions(TREE,allSteps()))) === "tooling") files.add(path);
     return files.size ? [...files].sort() : "all";
   };
+  /** The test targets the Rust sources in `sources` run in, or every target
+   * when one of them has no known owner. @param {Iterable<string>} sources */
+  const sourceTargets = (sources) => {
+    const reach = rustReachOf(metadataGraph), out = new Set();
+    for (const source of sources) {
+      const targets = reach.ofSource(source);
+      if (!targets) return "all";
+      for (const target of targets) out.add(target);
+    }
+    return out;
+  };
+  /** The Rust test targets a path's change owes: what compiles it (a Rust
+   * source, its package manifest, a directory a crate embeds), and the
+   * targets whose runtime declarations reach it. A path neither attributes
+   * owes every target, under a rule that names it (`ALL_RUST_TARGETS`).
+   * @param {string} path @returns {string[]|"all"} */
+  const rustOf = (path) => {
+    const reach = rustReachOf(metadataGraph), out = new Set();
+    if (WORKSPACE_CARGO_INPUT.test(path) || reach.problem) return "all";
+    const merge = (/** @type {Set<string>|"all"|null} */ targets) => { if (!targets || targets === "all") return false; for (const target of targets) out.add(target); return true; };
+    if (path.endsWith(".rs") && !merge(reach.ofSource(path))) return "all";
+    const own = crateOf(path);
+    if (own && path === `${own}/Cargo.toml`) merge(reach.ofPackage(own));
+    for (const crate of covering(embedded(), path)) merge(reach.ofPackage(crate));
+    if (!merge(sourceTargets(metadataGraph.rustReach.covering(path)))) return "all";
+    return out.size ? [...out].sort() : "all";
+  };
+  /** A structural fact's Rust test targets: those of the sources that read it. */
+  const rustOfRow = (/** @type {{rustSources?:Set<string>}} */ row) => {
+    if (!row.rustSources?.size) return "all";
+    const targets = sourceTargets(row.rustSources);
+    return targets === "all" || !targets.size ? "all" : [...targets].sort();
+  };
   // `projects`: the interop projects these steps owe, when the source can
   // say; otherwise every one (see `interopOwed`). `tooling`: the test files
   // its `tooling` step owes, when not those reaching `path` (`toolingOf`).
+  // `rust`: the test targets its `tests` step owes, when not `rustOf(path)`.
   /** @param {string} name @param {string} path @param {readonly string[]} steps
    * @param {import('./rule-metadata.ts').RuleMetadata} [extra] @param {readonly string[]|null} [projects]
-   * @param {string[]|"all"} [tooling] @returns {any} */
-  const add = (name, path, steps, extra = {}, projects = null, tooling = undefined) => {
+   * @param {string[]|"all"} [tooling] @param {string[]|"all"} [rust] @returns {any} */
+  const add = (name, path, steps, extra = {}, projects = null, tooling = undefined, rust = undefined) => {
     let r = out.find((x) => x.name === name);
     if (!r) { r = { name, paths: [], steps: [], arms: [], precise: true }; out.push(r); }
     Object.assign(r, mergeRuleMetadata(r, extra));
@@ -2224,6 +2368,12 @@ export function owed(changes,options) {
       // The fallback names each path that widens the step to every file.
       if (files === "all" && name !== WHOLE_TOOLING_SUITE) add(WHOLE_TOOLING_SUITE, path, ["tooling"], {}, null, "all");
     }
+    if (steps.includes("tests")) {
+      const targets = rust ?? rustOf(path);
+      r.rust = targets === "all" || r.rust === "all" ? "all" : [...new Set([...(r.rust ?? []), ...targets])].sort();
+      // The fallback names each path that widens the step to every target.
+      if (targets === "all" && name !== ALL_RUST_TARGETS) add(ALL_RUST_TARGETS, path, ["tests"], {}, null, undefined, "all");
+    }
     return r;
   };
   /** A structural fact's test entries, or the whole suite when no test read it. */
@@ -2238,21 +2388,21 @@ export function owed(changes,options) {
     const matches=metadataGraph.projectMatches.values();
     const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source)=>{
       for(const [row,paths]of removedProjectMatches(source.tree,matches,changes,source.revision))
-        for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
+        for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
     };
     const base=options?.projectBase??trust.committedSource;
     if(base)compare(base);else withCommittedSelectorSource(TREE,compare);
   }
   if(changes.length)for(const row of metadataGraph.unavailableInputs.values())
-    add('installation inputs unknown: '+row.reason+' (read by '+row.reader+')',changes[0].path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
+    add('installation inputs unknown: '+row.reason+' (read by '+row.reader+')',changes[0].path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
   for(const [row,subjects]of metadataGraph.observationIndex?.affected(changes)??[])
-    for(const path of subjects)add(row.observation.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
+    for(const path of subjects)add(row.observation.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
   for(const [row,subjects]of metadataGraph.projectedIndex?.affected(changes)??[])
     for(const path of subjects)add(row.dependency.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true});
   if(metadataGraph.membershipIndex)for(const row of metadataGraph.memberships.values()){
     if(!metadataGraph.membershipIndex.affected(row,changes))continue;
     for(const change of changes)if(row.directory===''||change.path===row.directory||change.path.startsWith(row.directory+'/'))
-      add('directory membership read by '+row.reader,change.path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
+      add('directory membership read by '+row.reader,change.path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
   }
   let ordinary = false;
   for (const change of changes) {
@@ -2298,7 +2448,9 @@ export function owed(changes,options) {
     let unrun = false; // an instrument no step's scripts were found to run
     const matchedRules=rulesFor(path,added);
     for (const rule of matchedRules) {
-      add(rule.name, path, rule.steps, { arms: rule.arms, full: rule.full, wide: rule.wide }, rule.interop?.(), rule.toolingFiles);
+      // A hand-written rule owes every Rust test target unless it says its
+      // targets are its path's reach: when unsure, owe more.
+      add(rule.name, path, rule.steps, { arms: rule.arms, full: rule.full, wide: rule.wide }, rule.interop?.(), rule.toolingFiles, rule.rustTargets === "reach" ? undefined : "all");
       gave += rule.steps.length;
       if (rule.full) gave += 1;
       if (rule.settled) settled = true;
@@ -2321,23 +2473,29 @@ export function owed(changes,options) {
     const own = crateOf(path);
     if (own) roots.add(own);
     for (const c of covering(embedded(), path)) roots.add(c);
+    // The tests and doc tests of every crate that links the root by any Cargo
+    // kind, a dev-dependency included; the rules of the crates whose
+    // production code depends on it.
+    const compiledTargets = roots.size ? rustOf(path) : undefined;
     for (const root of roots) {
-      for (const dir of dependents(root)) {
-        const rules = rulesFor(`${dir}/src/lib.rs`, false).filter((r) => r.steps.length || r.full);
+      const production = new Set(dependents(root));
+      for (const dir of testDependents(root)) {
         const via = dir === root ? path : `${path} (through ${all.get(dir).name})`;
         // Compilation is independent of a harness's runtime byte readers.
         // Embedded source bytes and production dependencies retain the same
         // Cargo unit/doctest routes as a direct Rust source change.
         const crate=all.get(dir),compiled=['clippy','rustfmt',...(crate.runtimeTargets.some((/** @type {{unitTests:boolean}} */ target)=>target.unitTests)?['tests']:[]),...(crate.doctests?['doctests']:[])];
-        const compiledRow=add('a Rust compile input through Cargo',via,compiled,{wide:false},null,toolingOf(path));
+        const compiledRow=add('a Rust compile input through Cargo',via,compiled,{wide:false},null,toolingOf(path),compiledTargets);
         if(crate.doctests)compiledRow.doctests=[...new Set([...(compiledRow.doctests??[]),crate.name])];
         gave+=compiled.length;
+        if (!production.has(dir)) continue;
+        const rules = rulesFor(`${dir}/src/lib.rs`, false).filter((r) => r.steps.length || r.full);
         if (rules.length === 0) {
           full.push(`${path} (${all.get(dir).name} has no rule in owed.mjs)`);
           continue;
         }
         for (const rule of rules) {
-          add(dir === root && rulesFor(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path));
+          add(dir === root && rulesFor(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path), rule.rustTargets === "reach" ? compiledTargets : "all");
           gave += rule.steps.length + (rule.full ? 1 : 0);
         }
       }
@@ -2388,12 +2546,33 @@ export function owed(changes,options) {
  * changed, so it answers nothing about reach and is refused by name.
  * @param {readonly {path:string,added?:boolean,deleted?:boolean,sameMode?:boolean,least?:boolean}[]} changes
  * @param {string} step
+ * With `target`, a Rust test target's root source, a rule that owes `tests`
+ * counts only when it owes that target: the tests step runs only the targets
+ * its rules name.
  * @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options]
+ * @param {string} [target]
  */
-export function owingByReach(changes, step, options) {
-  const rules = /** @type {{name:string,full?:boolean,steps:readonly string[]}[]} */ (owed(changes, options));
-  return rules.filter(rule => rule.name !== ALWAYS.name && !rule.name.startsWith('installation inputs unknown') && (rule.full || rule.steps.includes(step))).map(rule => rule.name);
+export function owingByReach(changes, step, options, target) {
+  return targetsOwing(owingRulesByReach(changes, step, options), step, target);
 }
+
+/** The rules behind `owingByReach`, before a target narrows them: a caller
+ * asking about many targets for one change selects once.
+ * @param {readonly {path:string,added?:boolean,deleted?:boolean,sameMode?:boolean,least?:boolean}[]} changes
+ * @param {string} step
+ * @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options]
+ * @returns {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */
+export function owingRulesByReach(changes, step, options) {
+  const rules = /** @type {{name:string,full?:boolean,steps:readonly string[],rust?:string[]|"all"}[]} */ (owed(changes, options));
+  return rules.filter(rule => rule.name !== ALWAYS.name && !rule.name.startsWith('installation inputs unknown') && (rule.full || rule.steps.includes(step)));
+}
+
+/** The names of `rules` that owe `target` of `step` (every one without a target).
+ * @param {readonly {name:string,full?:boolean,rust?:string[]|"all"}[]} rules @param {string} step @param {string} [target] */
+export function targetsOwing(rules, step, target) {
+  return rules.filter(rule => rule.full || target === undefined || step !== "tests" || rule.rust === "all" || rule.rust === undefined || rule.rust.includes(target)).map(rule => rule.name);
+}
+
 
 /**
  * The gate steps a set of rules owes, deduplicated, `build` first and the
@@ -2445,6 +2624,22 @@ export function toolingOwed(rules) {
   const owing = rules.filter((r) => r.steps.includes("tooling"));
   if (owing.some((r) => r.tooling === "all" || !r.tooling)) return "all";
   return [...new Set(owing.flatMap((r) => /** @type {string[]} */ (r.tooling)))].sort();
+}
+
+/**
+ * Which Rust test targets the rules owe, by root source: null when they owe no
+ * `tests`, "all" when the full gate is owed or any rule owing it could not
+ * attribute a path, else the targets. tests.mjs reads the list from
+ * NTS_RUST_TARGETS and runs only those targets' test binaries.
+ * @param {readonly {steps:readonly string[],full?:boolean,rust?:string[]|"all"}[]} rules
+ * @returns {string[]|"all"|null}
+ */
+export function rustOwed(rules) {
+  if (!gateSteps(rules).includes("tests")) return null;
+  if (rules.some((r) => r.full)) return "all";
+  const owing = rules.filter((r) => r.steps.includes("tests"));
+  if (owing.some((r) => r.rust === "all" || !r.rust)) return "all";
+  return [...new Set(owing.flatMap((r) => /** @type {string[]} */ (r.rust)))].sort();
 }
 
 /** A backend cannot run without this run's measured reference population. */

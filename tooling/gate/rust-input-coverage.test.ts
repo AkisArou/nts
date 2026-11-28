@@ -172,3 +172,15 @@ test('the ignored namespace is the commit\'s own tracked .gitignore rules; a hos
   assert.deepEqual([...committedIgnores(output,new Set(['.gitignore']))],[]);
   assert.throws(()=>committedIgnores('.gitignore\x001\x00x',new Set()),/unterminated/);
 });
+
+test('a test\'s open is reached only by a change that owes the target that opened it, not the step alone',()=>{
+  const tracked=trackedFrom(['runtime/node/fs/fs.c'],none);
+  const candidate=(source:string,phase='test-runtime')=>({path:'runtime/node/fs/fs.c',tracked:'file' as const,kind:'endpoint' as const,source,phase,requirements:['content'],reason:null});
+  // The change owes the tests step, narrowed to the C backend's harness.
+  const narrowed:TestReach=(changes,target)=>changes.some(change=>change.path==='runtime/node/fs/fs.c')&&(target===undefined||target==='compiler/codegen/c/tests/integration.rs')?['a Rust input']:[];
+  assert.deepEqual(decide([candidate('compiler/codegen/c/tests/integration.rs')],tracked,narrowed).missed,[],'the target the change runs is reached');
+  const cli=decide([candidate('tooling/cli/tests/integration.rs')],tracked,narrowed);
+  assert.deepEqual(cli.missed.map(gap=>[gap.path,gap.source]),[['runtime/node/fs/fs.c','tooling/cli/tests/integration.rs']],'a target narrowed out is missed by name');
+  // A read in the build's own setup phase belongs to the step, not a target.
+  assert.deepEqual(decide([candidate('Cargo.toml','cargo-setup')],tracked,narrowed).missed,[]);
+});

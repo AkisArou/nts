@@ -34,6 +34,9 @@ import { describeSelection } from "./selection.ts";
 import { closeSelection, holdSelection, SELECTION_RANK } from "./selection-memory.ts";
 import type { Selected } from "./service.ts";
 import { BUDGET, drain, machineConfig } from "./service.ts";
+import { landingLayout } from "./layout.ts";
+/** The landing tree's per-target tests record, which estimates a narrowed tests step. */
+const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
 import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
 import { registerCommandCloser } from '../differential/command-entry/main.ts';
 import { GateResource } from '../gate/gate-resource.ts';
@@ -64,11 +67,12 @@ async function dryRun(root: string, sha: string, argv: string[]): Promise<number
   // rank, says what it waits for as the wait starts, and yields to a landing.
   const hold = await holdSelection("dry-run", sha, join(toplevel() || root, "target"), { report: say });
   let selected: Selected;
-  try { selected = ruleSelect(root, costs, BUDGET)(base, sha, paths); }
+  try { selected = ruleSelect(root, costs, BUDGET, TEST_COSTS)(base, sha, paths); }
   finally { await closeSelection(hold); }
   reportRustRecordDecisions(selected.rustRecords,say);
   say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
   console.log(describeSelection(selected.selection));
+  if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
   if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
     console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
   }
@@ -153,7 +157,7 @@ async function serve(root: string): Promise<number> {
     console.log(stamped);
     try { appendFileSync(join(logDir, `service-${stamped.slice(0, 10)}.log`), `${stamped}\n`); } catch { /* the journal has it */ }
   };
-  const drained = await drain(machineConfig(root, ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET), log));
+  const drained = await drain(machineConfig(root, ruleSelect(root, join(LANDING_HOME, "costs.json"), BUDGET, TEST_COSTS), log));
   if (drained.state === "busy") { log("another service is draining the queue"); return 0; }
   if(drained.state==='held'){log('service held: a required service watch or observation failed; restart nts-landing-check');return 3;}
   // The code that just landed runs from here on: a fresh process loads it.

@@ -54,7 +54,9 @@ export const KEEP_DAYS = 3;
 
 export type Selected = { selection: Selection; kind: ChangeKind; interop: string | null; doctests: string | null;rustRecords?:import('../gate/rust-selector-decision.ts').RustRecordDecisionAtRevision[];
   /** The tooling step's files and slow-list deferrals (selection.ts); absent, the whole suite. */
-  tooling?: import('./selection.ts').ToolingScope };
+  tooling?: import('./selection.ts').ToolingScope;
+  /** The Rust test targets the tests step runs, by root source; absent, every target. */
+  rust?: string[] };
 export type Config = {
   home: string; root: string; remote: string | null; tree: string; target: string; pool: Pool | null;
   env?: NodeJS.ProcessEnv;
@@ -297,6 +299,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       catch (error) { return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` }) }; }
       ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, steps, interop: selected.interop, doctests: selected.doctests,
         ...(selected.tooling ? { tooling: selected.tooling } : {}),
+        ...(selected.rust ? { rust: selected.rust } : {}),
         rustRecords:selected.rustRecords,handover:selectionHold,
         ceiling: landingCeiling(selected.selection.estimate.seconds),
         env: config.env,signal:cancellation?.signal,drainRetry:cancellation?.waitForRetry,
@@ -341,7 +344,11 @@ export function recordCosts(home: string, ran: Ran, kind: ChangeKind): void {
   const file = join(home, "costs.json");
   withStateWrite(file,2,()=>{
     const steps = Object.fromEntries([...readLandingCosts(file)].map(([key,row])=>[key,{...row,cpu_measure:landingCpuMeasure(key)}]));
+    // A step the rules narrowed ran a part of itself: its cost would stand in
+    // for the whole step's, which the selection scales by the share it runs.
+    const narrowed = new Set([...(ran.scopes?.tooling?.files ? ["tooling"] : []), ...(ran.scopes?.rust?.length ? ["tests"] : [])]);
     for (const step of ran.steps) {
+      if (narrowed.has(step.name)) continue;
       if (step.verdict !== "PASS" || step.cpu_measure!==landingCpuMeasure(step.name)||!(typeof step.cpu === "number" && Number.isFinite(step.cpu) && step.cpu >= 0)) continue;
       steps[costKey(step.name, kind)] = { cpu: step.cpu,cpu_measure:step.cpu_measure, ...(typeof step.wall === "number" && step.wall > 0 ? { wall: step.wall } : {}) };
     }

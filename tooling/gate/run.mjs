@@ -105,6 +105,7 @@ import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-obse
 import {CaseBudgetError, ToolingInstrumentError, diskFullFromOutput, instrumentPolicy, readStepInstrument} from "./step-result.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
+import {wholeSteps} from "./narrowed-steps.ts";
 import {RESERVATION_PER_PEAK, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
@@ -2028,7 +2029,9 @@ async function writeSummary() {
   }
   if (RECORD_TIMES) recordTimes();
   if (normalized.report.canonical) {
-    const warning = writeCostHistory(HISTORY_FILE, { steps: plan.map(name => {
+    // A step the landing narrowed ran a part of itself: it records nothing
+    // for the whole step's next bound and reservation (narrowed-steps.ts).
+    const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).map(name => {
       const r = results.get(name);
       return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name), phases: phaseObservations.get(name) };
     }) }, CPU_HISTORY);

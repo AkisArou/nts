@@ -100,8 +100,9 @@ export type StepResult = {
 };
 export type Ran = { state: "green" | "red" | "held" | "cancelled"; message: string; run: string; steps: StepResult[]; pending: string[]; refresh: string[]; wall_s: number;
   /** The narrowing the rules chose, so `check.ts rerun` runs a step as the landing did. */
-  /** `tooling`: the tooling step's files and the slow tests left to the full check, when it ran narrowed. */
-  scopes?: { interop: string | null; doctests: string | null; tooling?: import('./selection.ts').ToolingScope };
+  /** `tooling`: the tooling step's files and the slow tests left to the full check, when it ran narrowed.
+   * `rust`: the Rust test targets the `tests` step ran, by root source, when it ran narrowed. */
+  scopes?: { interop: string | null; doctests: string | null; tooling?: import('./selection.ts').ToolingScope; rust?: string[] };
   rustRecords?:RustRecordDecisionAtRevision[];
   contract?: VerdictContract; binaries?: BinaryIdentities };
 export type RunOptions = {
@@ -112,6 +113,8 @@ export type RunOptions = {
   interop?: string | null; doctests?: string | null;
   /** The tooling step's files and slow-list deferrals (selection.ts). */
   tooling?: import('./selection.ts').ToolingScope;
+  /** The Rust test targets the `tests` step runs, by root source; absent, every target. */
+  rust?: readonly string[];
   /** The launcher's environment: only its host capabilities reach a step. */
   env?: NodeJS.ProcessEnv;
   /** The priority this run reserves memory at: the service's landings by default; `check.ts rerun` names an agent's. */
@@ -273,7 +276,8 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
   const finish = (state: Ran["state"], message: string): Ran => {
     const ran: Ran = { state, message, run, steps: results, ...recordLines(run), wall_s: (clock.wallNow() - started) / 1000,
       scopes: { interop: options.interop ?? null, doctests: options.doctests ?? null,
-        ...(options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {}) },
+        ...(options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {}),
+        ...(options.rust?.length && options.steps.includes("tests") ? { rust: [...options.rust] } : {}) },
       ...(rustRecords?{rustRecords}:{}),
       };
     return ran;
@@ -297,6 +301,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
       ...(options.interop && options.steps.includes("interop") ? { NTS_INTEROP_PROJECTS: options.interop } : {}),
       ...(options.tooling?.files?.length && options.steps.includes("tooling") ? { NTS_TOOLING_FILES: options.tooling.files.join("\n") } : {}),
       ...(options.tooling?.deferred.length && options.steps.includes("tooling") ? { NTS_TOOLING_DEFERRED: options.tooling.deferred.join("\n") } : {}),
+      ...(options.rust?.length && options.steps.includes("tests") ? { NTS_RUST_TARGETS: options.rust.join("\n") } : {}),
       // A stuck step holds the queue for minutes, not the hour the full check allows.
       ...(options.ceiling !== undefined ? { NTS_GATE_STEP_CEILING_S: String(options.ceiling) } : {}),
       ...options.owned,

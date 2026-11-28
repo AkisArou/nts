@@ -787,6 +787,80 @@ test("a Rust input owes clippy, rustfmt and the Rust tests; a file only tooling 
   assert.ok(!gateSteps(owed([{path:"docs/workflow.md",added:false}])).includes("clippy"));
 });
 
+test("the Rust tests are owed by target: a tooling-only change owes none, a crate its own and its dependents'",()=>{
+  const targets=(/** @type {string} */ path)=>policy.rustOwed(owed([{path,added:false}]));
+  assert.equal(targets("tooling/gate/ledger-history.ts"),null,"a tooling-only change owes no Rust test target");
+  const common=targets("compiler/codegen/common/src/lib.rs");
+  assert.ok(Array.isArray(common),"a crate change owes listed targets, not every one");
+  for(const target of ["compiler/codegen/common/src/lib.rs","compiler/codegen/common/tests/integration.rs","compiler/codegen/c/tests/integration.rs","tooling/cli/tests/integration.rs"])
+    assert.ok(common.includes(target),"compiler/codegen/common owes "+target);
+  for(const target of ["compiler/core/tests/integration_scalars.rs","compiler/frontend-ts/tests/integration.rs","tooling/publication/tests/integration.rs"])
+    assert.ok(!common.includes(target),"compiler/codegen/common does not reach "+target);
+  // A harness case owes its own harness alone.
+  assert.deepEqual(targets("compiler/core/tests/memory_analysis.rs"),["compiler/core/tests/integration_memory.rs"]);
+  // The workspace's manifest, lock and toolchain owe every target, by name.
+  const lock=owed([{path:"Cargo.lock",added:false}]);
+  assert.equal(policy.rustOwed(lock),"all");
+  assert.ok(lock.some(rule=>rule.name.startsWith("every Rust test target")&&/** @type {string[]} */ (rule.paths).includes("Cargo.lock")),"the fallback names the path");
+});
+
+test("a dev-dependency owes its dependent's tests and doc tests, never the dependent's rules",()=>{
+  // nts-build links nts-codegen-c only as a dev-dependency.
+  assert.ok(policy.testDependents("compiler/codegen/c").includes("build"));
+  assert.ok(!policy.dependents("compiler/codegen/c").includes("build"),"production reach is unchanged");
+  const rules=owed([{path:"compiler/codegen/c/src/lib.rs",added:false}]);
+  const owedRust=policy.rustOwed(rules);
+  assert.ok(Array.isArray(owedRust)&&owedRust.includes("build/tests/integration.rs"),"the dev dependent's tests are owed");
+  assert.ok(policy.crates().get("build")?.doctests,"nts-build has doc tests");
+  assert.ok(rules.flatMap(rule=>/** @type {{doctests?:string[]}} */ (rule).doctests??[]).includes("nts-build"),"and its doc tests, which link its dev-dependencies too");
+});
+
+test("a test that runs the compiler binary is owed by the binary's whole closure, which no Cargo edge shows",async()=>{
+  const {rustTargetReach}=await import("./rust-target-reach.ts");
+  const differential="tooling/differential/tests/integration.rs";
+  // nts-differential has no Cargo edge to the CLI or the N-API backend, but
+  // its whole-program tests run the nts binary that links them.
+  for(const path of ["tooling/cli/src/main.rs","compiler/codegen/napi/src/lib.rs"]){
+    const owedRust=policy.rustOwed(owed([{path,added:false}]));
+    assert.ok(Array.isArray(owedRust)&&owedRust.includes(differential),path+" owes the whole-program tests");
+    // Counterfactual: without the binary scan the same graph misses them.
+    const blind=rustTargetReach({...policy.rustTargetGraph(),binaryRuns:new Map()}).ofSource(path);
+    assert.ok(blind&&!blind.has(differential),path+" reaches them only through the binary");
+  }
+});
+
+test("a runtime input owes the targets whose declarations read it",()=>{
+  // Pinned to the accepted installation catalog: a pending one owes every
+  // target to every change, which would make this row vacuous.
+  const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
+  assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,"current","the tree's installation catalog is current (node tooling/inputs/linker.ts work)");
+  const narrowed=(/** @type {string} */ path)=>{
+    const targets=policy.rustOwed(owed([{path,added:false}],trust));
+    assert.ok(Array.isArray(targets)&&targets.length<policy.rustTargets().all.length,path+" owes a narrowed list: "+String(targets));
+    return targets;
+  };
+  // The differential library reads the fixtures' shared tsconfig at run time.
+  assert.ok(narrowed("tsconfig.fixtures.json").includes("tooling/differential/tests/integration.rs"));
+  assert.ok(narrowed("tests/programs/arith/src/main.ts").length>0,"a corpus fixture owes the targets that read it");
+  // A hand-written rule names no targets, so it owes every one.
+  assert.equal(policy.rustOwed(owed([{path:"runtime/node/buffer/buffer.c",added:false}],trust)),"all");
+});
+
+test("rust-inputs' reach counts a test's open only for a change that owes that test's target",async()=>{
+  const {testReach}=await import("./rust-input-coverage.ts");
+  const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
+  assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,"current","the tree's installation catalog is current (node tooling/inputs/linker.ts work)");
+  const change=[{path:"compiler/core/tests/memory_analysis.rs",added:false}];
+  // The harness case owes its own harness: its tests' opens are reached.
+  assert.ok(policy.owingByReach(change,"tests",trust,"compiler/core/tests/integration_memory.rs").length>0);
+  // A target the change narrows out never vouches for a path its test opened.
+  assert.deepEqual(policy.owingByReach(change,"tests",trust,"compiler/codegen/c/tests/integration.rs"),[]);
+  assert.ok(policy.owingByReach(change,"tests",trust).length>0,"the step alone is owed");
+  // The production reach the coverage step uses gives the same answers.
+  assert.deepEqual(testReach(change,"compiler/codegen/c/tests/integration.rs"),[]);
+  assert.ok(testReach(change,"compiler/core/tests/integration_memory.rs").length>0);
+});
+
 test("every nested tooling test owes its recursive collector without an unknown-path full gate",()=>{
   for(const path of ["tooling/new/deep/a.test.ts","tooling/bench/run-session.test.ts","tooling/bootstrap/typescript.test.ts","tooling/conformance/web-platform/host-tests.test.ts"]){
     const rules=owed([{path,added:true}]);

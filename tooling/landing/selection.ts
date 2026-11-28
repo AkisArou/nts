@@ -123,7 +123,32 @@ export type SelectionInput = {
   tooling?: ToolingScope;
   /** The share of the whole suite that scope runs: its cost scales with it. */
   toolingShare?: number;
+  /** A narrowed tests step: the share of the whole run's CPU its targets' binaries take, and its longest binary's seconds. */
+  testsShare?: TestsShare;
 };
+
+/** What a narrowed tests step runs of the whole: `cpu`, the share of the
+ * binaries' recorded seconds its targets take; `wall`, its longest one's;
+ * `longest`, the longest of every binary, which bounds a whole run's replay. */
+export type TestsShare = { cpu: number; wall: number; longest: number };
+
+/**
+ * The share of the tests step `owed` runs, from the step's own per-target
+ * record (gate-costs/tests.json, a target's root source to its binary's
+ * seconds), or undefined when a target has no measurement yet: then the
+ * whole step's cost stands.
+ */
+export function testsShare(text: string | null, owed: readonly string[]): TestsShare | undefined {
+  if (text === null || !owed.length) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return undefined; }
+  if (!value || typeof value !== "object") return undefined;
+  const seconds = new Map(Object.entries(value as Record<string, unknown>).filter((row): row is [string, number] => row[0].endsWith(".rs") && typeof row[1] === "number" && row[1] >= 0));
+  const total = [...seconds.values()].reduce((sum, row) => sum + row, 0);
+  if (!(total > 0) || owed.some(target => !seconds.has(target))) return undefined;
+  const mine = owed.map(target => seconds.get(target)!);
+  return { cpu: Math.min(1, mine.reduce((sum, row) => sum + row, 0) / total), wall: Math.max(...mine), longest: Math.max(...seconds.values()) };
+}
 
 /** The steps that never move to the full check. */
 const FIXED = new Set(["tree", "as-is"]);
@@ -139,8 +164,12 @@ export function landingSelection(input: SelectionInput): Selection {
   const land = (step: string, form: Landing["form"], owedStep?: string) => {
     const known = chosen.get(step);
     if (known) { if (owedStep) known.for = [...(known.for ?? []), owedStep]; return; }
-    const full = input.cost(step), share = step === "tooling" ? input.toolingShare : undefined;
-    const cost = share === undefined ? full : { ...full, cpu: full.cpu * share, ...(full.wall === undefined ? {} : { wall: full.wall * share }) };
+    const full = input.cost(step), share = step === "tooling" ? input.toolingShare : undefined, tests = step === "tests" ? input.testsShare : undefined;
+    // A narrowed tests step runs its binaries side by side after the same
+    // workspace build, doctests and layout check as a whole run: the whole
+    // run's wall less its longest binary, plus the longest owed one.
+    const cost = tests ? { ...full, cpu: full.cpu * tests.cpu, wall: full.wall === undefined ? tests.wall : Math.min(full.wall, Math.max(0, full.wall - tests.longest) + tests.wall) }
+      : share === undefined ? full : { ...full, cpu: full.cpu * share, ...(full.wall === undefined ? {} : { wall: full.wall * share }) };
     chosen.set(step, { step, form, ...(owedStep ? { for: [owedStep] } : {}), cost, seconds: stepSeconds(cost, input.rows.get(step), input.budget) });
   };
   for (const step of owed) {

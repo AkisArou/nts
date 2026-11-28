@@ -156,6 +156,7 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   const ran = await (options.runSteps ?? runLanding)({
     tree, target: join(tree, "target"), run, commit: plan.commit, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
     ...(plan.recorded.scopes?.tooling ? { tooling: plan.recorded.scopes.tooling } : {}),
+    ...(plan.recorded.scopes?.rust ? { rust: plan.recorded.scopes.rust } : {}),
     priority: "agent", signal, env: plan.env,
     ...(plan.result.estimate_s !== undefined ? { ceiling: landingCeiling(plan.result.estimate_s) } : {}),
     owned: { ...(traceRustInputs ? { NTS_RUST_INPUT_TRACE: join(run, "rust-inputs"), NTS_GATE_COSTS_DIR: join(run, "observation-costs") } : {}), ...options.owned },

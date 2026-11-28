@@ -11,7 +11,7 @@ import { selectRange } from "../gate/owed-range.ts";
 import { covering, crateOf, embedded, inCorpus, LANDING } from "../gate/owed.mjs";
 import { STEPS } from "../gate/step-table.mjs";
 import type { Selected } from "./service.ts";
-import { costLookup, landingSelection, owedReach, owedToolingScope, readBaseline, readLandingCosts, readToolingSlow, recompilesRust, type Budget, type StepRow, type Table, type ToolingScope } from "./selection.ts";
+import { costLookup, landingSelection, owedReach, owedToolingScope, readBaseline, readLandingCosts, readToolingSlow, recompilesRust, testsShare, type Budget, type StepRow, type Table, type ToolingScope } from "./selection.ts";
 
 const ROWS = new Map<string, StepRow>((STEPS as StepRow[]).map(row => [row.name, row]));
 
@@ -38,8 +38,9 @@ export function landingToolingScope(root: string, base: string, tip: string, ste
   return owedToolingScope(steps, scope, readToolingSlow(committedText(root, base, SLOW_LIST)), readToolingSlow(committedText(root, tip, SLOW_LIST)));
 }
 
-/** The selection for `base..tip` in the repository at `root`, costed from the landing check's record `costs`. */
-export function ruleSelect(root: string, costs: string, budget: Budget): (base: string, tip: string, paths: string[]) => Selected {
+/** The selection for `base..tip` in the repository at `root`, costed from the landing check's record `costs`
+ * and, for a narrowed tests step, the landing tree's per-target record `testCosts` (gate-costs/tests.json). */
+export function ruleSelect(root: string, costs: string, budget: Budget, testCosts?: string): (base: string, tip: string, paths: string[]) => Selected {
   return (base, tip, paths) => {
     const range = selectRange(root, `${base}..${tip}`);
     const catalogue = range.views[range.views.length - 1]!.catalogue;
@@ -50,11 +51,16 @@ export function ruleSelect(root: string, costs: string, budget: Budget): (base: 
     const tooling = landingToolingScope(root, base, tip, range.checks.steps, range.checks.tooling ?? null);
     const entries = tooling ? toolingEntries(root, tip) : 0;
     const runs = !tooling ? 0 : tooling.files === null ? entries - tooling.deferred.length : tooling.files.length;
+    // The Rust test targets the change owes, when it owes the tests step narrowed.
+    const rust = range.checks.rust && (range.checks.steps === "all" || range.checks.steps.includes("tests")) ? range.checks.rust.split("\n") : undefined;
+    const share = rust && testCosts ? testsShare((() => { try { return readFileSync(testCosts, "utf8"); } catch { return null; } })(), rust) : undefined;
     const selection = landingSelection({
       owed: { steps: range.checks.steps, reach: owedReach(rules, catalogue) }, paths, catalogue, table: LANDING as Table, inCorpus, rows: ROWS,
       cost: costLookup(readLandingCosts(costs), baseline, kind, ROWS, budget), budget,
       ...(tooling ? { tooling } : {}), ...(entries > 0 ? { toolingShare: Math.min(1, Math.max(0, runs) / entries) } : {}),
+      ...(share ? { testsShare: share } : {}),
     });
-    return { selection, kind, interop: range.checks.interop, doctests: range.checks.doctests ?? null, ...(tooling ? { tooling } : {}),...(range.rustRecords?{rustRecords:range.rustRecords}:{}) };
+
+    return { selection, kind, interop: range.checks.interop, doctests: range.checks.doctests ?? null, ...(tooling ? { tooling } : {}), ...(rust ? { rust } : {}),...(range.rustRecords?{rustRecords:range.rustRecords}:{}) };
   };
 }

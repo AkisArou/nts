@@ -154,6 +154,32 @@ entries, and the crates' `include_str!` reads. No stored record decides it.
 Every other ordinary change owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
+**The tests step runs the Cargo test targets a change reaches**
+([`tooling/gate/rust-target-reach.ts`](../tooling/gate/rust-target-reach.ts)),
+from the crate graph, the harness layout and the declarations, read fresh:
+
+- A Rust source owes its package's targets and those of every package that
+  links it by any Cargo kind, a dev-dependency included. A harness case owes
+  its harness alone, and a shared helper the harnesses that include it.
+- A test that runs a built binary (`CARGO_BIN_EXE_*`, `NTS_BIN`, a
+  `target/<profile>/<bin>` path), itself or through a module its declarations
+  execute, is owed by that binary's whole closure, which no Cargo edge shows.
+- A runtime input owes the targets whose declarations reach it.
+- The workspace's manifest, lock and configuration, the toolchain, and a path
+  none of these attributes owe every target, under a rule that names the path.
+  So does a hand-written rule that owes `tests`, unless it declares its
+  targets are its path's reach (`rustTargets: "reach"`).
+- The Rust input coverage check (`rust-inputs`) holds the same line: a path a
+  test opened is reached only by a change that owes that test's target.
+
+The landing passes the targets, by root source, in `NTS_RUST_TARGETS`, which
+only its code sets. `tests.mjs` still builds the workspace's tests, since a
+subset of packages would unify Cargo features differently, and replays only
+the named targets' binaries. The estimate takes the share of the step's
+per-target record (`gate-costs/tests.json`) those binaries hold, and a
+narrowed run records nothing as the whole step's cost, peak or bound; the same
+holds for a narrowed tooling step. The full check runs every target.
+
 **The tooling step runs the test files a change reaches.** Each collected
 test file is walked as its own entry, so the selector keeps, per file, the
 static imports, `new URL` and reader inputs it reaches. A change owes the

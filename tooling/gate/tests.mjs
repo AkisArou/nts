@@ -26,6 +26,15 @@ import {exitCommand,isCommandExit,registerCommandCloser} from '../differential/c
 // every replayed binary must exit 0. A binary that crashes or is killed fails.
 // Only then are obsolete test executables pruned. test-profile.ts owns the
 // incremental nts-dev build for this route and every other test route.
+//
+// **The landing runs only the targets a change reaches.** It names them in
+// NTS_RUST_TARGETS, one target's root source per line (owed.mjs's
+// `rustOwed`), and only its code sets it. The build stays the workspace's:
+// a subset of packages would unify Cargo features differently and build a
+// second copy of the shared crates, while the workspace build recompiles only
+// what changed. The replay then runs only the binaries whose Cargo target is
+// named; a named target with no binary is a stale list, never a pass. A
+// narrowed run prunes nothing.
 
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -46,6 +55,7 @@ import {durableRecord} from './durable-record.ts';
 import {prepareRustTestExecution} from './rust-test-execution.ts';
 import {prepareObserverImageReader,observerImageSession} from './file-input-observer-session.ts';
 import {createHash} from 'node:crypto';
+import {narrowReplay,owedRustTargets} from './rust-target-reach.ts';
 
 /** @param {unknown} error */
 function traceFailure(error){return new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
@@ -111,8 +121,16 @@ node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1], JSON.stringify
 `);
 chmodSync(recorder, 0o755);
 
+/** The targets the landing narrowed this run to, by root source. */
+/** @type {Set<string>|undefined} */
+let owedTargets;
+try{owedTargets=owedRustTargets(process.env.NTS_RUST_TARGETS);}
+catch(error){if(isCommandExit(error))throw error;console.log('  NOT MEASURED: '+String(error));exitCommand(2);}
 const started = Date.now();
-const artifactFile=traceDirectory?join(traceDirectory,'artifacts.json'):undefined;
+// Cargo's artifact report names each binary's target: the replay and its
+// recorded costs are keyed by the target's root source, which the landing
+// reads to estimate a narrowed run.
+const artifactFile=traceDirectory?join(traceDirectory,'artifacts.json'):join(work,'artifacts.json');
 const ownerArgs=[...(artifactFile?['--artifacts',artifactFile]:[]),"workspace"];
 const cargoTrace=traceDirectory?join(traceDirectory,'cargo.raw.gz'):undefined;
 const cargoImageSession=cargoTrace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,join(traceDirectory,'cargo.image-reader.log'),process.env):undefined;
@@ -179,9 +197,15 @@ let artifactTargets;
 try{artifactTargets=artifactFile?readTestArtifactTargets(artifactFile,ROOT):undefined;}
 catch(error){if(isCommandExit(error))throw error;throw traceFailure(error);}
 
-// The replay.
-const name = (r) => `${r.cwd.replace(`${ROOT}/`, "")} ${r.argv[0].split("/").pop()}`;
-const keyed = new Map(recorded.map((r) => [name(r), r]));
+// The replay: every recorded binary, or those of the owed targets.
+const {replayed,missing}=narrowReplay(recorded,(r)=>artifactTargets?.get(r.argv[0])?.source,owedTargets);
+if (missing.length) {
+  console.log(`  NOT MEASURED: NTS_RUST_TARGETS names target(s) Cargo built no test binary for: ${missing.join(" ")}`);
+  exitCommand(2);
+}
+if (owedTargets) console.log(`  Rust test targets: ${replayed.length} of ${recorded.length} test binaries, the ones NTS_RUST_TARGETS names`);
+const name = (r) => artifactTargets?.get(r.argv[0])?.source ?? `${r.cwd.replace(`${ROOT}/`, "")} ${r.argv[0].split("/").pop()}`;
+const keyed = new Map(replayed.map((r) => [name(r), r]));
 const queue = longestFirst("tests", [...keyed.keys()], () => "/nonexistent");
 const results = new Map();
 const cost = {};
@@ -253,7 +277,7 @@ recordCosts("tests", cost);
 
 let passed = 0, failed = 0, ignored = 0;
 const bad = [];
-for (const r of recorded) {
+for (const r of replayed) {
   const key = name(r);
   const res = results.get(key);
   for (const m of res.out.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/gm)) {
@@ -290,9 +314,9 @@ function failureReport(out) {
 
 const slowest = [...results].sort(([, a], [, b]) => (b.seconds ?? 0) - (a.seconds ?? 0)).slice(0, 3)
   .map(([k, v]) => `${k.split(" ").pop()} ${Math.round(v.seconds ?? 0)}s`).join(", ");
-console.log(`  ${recorded.length} test binaries, ${doctests} doctest crate(s): ${passed} passed, ${failed} failed, ${ignored} ignored` +
+console.log(`  ${replayed.length} test binaries, ${doctests} doctest crate(s): ${passed} passed, ${failed} failed, ${ignored} ignored` +
   ` (build and doctests ${Math.round(compiled)} s, binaries ${Math.round((Date.now() - started) / 1000 - compiled)} s at ${JOBS} at once; slowest ${slowest})`);
-if (bad.length === 0) {
+if (bad.length === 0 && !owedTargets) {
   const pruned = pruneTestArtifacts(recorded.map((r) => r.argv[0]));
   console.log(`  test cache: removed ${pruned.binaries} obsolete executable(s), ${(pruned.bytes / 2 ** 30).toFixed(2)} GiB; current run kept`);
 }
