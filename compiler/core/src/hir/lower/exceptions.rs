@@ -364,11 +364,11 @@ impl FuncBuilder<'_> {
         // grows more expensive as publishing improves, which is the opposite of
         // the usual shape.
         let mut handled = Vec::new();
-        if let Some((call, why)) = self.call_within(body, &mut handled) {
-            return Err(self.unsupported(
-                call,
-                &format!("a call inside a `try` whose `throw` would not reach this handler: {why}"),
-            ));
+        let mut deferred = Vec::new();
+        if let Some((call, why)) =
+            self.check_call_within(body, &mut handled, &mut Some(&mut deferred))
+        {
+            return Err(self.uncarried_try_call(call, &why));
         }
         // Every call this `try` *can* handle names the callee's raising copy
         // and is followed by a test. Recorded before the body is lowered,
@@ -397,7 +397,18 @@ impl FuncBuilder<'_> {
         if let Some(body) = finally_body {
             self.exits.push(Exit::Finally(body));
         }
+        let has_deferred = !deferred.is_empty();
+        if has_deferred {
+            let checks = deferred
+                .into_iter()
+                .map(|(call, why)| (call, self.uncarried_try_call(call, &why)))
+                .collect();
+            self.catch.guarded_calls.push(checks);
+        }
         let guarded = self.lower_guarded(id, body, clause);
+        if has_deferred {
+            self.catch.guarded_calls.pop();
+        }
         if finally_body.is_some() {
             self.exits.pop();
         }
@@ -409,6 +420,13 @@ impl FuncBuilder<'_> {
             self.lower_statement(body)?;
         }
         Ok(())
+    }
+
+    fn uncarried_try_call(&self, call: NodeId, why: &str) -> Diagnostic {
+        self.unsupported(
+            call,
+            &format!("a call inside a `try` whose `throw` would not reach this handler: {why}"),
+        )
     }
 
     /// `try { … } finally { … }`, with no `catch`.
@@ -558,7 +576,10 @@ impl FuncBuilder<'_> {
         if let Some(declaration) = caught {
             self.bind_caught(declaration, thrown)?;
         }
-        self.lower_statement(handler_body)?;
+        self.catch.bodies.push(handler_body);
+        let lowered = self.lower_statement(handler_body);
+        self.catch.bodies.pop();
+        lowered?;
         let handler_tail = self.current;
         let handler_open = !self.is_terminated();
         let handler_bindings = std::mem::replace(&mut self.bindings, entry.clone());

@@ -1083,7 +1083,12 @@ impl FuncBuilder<'_> {
             return self.lower_bind(id, receiver, arguments);
         }
 
-        let callee = self.callee_for(id, type_id, &member_name)?;
+        let member_key = MemberKey::method(self.required_access_key(id, &member_name)?);
+        let callee =
+            self.find_method_callee(id, type_id, &member_key, self.raising_suffix_of(id))?;
+        if callee.is_none() && !self.is_in_catch(self.location(id)) {
+            return Err(self.missing_method(id, &member_key));
+        }
 
         let (lowered, declared_result) =
             self.method_arguments(id, type_id, &member_name, arguments, receiver)?;
@@ -1096,13 +1101,16 @@ impl FuncBuilder<'_> {
         // call has a receiver type and a member name, and
         // `PropertyRecord::declaration` is what turns those into the same node.
         let reserved = self
-            .member_declaration(type_id, &self.required_access_key(id, &member_name)?)
+            .member_declaration(type_id, &member_key.key)
             .and_then(|declaration| self.generators.get(&declaration).copied());
         let ty = reserved
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
             .or(declared_result)
             .or_else(|| self.type_of(id))
             .ok_or_else(|| self.unrepresentable(id, "a call result"))?;
+        let Some(callee) = callee else {
+            return Ok(self.stop_at_missing_method(id, self.missing_method(id, &member_key), ty));
+        };
         let origin = self.origin(id);
         let call = self.push(
             OpKind::Call {
@@ -1195,6 +1203,27 @@ impl FuncBuilder<'_> {
         member: &MemberKey,
         suffix: &'static str,
     ) -> Result<Callee, Diagnostic> {
+        self.find_method_callee(id, type_id, member, suffix)?
+            .ok_or_else(|| self.missing_method(id, member))
+    }
+
+    fn missing_method(&self, id: NodeId, member: &MemberKey) -> Diagnostic {
+        self.unsupported(
+            id,
+            &format!(
+                "a method `{}` with no declaration in the hierarchy",
+                member.key
+            ),
+        )
+    }
+
+    fn find_method_callee(
+        &mut self,
+        id: NodeId,
+        type_id: TypeId,
+        member: &MemberKey,
+        suffix: &'static str,
+    ) -> Result<Option<Callee>, Diagnostic> {
         let member_name = &member.key;
         let emitted = member.emitted_name();
         // **A bound foreign member, selected by the declaration the checker
@@ -1207,14 +1236,11 @@ impl FuncBuilder<'_> {
         if let Some(declaration) = self.snapshot.call_targets.get(&id).and_then(|it| it.callee) {
             let at = self.location(declaration);
             if let Some(bound) = self.foreign.get(&(at.file.0, at.span.end)) {
-                return Ok(Callee::External(bound.key.clone()));
+                return Ok(Some(Callee::External(bound.key.clone())));
             }
         }
         let Some(declaring) = self.hierarchy.declaring(type_id, member) else {
-            return Err(self.unsupported(
-                id,
-                &format!("a method `{member_name}` with no declaration in the hierarchy"),
-            ));
+            return Ok(None);
         };
         let owner = match self.hierarchy.name.get(&declaring) {
             Some(name) => name.clone(),
@@ -1236,15 +1262,15 @@ impl FuncBuilder<'_> {
             match self.raising_method_dispatch(type_id, member) {
                 Some(MethodRaisingDispatch::Quiet) => {}
                 Some(MethodRaisingDispatch::Direct) => {
-                    return Ok(Callee::Direct(format!(
+                    return Ok(Some(Callee::Direct(format!(
                         "{owner}#{emitted}{instantiated}{RAISING_SUFFIX}"
-                    )));
+                    ))));
                 }
                 Some(MethodRaisingDispatch::Virtual(slot)) => {
-                    return Ok(Callee::Virtual {
+                    return Ok(Some(Callee::Virtual {
                         slot,
                         declared: format!("{owner}#{emitted}{RAISING_SUFFIX}"),
-                    });
+                    }));
                 }
                 Some(MethodRaisingDispatch::Unavailable) | None => {
                     let why = self.why_the_raising_slot_is_missing(type_id, member);
@@ -1258,12 +1284,14 @@ impl FuncBuilder<'_> {
         if self.hierarchy.overridden(type_id, member)
             && let Some(slot) = self.hierarchy.slot_for(type_id, member, false)
         {
-            return Ok(Callee::Virtual {
+            return Ok(Some(Callee::Virtual {
                 slot,
                 declared: format!("{owner}#{emitted}"),
-            });
+            }));
         }
-        Ok(Callee::Direct(format!("{owner}#{emitted}{instantiated}")))
+        Ok(Some(Callee::Direct(format!(
+            "{owner}#{emitted}{instantiated}"
+        ))))
     }
 
     /// The instance a call to a method lowered **once per instance of its own type

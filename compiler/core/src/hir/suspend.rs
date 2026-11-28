@@ -332,6 +332,13 @@ pub fn provides(func: &Func) -> Option<String> {
 /// left containing `Await`, which nothing downstream accepts — the caller drops
 /// them, the way it drops any refused function.
 pub fn transform(program: &mut Program) -> Vec<Diagnostic> {
+    transform_with_sites(program, |_, _, _| {})
+}
+
+pub(super) fn transform_with_sites(
+    program: &mut Program,
+    mut move_sites: impl FnMut(&str, &str, fn(ValueId) -> ValueId),
+) -> Vec<Diagnostic> {
     let mut refusals = Vec::new();
     let mut added: Vec<Func> = Vec::new();
     let mut layouts: Vec<Layout> = Vec::new();
@@ -371,6 +378,7 @@ pub fn transform(program: &mut Program) -> Vec<Diagnostic> {
                 resume,
                 layout,
             }) => {
+                move_sites(&program.funcs[index].name, &resume.name, resume_value);
                 if let Some(frame) = &program.funcs[index].frame {
                     program.generators.push(super::GeneratorResumption {
                         constructor: generator_constructor(&program.funcs[index]).to_owned(),
@@ -1413,7 +1421,7 @@ fn resume_function(
     awaits: &InHand<'_>,
 ) -> Func {
     let settled = awaits.settled;
-    let shift = |value: ValueId| ValueId(value.0 + 1);
+    let shift = resume_value;
     let values = shifted_arena(func, frame_ty, mode.fixed());
     let moved: rustc_hash::FxHashMap<ValueId, u32> = slot_of
         .iter()
@@ -1861,6 +1869,10 @@ fn segment_layout(
 /// refused every generator under `--rc` for it ("a parameter has no unique
 /// value definition"). So the copy says what it now is: the read of its field.
 /// Nothing places it in a block; the reloads are what run.
+fn resume_value(value: ValueId) -> ValueId {
+    ValueId(value.0 + 1)
+}
+
 fn shifted_arena(func: &Func, frame_ty: &HirType, fixed: u32) -> Vec<Op> {
     let mut values = vec![Op {
         kind: OpKind::Param(0),
@@ -1876,7 +1888,7 @@ fn shifted_arena(func: &Func, frame_ty: &HirType, fixed: u32) -> Vec<Op> {
             },
             ref kind => {
                 let mut kind = kind.clone();
-                super::simplify::substitute(&mut kind, |value| ValueId(value.0 + 1));
+                super::simplify::substitute(&mut kind, resume_value);
                 kind
             }
         };

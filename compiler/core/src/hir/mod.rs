@@ -7414,7 +7414,17 @@ fn settle(lowered: &mut lower::Lowered) {
     // Before anything looks at the shape of a function: a suspension rewrites
     // one function into two and moves its locals into a frame, and every
     // analysis after this should see the result rather than the source.
-    let split = suspend::transform(&mut lowered.program);
+    let sites = &mut lowered.arrivals.catch_calls;
+    let split = suspend::transform_with_sites(&mut lowered.program, |from, to, map| {
+        if let Some(old) = sites.remove(from) {
+            sites.insert(
+                to.to_owned(),
+                old.into_iter()
+                    .map(|(id, check)| (map(id), check))
+                    .collect(),
+            );
+        }
+    });
     lowered.diagnostics.extend(split);
     // Last, because it reports against `module#init` and the passes above are
     // what decide whether there is one.
@@ -8051,27 +8061,11 @@ fn why_a_callee_is_missing(program: &Program, callee: &str) -> String {
 
 fn drop_callers_of_refused(lowered: &mut lower::Lowered) {
     loop {
-        // A function about to be split by `suspend` provides two names: its
-        // own and its resumption's. A `for...of` over a generator calls the
-        // second, and this runs *before* the split -- so without them every
-        // such loop is dropped as calling something that was refused.
-        let resumptions: Vec<String> = lowered
-            .program
-            .funcs
-            .iter()
-            .filter_map(suspend::provides)
-            .collect();
-        let present: rustc_hash::FxHashSet<&str> = lowered
-            .program
-            .funcs
-            .iter()
-            .map(|func| func.name.as_str())
-            .chain(resumptions.iter().map(String::as_str))
-            .collect();
+        let owned = present_names(lowered);
+        lower::catch_calls::stop_missing(lowered, &owned);
         // Recomputed each round, like `present`: dropping a body can be what
         // empties the next closure's method slot.
-        let owned: rustc_hash::FxHashSet<String> =
-            present.iter().map(|name| (*name).to_owned()).collect();
+        let present = owned.iter().map(String::as_str).collect();
         let uncallable = uncallable_closures(lowered, &owned);
         let unavailable_fields = lowered
             .program
@@ -8645,6 +8639,9 @@ fn prepare_lowered(
     lowered.program.foreign = foreign;
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
+    if lower::catch_calls::refuse_uncarried(&mut lowered) {
+        drop_readers_of_unwritten_globals(&mut lowered);
+    }
     let mut program = lowered.program;
 
     // Before prune clears absent method names: a refused override is not an

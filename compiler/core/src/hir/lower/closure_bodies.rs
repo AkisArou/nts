@@ -423,10 +423,6 @@ struct ClosureOutput<'a> {
 /// `declare_raising_entries` and the body is produced here: a hole would leave a
 /// table naming nothing at a site that compiled. Measured at **0 reachable entries**
 /// across all 29 runtime corpora, which is `refuses_to_cross`' standing exactly.
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep raising-copy comparison and its entry together"
-)]
 fn raising_closure(
     snapshot: &LoweringSnapshot<'_>,
     foreign: &crate::hir::runtime::ForeignTable,
@@ -462,7 +458,11 @@ fn raising_closure(
         raising_body
     };
     let arity = shared.hierarchy.erased_call_arity;
-    let abort = |because: String| {
+    let abort = || {
+        let because = format!(
+            "calling `{}` from inside a `try`, whose raising copy this compiler could not build",
+            func.name
+        );
         erased_call(
             raising_entry.clone(),
             func,
@@ -486,7 +486,11 @@ fn raising_closure(
     )
     .or_else(|| second.lower_made_closure(index, &closures[index]));
     match made.unwrap_or_else(|| second.lower_closure(index, &closures[index])) {
-        Ok(raising) if the_same_program(func, &raising) && !inputs.binds_defaults => {
+        Ok(raising)
+            if the_same_program(func, &raising)
+                && !inputs.binds_defaults
+                && !second.has_catch_raising_checks(&raising.name) =>
+        {
             (Vec::new(), Vec::new())
         }
         // **With the layouts its builder made**, which are not the ordinary
@@ -496,21 +500,8 @@ fn raising_closure(
         // allocated a type with no layout -- the LLVM backend declined it and the
         // C backend reported it (`tests/programs/an-element-assertion-in-a-raising-closure`).
         Ok(mut raising) => {
-            for split in &mut second.arrivals.parameter_entries {
-                if split.name == raising.name {
-                    split.name.clone_from(&raising_body);
-                }
-            }
-            for site in &mut second.arrivals.uniform_sites {
-                if site.function == raising.name {
-                    site.function.clone_from(&raising_body);
-                }
-            }
-            for check in &mut second.arrivals.printer_checks {
-                if check.function == raising.name {
-                    check.function.clone_from(&raising_body);
-                }
-            }
+            second.keep_raising_closure_fallback(&raising.name, abort);
+            second.rename_arrivals(&raising.name, &raising_body);
             raising.name = raising_body;
             second.harvest(wanted, arrivals);
             let result_absent =
@@ -549,14 +540,7 @@ fn raising_closure(
         // publishes those calls to `raising_member_slots`; the carrying check
         // must remain strict if that prerequisite or another lowering rule fails.
         // Its diagnostics describe this second build, not another source body.
-        Err(_) => (
-            abort(format!(
-                "calling `{}` from inside a `try`, whose raising copy this compiler could \
-                 not build",
-                func.name
-            )),
-            Vec::new(),
-        ),
+        Err(_) => (abort(), Vec::new()),
     }
 }
 

@@ -277,12 +277,18 @@ impl FuncBuilder<'_> {
         arrivals
             .parameter_entries
             .append(&mut self.arrivals.parameter_entries);
+        arrivals
+            .catch_calls
+            .extend(self.arrivals.catch_calls.drain());
     }
 
     /// The records this builder keeps by its function's name, moved to `to`:
     /// for a body renamed after it was finished, which is how a method's
     /// raising copy gets its suffix ([`raising_method`]).
     fn rename_arrivals(&mut self, from: &str, to: &str) {
+        if let Some(sites) = self.arrivals.catch_calls.remove(from) {
+            self.arrivals.catch_calls.insert(to.to_owned(), sites);
+        }
         for site in &mut self.arrivals.uniform_sites {
             if site.function == from {
                 to.clone_into(&mut site.function);
@@ -303,6 +309,8 @@ impl FuncBuilder<'_> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Arrivals {
+    /// Placed direct calls owned by a source catch. See `catch_calls`.
+    pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
     /// Parameter prefixes to hand to one body after all source bodies exist.
     parameter_entries: Vec<parameter_entries::Split>,
     /// Every closure admitted into a signature slot. See [`Arrival`].
@@ -1508,6 +1516,7 @@ struct FuncBuilder<'a> {
     /// an empty stack -- which is correct, since the closure runs when it is
     /// called and not where it is written.
     exits: Vec<Exit>,
+    catch: catch_calls::Context,
     /// Layouts discovered while lowering this function.
     layouts: BuilderLayouts,
     /// Whose signature a particular call's arguments answer to, where the call
@@ -1872,6 +1881,10 @@ impl<'a> FuncBuilder<'a> {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initialize the state of one function builder"
+    )]
     fn new(snapshot: &'a LoweringSnapshot<'a>, foreign: &'a super::runtime::ForeignTable) -> Self {
         let context = snapshot.probe_context();
         Self {
@@ -1897,6 +1910,7 @@ impl<'a> FuncBuilder<'a> {
             settlers: rustc_hash::FxHashMap::default(),
             pending_label: None,
             exits: Vec::new(),
+            catch: catch_calls::Context::default(),
             returns: HirType::Void,
             selected_result: None,
             layouts: BuilderLayouts::default(),
@@ -2075,6 +2089,19 @@ impl<'a> FuncBuilder<'a> {
 
     fn push(&mut self, kind: OpKind, ty: HirType, origin: Origin) -> ValueId {
         let id = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
+        if matches!(
+            &kind,
+            OpKind::Call {
+                callee: Callee::Direct(_),
+                ..
+            }
+        ) && self.is_in_catch(origin.location)
+        {
+            let raising_check = self
+                .take_catch_raising_check(origin.location)
+                .map(catch_calls::RaisingCheck::new);
+            self.catch.sites.insert(id, raising_check);
+        }
         self.values.push(Op { kind, ty, origin });
         self.blocks[self.current.0 as usize].ops.push(id);
         id
@@ -2090,6 +2117,11 @@ impl<'a> FuncBuilder<'a> {
         exported: bool,
     ) -> Func {
         self.argument_sources.clear();
+        if !self.catch.sites.is_empty() {
+            self.arrivals
+                .catch_calls
+                .insert(name.clone(), std::mem::take(&mut self.catch.sites));
+        }
         let blocks = std::mem::take(&mut self.blocks)
             .into_iter()
             .map(|block| Block {
@@ -2379,6 +2411,7 @@ mod call_expression;
 mod callable_fields;
 mod capture_discovery;
 mod cast_descriptions;
+pub(super) mod catch_calls;
 mod claimed_reads;
 mod class_members;
 mod closure_bodies;

@@ -255,7 +255,6 @@ impl FuncBuilder<'_> {
             .any(|child| self.kind_of(*child) == Some(syntax::QUESTION_DOT_TOKEN))
     }
 
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn lower_call(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if let Some(callee) = self.children(id).first().copied() {
             self.check_value_identity(callee)?;
@@ -273,7 +272,31 @@ impl FuncBuilder<'_> {
         if let Some(settled) = self.lower_settler_call(id)? {
             return Ok(settled);
         }
-        self.a_raising_body_carries_this_call(id)?;
+        let check = self
+            .catch
+            .guarded_calls
+            .iter()
+            .rev()
+            .find_map(|sites| sites.get(&id))
+            .cloned()
+            .or_else(|| self.a_raising_body_carries_this_call(id).err());
+        let Some(check) = check else {
+            return self.lower_call_dispatch(id);
+        };
+        if !self.is_in_catch(check.primary) {
+            return Err(check);
+        }
+        let enclosing = self.catch.raising_check.replace(check);
+        let lowered = self.lower_call_dispatch(id);
+        let check = std::mem::replace(&mut self.catch.raising_check, enclosing);
+        match check {
+            Some(check) => Err(check),
+            None => lowered,
+        }
+    }
+
+    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+    fn lower_call_dispatch(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if self.is_optional_call(id) {
             return self.lower_optional_call(id);
         }

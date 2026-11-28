@@ -7108,6 +7108,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/catch_calls.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/claimed_reads.rs",
       "declarations": {
         "imports": [],

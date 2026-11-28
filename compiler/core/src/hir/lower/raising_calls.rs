@@ -46,6 +46,15 @@ impl FuncBuilder<'_> {
         node: NodeId,
         handled: &mut Vec<NodeId>,
     ) -> Option<(NodeId, String)> {
+        self.check_call_within(node, handled, &mut None)
+    }
+
+    pub(super) fn check_call_within(
+        &self,
+        node: NodeId,
+        handled: &mut Vec<NodeId>,
+        deferred: &mut Option<&mut Vec<(NodeId, String)>>,
+    ) -> Option<(NodeId, String)> {
         // **A `new` of a class with no constructor of its own runs its chain's field
         // initializers inline, in this `try`** ([`an_inlined_construction`]), so this
         // `try` handles their calls as its own: after the arguments and, where a base
@@ -53,7 +62,7 @@ impl FuncBuilder<'_> {
         // With no constructor anywhere there is no callee to name a copy of, and
         // nothing to refuse for want of one.
         let Some(construction) = an_inlined_construction(self, node) else {
-            return self.call_within_one(node, handled);
+            return self.call_within_one(node, handled, deferred);
         };
         let initializers = construction
             .chain
@@ -64,18 +73,23 @@ impl FuncBuilder<'_> {
             return children_that_run(self, node)
                 .into_iter()
                 .chain(initializers)
-                .find_map(|child| self.call_within(child, handled));
+                .find_map(|child| self.check_call_within(child, handled, deferred));
         }
         let initializers: Vec<NodeId> = initializers.collect();
-        self.call_within_one(node, handled).or_else(|| {
+        self.call_within_one(node, handled, deferred).or_else(|| {
             initializers
                 .into_iter()
-                .find_map(|child| self.call_within(child, handled))
+                .find_map(|child| self.check_call_within(child, handled, deferred))
         })
     }
 
     /// [`Self::call_within`] for one node, with what it runs below it.
-    fn call_within_one(&self, node: NodeId, handled: &mut Vec<NodeId>) -> Option<(NodeId, String)> {
+    fn call_within_one(
+        &self,
+        node: NodeId,
+        handled: &mut Vec<NodeId>,
+        deferred: &mut Option<&mut Vec<(NodeId, String)>>,
+    ) -> Option<(NodeId, String)> {
         let implicit = self.implicit_iterator_callees(node);
         if !implicit.is_empty() {
             if implicit
@@ -92,7 +106,7 @@ impl FuncBuilder<'_> {
         if !self.printers.at(node).is_empty() {
             return children_that_run(self, node)
                 .into_iter()
-                .find_map(|child| self.call_within(child, handled));
+                .find_map(|child| self.check_call_within(child, handled, deferred));
         }
         if matches!(
             self.kind_of(node),
@@ -118,7 +132,7 @@ impl FuncBuilder<'_> {
                 handled.push(node);
                 return children_that_run(self, node)
                     .into_iter()
-                    .find_map(|child| self.call_within(child, handled));
+                    .find_map(|child| self.check_call_within(child, handled, deferred));
             }
             // **Or the raising uniform entry**, which is the same handler edge
             // through a slot instead of through a name. A raising copy is made of
@@ -141,7 +155,7 @@ impl FuncBuilder<'_> {
                     handled.push(node);
                     return children_that_run(self, node)
                         .into_iter()
-                        .find_map(|child| self.call_within(child, handled));
+                        .find_map(|child| self.check_call_within(child, handled, deferred));
                 }
                 // **A fifth answer, and it names a fifth piece of work.** The entry
                 // exists and this program may not dispatch at it, because some body
@@ -158,7 +172,17 @@ impl FuncBuilder<'_> {
                     .unwrap_or("some closure in this program calls something whose own `throw` cannot be carried");
                 return Some((node, format!("through a closure, and {holder}")));
             }
-            return Some((node, self.why_no_raising_copy(node)));
+            let why = self.why_no_raising_copy(node);
+            if self.kind_of(node) == Some(syntax::CALL_EXPRESSION)
+                && self.is_in_catch(self.location(node))
+                && let Some(sites) = deferred.as_mut()
+            {
+                sites.push((node, why));
+                return children_that_run(self, node)
+                    .into_iter()
+                    .find_map(|child| self.check_call_within(child, handled, deferred));
+            }
+            return Some((node, why));
         }
         // **An accessor is a call**, which is the first sentence of
         // `tests/programs/accessors` and was not true of this guard: it matched
@@ -184,7 +208,7 @@ impl FuncBuilder<'_> {
             if !self.an_accessor_that_can_raise(&symbols) {
                 return children_that_run(self, node)
                     .into_iter()
-                    .find_map(|child| self.call_within(child, handled));
+                    .find_map(|child| self.check_call_within(child, handled, deferred));
             }
             // **Handled where the accessor has a copy**, which it can now:
             // `lower_class` builds one for a `get` or a `set` as it does for a method,
@@ -196,7 +220,7 @@ impl FuncBuilder<'_> {
                 handled.push(node);
                 return children_that_run(self, node)
                     .into_iter()
-                    .find_map(|child| self.call_within(child, handled));
+                    .find_map(|child| self.check_call_within(child, handled, deferred));
             }
             return Some((node, "an accessor, which is a call".to_owned()));
         }
@@ -215,7 +239,7 @@ impl FuncBuilder<'_> {
                 handled.push(node);
                 return children_that_run(self, node)
                     .into_iter()
-                    .find_map(|child| self.call_within(child, handled));
+                    .find_map(|child| self.check_call_within(child, handled, deferred));
             }
             return Some((node, "a `sort` comparator, which is called".to_owned()));
         }
@@ -240,7 +264,7 @@ impl FuncBuilder<'_> {
         // not have, and every one stayed refused.
         children_that_run(self, node)
             .into_iter()
-            .find_map(|child| self.call_within(child, handled))
+            .find_map(|child| self.check_call_within(child, handled, deferred))
     }
 
     /// Whether `node` is `xs.sort(compare)` or `xs.toSorted(compare)` on an

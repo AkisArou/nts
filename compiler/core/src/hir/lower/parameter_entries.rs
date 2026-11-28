@@ -578,6 +578,7 @@ pub(super) fn split(
         let entry = program.funcs[index].clone();
         if let Err(why) = check_cut(&entry, &split.cut, arrivals) {
             diagnostics.push(refuse_split(program, index, why));
+            arrivals.catch_calls.remove(&entry.name);
             arrivals
                 .uniform_sites
                 .retain(|site| site.function != entry.name);
@@ -613,6 +614,8 @@ pub(super) fn split(
         if let Err(why) = compact(&mut body, arrivals).and_then(|()| compact(&mut entry, arrivals))
         {
             diagnostics.push(refuse_split(program, index, why));
+            arrivals.catch_calls.remove(&entry.name);
+            arrivals.catch_calls.remove(&body.name);
             arrivals.uniform_sites.retain(|site| {
                 site.function != split.name
                     && site.function != entry.name
@@ -662,6 +665,15 @@ fn split_sites(arrivals: &mut Arrivals, split: &Split, entry: &Func, body: &Func
             &body.name
         }
     };
+    if let Some(sites) = arrivals.catch_calls.remove(&split.name) {
+        for (site, check) in sites {
+            arrivals
+                .catch_calls
+                .entry(containing(site).clone())
+                .or_default()
+                .insert(site, check);
+        }
+    }
     for site in arrivals
         .uniform_sites
         .iter_mut()
@@ -853,6 +865,12 @@ fn compact(func: &mut Func, arrivals: &mut Arrivals) -> Result<(), &'static str>
         if check.function == func.name {
             check.flag = remap(check.flag);
         }
+    }
+    if let Some(sites) = arrivals.catch_calls.get_mut(&func.name) {
+        *sites = std::mem::take(sites)
+            .into_iter()
+            .filter_map(|(site, check)| map[site.0 as usize].map(|site| (site, check)))
+            .collect();
     }
     if missing.get() {
         return Err("body metadata refers to a discarded definition");

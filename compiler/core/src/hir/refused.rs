@@ -31,6 +31,16 @@ pub(super) fn stop(func: &mut Func, message: String, origin: &Origin) -> Block {
     }
 }
 
+/// End a placed path where its missing call would execute.
+pub(super) fn stop_at_call(func: &mut Func, block: usize, at: usize, message: String) {
+    let origin = func.value(func.blocks[block].ops[at]).origin.clone();
+    let stop = stop(func, message, &origin);
+    let block = &mut func.blocks[block];
+    block.ops.truncate(at);
+    block.ops.extend(stop.ops);
+    block.terminator = stop.terminator;
+}
+
 /// The existing direct-call dependency rule, shared by cascade and initializer
 /// excision. Missing virtual declarations keep their backend refusal: changing
 /// that frontier also changes which callers are pruned.
