@@ -1,0 +1,25 @@
+  compiler /home/akisarou/.cache/nts-gate/bin-v2/4e5030023c7004021e9eeabf11f66728d8df1bd8e11f280927e213764ed437e2/nts (sha256:9df79eb606ad244a), harness sha256:bbd3d84004e74dad
+  self-checks: control strict-pass, sabotage threw Test262Error, refused unsupported/lowering, async strict-pass, threw Test262Error, threw $DONE
+  outcome        cases   of 8405
+  pass            7017    83.49%
+  fail            1388    16.51%
+  refused            0     0.00%
+  unsupported        0     0.00%
+  no-verdict         0     0.00%
+  sum             8405
+  recorded cases: 7017 of 8405 pass -- not a conformance rate; the denominator is not the suite
+  record age: written at 7e18d0845b23; 524 commit(s) since touch compiler/ or runtime/ -- a pass any of them gained is not in this record until a full run
+  pass-count: 7017
+  negatives-accepted: 1315
+  against results/test262/c/language.tsv:
+         0  REGRESSED
+         0  CHANGED
+         0  MISSING
+         0  FIXED
+         0  NEW PASS
+         0  NEW FAIL
+  reconciled
+
+step budget: 480.502 s execution; admission waits {"slots":0.16876409900004363,"memory":0.04992236999992747}; in 488 s it ran 997.5 cpu-s, lost 7 s to higher-ranked CPU work, waited 0 s for slots, 0 s for memory and stalled 18 s
+oracle dependency calls: {"cold":0,"hits":9,"held":0,"wallMsSum":3.881207999999546,"pnpmSelectionCommands":0,"byNode":{"26.13.0":{"cold":0,"hits":9,"held":0,"wallMsSum":3.881207999999546,"pnpmSelectionCommands":0}}}
+oracle owner emissions: {"status":"missing","ledger":"/home/akisarou/.cache/nts-full-check/runs/core-988f1271357b-20261128T022645Z/tmp/oracle-dependencies/oracle-owner-calls.jsonl"}

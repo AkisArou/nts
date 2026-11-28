@@ -1,0 +1,21 @@
+  compiler /home/akisarou/.cache/nts-gate/bin-v2/4e5030023c7004021e9eeabf11f66728d8df1bd8e11f280927e213764ed437e2/nts (sha256:9df79eb606ad244a), harness sha256:bbd3d84004e74dad
+  self-checks: control strict-pass, sabotage threw Test262Error, refused unsupported/lowering, async strict-pass, threw Test262Error, threw $DONE
+  outcome        cases   of 8405
+  pass            7017    83.49%
+  fail            1388    16.51%
+  refused            0     0.00%
+  unsupported        0     0.00%
+  no-verdict         0     0.00%
+  sum             8405
+  recorded cases: 7017 of 8405 pass -- not a conformance rate; the denominator is not the suite
+  record age: written at 7e18d0845b23; 524 commit(s) since touch compiler/ or runtime/ -- a pass any of them gained is not in this record until a full run
+  pass-count: 7017
+  negatives-accepted: 1315
+  against results/test262/c/language.tsv:
+         0  REGRESSED
+         0  CHANGED
+         0  MISSING
+         0  FIXED
+         0  NEW PASS
+         0  NEW FAIL
+  reconciled
