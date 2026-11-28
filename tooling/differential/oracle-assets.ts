@@ -7,7 +7,15 @@ import {promisify} from 'node:util';
 import {isAbsolute,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-export function observeOracleAssets(options:{trees:{tree:string;paths?:string[];absent?:string[];identity:(path:string)=>string|null;contains?:(path:string)=>boolean}[];instrument:(reason:string)=>void}):void{
+export interface OracleAssetIO {
+  fs:Record<string,unknown>;
+  promises:Record<string,unknown>;
+  cwd():string;
+  writeOnly:number;
+  syncExports():void;
+}
+const liveAssets:OracleAssetIO={fs,promises,cwd:()=>process.cwd(),writeOnly:fs.constants.O_WRONLY,syncExports:syncBuiltinESMExports};
+export function observeOracleAssets(options:{trees:{tree:string;paths?:string[];absent?:string[];identity:(path:string)=>string|null;contains?:(path:string)=>boolean}[];instrument:(reason:string)=>void},io=liveAssets):void{
   const trees=options.trees.map(item=>({tree:resolve(item.tree),identity:item.identity,contains:item.contains,captured:new Set([resolve(item.tree),...(item.paths??[]).map(path=>resolve(item.tree,path)),...(item.absent??[]).map(path=>resolve(item.tree,path))])}));
   const observe=(value:unknown)=>{
     // Do not coerce application objects before Node does, or change an invalid
@@ -20,7 +28,7 @@ export function observeOracleAssets(options:{trees:{tree:string;paths?:string[];
       if(value.protocol!=='file:')return;
       try{path=fileURLToPath(value);}catch{return;}
     }else return;
-    const absolute=isAbsolute(path)?resolve(path):resolve(process.cwd(),path);
+    const absolute=isAbsolute(path)?resolve(path):resolve(io.cwd(),path);
     const owner=trees.find(item=>absolute===item.tree||absolute.startsWith(item.tree+sep));if(!owner)return;
     if(absolute.split(sep).includes('node_modules'))return;
     const canonical=owner.identity(absolute);
@@ -44,21 +52,21 @@ export function observeOracleAssets(options:{trees:{tree:string;paths?:string[];
     }
     return wrapped;
   };
-  const wrap=(object:Record<string,any>,key:string,read=(_args:unknown[])=>true)=>{
+  const wrap=(object:Record<string,unknown>,key:string,read=(_args:unknown[])=>true)=>{
     const original=object[key];if(typeof original!=='function')return;
     const wrapped=callable(original,read);
     Object.defineProperty(object,key,{...Object.getOwnPropertyDescriptor(object,key),value:wrapped});
   };
   const probes=['readFile','readlink','realpath','opendir','readdir','stat','lstat','statfs','access','exists'];
-  for(const name of probes){wrap(fs,name);wrap(fs,name+'Sync');wrap(promises,name);}
-  wrap(fs,'createReadStream');
+  for(const name of probes){wrap(io.fs,name);wrap(io.fs,name+'Sync');wrap(io.promises,name);}
+  wrap(io.fs,'createReadStream');
   const reads=(args:unknown[])=>{
     const flags=args[1];
     // Invalid flags retain Node's own diagnostic and conversion order.
     return flags===undefined||typeof flags==='string'&&(flags.startsWith('r')||flags.includes('+'))||
-      typeof flags==='number'&&(flags&fs.constants.O_WRONLY)===0;
+      typeof flags==='number'&&(flags&io.writeOnly)===0;
   };
-  wrap(fs,'open',reads);wrap(fs,'openSync',reads);wrap(promises,'open',reads);
+  wrap(io.fs,'open',reads);wrap(io.fs,'openSync',reads);wrap(io.promises,'open',reads);
   // Both named ESM imports and require('fs') see the same public function.
-  syncBuiltinESMExports();
+  io.syncExports();
 }

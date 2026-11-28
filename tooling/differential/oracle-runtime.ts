@@ -4,7 +4,8 @@ import {openSync,closeSync,readSync,fstatSync,lstatSync,statSync,readFileSync,co
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import type {RegisterHooksOptions} from 'node:module';
-import type {OracleIdentity,EmitGroup,OwnerImportRoute,OracleRuntimeDescriptor,OracleRuntimeRoute} from './oracle-emit.ts';
+import type {OracleIdentity,EmitGroup,OwnerImportRoute,OracleRuntimeDescriptor,OracleRuntimeNode,OracleRuntimeRoute} from './oracle-emit.ts';
+import type {ToolchainRecords} from './oracle-toolchain.ts';
 import {readProcessStat} from './process-stat/main.ts';
 
 // Recipe identity is shared with result-only consumers. It reads pinned source
@@ -46,22 +47,25 @@ export const RECIPE_SOURCES=[...ORACLE_RUNTIME_FILES,'oracle-results.ts','oracle
 export type OracleBudget={phase:'plan'|'prepare'|'execute';outcome:'timeout'|'memory-cap';bound:number;signal:string|null;reason:string};
 let recipeIdentity:OracleIdentity|undefined;
 export function oracleIdentityFor(typescript:OracleIdentity['typescript']):OracleIdentity{
-  const hash=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
   const dependency=process.env.NTS_ORACLE_DEPENDENCIES?JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES):undefined;
-  return recipeIdentity??={version:1,typescript,executionSha256:hash(JSON.stringify(EXECUTION_INPUTS.map(input=>hash(readFileSync(input))))),
+  return recipeIdentity??=captureOracleRecipeIdentity(typescript,readFileSync,dependency);
+}
+export function captureOracleRecipeIdentity(typescript:OracleIdentity['typescript'],read:(input:URL)=>Buffer,dependency?:{lockfileSha256:string;producerSha256:string}):OracleIdentity{
+  const hash=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
+  return {version:1,typescript,executionSha256:hash(JSON.stringify(EXECUTION_INPUTS.map(input=>hash(read(input))))),
     ...(dependency?{dependencyRecipeSha256:hash(JSON.stringify([dependency.lockfileSha256,dependency.producerSha256]))}:{}),
-    emitterSha256:hash(readFileSync(RECIPE_INPUTS.emitter)),
-    toolchainCaptureSha256:hash(readFileSync(RECIPE_INPUTS.toolchainCapture)),
-    loaderSha256:hash(readFileSync(RECIPE_INPUTS.loader)),
-    filesystemSha256:hash(readFileSync(RECIPE_INPUTS.filesystem)),
-    runtimeSha256:hash(readFileSync(RECIPE_INPUTS.runtime)),
-    resolutionSha256:hash(readFileSync(RECIPE_INPUTS.resolution)),
-    assetsSha256:hash(readFileSync(RECIPE_INPUTS.assets)),
-    publisherSha256:hash(readFileSync(RECIPE_INPUTS.publisher)),
-    runtimeModulesSha256:hash(readFileSync(RECIPE_INPUTS.runtimeModules)),
-    childBootstrapSha256:hash(readFileSync(RECIPE_INPUTS.childBootstrap)),
-    toolchainRecordSha256:hash(readFileSync(RECIPE_INPUTS.toolchain)),
-    options:JSON.parse(readFileSync(RECIPE_INPUTS.toolchain,'utf8')).execution.options};
+    emitterSha256:hash(read(RECIPE_INPUTS.emitter)),
+    toolchainCaptureSha256:hash(read(RECIPE_INPUTS.toolchainCapture)),
+    loaderSha256:hash(read(RECIPE_INPUTS.loader)),
+    filesystemSha256:hash(read(RECIPE_INPUTS.filesystem)),
+    runtimeSha256:hash(read(RECIPE_INPUTS.runtime)),
+    resolutionSha256:hash(read(RECIPE_INPUTS.resolution)),
+    assetsSha256:hash(read(RECIPE_INPUTS.assets)),
+    publisherSha256:hash(read(RECIPE_INPUTS.publisher)),
+    runtimeModulesSha256:hash(read(RECIPE_INPUTS.runtimeModules)),
+    childBootstrapSha256:hash(read(RECIPE_INPUTS.childBootstrap)),
+    toolchainRecordSha256:hash(read(RECIPE_INPUTS.toolchain)),
+    options:JSON.parse(read(RECIPE_INPUTS.toolchain).toString('utf8')).execution.options};
 }
 export function oracleRecipeIdentity():OracleIdentity{
   const records:{version:number;platforms:Record<string,OracleIdentity['typescript']>;execution:{options:string}}=JSON.parse(readFileSync(RECIPE_INPUTS.toolchain,'utf8'));
@@ -624,6 +628,48 @@ export function oracleBootstrapURL(value:URL|string,files:ReadonlyMap<string,str
   if(snapshotHash(read(file)).toString('hex')!==expected)return instrument(Error('oracle bootstrap asset changed: '+file));
   const compiled=file.replace(/\.(?:m?ts|m?js)$/,'.mjs');
   return pathToFileURL(files.has(compiled)?compiled:file).href;
+}
+
+export function assertOracleBootstrapIdentity(identity:OracleIdentity,records:ToolchainRecords,platform:string,read:(file:string)=>Buffer):void{
+  const expected=records.platforms[platform],hashFile=(file:string)=>snapshotHash(read(file)).toString('hex');
+  if(!identity||identity.version!==1||identity.options!==records.execution.options||!expected||
+     (['version','rootPackageSha256','packageSha256','nativeSha256','nativePackageSha256'] as const).some(key=>identity.typescript?.[key]!==expected[key])||
+     identity.resolutionSha256!==hashFile('oracle-resolution.ts')||identity.runtimeSha256!==hashFile('oracle-runtime.ts')||
+     identity.assetsSha256!==hashFile('oracle-assets.ts')||identity.filesystemSha256!==hashFile('oracle-filesystem.ts')||
+     identity.emitterSha256!==hashFile('oracle-emit.ts')||identity.loaderSha256!==hashFile('oracle-loader.ts')||
+     identity.publisherSha256!==hashFile('oracle-result-publisher.ts')||identity.toolchainCaptureSha256!==hashFile('oracle-toolchain.ts')||
+     identity.runtimeModulesSha256!==hashFile('oracle-runtime-modules.ts')||identity.childBootstrapSha256!==hashFile('oracle-child-bootstrap.ts')||
+     identity.toolchainRecordSha256!==hashFile('oracle-toolchain.json'))throw Error('oracle TypeScript emit identity mismatch or incomplete preparation');
+  if(snapshotHash(Buffer.from(JSON.stringify(ORACLE_EXECUTION_FILES.map(hashFile)))).toString('hex')!==identity.executionSha256)
+    throw Error('oracle execution source identity changed');
+}
+
+export function oracleExecutionDriver(record:unknown,manifestSha256:string,read:(file:string)=>Buffer,realpath:(file:string)=>string):{path:string;sha256:string}{
+  const value=record as {version?:unknown;manifestSha256?:unknown;driver?:{path:string;sha256:string}}|null;
+  if(!value||value.version!==1||Object.keys(value).length!==3||value.manifestSha256!==manifestSha256||!value.driver||Object.keys(value.driver).length!==2||
+     typeof value.driver.path!=='string'||!isAbsolute(value.driver.path)||realpath(value.driver.path)!==value.driver.path||
+     typeof value.driver.sha256!=='string'||!/^[a-f0-9]{64}$/.test(value.driver.sha256))throw Error('oracle execution module input identity mismatch');
+  if(snapshotHash(read(value.driver.path)).toString('hex')!==value.driver.sha256)throw Error('oracle execution driver changed: '+value.driver.path);
+  return value.driver;
+}
+
+type RuntimeOwner={project:string;output:string};
+export type CapturedRuntimeRoute=Omit<OracleRuntimeRoute,'group'|'output'|'execution'>&{group:RuntimeOwner;output:string;execution:string};
+export function checkedOracleRuntimeSourceRoutes(source:string,values:OracleRuntimeRoute[]|undefined,observed:{
+  owner(key:string):RuntimeOwner;
+  route(file:string):string;
+  treeFor(file:string):unknown;
+  input(path:string):unknown;
+  node(path:string):OracleRuntimeNode|undefined;
+  hash(path:string):string|undefined;
+},instrument:(error:unknown)=>never):CapturedRuntimeRoute[]|undefined{
+  if(values!==undefined&&!Array.isArray(values))return instrument(Error('oracle snapshot source routes are invalid'));
+  return values?.map(value=>{
+    const project=observed.owner(value.group),output=observed.route(value.output),execution=observed.route(value.execution);
+    if(value.source!==source||project.project!==value.project||!output.startsWith(project.output+sep)||!observed.treeFor(execution)||observed.input(source)!==value.sourceSha256||observed.node(output)?.compiled?.source!==source||observed.node(execution)?.compiled?.source!==source||observed.hash(output)!==observed.hash(execution)||!observed.hash(output))
+      return instrument(Error('oracle snapshot source route has no exact owner: '+source));
+    return {...value,group:project,output,execution};
+  });
 }
 
 type PlainNodeQualification={

@@ -12,22 +12,38 @@ export type ToolchainRecords={version:1;platforms:Record<string,ToolchainRecord>
 export type InstalledTypeScript={kind:'typescript-sdk';root:string;nativeRoot:string;identity:TypeScriptIdentity};
 const hash=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 export type Capture={root:string;compiler:string;identity:TypeScriptIdentity;files:Map<string,Buffer>;nativeFiles:Map<string,Buffer>;nativePackage:string;nativeRoot:string;executable:string};
+export interface PackageFiles {
+  read(path:string):Buffer;
+  directory(path:string):{name:string;isDirectory():boolean;isFile():boolean}[];
+}
+export const livePackageFiles:PackageFiles={read:readFileSync,directory:path=>readdirSync(path,{withFileTypes:true})};
+export interface OracleToolchainIO extends PackageFiles {
+  realpath(path:string):string;
+  records():ToolchainRecords;
+  platform:string;
+  resolveNative(root:string,packageName:string):string;
+}
+const liveToolchainIO:OracleToolchainIO={
+  ...livePackageFiles,realpath:realpathSync,
+  records:()=>JSON.parse(readFileSync(fileURLToPath(new URL('./oracle-toolchain.json',import.meta.url)),'utf8')),
+  platform:process.platform+'-'+process.arch,
+  resolveNative:(root,name)=>createRequire(pathToFileURL(join(root,'package.json'))).resolve(name+'/package.json'),
+};
 
 // Capture each byte once. Execution uses this capture, never a second read of
 // files whose hashes were checked: a concurrently replaced installation is
 // either refused or has no effect on the worker's owned snapshot.
-export function captureToolchain(location?:string):Capture{
+export function captureToolchain(location?:string,io=liveToolchainIO):Capture{
   if(!location)throw Error('oracle TypeScript capability NTS_ORACLE_TYPESCRIPT is missing');
-  const root=realpathSync(location),records:ToolchainRecords=JSON.parse(readFileSync(fileURLToPath(new URL('./oracle-toolchain.json',import.meta.url)),'utf8'));
-  const expected=records.platforms[process.platform+'-'+process.arch];
-  if(records.version!==1||!expected)throw Error('oracle TypeScript toolchain has no recorded identity for '+process.platform+'-'+process.arch);
+  const root=io.realpath(location),records=io.records(),expected=records.platforms[io.platform];
+  if(records.version!==1||!expected)throw Error('oracle TypeScript toolchain has no recorded identity for '+io.platform);
   const files=new Map<string,Buffer>(),digest=createHash('sha256');
   function walk(dir:string){
-    for(const item of readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name,'en'))){
+    for(const item of io.directory(dir).sort((a,b)=>a.name.localeCompare(b.name,'en'))){
       const path=join(dir,item.name);
       if(item.isDirectory())walk(path);
       else if(item.isFile()){
-        const bytes=readFileSync(path),key=relative(root,path).split(sep).join('/');files.set(key,bytes);
+        const bytes=io.read(path),key=relative(root,path).split(sep).join('/');files.set(key,bytes);
         digest.update(JSON.stringify([key,bytes.length])+'\n');digest.update(bytes);
       }else throw Error('oracle TypeScript package contains an unsupported entry: '+path);
     }
@@ -35,13 +51,12 @@ export function captureToolchain(location?:string):Capture{
   walk(root);
   const actualRoot=digest.copy().digest('hex');
   if(actualRoot!==expected.rootPackageSha256)throw Error(`oracle TypeScript root package hash mismatch: expected ${expected.rootPackageSha256}; actual ${actualRoot}`);
-  const require=createRequire(pathToFileURL(join(root,'package.json')));
-  const nativeRoot=dirname(require.resolve(expected.nativePackage+'/package.json')),compiler=join(nativeRoot,expected.executable);
+  const nativeRoot=dirname(io.resolveNative(root,expected.nativePackage)),compiler=join(nativeRoot,expected.executable);
   const nativeFiles=new Map<string,Buffer>(),nativeDigest=createHash('sha256');
   function nativeWalk(dir:string){
-    for(const item of readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name,'en'))){
+    for(const item of io.directory(dir).sort((a,b)=>a.name.localeCompare(b.name,'en'))){
       const path=join(dir,item.name);if(item.isDirectory())nativeWalk(path);
-      else if(item.isFile()){const bytes=readFileSync(path),key=relative(nativeRoot,path).split(sep).join('/');nativeFiles.set(key,bytes);nativeDigest.update(JSON.stringify([key,bytes.length])+'\n');nativeDigest.update(bytes);}
+      else if(item.isFile()){const bytes=io.read(path),key=relative(nativeRoot,path).split(sep).join('/');nativeFiles.set(key,bytes);nativeDigest.update(JSON.stringify([key,bytes.length])+'\n');nativeDigest.update(bytes);}
       else throw Error('oracle TypeScript platform package contains an unsupported entry: '+path);
     }
   }
