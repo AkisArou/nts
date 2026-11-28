@@ -84,7 +84,9 @@ running beside it (load 11–27), before #1136's selection work:
 
 At 28 commits, one question per commit would take about two hours. The batch
 takes under four minutes, about a third of one core probe (about 12 min each
-on 11-26/27). In this range the filter drops 10 of 28 commits. That saves
+on 11-26/27). It is asked once for each red run's search. Every step set the
+search filters by, and every search again after a stand-down, reuses that
+answer. In this range the filter drops 10 of 28 commits. That saves
 about log2(28) − log2(18) ≈ 0.6 bisection probes, so on time alone the filter
 roughly pays for itself here. What it buys is attribution: a commit that
 cannot change a red step is never a candidate, and a pending culprit that

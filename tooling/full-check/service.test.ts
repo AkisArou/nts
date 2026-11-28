@@ -23,7 +23,8 @@ import {testScratch} from '../gate/test-scratch.ts';
 import {waitFor,spawnTest} from '../gate/test-wait.ts';
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun, recording, repository, stubBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
+import {reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
 import {refreshLine} from "../records/pending.ts";
@@ -67,7 +68,7 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
     memoryWaiter: options.memoryWaiter ?? (() => options.idle ? null : "fixture agent memory request waits"),
     restartTarget: () => null,
     reaches: () => true,
-    reachEach: options.reachEach ?? ((_base, _tip, commits) => commits.map(() => true)),
+    reachEach: options.reachEach ?? ((_base, _tip, commits) => commits.map(() => null)),
     submitted: queue.submitted,
     withdrawn: queue.withdrawn,
     units: options.units ?? stubUnits(),
@@ -682,6 +683,34 @@ test("probe carry uses both endpoint rules and wide reach; unknown or non-forwar
   assert.equal(rangeReaches(repo.git,tip,base,["tests"],()=>{throw Error("non-forward history must not be selected");}),true);
 });
 
+test("each commit's reach uses both endpoint rules and wide reach, and an unanswered commit is unknown", t => {
+  const repo = repository(t);
+  const base = repo.commit({ "src.txt": "base" }, "base");
+  const docs = repo.commit({ "docs.md": "d" }, "docs"), reader = repo.commit({ "r.txt": "r" }, "reader"), wide = repo.commit({ "w.txt": "w" }, "wide"),
+    policy = repo.commit({ "p.txt": "p" }, "policy"), unanswered = repo.commit({ "u.txt": "u" }, "unanswered");
+  const rules: Record<string, { name: string; steps: string[]; full?: boolean }[]> = {
+    [docs]: [{ name: "docs", steps: ["build"] }], [reader]: [{ name: "reader", steps: ["tests"] }],
+    [wide]: [{ name: "wide reader", steps: ["dex"] }], [policy]: [{ name: "policy", steps: [], full: true }],
+  };
+  const commits = [docs, reader, wide, policy, unanswered];
+  let calls = 0;
+  const select = ((root: string, from: string, to: string, asked: readonly string[]) => {
+    calls++;
+    assert.equal(root, repo.git.cwd); assert.deepEqual([from, to, asked], [base, unanswered, commits]);
+    return new Map(asked.map(commit => [commit, commit === unanswered ? { unknown: "cannot judge" } : { checks: { steps: ["build"], interop: null }, views: [base, unanswered].map(revision => ({
+      revision, catalogue: ["build", "tests", "dex"], checks: { steps: ["build"], interop: null },
+      rules: rules[commit]!.map(rule => ({ ...rule, paths: ["input"], arms: [] })),
+    })) }]));
+  }) as unknown as Parameters<typeof rangeReachEach>[4];
+  const reach = rangeReachEach(repo.git, base, unanswered, commits, select);
+  assert.equal(calls, 1, "one selection for the whole range");
+  const asks = (steps: string[]) => reach.map(one => reachesAny(one, steps));
+  assert.deepEqual(asks(["tests"]), [false, true, false, true, true], "a docs commit is dropped; a reader, a full policy and an unknown commit are kept");
+  assert.deepEqual(asks(["dex"]), [false, false, true, true, true], "wide reach is kept");
+  assert.deepEqual(asks(["new-step"]), [true, true, true, true, true], "a step outside the catalogue is kept");
+  assert.equal(reach[4], null);
+});
+
 test("one culprit does not hide another: a reverted culprit is taken out of the commits before its revert", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
@@ -861,7 +890,8 @@ test("a pending revert that does not apply to an older candidate stops the searc
 test("a queued revert that stops applying on main is withdrawn, its culprit fixed forward, and a new red in another step still found", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
-  const fx = harness(repo, gate, { now: new Date(2026, 10, 6, 2, 0) });
+  const ranges: string[] = [];
+  const fx = harness(repo, gate, { now: new Date(2026, 10, 6, 2, 0), reachEach: (_base, tip, commits) => { ranges.push(tip); return commits.map(() => null); } });
   repo.commit({ "src.txt": "base\n" }, "good");
   await cycle(fx);
   const first = repo.commit({ "RED/tests": "", "x.txt": "one\n" }, "breaks tests\n\nPart of #872");
@@ -881,6 +911,7 @@ test("a queued revert that stops applying on main is withdrawn, its culprit fixe
   assert.equal(standDowns.length, 1, "its issue is told once, to fix it forward");
   assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${first.slice(0, 12)} on tests`)), fx.lines.join("\n"));
   assert.ok(!fx.lines.some(line => line.startsWith("TASK for an issue:") && line.includes("cannot take")), "no blocked task: the search went on");
+  assert.equal(ranges.filter(tip => tip === second).length, 1, "one reach selection for the red run, its stand-down search and every step set included");
 });
 
 const toolingRaw = (failed: string[]) => [

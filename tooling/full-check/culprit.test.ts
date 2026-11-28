@@ -7,7 +7,7 @@ import {censusReport, recordedCensus} from "./census-log-fixture.ts";
 import {censusFailureIdentity} from "./measure.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { aim, bisect, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 
 /** Existing histories keep main at their tip unless a control moves it. */
@@ -17,7 +17,7 @@ function search(input: SearchInput, measure: Measure, main: Omit<Main, "range" |
 }) {
   return searchAtMain(input, measure, {
     range: (_good, tip) => ({ candidates: input.candidates.includes(tip) ? input.candidates.slice(0, input.candidates.indexOf(tip) + 1) : [...input.candidates, tip], reverted: input.reverted }),
-    reach: (_good, commits) => commits.map(() => true),
+    reach: (_good, commits) => commits.map(() => null),
     ...main,
   });
 }
@@ -516,7 +516,7 @@ function replay({ history, runs }: { history: History; runs: string[] }) {
     }, {
       commit: () => history.tip(), reaches: () => true,
       range: (g, t) => { const c = history.firstParents(g, t); return { candidates: c, reverted: history.revertsIn(c) }; },
-      reach: (_good, commits, steps) => commits.map(commit => history.reaches(commit, steps)),
+      reach: (_good, commits) => commits.map(commit => ({ reached: history.get(commit).reaches, catalogue: STEPS })),
     });
     let line = `${tip}: ${result.kind}`;
     if (result.kind === "culprit" && !culprits.some(c => c.commit === result.commit)) {
@@ -601,10 +601,12 @@ test("a line blocked during bisection stops it there", () => {
 test("only commits whose change reaches a red step are bisected; a culprit that reaches none is on no line", () => {
   const m = model(16, { 3: ["other"], 11: ["tests"] });
   const reaching = new Set([3, 5, 11, 15].map(i => m.candidates[i]!));
+  let asked = 0;
   const result = search(m.input(["tests"], [3]), m.measure, {
     commit: () => m.candidates[15]!, reaches: () => true,
-    reach: (_good, commits, steps) => { assert.deepEqual(steps, ["tests"]); return commits.map(commit => reaching.has(commit) && commit !== m.candidates[3]); },
+    reach: (_good, commits) => { asked++; return commits.map(commit => ({ reached: reaching.has(commit) && commit !== m.candidates[3] ? ["tests"] : ["other-step"], catalogue: ["tests", "other", "other-step"] })); },
   });
+  assert.equal(asked, 1, "the range is asked once, whatever step sets the search filters it by");
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[11]);
   assert.ok(m.calls.every(call => call.reverts.length === 0), "c3 reaches no red step, so its pending revert is not applied");
   const probed = new Set(m.calls.filter(call => !call.fresh).map(call => call.base));
@@ -654,4 +656,12 @@ test("an aimed search sees only its targets: other failures of the step are gree
   assert.deepEqual(result.kind === "culprit" && result.failures, { ts: ["ts: f"] }, "the culprit's identity is what it was aimed at");
   const unknown = search(input, (base, reverts, steps, fresh) => { const p = m.measure(base, reverts, steps, fresh); delete p.failures; return p; });
   assert.equal(unknown.kind, "held", "nothing can be judged without the identity");
+});
+
+test("a reach touches a step it reaches, a step its rules do not know, and everything when unknown", () => {
+  const reach = { reached: ["tests"], catalogue: ["tests", "tooling"] };
+  assert.equal(reachesAny(reach, ["tests"]), true);
+  assert.equal(reachesAny(reach, ["tooling"]), false);
+  assert.equal(reachesAny(reach, ["new-step"]), true, "a step the commit's rules do not know");
+  assert.equal(reachesAny(null, ["tooling"]), true, "unknown reach keeps the commit");
 });

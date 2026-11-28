@@ -93,7 +93,7 @@ import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outco
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { removable as makeRemovable } from "../gate/run-temporary.ts";
-import { aim, search, type Measure, type Probe } from "./culprit.ts";
+import { aim, reachesAny, search, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -134,8 +134,8 @@ export type Effects = {
   restartTarget: () => string | null;
   /** Whether changes between these commits reach any of the failed steps. */
   reaches: (base: string, tip: string, steps: string[]) => boolean;
-  /** Whether each of `commits` (first parents after `base`, up to `tip`) reaches any of `steps` by its own change (rangeReachEach). */
-  reachEach: (base: string, tip: string, commits: string[], steps: string[]) => boolean[];
+  /** What each of `commits` (first parents after `base`, up to `tip`) reaches by its own change (rangeReachEach). */
+  reachEach: (base: string, tip: string, commits: string[]) => Reach[];
   /** The units the full check's background work runs in: each part's records unit (background.ts). */
   units: Units;
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
@@ -427,11 +427,12 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
-  red.search = { result: await searchAndRevert(fx, state, part, red), at: fx.now().toISOString() };
+  red.search = { result: await searchAndRevert(fx, state, part, red, new Map()), at: fx.now().toISOString() };
 }
 
 /** The search and what follows it; returns what it made of the red. */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord): Promise<string> {
+/** `asked`: the range reaches this red run's searches have selected, kept across its stand-downs. */
+async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Map<string, Reach[]>): Promise<string> {
   const good = state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
@@ -474,11 +475,16 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const candidates = firstParents(fx.git, good, tip);
       return { candidates, reverted: revertsIn(fx.git, candidates) };
     },
-    reach: (good, commits, steps) => {
+    reach: (good, commits) => {
+      // One selection per range for this red run, its stand-down searches included.
+      const key = JSON.stringify([good, commits.at(-1), commits.length]);
+      const known = asked.get(key);
+      if (known) return known;
       const started = fx.now().getTime();
       try {
-        const reached = fx.reachEach(good, commits.at(-1)!, commits, steps);
-        fx.log(`reach: ${reached.filter(Boolean).length} of ${commits.length} commit(s) reach ${steps.join(", ")} (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
+        const reached = fx.reachEach(good, commits.at(-1)!, commits);
+        fx.log(`reach of ${commits.length} commit(s) since ${short(good)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
+        asked.set(key, reached);
         return reached;
       } catch (error) {
         fx.log(`reach unknown, every commit is searched: ${String(error)}`);
@@ -516,7 +522,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
           standDown(fx, state, blocker, main, onMain.conflict);
-          return `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${await searchAndRevert(fx, state, part, red)}`;
+          return `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${await searchAndRevert(fx, state, part, red, asked)}`;
         }
       }
       // Blocked only at an older commit: nothing the search can decide. A
@@ -1551,30 +1557,25 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
 /** Both endpoint policies and their wide reach govern a probe's reuse. */
 export function rangeReaches(git: Git, base: string, tip: string, steps: string[], select: typeof selectRange = selectRange): boolean {
   if (!git.isAncestor(base, tip)) return true;
-  const range: RangeSelection = select(git.cwd, `${base}..${tip}`);
+  return reachesAny(selectionReach(select(git.cwd, `${base}..${tip}`)), steps);
+}
+
+/** What a selection reaches: the steps both endpoints owe and their wide reach, of the catalogue both know. */
+export function selectionReach(range: Pick<RangeSelection, "checks" | "views">): NonNullable<Reach> {
   const catalogue = [...new Set(range.views.flatMap(view => view.catalogue))];
-  if (steps.some(step => !catalogue.includes(step))) return true;
-  const reach = new Set([
+  const reached = new Set([
     ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
     ...owedReach(range.views.flatMap(view => view.rules), catalogue),
   ]);
-  return steps.some(step => reach.has(step));
+  return { reached: [...reached].sort(), catalogue };
 }
 
-/** Each commit's own reach over a range, both endpoints' rules asked once (selectEach). */
-export function rangeReachEach(git: Git, base: string, tip: string, commits: string[], steps: string[], select: typeof selectEach = selectEach): boolean[] {
+/** Each commit's own reach over a range, both endpoints' rules asked once (selectEach); null where it is unknown. */
+export function rangeReachEach(git: Git, base: string, tip: string, commits: string[], select: typeof selectEach = selectEach): Reach[] {
   const each = select(git.cwd, base, tip, commits);
   return commits.map(commit => {
     const range = each.get(commit);
-    // A commit whose reach is unknown is kept.
-    if (!range || "unknown" in range) return true;
-    const catalogue = [...new Set(range.views.flatMap(view => view.catalogue))];
-    if (steps.some(step => !catalogue.includes(step))) return true;
-    const reach = new Set([
-      ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
-      ...owedReach(range.views.flatMap(view => view.rules), catalogue),
-    ]);
-    return steps.some(step => reach.has(step));
+    return !range || "unknown" in range ? null : selectionReach(range);
   });
 }
 
@@ -1590,7 +1591,7 @@ function production(options: { schedule: Schedule }): Effects {
     memoryWaiter: () => wideMemoryWaiter(readLedger().waiting),
     restartTarget: () => controllerTarget(git, layout),
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
-    reachEach: (base, tip, commits, steps) => rangeReachEach(git, base, tip, commits, steps),
+    reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
     // Each unit at the controller's own priority and on its own CPUs, never the measurement pair.
     units: systemdUnits(lowPriority(gateCpus(inheritedCpus()))),
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,

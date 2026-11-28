@@ -77,6 +77,14 @@ export type SearchInput = {
 };
 
 export type MainProbe = { commit: string; through: string; run: string };
+
+/** What a commit's own change reaches by the owed rules: the steps reached, of the catalogue its rules know; null when unknown. */
+export type Reach = { reached: string[]; catalogue: string[] } | null;
+
+/** Whether a reach touches any of `steps`: an unknown reach does, and so does a step its rules do not know. */
+export function reachesAny(reach: Reach, steps: readonly string[]): boolean {
+  return !reach || steps.some(step => !reach.catalogue.includes(step) || reach.reached.includes(step));
+}
 type HistoryResult =
   | { kind: "culprit"; commit: string; index: number; failed: string[]; flaky: string[]; probes: Probe[];
       /** The proof's red failures, aimed at the search's targets. */
@@ -99,11 +107,11 @@ export type Main = {
   /** The complete first-parent range and its reverted culprits at this immutable tip. */
   range(good: string, tip: string): Pick<SearchInput, "candidates" | "reverted">;
   /**
-   * Whether each of `commits`, the first-parent range after `good` oldest
-   * first, reaches any of `steps` by its own change, by the owed rules.
-   * Unknown reach throws.
+   * What each of `commits`, the first-parent range after `good` oldest
+   * first, reaches by its own change, by the owed rules: one question of the
+   * whole range, whatever steps are searched. Unknown reach throws.
    */
-  reach(good: string, commits: string[], steps: string[]): boolean[];
+  reach(good: string, commits: string[]): Reach[];
 };
 
 /**
@@ -198,18 +206,18 @@ export function aim(failed: readonly string[], failures: Record<string, string[]
 
 export function search(input: SearchInput, measured: Measure, main: Main): SearchResult {
   const measure: Measure = (...args) => aimedAt(measured(...args), input.targets);
-  // One reach question per range and step set, kept for the whole search;
-  // an unknown reach keeps every commit.
-  const asked = new Map<string, boolean[]>();
+  // One reach question per range, kept for the whole search: each step set
+  // only filters its answer. An unknown reach keeps every commit.
+  const asked = new Map<string, Reach[]>();
   const reach = (commits: string[], steps: string[]): boolean[] => {
-    const key = JSON.stringify([input.good, commits.at(-1), commits.length, [...steps].sort()]);
+    const key = JSON.stringify([input.good, commits.at(-1), commits.length]);
     let known = asked.get(key);
     if (!known) {
-      try { known = main.reach(input.good, commits, steps); } catch { known = commits.map(() => true); }
-      if (known.length !== commits.length) known = commits.map(() => true);
+      try { known = main.reach(input.good, commits); } catch { known = commits.map(() => null); }
+      if (known.length !== commits.length) known = commits.map(() => null);
       asked.set(key, known);
     }
-    return known;
+    return known.map(one => reachesAny(one, steps));
   };
   const probes: Probe[] = [];
   if (!input.candidates.length) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };
