@@ -527,13 +527,18 @@ function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string
   }
   catch (error) { notes.push(`disk census unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   const observed=census&&censusTime(census.at,now);
+  const attemptLabel=census?.at.slice(0,10)===new Date(now).toISOString().slice(0,10)?'incomplete today':'incomplete in latest census';
   if(census)for(const note of census.notes)notes.push(`${note} (${observed})`);
   for (const row of disk.filesystems()) {
     const measured=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount);
     notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
       `${gib(row.lowBytes)}/${gib(row.highBytes)} GiB low/high watermarks, 0 promised`);
     if(measured&&measured.complete!==true)notices.push(`  holder census incomplete (${observed})`);
-    for (const {path, bytes} of measured?.holders??[]) notices.push(`  ${gib(bytes)} GiB ${path} (${observed})`);
+    for (const {path, size, state} of measured?.holders??[]) {
+      const sizeLine=size?`${gib(size.bytes)} GiB ${path} (${censusTime(size.at,now)})`:`unmeasured ${path}`;
+      const status=state==='incomplete'?` (${attemptLabel})`:state==='deferred'?' (deferred to next census)':'';
+      notices.push(`  ${sizeLine}${status}`);
+    }
     if(!measured?.holders.length){
       if(measured?.complete===true)notices.push(`  no declared holders (${observed})`);
       else if(census&&!measured)notices.push(`  largest holders unmeasured (device absent from census ${observed})`);

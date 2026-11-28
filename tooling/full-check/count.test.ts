@@ -777,8 +777,8 @@ test('the daily census ranks outer holders by each device share and the hourly c
   const child=join(mixed,'same-device');mkdirSync(child);
   const census=measureDiskCensus([mixed,target,pool,failed,child],capacity.filesystems(),host,{now:()=>new Date(at)});
   assert.deepEqual(calls,[mixed,reentry,target,pool,failed],'a nested holder is only walked when it is needed as a foreign boundary');
-  assert.deepEqual(census.filesystems.map(row=>row.holders.map(({path,bytes})=>[path,bytes/GiB])),[
-    [[mixed,5]],[[pool,11],[mixed,7]],
+  assert.deepEqual(census.filesystems.map(row=>row.holders.map(({path,size})=>[path,size?size.bytes/GiB:null])),[
+    [[mixed,5],[failed,null]],[[pool,11],[mixed,7]],
   ]);
   assert.deepEqual(census.filesystems.map(row=>row.complete),[false,true]);
   writeFileSync(file,JSON.stringify(census));
@@ -793,6 +793,7 @@ test('the daily census ranks outer holders by each device share and the hourly c
   const time='as of 2026-11-04 03:10 UTC (2d 8h old)';
   assert.ok(lines.slice(rootAt,dataAt).includes(`  5.00 GiB ${mixed} (${time})`));
   assert.ok(lines.slice(rootAt,dataAt).includes(`  holder census incomplete (${time})`));
+  assert.ok(lines.slice(rootAt,dataAt).includes(`  unmeasured ${failed} (incomplete in latest census)`));
   assert.ok(lines.slice(dataAt).includes(`  7.00 GiB ${mixed} (${time})`));
   assert.ok(result.notes.includes(`disk holder ${failed} unmeasured: fixture could not read allocated blocks (${time})`));
   writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.map(row=>({...row,holders:[]}))}));
@@ -801,6 +802,12 @@ test('the daily census ranks outer holders by each device share and the hourly c
   assert.equal(empty.filter(line=>line.includes('largest holders unmeasured')).length,1,'only the incomplete root device is unmeasured');
   writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.slice(0,1)}));
   assert.ok(run().notices?.includes(`  largest holders unmeasured (device absent from census ${time})`));
+  writeFileSync(file,JSON.stringify({version:1,at,notes:[],filesystems:[
+    {device:'8:1',mount:'/',complete:true,holders:[{path:mixed,bytes:5*GiB}]},
+    {device:'8:2',mount:data,complete:true,holders:[]},
+  ]}));
+  assert.ok(run().notices?.includes(`  5.00 GiB ${mixed} (${time})`),'the older snapshot keeps its last measured size and date');
+  assert.ok(run().notices?.includes(`  no declared holders (${time})`));
   assert.equal(calls.length,5,'a stale census also reads the record without walking the holders');
 });
 
@@ -816,8 +823,51 @@ test('census holder walks consume one monotonic budget, including time used befo
   const census=measureDiskCensus([first,next,join(cache,'nts-landing')],filesystems,host,{deadline:1_000_000});
   assert.deepEqual(budgets,[900_000,300_000]);
   assert.equal(census.filesystems[0]?.complete,false);
-  assert.equal(census.filesystems[0]?.holders.length,2);
-  assert.ok(census.notes.some(note=>note.includes('nts-landing unmeasured: disk census walk budget exhausted')));
+  assert.equal(census.filesystems[0]?.holders.filter(holder=>holder.size).length,2);
+  assert.deepEqual(census.pending,[next]);
+  assert.ok(census.notes.includes('disk census deferred 1 holder(s) to the next run when its walk budget ended'));
+});
+
+test('three daily census turns carry deferred holders forward and retain a timed-out holder’s dated size',t=>{
+  const cache=cacheFixture(t),GiB=2**30;
+  const giant=join(cache,'nts-dependencies'),first=join(cache,'nts-full-check'),second=join(cache,'nts-pool');
+  mkdirSync(giant);
+  const disk=()=>({mount:'/',freeBytes:100,freeInodes:10});
+  const filesystems=[{mount:'/',device:'/',freeBytes:100,floorBytes:10,lowBytes:20,highBytes:30}];
+  const start=Date.parse('2026-11-04T03:10:00Z');
+  const file=fullCheckLayout(cache).diskCensus;
+  const size=(path:string)=>path===giant?90:5;
+  const turn=(day:number)=>{
+    let clock=0;
+    const attempted:string[]=[];
+    const host={disk,now:()=>clock,censusAllocatedBytes:(path:string,budget:number)=>{
+      attempted.push(path);
+      if(path===giant&&day===1){clock+=budget;throw Error('fixture allocation bound');}
+      clock+=path===giant?(day===0?90:65):10;
+      return size(path)*GiB;
+    }};
+    const record=measureDiskCensus([giant,first,second],filesystems,host,{deadline:100,previous:readDiskCensus(file),
+      now:()=>new Date(start+day*DAY+clock)});
+    writeFileSync(file,JSON.stringify(record));
+    const hourly=count(input(t,{cache,now:start+day*DAY+200,disk:{filesystems:()=>filesystems,census:()=>readDiskCensus(file)}}),KEEP);
+    return {record,attempted,notices:hourly.notices??[]};
+  };
+
+  const day1=turn(0);
+  assert.deepEqual(day1.attempted,[giant,first]);
+  assert.deepEqual(day1.record.pending,[second]);
+  assert.ok(day1.notices.includes(`  unmeasured ${second} (deferred to next census)`));
+  const day2=turn(1);
+  assert.deepEqual(day2.attempted,[second,giant]);
+  assert.deepEqual(day2.record.pending,[first]);
+  assert.ok(day2.notices.includes(`  90.00 GiB ${giant} (as of 2026-11-04 03:10 UTC (1d 0h old)) (incomplete today)`));
+  assert.ok(day2.notices.includes(`  5.00 GiB ${first} (as of 2026-11-04 03:10 UTC (1d 0h old)) (deferred to next census)`));
+  assert.ok(day2.notices.includes(`  5.00 GiB ${second} (as of 2026-11-05 03:10 UTC (0h 0m old))`));
+  const day3=turn(2);
+  assert.deepEqual(day3.attempted,[first,giant,second]);
+  assert.deepEqual(day3.record.pending,[]);
+  assert.ok(day3.record.filesystems[0]?.complete);
+  assert.ok(day3.notices.includes(`  90.00 GiB ${giant} (as of 2026-11-06 03:10 UTC (0h 0m old))`));
 });
 
 test('service and pin targets report their obsolete profiles in red',t=>{

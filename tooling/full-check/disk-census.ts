@@ -10,12 +10,13 @@ import {assertStateVersion,assertWritableState} from '../gate/state-version.ts';
 import {sharedCheckout} from '../landing/git.ts';
 import {layout} from './layout.ts';
 
-type Holder={path:string;bytes:number};
-type Holders={device:string;mount:string;holders:Holder[];complete?:boolean};
-export type DiskCensus={version:1;at:string;filesystems:Holders[];notes:string[]};
+type Measurement={bytes:number;at:string};
+type Holder={path:string;size:Measurement|null;state:'measured'|'incomplete'|'deferred'};
+type Holders={device:string;mount:string;holders:Holder[];complete:boolean};
+export type DiskCensus={version:2;at:string;filesystems:Holders[];notes:string[];pending:string[]};
+type PreviousCensus={version:1;at:string;filesystems:{device:string;mount:string;holders:{path:string;bytes:number}[];complete?:boolean}[];notes:string[]};
 type DiskObservations=Pick<HostObservations,'disk'|'censusAllocatedBytes'|'now'>;
-const VERSION=1;
-const TOP_HOLDERS=5;
+const VERSION=2;
 const WALK_BUDGET_MS=25*60_000;
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
@@ -62,10 +63,11 @@ function outermost(paths:Iterable<string>):string[]{
   });
 }
 
-/** The once-a-day measurement. A failed share is omitted and its cause
- * recorded. Other holders and devices still get their measured sizes. */
+/** Take today's turn in the rotation. A holder gets a new dated size only
+ * when every share completes. Unreached holders get their turn before a
+ * failed or expensive earlier holder can take the next day's whole budget. */
 export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly DiskFilesystem[],host:DiskObservations,
-  {now=()=>new Date(),deadline=host.now()+WALK_BUDGET_MS}:{now?:()=>Date;deadline?:number}={}):DiskCensus{
+  {now=()=>new Date(),deadline=host.now()+WALK_BUDGET_MS,previous}:{now?:()=>Date;deadline?:number;previous?:DiskCensus|null}={}):DiskCensus{
   const notes=new Set<string>();
   const disk=memo(path=>host.disk(path));
   const allocated=memo(path=>{
@@ -74,7 +76,19 @@ export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly Di
     return host.censusAllocatedBytes(path,remaining);
   });
   const rows=new Map(filesystems.map(({device,mount})=>[device,{device,mount,holders:[] as Holder[],complete:true}]));
-  for(const path of outermost(paths)){
+  const lastByDevice=new Map(filesystems.map(({device,mount})=>[device,new Map(previous?.filesystems
+    .find(row=>row.device===device&&row.mount===mount)?.holders.map(row=>[row.path,row.size]))]));
+  const last=new Map<string,number>();
+  for(const sizes of lastByDevice.values())for(const [path,size] of sizes)if(size)last.set(path,Date.parse(size.at));
+  const carried=new Set(previous?.pending),pending:string[]=[];
+  const ordered=outermost(paths).sort((a,b)=>Number(carried.has(b))-Number(carried.has(a))||
+    (last.get(a)??-Infinity)-(last.get(b)??-Infinity)||a.localeCompare(b));
+  const record=(device:string,path:string,state:Holder['state'],size?:Measurement)=>{
+    const row=rows.get(device)!;
+    row.holders.push({path,state,size:size??lastByDevice.get(device)?.get(path)??null});
+    if(state!=='measured')row.complete=false;
+  };
+  for(const path of ordered){
     let roots:Map<string,string[]>;
     try{
       if(!lstatSync(path).isDirectory())continue;
@@ -82,40 +96,60 @@ export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly Di
     }catch(error){
       if(!missing(error)){
         notes.add(`disk holder ${path} unmeasured: ${message(error)}`);
-        for(const row of rows.values())row.complete=false;
+        for(const row of rows.values()){
+          row.complete=false;
+          if(lastByDevice.get(row.device)?.has(path))record(row.device,path,'incomplete');
+        }
       }
       continue;
     }
-    for(const [device,starts] of roots){
-      const row=rows.get(device);
-      if(!row)continue;
-      let bytes=0, complete=true;
+    const shares=[...roots].filter(([device])=>rows.has(device));
+    if(!shares.length)continue;
+    if(host.now()>=deadline){
+      pending.push(path);
+      for(const [device] of shares)record(device,path,'deferred');
+      continue;
+    }
+    let complete=true;
+    const sizes=new Map<string,number>();
+    for(const [device,starts] of shares){
+      let bytes=0;
       for(const start of starts){
         try{bytes+=allocated(start);}
         catch(error){complete=false;notes.add(`disk holder ${start} unmeasured: ${message(error)}`);}
       }
-      if(complete)row.holders.push({path,bytes});
-      else row.complete=false;
+      sizes.set(device,bytes);
     }
+    const at=now().toISOString();
+    for(const [device] of shares)record(device,path,complete?'measured':'incomplete',complete?{bytes:sizes.get(device)!,at}:undefined);
   }
+  if(pending.length)notes.add(`disk census deferred ${pending.length} holder(s) to the next run when its walk budget ended`);
   for(const row of rows.values()){
-    row.holders.sort((a,b)=>b.bytes-a.bytes||a.path.localeCompare(b.path));
-    row.holders.splice(TOP_HOLDERS);
+    row.holders.sort((a,b)=>(b.size?.bytes??-1)-(a.size?.bytes??-1)||a.path.localeCompare(b.path));
   }
-  return {version:VERSION,at:now().toISOString(),filesystems:[...rows.values()],notes:[...notes]};
+  return {version:VERSION,at:now().toISOString(),filesystems:[...rows.values()],notes:[...notes],pending};
 }
 
 export function readDiskCensus(file:string):DiskCensus|null{
   let text:string;
   try{text=readFileSync(file,'utf8');}catch(error){if(missing(error))return null;throw error;}
-  const record=JSON.parse(text) as DiskCensus;
+  const record=JSON.parse(text) as DiskCensus|PreviousCensus;
   assertStateVersion(record,VERSION,file);
-  if(record?.version!==VERSION||typeof record.at!=='string'||!Number.isFinite(Date.parse(record.at))||
+  const date=(value:unknown)=>typeof value==='string'&&Number.isFinite(Date.parse(value));
+  const bytes=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
+  const path=(value:unknown)=>typeof value==='string'&&isAbsolute(value);
+  const invalid=()=>Error(`invalid disk census: ${file}`);
+  if((record?.version!==VERSION&&record?.version!==1)||!date(record.at)||
      !Array.isArray(record.notes)||record.notes.some(note=>typeof note!=='string')||!Array.isArray(record.filesystems)||
-     record.filesystems.some(row=>!row||typeof row.device!=='string'||typeof row.mount!=='string'||!isAbsolute(row.mount)||
-       row.complete!==undefined&&typeof row.complete!=='boolean'||
-       !Array.isArray(row.holders)||row.holders.length>TOP_HOLDERS||row.holders.some(holder=>!holder||typeof holder.path!=='string'||
-         !isAbsolute(holder.path)||!Number.isSafeInteger(holder.bytes)||holder.bytes<0)))throw Error(`invalid disk census: ${file}`);
+     record.filesystems.some(row=>!row||typeof row.device!=='string'||!path(row.mount)||!Array.isArray(row.holders)))throw invalid();
+  if(record.version===1){
+    if(record.filesystems.some(row=>row.holders.some(holder=>!holder||!path(holder.path)||!bytes(holder.bytes))))throw invalid();
+    return {...record,version:VERSION,pending:[],filesystems:record.filesystems.map(row=>({...row,complete:row.complete===true&&row.holders.length<5,
+      holders:row.holders.map(holder=>({path:holder.path,state:'measured',size:{bytes:holder.bytes,at:record.at}}))}))};
+  }
+  if(!Array.isArray(record.pending)||record.pending.some(value=>!path(value))||record.filesystems.some(row=>typeof row.complete!=='boolean'||
+    row.holders.some(holder=>!holder||!path(holder.path)||!['measured','incomplete','deferred'].includes(holder.state)||
+      (holder.size===null?holder.state==='measured':!holder.size||!bytes(holder.size.bytes)||!date(holder.size.at)))))throw invalid();
   return record;
 }
 
@@ -129,7 +163,10 @@ async function main(file:string):Promise<void>{
     const cache=join(homedir(),'.cache'),repo=process.cwd();
     const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name))];
     assertWritableState(file,VERSION);
-    const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host,{deadline});
+    let previous:DiskCensus|null=null;
+    try{previous=readDiskCensus(file);}
+    catch(error){console.log(`disk census previous record unavailable: ${message(error)}`);}
+    const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host,{deadline,previous});
     assertWritableState(file,VERSION);
     durableRecord(file,record);
     console.log(`disk census ${record.at}: ${record.filesystems.length} filesystem(s), ${record.notes.length} observation note(s)`);
