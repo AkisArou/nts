@@ -1279,11 +1279,13 @@ function advancePhases() {
 // The charge leaves out file pages and reclaimable slab, as the ledger's
 // does. Yielding keeps this already-started cohort able to finish; pending
 // steps remain forbidden by schedule's start check.
-const memoryClock = setInterval(watchMemory, SAMPLE_MS);
+// The same clock samples what the run holds for the landing p90
+// (live-admission.ts's RunPeakSampler): evidence and sizing, apart from the
+// growth policy.
+const memoryClock = setInterval(() => { runPeaks?.sample(); watchMemory(); }, SAMPLE_MS);
 memoryClock.unref();
 function watchMemory() {
   if (stopping || summaryWritten) return;
-  runPeaks?.sample();
   if (reservation && !reservation.active()) {
     stop(`memory: gate run reservation ${reservation.id} ended while the run was active`);
     return;
