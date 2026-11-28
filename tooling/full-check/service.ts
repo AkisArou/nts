@@ -712,11 +712,13 @@ export function toolingChains(git: Git, good: string, red: string, newest: strin
  * top): the name its newest event at or before the line gave it, else its
  * name at the last green commit. A file the range added after the line has
  * none there and is not red there (`added`). A line whose reverts undid a
- * rename has another of the chain's names. A file that existed on the line
- * but has none of its names there (moved or deleted where the walk did not
- * see) cannot be measured: `unmeasured`, never green.
+ * rename has another of the chain's names, and one whose `reverts` take out
+ * the commit that added the file has none, as if added after it. A file that
+ * existed on the line but has none of its names there for any other reason
+ * (moved or deleted where the walk did not see) cannot be measured:
+ * `unmeasured`, never green.
  */
-export function toolingNamesOn(git: Git, chains: readonly ToolingChain[], line: string): { named: Map<string, string>; added: string[]; unmeasured: string[] } {
+export function toolingNamesOn(git: Git, chains: readonly ToolingChain[], line: string, reverts: readonly string[] = []): { named: Map<string, string>; added: string[]; unmeasured: string[] } {
   const ancestry = new Map<string, boolean>();
   const reaches = (commit: string) => { let known = ancestry.get(commit); if (known === undefined) ancestry.set(commit, known = git.isAncestor(commit, line)); return known; };
   const all = (chain: ToolingChain) => [...new Set([chain.file, ...chain.before ? [chain.before] : [], ...chain.events.flatMap(one => one.name ? [one.name] : [])])];
@@ -729,6 +731,8 @@ export function toolingNamesOn(git: Git, chains: readonly ToolingChain[], line: 
     const name = event ? event.name : chain.before;
     const there = name && present.has(name) ? name : all(chain).find(other => present.has(other));
     if (there) named.set(chain.file, there);
+    // The line's own reverts take out the commit that added it: not red there.
+    else if (chain.events.some(one => one.added && reverts.includes(one.commit))) added.push(chain.file);
     else unmeasured.push(`${chain.file} has none of its names (${all(chain).join(", ")}) at ${short(line)}`);
   }
   return { named, added, unmeasured };
@@ -761,7 +765,7 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
       if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
       commit = composed.commit;
     }
-    const on = tooling?.length && steps.includes("tooling") ? toolingNamesOn(fx.git, tooling, commit) : undefined;
+    const on = tooling?.length && steps.includes("tooling") ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;

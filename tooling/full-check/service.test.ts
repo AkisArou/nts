@@ -1087,6 +1087,50 @@ test("a red tooling file that existed on a line but has none of its names there 
   assert.deepEqual(toolingNamesOn(repo.git, added, red).added, ["tooling/n.test.ts"], "a file the range added after the line is not red there");
 });
 
+/**
+ * C1 adds a red tooling test, is proved and its revert queued; main moves on
+ * and is red again before the revert lands: with a harmless commit, or with
+ * C2 breaking a second test file.
+ */
+async function pendingAdder(t: TestContext, then: "harmless" | "a second culprit") {
+  const repo = repository(t);
+  const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
+  const fx = harness(repo, gate);
+  repo.commit({ "src.txt": "base\n", "tooling/a.test.ts": "a\n" }, "good");
+  await cycle(fx);
+  const c1 = repo.commit({ "tooling/n.test.ts": "BROKEN from the start\n" }, "c1: adds a red test");
+  repo.commit({ "c2.txt": "2\n" }, "harmless");
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [c1]);
+  assert.ok(readState(repo.layout.state).culprits[0]!.revert, "c1's revert is pending");
+  const c2 = then === "harmless" ? repo.commit({ "e.txt": "e\n" }, "e: harmless") : repo.commit({ "tooling/a.test.ts": "BROKEN\n" }, "c2: breaks a");
+  repo.commit({ "f.txt": "f\n" }, "f: harmless");
+  const tip = repo.git.run(["rev-parse", "HEAD"]);
+  await cycle(fx);
+  assert.ok(!fx.lines.some(line => line.includes("the tip could not be measured again")), fx.lines.join("\n"));
+  assert.ok(!fx.lines.some(line => line.includes("has none of its names")), "c1's own revert explains n's absence");
+  if (then === "harmless") assert.ok(fx.lines.some(line => line.includes(`red at ${tip.slice(0, 12)} is explained`)), fx.lines.join("\n"));
+  else {
+    const culprits = readState(repo.layout.state).culprits;
+    assert.deepEqual(culprits.map(c => c.commit), [c1, c2], "a's breaker is found while c1's revert is pending");
+    assert.deepEqual(culprits[1]!.failures, { tooling: ["tooling/a.test.ts"] });
+  }
+}
+
+test("a red tooling file a pending culprit added is not red on a line that reverts it: the red is explained", t => pendingAdder(t, "harmless"));
+test("a red tooling file a pending culprit added does not stop the search for another red file", t => pendingAdder(t, "a second culprit"));
+
+test("toolingNamesOn: a line that reverts the commit adding a red file has it as added, not unmeasured", t => {
+  const repo = repository(t);
+  const good = repo.commit({ "tooling/a.test.ts": "a\n" }, "good");
+  const c1 = repo.commit({ "tooling/t.test.ts": "BROKEN\n" }, "c1: adds t");
+  const tip = repo.commit({ "x.txt": "x\n" }, "tip");
+  const chains = toolingChains(repo.git, good, tip, tip, ["tooling/t.test.ts"]);
+  const line = repo.git.run(["commit-tree", "-p", tip, "-m", "tip without c1", repo.git.run(["rev-parse", `${good}^{tree}`])]);
+  assert.deepEqual(toolingNamesOn(repo.git, chains, line, [c1]), { named: new Map(), added: ["tooling/t.test.ts"], unmeasured: [] });
+  assert.equal(toolingNamesOn(repo.git, chains, line).unmeasured.length, 1, "without the line's reverts the absence is unexplained");
+});
+
 test("a red tooling file a later commit added is not red before it, and is found at the commit that added it", async t => {
   const repo = repository(t);
   const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
