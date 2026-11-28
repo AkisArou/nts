@@ -40,7 +40,8 @@ import {removable as makeRemovable} from '../gate/run-temporary.ts';
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {readFailureIdentities,readSummary,verdictOf} from './measure.ts';
+import {readFailureIdentities,readSummary,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
+import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
@@ -947,12 +948,14 @@ const toolingRaw = (failed: string[]) => [
   "",
 ].join("\n");
 const files = (...names: string[]) => names.map(name => `tooling/${name}.test.ts`);
+/** The test files toolingRaw names, so a probe's narrowed list has them at every commit. */
+const testFiles = Object.fromEntries(files("a", "b", "c").map(file => [file, "test\n"]));
 
 test("every probe runs only the red run's failed tooling files, and narrowed verdicts are cached apart from whole-step ones", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
   const fx = harness(repo, gate);
-  repo.commit({ "src.txt": "base\n" }, "good");
+  repo.commit({ "src.txt": "base\n", ...testFiles }, "good");
   await cycle(fx);
   const a = repo.commit({ "a.txt": "a\n" }, "a: harmless");
   const b = repo.commit({ "RED/tooling": "", "LOG/tooling-raw": toolingRaw(["a", "b"]) }, "b: breaks two tooling tests");
@@ -975,11 +978,78 @@ test("every probe runs only the red run's failed tooling files, and narrowed ver
   assert.ok(fx.lines.some(line => line === `tooling: the probes run only 2 test file(s): ${files("a", "b").join(" ")}`), fx.lines.join("\n"));
 });
 
+/**
+ * The stand-in gate with a tooling runner over the commit's own test files,
+ * as the real collector runs them: of the listed files (every one when none
+ * is listed) it runs those the commit has, and one fails when it says BROKEN.
+ * A listed file the commit lacks is not run.
+ */
+function toolingFilesGate(repo: Repository, base: FakeGate): FakeGate {
+  return { ...base, run(commit, steps, label, lastGreen, options) {
+    const m = base.run(commit, steps, label, lastGreen, options);
+    if (!steps.includes("tooling")) return m;
+    const present = repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", "tooling/"]).split("\n").filter(Boolean);
+    const ran = (options?.tooling ?? present).filter(file => present.includes(file));
+    const broken = ran.filter(file => repo.git.run(["show", `${commit}:${file}`]).includes("BROKEN"));
+    writeFileSync(join(m.run, TOOLING_RAW_LOG), [`tooling files: ${ran.length} in 1.0 s; their walls sum to 1.0 s, 1.0 running at once on average, of 3 at most`,
+      ...ran.map(file => `tooling file     1.0 s from      0.0 s  ${file}${broken.includes(file) ? " (failed)" : ""}`), ""].join("\n"));
+    const results: Record<string, StepResult> = { ...m.steps, tooling: broken.length ? "FAIL" : "PASS" };
+    const reasons = { ...m.reasons };
+    if (broken.length) reasons.tooling = "exit 1"; else delete reasons.tooling;
+    const failures = readFailureIdentities(m.run, steps.filter(step => results[step] === "FAIL"));
+    const { failures: _old, ...rest } = m;
+    return { ...rest, steps: results, reasons, verdict: verdictOf(results), ...(Object.keys(failures).length ? { failures } : {}) };
+  } };
+}
+
+test("a red tooling file moved since it broke is followed to its older name: the commit that broke it is found, not the move", async t => {
+  const repo = repository(t);
+  const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
+  const reachOf: Record<string, string[]> = {};
+  const fx = harness(repo, gate, { reachEach: (_base, _tip, commits) => commits.map(commit => reachOf[commit]
+    ? { reached: ["tooling"], catalogue: ["build", "tests", "tooling"], tooling: reachOf[commit]! } : { reached: ["build"], catalogue: ["build", "tests", "tooling"] }) });
+  const body = (state: string) => `import test from "node:test";\n// the b tests\n${Array.from({ length: 12 }, (_, k) => `test("b ${k}", () => {});`).join("\n")}\n// ${state}\n`;
+  repo.commit({ "src.txt": "base\n", "tooling/x/b.test.ts": body("works"), "tooling/a.test.ts": "a\n" }, "good");
+  await cycle(fx);
+  repo.commit({ "c1.txt": "1\n" }, "c1: harmless");
+  const p = repo.commit({ "tooling/x/b.test.ts": body("BROKEN") }, "p: breaks b");
+  reachOf[p] = ["tooling/x/b.test.ts"];
+  repo.commit({ "c3.txt": "3\n" }, "c3: harmless");
+  repo.commit({ "c4.txt": "4\n" }, "c4: harmless");
+  const r = repo.commit({ "tooling/x/b.test.ts": null, "tooling/y/b.test.ts": body("BROKEN") }, "r: moves b");
+  reachOf[r] = ["tooling/y/b.test.ts"];
+  repo.commit({ "c6.txt": "6\n" }, "c6: harmless");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits.map(c => c.commit), [p], "the commit that broke b, not the one that moved it");
+  assert.deepEqual(state.culprits[0]!.failures, { tooling: ["tooling/y/b.test.ts"] }, "the failure under the red run's name");
+  const probes = gate.measured.filter(m => m.label === "core-probe");
+  assert.ok(probes.some(m => m.commit === p && JSON.stringify(m.tooling) === JSON.stringify(["tooling/x/b.test.ts"])), JSON.stringify(probes.map(m => [m.commit.slice(0, 7), m.tooling])));
+  assert.ok(probes.every(m => !m.steps.includes("tooling") || m.tooling), "every tooling probe is narrowed");
+  assert.ok(!fx.lines.some(line => line.includes("Selection missed a reach")), "p is kept by its owed file's older name, so no selection defect is reported");
+  assert.ok(fx.lines.some(line => line === "tooling: 1 red file(s) had another name at " + state.core.last_green!.commit.slice(0, 12) + ": tooling/x/b.test.ts"), fx.lines.join("\n"));
+});
+
+test("a red tooling file a later commit added is not red before it, and is found at the commit that added it", async t => {
+  const repo = repository(t);
+  const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
+  const fx = harness(repo, gate);
+  repo.commit({ "src.txt": "base\n", "tooling/a.test.ts": "a\n" }, "good");
+  await cycle(fx);
+  repo.commit({ "c1.txt": "1\n" }, "c1: harmless");
+  const n = repo.commit({ "tooling/n.test.ts": "BROKEN from the start\n" }, "n: adds a red test");
+  repo.commit({ "c3.txt": "3\n" }, "c3: harmless");
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [n]);
+  const before = gate.measured.filter(m => m.label === "core-probe" && m.commit !== n && m.steps.includes("tooling") && !repo.git.ok(["merge-base", "--is-ancestor", n, m.commit]));
+  assert.deepEqual(before, [], "a line without the file runs no tooling probe");
+});
+
 test("an aimed search runs only the tooling files beyond a standing culprit's own", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
   const fx = harness(repo, gate);
-  repo.commit({ "src.txt": "base\n" }, "good");
+  repo.commit({ "src.txt": "base\n", ...testFiles }, "good");
   await cycle(fx);
   const x = repo.commit({ "RED/tooling": "", "LOG/tooling-raw": toolingRaw(["a"]) }, "x: breaks a\n\nPart of #900");
   repo.commit({ "m.txt": "m\n" }, "m: harmless");

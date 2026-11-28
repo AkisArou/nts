@@ -74,6 +74,12 @@ export type SearchInput = {
    * search, since they belong to a culprit whose fix forward is awaited.
    */
   targets?: Record<string, string[]>;
+  /**
+   * The red tooling files' names at the last green commit where they were
+   * moved since: a commit's owed files, judged by those rules too, may name
+   * a red file by its older name.
+   */
+  toolingNames?: string[];
 };
 
 export type MainProbe = { commit: string; through: string; run: string };
@@ -220,8 +226,10 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
   // One reach question per range, kept for the whole search: each step set
   // only filters its answer. An unknown reach keeps every commit.
   const asked = new Map<string, Reach[]>();
-  // The red tooling files: the aimed ones, else the red run's.
-  const toolingFiles = input.targets?.tooling ?? input.failures?.tooling;
+  // The red tooling files: the aimed ones, else the red run's, under their
+  // names at both ends of the range.
+  const red = input.targets?.tooling ?? input.failures?.tooling;
+  const toolingFiles = red && [...new Set([...red, ...input.toolingNames ?? []])];
   const reach = (commits: string[], steps: string[]): boolean[] => {
     const key = JSON.stringify([input.good, commits.at(-1), commits.length]);
     let known = asked.get(key);

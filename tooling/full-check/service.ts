@@ -463,8 +463,13 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     fx.log(toolingFiles ? `tooling: the probes run only ${toolingFiles.length} test file(s): ${toolingFiles.join(" ")}`
       : `tooling: the red run (${red.run}) names no failed test file in ${TOOLING_RAW_LOG}; the probes run the whole step`);
   }
-  const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}) },
-    probe(fx, state, part, toolingFiles), {
+  // A red file moved since the last green commit: the rules there owe it
+  // by its older name.
+  const moved = toolingFiles ? [...toolingNamesAt(fx.git, good, red.commit, toolingFiles)].filter(([file, there]) => file !== there).map(([, there]) => there) : [];
+  if (moved.length) fx.log(`tooling: ${moved.length} red file(s) had another name at ${short(good)}: ${moved.join(" ")}`);
+  const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
+    ...(moved.length ? { toolingNames: moved } : {}) },
+    probe(fx, state, part, red.commit, toolingFiles), {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("no main for fix-forward probe");
@@ -642,18 +647,37 @@ export const CULPRIT_SEARCH_RANK: Priority = "culprit-search";
  * step. `tooling`, the red run's failed tooling test files, narrows the
  * tooling step to them; its cached verdicts are keyed by that list.
  */
-function probe(fx: Effects, state: State, part: Part, tooling?: readonly string[]): Measure {
+/**
+ * The red run's failed tooling test files as named at `commit`, red name ->
+ * name there. Git's rename detection between `commit` and the red run's `tip`
+ * follows a moved file back to its older name, so a probe runs the file the
+ * red one was there. A file absent at `commit` with no rename source was
+ * added after it: it has no name there, and is not red there.
+ */
+export function toolingNamesAt(git: Git, commit: string, tip: string, files: readonly string[]): Map<string, string> {
+  const present = new Set(git.output(["ls-tree", "-r", "-z", "--name-only", commit, "--", ...files]).split("\0").filter(Boolean));
+  const from = new Map<string, string>();
+  if (files.some(file => !present.has(file))) {
+    const fields = git.output(["diff", "--no-ext-diff", "-M", "-z", "--name-status", "--diff-filter=R", commit, tip, "--", "tooling"]).split("\0");
+    for (let k = 0; k + 2 < fields.length; k += 3) if (fields[k]!.startsWith("R")) from.set(fields[k + 2]!, fields[k + 1]!);
+  }
+  const named = new Map<string, string>();
+  for (const file of files) {
+    const there = present.has(file) ? file : from.get(file);
+    if (there) named.set(file, there);
+  }
+  return named;
+}
+
+/**
+ * Probes for the search of the red run at `tip`. `tooling`, the red run's
+ * failed test files, narrows each probe's tooling step to those files as
+ * named at the probed line (toolingNamesAt), and its failures are read back
+ * under the red run's names.
+ */
+function probe(fx: Effects, state: State, part: Part, tip: string, tooling?: readonly string[]): Measure {
   return (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
-    const composition = probeKey(base, reverts);
-    const keyOf = (step: string) => step === "tooling" && tooling?.length ? `${composition} tooling:${[...tooling].sort().join(",")}` : composition;
-    if (!fresh) {
-      const cached = steps.map(step => state.probes.find(p => p.key === keyOf(step) && p.step === step));
-      if (cached.every(Boolean)) {
-        const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
-        return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached[0]!.run, failures: Object.assign({}, ...cached.map(p => readFailureIdentities(p!.run, [p!.step]))) };
-      }
-    }
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
     // The clean line: every culprit the search takes out, reverted on top.
@@ -666,12 +690,30 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly string[
       if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
       commit = composed.commit;
     }
+    const named = tooling?.length && steps.includes("tooling") ? toolingNamesAt(fx.git, commit, tip, tooling) : undefined;
+    const files = named ? [...new Set(named.values())].sort() : undefined;
+    // The line's own names of the red files: a renamed file's failures read
+    // back under the red run's name, so an aimed search still sees them.
+    const redName = new Map([...named ?? []].map(([red, there]) => [there, red]));
+    const asRed = (failures: Record<string, string[]> | undefined) => !failures?.tooling || !named ? failures
+      : { ...failures, tooling: [...new Set(failures.tooling.map(file => redName.get(file) ?? file))].sort() };
+    const composition = probeKey(base, reverts);
+    const keyOf = (step: string) => step === "tooling" && files ? `${composition} tooling:${files.join(",")}` : composition;
+    if (!fresh) {
+      const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step } : state.probes.find(p => p.key === keyOf(step) && p.step === step));
+      if (cached.every(Boolean)) {
+        const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
+        return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
+          failures: asRed(Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))) };
+      }
+    }
     let all: string[];
     try { all = fx.gate.steps(commit).all; }
     catch (error) { return result("skip", "", [], error instanceof Error ? error.message : String(error)); }
     // A step the commit does not have is not red there: a step added red is
-    // found at the commit that added it.
-    const present = steps.filter(step => all.includes(step));
+    // found at the commit that added it. So is a red tooling file the line
+    // has under no name, which a later commit added.
+    const present = steps.filter(step => all.includes(step) && !(step === "tooling" && files && !files.length));
     if (!present.length) return result("green", "", []);
     // A probe outranks agents' work, below a landing (ranks.ts): the search
     // exists to restore verified, which records, benchmarks and every later
@@ -680,7 +722,7 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly string[
       beforeRun(fx);
       if(part==="wide")beforeWideMeasurement(fx,state);
       return fx.gate.run(commit, present, `${part}-probe`, state[part].last_green,
-        { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK, ...(tooling?.length ? { tooling } : {}) });
+        { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK, ...(files?.length ? { tooling: files } : {}) });
     });
     const at = fx.now().toISOString();
     for (const step of present) {
@@ -697,7 +739,7 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly string[
     }
     writeState(fx.layout.state, state);
     const failed = present.filter(step => m.steps[step] === "FAIL");
-    if (failed.length) return { ...result("red", m.run, failed), failures: m.failures };
+    if (failed.length) return { ...result("red", m.run, failed), failures: asRed(m.failures) };
     if (present.every(step => m.steps[step] === "PASS")) return result("green", m.run);
     return result("skip", m.run, [], present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; "));
   };
