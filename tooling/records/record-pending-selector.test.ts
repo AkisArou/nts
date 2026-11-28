@@ -11,7 +11,7 @@ import {
 import {parseDelta,serializeDelta} from './delta.ts';
 import {createRecorder,type RecordFamily,type RecordStorage,type Runner} from './recorder-core.ts';
 
-beforeEach(rejectLiveTestEffects);
+beforeEach(t=>rejectLiveTestEffects(t));
 
 const ROOT='/selector-fixture';
 const DELTA='/selector-run/delta.json';

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,relative} from 'node:path';
 import type {TestContext} from 'node:test';
 import {observeFilesystem} from './filesystem-observations-fixture.ts';

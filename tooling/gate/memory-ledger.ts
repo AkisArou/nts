@@ -851,7 +851,7 @@ function outrankedIn(dir: string, self: LedgerEntry): boolean {
 
 /** A live waiting request a job of `priority` yields to: one of higher priority that could fit were every admitted job to end. */
 function outranks(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>, priority: Priority): boolean {
-  return rank(reservationOrder(entry, admitted).priority) < rank(priority) && entry.fits !== false;
+  return rank(reservationOrder(entry, admitted).priority) < rank(priority) && entry.fits !== false && alive(entry.waiter) && alive(entry.owner);
 }
 
 /** What a group of work waits for in the ledger: a request of its own, with what is queued ahead of it, or one it yields to. */
@@ -912,7 +912,7 @@ export function observedLedgerWait(
     return { kind: "memory", id: entry.id, what: entry.what, priority: order.priority, since: entry.since,
       behind: ahead ? { id: ahead.entry.id, what: ahead.entry.what, priority: ahead.order.priority } : null };
   }
-  const yields = waiting.filter(({ entry }) => !ours(entry) && outranks(entry, admitted, priority));
+  const yields = waiting.filter(({ entry,order }) => !ours(entry) && rank(order.priority)<rank(priority) && entry.fits!==false);
   if (!yields.length) return null;
   const queued = waiting.map(({ entry }) => entry).filter(entry => !ours(entry));
   if (withoutGroup(queued,yields.map(({entry})=>entry))) return null;

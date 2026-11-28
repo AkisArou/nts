@@ -8,7 +8,7 @@ import { userInfo } from "node:os";
 import { delimiter,dirname,join, relative, resolve, isAbsolute } from "node:path";
 import { fileURLToPath,pathToFileURL } from "node:url";
 import {dependencyCapability,sealDependencyCapability,ToolingInstrumentError,CaseBudgetError} from "../differential/oracle-dependencies.ts";
-import {captureRunTemporary,pruneRunTemporaries,runTemporaryIdentity,discardRunTemporary,removable,assertRunTemporary,assertRunTemporaryOpen} from "./run-temporary.ts";
+import {captureRunTemporary,pruneRunTemporaries,runTemporaryIdentity,discardRunTemporary,removable,assertRunTemporary,assertRunTemporaryOpen,type RunTemporary} from "./run-temporary.ts";
 import {nodeProcessBirth,nodeResolutionDirectory,nodeResolutionOptions} from '../differential/oracle-runtime.ts';
 
 import {hostObservations,HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT} from './host-observations.ts';

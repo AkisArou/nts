@@ -69,7 +69,7 @@ export function observesChange(keys:readonly RustSelectorKeyInputs[],entry:Dirty
 }
 /** At apply, a selector row keyed to committed sources is stale when another
  * row of the same delta changes a path its key observes. */
-export function rustSelectorDeltaConflict(root:string,body:string,others:readonly {record:string}[],exists=existsSync):string|undefined{
+export function rustSelectorDeltaConflict(root:string,body:string,others:readonly {record:string}[],exists:(path:string)=>boolean=existsSync):string|undefined{
   const keys=[rustSelectorKeyInputs(parseRustSelectorRecord(JSON.parse(body) as unknown))];
   const other=others.find(row=>row.record!==RUST_SELECTOR_RECORD&&observesChange(keys,{path:row.record,content:exists(join(root,row.record))}));
   return other&&`its key observes ${other.record}, which another row of this delta changes`;

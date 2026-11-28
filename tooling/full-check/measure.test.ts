@@ -8,12 +8,11 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 // another commit or from a non-canonical environment vouches for nothing.
 import assert from "node:assert/strict";
 import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,utimesSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
-import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admission.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
@@ -21,9 +20,9 @@ import {PassThrough} from "node:stream";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { readState } from "./state.ts";
-import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry,type Priority } from "../gate/memory-ledger.ts";
+import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry } from "../gate/memory-ledger.ts";
 import { spawnTest,waitFor } from "../gate/test-wait.ts";
-import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
+import { newToolingSlice } from "../gate/tooling-slice.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
 import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
@@ -230,7 +229,7 @@ for(const rank of ["culprit-search","full-check"] as const)test(`a ${rank} measu
 
 function observedScope(){
   let now=0,started=false,samples=0,killed=false,tick:(()=>void)|undefined;
-  const child=Object.assign(new EventEmitter(),{kill:(signal:NodeJS.Signals)=>{assert.equal(signal,"SIGKILL");killed=true;return true;}});
+  const child=Object.assign(new EventEmitter(),{kill:(signal?:number|NodeJS.Signals)=>{assert.equal(signal,"SIGKILL");killed=true;return true;}});
   const ready=new PassThrough();
   const status=scopeStatus(child,ready,{
     now:()=>now,asked:0,expired:()=>false,onReady:()=>{started=true;},sample:()=>{samples++;},

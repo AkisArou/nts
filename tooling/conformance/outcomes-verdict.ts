@@ -16,7 +16,7 @@ export const RECORD = "outcome.json";
  * yet, recorded after landing by the full check. Stale: an outcome.json whose
  * program is gone, an error until the change that deleted it deletes the record.
  */
-export function outcomeInventory(directory: string, names: readonly string[],exists=existsSync): { pending: string[]; stale: string[] } {
+export function outcomeInventory(directory: string, names: readonly string[],exists:(path:string)=>boolean=existsSync): { pending: string[]; stale: string[] } {
   return inventory(names.filter(name => exists(join(directory, name, RECORD))),
     names.filter(name => exists(join(directory, name, "src/main.ts"))));
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {basename,dirname,join,relative,resolve} from 'node:path';
+import {basename,dirname,relative,resolve} from 'node:path';
 import type {TestContext} from 'node:test';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 
