@@ -54,7 +54,6 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import type { ChildProcess } from "node:child_process";
 
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
@@ -185,7 +184,11 @@ export class MeasurementBound {
 }
 
 /** Ready is observed by the pipe, and the setup deadline belongs only to that pipe. */
-export async function scopeStatus(child:Pick<ChildProcess,"once"|"kill">,ready:Pick<Readable,"once"|"resume">,fx:{
+export async function scopeStatus(child:{
+  once(event:"error",listener:(error:Error)=>void):unknown;
+  once(event:"close",listener:(code:number|null,signal:NodeJS.Signals|null)=>void):unknown;
+  kill(signal:NodeJS.Signals):boolean;
+},ready:Pick<Readable,"once"|"resume">,fx:{
   now:()=>number;asked:number;
   onReady:()=>void;
   sample:()=>void;

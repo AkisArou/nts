@@ -35,6 +35,7 @@ export function rejectLiveTestEffects(t:TestContext,effects:{
     t.mock.method(fs.promises,key,deny('fs.promises.'+key));
   for(const key of ['availableParallelism','cpus','freemem','loadavg','totalmem','uptime'] as const)
     t.mock.method(os,key,deny('os.'+key));
+  t.mock.method(process,'kill',deny('process.kill'));
   syncBuiltinESMExports();
   t.after(()=>{
     t.mock.restoreAll();

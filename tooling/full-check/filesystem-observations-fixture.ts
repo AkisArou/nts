@@ -148,5 +148,10 @@ export function observeFilesystem(t:TestContext){
     if(!occupied)locks.set(lockFd,mode);
     return {status:occupied?75:0,signal:null,stdout:'',stderr:''};
   }});
-  return {root:ROOT,commands,absent};
+  return {root:ROOT,commands,absent,holdShared(path:string){
+    mkdir(dirname(path),{recursive:true});
+    const fd=open(path,'a');
+    locks.set(fd,'shared');
+    return ()=>close(fd);
+  }};
 }

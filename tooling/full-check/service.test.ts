@@ -12,8 +12,7 @@ import {censusReport} from "./census-log-fixture.ts";
 // is once the unit ends, and a refused records commit is applied again on the
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
-import {spawnSync} from "node:child_process";
-import {chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
+import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
@@ -2397,14 +2396,11 @@ test("the controller moves to verified only while no count reads its tree", t =>
   repo.git.run(["branch", "verified", second]);
   repo.git.run(["checkout", "-q", "--detach", first]);
   const layout = { ...repo.layout, controller: repo.dir };
-  // As the count's service holds it while it counts: flock --shared on the controller's lock.
-  mkdirSync(dirname(layout.controllerLock), { recursive: true });
-  const count = openSync(layout.controllerLock, "a");
-  assert.equal(spawnSync("flock", ["--shared", "--nonblock", "8"], {stdio: ["ignore", "ignore", "inherit", null, null, null, null, null, count] }).status, 0);
+  const releaseCount = repo.holdShared(layout.controllerLock);
   const linked: string[] = [], link = (tree: string) => { linked.push(new Git(tree, repo.git.env).commit("HEAD")!); };
   assert.equal(followVerified(repo.git, layout, repo.dir, link), false);
   assert.deepEqual([repo.git.commit("HEAD"), linked], [first, []], "the tree does not move while the count reads it");
-  closeSync(count);
+  releaseCount();
   assert.equal(followVerified(repo.git, layout, repo.dir, link), true);
   assert.deepEqual([repo.git.commit("HEAD"), linked], [second, [second]]);
   const after = GateResource.tryAcquire(layout.controllerLock);

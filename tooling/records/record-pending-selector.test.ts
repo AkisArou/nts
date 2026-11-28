@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {join,relative} from 'node:path';
-import {beforeEach,test} from 'node:test';
+import {test} from 'node:test';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {selectorRecordFamily} from '../gate/rust-selector-record-family.ts';
 import {RUST_SELECTOR_RECORD,encodeRustSelectorRecord,parseRustSelectorRecord} from '../gate/rust-selector-record.ts';
@@ -10,8 +10,6 @@ import {
 } from '../gate/rust-selector-write.ts';
 import {parseDelta,serializeDelta} from './delta.ts';
 import {createRecorder,type RecordFamily,type RecordStorage,type Runner} from './recorder-core.ts';
-
-beforeEach(t=>rejectLiveTestEffects(t));
 
 const ROOT='/selector-fixture';
 const DELTA='/selector-run/delta.json';
@@ -121,7 +119,8 @@ function runner(f:Repository,record:string,text:string,seen:string[][]=[]):Runne
   };
 }
 
-test('a records run writes the Rust selector rows after an earlier family records an improvement, and both apply',async ()=>{
+test('a records run writes the Rust selector rows after an earlier family records an improvement, and both apply',async t=>{
+  rejectLiveTestEffects(t);
   const f=repository(),lines:string[]=[],seen:string[][]=[],records=recorder(f,TYPES);
   assert.equal(f.selector.rustSelectorPending(ROOT),true,'the committed input change makes the selector pending');
   const before=f.read(RUST_SELECTOR_RECORD);
@@ -139,7 +138,8 @@ test('a records run writes the Rust selector rows after an earlier family record
   assert.equal(f.selector.rustSelectorPending(ROOT),false);
 });
 
-test('a declared selector input written earlier in the same run is a delta row; at apply the selector row beside it is skipped',async ()=>{
+test('a declared selector input written earlier in the same run is a delta row; at apply the selector row beside it is skipped',async t=>{
+  rejectLiveTestEffects(t);
   const f=repository(),lines:string[]=[],records=recorder(f,INPUT);
   assert.equal(records.recordPending(ROOT,['first','rust-selector'],runner(f,INPUT,'bytes the earlier family recorded\n'),line=>lines.push(line),new Map(),DELTA),0,lines.join('\n'));
   const carried=f.delta();
@@ -159,7 +159,8 @@ test('a declared selector input written earlier in the same run is a delta row; 
   assert.equal(f.read(RUST_SELECTOR_RECORD),committed,'the selector record bytes are unchanged');
 });
 
-test('hand dirt on a declared input refuses, even where the run then also writes that input',()=>{
+test('hand dirt on a declared input refuses, even where the run then also writes that input',t=>{
+  rejectLiveTestEffects(t);
   const f=repository(),lines:string[]=[],messages:string[]=[];
   f.put(INPUT,'a hand edit before the run\n');
   assert.throws(()=>f.selector.rustSelectorPending(ROOT),/requires committed source inputs/);
@@ -177,7 +178,8 @@ test('hand dirt on a declared input refuses, even where the run then also writes
   assert.equal(messages.length,0);
 });
 
-test('a family whose pending question fails is its own problem; the others still record',()=>{
+test('a family whose pending question fails is its own problem; the others still record',t=>{
+  rejectLiveTestEffects(t);
   const f=repository(),lines:string[]=[];
   const failed={...earlier('unused'),pending:()=>{throw Error('supplied pending failure');}};
   const {recordPending}=createRecorder({first:{family:failed,steps:[],part:'core'},second:{family:earlier(TYPES),steps:[],part:'core'}},undefined,{},f.storage);

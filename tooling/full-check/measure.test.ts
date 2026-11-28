@@ -21,7 +21,6 @@ import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { readState } from "./state.ts";
 import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry } from "../gate/memory-ledger.ts";
-import { spawnTest,waitFor } from "../gate/test-wait.ts";
 import { newToolingSlice } from "../gate/tooling-slice.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
 import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
