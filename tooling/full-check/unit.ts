@@ -1,12 +1,12 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The full check's systemd user units: the controller, one long-running
 // service at low priority from a controller worktree of its own at `verified`;
-// the hourly count, a service its own timer starts; and each part's records
+// the hourly count and daily disk census, started by their own timers; and each part's records
 // unit and the nightly benchmarks' unit, which the controller starts itself
 // (service.ts, background.ts) and so are not installed.
 //
-//   node tooling/full-check/unit.ts                  print the controller's unit, and the count's service and timer
-//   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the three, reload systemd
+//   node tooling/full-check/unit.ts                  print the controller, count and census units
+//   node tooling/full-check/unit.ts --install        make the controller tree and link its inputs, write the units, reload systemd
 //   options: --nightly-at=03:00
 //
 // Then `systemctl --user enable --now nts-full-check` starts the controller,
@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, PRIORITY_ENV, RANK_SLICES } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -34,6 +34,7 @@ import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
 export const UNIT = "nts-full-check";
 /** The hourly count's service, and the timer of that name that starts it (service.ts --count). */
 export const COUNT_UNIT = `${UNIT}-count`;
+export const DISK_CENSUS_UNIT = `${UNIT}-disk-census`;
 /** A part's records unit (service.ts): one name for each part, so a second cannot start while one runs. */
 export const recordsUnitName = (part: Part) => `${UNIT}-records-${part}`;
 /** The nightly benchmarks' unit (service.ts, bench.ts): one at a time. */
@@ -102,23 +103,34 @@ export function unitText(options: UnitOptions): string {
  * moves the tree to `verified` under it (service.ts's followVerified). A count
  * that hangs is stopped after half an hour, and the next hour counts again.
  */
-export function countServiceText(options: Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string }): string {
+type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };
+
+function timedServiceText(options:TimedServiceOptions,description:string,entry:string,args:string[],limits:string[]):string {
   const { layout } = options;
-  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(layout.controller, "tooling/full-check/service.ts"), "--count"];
+  const exec = [executable("flock", options.flock), "--shared", layout.controllerLock, executable("node", options.node), join(layout.controller, "tooling/full-check", entry), ...args];
   return [
     "[Unit]",
-    "Description=nts full check: the hourly count of branches, worktrees and ~/.cache, after the pool's upkeep",
+    `Description=nts full check: ${description}`,
     "",
     "[Service]",
     "Type=oneshot",
     `WorkingDirectory=${layout.controller.replaceAll("%", "%%")}`,
     `ExecStart=${exec.map(argument).join(" ")}`,
-    "TimeoutStartSec=30min",
     UNIT_SLICE,
     ...lowPriority(),
+    ...limits,
     ...environment(options.env),
     "",
   ].join("\n");
+}
+
+export function countServiceText(options:TimedServiceOptions):string {
+  return timedServiceText(options,"the hourly count of branches, worktrees and ~/.cache, after the pool's upkeep","service.ts",["--count"],["TimeoutStartSec=30min"]);
+}
+
+export function diskCensusServiceText(options:TimedServiceOptions):string {
+  return timedServiceText(options,"daily disk holder census","disk-census.ts",[options.layout.diskCensus],
+    ["TimeoutStartSec=30min","IOSchedulingClass=idle","IOAccounting=yes",`Environment=${PRIORITY_ENV}=full-check`]);
 }
 
 /** The count's timer: hourly, and at once after an hour the machine was off or the timer stopped (Persistent). */
@@ -131,6 +143,21 @@ export function countTimerText(): string {
     "OnCalendar=hourly",
     "Persistent=true",
     `Unit=${COUNT_UNIT}.service`,
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+    "",
+  ].join("\n");
+}
+
+export function diskCensusTimerText(schedule:Schedule):string {
+  return [
+    "[Unit]",
+    "Description=nts full check: disk holder census, daily",
+    "",
+    "[Timer]",
+    `OnCalendar=*-*-* ${schedule.nightly}:00 ${FIXED_AMBIENT.TZ}`,
+    `Unit=${DISK_CENSUS_UNIT}.service`,
     "",
     "[Install]",
     "WantedBy=timers.target",
@@ -164,6 +191,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const layout = defaultLayout(), unitOptions = { node: process.execPath, flock: hostTool("flock", process.env), layout, schedule: options.schedule, env: process.env };
     const files: [string, string][] = [
       [`${UNIT}.service`, unitText(unitOptions)], [`${COUNT_UNIT}.service`, countServiceText(unitOptions)], [`${COUNT_UNIT}.timer`, countTimerText()],
+      [`${DISK_CENSUS_UNIT}.service`, diskCensusServiceText(unitOptions)], [`${DISK_CENSUS_UNIT}.timer`, diskCensusTimerText(options.schedule)],
     ];
     if (!options.install) process.stdout.write(files.map(([name, text]) => `# ${name}\n${text}`).join("\n"));
     else {
@@ -185,6 +213,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
         `wrote ${files.map(([name]) => join(dir, name)).join(", ")}`,
         `start the controller: systemctl --user enable --now ${UNIT}`,
         `start the hourly count: systemctl --user enable --now ${COUNT_UNIT}.timer`,
+        `start the daily disk census: systemctl --user enable --now ${DISK_CENSUS_UNIT}.timer`,
         `follow the controller: journalctl --user -u ${UNIT} -f`,
       ].join("\n"));
     }

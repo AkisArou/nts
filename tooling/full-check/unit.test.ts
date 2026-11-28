@@ -1,7 +1,7 @@
 // node --test tooling/full-check/unit.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BENCH_UNIT, COUNT_UNIT, countServiceText, countTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
+import { BENCH_UNIT, COUNT_UNIT, DISK_CENSUS_UNIT, countServiceText, countTimerText, diskCensusServiceText, diskCensusTimerText, lowPriority, parseUnitOptions, recordsUnitName, UNIT, unitText } from "./unit.ts";
 import { layout } from "./state.ts";
 import { CPU_WEIGHT } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
@@ -45,6 +45,16 @@ test("the hourly count is a service its own timer starts: once from the controll
   const timer = countTimerText().split("\n");
   for (const setting of ["OnCalendar=hourly", "Persistent=true", `Unit=${COUNT_UNIT}.service`, "WantedBy=timers.target"]) assert.ok(timer.includes(setting), setting);
   assert.equal(COUNT_UNIT, `${UNIT}-count`);
+});
+
+test("the disk census has its own nightly timer and runs with idle I/O at background rank", () => {
+  const paths=layout('/home/u/.cache');
+  const service=diskCensusServiceText({flock:'/usr/bin/flock',node:'/opt/node/bin/node',layout:paths,env:ENV}).split('\n');
+  for(const setting of ['Type=oneshot','Slice=nts-rbackgrnd.slice','IOSchedulingClass=idle','IOAccounting=yes','Environment=NTS_MEMORY_PRIORITY=full-check',...lowPriority()])assert.ok(service.includes(setting),setting);
+  assert.ok(service.includes(`ExecStart="/usr/bin/flock" "--shared" "${paths.controllerLock}" "/opt/node/bin/node" "${paths.controller}/tooling/full-check/disk-census.ts" "${paths.diskCensus}"`));
+  const timer=diskCensusTimerText({nightly:'04:10'}).split('\n');
+  for(const setting of ['OnCalendar=*-*-* 04:10:00 UTC',`Unit=${DISK_CENSUS_UNIT}.service`,'WantedBy=timers.target'])assert.ok(timer.includes(setting),setting);
+  assert.ok(!timer.includes('Persistent=true'),'a missed quiet hour does not start a walk during the day');
 });
 
 test("unit generation refuses every relative executable, including node beneath flock", () => {
