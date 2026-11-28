@@ -94,10 +94,10 @@ import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-ret
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { removable as makeRemovable } from "../gate/run-temporary.ts";
 import { aim, search, type Measure, type Probe } from "./culprit.ts";
-import {selectRange,type RangeSelection} from '../gate/owed-range.ts';
+import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, pinnedGate, readFailureIdentities, type Gate } from "./measure.ts";
+import { FULL_CHECK_RANK, pinnedGate, readFailureIdentities, TOOLING_RAW_LOG, type Gate } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
@@ -105,7 +105,7 @@ import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, 
 import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
 import { listedIn, type Listed } from "../records/pending.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
-import { ghIn, issueComment, makeRevert, reopenIssue, taskLine, type Finding } from "./revert.ts";
+import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
@@ -134,6 +134,8 @@ export type Effects = {
   restartTarget: () => string | null;
   /** Whether changes between these commits reach any of the failed steps. */
   reaches: (base: string, tip: string, steps: string[]) => boolean;
+  /** Whether each of `commits` (first parents after `base`, up to `tip`) reaches any of `steps` by its own change (rangeReachEach). */
+  reachEach: (base: string, tip: string, commits: string[], steps: string[]) => boolean[];
   /** The units the full check's background work runs in: each part's records unit (background.ts). */
   units: Units;
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
@@ -455,8 +457,13 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   // it reaches, so it hides no other.
   const pending = state.culprits.filter(c => c.revert !== null && !landed.has(c.commit)).map(c => c.commit);
   fx.log(`culprit search over ${candidates.length} commit(s) since ${short(good)} for ${aimed.steps.join(", ")}${pending.length ? `, taking out the pending reverts of ${pending.map(short).join(", ")}` : ""}`);
+  const toolingFiles = aimed.steps.includes("tooling") ? aimed.targets.tooling ?? failures.tooling : undefined;
+  if (aimed.steps.includes("tooling")) {
+    fx.log(toolingFiles ? `tooling: the probes run only ${toolingFiles.length} test file(s): ${toolingFiles.join(" ")}`
+      : `tooling: the red run (${red.run}) names no failed test file in ${TOOLING_RAW_LOG}; the probes run the whole step`);
+  }
   const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}) },
-    probe(fx, state, part, aimed.steps.includes("tooling") ? aimed.targets.tooling ?? failures.tooling : undefined), {
+    probe(fx, state, part, toolingFiles), {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("no main for fix-forward probe");
@@ -467,7 +474,17 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const candidates = firstParents(fx.git, good, tip);
       return { candidates, reverted: revertsIn(fx.git, candidates) };
     },
-    owes: fx.reaches,
+    reach: (good, commits, steps) => {
+      const started = fx.now().getTime();
+      try {
+        const reached = fx.reachEach(good, commits.at(-1)!, commits, steps);
+        fx.log(`reach: ${reached.filter(Boolean).length} of ${commits.length} commit(s) reach ${steps.join(", ")} (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
+        return reached;
+      } catch (error) {
+        fx.log(`reach unknown, every commit is searched: ${String(error)}`);
+        throw error;
+      }
+    },
   });
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
@@ -488,9 +505,26 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     case "held":
       fx.log(`culprit search held: ${result.reason}; it is taken up again in half an hour`);
       return `held: ${result.reason}`;
-    case "blocked":
+    case "blocked": {
       fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
+      // A pending revert that no longer applies on main can never land: its
+      // culprit is fixed forward instead, and the search runs again with it
+      // standing, so the steps it broke are awaited and the rest searched.
+      const main = fx.git.commit("refs/heads/main");
+      const blocker = state.culprits.find(c => c.commit === result.culprit && c.revert !== null && !landed.has(c.commit));
+      if (blocker && main) {
+        const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
+        if ("conflict" in onMain) {
+          standDown(fx, state, blocker, main, onMain.conflict);
+          return `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${await searchAndRevert(fx, state, part, red)}`;
+        }
+      }
+      // Blocked only at an older commit: nothing the search can decide. A
+      // person is told once, and the steps wait for a green run or a person.
+      fx.log(`blocked in the search from ${red.run}`);
+      taskOnce(fx, state, `- The full check's ${part} culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
       return `blocked: ${result.reason}`;
+    }
     case "ambiguous":
       task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them: find and revert it by hand.`);
       return `ambiguous: ${result.commits.map(short).join(" ")}`;
@@ -532,7 +566,8 @@ async function revertCulprit(fx: Effects, state: State, finding: Finding): Promi
   fx.git.run(["update-ref", `refs/full-check/reverts/${short(finding.culprit)}`, made.commit]);
   const submitted = await submitTo(fx.queue, made.commit, { first: true });
   fx.log(`revert ${short(made.commit)} of ${short(finding.culprit)}: ${submitted.line}`);
-  state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: made.commit, ...(submitted.submitted ? {} : { reason: submitted.line }) });
+  state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: made.commit,
+    ...(submitted.submitted ? {} : { reason: submitted.line }), ...(finding.failures ? { failures: finding.failures } : {}) });
   reopen(fx, state, finding, made.commit);
 }
 
@@ -546,6 +581,30 @@ function reopen(fx: Effects, state: State, finding: Finding, revert: string | nu
   const told = issues.map(n => fx.issue(n, issueComment(finding, revert, why)));
   for (const outcome of told) fx.log(outcome.line);
   if (!told.length || told.some(outcome => !outcome.ok)) task(fx, state, taskLine(finding, revert, why));
+}
+
+/**
+ * A culprit whose queued revert stopped applying on main: the revert is
+ * withdrawn and the culprit stands, awaiting its fix forward (rule of
+ * revertCulprit's conflict), and its issue is told once.
+ */
+function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string): void {
+  const revert = culprit.revert!;
+  const withdrawn = fx.queue.withdraw(revert);
+  fx.git.run(["update-ref", "-d", `refs/full-check/reverts/${short(culprit.commit)}`]);
+  fx.log(`the revert ${short(revert)} of ${short(culprit.commit)} no longer applies on main ${short(main)}: ${why}; it is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}, and ${short(culprit.commit)} is fixed forward`);
+  culprit.revert = null; culprit.reason = why; culprit.found_on = main;
+  const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
+  const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
+  const outcomes = issues.map(n => fx.issue(n, standDownComment(told)));
+  for (const outcome of outcomes) fx.log(outcome.line);
+  if (!outcomes.length || outcomes.some(outcome => !outcome.ok)) task(fx, state, standDownLine(told));
+}
+
+/** A task line, unless the same line is already open. */
+function taskOnce(fx: Effects, state: State, line: string): void {
+  if (state.tasks.some(t => t.line === line && !t.answer)) { fx.log(`already told: ${line}`); return; }
+  task(fx, state, line);
 }
 
 /**
@@ -1502,6 +1561,23 @@ export function rangeReaches(git: Git, base: string, tip: string, steps: string[
   return steps.some(step => reach.has(step));
 }
 
+/** Each commit's own reach over a range, both endpoints' rules asked once (selectEach). */
+export function rangeReachEach(git: Git, base: string, tip: string, commits: string[], steps: string[], select: typeof selectEach = selectEach): boolean[] {
+  const each = select(git.cwd, base, tip, commits);
+  return commits.map(commit => {
+    const range = each.get(commit);
+    // A commit whose reach is unknown is kept.
+    if (!range || "unknown" in range) return true;
+    const catalogue = [...new Set(range.views.flatMap(view => view.catalogue))];
+    if (steps.some(step => !catalogue.includes(step))) return true;
+    const reach = new Set([
+      ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
+      ...owedReach(range.views.flatMap(view => view.rules), catalogue),
+    ]);
+    return steps.some(step => reach.has(step));
+  });
+}
+
 function production(options: { schedule: Schedule }): Effects {
   const layout = defaultLayout();
   mkdirSync(layout.runs, { recursive: true });
@@ -1514,6 +1590,7 @@ function production(options: { schedule: Schedule }): Effects {
     memoryWaiter: () => wideMemoryWaiter(readLedger().waiting),
     restartTarget: () => controllerTarget(git, layout),
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
+    reachEach: (base, tip, commits, steps) => rangeReachEach(git, base, tip, commits, steps),
     // Each unit at the controller's own priority and on its own CPUs, never the measurement pair.
     units: systemdUnits(lowPriority(gateCpus(inheritedCpus()))),
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,

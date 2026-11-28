@@ -163,6 +163,14 @@ function endpoints(repo: string, range: string): [string, string] {
   return parts.map(ref => git(repo, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`)) as [string, string];
 }
 
+/** One endpoint's answers to a batch: one view per question, in order, or why it is unknown. */
+function readViews(text: string, revision: string, count: number): (RuleView | { unknown: string })[] {
+  const views: unknown = JSON.parse(text);
+  if (!Array.isArray(views) || views.length !== count) throw new Error(`invalid owed batch selection at ${revision}`);
+  return views.map(view => view && typeof view === "object" && "unknown" in view && typeof view.unknown === "string"
+    ? { unknown: view.unknown } : readView(JSON.stringify(view), revision));
+}
+
 function readView(text: string, revision: string): RuleView {
   const view = JSON.parse(text) as RuleView;
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(s => typeof s === "string");
@@ -312,28 +320,60 @@ export function withCommittedSelectorSource<T>(repo:string,operation:(source:Com
   });
 }
 
+/**
+ * Asks each endpoint's rules, in its own prepared tree, the question
+ * `request` holds (the changes, or a batch of them), with that endpoint's
+ * trust; returns each endpoint's answer text.
+ */
+function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>):string[]{
+  const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
+  const texts:string[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'];
+  for(const [index,revision]of revisions.entries()){
+    const tree=sources.prepare(index);
+    if(index===0){dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));projectBase={tree,revision};}
+    const trust:EndpointTrust={acceptedRustRecordBlob:acceptedRustRecord?.blob??null,dependencyCatalog,projectBase};
+    try {
+      const env=process.env;
+      texts.push(withCargoConfigurationSync([tree,...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
+        selectorQuestion(process.execPath, [SELF, "--endpoint", tree, revision],
+          {purpose:`selector endpoint ${revision}`,cwd:tree,env,input:JSON.stringify({version:1,...request,...trust}),stdio:["pipe","pipe","pipe"],maxBuffer:64<<20})));
+    } catch (error) {
+      const command=error as NodeJS.ErrnoException&{signal?:string;status?:number};
+      if(selectionInfrastructure(error)||command.status===INFRASTRUCTURE_EXIT || command.signal || typeof command.code==="string")throw new SelectionInfrastructureError(`selector worker unavailable at ${revision}: ${String(error)}`,{cause:error});
+      throw new Error(`cannot evaluate owed rules at ${revision}: ${String(error)}`, { cause: error });
+    }
+  }
+  return texts;
+}
+
+/**
+ * Each commit's own reach, for the culprit search: every commit's changes
+ * (from its first parent) asked of the rules at both ends of the range,
+ * `base` and `tip`, each end's graph built once (about two minutes) and then
+ * asked each commit's paths (a fraction of a second each), where one
+ * selectRange per commit builds both graphs again. A rule change inside the
+ * range that neither end has is not seen; the search's proof catches what
+ * that misses.
+ */
+export function selectEach(repo:string,base:string,tip:string,commits:readonly string[]):Map<string,Pick<RangeSelection,"checks"|"views">|{unknown:string}>{
+  const [from,to]=endpoints(repo,`${base}..${tip}`);
+  const batches=commits.map(commit=>infrastructure('selector committed paths',()=>committedChanges(repo,`${commit}^`,commit)));
+  return withSelectorSources(repo,[from,to],sources=>{
+    const answers=askEndpoints(repo,[from,to],sources,{batches}).map((text,index)=>readViews(text,index?to:from,commits.length));
+    return new Map(commits.map((commit,index)=>{
+      const views=answers.map(views=>views[index]!);
+      const unknown=views.find((view):view is {unknown:string}=>"unknown" in view);
+      return [commit,unknown?{unknown:unknown.unknown}:{checks:unionViews(views as RuleView[]),views:views as RuleView[]}];
+    }));
+  });
+}
+
 export function selectRange(repo:string,range:string):RangeSelection{
   const [base,tip]=endpoints(repo,range);
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const changes=infrastructure('selector committed paths',()=>committedChanges(repo,base,tip));
   return withSelectorSources(repo,[base,tip],sources=>{
-    const views:RuleView[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'];
-    for(const [index,revision]of [base,tip].entries()){
-      const tree=sources.prepare(index);
-      if(index===0){dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));projectBase={tree,revision};}
-      const trust:EndpointTrust={acceptedRustRecordBlob:acceptedRustRecord?.blob??null,dependencyCatalog,projectBase};
-      try {
-        const env=process.env;
-        const text=withCargoConfigurationSync([tree,...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
-          selectorQuestion(process.execPath, [SELF, "--endpoint", tree, revision],
-            {purpose:`selector endpoint ${revision}`,cwd:tree,env,input:JSON.stringify({version:1,changes,...trust}),stdio:["pipe","pipe","pipe"],maxBuffer:64<<20}));
-        views.push(readView(text, revision));
-      } catch (error) {
-        const command=error as NodeJS.ErrnoException&{signal?:string;status?:number};
-        if(selectionInfrastructure(error)||command.status===INFRASTRUCTURE_EXIT || command.signal || typeof command.code==="string")throw new SelectionInfrastructureError(`selector worker unavailable at ${revision}: ${String(error)}`,{cause:error});
-        throw new Error(`cannot evaluate owed rules at ${revision}: ${String(error)}`, { cause: error });
-      }
-    }
+    const views=askEndpoints(repo,[base,tip],sources,{changes}).map((text,index)=>readView(text,index?tip:base));
     // Code and policy data are unchanged: candidate reach for an added path
     // is the same selector evaluated in the tree where that path exists.
     // Existing paths retain their independent base obligations.
@@ -347,19 +387,8 @@ export function selectRange(repo:string,range:string):RangeSelection{
   });
 }
 
-async function endpoint(tree: string, revision: string, changes:PathChange[],trust:EndpointTrust): Promise<RuleView> {
-  const loaded=new Map<string,string>();let complete=true;
-  const hooks=registerHooks({load(url,context,next){
-    const result=next(url,context);
-    if(url.startsWith("file:")) {
-      const path=fileURLToPath(url),local=relative(tree,path);
-      const key=local!==".."&&!local.startsWith("../")&&!local.startsWith("/")?local:`external:${path}`;
-      if(result.source===undefined||result.source===null)complete=false;
-      else loaded.set(key,createHash("sha256").update(result.source).digest("hex"));
-    }
-    return result;
-  }});
-  try {
+/** The endpoint's rules, loaded and self-tested, as a question of changed paths. */
+async function rulesAt(tree: string, revision: string, trust: EndpointTrust) {
   const m = await import(pathToFileURL(join(tree, "tooling/gate/owed.mjs")).href);
   for (const name of ["owed", "gateSteps", "allSteps"]) {
     if (typeof m[name] !== "function") throw new Error(`owed.mjs lacks ${name} at ${revision}`);
@@ -390,6 +419,38 @@ async function endpoint(tree: string, revision: string, changes:PathChange[],tru
       catalogue: m.allSteps(), ...(m.STEP_SUCCESSORS === undefined ? {} : { successors: m.STEP_SUCCESSORS }),
       rules };
   };
+  return { m, select };
+}
+
+/**
+ * A batch of questions of one endpoint's rules, its graph built once: one
+ * view per change set. A question these rules cannot answer (a deleted path
+ * judged against the range's base tree rather than its own commit's parent)
+ * is unknown, never a failure of the others; an infrastructure failure is the
+ * whole batch's.
+ */
+async function endpointEach(tree: string, revision: string, batches: PathChange[][], trust: EndpointTrust): Promise<(RuleView | { unknown: string })[]> {
+  const { select } = await rulesAt(tree, revision, trust);
+  return batches.map(changes => {
+    try { return select(changes); }
+    catch (error) { if (selectionInfrastructure(error)) throw error; return { unknown: String(error).split("\n")[0]! }; }
+  });
+}
+
+async function endpoint(tree: string, revision: string, changes:PathChange[],trust:EndpointTrust): Promise<RuleView> {
+  const loaded=new Map<string,string>();let complete=true;
+  const hooks=registerHooks({load(url,context,next){
+    const result=next(url,context);
+    if(url.startsWith("file:")) {
+      const path=fileURLToPath(url),local=relative(tree,path);
+      const key=local!==".."&&!local.startsWith("../")&&!local.startsWith("/")?local:`external:${path}`;
+      if(result.source===undefined||result.source===null)complete=false;
+      else loaded.set(key,createHash("sha256").update(result.source).digest("hex"));
+    }
+    return result;
+  }});
+  try {
+  const { m, select } = await rulesAt(tree, revision, trust);
   const full=select(changes);
   const declared=Array.isArray(m.SELECTOR_POLICY_DATA);
   const existing=declared?select(changes.filter(change=>!change.added)):full;
@@ -413,16 +474,19 @@ runAsCommand(import.meta.url,async()=>{
     const input:unknown=JSON.parse(readFileSync(0,"utf8"));
     // A historical request has no accepted-record capability. Absence stays
     // explicit; the private endpoint never consults its own main or shell.
-    let changes:PathChange[],trust:EndpointTrust;
+    let changes:PathChange[]|undefined,batches:PathChange[][]|undefined,trust:EndpointTrust;
     if(Array.isArray(input)){changes=input;trust={acceptedRustRecordBlob:null,dependencyCatalog:null};}
     else{
-      if(!input||typeof input!=='object'||!('version'in input)||input.version!==1||!('changes'in input)||!Array.isArray(input.changes)
+      const asked=input&&typeof input==='object'&&('changes'in input?Array.isArray(input.changes):'batches'in input&&Array.isArray(input.batches)&&input.batches.every(Array.isArray));
+      if(!input||typeof input!=='object'||!('version'in input)||input.version!==1||!asked
         ||!('acceptedRustRecordBlob'in input)||input.acceptedRustRecordBlob!==null&&(typeof input.acceptedRustRecordBlob!=='string'
         ||!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(input.acceptedRustRecordBlob)))throw Error('invalid owed endpoint trust input');
-      changes=input.changes;trust={acceptedRustRecordBlob:input.acceptedRustRecordBlob,
+      const asking:Record<string,unknown>=input;
+      if('changes'in asking)changes=asking.changes as PathChange[];else batches=asking.batches as PathChange[][];
+      trust={acceptedRustRecordBlob:input.acceptedRustRecordBlob,
         dependencyCatalog:readDependencyCatalogTrust('dependencyCatalog'in input?input.dependencyCatalog:null),
         projectBase:projectBaseSource('projectBase'in input?input.projectBase:undefined)};
     }
-    process.stdout.write(JSON.stringify(await endpoint(tree, revision,changes,trust)));
+    process.stdout.write(JSON.stringify(batches?await endpointEach(tree,revision,batches,trust):await endpoint(tree, revision,changes!,trust)));
   } catch (error) { console.error(String(error)); process.exitCode = selectionInfrastructure(error) ? INFRASTRUCTURE_EXIT : 1; }
 });

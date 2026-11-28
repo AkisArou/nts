@@ -3,7 +3,8 @@
 // anything is reverted.
 //
 //   - Only the commits whose own change reaches a red step by the owed rules
-//     are bisected (`Main.owes`); a commit whose reach is unknown is kept.
+//     are bisected (`Main.reach`, one question of the whole range); when
+//     reach is unknown every commit is kept.
 //   - Each candidate is measured on the clean line: with every known culprit
 //     that reaches the red steps, found at or before it and not yet reverted
 //     by it, reverted on top (in the object store), so one culprit cannot hide
@@ -97,8 +98,12 @@ export type Main = {
   reaches(base: string, tip: string, steps: string[]): boolean;
   /** The complete first-parent range and its reverted culprits at this immutable tip. */
   range(good: string, tip: string): Pick<SearchInput, "candidates" | "reverted">;
-  /** Whether `commit`'s own change (from its first parent) reaches any of `steps` by the owed rules. Unknown reach throws. */
-  owes(parent: string, commit: string, steps: string[]): boolean;
+  /**
+   * Whether each of `commits`, the first-parent range after `good` oldest
+   * first, reaches any of `steps` by its own change, by the owed rules.
+   * Unknown reach throws.
+   */
+  reach(good: string, commits: string[], steps: string[]): boolean[];
 };
 
 /**
@@ -193,14 +198,16 @@ export function aim(failed: readonly string[], failures: Record<string, string[]
 
 export function search(input: SearchInput, measured: Measure, main: Main): SearchResult {
   const measure: Measure = (...args) => aimedAt(measured(...args), input.targets);
-  // One reach decision per commit and step set, kept for the whole search.
-  const reach = new Map<string, boolean>();
-  const owes = (parent: string, commit: string, steps: string[]): boolean => {
-    const key = JSON.stringify([parent, commit, [...steps].sort()]);
-    let known = reach.get(key);
-    if (known === undefined) {
-      try { known = main.owes(parent, commit, steps); } catch { known = true; }
-      reach.set(key, known);
+  // One reach question per range and step set, kept for the whole search;
+  // an unknown reach keeps every commit.
+  const asked = new Map<string, boolean[]>();
+  const reach = (commits: string[], steps: string[]): boolean[] => {
+    const key = JSON.stringify([input.good, commits.at(-1), commits.length, [...steps].sort()]);
+    let known = asked.get(key);
+    if (!known) {
+      try { known = main.reach(input.good, commits, steps); } catch { known = commits.map(() => true); }
+      if (known.length !== commits.length) known = commits.map(() => true);
+      asked.set(key, known);
     }
     return known;
   };
@@ -282,7 +289,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
     }
     // A different or unknown initial identity cannot move the historical tip.
     // Confirm that original tip freshly: a flake must stay a flake.
-    result = searchHistory({ ...range, steps }, historical, current, owes, initialChange?.kind === "changed" ? initialChange.reason : undefined);
+    result = searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
     if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
     if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
   }
@@ -311,7 +318,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
         if (changedCompositions || after.length < before.length) {
           if (!changedCompositions && result.kind === "culprit" && result.failed.some(step => after.includes(step))) {
             result = { ...result, failed: result.failed.filter(step => after.includes(step)) };
-          } else result = searchHistory({ ...range, steps: after }, historical, deciding, owes);
+          } else result = searchHistory({ ...range, steps: after }, historical, deciding, reach);
         }
       }
       through = main.commit();
@@ -338,23 +345,25 @@ class Blocked extends Error {
  * and the proof of what it finds. Only steps that still fail on main with
  * culprits left in are searched.
  */
-function searchHistory(input: SearchInput, measure: Measure, current: Probe, owes: (parent: string, commit: string, steps: string[]) => boolean, changedIdentity?: string): HistoryResult {
+function searchHistory(input: SearchInput, measure: Measure, current: Probe, reach: (commits: string[], steps: string[]) => boolean[], changedIdentity?: string): HistoryResult {
   const probes: Probe[] = [];
   const n = input.candidates.length;
   const tip = input.candidates[n - 1];
   if (!tip) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };
   const sha = (index: number) => index < 0 ? input.good : input.candidates[index]!;
   const position = new Map(input.candidates.map((commit, index) => [commit, index]));
-  const reaches = (index: number, steps: string[]) => owes(sha(index - 1), sha(index), steps);
+  const reaches = (index: number, steps: string[]) => reach(input.candidates, steps)[index]!;
   // The line of candidate `index` takes out only culprits that reach the steps.
   const line = (index: number, steps: string[]) => takenOut(input, index, culprit => reaches(position.get(culprit)!, steps));
-  const at = (index: number, steps: string[], fresh: boolean): Probe => {
+  // A measurement on a line that could be built; one that could not stops the search.
+  const at = (index: number, steps: string[], fresh: boolean): Probe & { verdict: Exclude<ProbeVerdict, "blocked"> } => {
     const p = measure(sha(index), line(index, steps), steps, fresh);
     if (p.verdict === "blocked") {
       throw new Blocked(p.blockedBy ?? "", p.base, `the line at ${p.base.slice(0, 12)} cannot be built: ${p.reason ?? `the revert of ${(p.blockedBy ?? "a culprit").slice(0, 12)} does not apply`}`);
     }
+    const verdict = p.verdict;
     probes.push(p);
-    return p;
+    return { ...p, verdict };
   };
   try {
     const confirm = tip === current.base && !line(n - 1, input.steps).length ? current : at(n - 1, input.steps, true);
@@ -366,10 +375,7 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, owe
     const flaky = input.steps.filter(step => !confirm.failed.includes(step));
     // Attribution by reach: only commits whose own change reaches a red step.
     const kept = input.candidates.flatMap((_, index) => index === n - 1 || reaches(index, failed) ? [index] : []);
-    const verdict = (index: number, steps: string[]) => {
-      const p = at(index, steps, false);
-      return p.verdict === "blocked" ? "skip" : p.verdict;
-    };
+    const verdict = (index: number, steps: string[]) => at(index, steps, false).verdict;
     const found = bisect(kept.length, k => k === kept.length - 1 ? "red" : verdict(kept[k]!, failed));
     if ("range" in found) {
       return { kind: "ambiguous", commits: input.candidates.slice(found.range[0] === 0 ? 0 : kept[found.range[0] - 1]! + 1, kept[found.range[1]]! + 1), failed, probes };

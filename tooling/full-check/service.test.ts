@@ -54,7 +54,7 @@ type Harness = Effects & {
   bench: Bench;
 };
 
-function harness(repo: Repository, gate: FakeGate, options: { reaches?: Effects["reaches"]; now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
+function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effects["reachEach"]; now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
   const lines: string[] = [], told: { n: number; comment: string }[] = [];
   const queue = options.queue ?? stubQueue();
   return {
@@ -66,7 +66,8 @@ function harness(repo: Repository, gate: FakeGate, options: { reaches?: Effects[
     // Core controls own a waiting agent; wide/benchmark controls select idle explicitly.
     memoryWaiter: options.memoryWaiter ?? (() => options.idle ? null : "fixture agent memory request waits"),
     restartTarget: () => null,
-    reaches: options.reaches ?? (() => true),
+    reaches: () => true,
+    reachEach: options.reachEach ?? ((_base, _tip, commits) => commits.map(() => true)),
     submitted: queue.submitted,
     withdrawn: queue.withdrawn,
     units: options.units ?? stubUnits(),
@@ -848,6 +849,106 @@ test("a pending revert that does not apply to an older candidate stops the searc
   await cycle(fx);
   assert.ok(fx.lines.some(line => line.startsWith("culprit search stopped:") && line.includes(`nothing is measured around ${first.slice(0, 12)}`)), fx.lines.join("\n"));
   assert.equal(readState(repo.layout.state).culprits.length, 1, "nothing named around it");
+  // Its revert still applies on main, so a person is told, once.
+  const told = (lines: string[]) => lines.filter(line => line.startsWith("TASK for an issue:") && line.includes(`cannot take ${first.slice(0, 12)} out at`));
+  assert.equal(told(fx.lines).length, 1, fx.lines.join("\n"));
+  assert.equal(readState(repo.layout.state).culprits[0]!.revert, state.culprits[0]!.revert, "its revert stays queued");
+  repo.commit({ "e.txt": "e\n" }, "main moves on");
+  await cycle(fx);
+  assert.equal(told(fx.lines).length, 1, "not told again while the line is open");
+});
+
+test("a queued revert that stops applying on main is withdrawn, its culprit fixed forward, and a new red in another step still found", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo);
+  const fx = harness(repo, gate, { now: new Date(2026, 10, 6, 2, 0) });
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const first = repo.commit({ "RED/tests": "", "x.txt": "one\n" }, "breaks tests\n\nPart of #872");
+  await cycle(fx);
+  const revert = readState(repo.layout.state).culprits[0]!.revert!;
+  assert.ok(revert, "its revert applies on main and is queued");
+  // The landing check refuses it, and main moves onto the culprit's file.
+  repo.commit({ "x.txt": "two\n" }, "edits the culprit's file");
+  const second = repo.commit({ "RED/typescript-c": "" }, "breaks typescript-c");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(fx.withdrawn, [revert], "the revert that can never land is withdrawn");
+  assert.deepEqual(state.culprits.map(c => [c.commit, c.revert === null]), [[first, true], [second, false]]);
+  assert.equal(state.culprits[0]!.found_on, repo.git.commit("refs/heads/main"));
+  assert.equal(repo.git.commit(`refs/full-check/reverts/${first.slice(0, 12)}`), null, "its ref goes with it");
+  const standDowns = fx.told.filter(t => t.n === 872 && /no longer applies on main/.test(t.comment));
+  assert.equal(standDowns.length, 1, "its issue is told once, to fix it forward");
+  assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${first.slice(0, 12)} on tests`)), fx.lines.join("\n"));
+  assert.ok(!fx.lines.some(line => line.startsWith("TASK for an issue:") && line.includes("cannot take")), "no blocked task: the search went on");
+});
+
+const toolingRaw = (failed: string[]) => [
+  "tooling files: 3 in 3.0 s; their walls sum to 3.0 s, 1.0 running at once on average, of 3 at most",
+  ...["a", "b", "c"].map(name => `tooling file     1.0 s from      0.0 s  tooling/${name}.test.ts${failed.includes(name) ? " (failed)" : ""}`),
+  "",
+].join("\n");
+const files = (...names: string[]) => names.map(name => `tooling/${name}.test.ts`);
+
+test("every probe runs only the red run's failed tooling files, and narrowed verdicts are cached apart from whole-step ones", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
+  const fx = harness(repo, gate);
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const a = repo.commit({ "a.txt": "a\n" }, "a: harmless");
+  const b = repo.commit({ "RED/tooling": "", "LOG/tooling-raw": toolingRaw(["a", "b"]) }, "b: breaks two tooling tests");
+  repo.commit({ "c.txt": "c\n" }, "c: harmless");
+  repo.commit({ "d.txt": "d\n" }, "d: harmless");
+  // A whole-step verdict cached for a, red, must not answer for a narrowed probe.
+  const seeded = readState(repo.layout.state);
+  seeded.probes.push({ key: a, step: "tooling", verdict: "red", run: "whole-step", at: new Date(2026, 10, 6).toISOString() });
+  writeState(repo.layout.state, seeded);
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits.map(c => c.commit), [b], "the whole-step red of a was not reused");
+  const probes = gate.measured.filter(m => m.label === "core-probe" && m.steps.includes("tooling"));
+  assert.ok(probes.length >= 3, `${probes.length} probes`);
+  assert.ok(probes.every(m => JSON.stringify(m.tooling) === JSON.stringify(files("a", "b"))), JSON.stringify(probes.map(m => m.tooling)));
+  assert.ok(!gate.measured.some(m => m.label === "core" && m.tooling), "the core run itself runs every file");
+  const narrowed = `tooling:${files("a", "b").join(",")}`;
+  assert.ok(state.probes.filter(p => p.step === "tooling" && p.run !== "whole-step").every(p => p.key.endsWith(narrowed)), JSON.stringify(state.probes));
+  assert.deepEqual(state.culprits[0]!.failures, { tooling: files("a", "b") });
+  assert.ok(fx.lines.some(line => line === `tooling: the probes run only 2 test file(s): ${files("a", "b").join(" ")}`), fx.lines.join("\n"));
+});
+
+test("an aimed search runs only the tooling files beyond a standing culprit's own", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
+  const fx = harness(repo, gate);
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const x = repo.commit({ "RED/tooling": "", "LOG/tooling-raw": toolingRaw(["a"]) }, "x: breaks a\n\nPart of #900");
+  repo.commit({ "m.txt": "m\n" }, "m: harmless");
+  const y = repo.commit({ "LOG/tooling-raw": toolingRaw(["a", "b"]) }, "y: breaks b too");
+  repo.commit({ "z.txt": "z\n" }, "z: harmless");
+  // x stands, fixed forward on its own failure, a.
+  const seeded = readState(repo.layout.state);
+  seeded.culprits.push({ commit: x, part: "core", steps: ["tooling"], run: "seed", found_at: new Date(2026, 10, 6).toISOString(), revert: null, failures: { tooling: files("a") }, found_on: x });
+  writeState(repo.layout.state, seeded);
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [x, y]);
+  const probes = gate.measured.filter(m => m.label === "core-probe");
+  assert.ok(probes.length && probes.every(m => JSON.stringify(m.tooling) === JSON.stringify(files("b"))), JSON.stringify(probes.map(m => m.tooling)));
+});
+
+test("a red tooling run that names no failed file runs the whole step in its probes, and says so", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "tests", "tooling"] });
+  const fx = harness(repo, gate);
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const b = repo.commit({ "RED/tooling": "" }, "b: breaks tooling, with no times report");
+  repo.commit({ "c.txt": "c\n" }, "c: harmless");
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [b]);
+  assert.ok(gate.measured.filter(m => m.label === "core-probe").every(m => m.tooling === undefined));
+  assert.ok(fx.lines.some(line => line.includes("names no failed test file in tooling-tests.raw.log; the probes run the whole step")), fx.lines.join("\n"));
 });
 
 test("a records run that adds test262 fail rows names them in a task line, with their full list beside the run", async t => {

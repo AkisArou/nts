@@ -9,7 +9,7 @@ import { readProcessStat } from "../differential/process-stat/main.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createServer, type Socket } from "node:net";
-import { selectRange, selectionInfrastructure, selectorQuestion, unionViews, type RuleView } from "./owed-range.ts";
+import { selectEach, selectRange, selectionInfrastructure, selectorQuestion, unionViews, type RuleView } from "./owed-range.ts";
 import {committedChanges,contentChanges} from "./change-paths.ts";
 import {infrastructureProbes,INFRASTRUCTURE_PROBE_BOUND_MS,type ProbeResult} from './infrastructure-probe.ts';
 import {ToolingInstrumentError} from './step-result.ts';
@@ -620,4 +620,50 @@ test("the next selector collects a SIGKILLed owner's folder and receipts, and ne
   const ended=await holder.closed();assert.equal(ended.code,0,ended.err);
   assert.deepEqual(f.listing(),[legacy],"the live holder removes its own folder when it ends");
   assert.equal(f.git("for-each-ref","--format=%(refname)","refs/nts-selector/"),"","no source pin remains");
+});
+
+test("each commit's own reach comes from one rules load per endpoint, and agrees with its own range", t => {
+  const repo=mkdtempSync(join(tmpdir(),"owed-each-"));
+  t.after(()=>rmSync(repo,{recursive:true,force:true}));
+  const loads=join(repo,"..",`${basename(repo)}.loads`);
+  t.after(()=>rmSync(loads,{force:true}));
+  mkdirSync(join(repo,"tooling/gate"),{recursive:true});
+  const env={...fixtureEnvironment(t),GIT_AUTHOR_NAME:"test",GIT_AUTHOR_EMAIL:"test@example.invalid",GIT_COMMITTER_NAME:"test",GIT_COMMITTER_EMAIL:"test@example.invalid"};
+  const git=(...args:string[])=>execFileSync("git",gitArguments(args),{cwd:repo,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  // Each load of the rules counts itself, as a graph build would cost.
+  const code=`import {appendFileSync} from "node:fs";if(!process.argv.includes("--self-test"))appendFileSync(${JSON.stringify(loads)},"load\\n");
+export const owed=changes=>{const src=changes.filter(c=>c.path.startsWith("src/"));return src.length?[{name:"src",paths:src.map(c=>c.path),steps:["tests"],arms:[]}]:[];};
+export const gateSteps=rules=>rules.flatMap(r=>r.steps);
+export const allSteps=()=>["tests","tooling"];
+if(process.argv.includes("--self-test"))console.log("legacy self-test passed");\n`;
+  writeFileSync(join(repo,"tooling/gate/owed.mjs"),code);git("init","-qb","main");git("add",".");git("commit","-qm","base");
+  const base=git("rev-parse","HEAD"),commits:string[]=[];
+  for(const [path,subject] of [["src/a.ts","reaches tests"],["docs/x.md","reaches nothing"],["src/b.ts","reaches tests again"]] as const){
+    mkdirSync(join(repo,dirname(path)),{recursive:true});writeFileSync(join(repo,path),subject+"\n");
+    git("add",".");git("commit","-qm",subject);commits.push(git("rev-parse","HEAD"));
+  }
+  const each=selectEach(repo,base,commits.at(-1)!,commits);
+  assert.equal(readFileSync(loads,"utf8").split("\n").filter(Boolean).length,2,"the rules are loaded once at each end");
+  const checks=(commit:string)=>{const got=each.get(commit)!;assert.ok(!("unknown" in got),JSON.stringify(got));return got.checks;};
+  assert.deepEqual(commits.map(commit=>checks(commit).steps),[["tests"],[],["tests"]]);
+  for(const commit of commits)assert.deepEqual(checks(commit),selectRange(repo,`${commit}^..${commit}`).checks,"the same as its own range");
+});
+
+test("a commit the rules cannot answer for is unknown, and the others are still answered", t => {
+  const repo=mkdtempSync(join(tmpdir(),"owed-each-unknown-"));
+  t.after(()=>rmSync(repo,{recursive:true,force:true}));
+  mkdirSync(join(repo,"tooling/gate"),{recursive:true});
+  const env={...fixtureEnvironment(t),GIT_AUTHOR_NAME:"test",GIT_AUTHOR_EMAIL:"test@example.invalid",GIT_COMMITTER_NAME:"test",GIT_COMMITTER_EMAIL:"test@example.invalid"};
+  const git=(...args:string[])=>execFileSync("git",gitArguments(args),{cwd:repo,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  const code=`export const owed=changes=>{if(changes.some(c=>c.path==="poison"))throw new Error("cannot judge poison here");return changes.length?[{name:"any",paths:changes.map(c=>c.path),steps:["tests"],arms:[]}]:[];};
+export const gateSteps=rules=>rules.flatMap(r=>r.steps);
+export const allSteps=()=>["tests","tooling"];
+if(process.argv.includes("--self-test"))console.log("legacy self-test passed");\n`;
+  writeFileSync(join(repo,"tooling/gate/owed.mjs"),code);git("init","-qb","main");git("add",".");git("commit","-qm","base");
+  const base=git("rev-parse","HEAD"),commits:string[]=[];
+  for(const path of ["poison","fine"]){writeFileSync(join(repo,path),path+"\n");git("add",".");git("commit","-qm",path);commits.push(git("rev-parse","HEAD"));}
+  const each=selectEach(repo,base,commits.at(-1)!,commits);
+  assert.match(JSON.stringify(each.get(commits[0]!)),/"unknown":"Error: cannot judge poison here"/);
+  const fine=each.get(commits[1]!)!;
+  assert.ok(!("unknown" in fine)&&JSON.stringify(fine.checks.steps)==='["tests"]',JSON.stringify(fine));
 });

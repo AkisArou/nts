@@ -16,7 +16,7 @@ import { appliedLine, DELTA_FILE, parseDelta, serializeDelta } from "../records/
 import type { Units, UnitSpec } from "./background.ts";
 import { FULL_MD, RUNS, type Bench, type BenchAttempt, type Publisher } from "./bench.ts";
 import { Git } from "./git.ts";
-import { FULL_CHECK_RANK, verdictOf, type Gate, type Measurement, type StepResult } from "./measure.ts";
+import { FULL_CHECK_RANK, readFailureIdentities, TOOLING_RAW_LOG, verdictOf, type Gate, type Measurement, type StepResult } from "./measure.ts";
 import type { Priority } from "../gate/ranks.ts";
 import type { LandingAnswer } from "./queue.ts";
 import type { Applier, Recorder } from "./records.ts";
@@ -59,13 +59,15 @@ export function repository(t: TestContext): Repository {
   return { root, dir, origin, git, layout: layout(join(root, "cache")), commit };
 }
 
-export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority }[] };
+export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[] }[] };
 
 /**
  * The stand-in gate. Like pinned.sh it checks the measured commit out in the
  * full check's tree and leaves a compiler at target/release/nts, and an
  * nts-bench beside it. `flaky` names steps that FAIL only the first time they
- * are measured.
+ * are measured. A commit's LOG/<step> is that step's log, and LOG/tooling-raw
+ * the tooling runner's raw log; a failed step's identity is read from them as
+ * the real gate's summary reader does.
  */
 export function fakeGate(repo: Repository, options: { all?: string[]; wide?: string[]; flaky?: string[] } = {}): FakeGate {
   const all = options.all ?? ["build", "tests", "typescript-c", "integrity"];
@@ -78,7 +80,7 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
     measured,
     steps: () => ({ all, wide }),
     run(commit, steps, label, _lastGreen, options): Measurement {
-      measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK });
+      measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}) });
       const tree = repo.layout.tree;
       if (repo.git.ok(["-C", tree, "rev-parse", "--git-dir"])) new Git(tree, repo.git.env).run(["checkout", "--detach", "-q", "--force", commit]);
       else repo.git.run(["worktree", "add", "--detach", "-q", tree, commit]);
@@ -97,7 +99,10 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
         const log = repo.git.try(["show", `${commit}:LOG/${step}`]);
         writeFileSync(join(run, `${step}.log`), log.status === 0 ? log.stdout : `${step}\n`);
       }
-      return { commit, run, steps: results, reasons, verdict: verdictOf(results) };
+      const raw = repo.git.try(["show", `${commit}:LOG/tooling-raw`]);
+      if (steps.includes("tooling") && raw.status === 0) writeFileSync(join(run, TOOLING_RAW_LOG), raw.stdout);
+      const failures = readFailureIdentities(run, steps.filter(step => results[step] === "FAIL"));
+      return { commit, run, steps: results, reasons, verdict: verdictOf(results), ...(Object.keys(failures).length ? { failures } : {}) };
     },
   };
 }

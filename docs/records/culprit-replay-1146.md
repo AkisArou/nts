@@ -67,3 +67,36 @@ written by `~/.cache/nts-scratch/1146/replay-today.ts` (sha256
 `c4e8a97dcc52dae5aea1080be219f54f2f1a2cab8fb953de799b7f5a3502dbde`) against
 `culprit-today.ts` (sha256
 `5413d809a802fc3b96ae585a4edad778dfedb0c3010fd8c90255285ece7c9417`).
+
+## What the reach filter costs
+
+The search asks the owed rules for the reach of every candidate at once:
+`selectEach` (`owed-range.ts`) builds each endpoint's graph once and asks it
+each commit's own changes. Asking `selectRange` once per commit builds both
+graphs again for every commit. Measured at main `901f0dd8b3`, with landings
+running beside it (load 11–27), before #1136's selection work:
+
+| reach question | commits | wall | kept |
+|---|---:|---:|---:|
+| `selectRange` per commit (`901f0dd8b310^..901f0dd8b310`) | 1 | 327.3 s | 1 |
+| `selectRange` per commit (`478514b78413^..478514b78413`) | 1 | 212.4 s | 1 |
+| `selectEach`, 11-27's first search (`0cd07c4baf18..279bc5e0417e`, typescript-c/llvm/jvm) | 28 | 217.3 s | 18 |
+
+At 28 commits, one question per commit would take about two hours. The batch
+takes under four minutes, about a third of one core probe (about 12 min each
+on 11-26/27). In this range the filter drops 10 of 28 commits. That saves
+about log2(28) − log2(18) ≈ 0.6 bisection probes, so on time alone the filter
+roughly pays for itself here. What it buys is attribution: a commit that
+cannot change a red step is never a candidate, and a pending culprit that
+cannot change it is never on a line. A commit whose question the rules cannot
+answer at an endpoint (a deleted path judged against the range's base tree)
+is unknown and kept.
+
+Raw output: `~/.cache/nts-scratch/1146/reach-time.log` (sha256
+`a6b8da2ee536854315931d60ff28eab60c8c4ab606397f3f2973c588607ff565`, from
+`time-reach.ts`, sha256
+`93306eaeb7deb18a410f6ed0d24ffa4ac371aa417bce258ec11c7ac881650e1d`) and
+`~/.cache/nts-scratch/1146/each-time.log` (sha256
+`906e1e7c9f4d9d4eb9b06fd9aa4286a767f4f644a1e7e9204469789fa98543d4`, from
+`time-each.ts`, sha256
+`e1ebb839e429fb74c5c875b8f9c334dd88d3df5d72af84c55201525a0bb6b726`).

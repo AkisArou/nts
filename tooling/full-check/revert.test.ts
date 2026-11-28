@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {issueComment, revertMessage, type Finding} from "./revert.ts";
+import {issueComment, revertMessage, standDownComment, standDownLine, type Finding} from "./revert.ts";
 
 const finding: Finding = {
   part: "core", culprit: "bad-commit", subject: "breaks tests", steps: ["tests"],
@@ -49,4 +49,11 @@ test("a culprit whose revert does not apply is asked to be fixed forward, and to
   assert.match(text, /Until a commit naming this issue lands after main-commit, the full check awaits that fix on tests/);
   assert.match(text, /The task is open again: fix it forward\.\n$/);
   assert.doesNotMatch(text, /revert it by hand/);
+});
+
+test("a queued revert that stops applying on main is withdrawn, and its culprit asked to be fixed forward", () => {
+  const d = { part: "core" as const, culprit: "bad-commit", subject: "breaks tests", steps: ["tests"], revert: "rev-commit", main: "main-commit", why: "the revert of bad-commit does not apply to main-commit" };
+  assert.match(standDownComment(d), /^The full check's revert rev-commit of bad-commit \("breaks tests"\), which turned tests red in its core run, no longer applies on main main-commit \(the revert of bad-commit does not apply to main-commit\): it is withdrawn\./);
+  assert.match(standDownComment(d), /Until a commit naming this issue lands after main-commit, the full check awaits that fix on tests/);
+  assert.match(standDownLine(d), /^- Fix bad-commit \("breaks tests"\) forward: .*its revert rev-commit no longer applies on main main-commit/);
 });

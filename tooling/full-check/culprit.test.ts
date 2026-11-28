@@ -11,13 +11,13 @@ import { aim, bisect, search as searchAtMain, takenOut, type Main, type Measure,
 import { elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 
 /** Existing histories keep main at their tip unless a control moves it. */
-function search(input: SearchInput, measure: Measure, main: Omit<Main, "range" | "owes"> & Partial<Pick<Main, "range" | "owes">> = {
+function search(input: SearchInput, measure: Measure, main: Omit<Main, "range" | "reach"> & Partial<Pick<Main, "range" | "reach">> = {
   commit: () => input.candidates.at(-1) ?? input.good,
   reaches: () => true,
 }) {
   return searchAtMain(input, measure, {
     range: (_good, tip) => ({ candidates: input.candidates.includes(tip) ? input.candidates.slice(0, input.candidates.indexOf(tip) + 1) : [...input.candidates, tip], reverted: input.reverted }),
-    owes: () => true,
+    reach: (_good, commits) => commits.map(() => true),
     ...main,
   });
 }
@@ -516,7 +516,7 @@ function replay({ history, runs }: { history: History; runs: string[] }) {
     }, {
       commit: () => history.tip(), reaches: () => true,
       range: (g, t) => { const c = history.firstParents(g, t); return { candidates: c, reverted: history.revertsIn(c) }; },
-      owes: (_parent, commit, steps) => history.reaches(commit, steps),
+      reach: (_good, commits, steps) => commits.map(commit => history.reaches(commit, steps)),
     });
     let line = `${tip}: ${result.kind}`;
     if (result.kind === "culprit" && !culprits.some(c => c.commit === result.commit)) {
@@ -603,7 +603,7 @@ test("only commits whose change reaches a red step are bisected; a culprit that 
   const reaching = new Set([3, 5, 11, 15].map(i => m.candidates[i]!));
   const result = search(m.input(["tests"], [3]), m.measure, {
     commit: () => m.candidates[15]!, reaches: () => true,
-    owes: (_parent, commit, steps) => { assert.deepEqual(steps, ["tests"]); return reaching.has(commit) && commit !== m.candidates[3]; },
+    reach: (_good, commits, steps) => { assert.deepEqual(steps, ["tests"]); return commits.map(commit => reaching.has(commit) && commit !== m.candidates[3]); },
   });
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[11]);
   assert.ok(m.calls.every(call => call.reverts.length === 0), "c3 reaches no red step, so its pending revert is not applied");
@@ -612,14 +612,16 @@ test("only commits whose change reaches a red step are bisected; a culprit that 
   assert.deepEqual(m.calls.filter(call => call.fresh).map(call => call.base), [15, 11, 10], "the tip, then the proof: the culprit and its own first parent");
 });
 
-test("a commit whose reach is unknown is kept", () => {
+test("when reach is unknown every commit is kept", () => {
   const m = model(8, { 4: ["tests"] });
+  let asked = 0;
   const result = search(m.input(["tests"]), m.measure, {
     commit: () => m.candidates[7]!, reaches: () => true,
-    owes: (_parent, commit) => { if (commit === m.candidates[4]) throw Error("selector unavailable"); return false; },
+    reach: () => { asked++; throw Error("selector unavailable"); },
   });
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[4]);
   assert.equal(result.kind === "culprit" && result.dropped, undefined, "a kept commit is no selection defect");
+  assert.equal(asked, 1, "the range is asked once, and its unknown answer kept");
 });
 
 test("a parent that cannot be measured holds the proof", () => {

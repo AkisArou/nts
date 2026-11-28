@@ -84,6 +84,26 @@ export function issueComment(finding: Finding, revert: string | null, why?: stri
   ].join("\n");
 }
 
+/** A queued revert that no longer applies on main: what was withdrawn, and the fix forward the full check now awaits. */
+export type StandDown = { part: Part; culprit: string; subject: string; steps: string[]; revert: string; main: string; why: string };
+
+/** What the full check says on the culprit's issue when its queued revert stops applying on main. */
+export function standDownComment(d: StandDown): string {
+  return [
+    `The full check's revert ${short(d.revert)} of ${short(d.culprit)} ("${d.subject}"), which turned ${d.steps.join(", ")} red in its ${d.part} run, no longer applies on main ${short(d.main)} (${d.why}): it is withdrawn.`,
+    "",
+    `- Fix it forward. Until a commit naming this issue lands after ${short(d.main)}, the full check awaits that fix on ${d.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
+    "",
+    "The task is open again: fix it forward.",
+    "",
+  ].join("\n");
+}
+
+/** The line the coordinator makes an issue of, when the culprit whose revert stopped applying names none. */
+export function standDownLine(d: StandDown): string {
+  return `- Fix ${short(d.culprit)} ("${d.subject}") forward: it turned ${d.steps.join(", ")} red in the full check's ${d.part} run, and its revert ${short(d.revert)} no longer applies on main ${short(d.main)} (${d.why}), so it is withdrawn.`;
+}
+
 /** gh in the repository at `root`: its arguments, and what to read on stdin. */
 export type Gh = (args: readonly string[], input?: string) => { status: number; stderr: string };
 
