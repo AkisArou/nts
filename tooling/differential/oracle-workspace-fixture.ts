@@ -1,10 +1,11 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
+import assert from 'node:assert/strict';
 // A synthetic gate is an independent source for its oracle. Its package
 // graph is committed locally; only acquired registry bytes are shared.
 import {execFileSync} from 'node:child_process';
 import {existsSync,mkdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
-import {dirname,join} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {dependencyCache,dependencyRecipeModules,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
@@ -12,6 +13,10 @@ import {RECIPE_SOURCES} from './oracle-runtime.ts';
 import {installationInputs,installationStatusInputs} from '../gate/reader-inputs/main.ts';
 
 const pins=installationInputs(new URL('../..',import.meta.url));
+
+export function assertOracleProducerSource(source:string,own:string):void{
+  assert.equal(source,resolve(own,'tree'),'producer fixture source must be its acquired staged tree');
+}
 
 export function oracleWorkspaceFixture(t:{after(fn:()=>void):void},tree:string,source=fileURLToPath(pins.url)):string[]{
   const git=(root:string,...args:string[])=>execFileSync('git',gitArguments(['-C',root,...args]),{encoding:'utf8',env:{...fixtureEnvironment(t),

@@ -92,26 +92,34 @@ async function locked<T>(path:string,operation:()=>Promise<T>):Promise<T> {
   try{return await operation();}finally{lock.close();}
 }
 import type {Identity} from './dependency-identity.ts';
-export async function identity(tree:string,manager:PackageManager):Promise<Identity> {
+const liveIdentityInputs={
+  read:(file:string)=>readFileSync(file),
+  realpath:(file:string)=>realpathSync(file),
+  regularFile:(file:string)=>{
+    try{return lstatSync(file).isFile();}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  },
+  runtime:{node:process.versions.node,platform:process.platform,arch:process.arch} as Pick<Identity,'node'|'platform'|'arch'>,
+};
+export async function identity(tree:string,manager:PackageManager,inputs=liveIdentityInputs):Promise<Identity> {
   const version=(await manager.run(["--version"])).trim();
-  const manifest=JSON.parse(readFileSync(join(tree,"package.json"),"utf8"));
+  const manifest=JSON.parse(inputs.read(join(tree,"package.json")).toString('utf8'));
   const expected=manager.pin.version;
   if(!expected||version!==expected)throw failure(`packageManager ${String(manifest.packageManager)} requires pnpm ${expected??"with an exact version"}, observed ${version}`);
   const projects=JSON.parse(await manager.run(["--recursive","--include-workspace-root","list","--depth=-1","--json"])) as {path:string}[];
   const importers=[...new Set([".",...projects.map(project=>{
-    const path=relative(tree,realpathSync(project.path));
+    const path=relative(tree,inputs.realpath(project.path));
     if(path===".."||path.startsWith(".."+sep)||resolve(tree,path)===dirname(tree))throw failure("pnpm reported a workspace outside its tree");
     return path||".";
   })])].sort();
-  const bins=importers.flatMap(path=>{const manifest=join(path,'package.json');return installationBinPaths(manifest,readFileSync(join(tree,manifest),'utf8'));});
+  const bins=importers.flatMap(path=>{const manifest=join(path,'package.json');return installationBinPaths(manifest,inputs.read(join(tree,manifest)).toString('utf8'));});
   const files=[...new Set([...DEPENDENCY_ROOT_INPUTS,...importers.flatMap(path=>[join(path,"package.json"),join(path,".npmrc")]),...bins])].sort();
-  const inputs=files.map(path=>{
-    const file=join(tree,path);let present;
-    try{present=lstatSync(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-    if(present&&!present.isFile())throw failure('installation input is not a regular file: '+path);
-    return {path,sha256:present?digest(readFileSync(file)):'absent'};
+  const identityInputs=files.map(path=>{
+    const file=join(tree,path),present=inputs.regularFile(file);
+    if(present===false)throw failure('installation input is not a regular file: '+path);
+    return {path,sha256:present?digest(inputs.read(file)):'absent'};
   });
-  const value={version:2 as const,pnpm:version,manager:"sha512."+manager.pin.sha512,node:process.versions.node,platform:process.platform,arch:process.arch,inputs,importers};
+  const value={version:2 as const,pnpm:version,manager:"sha512."+manager.pin.sha512,...inputs.runtime,inputs:identityInputs,importers};
   return {...value,key:digest(JSON.stringify(value))};
 }
 function storeAt(root:string,id:Identity):string {

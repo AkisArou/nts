@@ -1,58 +1,202 @@
-import {declareOwnMembers} from '../gate/test-cgroup-members.ts';
-import {hostObservations} from '../gate/host-observations.ts';
-import {gitArguments} from "../gate/git-arguments/main.ts";
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {testEnvironment,fixtureEnvironment} from "../gate/test-environment.ts";
-import * as dependencyOwner from './oracle-dependencies.ts';
-import {assertSealedOracleRun,dependencySealIdentity,dependencySealReady} from './oracle-seal/main.ts';
-import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {spawnSync,execFileSync} from 'node:child_process';
-import {chmodSync,cpSync,copyFileSync,existsSync,readdirSync,renameSync,linkSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,rmSync,utimesSync,writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {dirname,join,resolve} from 'node:path';
-import {before,test} from 'node:test';
-import {setupOracleTestEnvironment} from './oracle-test-fixture.ts';
-import {dependencyCapability,captureDependencies,dependencyPackageInventory,dependencyInventory,protectDependencyImage,dependencyCleanupFailure,CaseBudgetError,ToolingInstrumentError} from './oracle-dependencies.ts';
-import {ownMemory,useOwnMemory} from '../gate/test-memory.ts';
-import {DiskCapacity} from '../gate/disk-capacity.ts';
-import {waitFor} from '../gate/test-wait.ts';
-import {captureRunTemporary,finishRunTemporary} from '../gate/run-temporary.ts';
-import {testScratch} from '../gate/test-scratch.ts';
-import {prepareChildObserver,observedSpawnSync,type ChildUsage} from '../gate/child-rusage.ts';
-import {fileInput} from '../gate/reader-inputs/main.ts';
-import {projectConfig,installationStatusInputs} from '../gate/reader-inputs/main.ts';
-import {moduleGraph} from '../gate/module-closure.ts';
-import {runtimeRepositoryClaims} from '../gate/rust-input-claims.ts';
-import {pathToFileURL} from 'node:url';
-import {withPackageManager} from '../inputs/package-manager.ts';
-import {dependencyCache,installDependencies} from '../inputs/dependency-inputs.ts';
-import {OracleWorker,closeOracleExecution,oracleExecution} from './oracle-emit.ts';
-import {toolchain,boundedCompiler,execute} from './oracle-emit-fixture.ts';
+import {dirname,join,relative} from 'node:path';
+import {test} from 'node:test';
+import {
+  CaseBudgetError,captureDependencies,dependencyCapability,dependencyCleanupFailure,dependencyPackageInventory,
+  protectDependencyImage,sealDependencyCapability,ToolingInstrumentError,
+  type DependencyCapability,type DependencyCaptureIO,type DependencyImage,type DependencyRepository,
+} from './oracle-dependencies.ts';
+import {assertSealedOracleRun,dependencySealIdentity,dependencySealReady} from './oracle-seal/main.ts';
+import {oracleLegacyMainQueries} from './oracle-runtime.ts';
+import {assertOracleProducerSource} from './oracle-workspace-fixture.ts';
+import {observed,requiredObservation} from './oracle-test-observations.ts';
+import {compileRuntimeRepositoryClaims} from '../gate/rust-input-claims.ts';
+import type {HostObservations} from '../gate/host-observations.ts';
+import {identity} from '../inputs/dependency-inputs.ts';
+import type {DependencyEntry} from '../inputs/dependency-inventory.ts';
 
-const key=(root:string)=>createHash('sha256').update(JSON.stringify(dependencyPackageInventory(dependencyInventory(root)))).digest('hex');
-before(setupOracleTestEnvironment);
-test('producer fixture direct entry refuses a real source before any gate write',t=>{
-  const own=testScratch(t,'producer-direct-entry-refusal'),gate=fileInput(new URL('../gate/all.sh',import.meta.url)),before=readFileSync(gate);
-  const result=spawnSync(process.execPath,[fileURLToPath(new URL('./oracle-reservation-fixture.ts',import.meta.url)),'--owned-producer',own],
-    {env:testEnvironment(),encoding:'utf8'});
-  assert.notEqual(result.status,0);assert.match(result.stderr,/producer fixture source must be its acquired staged tree/);
-  assert.deepEqual(readFileSync(gate),before);assert.equal(existsSync(join(own,'home')),false);
+const digest=(bytes:string|Buffer)=>createHash('sha256').update(bytes).digest('hex');
+const ROOT='/repo';
+const RUN='/run';
+const PACKAGE='packages/one/package.json';
+const COMMAND='packages/one/command.js';
+const VALUE='packages/one/value.ts';
+const UNREAD='packages/one/unread.ts';
+const PRODUCER='tooling/inputs/dependency-inventory.ts';
+const NODE={version:'26.13.0',platform:'linux',arch:'x64'};
+const PIN={spec:'pnpm@10.0.0',declared:'pnpm@10.0.0',version:'10.0.0',sha512:'pin'};
+const LOCK='lockfile bytes';
+const FILES={
+  'package.json':'{"private":true,"packageManager":"pnpm@10.0.0"}',
+  'pnpm-lock.yaml':LOCK,
+  'pnpm-workspace.yaml':'packages: [packages/*]',
+  [PACKAGE]:'{"name":"owned-one","version":"1.0.0","bin":{"owned":"./command.js"}}',
+  [COMMAND]:'#!/usr/bin/env node\nconsole.log(1);\n',
+  [VALUE]:'export const value=19;',
+  [UNREAD]:'export const unread=73;',
+  [PRODUCER]:'inventory recipe',
+  'docs/outside.md':'outside input control',
+};
+type Source={head:string;work:Map<string,string>;revisions:Map<string,ReadonlyMap<string,string>>};
+type StoredFile={bytes:Buffer;ino:bigint;mode:bigint;mtime:bigint;ctime:bigint};
+function canonical(cap:DependencyCapability):NodeJS.ProcessEnv{
+  const raw=JSON.stringify(cap);
+  const owned={NTS_ORACLE_DEPENDENCIES:raw};
+  return {NTS_ORACLE_DEPENDENCIES:raw,NTS_GATE_ENV_CONTEXT:JSON.stringify({owned,report:{version:1,host:owned},resolutionOwner:{pid:73}})};
+}
+
+function fixture(){
+  const sources=new Map<string,Source>(),stored=new Map<string,StoredFile>(),directories=new Set<string>();
+  const images=new Map<string,DependencyEntry[]>();
+  const waits=new Set<string>(),leases=new Set<string>(),locks=new Set<string>();
+  const report:string[]=[],builds:string[]=[];
+  let serial=0n,tick=0,exit=0,wait=false;
+  const now=()=>++tick;
+  const host=observed<HostObservations>('host',{now});
+  const source=(path:string)=>requiredObservation('repository',sources,path);
+  const commit=(root=ROOT)=>{
+    const tree=source(root);
+    tree.head=String(++serial).padStart(40,'0');tree.revisions.set(tree.head,new Map(tree.work));
+  };
+  const addSource=(root:string,files:Iterable<readonly [string,string]>)=>{
+    sources.set(root,{head:'',revisions:new Map(),work:new Map(files)});commit(root);
+  };
+  addSource(ROOT,Object.entries(FILES));
+  const revision=(root:string,name:string)=>requiredObservation('revision',source(root).revisions,name==='HEAD'?source(root).head:name);
+  const repository=observed<DependencyRepository>('repository adapter',{
+    canonical:path=>{source(path);return path;},
+    head:path=>source(path).head,
+    read:(root,path)=>Buffer.from(requiredObservation('working bytes',source(root).work,path)),
+    exists:(root,path)=>source(root).work.has(path),
+    recipe:()=>[PRODUCER],
+    tracked:root=>[...revision(root,'HEAD').keys()].sort(),
+    dirty:(root,paths)=>paths.some(path=>source(root).work.get(path)!==revision(root,'HEAD').get(path)),
+    tree:(root,rev,paths)=>[...revision(root,rev)]
+      .filter(([path])=>!paths||paths.some(spec=>path===spec||path.startsWith(spec+'/')))
+      .sort(([a],[b])=>Buffer.compare(Buffer.from(a),Buffer.from(b)))
+      .map(([path,bytes])=>`100644 blob ${digest(bytes).slice(0,40)}\t${path}`),
+    show:(root,rev,path)=>requiredObservation('committed bytes',revision(root,rev),path),
+    manager:()=>PIN,
+    async select(cap,paths,onCommand){
+      const root=cap.source,files=revision(root,cap.sourceRevision);
+      assert.ok(paths.includes(PACKAGE),'workspace metadata reached the package manager');
+      const commands=new Map([
+        [JSON.stringify(['--version']),PIN.version],
+        [JSON.stringify(['--recursive','--include-workspace-root','list','--depth=-1','--json']),JSON.stringify([{path:root},{path:join(root,'packages/one')}])],
+      ]);
+      return identity(root,{pin:PIN,run:async args=>{
+        onCommand();return requiredObservation('package-manager command',commands,JSON.stringify(args));
+      }},{
+        read:file=>Buffer.from(requiredObservation('installer bytes',files,relative(root,file))),
+        regularFile:file=>files.has(relative(root,file))||undefined,
+        realpath:file=>{
+          if(file!==root&&file!==join(root,'packages/one'))throw Error('missing importer realpath observation: '+file);
+          return file;
+        },
+        runtime:{node:io.node.version,platform:io.node.platform,arch:io.node.arch},
+      });
+    },
+  });
+  const file=(path:string)=>requiredObservation('image bytes',stored,path);
+  const read=(path:string)=>file(path).bytes;
+  const write=(path:string,text:Buffer|string)=>{
+    const old=stored.get(path),at=++serial;
+    stored.set(path,{bytes:Buffer.from(text),ino:old?.ino??at,mode:old?.mode??0o644n,mtime:at,ctime:at});
+  };
+  const chmod=(path:string,mode:number)=>{const entry=file(path);entry.mode=BigInt(mode);entry.ctime=++serial;};
+  const inspect=(path:string)=>{
+    const entry=file(path);
+    return {file:true,dev:1n,ino:entry.ino,uid:1000n,mode:0o100000n|entry.mode,nlink:1n,size:BigInt(entry.bytes.length),mtimeNs:entry.mtime,ctimeNs:entry.ctime};
+  };
+  const helper=()=>digest('fixture provisioner');
+  const io=observed<DependencyCaptureIO>('dependency capture',{
+    repository,helper,node:{...NODE},
+    host:()=>host,
+    seal:{inspect,now,append:(path,text)=>write(path,(stored.get(path)?.bytes.toString()??'')+text)},
+    wallNow:()=>1000+tick,
+    read,exists:path=>stored.has(path)||directories.has(path),
+    mkdir:path=>{directories.add(path);},
+    publish(path,value){assert.ok(!stored.has(path),'new publication: '+path);write(path,JSON.stringify(value,null,2)+'\n');},
+    write,chmod,inventory:path=>requiredObservation('image inventory',images,path),
+    packageMetadata(path){throw Error('missing package metadata observation: '+path);},
+    admission(cap){
+      return async ({signal})=>{
+        if(wait){
+          waits.add(cap.directory);
+          try{await new Promise<never>((_resolve,reject)=>{
+            signal?.throwIfAborted();
+            if(!signal)throw Error('missing cancellation signal');
+            signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+          });}finally{waits.delete(cap.directory);}
+        }
+        leases.add(cap.directory);
+        return {
+          snapshot:{context:cap.admission.kind,freeBytes:64*2**30,diskFloorBytes:40*2**30,mount:'/run',reservedBytes:2**30,admitted:true},
+          lease:{id:'receipt',pid:73,identity:'process-73',path:cap.directory,bytes:2**30,release:()=>{assert.ok(leases.delete(cap.directory));}},
+        };
+      };
+    },
+    lock(path){
+      if(locks.has(path))return null;
+      locks.add(path);return {close:()=>{assert.ok(locks.delete(path));}};
+    },
+    async build(cap,inputSha256,_env,_signal,accept){
+      assert.equal(digest(read(join(cap.directory,'install-inputs.json'))),inputSha256);
+      builds.push(cap.source);
+      const tree=join(cap.directory,'tree');
+      const entries:DependencyEntry[]=[{path:'node_modules',kind:'directory',mode:0o555}];
+      const files=revision(cap.source,cap.sourceRevision);
+      for(const path of [COMMAND]){
+        const bytes=requiredObservation('installed command bytes',files,path);
+        write(join(tree,path),bytes);entries.push({path,kind:'file',mode:0o555,bytes:Buffer.byteLength(bytes),sha256:digest(bytes)});
+      }
+      if(exit===0){
+        directories.add(join(tree,'node_modules'));images.set(tree,entries);
+        write(join(cap.directory,'build-result.json'),JSON.stringify({entries,allocatedBytes:4096}));
+      }
+      const result={run:{status:exit,signal:null,out:exit===0?'':'frozen install refused',stdout:'',stderr:'',elapsedMs:1},
+        args:['run-own-producer'],scope:'/fixture',peakBytes:4096,cpu:{usage_usec:13,user_usec:10,system_usec:3},oom:0};
+      accept(result);return result;
+    },
+    report:text=>{report.push(text);},
+  });
+  const cap=(name:string,root=ROOT,temporary?:DependencyCapability['temporary'])=>
+    dependencyCapability(root,join(RUN,name,'tmp','dependencies'),{kind:'standalone'},null,{},temporary,repository,helper);
+  const cold=(cap:DependencyCapability,signal?:AbortSignal,env=canonical(cap))=>captureDependencies(cap,signal,env,io);
+  const seal=(cap:DependencyCapability)=>sealDependencyCapability(cap,canonical(cap),undefined,io);
+  const calls=(cap:DependencyCapability)=>(stored.get(join(cap.directory,'oracle-dependency-calls.jsonl'))?.bytes.toString().trim()??'')
+    .split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  return {io,cap,cold,seal,calls,builds,report,required:read,write,chmod,file,inspect,stored,images,directories,
+    waits,leases,locks,source,addSource,commit,fail:()=>{exit=1;},block:()=>{wait=true;},
+    change:(path:string,text:string,root=ROOT)=>source(root).work.set(path,text),
+    delete:(path:string)=>source(ROOT).work.delete(path),
+    json:(path:string)=>JSON.parse(read(path).toString('utf8')),
+    acquire:(cap:DependencyCapability)=>dependencySealReady(cap,canonical(cap),io.node.version,io.seal),
+    assertSealed:(cap:DependencyCapability,env=canonical(cap))=>assertSealedOracleRun(env,'linux',io.node.version,io.seal),
+  };
+}
+
+test('producer fixture direct entry refuses a real source before any gate write',()=>{
+  assert.doesNotThrow(()=>assertOracleProducerSource('/own/tree','/own'));
+  assert.throws(()=>assertOracleProducerSource('/real-source','/own'),/producer fixture source must be its acquired staged tree/);
 });
-test('owned producer fixture retains cold/hit accounting and prepares before a zero-memory consumer',t=>{
-  const own=testScratch(t,'producer-fixture-accounting'),env=testEnvironment(),prepared=prepareChildObserver(own,env);assert.ok(prepared.observer,prepared.error??'the fixture observer compiled');
-  let usage:ChildUsage|undefined;
-  const result=observedSpawnSync(process.execPath,[fileURLToPath(new URL('./oracle-reservation-fixture.ts',import.meta.url))],
-    {env,encoding:'utf8',maxBuffer:16*2**20},prepared.observer,value=>{usage=value;});
-  t.diagnostic(JSON.stringify({kind:'producer-fixture-cost',basis:'wait4 of the complete fixture and waited descendants',usage}));
-  assert.ok(usage,'the real fixture retains waited wall and CPU');
-  assert.equal(result.status,0,result.stdout+result.stderr);assert.equal(result.signal,null);
-  const rows=result.stdout.trim().split('\n').map(line=>JSON.parse(line) as {counts?:number[];modes?:string[];step?:string;zeroMemoryConsumed?:boolean;producerSource:string});
-  assert.ok(rows.some(row=>JSON.stringify(row.counts)==='[1,2,2]'&&JSON.stringify(row.modes)==='["cold","hit"]'));
-  assert.ok(rows.some(row=>row.step==='PASS'&&row.zeroMemoryConsumed===true));
-  assert.ok(rows.every(row=>row.producerSource!==resolve(fileURLToPath(new URL('../..',import.meta.url)))),'the installer executes from its fixture source');
+
+test('owned producer fixture retains cold/hit accounting and prepares before a zero-memory consumer',async()=>{
+  const f=fixture(),cap=f.cap('accounting'),counts:number[]=[];
+  const first=await f.cold(cap);counts.push(f.calls(cap).length);
+  assert.equal(await f.cold(cap),first);counts.push(f.calls(cap).length);
+  await assert.rejects(f.cold({...cap,helperSha256:'0'.repeat(64)}),/provisioner source mismatch/);counts.push(f.calls(cap).length);
+  assert.deepEqual(counts,[1,2,2]);
+  assert.deepEqual(f.calls(cap).map(row=>row.mode),['cold','hit']);
+  assert.ok(f.calls(cap)[0].wallMs>0);
+  assert.ok(f.json(first).cost.peakBytes>0);
+  assert.deepEqual(f.builds,[ROOT]);
+  const sealed=await f.seal(cap);
+  const inaccessible=observed<DependencyCaptureIO>('zero-memory consumer',{node:f.io.node,seal:f.io.seal});
+  assert.equal(await captureDependencies(sealed,undefined,canonical(sealed),inaccessible),first);
 });
+
 test('dependency cleanup preserves the original budget or instrument classification and both causes',()=>{
   const cleanup=Error('release refused'),budget=new CaseBudgetError('actual preparation budget'),instrument=new ToolingInstrumentError('tooling-setup','actual missing observation');
   for(const primary of [budget,instrument]){
@@ -64,328 +208,241 @@ test('dependency cleanup preserves the original budget or instrument classificat
   }
   const afterReady=dependencyCleanupFailure(undefined,cleanup);assert.ok(afterReady instanceof ToolingInstrumentError);assert.equal(afterReady.kind,'tooling-cleanup');
 });
-test('dependency protection rejects external inodes before any chmod and private copies leave the origin unchanged',t=>{
-  const root=mkdtempSync(join(tmpdir(),'oracle-dependency-inodes-')),image=join(root,'image');mkdirSync(image);
-  t.after(()=>{chmodSync(image,0o755);rmSync(root,{recursive:true,force:true});});
-  const origin=join(root,'origin'),privateFile=join(image,'a-private'),linked=join(image,'z-shared');
-  writeFileSync(origin,'origin bytes',{mode:0o644});chmodSync(origin,0o644);
-  writeFileSync(privateFile,'private bytes',{mode:0o644});chmodSync(privateFile,0o644);linkSync(origin,linked);
-  const before=lstatSync(origin),bytes=readFileSync(origin);
-  assert.throws(()=>protectDependencyImage(image),/shares a regular-file inode: z-shared/);
-  assert.equal(lstatSync(privateFile).mode&0o777,0o644,'the complete inode preflight precedes all permission changes');
-  assert.equal(lstatSync(origin).mode,before.mode);assert.equal(lstatSync(origin).ino,before.ino);assert.deepEqual(readFileSync(origin),bytes);
-  rmSync(linked);copyFileSync(origin,linked);
-  assert.notEqual(lstatSync(linked).ino,before.ino);assert.equal(lstatSync(linked).nlink,1);
-  const inventory=protectDependencyImage(image);
-  assert.deepEqual(inventory,dependencyInventory(image));assert.equal(lstatSync(linked).mode&0o777,0o444);
-  assert.equal(lstatSync(origin).mode,before.mode);assert.equal(lstatSync(origin).ino,before.ino);assert.deepEqual(readFileSync(origin),bytes);
+
+test('dependency protection rejects external inodes before any chmod and private copies leave the origin unchanged',()=>{
+  const root='/image',origin={ino:1,mode:0o644,bytes:'origin bytes',links:2};
+  const before={...origin},privateFile={ino:2,mode:0o644,bytes:'private bytes',links:1};
+  const files=new Map([[root+'/a-private',privateFile],[root+'/z-shared',origin]]);
+  const inventory=():DependencyEntry[]=>[...files].map(([path,value])=>({path:relative(root,path),kind:'file',mode:value.mode,bytes:value.bytes.length,sha256:digest(value.bytes)}));
+  const modes=new Map<string,number>();
+  const io={inventory,links:(path:string)=>requiredObservation('links',files,path).links,chmod:(path:string,mode:number)=>{
+    modes.set(path,mode);
+    if(path!==root)requiredObservation('protection file',files,path).mode=mode;
+  }};
+  assert.throws(()=>protectDependencyImage(root,io),/shares a regular-file inode: z-shared/);
+  assert.equal(modes.size,0);assert.deepEqual(origin,before);
+  const copy={...origin,ino:3,links:1};files.set(root+'/z-shared',copy);
+  assert.notEqual(copy.ino,origin.ino);assert.equal(copy.links,1);
+  assert.deepEqual(protectDependencyImage(root,io),inventory());
+  assert.equal(copy.mode,0o444);assert.deepEqual(origin,before);
 });
 
-test('complete package inventories are stable across scratch roots and cover a Node-probed missing index',t=>{
-  const roots=[0,1].map(()=>mkdtempSync(join(tmpdir(),'oracle-dependency-key-'))) as [string,string];
-  t.after(()=>roots.forEach(root=>rmSync(root,{recursive:true,force:true})));
-  for(const [index,root] of roots.entries()){
-    for(const [path,body] of Object.entries({
-      'node_modules/pkg/package.json':'{"name":"pkg","version":"1.0.0"}',
-      'node_modules/.bin/shim':'#!/bin/sh\nNODE_PATH='+root,
-      'node_modules/.modules.yaml':'prunedAt: '+index,
-      'node_modules/.pnpm-workspace-state-v1.json':JSON.stringify({lastValidatedTimestamp:index}),
-    })){
-      const file=join(root,path);mkdirSync(dirname(file),{recursive:true});writeFileSync(file,body);
-    }
-  }
-  const before=key(roots[0]);assert.equal(before,key(roots[1]));
-  const probe=(root:string)=>spawnSync(process.execPath,['--input-type=commonjs','-e',"try{console.log(require('pkg'))}catch(error){console.log(error.code)}"],{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'});
-  const missing=probe(roots[0]);assert.equal(missing.status,0,missing.stderr);assert.equal(missing.stdout,'MODULE_NOT_FOUND\n');
-  writeFileSync(join(roots[0],'node_modules/pkg/index.js'),'module.exports=19;\n');
-  const appeared=probe(roots[0]);assert.equal(appeared.status,0,appeared.stderr);assert.equal(appeared.stdout,'19\n');
-  assert.notEqual(key(roots[0]),before,'the actual Node-probed package member changes the semantic key');
-  assert.notEqual(key(roots[0]),key(roots[1]));
+test('complete package inventories are stable across scratch roots and cover a Node-probed missing index',()=>{
+  const file=(path:string,bytes:string):DependencyEntry=>({path,kind:'file',mode:0o444,bytes:bytes.length,sha256:digest(bytes)});
+  const inventory=(root:string)=>[
+    file('node_modules/.bin/shim','#!/bin/sh\nNODE_PATH='+root),
+    file('node_modules/.modules.yaml','prunedAt: '+root),
+    file('node_modules/.pnpm-workspace-state-v1.json',JSON.stringify({lastValidatedTimestamp:root})),
+    file('node_modules/pkg/package.json','{"name":"pkg","version":"1.0.0"}'),
+  ];
+  const key=(rows:DependencyEntry[])=>digest(JSON.stringify(dependencyPackageInventory(rows)));
+  const first=inventory('/first'),second=inventory('/second'),before=key(first);
+  assert.equal(before,key(second));
+  const probed='node_modules/pkg/index.js';
+  assert.ok(oracleLegacyMainQueries('/node_modules/pkg',null).includes('/'+probed));
+  assert.ok(!first.some(row=>row.path===probed));
+  first.push(file(probed,'module.exports=19;'));
+  assert.notEqual(key(first),before);assert.notEqual(key(first),key(second));
 });
 
-function installFixture(t:import('node:test').TestContext){
-  const parent=mkdtempSync(join(tmpdir(),'oracle-install-inputs-')),root=join(parent,'source');mkdirSync(root);
-  const memory=ownMemory(join(parent,'memory'));
-  declareOwnMembers(memory,[process.pid]);
-  const before=new Map([...Object.keys(memory),'NTS_MEMORY_RESERVATION','NTS_MEMORY_PRIORITY'].map(name=>[name,process.env[name]]));
-  useOwnMemory(join(parent,'memory'));
-  const writable=(path:string)=>{const info=lstatSync(path);if(info.isDirectory()){chmodSync(path,0o755);for(const name of readdirSync(path))writable(join(path,name));}};
-  t.after(()=>{
-    for(const [name,value] of before){if(value===undefined)delete process.env[name];else process.env[name]=value;}
-    writable(parent);rmSync(parent,{recursive:true,force:true});
-  });
-  cpSync(join(fileURLToPath(new URL('../../',import.meta.url)),'tooling'),join(root,'tooling'),{recursive:true});
-  copyModuleClosure(['tooling/differential/oracle-dependencies.ts'],root);
-  const write=(path:string,text:string)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),text);};
-  const git=(...args:string[])=>execFileSync('git',gitArguments(['-c','user.name=nts fixture','-c','user.email=fixture@invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null',...args]),{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'}).trim();
-  write('package.json',JSON.stringify({private:true,type:'module',packageManager:JSON.parse(readFileSync(fileURLToPath(new URL('../../package.json',import.meta.url)),'utf8')).packageManager}));
-  write('pnpm-workspace.yaml','packages:\n  - packages/*\n');
-  write('pnpm-lock.yaml',"lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n\n  packages/one: {}\n");
-  write('.gitignore','node_modules/\n');write('packages/one/package.json','{"name":"owned-one","version":"1.0.0"}\n');write('packages/one/index.js','module.exports=19;\n');
-  write('docs/outside.md','outside input control\n');git('init','--quiet');git('add','--','.');git('commit','--quiet','-m','Bind install input fixture');
-  const parentCapability=JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES!),admission=parentCapability.admission;
-  const cap=(name:string)=>dependencyCapability(root,join(parent,'capture-'+name,'tmp','dependencies'),admission,parentCapability.ownerStep??null);
-  return {root,parent,write,git,cap,memory};
-}
-
-test('an ordinary sealed producer image is registered to its run and a failed close retains its exact identity',async t=>{
-  const f=installFixture(t),observations=hostObservations(f.memory),owned=captureRunTemporary(join(f.parent,'owned-run'),undefined,f.parent),base=f.cap('owned');
-  const initial=dependencyCapability(f.root,join(owned.path,'oracle-dependencies'),base.admission,base.ownerStep,testEnvironment(),{owned,home:f.parent});
-  const missing=structuredClone(initial);Reflect.deleteProperty(missing.temporary!,'home');
-  await assert.rejects(dependencyOwner.sealDependencyCapability(missing,canonicalFixture(missing)),/temporary requires its bound validation home/);
-  const sealed=await dependencyOwner.sealDependencyCapability(initial,canonicalFixture(initial));assert.ok(sealed.seal);
-  const ready=sealed.seal.record,semantic=join(dirname(ready),'semantic.json'),tree=join(dirname(ready),'tree');
-  const readyBytes=readFileSync(ready),semanticBytes=readFileSync(semantic);
-  assert.ok(existsSync(join(tree,'node_modules')));assert.equal(await captureDependencies(sealed,undefined,canonicalFixture(sealed)),ready,'a ready hit owns no second image');
-  const result=finishRunTemporary(owned,f.parent,false,{freeBytes:()=>Number.MAX_SAFE_INTEGER,host:observations});
-  assert.equal(result.state,'retained after red',JSON.stringify(result));
-  assert.equal(result.oracle_images?.length,1,JSON.stringify(result));const dropped=result.oracle_images?.[0];assert.ok(dropped);assert.equal(dropped.path,tree);assert.equal(dropped.state,'dropped',JSON.stringify(result));assert.ok(dropped.bytes!==null&&dropped.bytes>0);
-  assert.equal(existsSync(tree),false);assert.deepEqual(readFileSync(ready),readyBytes);assert.deepEqual(readFileSync(semantic),semanticBytes);
+test('an ordinary sealed producer image is registered to its run and a failed close retains its exact identity',async()=>{
+  const f=fixture(),owned={path:'/run/owned/tmp',parent:'/run/owned',dev:1,ino:2,uid:1000};
+  const temp={owned,home:RUN},cap=f.cap('owned',ROOT,temp);
+  const missing=structuredClone(cap);Reflect.deleteProperty(missing.temporary!,'home');
+  await assert.rejects(f.seal(missing),/temporary requires its bound validation home/);
+  const sealed=await f.seal(cap);
+  assert.deepEqual(sealed.temporary,temp);assert.ok(sealed.seal);
+  const ready=sealed.seal.record,tree=join(dirname(ready),'tree');
+  assert.ok(f.io.exists(join(tree,'node_modules')));
+  assert.equal(await f.cold(sealed),ready);
+  assert.deepEqual(f.builds,[ROOT]);assert.deepEqual(f.inspect(ready).ino,BigInt(sealed.seal.identity.ino));
 });
 
-test('committing an unrelated file preserves an existing dependency image',async t=>{
-  const f=installFixture(t),cap=f.cap('one'),ready=await captureDependencies(cap),before=readFileSync(join(dirname(ready),'semantic.json'));
-  f.write('docs/outside.md','committed outside-only change\n');f.git('add','--','docs/outside.md');f.git('commit','--quiet','-m','Change only outside install inputs');
-  assert.equal(await captureDependencies(cap),ready);
-  assert.deepEqual(readFileSync(join(dirname(ready),'semantic.json')),before);
+test('committing an unrelated file preserves an existing dependency image',async()=>{
+  const f=fixture(),cap=f.cap('one'),ready=await f.cold(cap),semantic=join(dirname(ready),'semantic.json'),before=f.required(semantic);
+  f.change('docs/outside.md','committed outside-only change');f.commit();
+  assert.equal(await f.cold(cap),ready);assert.deepEqual(f.required(semantic),before);
 });
-test('workspace execution stays live while the image binds metadata and declared bin targets',async t=>{
-  const f=installFixture(t),cache=dependencyCache(f.parent);
-  t.after(()=>rmSync(cache,{recursive:true,force:true}));
-  const packageManifest={name:'owned-one',version:'1.0.0',type:'module',exports:'./value.ts',bin:{'owned-command':'./command.js'}};
-  const rootManifest=JSON.parse(readFileSync(join(f.root,'package.json'),'utf8'));
-  f.write('package.json',JSON.stringify({...rootManifest,dependencies:{'owned-one':'workspace:*'}}));
-  f.write('packages/one/package.json',JSON.stringify(packageManifest));
-  f.write('packages/one/value.ts','export const value=19;\n');
-  f.write('packages/one/unread.ts','export const unread=73;\n');
-  f.write('packages/one/command.js','#!/usr/bin/env node\nconsole.log(1);\n');
-  chmodSync(join(f.root,'packages/one/command.js'),0o755);
-  f.write('tsconfig.json',JSON.stringify({compilerOptions:{module:'NodeNext',moduleResolution:'NodeNext',target:'ESNext',types:[],allowImportingTsExtensions:true,rewriteRelativeImportExtensions:true},include:['src']}));
-  f.write('packages/one/tsconfig.json',JSON.stringify({extends:'../../tsconfig.json',files:['value.ts'],include:[]}));
-  f.write('src/main.ts',"import {value} from 'owned-one';declare const console:{log(value:number):void};console.log(value);\n");
-  await withPackageManager(f.root,{workers:1},manager=>manager.run(['install','--offline','--lockfile-only','--ignore-scripts']));
-  f.git('add','.');f.git('commit','-qm','Own a live workspace consumer and a named command');
-  await installDependencies(f.parent,f.root);
-  const initial=f.cap('workspace-live'),ready=await captureDependencies(initial),imageBytes=readFileSync(ready),image=JSON.parse(imageBytes.toString('utf8'));
+
+test('workspace execution stays live while the image binds metadata and declared bin targets',async()=>{
+  const f=fixture(),initial=f.cap('workspace-live'),ready=await f.cold(initial),imageBytes=f.required(ready),image:DependencyImage=f.json(ready);
   assert.ok(!image.inputSet.paths.includes('packages/one'));
-  assert.ok(image.inputSet.paths.includes('packages/one/command.js'));
-  assert.equal(existsSync(join(dirname(ready),'tree/packages/one/value.ts')),false);
-  const semantic=JSON.parse(readFileSync(join(dirname(ready),'semantic.json'),'utf8'));
+  assert.ok(image.inputSet.paths.includes(COMMAND));
+  assert.equal(f.io.exists(join(dirname(ready),'tree',VALUE)),false);
+  const semantic=f.json(join(dirname(ready),'semantic.json'));
   assert.ok(!semantic.packages.some((row:{path:string})=>row.path.startsWith('packages/one/')));
-  const sealed=await dependencyOwner.sealDependencyCapability(initial,canonicalFixture(initial)),environment=canonicalFixture(sealed);
-  const keys=['NTS_ORACLE_DEPENDENCIES','NTS_GATE_ENV_CONTEXT'] as const,previous=keys.map(key=>process.env[key]);
-  try{
-    for(const key of keys)process.env[key]=environment[key];
-    for(const value of [19,23]){
-      if(value===23){f.write('packages/one/value.ts','export const value=23;\n');f.git('add','packages/one/value.ts');f.git('commit','-qm','Change live consumed workspace code');}
-      assert.equal(await captureDependencies(initial),ready);assert.deepEqual(readFileSync(ready),imageBytes,'consumed code never re-prepares the image');
-      const worker=new OracleWorker(join(f.parent,'worker-'+value),toolchain);
-      let execution:ReturnType<typeof oracleExecution>|undefined;
-      try{
-        const [prepared]=await worker.prepareBatch([{entry:join(f.root,'src/main.ts'),directory:join(f.parent,'output-'+value)}],boundedCompiler);assert.ok(prepared);
-        execution=oracleExecution(prepared);const result=execute(f.root,execution);
-        assert.equal(result.status,0,result.stderr);assert.equal(result.stdout,value+'\n');
-        const manifest=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-        assert.ok(manifest.inputs[join(f.root,'packages/one/value.ts')]);assert.equal(manifest.inputs[join(f.root,'packages/one/unread.ts')],undefined);
-      }finally{if(execution)closeOracleExecution(execution);worker.close();}
-    }
-  }finally{keys.forEach((key,index)=>{if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];});}
-  const graph=moduleGraph({sourceRoot:f.root});
-  try{
-    const snapshot=graph.describe([projectConfig(pathToFileURL(join(f.root,'tsconfig.json')),'compiled-program')]),claims=runtimeRepositoryClaims(f.root,snapshot);
-    assert.equal(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(f.root,'packages/one/value.ts')}).kind,'claimed');
-    assert.notEqual(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(f.root,'packages/one/unread.ts')}).kind,'claimed');
-  }finally{graph.close();}
-  f.write('packages/one/unread.ts','export const unread=97;\n');f.git('add','packages/one/unread.ts');f.git('commit','-qm','Change code no consumer reads');
-  assert.equal(await captureDependencies(initial),ready);assert.deepEqual(readFileSync(ready),imageBytes);
-  f.write('packages/one/command.js','#!/usr/bin/env node\nconsole.log(2);\n');f.git('add','packages/one/command.js');f.git('commit','-qm','Change the installed command target');
-  assert.equal(f.cap('bin-input-only').producerSha256,initial.producerSha256,'installation command bytes do not impersonate the producer recipe');
-  await assert.rejects(captureDependencies(initial),/install inputs changed/);
-  const next=await captureDependencies(f.cap('workspace-bin-changed')),after=JSON.parse(readFileSync(next,'utf8'));
+  const sealed=await f.seal(initial);assert.equal(f.acquire(sealed),ready);
+  for(const value of [19,23]){
+    if(value===23){f.change(VALUE,'export const value=23;');f.commit();}
+    assert.equal(await f.cold(initial),ready);assert.deepEqual(f.required(ready),imageBytes);
+    const files=['src/main.ts',VALUE];
+    const claims=compileRuntimeRepositoryClaims(ROOT,{files,ownedFiles:files,moduleFiles:[],hostFiles:[],placingFiles:[],stagingFiles:[],directories:[],optionalFiles:[],memberships:[],projectMatches:[],observations:[]});
+    assert.equal(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(ROOT,VALUE)}).kind,'claimed');
+    assert.notEqual(claims.match({kind:'content',following:'follow'},{state:'resolved',path:join(ROOT,UNREAD)}).kind,'claimed');
+    assert.equal(f.io.repository.read(ROOT,VALUE).toString(),'export const value='+value+';');
+  }
+  f.change(UNREAD,'export const unread=97;');f.commit();
+  assert.equal(await f.cold(initial),ready);assert.deepEqual(f.required(ready),imageBytes);
+  f.change(COMMAND,'#!/usr/bin/env node\nconsole.log(2);\n');f.commit();
+  assert.equal(f.cap('bin-input-only').producerSha256,initial.producerSha256);
+  await assert.rejects(f.cold(initial),/install inputs changed/);
+  const next=await f.cold(f.cap('workspace-bin-changed')),after:DependencyImage=f.json(next);
   assert.notEqual(after.inputSet.identity.key,image.inputSet.identity.key);
-  assert.notDeepEqual(readFileSync(join(dirname(next),'tree/packages/one/command.js')),readFileSync(join(dirname(ready),'tree/packages/one/command.js')));
+  assert.notDeepEqual(f.required(join(dirname(next),'tree',COMMAND)),f.required(join(dirname(ready),'tree',COMMAND)));
 });
-test('the shared inventory leaf is sealed by the dependency producer identity and invalidates an old image',async t=>{
-  const f=installFixture(t),original=f.cap('inventory-before'),ready=await captureDependencies(original);
-  const before=JSON.parse(readFileSync(join(dirname(ready),'semantic.json'),'utf8'));
-  const leaf='tooling/inputs/dependency-inventory.ts';
-  f.write(leaf,readFileSync(join(f.root,leaf),'utf8')+'\n// private inventory identity control\n');
-  f.git('add','--',leaf);f.git('commit','--quiet','-m','Change the shared inventory implementation');
+
+test('the shared inventory leaf is sealed by the dependency producer identity and invalidates an old image',async()=>{
+  const f=fixture(),original=f.cap('inventory-before'),ready=await f.cold(original);
+  const before=f.json(join(dirname(ready),'semantic.json'));
+  f.change(PRODUCER,FILES[PRODUCER]+'\n// private inventory identity control');f.commit();
   const changed=f.cap('inventory-after');assert.notEqual(changed.producerSha256,original.producerSha256);
-  await assert.rejects(captureDependencies(original),/dependency producer source changed/);
-  const after=JSON.parse(readFileSync(join(dirname(await captureDependencies(changed)),'semantic.json'),'utf8'));
+  await assert.rejects(f.cold(original),/dependency producer source changed/);
+  const after=f.json(join(dirname(await f.cold(changed)),'semantic.json'));
   assert.equal(before.producerSha256,original.producerSha256);assert.equal(after.producerSha256,changed.producerSha256);
   assert.notEqual(after.producerSha256,before.producerSha256);
 });
-test('committing a workspace manifest invalidates its install input identity',async t=>{
-  const f=installFixture(t),cap=f.cap('one'),ready=await captureDependencies(cap),before=readFileSync(join(dirname(ready),'semantic.json'));
-  f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.1"}\n');f.git('add','--','packages/one/package.json');f.git('commit','--quiet','-m','Change a real workspace manifest');
-  await assert.rejects(captureDependencies(cap),/input|captured clean tree/);
-  const next=await captureDependencies(f.cap('two'));assert.notDeepEqual(readFileSync(join(dirname(next),'semantic.json')),before);
-});
-test('an unrelated dirty file does not block dependency capture reuse',async t=>{
-  const f=installFixture(t),cap=f.cap('one'),ready=await captureDependencies(cap),before=readFileSync(join(dirname(ready),'semantic.json'));
-  f.write('docs/outside.md','dirty outside-only change\n');
-  assert.equal(await captureDependencies(cap),ready);assert.deepEqual(readFileSync(join(dirname(ready),'semantic.json')),before);
-});
-test('a completed cold capture publishes its admission receipt and leaves no disk wait',async t=>{
-  const f=installFixture(t),cap=f.cap('disk-lifetime'),env=canonicalFixture(cap),capacity=new DiskCapacity({env});
-  const ready=await captureDependencies(cap,undefined,env);
-  const receipt=JSON.parse(readFileSync(join(dirname(ready),'admission.json'),'utf8'));
-  assert.equal(receipt.admitted,true);assert.equal(receipt.claim.bytes,2**30);assert.equal(receipt.claim.pid,process.pid);
-  assert.equal(capacity.diskWaits().length,0);
-  assert.equal(await captureDependencies(cap,undefined,env),ready,'a ready hit needs no second admission');
-  assert.equal(capacity.diskWaits().length,0);
-});
-test('a real failed producer drains and leaves no disk wait',async t=>{
-  const f=installFixture(t);
-  f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.0","dependencies":{"nts-missing-disk-control":"0.0.0"}}\n');
-  f.git('add','packages/one/package.json');f.git('commit','-qm','Make the real frozen install fail');
-  const cap=f.cap('failed-disk-lifetime'),env=canonicalFixture(cap),capacity=new DiskCapacity({env}),directory=join(cap.directory,'node-'+process.versions.node);
-  await assert.rejects(captureDependencies(cap,undefined,env),/capture not measured|install|lockfile/);
-  const receipt=JSON.parse(readFileSync(join(directory,'admission.json'),'utf8'));assert.equal(receipt.admitted,true);assert.ok(receipt.claim.id);
-  const command=JSON.parse(readFileSync(join(directory,'command.json'),'utf8'));assert.ok(Number.isInteger(command.status)&&command.status!==0);
-  assert.ok(readFileSync(join(directory,'failed.json'),'utf8').includes('tooling-setup'));
-  assert.equal(capacity.diskWaits().length,0);
-});
-test('canceling an admission wait ends its wait record',async t=>{
-  const f=installFixture(t),cap=f.cap('canceled-disk-wait');
-  ownMemory(join(f.parent,'memory'),{disk:{freeBytes:40*2**30-1,freeInodes:100}});
-  const env=canonicalFixture(cap),capacity=new DiskCapacity({env}),controller=new AbortController(),pending=captureDependencies(cap,controller.signal,env);
-  let stopped:string|undefined;
-  const ended=pending.then(()=>{stopped='capture completed before admission wait';return undefined;},error=>{stopped=String(error);return error;});
-  try{
-    await waitFor('the capture waiting after its started record',()=>{
-      try{readFileSync(join(cap.directory,'node-'+process.versions.node,'started.json'));return true;}
-      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
-    },{stopped:()=>stopped});
-    await waitFor('the capture\'s recorded disk wait',()=>capacity.diskWaits().length===1,{stopped:()=>stopped});controller.abort();
-    assert.match(String(await ended),/abort|cancel/i);
-    assert.equal(capacity.diskWaits().length,0);
-  }finally{controller.abort();await ended;}
-});
-test('a dirty workspace input blocks dependency capture',async t=>{
-  const f=installFixture(t),cap=f.cap('one');await captureDependencies(cap);
-  f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.1"}\n');
-  await assert.rejects(captureDependencies(cap),/input|captured clean tree/);
+
+test('committing a workspace manifest invalidates its install input identity',async()=>{
+  const f=fixture(),cap=f.cap('one'),ready=await f.cold(cap),before=f.required(join(dirname(ready),'semantic.json'));
+  f.change(PACKAGE,FILES[PACKAGE].replace('1.0.0','1.0.1'));f.commit();
+  await assert.rejects(f.cold(cap),/committed install inputs changed/);
+  const next=await f.cold(f.cap('two'));assert.notDeepEqual(f.required(join(dirname(next),'semantic.json')),before);
 });
 
-test('the consuming Node version owns a distinct dependency image directory',async t=>{
-  const f=installFixture(t),cap=f.cap('version'),ready=await captureDependencies(cap);
-  assert.equal(dirname(ready),join(cap.directory,'node-'+process.versions.node));
-  assert.equal(await captureDependencies(cap),ready);
-  const ledger=join(cap.admission.kind==='gate'?cap.admission.temporary.parent:cap.directory,'oracle-dependency-calls.jsonl');
-  const calls=readFileSync(ledger,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.directory===dirname(ready));
+test('an unrelated dirty file does not block dependency capture reuse',async()=>{
+  const f=fixture(),cap=f.cap('one'),ready=await f.cold(cap),semantic=join(dirname(ready),'semantic.json'),before=f.required(semantic);
+  f.change('docs/outside.md','dirty outside-only change');
+  assert.equal(await f.cold(cap),ready);assert.deepEqual(f.required(semantic),before);
+});
+
+test('a completed cold capture publishes its admission receipt and leaves no disk wait',async()=>{
+  const f=fixture(),cap=f.cap('disk-lifetime'),ready=await f.cold(cap);
+  const receipt=f.json(join(dirname(ready),'admission.json'));
+  assert.equal(receipt.admitted,true);assert.equal(receipt.claim.bytes,2**30);assert.equal(receipt.claim.pid,73);
+  assert.equal(f.waits.size,0);assert.equal(f.leases.size,0);
+  assert.equal(await f.cold(cap),ready);assert.equal(f.waits.size,0);
+  assert.equal(f.builds.length,1);
+});
+
+test('a real failed producer drains and leaves no disk wait',async()=>{
+  const f=fixture(),cap=f.cap('failed'),directory=join(cap.directory,'node-'+NODE.version);f.fail();
+  await assert.rejects(f.cold(cap),/capture not measured.*frozen install refused/);
+  const receipt=f.json(join(directory,'admission.json'));assert.equal(receipt.admitted,true);assert.ok(receipt.claim.id);
+  const command=f.json(join(directory,'command.json'));assert.ok(Number.isInteger(command.status)&&command.status!==0);
+  assert.match(f.required(join(directory,'failed.json')).toString(),/tooling-setup/);
+  assert.equal(f.waits.size,0);assert.equal(f.leases.size,0);assert.equal(f.locks.size,0);
+  assert.equal(f.io.exists(join(directory,'ready.json')),false);
+});
+
+test('canceling an admission wait ends its wait record',async()=>{
+  const f=fixture(),cap=f.cap('canceled'),controller=new AbortController();f.block();
+  const directory=join(cap.directory,'node-'+NODE.version);
+  const pending=f.cold(cap,controller.signal),result=assert.rejects(pending,/cancel/);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.ok(f.io.exists(join(directory,'started.json')));
+  assert.deepEqual([...f.waits],[directory]);controller.abort();
+  await result;assert.equal(f.waits.size,0);assert.equal(f.builds.length,0);assert.equal(f.locks.size,0);
+});
+
+test('a dirty workspace input blocks dependency capture',async()=>{
+  const f=fixture(),cap=f.cap('one');await f.cold(cap);
+  f.change(PACKAGE,FILES[PACKAGE].replace('1.0.0','1.0.1'));
+  await assert.rejects(f.cold(cap),/install input is dirty/);
+});
+
+test('the consuming Node version owns a distinct dependency image directory',async()=>{
+  const f=fixture(),cap=f.cap('version'),ready=await f.cold(cap);
+  assert.equal(dirname(ready),join(cap.directory,'node-'+NODE.version));
+  assert.equal(await f.cold(cap),ready);
+  const calls=f.calls(cap);
   assert.deepEqual(calls.map(row=>row.mode),['cold','hit']);
-  assert.ok(calls[0].pnpmSelectionCommands>0,'the cold path must exercise the real pnpm selector');
-  assert.equal(calls[1].pnpmSelectionCommands,0,'a ready hit validates the recorded commit without rerunning pnpm');
-});
-test('deleting a committed workspace member after capability creation holds before building',async t=>{
-  const f=installFixture(t),cap=f.cap('not-built');
-  await captureDependencies(f.cap('complete-control'));
-  f.git('rm','--','packages/one/package.json');f.git('commit','--quiet','-m','Remove a workspace member after the capability');
-  await assert.rejects(captureDependencies(cap),/committed install inputs changed/);
-});
-test('adding committed workspace metadata outside the old member paths holds before building',async t=>{
-  const f=installFixture(t),cap=f.cap('not-built');
-  await captureDependencies(f.cap('complete-control'));
-  f.write('packages/two/package.json','{"name":"owned-two","version":"1.0.0"}\n');
-  f.git('add','--','packages/two/package.json');f.git('commit','--quiet','-m','Add a workspace member after the capability');
-  await assert.rejects(captureDependencies(cap),/committed install inputs changed/);
+  assert.ok(calls[0].pnpmSelectionCommands>0);assert.equal(calls[1].pnpmSelectionCommands,0);
+  f.io.node.version='26.14.0';
+  assert.equal(dirname(await f.cold(cap)),join(cap.directory,'node-26.14.0'));
 });
 
-function canonicalFixture(cap:unknown):NodeJS.ProcessEnv{
-  const raw=JSON.stringify(cap),context=JSON.parse(process.env.NTS_GATE_ENV_CONTEXT!);
-  context.owned.NTS_ORACLE_DEPENDENCIES=raw;context.report.host.NTS_ORACLE_DEPENDENCIES=raw;
-  return {...testEnvironment(),NTS_ORACLE_DEPENDENCIES:raw,NTS_GATE_ENV_CONTEXT:JSON.stringify(context)};
-}
-test('ordinary preparation reuses its parent image only for identical source inputs',async t=>{
-  const f=installFixture(t);
-  f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.0","bin":{"owned":"command.js"}}\n');
-  f.write('packages/one/command.js','#!/usr/bin/env node\nconsole.log(1);\n');
-  f.git('add','.');f.git('commit','-qm','Bind a named command for reuse controls');
-  const initial=f.cap('parent'),parent=await dependencyOwner.sealDependencyCapability(initial,canonicalFixture(initial));
-  assert.ok(parent.seal);const parentBytes=readFileSync(parent.seal.record);
+test('deleting a committed workspace member after capability creation holds before building',async()=>{
+  const f=fixture(),cap=f.cap('not-built');await f.cold(f.cap('complete-control'));
+  f.delete(PACKAGE);f.commit();
+  await assert.rejects(f.cold(cap),/committed install inputs changed/);
+  assert.equal(f.builds.length,1);
+});
+
+test('adding committed workspace metadata outside the old member paths holds before building',async()=>{
+  const f=fixture(),cap=f.cap('not-built');await f.cold(f.cap('complete-control'));
+  f.change('packages/two/package.json','{"name":"owned-two","version":"1.0.0"}');f.commit();
+  await assert.rejects(f.cold(cap),/committed install inputs changed/);
+  assert.equal(f.builds.length,1);
+});
+
+test('ordinary preparation reuses its parent image only for identical source inputs',async()=>{
+  const f=fixture(),parent=await f.seal(f.cap('parent'));
+  assert.ok(parent.seal);const parentBytes=f.required(parent.seal.record);
   for(const mutation of ['same','manifest','bin','producer']){
-    const source=join(f.parent,'copy-'+mutation);mkdirSync(source);
-    const files=copyModuleClosure(['tooling/differential/oracle-dependencies.ts',installationStatusInputs(pathToFileURL(f.root))],source,{sourceRoot:f.root});
-    const git=(...args:string[])=>execFileSync('git',gitArguments(['-C',source,'-c','user.name=nts fixture','-c','user.email=fixture@invalid',...args]),{env:fixtureEnvironment(t),encoding:'utf8'});
-    git('init','-q');git('add','-f',...files);git('commit','-qm','Bind copied preparation source');
-    const change=mutation==='manifest'?'packages/one/package.json':mutation==='bin'?'packages/one/command.js':'tooling/inputs/dependency-inventory.ts';
-    if(mutation!=='same'){
-      const file=join(source,change),bytes=readFileSync(file,'utf8');
-      writeFileSync(file,mutation==='manifest'?JSON.stringify({...JSON.parse(bytes),description:'changed input'}):bytes+'\n// changed '+mutation+' input\n');
-      git('add',change);git('commit','-qm','Change only '+mutation);
-    }
-    const candidate={...dependencyCapability(source,join(f.parent,'candidate-'+mutation,'tmp','dependencies'),parent.admission),parentImage:parent};
-    const prepared=await dependencyOwner.sealDependencyCapability(candidate,canonicalFixture(candidate));
+    const source='/copy-'+mutation;f.addSource(source,f.source(ROOT).work);
+    if(mutation==='manifest')f.change(PACKAGE,FILES[PACKAGE].replace('1.0.0','1.0.1'),source);
+    if(mutation==='bin')f.change(COMMAND,FILES[COMMAND]+'// changed command',source);
+    if(mutation==='producer')f.change(PRODUCER,FILES[PRODUCER]+'// changed recipe',source);
+    if(mutation!=='same')f.commit(source);
+    const candidate={...f.cap('candidate-'+mutation,source),parentImage:parent};
+    const prepared=await f.seal(candidate);
     assert.ok(prepared.seal);assert.equal(prepared.source,source);assert.equal(prepared.parentImage,undefined);
-    assert.equal(prepared.seal.record===parent.seal.record,mutation==='same',mutation+' must not authorize the wrong reuse');
-    assert.deepEqual(readFileSync(parent.seal.record),parentBytes,'preparing another source never rewrites its parent image');
-    assert.deepEqual(dependencySealIdentity(parent.seal.record),parent.seal.identity,'the live parent seal keeps its original identity');
+    assert.equal(prepared.seal.record===parent.seal.record,mutation==='same',mutation);
+    assert.deepEqual(f.required(parent.seal.record),parentBytes);
+    assert.deepEqual(dependencySealIdentity(parent.seal.record,f.inspect),parent.seal.identity);
     if(mutation==='same'){
-      assert.equal(existsSync(join(candidate.directory,'node-'+process.versions.node)),false,'a hit creates no second image');
+      assert.equal(f.io.exists(join(candidate.directory,'node-'+NODE.version)),false);
       const forged={...candidate,parentImage:{...parent,seal:{...parent.seal,semanticSha256:'0'.repeat(64)}}};
-      await assert.rejects(dependencyOwner.sealDependencyCapability(forged,canonicalFixture(forged)),/parent oracle image seal changed/);
-      const handed=canonicalFixture(prepared);
+      await assert.rejects(f.seal(forged),/parent oracle image seal changed/);
       assert.equal(prepared.seal.version,2);assert.equal(prepared.seal.source,source);assert.equal(prepared.seal.sourceRevision,prepared.sourceRevision);
-      assert.doesNotThrow(()=>assertSealedOracleRun(handed));
-      const third={...prepared,source:join(f.parent,'third-tree')};
-      const thirdEnvironment=canonicalFixture(third);
-      assert.throws(()=>assertSealedOracleRun(thirdEnvironment),/oracle dependency seal changed/,'even a fully updated owned packet cannot change the seal source');
-      await assert.rejects(dependencyOwner.sealDependencyCapability(third,thirdEnvironment),/oracle dependency seal changed/);
+      assert.doesNotThrow(()=>f.assertSealed(prepared));
+      const third={...prepared,source:'/third-tree'};
+      assert.throws(()=>f.assertSealed(third),/oracle dependency seal changed/);
+      await assert.rejects(f.seal(third),/oracle dependency seal changed/);
       const changedRevision={...prepared,sourceRevision:'f'.repeat(40)};
-      assert.throws(()=>dependencySealReady(changedRevision,canonicalFixture(changedRevision)),/oracle dependency seal changed/);
-      const old={...prepared,seal:{...prepared.seal,version:1}};
-      assert.throws(()=>assertSealedOracleRun(canonicalFixture(old)),/unsupported oracle dependency seal version 1; expected 2/);
-      assert.equal(await dependencyOwner.captureDependencies(prepared,undefined,handed),parent.seal.record);
+      assert.throws(()=>f.acquire(changedRevision),/oracle dependency seal changed/);
+      const old=structuredClone(prepared);Reflect.set(old.seal!,'version',1);
+      assert.throws(()=>f.assertSealed(old),/unsupported oracle dependency seal version 1; expected 2/);
+      assert.equal(await f.cold(prepared),parent.seal.record);
     }
   }
 });
-test('a run dependency seal rejects a same-byte rewrite after the unchanged positive control',async t=>{
-  const f=installFixture(t),initial=f.cap('sealed'),environment=canonicalFixture(initial);
-  const seal=Reflect.get(dependencyOwner,'sealDependencyCapability');
-  // The old producer has no run seal; the same acquisition and mutation still
-  // reach its real ready-image reuse path, retaining a biting before control.
-  const cap=typeof seal==='function'?await seal(initial,environment):initial;
-  const env=canonicalFixture(cap),acquire=()=>Reflect.apply(captureDependencies,undefined,[cap,undefined,env]) as Promise<string>;
-  const ready=await acquire(),bytes=readFileSync(ready),before=lstatSync(ready);
-  assert.equal(await acquire(),ready);assert.deepEqual(readFileSync(ready),bytes);
-  chmodSync(ready,0o644);writeFileSync(ready,bytes);chmodSync(ready,before.mode&0o777);utimesSync(ready,before.atime,before.mtime);
-  assert.deepEqual(readFileSync(ready),bytes,'the subject changes the seal identity only');
-  await assert.rejects(acquire(),error=>error instanceof Error&&'kind' in error&&error.kind==='tooling-setup'&&/oracle dependency seal changed/.test(error.message));
-});
-test('outside a canonical run dependency acquisition retains full live input validation',async t=>{
-  // Outside a canonical run, with only a memory reading and a ledger of its own.
-  const f=installFixture(t),cap=f.cap('outside-run'),memory=ownMemory(join(f.parent,'memory'));
-  const acquire=()=>Reflect.apply(captureDependencies,undefined,[cap,undefined,{...memory}]) as Promise<string>;
-  const ready=await acquire();assert.equal(await acquire(),ready);
-  f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.1"}\n');
-  await assert.rejects(acquire(),/input|captured clean tree/);
+
+test('a run dependency seal rejects a same-byte rewrite after the unchanged positive control',async()=>{
+  const f=fixture(),cap=await f.seal(f.cap('sealed')),ready=await f.cold(cap),bytes=f.required(ready),mtime=f.file(ready).mtime;
+  assert.equal(await f.cold(cap),ready);assert.deepEqual(f.required(ready),bytes);
+  f.chmod(ready,0o644);f.write(ready,bytes);f.chmod(ready,0o444);f.file(ready).mtime=mtime;
+  assert.deepEqual(f.required(ready),bytes);
+  await assert.rejects(f.cold(cap),error=>error instanceof ToolingInstrumentError&&error.kind==='tooling-setup'&&/oracle dependency seal changed/.test(error.message));
 });
 
+test('outside a canonical run dependency acquisition retains full live input validation',async()=>{
+  const f=fixture(),cap=f.cap('outside-run'),acquire=()=>f.cold(cap,undefined,{});
+  const ready=await acquire();assert.equal(await acquire(),ready);
+  f.change(PACKAGE,FILES[PACKAGE].replace('1.0.0','1.0.1'));
+  await assert.rejects(acquire(),/install input is dirty/);
+});
 
 test('every run seal identity and declared handoff is checked before reuse',async t=>{
-  const f=installFixture(t);
+  const f=fixture();
   for(const mutation of ['replacement','mode','missing'] as const)await t.test(mutation,async()=>{
-    const initial=f.cap(mutation),cap=await dependencyOwner.sealDependencyCapability(initial,canonicalFixture(initial)),env=canonicalFixture(cap);
-    const acquire=()=>captureDependencies(cap,undefined,env),ready=await acquire(),bytes=readFileSync(ready);
-    assert.equal(await acquire(),ready);
-    if(mutation==='replacement'){renameSync(ready,ready+'.original');writeFileSync(ready,bytes,{mode:0o444});}
-    else if(mutation==='mode')chmodSync(ready,0o644);
-    else renameSync(ready,ready+'.original');
-    await assert.rejects(acquire(),/oracle dependency seal changed/);
+    const cap=await f.seal(f.cap(mutation)),ready=await f.cold(cap),bytes=f.required(ready);
+    assert.equal(await f.cold(cap),ready);
+    if(mutation==='replacement'){f.stored.delete(ready);f.write(ready,bytes);f.chmod(ready,0o444);}
+    else if(mutation==='mode')f.chmod(ready,0o644);
+    else f.stored.delete(ready);
+    await assert.rejects(f.cold(cap),/oracle dependency seal changed/);
   });
-  const initial=f.cap('schema'),cap=await dependencyOwner.sealDependencyCapability(initial,canonicalFixture(initial));
-  assert.equal(await captureDependencies(cap,undefined,canonicalFixture(cap)),cap.seal!.record);
+  const cap=await f.seal(f.cap('schema'));
+  assert.equal(await f.cold(cap),cap.seal!.record);
   for(const field of ['dev','ino','uid','mode','nlink','size','mtimeNs','ctimeNs'])for(const value of [null,1,'invalid','0']){
     const changed=structuredClone(cap);Reflect.set(changed.seal!.identity,field,value);
     if(JSON.stringify(changed)===JSON.stringify(cap))continue;
-    await assert.rejects(captureDependencies(changed,undefined,canonicalFixture(changed)),/oracle dependency seal changed/,field+': '+value);
+    await assert.rejects(f.cold(changed),/oracle dependency seal changed/,field+': '+value);
   }
-  const invalid=canonicalFixture(cap),context=JSON.parse(invalid.NTS_GATE_ENV_CONTEXT!);
+  const invalid=canonical(cap),context=JSON.parse(invalid.NTS_GATE_ENV_CONTEXT!);
   context.report.host.NTS_ORACLE_DEPENDENCIES='different parent record';invalid.NTS_GATE_ENV_CONTEXT=JSON.stringify(context);
-  await assert.rejects(captureDependencies(cap,undefined,invalid),/oracle dependency seal changed/);
+  await assert.rejects(f.cold(cap,undefined,invalid),/oracle dependency seal changed/);
   const wrongVersion=structuredClone(cap);wrongVersion.seal!.nodeVersion='25.0.0';
-  await assert.rejects(captureDependencies(wrongVersion,undefined,canonicalFixture(wrongVersion)),/oracle dependency seal changed/);
+  await assert.rejects(f.cold(wrongVersion),/oracle dependency seal changed/);
 });

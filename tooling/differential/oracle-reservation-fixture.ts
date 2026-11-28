@@ -17,7 +17,7 @@ import {newTestScratch} from '../gate/test-scratch.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {declareOwnMembers,fixedMembersUnitCommand} from '../gate/test-cgroup-members.ts';
 import {spawnTest} from '../gate/test-wait.ts';
-import {oracleWorkspaceFixture} from './oracle-workspace-fixture.ts';
+import {assertOracleProducerSource,oracleWorkspaceFixture} from './oracle-workspace-fixture.ts';
 import {captureDependencies,type DependencyCapability} from './oracle-dependencies.ts';
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
@@ -34,7 +34,7 @@ if(mode==='--consume'){
   console.log(JSON.stringify({consumed:true,ready}));
 }else if(mode==='--owned-producer'){
   const own=process.argv[3];assert.ok(own);
-  assert.equal(source,resolve(own,'tree'),'producer fixture source must be its acquired staged tree');
+  assertOracleProducerSource(source,own);
   const run=join(own,'run'),home=join(own,'home');mkdirSync(home);
   const memory=gateFixtureMemory(join(own,'memory'),source),low=ownMemory(join(own,'pressure'),{availableKiB:0,totalKiB:2**20}).NTS_HOST_OBSERVATIONS;
   declareOwnMembers(memory,[process.pid]);

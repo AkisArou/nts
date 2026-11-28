@@ -8,9 +8,20 @@ export const ENVIRONMENT_CONTEXT='NTS_GATE_ENV_CONTEXT';
 export type DependencySealIdentity={dev:string;ino:string;uid:string;mode:string;nlink:string;size:string;mtimeNs:string;ctimeNs:string};
 export type DependencyRunSeal={version:2;source:string;sourceRevision:string;nodeVersion:string;record:string;readySha256:string;semanticSha256:string;identity:DependencySealIdentity};
 export const DEPENDENCY_SEAL_FIELDS=['dev','ino','uid','mode','nlink','size','mtimeNs','ctimeNs'] as const;
-export function dependencySealIdentity(file:string):DependencySealIdentity{
-  const info=lstatSync(file,{bigint:true});
-  if(!info.isFile()||info.nlink!==1n||(info.mode&0o222n)!==0n)throw dependencySealError(file);
+export type DependencySealFile={file:boolean}&Record<typeof DEPENDENCY_SEAL_FIELDS[number],bigint>;
+export type DependencySealIO={
+  inspect(file:string):DependencySealFile;
+  now():number;
+  append(file:string,text:string):void;
+};
+export const liveSealIO:DependencySealIO={
+  inspect(file){const info=lstatSync(file,{bigint:true});return {...info,file:info.isFile()};},
+  now:()=>performance.now(),
+  append:appendFileSync,
+};
+export function dependencySealIdentity(file:string,inspect=liveSealIO.inspect):DependencySealIdentity{
+  const info=inspect(file);
+  if(!info.file||info.nlink!==1n||(info.mode&0o222n)!==0n)throw dependencySealError(file);
   return Object.fromEntries(DEPENDENCY_SEAL_FIELDS.map(key=>[key,String(info[key])])) as DependencySealIdentity;
 }
 export function dependencySealError(record:string):Error&{code:string}{
@@ -29,7 +40,7 @@ export function ownsDependencyRun(cap:{seal?:DependencyRunSeal},env:NodeJS.Proce
 }
 /** Image validation is shared by a run seal and its owned preparation candidate.
  * This checks immutable image identity; canonical ownership is its caller's fence. */
-export function dependencyImageReady(cap:{version:number;source:string;sourceRevision:string;directory:string;seal?:DependencyRunSeal},nodeVersion=process.versions.node):string{
+export function dependencyImageReady(cap:{version:number;source:string;sourceRevision:string;directory:string;seal?:DependencyRunSeal},nodeVersion=process.versions.node,inspect=liveSealIO.inspect):string{
   const seal=cap.seal,record=join(cap.directory,'node-'+nodeVersion,'ready.json');
   if(!seal)throw dependencySealError(record);
   if(seal.version!==2){const error=dependencySealError(record);error.message='unsupported oracle dependency seal version '+String(seal.version)+'; expected 2: '+record;throw error;}
@@ -40,31 +51,31 @@ export function dependencyImageReady(cap:{version:number;source:string;sourceRev
      !/^26\.\d+\.\d+$/.test(nodeVersion)||!identity||Object.keys(identity).sort().join(',')!==[...DEPENDENCY_SEAL_FIELDS].sort().join(',')||
      DEPENDENCY_SEAL_FIELDS.some(key=>typeof identity[key]!=='string'||!/^\d+$/.test(identity[key]))||
      !/^[0-9a-f]{64}$/.test(seal.readySha256)||!/^[0-9a-f]{64}$/.test(seal.semanticSha256))throw dependencySealError(record);
-  try{const actual=dependencySealIdentity(record);if(DEPENDENCY_SEAL_FIELDS.some(key=>actual[key]!==identity[key]))throw dependencySealError(record);}
+  try{const actual=dependencySealIdentity(record,inspect);if(DEPENDENCY_SEAL_FIELDS.some(key=>actual[key]!==identity[key]))throw dependencySealError(record);}
   catch{throw dependencySealError(record);}
   return record;
 }
 /** One lstat and compare; no source, package, Git or helper-process work. */
-export function dependencySealReady(cap:{version:number;source:string;sourceRevision:string;directory:string;ownerStep?:string|null;admission?:{kind:string;temporary?:{parent:string}};seal?:DependencyRunSeal},env:NodeJS.ProcessEnv=process.env,nodeVersion=process.versions.node):string|null{
+export function dependencySealReady(cap:{version:number;source:string;sourceRevision:string;directory:string;ownerStep?:string|null;admission?:{kind:string;temporary?:{parent:string}};seal?:DependencyRunSeal},env:NodeJS.ProcessEnv=process.env,nodeVersion=process.versions.node,io=liveSealIO):string|null{
   if(!ownsDependencyRun(cap,env))return null;
-  const began=performance.now(),record=dependencyImageReady(cap,nodeVersion);
+  const began=io.now(),record=dependencyImageReady(cap,nodeVersion,io.inspect);
   // Telemetry never changes product authority and never fsyncs a hit.
   try{
     const root=cap.admission?.kind==='gate'?cap.admission.temporary?.parent:cap.directory;
-    if(root)appendFileSync(join(root,'oracle-dependency-calls.jsonl'),JSON.stringify({version:1,step:cap.ownerStep??null,nodeVersion,directory:dirname(record),mode:'hit',sealed:true,helperProcess:false,wallMs:performance.now()-began,pnpmSelectionCommands:0})+'\n');
+    if(root)io.append(join(root,'oracle-dependency-calls.jsonl'),JSON.stringify({version:1,step:cap.ownerStep??null,nodeVersion,directory:dirname(record),mode:'hit',sealed:true,helperProcess:false,wallMs:io.now()-began,pnpmSelectionCommands:0})+'\n');
   }catch{}
   return record;
 }
 
 /** A supplied run must already own the complete pinned oracle services. */
-export function assertSealedOracleRun(env:NodeJS.ProcessEnv):void{
+export function assertSealedOracleRun(env:NodeJS.ProcessEnv,platform=process.platform,nodeVersion=process.versions.node,io=liveSealIO):void{
   const raw=env.NTS_ORACLE_DEPENDENCIES;
   let cap:Parameters<typeof dependencySealReady>[0]|undefined,context:{resolutionOwner?:unknown}|null=null;
   try{
     cap=raw?JSON.parse(raw) as Parameters<typeof dependencySealReady>[0]:undefined;
     context=JSON.parse(env[ENVIRONMENT_CONTEXT]??'null') as {resolutionOwner?:unknown}|null;
   }catch{/* named setup refusal below */}
-  if(!cap?.seal||process.platform==='linux'&&!context?.resolutionOwner)
+  if(!cap?.seal||platform==='linux'&&!context?.resolutionOwner)
     throw Error('supplied gate environment is not sealed for oracle runs; seal it with sealOracleRun');
-  ownsDependencyRun(cap,env,true);dependencySealReady(cap,env);
+  ownsDependencyRun(cap,env,true);dependencySealReady(cap,env,nodeVersion,io);
 }
