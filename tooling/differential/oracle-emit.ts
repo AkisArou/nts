@@ -13,6 +13,7 @@ import {createRequire,isBuiltin} from 'node:module';
 import {appendFileSync,chmodSync,openSync,closeSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 import {dependencySealReady,dependencySealError,ownsDependencyRun,checkerImportIdentity,OracleFilesystem,OraclePathPrefixes,readHostObservation,validateHostObservations,OracleResolutionDomain,capturedPackageMetadata,ORACLE_NODE_RESOLUTION_RECIPE,capturedModuleIdentity,writeOracleSnapshotIndex,readOracleSnapshotIndex,type OracleSnapshotReference,type CheckerImportRelation,type CapturedModulePath,type CapturedAlias,type HostObservation,type ObservationKind} from './oracle-filesystem.ts';
 
 import {startNodeResolutionSession,queryNodeResolutions,nodeResolutionOptions,type NodeResolutionSession,type NodeResolutionQuery} from './oracle-resolution.ts';
@@ -294,8 +295,8 @@ export function emitOptions(output:string,options:EmitOptions):EmitOptions{
 }
 type DeferredImport={file:string;specifier:string;target:string;diagnostic:Diagnostic;relationSha256:string};
 type PlacementOverlay={path:string;originalSha256:string;bytes:string;changedKeys:string[]};
-export function assertCompilerConfigOwnership(beforeFiles:readonly string[],project:string,placement:readonly Pick<PlacementOverlay,'path'>[],physical:(path:string)=>string):void{
-  const overlaid=new Set([physical(project),...placement.map(item=>item.path)]);
+function assertCompilerConfigOwnership(beforeFiles:readonly string[],project:string,placement:readonly Pick<PlacementOverlay,'path'>[],physical:(path:string)=>string):void{
+  const overlaid=new Set([physical(project),...placement.map(item=>physical(item.path))]);
   const input=beforeFiles.find(file=>overlaid.has(physical(file)));
   if(input)throw Error('oracle checking overlay config is a program input: '+input);
 }
@@ -306,7 +307,7 @@ interface ProgramAcceptance {
   project:string;
   entry:string;
   output:string;
-  filesystem:Pick<OracleFilesystem,'merge'|'captured'|'realpath'>;
+  filesystem:Pick<OracleFilesystem,'merge'|'captured'|'realpath'|'readFile'>;
   toolchainInputs:ReadonlyMap<string,string>;
   recordResult(record:ProgramEmission):void;
 }
@@ -337,6 +338,7 @@ export function acceptOracleProgram(result:CompilerResult,{requestSha256,project
     if(result.status===2&&record.diagnostics)throw new TypeScriptDiagnosticError(2,record.diagnostics);
     throw Error('oracle public emit was not measured: '+result.status+'; '+record.diagnostics);
   }
+  assertCompilerConfigOwnership(inventory,project,record.placementOverlays,filesystem.realpath);
   type Edge={file:string;imports:{text:string;pos:number;end:number;runtime?:boolean;resolved:{resolvedFileName:string}|null}[]};
   const proof=record.proof as {emitDiagnostics?:Diagnostic[];beforeEdges:Edge[];afterEdges:Edge[];beforeDiagnostics:Record<string,Diagnostic[]>;afterDiagnostics:Record<string,Diagnostic[]>&{semantic:Diagnostic[]}};
   if(!Array.isArray(record.checkerImports)||!Array.isArray(proof?.beforeEdges)||JSON.stringify(proof.beforeEdges)!==JSON.stringify(proof.afterEdges))throw Error('oracle checker import relation has no checking graph');
@@ -363,12 +365,24 @@ export function acceptOracleProgram(result:CompilerResult,{requestSha256,project
     const executable=/\.[cm]?jsx?$/.test(file),fact=item.sourceFileName?sources.get(item.sourceFileName):undefined;
     if(executable&&(!fact||fact.declaration||fact.external||fact.defaultLibrary))throw Error('oracle emitted executable has no captured source owner: '+file+'; source: '+item.sourceFileName);
     if(item.sourceFileName&&!fact)throw Error('oracle emitted output names a source outside its program: '+item.sourceFileName);
+    if(fact?.path.endsWith('.json')&&file.endsWith('.json')){
+      const source=filesystem.readFile(fact.path);
+      if(source===null)throw Error('oracle emitted JSON has no original bytes: '+fact.path);
+      const original=jsonModuleValue(source);
+      // The compiler may format JSON differently. A data module with an
+      // ordinary JSON input must still have the original runtime value.
+      if(original&&!isDeepStrictEqual(original,jsonModuleValue(item.text)))
+        throw Error('oracle emitted JSON differs from captured original: '+fact.path);
+    }
     if(fact&&!fact.declaration&&!fact.external&&!fact.defaultLibrary&&(executable||file.endsWith('.json'))){
       const previous=owners.get(fact.path);if(previous&&previous!==file)throw Error('oracle source has ambiguous executable outputs: '+fact.path);
       owners.set(fact.path,file);
     }
   }
   return record;
+}
+function jsonModuleValue(text:string):{value:unknown}|undefined{
+  try{return {value:JSON.parse(text.replace(/^\uFEFF/,''))};}catch{return undefined;}
 }
 type SourceEdge={file:string;imports:{text:string;pos:number;end:number;runtime?:boolean;resolved:{resolvedFileName:string}|null}[]};
 type TranspileImport=Omit<DeferredImport,'diagnostic'>;

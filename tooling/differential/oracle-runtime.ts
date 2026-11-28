@@ -1,4 +1,4 @@
-// Small shared child runtime: checked metadata reads and run seals only.
+// Shared child runtime: checked metadata, run seals and Node module hooks.
 import {createHash,hash as cryptoHash} from 'node:crypto';
 import {openSync,closeSync,readSync,fstatSync,lstatSync,statSync,readFileSync,constants} from 'node:fs';
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';

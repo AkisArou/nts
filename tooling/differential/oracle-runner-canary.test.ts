@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {dirname,join,resolve} from 'node:path';
+import {dirname,join,relative,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {test,type TestContext} from 'node:test';
@@ -14,9 +14,9 @@ import {observePinnedPrograms} from './oracle-program-observations.ts';
 import programObservations from './oracle-program-observations.json' with {type:'json'};
 
 import * as oracleOwner from "./oracle-emit.ts";
-import {OracleWorker,oracleLoaderReady,oracleRuntimeFile,type OraclePrepared,type OracleRuntimeDescriptor} from './oracle-emit.ts';
+import {OracleWorker,oracleLoaderReady,oracleRuntimeFile,type OraclePrepared,type OracleRuntimeDescriptor,type OracleRuntimeRoute,type ProgramEmission} from './oracle-emit.ts';
 import {bare,boundedCompiler,changedSnapshot,diagnostics,execute,oracleExecution,ordinaryProject,prepare,prepareOracle,toolchain,workspace} from './oracle-emit-fixture.ts';
-import {ORACLE_LOADER,oracleIdentity,REPOSITORY} from './oracle-services.ts';
+import {ORACLE_LOADER,oracleIdentity,REPOSITORY,verifyToolchain} from './oracle-services.ts';
 import {ORACLE_EXECUTION_FILES,type HostObservation} from './oracle-runtime.ts';
 import {removeOracleSnapshot} from './oracle-snapshot.ts';
 import {OUTCOME_ORACLE_PRELOADS,outcomeSourceAssets} from '../conformance/outcomes-project.ts';
@@ -356,6 +356,91 @@ async function checkDynamicImportErrors(t:TestContext){
   }
 }
 
+async function assertProducerOverlayRefusal(root:string,outputRoots:string[]=[]){
+  const worker=new OracleWorker(join(root,'worker'),toolchain);
+  const overlayError=/checking overlay config is a program input/;
+  let reply:ProgramEmission|undefined;
+  try{
+    await assert.rejects(worker.prepareBatch([{
+      entry:join(root,'src/main.mts'),directory:join(root,'scratch'),outputRoots,
+    }],async(...args)=>{
+      const result=await boundedCompiler(...args);
+      reply=JSON.parse(result.stdout) as ProgramEmission;
+      return result;
+    }),overlayError);
+    assert.match(reply?.instrument??'',overlayError,'the compiler producer itself must hold an overlaid module');
+    assert.deepEqual(reply?.outputs,[]);
+  }finally{worker.close();}
+}
+
+async function checkCheckingOverlay(t:TestContext){
+  for(const self of [false,true]){
+    const target=self?'tsconfig.json':'data.json';
+    const root=workspace(t,{'src/main.mts':`import config from '../${target}' with {type:'json'};console.log(config.compilerOptions.noEmit);\n`},
+      {noEmit:false,resolveJsonModule:true,module:'nodenext',moduleResolution:'nodenext'});
+    cpSync(join(root,'tsconfig.json'),join(root,'data.json'));
+    const reference=join(root,'reference'),compiler=verifyToolchain(toolchain).compiler;
+    const args=['--project',join(root,'tsconfig.json'),'--noEmit','false','--emitDeclarationOnly','false','--rewriteRelativeImportExtensions','true','--outDir',reference,'--rootDir',root,'--pretty','false'];
+    const emitted=spawnSync(compiler,args,{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'});assert.equal(emitted.status,0,emitted.stdout+emitted.stderr);
+    const stock=spawnSync(process.execPath,[join(reference,'src/main.mjs')],{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'});
+    t.diagnostic(JSON.stringify({kind:'stock-config-json',self,compiler,args,emit:{status:emitted.status,stdout:emitted.stdout,stderr:emitted.stderr},run:{status:stock.status,stdout:stock.stdout,stderr:stock.stderr}}));
+    assert.equal(stock.status,0,String(stock.stderr));assert.equal(stock.stdout,'false\n');
+    if(!self){
+      const prepared=(await prepare(root,'src/main.mts',{outputRoots:[reference]})),run=execute(root,prepared,'src/main.mts');
+      assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,stock.stdout);assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
+    }else await assertProducerOverlayRefusal(root,[reference]);
+  }
+}
+
+async function checkPlacementOverlay(t:TestContext){
+  for(const self of [false,true]){
+    const root=workspace(t,{'src/main.mts':`import data from '../dependency/${self?'tsconfig.json':'data.json'}' with {type:'json'};console.log(data.compilerOptions.outDir);\n`,
+      'dependency/value.ts':'export const value=19;\n'}, {resolveJsonModule:true,module:'nodenext',moduleResolution:'nodenext'});
+    const owner=join(root,'dependency/tsconfig.json');
+    writeFileSync(owner,JSON.stringify({extends:join(REPOSITORY,'tsconfig.fixtures.json'),compilerOptions:{composite:true,declaration:true,emitDeclarationOnly:true,noEmit:false,outDir:'./not-built',types:[]},files:['value.ts'],include:[]})+'\n');
+    cpSync(owner,join(root,'dependency/data.json'));
+    const file=join(root,'tsconfig.json'),config=JSON.parse(readFileSync(file,'utf8'));
+    writeFileSync(file,JSON.stringify({...config,references:[{path:'./dependency'}]})+'\n');
+    if(self){await assertProducerOverlayRefusal(root);continue;}
+    const prepared=(await prepare(root,'src/main.mts')),run=execute(root,prepared,'src/main.mts');
+    assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'./not-built\n');
+    assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
+  }
+}
+
+async function checkCompilerOwners(t:TestContext){
+  for(const kind of ['package','two-owner'] as const){
+    const specifier=kind==='two-owner'?'../dependency/value.ts':'mapped/value.ts';
+    const body=kind==='two-owner'
+      ?'const seen:number[]=[];class Base {} Object.defineProperty(Base.prototype,"item",{set(value:number){seen.push(value);}});class Derived extends Base{item=7;}new Derived();export const value=seen.length===1?19:23;\n'
+      :'export const value=19;\n';
+    const root=workspace(t,{
+      'src/main.ts':`import {value} from ${JSON.stringify(specifier)};console.log(value);\n`,
+      'dependency/value.ts':body,
+      'dependency/package.json':JSON.stringify({name:'mapped',type:'module',exports:{'./value.ts':'./value.ts'}}),
+    },{paths:{'mapped/*':['./dependency/*']}});
+    const dependency=join(root,'dependency'),owner=join(dependency,'tsconfig.json');
+    writeFileSync(owner,JSON.stringify({extends:join(REPOSITORY,'tsconfig.fixtures.json'),compilerOptions:{
+      rootDir:dependency,types:[],...(kind==='two-owner'?{target:'es2021'}:{})},files:['value.ts'],include:[]})+'\n');
+    mkdirSync(join(root,'node_modules'));symlinkSync('../dependency',join(root,'node_modules/mapped'));
+    const prepared=(await prepare(root)),run=execute(root,prepared);
+    assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');
+    assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
+    if(kind==='package'){
+      const record=JSON.parse(readFileSync(join(dirname(prepared.manifest),'program/program-result.json'),'utf8')) as ProgramEmission;
+      assert.ok(record.deferredImports.some(imported=>imported.specifier===specifier&&imported.target===join(dependency,'value.ts')&&imported.diagnostic.code===2877));
+    }
+    const manifest=JSON.parse(readFileSync(prepared.manifest,'utf8'));
+    const group=manifest.groups.find((group:oracleOwner.EmitGroup)=>group.project===owner);
+    assert.ok(group,'the package target keeps its own nearest project');
+    assert.ok(group.emitted[join(dependency,'value.ts')],'the exact checker target has a producer-owned executable');
+    const sourceIndex=JSON.parse(readFileSync(join(dirname(prepared.manifest),'source-index.json'),'utf8'));
+    const parent=sourceIndex.files.find((file:OracleRuntimeRoute)=>file.source===join(root,'src/main.ts'));
+    const child=sourceIndex.files.find((file:OracleRuntimeRoute)=>file.source===join(dependency,'value.ts'));
+    assert.equal(relative(dirname(parent.execution),child.execution),'../dependency/value.js','owner output positions preserve the source relation');
+  }
+}
+
 test('the owned oracle runner prepares, accounts for and hands off a real dependency image',async t=>{
   {
     const own=testScratch(t,'producer-direct-entry-refusal'),gate=fileInput(new URL('../gate/all.sh',import.meta.url)),before=readFileSync(gate);
@@ -397,9 +482,13 @@ test('the owned oracle runner prepares, accounts for and hands off a real depend
   await checkCommonJsSyntax(t);
   await checkApplicationEvents(t);
   await checkDynamicImportErrors(t);
+  await checkPlacementOverlay(t);
+  await checkCheckingOverlay(t);
+  await checkCompilerOwners(t);
   const current=observePinnedPrograms(),regenerate=' Regenerate with oracle-program-observations.ts --record.';
   assert.equal(current.version,programObservations.version,'oracle Program observation schema changed.'+regenerate);
   assert.equal(current.typescript,programObservations.typescript,'oracle Program TypeScript pin changed.'+regenerate);
+  assert.equal(current.inputsSha256,programObservations.inputsSha256,'oracle Program observation inputs changed.'+regenerate);
   assert.deepEqual(current.defaults,programObservations.defaults,'oracle Program option defaults changed.'+regenerate);
   assert.deepEqual(Object.keys(current.samples),Object.keys(programObservations.samples),'oracle Program sample population changed.'+regenerate);
   for(const [name,observation] of Object.entries(programObservations.samples))

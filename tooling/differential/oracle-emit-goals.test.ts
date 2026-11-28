@@ -10,7 +10,7 @@ import {diagnostics,hookObservations,observed,programAcceptanceObservations} fro
 import {oracleBootstrapURL,oracleModuleHooks,validateRuntimeObservations,type NodeResolutionSession} from './oracle-runtime.ts';
 import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
 import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
-import pinnedPrograms from './oracle-program-observations.json' with {type:'json'};
+import pinnedPrograms from './oracle-program-observations-fixture.ts';
 
 test("a missing project exit cannot become completed diagnostic attribution in either order",async()=>{
   for(const missingFirst of [false,true]){

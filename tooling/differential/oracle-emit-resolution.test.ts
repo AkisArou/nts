@@ -14,7 +14,7 @@ import {executionObservations,hookObservations,ownerEmissionObservations} from '
 import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
 import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
 import childEventGrammar from './oracle-child-events.json' with {type:'json'};
-import programObservations from './oracle-program-observations.json' with {type:'json'};
+import programObservations from './oracle-program-observations-fixture.ts';
 import toolchainPin from './oracle-toolchain.json' with {type:'json'};
 
 test('a module declaration that appears after preparation invalidates resolution',async()=>{

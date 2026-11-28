@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {dirname,join} from 'node:path';
+import {dirname,join,relative} from 'node:path';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
+import {runInNewContext} from 'node:vm';
 import {
-  assertCompilerConfigOwnership,ORACLE_EMIT_OPTIONS,OracleWorker,ownerRunScope,
-  type OracleManifest,type OraclePrepared,type ProgramEmission,
+  ORACLE_EMIT_OPTIONS,OracleWorker,ownerRunScope,
+  type OracleManifest,type OraclePrepared,type OracleRuntimeRoute,type ProgramEmission,
 } from './oracle-emit.ts';
 import {checkerImportIdentity} from './oracle-filesystem.ts';
 import {
@@ -105,14 +106,19 @@ test('package TypeScript imports require an exact owner-emitted resolution',asyn
     const specifier=kind==='relative'||kind==='two-owner'?'../dependency/value.ts':'mapped/value.ts';
     const code='import {value} from '+JSON.stringify(specifier)+';console.log(value);';
     const anchor='dependency/anchor.ts',body='export const value=19;';
-    const distinct=kind!=='root-owner',unchecked=kind==='unchecked';
+    const distinct=kind!=='root-owner',unchecked=kind==='unchecked',twoOwners=kind==='two-owner';
+    const fields='const seen=[];class Base {} Object.defineProperty(Base.prototype,"item",{set(value){seen.push(value);}});';
+    const result='new Derived();const value=seen.length===1?19:23;';
+    const definition=fields+'class Derived extends Base{item=7;}'+result;
+    const assignment=fields+'class Derived extends Base{constructor(){super();this.item=7;}}'+result;
+    const rootOutput=twoOwners?definition:body,dependencyOutput=twoOwners?assignment:body;
     const project={roots:[main],inputs:[main,value],imports:{[main]:[{text:specifier,target:value}]},outputs:[
-      {file:mainJS,source:main,text:code},...(distinct?[]:[{file:valueJS,source:value,text:body}]),
+      {file:mainJS,source:main,text:code},...(!distinct||twoOwners?[{file:valueJS,source:value,text:rootOutput}]:[]),
     ]};
-    const f=programWorkerFixture({[main]:code,[value]:body,[anchor]:'export {};'},{
+    const f=programWorkerFixture({[main]:code,[value]:rootOutput,[anchor]:'export {};'},{
       'tsconfig.json':project,
-      ...(distinct?{[config]:{roots:unchecked?[anchor]:[value],options:{useDefineForClassFields:kind!=='two-owner'},
-        outputs:unchecked?[{file:'dependency/anchor.js',source:anchor,text:'export {};'}]:[{file:valueJS,source:value,text:body}]}}:{}),
+      ...(distinct?{[config]:{roots:unchecked?[anchor]:[value],
+        outputs:unchecked?[{file:'dependency/anchor.js',source:anchor,text:'export {};'}]:[{file:valueJS,source:value,text:dependencyOutput}]}}:{}),
     });
     try{
       const prepare=()=>f.worker.prepareBatch([f.request()],deferredOwnerReply(f));
@@ -122,8 +128,23 @@ test('package TypeScript imports require an exact owner-emitted resolution',asyn
         const [prepared]=await prepare(),manifest=f.json(prepared.manifest) as OracleManifest;
         const owner=manifest.groups.find(group=>group.emitted[f.path(value)]);assert.ok(owner);
         assert.equal(owner.project,f.path(distinct?config:'tsconfig.json'));
-        assert.equal(f.data.read(f.published(prepared,value)).toString(),body);
-        if(kind==='two-owner')assert.equal(owner.options.useDefineForClassFields,false);
+        const output=f.data.read(f.published(prepared,value)).toString();
+        assert.equal(output,dependencyOutput);
+        if(twoOwners){
+          assert.equal(runInNewContext(rootOutput+'\nvalue;'),23,'the competing root emit uses define semantics');
+          assert.equal(runInNewContext(output+'\nvalue;'),19,'the published owner emit invokes the setter');
+        }
+        if(kind==='root-owner'){
+          assert.equal(f.data.exists(f.path(config)),false);
+          assert.equal(owner.files.includes(f.path(value)),false);
+          assert.ok(owner.sourceInventory.some(fact=>fact.path===f.path(value)));
+          assert.equal(manifest.groups.length,1);
+        }
+        if(kind==='package'||twoOwners){
+          const index=f.json(join(dirname(prepared.manifest),'source-index.json')) as {files:OracleRuntimeRoute[]};
+          const routes=new Map(index.files.map(route=>[route.source,route]));
+          assert.equal(relative(dirname(routes.get(f.path(main))!.execution),routes.get(f.path(value))!.execution),'../dependency/value.js');
+        }
         if(specifier.startsWith('mapped/'))assert.equal(manifest.imports[0]?.target,f.path(value));
         assert.deepEqual(f.finish(prepared),{ready:true});
       }
@@ -131,14 +152,49 @@ test('package TypeScript imports require an exact owner-emitted resolution',asyn
   });
 });
 
+function configModuleFixture(overlayFile:string,target:string,original:string){
+  const entry='src/main.mts',specifier='../'+target;
+  const body="import data from "+JSON.stringify(specifier)+" with {type:'json'};console.log(data.compilerOptions);";
+  const f=programWorkerFixture({[entry]:body,[overlayFile]:original,[target]:original},{
+    'tsconfig.json':{roots:[entry],inputs:[entry,target],probes:overlayFile===target?[]:[overlayFile],
+      imports:{[entry]:[{text:specifier,target}]},
+      outputs:[{file:'src/main.mjs',source:entry,text:body},{file:target,source:target,text:original}]},
+  });
+  const prepare=async(directory:string,mutate:(reply:ProgramEmission)=>void)=>{
+    const [prepared]=await f.worker.prepareBatch([f.request(entry,directory)],async(...args)=>{
+      const run=await f.run(...args),reply=JSON.parse(run.stdout) as ProgramEmission;
+      mutate(reply);
+      return {...run,stdout:JSON.stringify(reply)};
+    });
+    return prepared;
+  };
+  const configOutput=(reply:ProgramEmission)=>{
+    const output=reply.outputs.find(output=>output.sourceFileName===f.path(target));
+    assert.ok(output,'the reply has the imported JSON output');return output;
+  };
+  return {...f,prepare,configOutput,overlayPath:f.path(overlayFile),originalSha256:hash(original)};
+}
+
 test('referenced placement configs cannot become changed JSON program inputs',async t=>{
-  for(const self of [false,true])await t.test(self?'referenced-config':'sibling-json',()=>{
-    const owner='/project/dependency/tsconfig.json',sibling='/project/dependency/data.json',project='/project/tsconfig.json';
-    const original='{"compilerOptions":{"outDir":"./not-built"}}';
-    const files=new Map([[owner,original],[sibling,original]]);
-    const check=()=>assertCompilerConfigOwnership(['/project/src/main.mts',self?owner:sibling],project,[{path:owner}],path=>path);
-    if(self)assert.throws(check,/overlay config is a program input/);
-    else {assert.doesNotThrow(check);assert.equal(JSON.parse(files.get(sibling)!).compilerOptions.outDir,'./not-built');}
+  for(const self of [false,true])await t.test(self?'referenced-config':'sibling-json',async()=>{
+    const target=self?config:'dependency/data.json',original='{"compilerOptions":{"outDir":"./not-built"}}';
+    const projected='{"compilerOptions":{"outDir":"/owned/mirror"}}';
+    const f=configModuleFixture(config,target,original);
+    const place=(reply:ProgramEmission)=>{reply.placementOverlays.push({
+      path:f.overlayPath,originalSha256:f.originalSha256,bytes:projected,changedKeys:['outDir'],
+    });};
+    try{
+      if(self){
+        await assert.rejects(f.prepare('/subject',place),/overlay config is a program input: .*dependency\/tsconfig.json/);
+      }else{
+        const prepared=await f.prepare('/control',place);
+        assert.equal(JSON.parse(f.data.read(f.published(prepared,target)).toString()).compilerOptions.outDir,'./not-built');
+        assert.deepEqual(f.finish(prepared),{ready:true});
+        await assert.rejects(f.prepare('/subject',reply=>{place(reply);f.configOutput(reply).text=projected;}),
+          /emitted JSON differs from captured original: .*dependency\/data.json/);
+      }
+      assert.ok(!f.data.entries('/subject').some(file=>file.endsWith('/manifest.json')));
+    }finally{f.worker.close();}
   });
 });
 
@@ -370,22 +426,25 @@ test('the complete declared input join includes nonemitted declaration files',()
 });
 
 test('checking intent never becomes the bytes of an imported config JSON module',async()=>{
-  const path='/project/tsconfig.json',sibling='/project/data.json',code='{"compilerOptions":{"noEmit":false}}';
+  const project='tsconfig.json',original='{"compilerOptions":{"noEmit":false}}';
+  const projected='{"compilerOptions":{"noEmit":true}}';
   for(const self of [false,true]){
-    const target=self?'tsconfig.json':'data.json',entry='src/main.mts';
-    const body="import config from '../"+target+"' with {type:'json'};console.log(config.compilerOptions.noEmit);";
-    const f=programWorkerFixture({[entry]:body,'tsconfig.json':code,'data.json':code},{
-      'tsconfig.json':{roots:[entry],inputs:[entry,target],imports:{[entry]:[{text:'../'+target,target}]},
-        outputs:[{file:'src/main.mjs',source:entry,text:body},{file:target,source:target,text:code}]},
-    });
+    const target=self?project:'data.json',f=configModuleFixture(project,target,original);
+    const overlay=(reply:ProgramEmission)=>{reply.overlay={
+      path:f.overlayPath,originalSha256:f.originalSha256,bytes:projected,changedKey:'compilerOptions.noEmit',
+    };};
     try{
-      const check=()=>assertCompilerConfigOwnership([f.path(entry),f.path(target)],path,[],value=>value);
-      assert.equal(JSON.parse(f.data.read(sibling).toString()).compilerOptions.noEmit,false);
-      if(self){assert.throws(check,/checking overlay config is a program input/);continue;}
-      assert.doesNotThrow(check);
-      const prepared=await f.worker.prepare(f.request(entry)),data=f.data.read(f.published(prepared,target)).toString();
-      assert.equal(data,code);assert.equal(JSON.parse(data).compilerOptions.noEmit,false);
-      assert.deepEqual(f.finish(prepared),{ready:true});
+      if(self){
+        await assert.rejects(f.prepare('/subject',overlay),/checking overlay config is a program input: .*tsconfig.json/);
+      }else{
+        const prepared=await f.prepare('/control',overlay),data=f.data.read(f.published(prepared,target)).toString();
+        assert.equal(data,original);
+        assert.equal(JSON.parse(data).compilerOptions.noEmit,false);
+        assert.deepEqual(f.finish(prepared),{ready:true});
+        await assert.rejects(f.prepare('/subject',reply=>{overlay(reply);f.configOutput(reply).text=projected;}),
+          /emitted JSON differs from captured original: .*data.json/);
+      }
+      assert.ok(!f.data.entries('/subject').some(file=>file.endsWith('/manifest.json')));
     }finally{f.worker.close();}
   }
 });

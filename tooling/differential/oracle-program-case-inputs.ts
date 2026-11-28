@@ -1,9 +1,37 @@
+import {createHash} from 'node:crypto';
+import toolchainPin from './oracle-toolchain.json' with {type:'json'};
+
+const source=`import data from './data.json' with {type:'json'};
+export const value=data.value;await Promise.resolve();void import('./other.js');
+class Base { declare item:number; }
+Object.defineProperty(Base.prototype,'item',{configurable:true,set(value:number){console.log(value);}});
+class Derived extends Base { item=7; } export const field=new Derived();
+`;
+export const ORACLE_DEFAULT_PROGRAM={
+  entry:'main.ts',
+  files:{'main.ts':source,'data.json':'{"value":19}','other.ts':'export const value=23;'},
+  roots:['main.ts','other.ts'],
+  targets:[null,'ES5',...Array.from({length:12},(_,index)=>'ES'+(2015+index)),'ESNext'],
+  options:{strict:true,noEmit:true,types:[]},
+};
+export const ORACLE_SAMPLE_OPTIONS={strict:true,target:'ES2026',types:[],rootDir:'.',rewriteRelativeImportExtensions:true};
+
 export type OracleProgramSample={
   files:Record<string,string>;
   roots:string[];
   options:Record<string,unknown>;
   expectedDiagnostic?:number;
 };
+
+/** Bind the answers to the fixture inputs and every platform's pinned SDK bytes. */
+export function oracleProgramInputsSha256():string{
+  const platforms=Object.entries(toolchainPin.platforms).sort(([a],[b])=>a.localeCompare(b,'en'))
+    .map(([name,{version,packageSha256,nativeSha256,nativePackageSha256}])=>
+      [name,version,packageSha256,nativeSha256,nativePackageSha256]);
+  return createHash('sha256').update(JSON.stringify({
+    defaults:ORACLE_DEFAULT_PROGRAM,sampleOptions:ORACLE_SAMPLE_OPTIONS,samples:ORACLE_PROGRAM_SAMPLES,platforms,
+  })).digest('hex');
+}
 
 const imports=(extension:string,value:number,type:'module'|'commonjs'):OracleProgramSample=>{
   const entry='src/main.'+extension,provider='src/value.'+extension;

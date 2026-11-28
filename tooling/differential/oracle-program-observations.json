@@ -1,6 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "typescript": "7.1.0-beta",
+  "inputsSha256": "bf2187d5fea48a49b7076dc367af4a93c0d6e21b06c31146e69a8d32d3bb6c7b",
   "defaults": [
     {
       "target": null,

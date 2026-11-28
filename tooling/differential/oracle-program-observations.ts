@@ -8,16 +8,8 @@ import {oracleToolchainLocation} from '../gate/host-environment.ts';
 import {emitOptions} from './oracle-emit.ts';
 import {runAsCommand} from './command-entry/main.ts';
 import {verifyToolchain} from './oracle-services.ts';
-import {ORACLE_PROGRAM_SAMPLES,type OracleProgramSample} from './oracle-program-case-inputs.ts';
+import {ORACLE_DEFAULT_PROGRAM,ORACLE_PROGRAM_SAMPLES,ORACLE_SAMPLE_OPTIONS,oracleProgramInputsSha256,type OracleProgramSample} from './oracle-program-case-inputs.ts';
 
-const ENTRY='main.ts';
-const SOURCE=`import data from './data.json' with {type:'json'};
-export const value=data.value;await Promise.resolve();void import('./other.js');
-class Base { declare item:number; }
-Object.defineProperty(Base.prototype,'item',{configurable:true,set(value:number){console.log(value);}});
-class Derived extends Base { item=7; } export const field=new Derived();
-`;
-const TARGETS=[undefined,'ES5',...Array.from({length:12},(_,index)=>'ES'+(2015+index)),'ESNext'];
 const recordFile=new URL('./oracle-program-observations.json',import.meta.url);
 
 /** Capture the native API's Program and emit answers under stable names.
@@ -28,8 +20,9 @@ export function observePinnedPrograms(){
   const ast=require('typescript/ast') as typeof import('typescript/ast');
   const {API}=require('typescript/sync') as typeof import('typescript/sync');
   const {serverFS}=require('typescript/fs') as typeof import('typescript/fs');
-  const area='/oracle-program-observations',entry=join(area,ENTRY),config=join(area,'tsconfig.json');
-  const files=new Map([[entry,SOURCE],[join(area,'data.json'),'{"value":19}'],[join(area,'other.ts'),'export const value=23;']]);
+  const defaultsInput=ORACLE_DEFAULT_PROGRAM;
+  const area='/oracle-program-observations',entry=join(area,defaultsInput.entry),config=join(area,'tsconfig.json');
+  const files=new Map(Object.entries(defaultsInput.files).map(([path,text])=>[join(area,path),text]));
   const local=(path:string)=>path===area||path.startsWith(area+sep);
   const directories=()=>new Set([area,...[...files.keys()].map(file=>dirname(file))]);
   const api=new API({cwd:area,tsserverPath:compiler,fs:{
@@ -55,8 +48,8 @@ export function observePinnedPrograms(){
     output:hash([...program.getJavaScriptEmit([entry]).outputFiles]),
   });
   try{
-    const defaults=TARGETS.map(target=>{
-      files.set(config,JSON.stringify({compilerOptions:{...(target?{target}:{}),strict:true,noEmit:true,types:[]},files:[ENTRY,'other.ts']}));
+    const defaults=defaultsInput.targets.map(target=>{
+      files.set(config,JSON.stringify({compilerOptions:{target:target??undefined,...defaultsInput.options},files:defaultsInput.roots}));
       const parsed=api.parseConfigFile(config),snapshot=api.createSnapshot({openProjects:[config]});
       try{
         assert.deepEqual(parsed.errors,[]);
@@ -77,7 +70,7 @@ export function observePinnedPrograms(){
     const samples=Object.fromEntries(Object.entries<OracleProgramSample>(ORACLE_PROGRAM_SAMPLES).map(([name,sample])=>{
       files.clear();
       for(const [file,text] of Object.entries(sample.files))files.set(join(area,file),text);
-      files.set(config,JSON.stringify({compilerOptions:{strict:true,target:'ES2026',types:[],rootDir:'.',rewriteRelativeImportExtensions:true,...sample.options},files:sample.roots}));
+      files.set(config,JSON.stringify({compilerOptions:{...ORACLE_SAMPLE_OPTIONS,...sample.options},files:sample.roots}));
       const parsed=api.parseConfigFile(config),outputRoot=join(area,'output');
       assert.deepEqual(parsed.errors,[],name+' parsed options');
       const checking=api.createProgram(parsed.fileNames,parsed.options as RawCompilerOptions);
@@ -119,7 +112,7 @@ export function observePinnedPrograms(){
         return [name,{options,outputs:files,imports,diagnostics:[]}];
       }finally{program.dispose();checking.dispose();api.clearSourceFileCache();}
     }));
-    return {version:1,typescript:identity.version,defaults,samples};
+    return {version:2,typescript:identity.version,inputsSha256:oracleProgramInputsSha256(),defaults,samples};
   }finally{api.close();}
 }
 

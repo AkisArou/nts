@@ -9,7 +9,7 @@ import {observeOracleAssets} from './oracle-assets.ts';
 import {classifyOraclePreparation} from './oracle-batch.ts';
 import {closeOracleExecution,OracleWorker,TypeScriptDiagnosticError,oracleExecution,oracleLoaderReady,type OraclePrepared,type OracleRuntimeNode,type OracleRuntimeRoute} from './oracle-emit.ts';
 import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
-import programObservations from './oracle-program-observations.json' with {type:'json'};
+import programObservations from './oracle-program-observations-fixture.ts';
 import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
 import {assertOracleBootstrapIdentity,captureOracleRecipeIdentity,checkedOracleRuntimeSourceRoutes,oracleBootstrapURL,oracleExecutionDriver,oracleModuleHooks,ORACLE_RUNTIME_FILES} from './oracle-runtime.ts';
 import {packageIdentity} from './oracle-services.ts';
