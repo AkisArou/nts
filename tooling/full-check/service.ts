@@ -93,7 +93,7 @@ import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outco
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { removable as makeRemovable } from "../gate/run-temporary.ts";
-import { search, type Measure, type Probe } from "./culprit.ts";
+import { aim, search, type Measure, type Probe } from "./culprit.ts";
 import {selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -439,14 +439,24 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     fx.log(`no culprit search: the last green ${part} commit ${short(good)} is not an ancestor of ${short(red.commit)}`);
     return "no search: the last green run is not an ancestor";
   }
+  fixedForward(fx, state, red.commit);
+  const failures = readFailureIdentities(red.run, red.failed);
+  // A culprit whose revert could not be made stands until it is fixed
+  // forward: the steps it broke are awaited, not searched around it.
+  const standing = state.culprits.filter(c => c.part === part && c.revert === null && fx.git.isAncestor(c.commit, red.commit));
+  const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })));
+  if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
+  if (!aimed.steps.length) return `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}`;
+  for (const [step, rows] of Object.entries(aimed.targets)) fx.log(`${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`);
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsIn(fx.git, candidates);
   const landed = landedReverts(fx.git, red.commit, state);
-  // Every culprit found and not yet reverted on main, a revert that could not
-  // be made included: taken out where it applies, so it hides no other.
-  const pending = state.culprits.filter(c => !landed.has(c.commit)).map(c => c.commit);
-  fx.log(`culprit search over ${candidates.length} commit(s) since ${short(good)} for ${red.failed.join(", ")}${pending.length ? `, taking out the pending reverts of ${pending.map(short).join(", ")}` : ""}`);
-  const result = search({ good, candidates, steps: red.failed, failures: readFailureIdentities(red.run, red.failed), pending, reverted }, probe(fx, state, part), {
+  // Every culprit found whose revert is on its way: taken out of every line
+  // it reaches, so it hides no other.
+  const pending = state.culprits.filter(c => c.revert !== null && !landed.has(c.commit)).map(c => c.commit);
+  fx.log(`culprit search over ${candidates.length} commit(s) since ${short(good)} for ${aimed.steps.join(", ")}${pending.length ? `, taking out the pending reverts of ${pending.map(short).join(", ")}` : ""}`);
+  const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}) },
+    probe(fx, state, part, aimed.steps.includes("tooling") ? aimed.targets.tooling ?? failures.tooling : undefined), {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("no main for fix-forward probe");
@@ -457,6 +467,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const candidates = firstParents(fx.git, good, tip);
       return { candidates, reverted: revertsIn(fx.git, candidates) };
     },
+    owes: fx.reaches,
   });
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
@@ -477,6 +488,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     case "held":
       fx.log(`culprit search held: ${result.reason}; it is taken up again in half an hour`);
       return `held: ${result.reason}`;
+    case "blocked":
+      fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
+      return `blocked: ${result.reason}`;
     case "ambiguous":
       task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them: find and revert it by hand.`);
       return `ambiguous: ${result.commits.map(short).join(" ")}`;
@@ -487,8 +501,12 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         run: result.range && result.range.tip !== red.commit ? evidence.run : red.run,
         tip: result.range?.tip ?? red.commit, good, candidates: result.range?.candidates ?? candidates.length,
         probes: runs, main: evidence, ...(result.note ? { note: result.note } : {}),
+        ...(result.failures ? { failures: result.failures } : {}),
       };
       if (result.flaky.length) fx.log(`also red at ${short(red.commit)} once, green when measured again: ${result.flaky.join(", ")}`);
+      if (result.dropped) {
+        task(fx, state, `- Selection missed a reach: the owed rules say ${result.dropped.map(short).join(", ")} reaches none of ${result.failed.join(", ")}, and the full check's ${part} culprit search proved it turned them red (${red.run}). Declare the reader that reaches them.`);
+      }
       await revertCulprit(fx, state, finding);
       return `culprit ${short(result.commit)}`;
     }
@@ -503,7 +521,10 @@ async function revertCulprit(fx: Effects, state: State, finding: Finding): Promi
   const main = finding.main.through;
   const made = makeRevert(fx.git, main, finding);
   if ("conflict" in made) {
-    state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: null, reason: made.conflict });
+    // No revert can be made: the culprit stands until it is fixed forward,
+    // and its issue is told once.
+    state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: null, reason: made.conflict,
+      found_on: main, ...(finding.failures ? { failures: finding.failures } : {}) });
     reopen(fx, state, finding, null, made.conflict);
     return;
   }
@@ -527,16 +548,42 @@ function reopen(fx: Effects, state: State, finding: Finding, revert: string | nu
   if (!told.length || told.some(outcome => !outcome.ok)) task(fx, state, taskLine(finding, revert, why));
 }
 
+/**
+ * A culprit whose revert could not be made is fixed forward once a commit
+ * that landed after it was found names one of its issues: the next search
+ * takes its steps up again, and finds it again if the fix did not fix it.
+ */
+function fixedForward(fx: Effects, state: State, tip: string): void {
+  state.culprits = state.culprits.filter(culprit => {
+    if (culprit.revert !== null || !culprit.found_on || !fx.git.isAncestor(culprit.found_on, tip)) return true;
+    const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
+    if (!issues.length) return true;
+    for (const sha of firstParents(fx.git, culprit.found_on, tip)) {
+      const named = issuesNamed(fx.git.run(["log", "-1", "--format=%B", sha])).filter(n => issues.includes(n));
+      if (named.length) {
+        fx.log(`${short(culprit.commit)} is fixed forward by ${short(sha)}, which names #${named.join(", #")}`);
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 /** Probes and core runs advancing stale verified share this rank; chosen per run. */
 export const CULPRIT_SEARCH_RANK: Priority = "culprit-search";
 
-/** The probe the search measures with: a composition, its steps, cached per step. */
-function probe(fx: Effects, state: State, part: Part): Measure {
+/**
+ * The probe the search measures with: a composition, its steps, cached per
+ * step. `tooling`, the red run's failed tooling test files, narrows the
+ * tooling step to them; its cached verdicts are keyed by that list.
+ */
+function probe(fx: Effects, state: State, part: Part, tooling?: readonly string[]): Measure {
   return (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
-    const key = probeKey(base, reverts);
+    const composition = probeKey(base, reverts);
+    const keyOf = (step: string) => step === "tooling" && tooling?.length ? `${composition} tooling:${[...tooling].sort().join(",")}` : composition;
     if (!fresh) {
-      const cached = steps.map(step => state.probes.find(p => p.key === key && p.step === step));
+      const cached = steps.map(step => state.probes.find(p => p.key === keyOf(step) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached[0]!.run, failures: Object.assign({}, ...cached.map(p => readFailureIdentities(p!.run, [p!.step]))) };
@@ -544,16 +591,15 @@ function probe(fx: Effects, state: State, part: Part): Measure {
     }
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
-    // Each pending revert is taken out where it applies. One that does not
-    // apply here stays in, and is said so: it cannot hide another culprit it
-    // cannot be taken out from, and holding the search for it would hold
-    // every later search too.
-    let commit = base, applying = [...reverts];
-    while (applying.length) {
-      const composed = composeReverts(fx.git, base, applying, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`);
-      if (!("conflict" in composed)) { commit = composed.commit; break; }
-      fx.log(`measuring ${short(base)} with ${short(composed.culprit)} in: ${composed.conflict}`);
-      applying = applying.filter(culprit => culprit !== composed.culprit);
+    // The clean line: every culprit the search takes out, reverted on top.
+    // One whose revert does not apply blocks it, and nothing is measured:
+    // measuring with that culprit left in named one innocent commit after
+    // another on 2026-11-26/27.
+    let commit = base;
+    if (reverts.length) {
+      const composed = composeReverts(fx.git, base, reverts, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`);
+      if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
+      commit = composed.commit;
     }
     let all: string[];
     try { all = fx.gate.steps(commit).all; }
@@ -569,20 +615,20 @@ function probe(fx: Effects, state: State, part: Part): Measure {
       beforeRun(fx);
       if(part==="wide")beforeWideMeasurement(fx,state);
       return fx.gate.run(commit, present, `${part}-probe`, state[part].last_green,
-        { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK });
+        { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK, ...(tooling?.length ? { tooling } : {}) });
     });
     const at = fx.now().toISOString();
     for (const step of present) {
       // Imported observations are cheap to revalidate against the candidate's
       // current contract, so they never become an unqualified cached probe.
       if (m.reused?.includes(step)) {
-        state.probes = state.probes.filter(p => !(p.key === key && p.step === step));
+        state.probes = state.probes.filter(p => !(p.key === keyOf(step) && p.step === step));
         continue;
       }
       const verdict = m.steps[step] === "PASS" ? "green" : m.steps[step] === "FAIL" ? "red" : null;
       if (!verdict) continue;
-      state.probes = state.probes.filter(p => !(p.key === key && p.step === step));
-      state.probes.push({ key, step, verdict, run: m.run, at });
+      state.probes = state.probes.filter(p => !(p.key === keyOf(step) && p.step === step));
+      state.probes.push({ key: keyOf(step), step, verdict, run: m.run, at });
     }
     writeState(fx.layout.state, state);
     const failed = present.filter(step => m.steps[step] === "FAIL");

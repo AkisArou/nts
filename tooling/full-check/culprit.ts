@@ -1,30 +1,42 @@
 // The culprit search: the first red commit among those since a part's last
-// green run, found by bisection over main's first parents.
+// green run, found by bisection over main's first parents, and proved before
+// anything is reverted.
 //
-// A candidate is measured with every culprit already found taken out of it
-// (reverted on top, in the object store), so one culprit cannot hide another
-// behind it. A culprit is known from two places: a revert of it in the
-// range (from then on the history itself takes it out), and the service's own
-// record of the reverts it has submitted and that have not landed yet.
+//   - Only the commits whose own change reaches a red step by the owed rules
+//     are bisected (`Main.owes`); a commit whose reach is unknown is kept.
+//   - Each candidate is measured on the clean line: with every known culprit
+//     that reaches the red steps, found at or before it and not yet reverted
+//     by it, reverted on top (in the object store), so one culprit cannot hide
+//     another behind it. A culprit is known from a revert of it in the range
+//     and from the service's record of the reverts it has submitted that have
+//     not landed yet. A culprit whose revert could not be made is never on a
+//     line: the service awaits its fix forward and searches none of its own
+//     failures (`aim`).
+//   - When a line cannot be built (a revert does not apply), the search stops
+//     there ("blocked"); it never measures around a culprit it cannot take
+//     out, which on 2026-11-26/27 named one innocent commit after another.
+//   - A culprit stands only once proved: red at C and green at C's first
+//     parent, each on its line, with the same steps, both measured fresh. A
+//     parent that is red too with commits the reach filter dropped between it
+//     and the last kept green commit sends the search through that full
+//     first-parent range, and a culprit found there is reported as a commit
+//     the owed rules missed (`dropped`). A parent red with nothing dropped is
+//     the machine or the world, not a commit: the search holds.
 //
 // Observations guard the verdict, because a revert of a good commit costs more
 // than a red that waits for the next run:
 //   - newest main is measured as-is: a fixed-forward green reverts nothing,
 //     and only steps still red enter the historical search. Its observations
 //     are retained per step within this search, never across searches;
-//   - the tip is measured again, with the known culprits taken out:
-//     green means the red is explained (their reverts are on the way) or did
-//     not repeat (flaky), and nothing is reverted;
-//   - the last green commit is measured again: red there too is the machine
-//     or the world (a full disk, an expired certificate), not a commit, and
-//     the search holds;
-//   - a culprit that is not the tip is measured again: a red that does not
-//     repeat holds the search instead of reverting on one sample;
-//   - a candidate that cannot be measured (a revert that does not apply, a
-//     step that did not complete) is skipped, as `git bisect skip` does, and a
-//     culprit hidden among skipped candidates is reported as a range.
+//   - the tip is measured again, on its line: green means the red is
+//     explained (their reverts are on the way) or did not repeat (flaky), and
+//     nothing is reverted;
+//   - a candidate whose steps did not complete is skipped, as `git bisect
+//     skip` does, and a culprit hidden among skipped candidates is reported as
+//     a range.
 
-export type ProbeVerdict = "red" | "green" | "skip";
+/** `blocked`: the line could not be built, because `blockedBy`'s revert does not apply; nothing was run. */
+export type ProbeVerdict = "red" | "green" | "skip" | "blocked";
 
 /** One measurement: a base commit with culprits reverted on top, on some steps. */
 export type Probe = {
@@ -35,6 +47,7 @@ export type Probe = {
   failed: string[];
   run: string;
   reason?: string;
+  blockedBy?: string;
   /** The step-owned canonical regression detail; absence is unknown. */
   failures?: Record<string, string[]>;
 };
@@ -54,11 +67,22 @@ export type SearchInput = {
   pending: string[];
   /** Culprits the range itself reverts: culprit -> its first revert in the range. */
   reverted: Map<string, string>;
+  /**
+   * step -> the failure identities the search is aimed at (`aim`): a probe
+   * whose failures of that step are all outside them is green for this
+   * search, since they belong to a culprit whose fix forward is awaited.
+   */
+  targets?: Record<string, string[]>;
 };
 
 export type MainProbe = { commit: string; through: string; run: string };
 type HistoryResult =
-  | { kind: "culprit"; commit: string; index: number; failed: string[]; flaky: string[]; probes: Probe[] }
+  | { kind: "culprit"; commit: string; index: number; failed: string[]; flaky: string[]; probes: Probe[];
+      /** The proof's red failures, aimed at the search's targets. */
+      failures?: Record<string, string[]>;
+      /** The culprit, when the owed rules said its change reaches none of the red steps: a selection defect. */
+      dropped?: string[] }
+  | { kind: "blocked"; culprit: string; at: string; reason: string; probes: Probe[] }
   | { kind: "ambiguous"; commits: string[]; failed: string[]; probes: Probe[] }
   | { kind: "explained"; probes: Probe[] }
   | { kind: "flaky"; probes: Probe[] }
@@ -73,6 +97,8 @@ export type Main = {
   reaches(base: string, tip: string, steps: string[]): boolean;
   /** The complete first-parent range and its reverted culprits at this immutable tip. */
   range(good: string, tip: string): Pick<SearchInput, "candidates" | "reverted">;
+  /** Whether `commit`'s own change (from its first parent) reaches any of `steps` by the owed rules. Unknown reach throws. */
+  owes(parent: string, commit: string, steps: string[]): boolean;
 };
 
 /**
@@ -82,7 +108,7 @@ export type Main = {
  * it. Skipped candidates between the last green and the first red leave a
  * range.
  */
-export function bisect(n: number, probe: (index: number) => ProbeVerdict): { culprit: number } | { range: [number, number] } {
+export function bisect(n: number, probe: (index: number) => "red" | "green" | "skip"): { culprit: number } | { range: [number, number] } {
   let green = -1, red = n - 1;
   const skipped = new Set<number>();
   for (;;) {
@@ -99,21 +125,85 @@ export function bisect(n: number, probe: (index: number) => ProbeVerdict): { cul
   return red - green === 1 ? { culprit: red } : { range: [green + 1, red] };
 }
 
-/** The culprits to take out of candidate `index`: found at or before it, and not yet reverted by it. */
-export function takenOut(input: SearchInput, index: number): string[] {
+/**
+ * The culprits to take out of candidate `index` (-1: the last green commit):
+ * found at or before it, and not yet reverted by it; with `reaching`, only
+ * those whose change reaches the searched steps, since no other can change
+ * their verdict and its revert could only block the line.
+ */
+export function takenOut(input: SearchInput, index: number, reaching?: (culprit: string) => boolean): string[] {
   const at = new Map(input.candidates.map((sha, i) => [sha, i]));
   const known = [...new Set([...input.pending, ...input.reverted.keys()])];
   return known
     .filter(culprit => {
       const found = at.get(culprit);
       if (found === undefined || found > index) return false;
+      if (reaching && !reaching(culprit)) return false;
       const revert = input.reverted.get(culprit);
       return revert === undefined || at.get(revert)! > index;
     })
     .sort((a, b) => at.get(a)! - at.get(b)!);
 }
 
-export function search(input: SearchInput, measure: Measure, main: Main): SearchResult {
+/**
+ * A probe judged on the search's targets: a failed step whose failures all
+ * lie outside its targets is green here; one with no failure identity cannot
+ * be judged and is unmeasured.
+ */
+export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined): Probe {
+  if (!targets || (p.verdict !== "red" && p.verdict !== "green")) return p;
+  const failed: string[] = [], unknown: string[] = [];
+  for (const step of p.failed) {
+    const target = targets[step];
+    if (!target) { failed.push(step); continue; }
+    const identity = p.failures?.[step];
+    if (!identity?.length) unknown.push(step);
+    else if (identity.some(row => target.includes(row))) failed.push(step);
+  }
+  if (failed.length) return { ...p, verdict: "red", failed };
+  if (unknown.length) return { ...p, verdict: "skip", failed: [], reason: `no failure identity for ${unknown.join(", ")}, which the search is aimed at` };
+  return { ...p, verdict: "green", failed: [] };
+}
+
+/** A culprit whose revert could not be made: its fix forward is awaited on its steps and failures. */
+export type Standing = { commit: string; steps: string[]; failures?: Record<string, string[]> };
+
+/**
+ * Which red steps a search takes up while culprits stand awaiting their fix
+ * forward. A red step none of them broke is searched as usual. A step one of
+ * them broke is awaited, with no probe: its culprit cannot be taken out of
+ * any line, and measuring around it named one innocent commit after another
+ * on 2026-11-26/27. Unless the red run's failures of that step go beyond the
+ * standing culprits' own: then the search is aimed at the new failures only.
+ */
+export function aim(failed: readonly string[], failures: Record<string, string[]> | undefined, standing: readonly Standing[]):
+  { steps: string[]; targets: Record<string, string[]>; awaiting: { step: string; culprit: string }[] } {
+  const steps: string[] = [], targets: Record<string, string[]> = {}, awaiting: { step: string; culprit: string }[] = [];
+  for (const step of failed) {
+    const owners = standing.filter(culprit => culprit.steps.includes(step));
+    if (!owners.length) { steps.push(step); continue; }
+    const identity = failures?.[step], theirs = owners.map(culprit => culprit.failures?.[step]);
+    const known = theirs.every(rows => rows?.length) ? new Set(theirs.flat() as string[]) : undefined;
+    const beyond = identity?.length && known ? [...new Set(identity)].filter(row => !known.has(row)).sort() : [];
+    if (beyond.length) { steps.push(step); targets[step] = beyond; }
+    else awaiting.push({ step, culprit: owners[0]!.commit });
+  }
+  return { steps, targets, awaiting };
+}
+
+export function search(input: SearchInput, measured: Measure, main: Main): SearchResult {
+  const measure: Measure = (...args) => aimedAt(measured(...args), input.targets);
+  // One reach decision per commit and step set, kept for the whole search.
+  const reach = new Map<string, boolean>();
+  const owes = (parent: string, commit: string, steps: string[]): boolean => {
+    const key = JSON.stringify([parent, commit, [...steps].sort()]);
+    let known = reach.get(key);
+    if (known === undefined) {
+      try { known = main.owes(parent, commit, steps); } catch { known = true; }
+      reach.set(key, known);
+    }
+    return known;
+  };
   const probes: Probe[] = [];
   if (!input.candidates.length) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };
   const observations = new Map<string, Map<string, { verdict: "red" | "green"; fresh: boolean; failure?: string[] }>>();
@@ -137,7 +227,8 @@ export function search(input: SearchInput, measure: Measure, main: Main): Search
       return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: "", failures: Object.fromEntries(steps.flatMap((step, index) => known[index]?.failure ? [[step, known[index]!.failure!]] : [])) };
     }
     const p = measure(base, reverts, steps, fresh);
-    probes.push(p); remember(p, fresh);
+    // A line that could not be built ran nothing, and observes nothing.
+    if (p.verdict !== "blocked") { probes.push(p); remember(p, fresh); }
     return p;
   };
   const held = (reason: string): SearchResult => ({ kind: "held", reason, probes });
@@ -191,7 +282,7 @@ export function search(input: SearchInput, measure: Measure, main: Main): Search
     }
     // A different or unknown initial identity cannot move the historical tip.
     // Confirm that original tip freshly: a flake must stay a flake.
-    result = searchHistory({ ...range, steps }, historical, current, initialChange?.kind === "changed" ? initialChange.reason : undefined);
+    result = searchHistory({ ...range, steps }, historical, current, owes, initialChange?.kind === "changed" ? initialChange.reason : undefined);
     if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
     if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
   }
@@ -220,7 +311,7 @@ export function search(input: SearchInput, measure: Measure, main: Main): Search
         if (changedCompositions || after.length < before.length) {
           if (!changedCompositions && result.kind === "culprit" && result.failed.some(step => after.includes(step))) {
             result = { ...result, failed: result.failed.filter(step => after.includes(step)) };
-          } else result = searchHistory({ ...range, steps: after }, historical, deciding);
+          } else result = searchHistory({ ...range, steps: after }, historical, deciding, owes);
         }
       }
       through = main.commit();
@@ -236,45 +327,94 @@ export function search(input: SearchInput, measure: Measure, main: Main): Search
     range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}) };
 }
 
-/** Bisection only sees steps that still fail on main with culprits left in. */
-function searchHistory(input: SearchInput, measure: Measure, current: Probe, changedIdentity?: string): HistoryResult {
+/** A line that cannot be built: the search stops at it. */
+class Blocked extends Error {
+  readonly culprit: string; readonly at: string; readonly why: string;
+  constructor(culprit: string, at: string, why: string) { super(why); this.culprit = culprit; this.at = at; this.why = why; }
+}
+
+/**
+ * Bisection over the commits that reach the red steps, on the clean line,
+ * and the proof of what it finds. Only steps that still fail on main with
+ * culprits left in are searched.
+ */
+function searchHistory(input: SearchInput, measure: Measure, current: Probe, owes: (parent: string, commit: string, steps: string[]) => boolean, changedIdentity?: string): HistoryResult {
   const probes: Probe[] = [];
   const n = input.candidates.length;
   const tip = input.candidates[n - 1];
   if (!tip) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };
-  const outAtTip = takenOut(input, n - 1);
-  const confirm = tip === current.base && !outAtTip.length ? current : measure(tip, outAtTip, input.steps, true);
-  probes.push(confirm);
-  if (confirm.verdict === "skip") return { kind: "held", reason: `the tip could not be measured again: ${confirm.reason ?? "no verdict"}`, probes };
-  if (confirm.verdict === "green") return { kind: outAtTip.length ? "explained" : "flaky", probes };
-  if (changedIdentity) return { kind: "held", reason: changedIdentity, probes };
-  const failed = input.steps.filter(step => confirm.failed.includes(step));
-  const flaky = input.steps.filter(step => !confirm.failed.includes(step));
-  const control = measure(input.good, [], failed, true);
-  probes.push(control);
-  if (control.verdict !== "green") {
-    return { kind: "held", reason: control.verdict === "red"
-      ? `the last green commit ${input.good.slice(0, 12)} is red now too: not a commit's doing`
-      : `the last green commit ${input.good.slice(0, 12)} could not be measured again: ${control.reason ?? "no verdict"}`, probes };
-  }
-  const found = bisect(n, index => {
-    if (index === n - 1) return "red";
-    const probe = measure(input.candidates[index]!, takenOut(input, index), failed, false);
-    probes.push(probe);
-    return probe.verdict;
-  });
-  if ("range" in found) {
-    return { kind: "ambiguous", commits: input.candidates.slice(found.range[0], found.range[1] + 1), failed, probes };
-  }
-  const commit = input.candidates[found.culprit]!;
-  let culpritFailed = failed;
-  if (found.culprit !== n - 1) {
-    const again = measure(commit, takenOut(input, found.culprit), failed, true);
-    probes.push(again);
-    culpritFailed = failed.filter(step => again.failed.includes(step));
-    if (again.verdict !== "red" || !culpritFailed.length) {
-      return { kind: "held", reason: `${commit.slice(0, 12)} was red once and ${again.verdict === "green" ? "green" : "unmeasurable"} when measured again`, probes };
+  const sha = (index: number) => index < 0 ? input.good : input.candidates[index]!;
+  const position = new Map(input.candidates.map((commit, index) => [commit, index]));
+  const reaches = (index: number, steps: string[]) => owes(sha(index - 1), sha(index), steps);
+  // The line of candidate `index` takes out only culprits that reach the steps.
+  const line = (index: number, steps: string[]) => takenOut(input, index, culprit => reaches(position.get(culprit)!, steps));
+  const at = (index: number, steps: string[], fresh: boolean): Probe => {
+    const p = measure(sha(index), line(index, steps), steps, fresh);
+    if (p.verdict === "blocked") {
+      throw new Blocked(p.blockedBy ?? "", p.base, `the line at ${p.base.slice(0, 12)} cannot be built: ${p.reason ?? `the revert of ${(p.blockedBy ?? "a culprit").slice(0, 12)} does not apply`}`);
     }
+    probes.push(p);
+    return p;
+  };
+  try {
+    const confirm = tip === current.base && !line(n - 1, input.steps).length ? current : at(n - 1, input.steps, true);
+    if (confirm === current) probes.push(current);
+    if (confirm.verdict === "skip") return { kind: "held", reason: `the tip could not be measured again: ${confirm.reason ?? "no verdict"}`, probes };
+    if (confirm.verdict === "green") return { kind: confirm.reverts.length ? "explained" : "flaky", probes };
+    if (changedIdentity) return { kind: "held", reason: changedIdentity, probes };
+    const failed = input.steps.filter(step => confirm.failed.includes(step));
+    const flaky = input.steps.filter(step => !confirm.failed.includes(step));
+    // Attribution by reach: only commits whose own change reaches a red step.
+    const kept = input.candidates.flatMap((_, index) => index === n - 1 || reaches(index, failed) ? [index] : []);
+    const verdict = (index: number, steps: string[]) => {
+      const p = at(index, steps, false);
+      return p.verdict === "blocked" ? "skip" : p.verdict;
+    };
+    const found = bisect(kept.length, k => k === kept.length - 1 ? "red" : verdict(kept[k]!, failed));
+    if ("range" in found) {
+      return { kind: "ambiguous", commits: input.candidates.slice(found.range[0] === 0 ? 0 : kept[found.range[0] - 1]! + 1, kept[found.range[1]]! + 1), failed, probes };
+    }
+    const index = kept[found.culprit]!, lastGreen = found.culprit === 0 ? -1 : kept[found.culprit - 1]!;
+    const proof = prove(index, failed);
+    if (proof.kind !== "parent-red") return proof.kind === "proved" ? { ...proof.result, flaky } : proof.result;
+    if (index - 1 === lastGreen) {
+      return { kind: "held", reason: lastGreen < 0
+        ? `the last green commit ${input.good.slice(0, 12)} is red now too: not a commit's doing`
+        : `${sha(lastGreen).slice(0, 12)} was green and is red when measured again: not ${sha(index).slice(0, 12)}'s doing`, probes };
+    }
+    // The reach filter dropped the commit that did it: search the full
+    // first-parent range it dropped, between the last kept green and the
+    // parent just measured red, and name what it finds as a selection defect.
+    const steps = proof.failed, base = lastGreen + 1, width = index - base;
+    const inner = bisect(width, k => k === width - 1 ? "red" : verdict(base + k, steps));
+    if ("range" in inner) return { kind: "ambiguous", commits: input.candidates.slice(base + inner.range[0], base + inner.range[1] + 1), failed: steps, probes };
+    const hidden = base + inner.culprit, again = prove(hidden, steps);
+    if (again.kind === "parent-red") return { kind: "held", reason: `${sha(hidden - 1).slice(0, 12)}, the parent of ${sha(hidden).slice(0, 12)}, is red too: no commit is proved`, probes };
+    if (again.kind !== "proved") return again.result;
+    return { ...again.result, flaky, dropped: [sha(hidden)] };
+  } catch (error) {
+    if (error instanceof Blocked) return { kind: "blocked", culprit: error.culprit, at: error.at, reason: error.why, probes };
+    throw error;
   }
-  return { kind: "culprit", commit, index: found.culprit, failed: culpritFailed, flaky, probes };
+
+  /** Red at the candidate and green at its first parent, each on its line, fresh, with the same steps. */
+  function prove(index: number, steps: string[]):
+    | { kind: "proved"; result: Extract<HistoryResult, { kind: "culprit" }> }
+    | { kind: "parent-red"; failed: string[] }
+    | { kind: "held"; result: HistoryResult } {
+    const red = at(index, steps, true), commit = sha(index);
+    const failed = steps.filter(step => red.failed.includes(step));
+    if (red.verdict !== "red" || !failed.length) {
+      return { kind: "held", result: { kind: "held", reason: `${commit.slice(0, 12)} was red once and ${red.verdict === "green" ? "green" : "unmeasurable"} when measured again`, probes } };
+    }
+    const parent = at(index - 1, failed, true);
+    if (parent.verdict === "skip") return { kind: "held", result: { kind: "held", reason: `${sha(index - 1).slice(0, 12)}, the parent of ${commit.slice(0, 12)}, could not be measured: ${parent.reason ?? "no verdict"}`, probes } };
+    if (parent.verdict === "red") return { kind: "parent-red", failed };
+    const failures = Object.fromEntries(failed.flatMap(step => {
+      const rows = red.failures?.[step], target = input.targets?.[step];
+      const aimed = rows && target ? rows.filter(row => target.includes(row)) : rows;
+      return aimed?.length ? [[step, aimed]] : [];
+    }));
+    return { kind: "proved", result: { kind: "culprit", commit, index, failed, flaky: [], probes, ...(Object.keys(failures).length ? { failures } : {}) } };
+  }
 }

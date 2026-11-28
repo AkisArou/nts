@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {spawn} from "node:child_process";
-import { candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readSummary, RUN_BOUND_FLOOR_S, verdictOf } from "./measure.ts";
+import { candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
 import { MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { enterLine, readLine } from "../gate/live-admission.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
@@ -369,6 +369,7 @@ if [ -n "$NTS_GATE_SETUP_ONLY" ];then
   exit 0
 fi
 [ "$1" = --environment-ready ] && shift
+printf %s "\${NTS_TOOLING_FILES-(none)}" > "$NTS_GATE_RUN_DIR/observed-tooling-files"
 node --input-type=module -e 'import {writeFileSync} from "node:fs";import {join} from "node:path";if(process.env.NTS_TOOLING_SLICE!==${JSON.stringify(legacySlice)})throw Error("historical slice grammar changed");const run=process.env.NTS_GATE_RUN_DIR;writeFileSync(join(run,"observed-node"),process.env.PATH);writeFileSync(join(run,"observed-rank"),process.env.NTS_MEMORY_PRIORITY);writeFileSync(join(run,"summary.json"),JSON.stringify({identities:{commit:process.argv[1]},environment:{canonical:true},steps:[{name:"tooling",verdict:"PASS"}]}));' "$1"
 `;
   candidateEnvironmentFixture(repo.root);
@@ -411,6 +412,12 @@ export function toolingSlice(env=process.env){const value=env.NTS_TOOLING_SLICE;
   assert.equal(fallback.verdict,"green",JSON.stringify(fallback.reasons));
   assert.equal(readFileSync(join(fallback.run,"observed-rank"),"utf8"),"full-check");
   assert.ok(lines.includes(`${predates.slice(0,12)} predates the culprit-search rank; measuring it at full-check`),lines.join("\n"));
+  // A culprit probe narrows the tooling step to the red run's failed files, a
+  // code-owned value that keeps the run canonical; other runs pass none.
+  const narrowed=ranked.run(next!,["tooling"],"narrowed-probe",undefined,{rank:"culprit-search",tooling:["tooling/b.test.ts","tooling/a.test.ts"]});
+  assert.equal(narrowed.verdict,"green",JSON.stringify(narrowed.reasons));
+  assert.equal(readFileSync(join(narrowed.run,"observed-tooling-files"),"utf8"),"tooling/a.test.ts\ntooling/b.test.ts");
+  assert.equal(readFileSync(join(probe.run,"observed-tooling-files"),"utf8"),"(none)");
 });
 
 test("after a measured run, still under its gate-tree lock, the full check retains its target's incremental state and the verdict stands",t=>{
@@ -730,4 +737,29 @@ test("a measured candidate reserves in its run folder's own ledger, an owned val
   assert.equal(owned.env.NTS_MEMORY_LEDGER,runLedger(dir));
   const shell=gateEnvironment({...launcher,NTS_MEMORY_LEDGER:runLedger(dir)},{run:join(dir,"launcher"),standalone:true});
   assert.deepEqual(shell.report.experiments.map(experiment=>experiment.name),["NTS_MEMORY_LEDGER"],"the same value from a shell makes the run an experiment");
+});
+
+test("the tooling step's failure identity is its failed and unfinished files, from a complete times report", () => {
+  const report = (rows: string[], count = rows.length) => [
+    "tooling tests: 3 collected, 0 explicitly assigned to another step, 3 inventoried",
+    `tooling files: ${count} in 42.0 s; their walls sum to 50.0 s, 1.2 running at once on average, of 29 at most`,
+    "tooling critical path: tooling/b.test.ts, from 1.0 s for 30.0 s",
+    ...rows,
+  ].join("\n");
+  const rows = [
+    "tooling file    30.0 s from      1.0 s  tooling/b.test.ts (failed)",
+    "tooling file     3.2 s from  11405.7 s  tooling/a.test.ts",
+    "tooling file  unfinished  tooling/c.test.ts",
+  ];
+  assert.deepEqual(toolingFailureIdentity(report(rows)), ["tooling/b.test.ts", "tooling/c.test.ts"]);
+  assert.equal(toolingFailureIdentity(report(rows, 4)), undefined, "a report that does not add up proves nothing");
+  assert.equal(toolingFailureIdentity(report([rows[1]!])), undefined, "no failed file, no identity");
+  assert.equal(toolingFailureIdentity("tooling setup failed\n"), undefined, "no times report, no identity");
+});
+
+test("a run's tooling failure identity is read from its runner's raw log", t => {
+  const run = newTestScratch("measure-tooling-identity"); t.after(() => rmSync(run, { recursive: true, force: true }));
+  writeFileSync(join(run, TOOLING_RAW_LOG), "tooling files: 1 in 1.0 s; their walls sum to 1.0 s, 1.0 running at once on average, of 1 at most\ntooling file     1.0 s from      0.0 s  tooling/x.test.ts (failed)\n");
+  writeFileSync(join(run, "tooling.log"), "  ✖ x\n");
+  assert.deepEqual(readFailureIdentities(run, ["tooling"]), { tooling: ["tooling/x.test.ts"] });
 });

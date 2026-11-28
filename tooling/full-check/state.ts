@@ -48,9 +48,16 @@ export type Culprit = {
   /** The red run the search started from. */
   run: string;
   found_at: string;
-  /** The revert commit submitted to the landing queue, or null when none could be made. */
+  /**
+   * The revert commit submitted to the landing queue, or null when none could
+   * be made: then its fix forward is awaited on its steps (culprit.ts `aim`).
+   */
   revert: string | null;
   reason?: string;
+  /** The failures the proof found red, per step (cases, or tooling test files). */
+  failures?: Record<string, string[]>;
+  /** Main's tip when it was found: a commit after it naming its issue is its fix forward. */
+  found_on?: string;
 };
 
 /** One step's verdict at one composition, kept so a later search does not measure it again. */

@@ -54,7 +54,7 @@ type Harness = Effects & {
   bench: Bench;
 };
 
-function harness(repo: Repository, gate: FakeGate, options: { now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
+function harness(repo: Repository, gate: FakeGate, options: { reaches?: Effects["reaches"]; now?: Date; recorder?: Recorder; applier?: Applier; queue?: StubQueue; units?: StubUnits; schedule?: Effects["schedule"]; idle?: boolean; memoryWaiter?: () => string | null; bench?: Bench; publisher?: Publisher; issue?: Effects["issue"]; landedTimes?: Effects["landedTimes"] } = {}): Harness {
   const lines: string[] = [], told: { n: number; comment: string }[] = [];
   const queue = options.queue ?? stubQueue();
   return {
@@ -66,7 +66,7 @@ function harness(repo: Repository, gate: FakeGate, options: { now?: Date; record
     // Core controls own a waiting agent; wide/benchmark controls select idle explicitly.
     memoryWaiter: options.memoryWaiter ?? (() => options.idle ? null : "fixture agent memory request waits"),
     restartTarget: () => null,
-    reaches: () => true,
+    reaches: options.reaches ?? (() => true),
     submitted: queue.submitted,
     withdrawn: queue.withdrawn,
     units: options.units ?? stubUnits(),
@@ -550,6 +550,8 @@ test("the core runs on the newest main, and verified moves and is pushed on gree
 });
 
 /** After a green commit: a -> b (breaks typescript-c) -> c -> d. */
+const redHistoryParent = (repo: Repository, commit: string) => repo.git.run(["rev-parse", `${commit}^`]);
+
 function redHistory(repo: Repository) {
   const a = repo.commit({ "a.txt": "a\n" }, "a: harmless");
   const b = repo.commit({ "RED/typescript-c": "", "b.txt": "b\n" }, "b: breaks typescript-c");
@@ -581,14 +583,15 @@ test("a red core is searched, and the first red commit's revert is made on main 
   assertMessage(repo.git, revert, /^Revert "b: breaks typescript-c"/, new RegExp(`This reverts commit ${b}\\.`), /typescript-c/, new RegExp(`Full-check-run: ${state.core.last_run!.run}`));
   assert.equal(repo.git.run(["ls-tree", "-r", "--name-only", revert, "--", "RED/"]), "", "the revert takes the culprit's change out");
   assert.ok(fx.lines.some(line => line.startsWith("TASK for an issue: - Land ") && line.includes(b.slice(0, 12)) && line.includes("typescript-c")), fx.lines.join("\n"));
-  // The tip and the last green commit measured again, two bisection probes
-  // for four candidates, and the culprit measured again.
+  // Newest main as-is (the tip, so its confirmation too), two bisection
+  // probes for four candidates, and the proof: the culprit and its parent.
   const searched = gate.measured.filter(m => m.label === "core-probe").length;
   assert.equal(searched, 5, `probes: ${searched}`);
   // Each probe outranks agents' work, below a landing; these within-bound core runs keep full-check rank.
   assert.deepEqual([...new Set(gate.measured.filter(m => m.label === "core-probe").map(m => m.rank))], ["culprit-search"], "every probe at the culprit search's rank");
   assert.deepEqual([...new Set(gate.measured.filter(m => m.label === "core").map(m => m.rank))], ["full-check"], "the core's own runs at the full check's");
-  assert.ok(gate.measured.some(m => m.label === "core-probe" && m.commit === good), "the last green commit is the control");
+  assert.ok(!gate.measured.some(m => m.label === "core-probe" && m.commit === good), "no control at the last green commit");
+  assert.ok(gate.measured.filter(m => m.label === "core-probe" && m.commit === redHistoryParent(repo, b)).length >= 1, "the culprit's first parent proves it");
 
   // Main moves on while the revert waits in the queue: the red is explained
   // by the pending revert, and nothing is submitted twice.
@@ -758,7 +761,7 @@ test("a red with no green run to search from is a task, not a revert", async t =
   assert.ok(fx.lines.some(line => line.includes("TASK") && line.includes("no green run to search from")));
 });
 
-test("a revert that does not apply to main becomes a task", async t => {
+test("a revert that does not apply to main asks for a fix forward", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
   const fx = harness(repo, gate);
@@ -770,10 +773,11 @@ test("a revert that does not apply to main becomes a task", async t => {
   const state = readState(repo.layout.state);
   assert.deepEqual(state.culprits.map(c => [c.commit, c.revert]), [[culprit, null]]);
   assert.equal(fx.submitted.length, 0);
-  assert.ok(fx.lines.some(line => line.includes("TASK") && line.includes("revert it by hand")), fx.lines.join("\n"));
+  assert.ok(fx.lines.some(line => line.includes("TASK") && line.includes("does not apply on main") && line.includes("fix it forward")), fx.lines.join("\n"));
+  assert.equal(state.culprits[0]!.found_on, repo.git.commit("refs/heads/main"), "the fix forward is looked for after main as it stood");
 });
 
-test("a culprit whose revert does not apply stays in where it cannot be taken out, and the next red is still searched", async t => {
+test("a fixed-forward culprit is on no line, and a red in another step is still searched", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);
   // The fixture's waiting agent holds wide, so that part is never green
@@ -786,15 +790,64 @@ test("a culprit whose revert does not apply stays in where it cannot be taken ou
   await cycle(fx);
   assert.deepEqual(readState(repo.layout.state).culprits.map(c => [c.commit, c.revert]), [[first, null]]);
   // Fixed forward rather than reverted, and before any green run another
-  // commit breaks another step: the search spans the first culprit, whose
-  // revert cannot be taken out of the tip, and still finds the second.
+  // commit breaks another step: the first culprit, whose revert cannot be
+  // made, is on no line, so nothing blocks, and the second is found.
   repo.commit({ "RED/tests": null }, "fixed forward");
   const second = repo.commit({ "RED/typescript-c": "" }, "breaks typescript-c");
   await cycle(fx);
   const state = readState(repo.layout.state);
   assert.deepEqual(state.culprits.map(c => c.commit), [first, second]);
-  assert.ok(fx.lines.some(line => line.startsWith("measuring ") && line.includes(`with ${first.slice(0, 12)} in: the revert of ${first.slice(0, 12)} does not apply`)), fx.lines.join("\n"));
-  assert.ok(!fx.lines.some(line => line.startsWith("culprit search held")), fx.lines.join("\n"));
+  assert.ok(gate.measured.filter(m => m.label === "core-probe").every(m => !repo.git.subject(m.commit).startsWith("full check:")), "no line takes the first culprit out");
+  assert.ok(!fx.lines.some(line => line.startsWith("culprit search held") || line.startsWith("culprit search stopped")), fx.lines.join("\n"));
+});
+
+test("a step a fixed-forward culprit broke is awaited with no probe, until a commit naming its issue lands", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo);
+  const fx = harness(repo, gate, { now: new Date(2026, 10, 6, 2, 0) });
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  const first = repo.commit({ "RED/tests": "", "src.txt": "changed by the culprit\n" }, "culprit\n\nPart of #872");
+  repo.commit({ "src.txt": "changed again on top\n" }, "builds on it\n\nPart of #872");
+  await cycle(fx);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => [c.commit, c.revert]), [[first, null]]);
+  assert.equal(fx.told.filter(t => t.n === 872).length, 1, "its issue is told once");
+  // Main moves on, still red in the same step: awaited, nothing measured.
+  repo.commit({ "e.txt": "e\n" }, "unrelated");
+  const before = gate.measured.filter(m => m.label === "core-probe").length;
+  await cycle(fx);
+  assert.equal(gate.measured.filter(m => m.label === "core-probe").length, before, "no probe while the fix forward is awaited");
+  assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${first.slice(0, 12)} on tests`)), fx.lines.join("\n"));
+  assert.equal(fx.told.filter(t => t.n === 872).length, 1, "and its issue is not told again");
+  // A commit naming the issue lands but does not fix it: the wait ends, and
+  // the search finds the culprit again, truthfully.
+  repo.commit({ "f.txt": "f\n" }, "a partial fix\n\nPart of #872");
+  await cycle(fx);
+  assert.ok(fx.lines.some(line => line.includes(`${first.slice(0, 12)} is fixed forward by`)), fx.lines.join("\n"));
+  assert.ok(gate.measured.filter(m => m.label === "core-probe").length > before, "searched again");
+  assert.deepEqual(readState(repo.layout.state).culprits.map(c => [c.commit, c.revert]), [[first, null]]);
+});
+
+test("a pending revert that does not apply to an older candidate stops the search there", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo);
+  const fx = harness(repo, gate, { now: new Date(2026, 10, 6, 2, 0) });
+  repo.commit({ "src.txt": "base\n" }, "good");
+  await cycle(fx);
+  // The first culprit's revert applies on main, and is pending in the queue.
+  const first = repo.commit({ "RED/tests": "", "x.txt": "one\n" }, "breaks tests");
+  repo.commit({ "x.txt": "two\n" }, "edits the culprit's file");
+  repo.commit({ "x.txt": "one\n" }, "edits it back, so the revert applies on main again");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.culprits.map(c => c.commit), [first]);
+  assert.ok(state.culprits[0]!.revert, "its revert applies on main");
+  // A second step breaks while that revert waits: its line at the commit
+  // between them cannot take the first out, and the search stops there.
+  repo.commit({ "RED/typescript-c": "" }, "breaks typescript-c");
+  await cycle(fx);
+  assert.ok(fx.lines.some(line => line.startsWith("culprit search stopped:") && line.includes(`nothing is measured around ${first.slice(0, 12)}`)), fx.lines.join("\n"));
+  assert.equal(readState(repo.layout.state).culprits.length, 1, "nothing named around it");
 });
 
 test("a records run that adds test262 fail rows names them in a task line, with their full list beside the run", async t => {
@@ -2484,11 +2537,11 @@ test("culprit search consumes reused passes as the measured commit's observation
   assert.deepEqual(state.culprits.map(finding => finding.commit), [b]);
   assert.equal(verified(repo), good);
   assert.ok(f.calls.some(call => call.label === "core-probe" && call.commit === a && call.reuse));
-  assert.equal(f.gate.measured.some(call => call.label === "core-probe" && call.commit === a), false);
+  assert.equal(f.gate.measured.filter(call => call.label === "core-probe" && call.commit === a).length, 1, "a's reused pass served bisection; only the proof measures it, fresh");
   assert.ok(f.calls.some(call => call.label === "core-probe" && call.commit === d && !call.reuse));
-  assert.ok(f.calls.some(call => call.label === "core-probe" && call.commit === good && !call.reuse));
+  assert.ok(f.calls.some(call => call.label === "core-probe" && call.commit === a && !call.reuse), "the proof's parent, fresh");
   assert.ok(f.calls.some(call => call.label === "core-probe" && call.commit === b && !call.reuse));
-  assert.equal(state.probes.some(probe => probe.key.includes(a) && probe.step === "typescript-c"), false);
+  assert.equal(state.probes.filter(probe => probe.key.includes(a) && probe.step === "typescript-c").length, 1, "only the proof's own fresh measurement is cached, never the reused pass");
   const e = repo.commit({ "e.txt": "e\n" }, "while the revert waits");
   f.record(e, ["build", "tests"]);
   await cycle(harness(repo, f.gate));

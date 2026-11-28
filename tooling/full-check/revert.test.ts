@@ -42,3 +42,11 @@ test("one search-owned finding note reaches both revert and issue text unchanged
   assert.equal(revertMessage(withNote), previousRevert.replace("Newest main remained red", note + "\nNewest main remained red"));
   assert.equal(issueComment(withNote, "rev-commit"), previousIssue.replace("- Newest main was still red", "- " + note + "\n- Newest main was still red"));
 });
+
+test("a culprit whose revert does not apply is asked to be fixed forward, and told the wait it ends", () => {
+  const text = issueComment(finding, null, "the revert of bad-commit does not apply to main-commit");
+  assert.match(text, /- Its revert does not apply on main \(the revert of bad-commit does not apply to main-commit\), so it is not reverted: fix it forward\./);
+  assert.match(text, /Until a commit naming this issue lands after main-commit, the full check awaits that fix on tests/);
+  assert.match(text, /The task is open again: fix it forward\.\n$/);
+  assert.doesNotMatch(text, /revert it by hand/);
+});

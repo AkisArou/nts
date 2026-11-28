@@ -1,7 +1,9 @@
 // A culprit's revert, made on the newest main, and what asks for it to be
 // landed again with a fix: its task's issue, reopened with a comment that
 // names the red steps, their logs and the revert, or, for a commit that names
-// no issue, the task line the coordinator makes an issue of. The revert is
+// no issue, the task line the coordinator makes an issue of. A culprit whose
+// revert does not apply on main is fixed forward instead: the comment says
+// so, once, and the full check awaits that fix on the steps it broke. The revert is
 // `git revert` of the culprit computed in the object store (git.ts), with
 // git's own first line, so the next search and the landing check read it as a
 // revert of that commit.
@@ -28,6 +30,8 @@ export type Finding = {
   probes: string[];
   /** A fresh as-is main observation, carried only across unrelated inputs. */
   main: MainProbe;
+  /** The failures the proof found red, per step. */
+  failures?: Record<string, string[]>;
 };
 
 const short = (sha: string) => sha.slice(0, 12);
@@ -55,7 +59,7 @@ export function revertMessage(finding: Finding): string {
 
 /** The line the coordinator makes an issue of, for a culprit whose commit names none. */
 export function taskLine(finding: Finding, revert: string | null, why?: string): string {
-  const done = revert ? `its revert ${short(revert)} is queued first` : `it could not be reverted automatically (${why ?? "no revert"}): revert it by hand`;
+  const done = revert ? `its revert ${short(revert)} is queued first` : `its revert does not apply on main (${why ?? "no revert"}): fix it forward`;
   return `- Land ${short(finding.culprit)} ("${finding.subject}") again with a fix: it turned ${finding.steps.join(", ")} red in the full check's ${finding.part} run (${finding.run}); ${done}.`;
 }
 
@@ -70,9 +74,12 @@ export function issueComment(finding: Finding, revert: string | null, why?: stri
     `- The culprit search chose it among the ${finding.candidates} commit(s) since the last green ${finding.part} run at ${short(finding.good)}${probes}.`,
     ...(finding.note ? [`- ${finding.note}`] : []),
     `- Newest main was still red at ${short(finding.main.commit)} (probe \`${finding.main.run}\`), valid through ${short(finding.main.through)} by the owed rules.`,
-    revert ? `- Its revert, ${short(revert)}, is queued first in the landing check.` : `- It could not be reverted automatically (${why ?? "no revert"}): revert it by hand.`,
+    ...(revert ? [`- Its revert, ${short(revert)}, is queued first in the landing check.`] : [
+      `- Its revert does not apply on main (${why ?? "no revert"}), so it is not reverted: fix it forward.`,
+      `- Until a commit naming this issue lands after ${short(finding.main.through)}, the full check awaits that fix on ${finding.steps.join(", ")}: it searches none of their failures around this commit, and tells this issue nothing more.`,
+    ]),
     "",
-    "The task is open again: land it again with a fix.",
+    revert ? "The task is open again: land it again with a fix." : "The task is open again: fix it forward.",
     "",
   ].join("\n");
 }
