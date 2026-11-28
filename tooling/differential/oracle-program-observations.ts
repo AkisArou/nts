@@ -62,7 +62,8 @@ export function observePinnedPrograms(){
         const options={...parsed.options,module:carried.module,useDefineForClassFields:carried.useDefineForClassFields};
         const explicit=snapshot.update({createPrograms:[{rootFiles:parsed.fileNames,compilerOptions:options as RawCompilerOptions}]});
         try{
-          return {target:target??null,input:{target:parsed.options.target},carried:{module:carried.module,useDefineForClassFields:carried.useDefineForClassFields},
+          const input=parsed.options.target===undefined?{}:{target:parsed.options.target};
+          return {target:target??null,input,carried:{module:carried.module,useDefineForClassFields:carried.useDefineForClassFields},
             implicit:observe(implicit),explicit:observe(explicit.operation.createdPrograms[0]!)};
         }finally{explicit.dispose();}
       }finally{snapshot.dispose();api.clearSourceFileCache();}

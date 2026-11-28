@@ -9,7 +9,7 @@ import {execFileSync,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {gateEnvironment} from '../gate/canonical-environment.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {removable,finishRunTemporary} from '../gate/run-temporary.ts';
@@ -22,6 +22,49 @@ import {captureDependencies,type DependencyCapability} from './oracle-dependenci
 import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {assertSealedOracleRun,dependencySealReady} from './oracle-seal/main.ts';
+import {closeOracleExecution,finishOracleSnapshot,oracleExecution,oracleLoaderReady,prepareOracle} from './oracle-emit.ts';
+
+async function checkedNodeParity(directory:string){
+  const app=join(directory,'app'),out=join(directory,'prepared');
+  mkdirSync(app,{recursive:true});
+  const entry=join(app,'main.mts'),preload=join(app,'preload.mts');
+  writeFileSync(join(app,'package.json'),'{"type":"module"}');
+  writeFileSync(join(app,'tsconfig.json'),JSON.stringify({
+    compilerOptions:{strict:true,target:'ES2026',module:'NodeNext',moduleResolution:'NodeNext',lib:['ES2026'],types:[],sourceMap:true,
+      allowImportingTsExtensions:true,rewriteRelativeImportExtensions:true},
+    files:['main.mts','value.cts','preload.mts','node.d.ts'],
+  }));
+  writeFileSync(join(app,'node.d.ts'),`declare module 'node:fs' { export function readFileSync(fd:number,encoding:string):string; }
+declare const console:{log(...values:unknown[]):void;error(...values:unknown[]):void};
+declare const process:{exitCode:number};
+`);
+  writeFileSync(preload,'declare global { var fromPreload:number; } globalThis.fromPreload=17; export {};\n');
+  writeFileSync(join(app,'value.cts'),'export const value:number=19;\n');
+  writeFileSync(entry,`import {readFileSync} from 'node:fs';
+import {value} from './value.cts';
+await Promise.resolve();
+console.log(globalThis.fromPreload,value,readFileSync(0,'utf8'));
+console.error('error-output');
+process.exitCode=7;
+`);
+  const prepared=await prepareOracle({entry,directory:out,preloads:[preload]});
+  const state=oracleExecution(prepared);
+  try{
+    const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
+    const executable=(file:string)=>join(dirname(prepared.manifest),stored.sources[file]);
+    const run=(args:string[],extra:NodeJS.ProcessEnv={})=>spawnSync(process.execPath,args,{
+      cwd:app,env:{...testEnvironment(),...extra},encoding:'utf8',input:'stdin payload',
+    });
+    const stock=run(['--enable-source-maps','--import',pathToFileURL(executable(preload)).href,executable(entry)]);
+    const governed=run([...state.args,'--import',pathToFileURL(preload).href,entry],state.env);
+    assert.equal(stock.status,7,stock.stderr);
+    assert.equal(stock.stdout,'17 19 stdin payload\n');assert.equal(stock.stderr,'error-output\n');
+    assert.equal(governed.status,stock.status,governed.stderr);
+    assert.equal(governed.stdout,stock.stdout);assert.equal(governed.stderr,stock.stderr);
+    assert.deepEqual(oracleLoaderReady(state),{ready:true});
+    assert.deepEqual(finishOracleSnapshot(prepared),{ready:true});
+  }finally{closeOracleExecution(state);}
+}
 
 const GATE_LIST=fileInput(new URL('../gate/all.sh',import.meta.url));
 const GATE_RUN=new URL('../gate/run.mjs',import.meta.url);
@@ -31,7 +74,8 @@ if(mode==='--consume'){
   assertSealedOracleRun(process.env);
   const cap=JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES!);
   const ready=dependencySealReady(cap);assert.ok(ready);
-  console.log(JSON.stringify({consumed:true,ready}));
+  await checkedNodeParity(join(cap.directory,'node-parity'));
+  console.log(JSON.stringify({consumed:true,ready,parity:true}));
 }else if(mode==='--owned-producer'){
   const own=process.argv[3];assert.ok(own);
   assertOracleProducerSource(source,own);
@@ -87,13 +131,14 @@ fi
     // sees the intentionally empty host. The step consumes that exact seal.
     const planned=gateEnvironment(base,{run,standalone:true,oracleRoot:source,owned:{NTS_GATE_RUN_DIR:run,NTS_GATE_STEPS:'tests',...memory,NTS_BIN:fake,NTS_SUITE_BIN:fake,NTS_CHECKERS:'1'}});
     const result=spawnTest('systemd-run',['--user','--scope','--unit='+unit,'--collect','--quiet','prlimit','--core=0',...fixedMembersUnitCommand([process.execPath,fileURLToPath(GATE_RUN)])],{cwd:source,env:planned.env,encoding:'utf8',maxBuffer:16*2**20},'owned producer preparation before a zero-memory consuming test');
-    assert.equal(result.status,0,result.stdout+result.stderr);
+    const stepLog=join(run,'tests.log');
+    const log=existsSync(stepLog)?readFileSync(stepLog,'utf8'):'';
+    assert.equal(result.status,0,result.stdout+result.stderr+log);
     assert.equal(result.signal,null,result.stdout+result.stderr);
     const summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8'));
     const step=summary.steps.find((row:{name:string})=>row.name==='tests');assert.ok(step,result.stdout+result.stderr);
-    const log=readFileSync(join(run,'tests.log'),'utf8');
     assert.equal(step.verdict,'PASS',log);assert.equal(step.exit,0,log);
-    assert.match(log,/"consumed":true/);assert.doesNotMatch(log,/memory: .*(waits for|can never fit)/);
+    assert.match(log,/"consumed":true/);assert.match(log,/"parity":true/);assert.doesNotMatch(log,/memory: .*(waits for|can never fit)/);
     const acquisitions=readFileSync(join(run,'oracle-dependency-calls.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line) as {mode:string;wallMs:number;peakBytes:number;sealed?:boolean;helperProcess?:boolean});
     assert.equal(acquisitions.filter(row=>row.mode==='cold').length,1);
     assert.ok(acquisitions.some(row=>row.mode==='hit'&&row.sealed===true&&row.helperProcess===false));
