@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { parse } from "acorn";
 import { typedTimer } from "./typed-timer.ts";
-import { parseMeasurement, buildCommand, buildFailure, coldStartup, launchCpu, ntsIdentity, oracleRun } from "./host-columns.ts";
+import { parseMeasurement, buildCommand, buildFailure, coldStartup, countedCell, launchCpu, ntsIdentity, oracleRun, projectedTimer } from "./host-columns.ts";
+import { netCount } from "./count-driver.ts";
 import { chmodSync, rmSync, utimesSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -74,7 +75,7 @@ test("host observations distinguish checksum, CPU budget, abort and hang", () =>
   }
 });
 
-test("a lane-filtered count's node oracle is one startup-protocol call, checked and never counted", async t => {
+test("a count's node oracle is one startup-protocol call, checked and never counted", async t => {
   const cwd = testScratch(t, "node-oracle");
   const body = `if (process.env.NTS_BENCH_STARTUP !== "1") process.exit(3); process.stdout.write("17 00000000000000ab\\n");`;
   const oracle = await oracleRun(process.execPath, ["-e", body], cwd);
@@ -165,4 +166,54 @@ test("launch rows refuse an nts that is missing or built from other sources than
   assert.throws(() => ntsIdentity(nts, root, head), /reads files outside its source roots .*docs\/README\.md/);
   built(`echo "source digest ${digest}"`);
   assert.equal(ntsIdentity(nts, root, head).sourceDigest, digest);
+});
+
+/** The count driver's own outcome for a column whose every bracket prints
+ * `checksum`: `floor` instructions in an empty bracket and `perOperation`
+ * more per operation, or, given `work`, that fixed count in every bracket
+ * that runs operations. */
+async function counted(checksum: string, brackets: { floor: number; perOperation?: number; work?: number }) {
+  return netCount(async (n, warmup) => ({
+    instructions: n === 0 ? brackets.floor : brackets.work ?? brackets.floor + n * brackets.perOperation!,
+    value: { checksum, n, warmup, nsPerOp: n ? 2 : 0 },
+  })).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+}
+test("a counted host cell is held to the oracle, and a load-failed count is informational, never a checksum", async () => {
+  const ok = countedCell(await counted("4008000000000000", { floor: 1_000_000, perOperation: 1_000_000 }), "4008000000000000", null);
+  assert.equal(ok.status, "OK");
+  assert.equal(ok.instructions, 100_000_000);
+  assert.equal(ok.counted_reps, 100);
+  // #1109: strings under load, node's empty bracket above its one-operation probe.
+  const loaded = await counted("4008000000000000", { floor: 1_284_187, work: 1_065_373 });
+  assert.ok(loaded instanceof Error, "a negative calibration is no count");
+  const failed = countedCell(loaded, "4008000000000000", null);
+  assert.equal(failed.status, "INVALID");
+  assert.match(failed.reason!, /^count failed: count driver: /);
+  assert.equal(failed.instructions, undefined);
+  assert.equal((failed.details as { calibration: string }).calibration, "failed");
+  // A count whose checksum leaves the oracle's is a disagreement, not a count.
+  assert.equal(countedCell(await counted("4014000000000000", { floor: 1_000_000, perOperation: 1_000_000 }), "4008000000000000", null).reason,
+    "Checksum disagreement; no count accepted");
+});
+test("the node oracle is the uncounted first call of the same entry and input", async t => {
+  const dir = testScratch(t, "node-oracle-first-call");
+  const timer = join(dir, "timer.ts"), entry = join(dir, "entry.ts");
+  writeFileSync(timer, projectedTimer(readFileSync(new URL("../../benchmarks/common/bench.mjs", import.meta.url), "utf8")));
+  // Each call answers a larger number, so a warmed call is told from the first.
+  writeFileSync(entry, `import { measure } from ${JSON.stringify(timer)};\nlet calls = 0;\nconst input = Number(process.argv[2]);\nmeasure(() => input + calls++);\n`);
+  const bits = (value: number) => { const view = new DataView(new ArrayBuffer(8)); view.setFloat64(0, value); return view.getBigUint64(0).toString(16).padStart(16, "0"); };
+  const three = await oracleRun(process.execPath, [entry, "3"], dir);
+  assert.equal(three.status, "OK", three.reason ?? "");
+  assert.equal(three.checksum, bits(3));
+  // The counted brackets print the first call's checksum on the same input
+  // (bench.mjs `measure`): a different size or a warmed call is a mismatch.
+  const brackets = { floor: 1_000_000, perOperation: 1_000_000 };
+  assert.equal(countedCell(await counted(bits(3), brackets), three.checksum!, null).status, "OK");
+  for (const other of [bits(5), bits(4)])
+    assert.equal(countedCell(await counted(other, brackets), three.checksum!, null).status, "INVALID");
+  assert.equal((await oracleRun(process.execPath, [entry, "5"], dir)).checksum, bits(5));
+  writeFileSync(entry, "process.exit(3);\n");
+  const crashed = await oracleRun(process.execPath, [entry, "3"], dir);
+  assert.equal(crashed.status, "ABORTED");
+  assert.equal(crashed.checksum, null);
 });

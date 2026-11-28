@@ -253,7 +253,11 @@ is taken and no run record is published, so counted runs proceed in
 parallel; a timed row still comes from a locked session on CPU 4. The
 checksum agreement a timed row keeps is kept here too: calibration and
 the counted run must print the same checksum, and every column must agree
-with node, before any count prints.
+with node's checksum from one uncounted run of the same entry and input,
+before any count prints. Node's own count is informational: one the driver
+cannot take (a JIT's threads can leave the empty bracket above the work
+under load) prints `--` with a note beside the row and never drops it, and
+a row whose oracle run did not complete fails by name.
 
 Each counted row also writes its cost by phase to the file the header's
 `phase records:` line names (`target/bench/phases/<row>.phases.json`): the

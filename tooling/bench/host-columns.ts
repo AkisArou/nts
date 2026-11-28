@@ -37,7 +37,13 @@ type Receipt = {
   wallNanoseconds: number;
   cpu5: Json;
 };
-export type Hosts = { cells: Record<Comparator, Cell>; provenance: Json };
+/**
+ * A row's host cells. In count mode `oracle` is node's checksum from one
+ * uncounted run of the same entry and input: the answer every column is
+ * held to, kept apart from node's own count, which load can leave without
+ * a count (tooling/bench/README.md, "Counting mode").
+ */
+export type Hosts = { cells: Record<Comparator, Cell>; oracle?: Cell; provenance: Json };
 function cpu5(): number[] {
   const line = readFileSync("/proc/stat", "utf8")
     .split("\n")
@@ -184,6 +190,51 @@ export function parseMeasurement(
     return absent("INVALID", "Checksum disagreement; no timing accepted", { ...receipt, expected });
   return { ns: Number(m[1]), checksum: m[2] };
 }
+/** What the count driver gave a counted host column: its net count, or the
+ * error that left it without one. */
+export type CountOutcome = Awaited<ReturnType<typeof countDriver>> | Error;
+/**
+ * A counted host column's cell, held to the oracle's checksum. A count the
+ * driver could not take (a JIT's own threads can leave the empty bracket at
+ * or above the work bracket under load) is INVALID with calibration
+ * "failed": informational, since the row's oracle is node's uncounted run.
+ */
+export function countedCell(outcome: CountOutcome, expected: string, build: Receipt | null): Cell {
+  if (outcome instanceof Error)
+    return absent("INVALID", "count failed: " + outcome.message, { build, calibration: "failed" } as unknown as Json);
+  const { calibration, counted, instructions, brackets, instrument } = outcome;
+  const details = (extra: Record<string, unknown>) =>
+    ({ brackets, build, instrument, calibration, counted, ...extra }) as unknown as Json;
+  if (counted.checksum !== expected)
+    return absent("INVALID", "Checksum disagreement; no count accepted", details({ expected }));
+  return {
+    status: "OK",
+    nanoseconds: counted.nsPerOp,
+    spread: 1,
+    checksum: counted.checksum,
+    verified: true,
+    reason: null,
+    instructions,
+    counted_reps: counted.n,
+    details: details({}),
+  };
+}
+/** The canonical timer, typed, with the startup hook both throughput timers share. */
+export function projectedTimer(canonical: string): string {
+  let projected = typedTimer(canonical);
+  // The startup arm calls the same body once, before warmup/timing. No hook is inside a timed loop.
+  // One hook for both timers; a promised workload's call is awaited.
+  const startup = (wait: string) =>
+    `\n  if (process.env.NTS_BENCH_STARTUP === "1") { const began = process.hrtime.bigint(); const value = ${wait}run(); process.stdout.write(String(Math.max(1, Number(process.hrtime.bigint() - began))) + " " + checksumBits(value) + "\\n"); return; }`;
+  for (const [signature, wait] of [
+    ["export function measure(run: () => number): void {", ""],
+    ["export async function measureAsync(run: () => Promise<number>): Promise<void> {", "await "],
+  ] as const) {
+    assert.ok(projected.includes(signature), "canonical timer changed: " + signature);
+    projected = projected.replace(signature, signature + startup(wait));
+  }
+  return projected;
+}
 /** Counted runs (--count): fixed work under perf's FIFO bracket, off the
  * measurement CPUs and without the lock. The bracket protocol is the common
  * drivers' own (bench.mjs), spawned here as the layouts adapters spawn it. */
@@ -205,25 +256,10 @@ async function measure(
   cold: Cold | null = null,
 ): Promise<Cell> {
   if (COUNTING) {
-    try {
-      const { calibration, counted, instructions, brackets, instrument } = await executeCounted(program, args, cwd, countedLabel);
-      const value = counted as { checksum: string; nsPerOp: number; n: number };
-      if (expected !== null && value.checksum !== expected)
-        return absent("INVALID", "Checksum disagreement; no count accepted", { calibration, counted: counted as unknown as Json, build: build as unknown as Json });
-      return {
-        status: "OK",
-        nanoseconds: value.nsPerOp,
-        spread: 1,
-        checksum: value.checksum,
-        verified: true,
-        reason: null,
-        instructions,
-        counted_reps: value.n,
-        details: { brackets: brackets as unknown as Json, build: build as unknown as Json, calibration, counted: counted as unknown as Json, instrument },
-      };
-    } catch (error) {
-      return absent("INVALID", error instanceof Error ? error.message : String(error), { build: build as unknown as Json });
-    }
+    assert.ok(expected !== null, "a counted host column is held to the node oracle's checksum");
+    const outcome = await executeCounted(program, args, cwd, countedLabel)
+      .catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+    return countedCell(outcome, expected, build);
   }
   const attempts: Receipt[] = [],
     numbers: { ns: number; checksum: string }[] = [];
@@ -257,13 +293,14 @@ async function measure(
   };
 }
 /**
- * The checksum oracle a lane-filtered count asks of node: the body once, by
- * the startup protocol, uncounted. A filtered count compares only nts's own
- * columns, so node is needed for its checksum alone; counting it would spend
- * most of the row's host work on a column nobody reads. It runs where untimed
- * work runs, never on the measurement CPUs, under the timed runs' bounds.
- * Its `nanoseconds` is that one cold call, not a warm per-op time; the
- * filtered count prints node as `--` and reads only the checksum.
+ * A count's checksum oracle: node runs the row's entry and input once by the
+ * startup protocol, uncounted, and its first call's checksum is what every
+ * counted column is held to (the counted brackets print the same first call,
+ * bench.mjs `measure`). No count decides the answer: node's own count, when
+ * taken, is informational, and load cannot cost a row its oracle. It runs
+ * where untimed work runs, never on the measurement CPUs, under the timed
+ * runs' bounds. Its `nanoseconds` is that one cold call, not a warm per-op
+ * time, and no count cell reads it.
  */
 export async function oracleRun(program: string, args: string[], cwd: string): Promise<Cell> {
   const receipt = await bounded(program, args, cwd, affinity(false), { NTS_BENCH_STARTUP: "1" });
@@ -393,16 +430,7 @@ export async function hostColumns(
   mkdirSync(directory, { recursive: true });
   const canonical = join(root, "benchmarks/common/bench.mjs"),
     timer = join(directory, "timer.ts");
-  let projected = typedTimer(readFileSync(canonical, "utf8"));
-  // The startup arm calls the same body once, before warmup/timing. No hook is inside a timed loop.
-  // One hook for both timers; a promised workload's call is awaited.
-  const startup = (wait: string) =>
-    `\n  if (process.env.NTS_BENCH_STARTUP === "1") { const began = process.hrtime.bigint(); const value = ${wait}run(); process.stdout.write(String(Math.max(1, Number(process.hrtime.bigint() - began))) + " " + checksumBits(value) + "\\n"); return; }`;
-  for (const [signature, wait] of [
-    ["export function measure(run: () => number): void {", ""],
-    ["export async function measureAsync(run: () => Promise<number>): Promise<void> {", "await "],
-  ] as const)
-    projected = projected.replace(signature, signature + startup(wait));
+  const projected = projectedTimer(readFileSync(canonical, "utf8"));
   writeFileSync(timer, projected);
   let source = readFileSync(sourceHarness, "utf8");
   const imports = [...source.matchAll(/from\s+["']([^"']+)["']/g)];
@@ -432,25 +460,33 @@ export async function hostColumns(
     for (const column of ["Bun JIT", "Bun AOT", "ScriptC"] as const)
       cells[column] = absent("NOT_RUN", "Filtered native run requests the node oracle only");
   const cold: Cold = { launcher: buildLauncher(join(directory, "launcher"), affinity(false)), directory: join(directory, "cold"), cwd: root };
-  cells.node = COUNTING && process.env.NTS_BENCH_LANES
-    ? await oracleRun(process.execPath, [entry, ...input], root)
-    : await measure(process.execPath, [entry, ...input], root, null, null, `${name}-node`, cold);
-  const expected = cells.node.status === "OK" ? cells.node.checksum : null;
-  if (pins.bun && !process.env.NTS_BENCH_LANES) {
-    cells["Bun JIT"] = await measure(pins.bun, [entry, ...input], root, expected, null, `${name}-bun-jit`, cold);
-    const aot = await buildBunAot(root, pins.bun, entry, directory);
-    cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, root, expected, aot.build, `${name}-bun-aot`, cold);
-  }
-  if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
-    const scriptc = await buildScriptC(root, pins.scriptc, entry, directory);
-    cells.ScriptC = "status" in scriptc ? scriptc
-      : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, root, expected, scriptc.build, `${name}-scriptc`, cold);
+  // Count mode: the oracle first, uncounted, so no count decides the answer.
+  const oracle = COUNTING ? await oracleRun(process.execPath, [entry, ...input], root) : undefined;
+  if (oracle && oracle.status !== "OK") {
+    for (const column of COMPARATORS)
+      cells[column] = absent("NOT_RUN", "No node oracle: " + (oracle.reason ?? oracle.status));
+  } else {
+    cells.node = oracle && process.env.NTS_BENCH_LANES
+      ? absent("NOT_RUN", "Filtered count: node ran only as the uncounted checksum oracle")
+      : await measure(process.execPath, [entry, ...input], root, oracle?.checksum ?? null, null, `${name}-node`, cold);
+    const expected = oracle ? oracle.checksum : cells.node.status === "OK" ? cells.node.checksum : null;
+    if (pins.bun && !process.env.NTS_BENCH_LANES) {
+      cells["Bun JIT"] = await measure(pins.bun, [entry, ...input], root, expected, null, `${name}-bun-jit`, cold);
+      const aot = await buildBunAot(root, pins.bun, entry, directory);
+      cells["Bun AOT"] = "status" in aot ? aot : await measure(aot.binary, input, root, expected, aot.build, `${name}-bun-aot`, cold);
+    }
+    if (pins.scriptc && !process.env.NTS_BENCH_LANES) {
+      const scriptc = await buildScriptC(root, pins.scriptc, entry, directory);
+      cells.ScriptC = "status" in scriptc ? scriptc
+        : await measure(scriptc.binary, pins.scriptc.argvPrefix ? [entry, ...input] : input, root, expected, scriptc.build, `${name}-scriptc`, cold);
+    }
   }
   const artifacts = [timer, entry, join(directory, "bun-aot"), join(directory, "scriptc-native")]
     .filter(existsSync)
     .map((path) => ({ path, sha256: sha256(path) }));
   return {
     cells,
+    ...(oracle ? { oracle } : {}),
     provenance: {
       pins: pins.declaration,
       artifacts,
