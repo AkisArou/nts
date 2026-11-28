@@ -150,7 +150,7 @@ test('a package main escape needs complete captured target authority for an ordi
     if(captured){
       assert.throws(run,error=>error===missing);
       assert.deepEqual(f.events,[]);
-      const facts=f.io.runtimeQueryFacts(f.root,[{path:target}]);
+      const facts=f.io.runtimeQueryFacts(f.root,[{kind:'file',path:target}]);
       assert.ok(facts.some(row=>row.path===target&&row.kind==='runtimeKind'&&row.value===null));
       f.current.set(target,{kind:'file'});
       assert.throws(()=>validateRuntimeObservations(facts,f.io.replayRuntime,f.io.now),/runtimeKind changed: .*value.cjs/);
