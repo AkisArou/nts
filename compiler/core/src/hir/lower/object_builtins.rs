@@ -828,10 +828,17 @@ impl FuncBuilder<'_> {
         }
         // A concrete non-number cannot contribute either exceptional case.
         // An erased value can, but its annotation proves neither its tag nor
-        // the safety of reading a number payload.
+        // the safety of reading a number payload. What is left is `===`, and
+        // its operands are `===`'s: a reference that can be absent, met by an
+        // erased value, carries its absence into the comparison.
         if !matches!(a_ty, HirType::Erased) && !numeric(a_ty)
             || !matches!(b_ty, HirType::Erased) && !numeric(b_ty)
         {
+            let (a, b) = self.erased_equality_operands(
+                syntax::EQUALS_EQUALS_EQUALS_TOKEN,
+                [left, right],
+                (a, b),
+            )?;
             return Ok(self.push(
                 OpKind::Binary {
                     op: BinOp::Eq,

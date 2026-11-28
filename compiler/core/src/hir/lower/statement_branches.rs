@@ -14,6 +14,8 @@ use super::{
 /// pair would still compile.
 #[derive(Debug, Clone, Copy)]
 struct CaseChain<'a> {
+    /// The `switch`'s own expression, whose type says what its value can be.
+    discriminant: NodeId,
     clauses: &'a [NodeId],
     blocks: &'a [BlockId],
     carried: &'a [u32],
@@ -234,6 +236,7 @@ impl FuncBuilder<'_> {
         });
 
         let chain = CaseChain {
+            discriminant,
             clauses: &clauses,
             blocks: &blocks,
             carried: &carried,
@@ -300,6 +303,7 @@ impl FuncBuilder<'_> {
         subject: ValueId,
     ) -> Result<(), Diagnostic> {
         let CaseChain {
+            discriminant,
             clauses,
             blocks,
             carried,
@@ -335,19 +339,25 @@ impl FuncBuilder<'_> {
 
         for (which, at) in cases.iter().enumerate() {
             let clause = clauses[*at];
-            let label = *self
+            let label_node = *self
                 .children(clause)
                 .first()
                 .ok_or_else(|| self.unsupported(clause, "a `case` with no label"))?;
-            let label = self.lower_expression(label)?;
+            let label = self.lower_expression(label_node)?;
             // `Eq` on a string-typed operand reaches the backend as
             // `nts_string_eq`, so this one operation is `===` for every type
-            // this compiler can switch on.
+            // this compiler can switch on -- with `===`'s operands, so a
+            // reference that can be absent meets an erased value erased.
+            let (lhs, rhs) = self.erased_equality_operands(
+                syntax::EQUALS_EQUALS_EQUALS_TOKEN,
+                [discriminant, label_node],
+                (subject, label),
+            )?;
             let matched = self.push(
                 OpKind::Binary {
                     op: BinOp::Eq,
-                    lhs: subject,
-                    rhs: label,
+                    lhs,
+                    rhs,
                 },
                 HirType::Bool,
                 origin.clone(),

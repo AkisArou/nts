@@ -232,16 +232,13 @@ tests/typescript/array-method-routes-controls/callbacks-filter-map-callback-cont
 tests/typescript/array-method-routes-controls/callbacks-filter-this-private-field-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-find-discriminant-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/array-method-routes-controls/callbacks-find-this-narrowed-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/callbacks-flatmap-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/array-method-routes-controls/callbacks-flatmap-this-static-field-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-foreach-captured-let-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/array-method-routes-controls/callbacks-foreach-readonly-field-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/array-method-routes-controls/callbacks-foreach-this-interface-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-map-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/array-method-routes-controls/callbacks-map-private-field-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-map-this-field-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-reduce-empty-single-closure-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/callbacks-reduce-generic-record-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS4001","where":"none"}]}
 tests/typescript/array-method-routes-controls/callbacks-reduce-initial-private-field-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/array-method-routes-controls/callbacks-reduce-no-initial-tuple-control.ts	{"kind":"runtime-abort","failure":{"exit":134,"signal":null,"output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/array-method-routes-controls/callbacks-reduceright-empty-single-static-control.ts	{"kind":"pass"}
@@ -345,7 +342,6 @@ tests/typescript/array-method-routes-controls/writes-splice-interface-omitted-co
 tests/typescript/array-method-routes-controls/writes-splice-private-field-insert-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-splice-public-field-delete-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-splice-readonly-negative-ranges-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/writes-unshift-generic-order-control.ts	{"kind":"invalid-hir","validator":"CallArgumentType { func: \"check<f64>\", callee: \"localUnshift<erased>\", at: 0, expected: Managed(Array(Erased)), found: Managed(Array(Float { bits: 64 })) }"}
 tests/typescript/array-method-routes-controls/writes-unshift-map-arrays-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/callbacks-every-readonly-operations.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/callbacks-every-this-captured-let.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}

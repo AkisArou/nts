@@ -4,6 +4,7 @@ use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, NumberHint, OpKind,
     Origin, UnOp, ValueId, compound_operator, logical_assignment, spelling, syntax,
 };
+use crate::hir::Absent;
 
 /// Whether a comparison token is the strict one.
 pub(super) const fn strict_operator(token: u16) -> bool {
@@ -605,7 +606,11 @@ impl FuncBuilder<'_> {
     /// Preserve strict equality's erased contract when a positional copy
     /// recovers one side, or different primitive kinds. Written native integer
     /// types retain the existing width reconciliation in `relational_operands`.
-    fn erased_equality_operands(
+    ///
+    /// The one operand rule for every strict comparison lowering writes:
+    /// `===` and `!==` here, a `switch`'s cases and `Object.is` on anything but
+    /// two numbers, each of which is `===` there.
+    pub(super) fn erased_equality_operands(
         &mut self,
         token: u16,
         nodes: [NodeId; 2],
@@ -616,6 +621,32 @@ impl FuncBuilder<'_> {
             token,
             syntax::EQUALS_EQUALS_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
         );
+        // **A reference that can hold its absence meets an erased value
+        // erased.** `managed<obj>` represents `Box`, `Box | null` and
+        // `Box | undefined` alike, so a null pointer compared against an erased
+        // `undefined` was compared as an object reference, and
+        // `nts_value_eq_reference` answered `false` where node answers `true`
+        // (#1163: `boxes[0] === items[0]` over `(Box | undefined)[]` and
+        // `unknown[]`). Erased through `coerce` at its own node, the
+        // reference's `Erase` carries which absence its null is, and the
+        // comparison reads two tags. A reference the checker shows present
+        // keeps the mixed comparison, which needs no tag.
+        if strict {
+            let (left, right) = (
+                self.values[lhs.0 as usize].ty.clone(),
+                self.values[rhs.0 as usize].ty.clone(),
+            );
+            let can_be_absent = |builder: &Self, node: NodeId, ty: &HirType| {
+                *ty != HirType::Erased
+                    && builder.absence_at_excluding(node, ty, false) != Absent::Impossible
+            };
+            if left == HirType::Erased && can_be_absent(self, nodes[1], &right) {
+                return Ok((lhs, self.coerce(rhs, &HirType::Erased, nodes[1])?));
+            }
+            if right == HirType::Erased && can_be_absent(self, nodes[0], &left) {
+                return Ok((self.coerce(lhs, &HirType::Erased, nodes[0])?, rhs));
+            }
+        }
         // **A bigint against an erased value is compared erased.** The backends
         // spell a mixed `Eq` for the primitives they have an arm for -- a
         // string, a number, a boolean against an `NtsValue` -- and a bigint is
