@@ -10,7 +10,7 @@ import {readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {buildRustSelectorMaterial,publishRustSelectorRecord} from './rust-selector-build.ts';
 import {cargoInputNames} from './cargo-input-population.ts';
 import {selectorInstalledSdk,selectorTrackedFiles} from './rust-selector-inputs.ts';
-import {RUST_SELECTOR_RECORD,rustSelectorKeyInputs,type RustSelectorKeyInputs,type RustSelectorRecord,encodeRustSelectorRecord,loadRustSelectorCandidate,parseRustSelectorRecord,validateRustSelectorKey,MAX_RUST_SELECTOR_RECORD_BYTES} from './rust-selector-record.ts';
+import {RUST_SELECTOR_RECORD,rustSelectorKeyInputs,type RustSelectorCandidate,type RustSelectorKeyInputs,type RustSelectorRecord,encodeRustSelectorRecord,loadRustSelectorCandidate,parseRustSelectorRecord,validateRustSelectorKey,MAX_RUST_SELECTOR_RECORD_BYTES} from './rust-selector-record.ts';
 import {acceptedRustSelectorRecord,verifyRustSelectorDerivation} from './rust-selector.ts';
 import {withCommittedSelectorSource,selectorQuestion,type CommittedSelectorSource} from './owed-range.ts';
 import {gitArguments} from './git-arguments/main.ts';
@@ -52,11 +52,11 @@ type Scope={tree:true}|{tree:false;keys:RustSelectorKeyInputs[]};
 /** A change is relevant when the scope observes it. Content edits matter only
  * at an observed path; a membership change also under an observed directory or
  * as a Cargo input name. A content edit this run itself wrote is a delta row. */
-function relevant(root:string,scope:Scope,entry:DirtyEntry,writes:RecordRunWrites):boolean{
+function relevant(digest:(path:string)=>string,scope:Scope,entry:DirtyEntry,writes:RecordRunWrites):boolean{
   if(scope.tree)return entry.path!==RUST_SELECTOR_RECORD;
   if(!observesChange(scope.keys,entry))return false;
   const written=entry.content?writes.get(entry.path):undefined;
-  return written===undefined||createHash('sha256').update(readFileSync(join(root,entry.path))).digest('hex')!==written;
+  return written===undefined||digest(entry.path)!==written;
 }
 /** Whether a change at a path alters what these keys observe. Membership is
  * matched through byte, alias and membership ancestors. Exact directory type
@@ -69,9 +69,9 @@ export function observesChange(keys:readonly RustSelectorKeyInputs[],entry:Dirty
 }
 /** At apply, a selector row keyed to committed sources is stale when another
  * row of the same delta changes a path its key observes. */
-export function rustSelectorDeltaConflict(root:string,body:string,others:readonly {record:string}[]):string|undefined{
+export function rustSelectorDeltaConflict(root:string,body:string,others:readonly {record:string}[],exists=existsSync):string|undefined{
   const keys=[rustSelectorKeyInputs(parseRustSelectorRecord(JSON.parse(body) as unknown))];
-  const other=others.find(row=>row.record!==RUST_SELECTOR_RECORD&&observesChange(keys,{path:row.record,content:existsSync(join(root,row.record))}));
+  const other=others.find(row=>row.record!==RUST_SELECTOR_RECORD&&observesChange(keys,{path:row.record,content:exists(join(root,row.record))}));
   return other&&`its key observes ${other.record}, which another row of this delta changes`;
 }
 function sourceRootIdentity(root:string){
@@ -81,6 +81,45 @@ function sourceRootIdentity(root:string){
     return {dev:info.dev,ino:info.ino,physical:realpathSync.native(root)};
   }catch(error){throw Error('Rust selector source root is not an owned directory: '+root,{cause:error});}
 }
+type FenceState={head:string;dirty:readonly DirtyEntry[]};
+interface FenceObservations<Source extends {revision:string}>{
+  state():FenceState;
+  committed<T>(run:(source:Source)=>T):T;
+  declarations(source:Source):boolean;
+  observe<T>(source:Source,run:(observeKeys:(keys:RustSelectorKeyInputs)=>void)=>T):T;
+  changedQueries():boolean;
+  digest(path:string):string;
+  sameRoot():void;
+}
+
+/** Assess the complete before/after source fence over an owned revision. */
+export function selectorSourceFence<T,Source extends {revision:string}>(
+  root:string,tree:boolean,writes:RecordRunWrites,fx:FenceObservations<Source>,
+  operation:(source:Source,observe:(record:RustSelectorRecord)=>void)=>T,
+):T{
+  const before=fx.state(),keys:RustSelectorKeyInputs[]=[],scope:Scope=tree?{tree:true}:{tree:false,keys};
+  const dirty=(entries:readonly DirtyEntry[])=>entries.some(entry=>relevant(fx.digest,scope,entry,writes))
+    ||entries.some(entry=>!entry.content)&&fx.changedQueries();
+  let assessed=false;
+  const result=fx.committed(source=>{
+    if(source.revision!==before.head)throw Error('Rust selector committed source moved before preparation');
+    if(!fx.declarations(source)){const value=operation(source,()=>{});fx.sameRoot();return value;}
+    if(dirty(before.dirty))throw Error('Rust selector derivation requires committed source inputs: '+root);
+    assessed=true;
+    const value=fx.observe(source,observe=>operation(source,record=>{
+      const inputs=rustSelectorKeyInputs(record);
+      keys.push(inputs);
+      observe(inputs);
+    }));
+    fx.sameRoot();
+    if(dirty(before.dirty))throw Error('Rust selector derivation requires committed source inputs: '+root);
+    return value;
+  });
+  const after=fx.state();
+  if(after.head!==before.head||assessed&&dirty(after.dirty))throw Error('Rust selector committed source changed during assessment');
+  return result;
+}
+
 function fenced<T>(root:string,tree:boolean,writes:RecordRunWrites,operation:(source:CommittedSelectorSource,observe:(record:RustSelectorRecord)=>void)=>T):T{
   root=resolve(root);
   const identity=sourceRootIdentity(root);
@@ -95,7 +134,6 @@ function fenced<T>(root:string,tree:boolean,writes:RecordRunWrites,operation:(so
     const value={head:question(['rev-parse','--verify','HEAD']).trim(),dirty:dirtyEntries(question(['status','--porcelain=v2','-z','--untracked-files=no']))};
     sameRoot();return value;
   };
-  const before=state(),keys:RustSelectorKeyInputs[]=[],scope=():Scope=>tree?{tree:true}:{tree:false,keys};
   const projects=new Map<string,{request:ProjectRequest;files:string}>();
   const facts=new Map<string,{query:RustSelectorKeyInputs['facts'][number];answer:string}>();
   const factAnswer=(source:string,query:RustSelectorKeyInputs['facts'][number])=>{
@@ -114,19 +152,9 @@ function fenced<T>(root:string,tree:boolean,writes:RecordRunWrites,operation:(so
     finally{owner.close();}
     return false;
   };
-  const dirty=(entries:readonly DirtyEntry[])=>entries.some(entry=>relevant(root,scope(),entry,writes))
-    ||entries.some(entry=>!entry.content)&&queryChanges();
-  let assessed=false;
-  const result=withCommittedSelectorSource(root,source=>{
-    if(source.revision!==before.head)throw Error('Rust selector committed source moved before preparation');
-    if(!existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS))){const value=operation(source,()=>{});sameRoot();return value;}
-    // The declarations are read before any key exists; key paths after.
-    if(dirty(before.dirty))throw Error('Rust selector derivation requires committed source inputs: '+root);
-    assessed=true;
+  const observe:FenceObservations<CommittedSelectorSource>['observe']=(source,run)=>{
     const discovery=projectDiscoveryOwner(source.tree);
-    let value:T;
-    try{value=operation(source,record=>{
-      const inputs=rustSelectorKeyInputs(record);keys.push(inputs);
+    try{return run(inputs=>{
       for(const query of inputs.facts){
         const key=JSON.stringify(query);
         if(!facts.has(key))facts.set(key,{query,answer:factAnswer(source.tree,query)});
@@ -141,12 +169,13 @@ function fenced<T>(root:string,tree:boolean,writes:RecordRunWrites,operation:(so
         if(!projects.has(key))projects.set(key,{request,files:selectorHash(discovery.read(request).files)});
       }
     });}finally{discovery.close();}
-    sameRoot();
-    if(dirty(before.dirty))throw Error('Rust selector derivation requires committed source inputs: '+root);
-    return value;
-  });
-  const after=state();if(after.head!==before.head||assessed&&dirty(after.dirty))throw Error('Rust selector committed source changed during assessment');
-  return result;
+  };
+  return selectorSourceFence(root,tree,writes,{
+    state,committed:run=>withCommittedSelectorSource(root,run),
+    declarations:source=>existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS)),
+    observe,changedQueries:queryChanges,sameRoot,
+    digest:path=>createHash('sha256').update(readFileSync(join(root,path))).digest('hex'),
+  },operation);
 }
 /** Derivation observes committed sources; the candidate remains the caller's
  * independently bounded working body. Ignored outputs never enter this key.
@@ -159,47 +188,80 @@ export function withRustSelectorSource<T>(root:string,operation:(source:Committe
 export function withKeyedRustSelectorSource<T>(root:string,writes:RecordRunWrites,operation:(source:CommittedSelectorSource,observe:(record:RustSelectorRecord)=>void)=>T):T{
   return fenced(root,false,writes,operation);
 }
-export function rustSelectorPending(root:string,writes:RecordRunWrites=NO_WRITES):boolean{
-  return withKeyedRustSelectorSource(root,writes,(source,observe)=>{
-    if(!existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS)))return false;
-    if(!existsSync(join(root,RUST_SELECTOR_RECORD)))return true;
-    const candidate=loadRustSelectorCandidate(join(root,RUST_SELECTOR_RECORD),inputs(source.tree,source.dependencyCatalog).key);
-    if(candidate.record)observe(candidate.record);
-    return candidate.state==='pending';
-  });
+type ObserveRecord=(record:RustSelectorRecord)=>void;
+interface SelectorRecordEffects<Source>{
+  fence<T>(root:string,writes:RecordRunWrites,run:(source:Source,observe:ObserveRecord)=>T):T;
+  declarations(source:Source):boolean;
+  exists(path:string):boolean;
+  load(source:Source,path:string):RustSelectorCandidate;
+  verify(source:Source,root:string,path:string,observe:ObserveRecord,report:(message:string)=>void):string|undefined;
+  build(source:Source):RustSelectorRecord;
+  publish(path:string,record:RustSelectorRecord):void;
+  current(source:Source,record:RustSelectorRecord):boolean;
 }
-export function checkRustSelectorRecord(root:string,report:(message:string)=>void):void{
-  // Reports wait for both fences: a refused assessment reports nothing.
-  const reports:string[]=[],held=(message:string)=>{reports.push(message);};
-  const result=withKeyedRustSelectorSource(root,NO_WRITES,(source,observe)=>{
-    const report=held;
-    if(!existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS)))return;
-    if(!existsSync(join(root,RUST_SELECTOR_RECORD))){report(`pending: ${RUST_SELECTOR_CASE} is not recorded in ${RUST_SELECTOR_RECORD} yet`);return;}
+
+export function selectorRecordOperations<Source>(fx:SelectorRecordEffects<Source>){
+  return {
+    rustSelectorPending(root:string,writes:RecordRunWrites=NO_WRITES):boolean{
+      return fx.fence(root,writes,(source,observe)=>{
+        if(!fx.declarations(source))return false;
+        const path=join(root,RUST_SELECTOR_RECORD);
+        if(!fx.exists(path))return true;
+        const candidate=fx.load(source,path);
+        if(candidate.record)observe(candidate.record);
+        return candidate.state==='pending';
+      });
+    },
+    checkRustSelectorRecord(root:string,report:(message:string)=>void):void{
+      // Reports wait for both fences: a refused assessment reports nothing.
+      const reports:string[]=[];
+      const result=fx.fence(root,NO_WRITES,(source,observe)=>{
+        if(!fx.declarations(source))return;
+        const path=join(root,RUST_SELECTOR_RECORD);
+        if(!fx.exists(path)){reports.push(`pending: ${RUST_SELECTOR_CASE} is not recorded in ${RUST_SELECTOR_RECORD} yet`);return;}
+        return fx.verify(source,root,path,observe,message=>{reports.push(message);});
+      });
+      for(const message of reports)report(message);
+      if(result!==undefined)report('Rust selector record '+result);
+    },
+    recordRustSelector(root:string,writes:RecordRunWrites=NO_WRITES):void{
+      // Publication follows source/installation drain and both fences.
+      const record=fx.fence(root,writes,(source,observe)=>{
+        const record=fx.build(source);observe(record);return record;
+      });
+      fx.publish(join(root,RUST_SELECTOR_RECORD),record);
+    },
+    /** An applying candidate body supplies no source authority. */
+    rustSelectorSourceKey(root:string,body:string,writes:RecordRunWrites=NO_WRITES):string|undefined{
+      if(Buffer.byteLength(body)>MAX_RUST_SELECTOR_RECORD_BYTES)throw Error('Rust selector record exceeds committed size budget');
+      const record=parseRustSelectorRecord(JSON.parse(body) as unknown);
+      return fx.fence(root,writes,(source,observe)=>{
+        observe(record);
+        return fx.declarations(source)&&fx.current(source,record)?record.keySha256:undefined;
+      });
+    },
+  };
+}
+
+export const {rustSelectorPending,checkRustSelectorRecord,recordRustSelector,rustSelectorSourceKey}=selectorRecordOperations<CommittedSelectorSource>({
+  fence:withKeyedRustSelectorSource,
+  declarations:source=>existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS)),
+  exists:existsSync,
+  load:(source,path)=>loadRustSelectorCandidate(path,inputs(source.tree,source.dependencyCatalog).key),
+  verify:(source,root,candidatePath,observe,report)=>{
     const {key,build}=inputs(source.tree,source.dependencyCatalog);
-    return verifyRustSelectorDerivation({root:source.tree,candidatePath:join(root,RUST_SELECTOR_RECORD),key,observe,
+    return verifyRustSelectorDerivation({root:source.tree,candidatePath,key,observe,
       accepted:()=>acceptedRustSelectorRecord(root),build:()=>encodeRustSelectorRecord(build()),report});
-  });
-  for(const message of reports)report(message);
-  if(result!==undefined)report('Rust selector record '+result);
-}
-export function recordRustSelector(root:string,writes:RecordRunWrites=NO_WRITES):void{
-  // Publication follows successful source/installation drain and both fences.
-  const record=withKeyedRustSelectorSource(root,writes,(source,observe)=>{const record=encodeRustSelectorRecord(inputs(source.tree,source.dependencyCatalog).build());observe(record);return record;});
-  publishRustSelectorRecord(join(root,RUST_SELECTOR_RECORD),record);
-}
-/** Delta application observes the same committed source as the writer and
- * mandatory derivation. A candidate body supplies no source authority. */
-export function rustSelectorSourceKey(root:string,body:string,writes:RecordRunWrites=NO_WRITES):string|undefined{
-  if(Buffer.byteLength(body)>MAX_RUST_SELECTOR_RECORD_BYTES)throw Error('Rust selector record exceeds committed size budget');
-  const record=parseRustSelectorRecord(JSON.parse(body) as unknown);
-  return withKeyedRustSelectorSource(root,writes,(source,observe)=>{observe(record);
-    return existsSync(join(source.tree,RUST_RUNTIME_DECLARATIONS))&&validateRustSelectorKey(record,inputs(source.tree,source.dependencyCatalog).key).state==='key-current'?record.keySha256:undefined;});
-}
+  },
+  build:source=>encodeRustSelectorRecord(inputs(source.tree,source.dependencyCatalog).build()),
+  publish:publishRustSelectorRecord,
+  current:(source,record)=>validateRustSelectorKey(record,inputs(source.tree,source.dependencyCatalog).key).state==='key-current',
+});
 /** A records run names what it wrote as `--run-written <sha256>:<path>`. */
 export function runWritesArguments(writes:RecordRunWrites):string[]{
   return [...writes].sort(([a],[b])=>a.localeCompare(b,'en')).flatMap(([path,sha256])=>['--run-written',sha256+':'+path]);
 }
-function parseWriteArguments(args:readonly string[]):RecordRunWrites{
+export function parseWriteArguments(args:readonly string[]):RecordRunWrites{
   if(args[0]!=='--write')throw Error('usage: rust-selector-write.ts --write [--run-written <sha256>:<path>]...');
   const writes=new Map<string,string>();
   for(let at=1;at<args.length;at+=2){

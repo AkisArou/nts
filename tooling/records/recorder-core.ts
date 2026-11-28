@@ -49,7 +49,6 @@ export interface RecordFamily{
  unreadableRows?:boolean;
 }
 export type RecordTable=Readonly<Record<string,{family:RecordFamily;steps:readonly string[];part:Part}>>;
-const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 const inCheckout = (root: string) => existsSync(join(root, ".git"));
 
 export type SourceRevision = { commit: string; env?: NodeJS.ProcessEnv };
@@ -119,10 +118,33 @@ function keepDelta(file: string, delta: Delta): void {
   renameSync(partial, file);
 }
 
+/** Repository observations and writes made by a recorder transaction. */
+export interface RecordStorage {
+  read(path: string): Buffer | null;
+  write(path: string, text: string): void;
+  remove(path: string): void;
+  head(root: string): string | null;
+  committed(root: string, file: string): string | null;
+  delta(path: string, value: Delta): void;
+}
+
+const repositoryStorage: RecordStorage = {
+  read: path => existsSync(path) ? readFileSync(path) : null,
+  write(path, text) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  },
+  remove: path => rmSync(path, { force: true }),
+  head: headCommit,
+  committed: committedBytes,
+  delta: keepDelta,
+};
+
 /** Bind transport to exactly the families this consumer owns. No family is discovered implicitly. */
-export function createRecorder(table:RecordTable,defaultRun:Runner=()=>{throw Error('recorder command runner was not supplied');},context:RecordContext={}){
+export function createRecorder(table:RecordTable,defaultRun:Runner=()=>{throw Error('recorder command runner was not supplied');},context:RecordContext={},storage:RecordStorage=repositoryStorage){
  const KINDS=Object.keys(table);
- const scoped=(root:string)=>createRecorder(Object.fromEntries(Object.entries(table).map(([kind,row])=>[kind,{...row,family:row.family.scope?.(root,context)??row.family}])),defaultRun,context);
+ const scoped=(root:string)=>createRecorder(Object.fromEntries(Object.entries(table).map(([kind,row])=>[kind,{...row,family:row.family.scope?.(root,context)??row.family}])),defaultRun,context,storage);
+ const read=(root:string,file:string)=>storage.read(join(root,file))?.toString('utf8')??null;
  const family=(kind:string)=>{const row=table[kind];if(!row)throw new MalformedDelta('malformed records delta: no recorder is of kind '+kind);return row.family;};
  const partOf=(kind:string):Part=>{family(kind);return table[kind]!.part;};
  const findPending=(root:string,kind:string,run:RecordRun=NO_RUN):Pending[]=>family(kind).pending(root,run).map(one=>({kind,name:one.name,record:one.record}));
@@ -150,14 +172,14 @@ function acceptedIn(root: string, run: string): { byKind: Map<string, Pending[]>
 
 function snapshot(root: string, kind: string, pending: readonly Pending[]): Map<string, string | null> {
   const files = new Set([...recordFiles(root, kind), ...pending.map(one => one.record)]);
-  return new Map([...files].map(file => [file, existsSync(join(root, file)) ? read(root, file) : null]));
+  return new Map([...files].map(file => [file, read(root, file)]));
 }
 
 function recordPending(root: string, kinds: readonly string[], run: Runner = defaultRun, say = (line: string) => console.log(line), accepted: ReadonlyMap<string, readonly Pending[]> = new Map(), delta?: string, listed: ReadonlyMap<string, readonly Pending[]> = new Map()): number {
   if(kinds.some(kind=>family(kind).scope))return scoped(root).recordPending(root,kinds,run,say,accepted,delta,listed);
   let failed = 0, recorded = 0;
-  const out: Delta = { version: 1, commit: headCommit(root), headers: {}, rows: [] };
-  if (delta) keepDelta(delta, out);
+  const out: Delta = { version: 1, commit: storage.head(root), headers: {}, rows: [] };
+  if (delta) storage.delta(delta, out);
   // The run's own write ledger: whether each touched path was committed when
   // the run first changed it, and the bytes the run last left there.
   const committedAtStart = new Map<string, boolean>(), written = new Map<string, string>(), ledger: RecordRun = { written };
@@ -187,28 +209,28 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
     failed += family(kind).afterRuns?.(root,before,say) ?? 0;
     const changed: Omit<DeltaRow, "sources">[] = [];
     for (const [file, was] of before) {
-      const now = existsSync(join(root, file)) ? read(root, file) : null;
+      const now = read(root, file);
       const names = new Set(pending.filter(one => one.record === file).map(one => one.name));
       try {
         for (const row of auditRecord(kind, file, was, now, names, root)) { say(`  recorded ${file}: ${row}`); recorded += 1; }
         if (now !== null && now !== was) changed.push(...changedRows(kind, file, was, now));
       } catch (error) {
         say(`  REFUSED ${error instanceof Error ? error.message : String(error)}; put back as it was`);
-        if (was === null) rmSync(join(root, file), { force: true }); else writeFileSync(join(root, file), was);
+        if (was === null) storage.remove(join(root, file)); else storage.write(join(root, file), was);
         failed += 1;
       }
     }
     for (const [file, was] of before) {
-      const path = join(root, file), now = existsSync(path) ? readFileSync(path) : null;
+      const now = storage.read(join(root, file));
       if (now === null ? was === null : was !== null && now.equals(Buffer.from(was))) continue;
-      if (!committedAtStart.has(file)) committedAtStart.set(file, was !== null && committedBytes(root, file) === was);
+      if (!committedAtStart.has(file)) committedAtStart.set(file, was !== null && storage.committed(root, file) === was);
       if (committedAtStart.get(file) && now !== null) written.set(file, sha256(now)); else written.delete(file);
     }
     // A record file outside the snapshot is one no recorder of this kind may write.
     for (const file of recordFiles(root, kind)) {
       if (before.has(file)) continue;
       say(`  REFUSED ${file} was written, and no pending case lacks it; removed`);
-      rmSync(join(root, file), { force: true });
+      storage.remove(join(root, file));
       failed += 1;
     }
     if (delta && changed.length) {
@@ -220,9 +242,9 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
         if (!digest) { say(`  REFUSED ${row.record}: ${row.case} is recorded, but none of its sources is in the tree; it is not in the delta`); failed += 1; continue; }
         out.rows.push({ ...row, sources: digest });
         // What a tree without this record yet starts it from.
-        if (family(kind).lineHeader) out.headers[row.record] ??= read(root, row.record).split("\n", 1)[0]!;
+        if (family(kind).lineHeader) out.headers[row.record] ??= read(root, row.record)!.split("\n", 1)[0]!;
       }
-      keepDelta(delta, out);
+      storage.delta(delta, out);
     }
   }
   if (delta) say(`record-pending: the delta of its ${out.rows.length} row(s) is ${delta}`);
@@ -242,7 +264,7 @@ async function applyDelta(root: string, delta: Delta, options: ApplyOptions = {}
   checkDelta(delta);
   const counts: ApplyCounts = { applied: 0, already: 0, skipped: 0 };
   const since = delta.commit ? ` since ${delta.commit.slice(0, 12)}` : "";
-  const head = headCommit(root);
+  const head = storage.head(root);
   say(`record-pending --apply: ${delta.rows.length} row(s) recorded${delta.commit ? ` at ${delta.commit.slice(0, 12)}` : ""}, into ${root}${head ? ` at ${head.slice(0, 12)}` : ""}`);
   const skipped = new Set<DeltaRow>();
   const skip = (row: DeltaRow, why: string) => { skipped.add(row); say(`  skipped ${row.record}: ${row.case}: ${why}; the next records run takes it up`); counts.skipped += 1; };
@@ -250,7 +272,7 @@ async function applyDelta(root: string, delta: Delta, options: ApplyOptions = {}
   // The tree's own records: each one's text, and a line record's rows by key.
   const texts = new Map<string, string | null>(), lines = new Map<string, Map<string, string>>();
   const textOf = (record: string) => {
-    if (!texts.has(record)) texts.set(record, existsSync(join(root, record)) ? read(root, record) : null);
+    if (!texts.has(record)) texts.set(record, read(root, record));
     return texts.get(record)!;
   };
   const rowOf = (row: DeltaRow): string | null => {
@@ -335,8 +357,7 @@ async function applyDelta(root: string, delta: Delta, options: ApplyOptions = {}
       }
     }
     if (!applied.length) continue;
-    mkdirSync(dirname(join(root, record)), { recursive: true });
-    writeFileSync(join(root, record), text!);
+    storage.write(join(root, record), text!);
     for (const row of applied) { say(`  applied ${record}: ${row.case} (${row.before === null ? "pending" : "an accepted change"})`); counts.applied += 1; }
   }
   say(appliedLine(counts));
