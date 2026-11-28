@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {join,relative} from 'node:path';
-import {test} from 'node:test';
+import {beforeEach,test} from 'node:test';
+import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {selectorRecordFamily} from '../gate/rust-selector-record-family.ts';
 import {RUST_SELECTOR_RECORD,encodeRustSelectorRecord,parseRustSelectorRecord} from '../gate/rust-selector-record.ts';
 import {
@@ -9,6 +10,8 @@ import {
 } from '../gate/rust-selector-write.ts';
 import {parseDelta,serializeDelta} from './delta.ts';
 import {createRecorder,type RecordFamily,type RecordStorage,type Runner} from './recorder-core.ts';
+
+beforeEach(rejectLiveTestEffects);
 
 const ROOT='/selector-fixture';
 const DELTA='/selector-run/delta.json';

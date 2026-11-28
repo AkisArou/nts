@@ -132,6 +132,57 @@ export function runBoundReason(state: ProgressState, bounds: RunBounds, disk?: {
 const positive = (value: number) => Number.isFinite(value) && value > 0;
 const validBounds = (bounds: RunBounds) => positive(bounds.stall_s) && [bounds.lifecycle_s, bounds.cpu_s].every(bound => bound === null || positive(bound));
 
+type MeasurementSample = {
+  now: number;
+  wallNow: number;
+  cpu: CpuSample;
+  wait: LedgerWait | null;
+  disk: TemporaryDiskWait | null;
+  steps?: StepLifecycle;
+};
+
+/** Observe a ready scope. Time before the readiness byte belongs to setup. */
+export class MeasurementBound {
+  readonly #bounds: RunBounds;
+  readonly #bound: ProgressBound;
+  #state: ProgressState | undefined;
+  #waiting: MeasurementProgress["waiting"] = null;
+  #disk: NonNullable<MeasurementProgress["disk"]> | null = null;
+  #lastDisk: TemporaryDiskWait | null = null;
+  #diskStalled = 0;
+
+  constructor(bounds: RunBounds, startedMs: number) {
+    this.#bounds = bounds;
+    this.#bound = new ProgressBound({
+      stall_s: bounds.stall_s,
+      ...(bounds.lifecycle_s === null ? {} : { lifecycle_s: bounds.lifecycle_s }),
+      ...(bounds.cpu_s === null ? {} : { cpu_s: bounds.cpu_s }),
+    }, startedMs);
+  }
+
+  observe(sample: MeasurementSample): string | null {
+    const { now, cpu, wait, disk, steps } = sample, observed_since = new Date(sample.wallNow).toISOString();
+    const stalledBefore = this.#state?.stalled_s ?? 0;
+    this.#state = this.#bound.observe(now, wait?.kind, cpu, steps);
+    // Like a ledger wait, the interval belongs to the disk wait at its start.
+    if (this.#disk) this.#diskStalled += this.#state.stalled_s - stalledBefore;
+    const previousWait = this.#waiting;
+    this.#waiting = wait === null ? null : previousWait?.kind === wait.kind && previousWait.id === wait.id
+      && previousWait.behind?.id === wait.behind?.id ? previousWait : { ...wait, observed_since };
+    this.#disk = disk === null ? null : { ...disk, observed_since: this.#disk?.id === disk.id ? this.#disk.observed_since : observed_since };
+    if (disk) this.#lastDisk = disk;
+    return this.#state.expired
+      ? runBoundReason(this.#state, this.#bounds, this.#lastDisk ? { wait: this.#lastDisk, stalled_s: this.#diskStalled } : undefined)
+      : null;
+  }
+
+  progress(identity: Pick<MeasurementProgress, "writer" | "rank" | "group" | "live" | "updated_at" | "held">): MeasurementProgress | null {
+    if (!this.#state) return null;
+    const { expired: _, ...state } = this.#state;
+    return { version: 1, ...identity, bounds: this.#bounds, ...state, waiting: this.#waiting, disk: this.#disk, disk_stalled_s: this.#diskStalled };
+  }
+}
+
 async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, command: string[]): Promise<number> {
   if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !command.length) {
     throw new Error("a full-check measurement needs a run, its own slice, positive bounds and a rank");
@@ -154,18 +205,13 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     try { stopToolingSlice(slice); }
     catch (error) { console.error("full check run bound could not stop its slice:", error); }
   };
-  let group = "", state: ProgressState | undefined, waiting: MeasurementProgress["waiting"] = null, written = -Infinity;
-  // The run's disk wait now, the last one seen, and the stall taken while one was seen.
-  let disk: NonNullable<MeasurementProgress["disk"]> | null = null, lastDisk: TemporaryDiskWait | null = null, diskStalled = 0;
-  const limits = { stall_s: bounds.stall_s, ...(bounds.lifecycle_s === null ? {} : { lifecycle_s: bounds.lifecycle_s }),
-    ...(bounds.cpu_s === null ? {} : { cpu_s: bounds.cpu_s }) };
+  let group = "", written = -Infinity;
   // Made when the run's command is in its slice: until then nothing of the run exists to measure.
-  let bound: ProgressBound | undefined;
+  let bound: MeasurementBound | undefined;
   const receipt = (live: boolean) => {
-    if (!state) return;
-    const { wall_s, used_s, stalled_s, cpu_s, cpu_lost_s, outside_s, waited_s } = state;
-    const progress: MeasurementProgress = { version: 1, writer, live, updated_at: new Date(host.wallNow()).toISOString(), bounds, rank, group,
-      wall_s, used_s, stalled_s, cpu_s, cpu_lost_s, outside_s, waited_s, waiting, disk, disk_stalled_s: diskStalled, held };
+    if (!bound) return;
+    const progress = bound.progress({ writer, live, updated_at: new Date(host.wallNow()).toISOString(), rank, group, held });
+    if (!progress) return;
     try {
       const file = join(run, MEASUREMENT_PROGRESS);
       writeFileSync(`${file}.next`, JSON.stringify(progress) + "\n");
@@ -208,18 +254,11 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   };
   const sample = () => {
     if (!bound) return;
-    const now = host.now(), found = wait(), stalledBefore = state?.stalled_s ?? 0;
-    state = bound.observe(now, found?.kind, cpu(), steps());
+    const now = host.now();
+    const reason = bound.observe({ now, wait: wait(), cpu: cpu(), steps: steps(), disk: diskWait(), wallNow: host.wallNow() });
     // Each sample's cgroup reading and peak: a bound may stop the slice before the end is written.
     follow?.observe(group); followPeak();
-    // Like a ledger wait, the interval belongs to the disk wait seen at its start.
-    if (disk) diskStalled += state.stalled_s - stalledBefore;
-    waiting = found === null ? null
-      : waiting?.kind === found.kind && waiting.id === found.id && waiting.behind?.id === found.behind?.id ? waiting : { ...found, observed_since: new Date(host.wallNow()).toISOString() };
-    const short = diskWait();
-    disk = short === null ? null : { ...short, observed_since: disk?.id === short.id ? disk.observed_since : new Date(host.wallNow()).toISOString() };
-    if (short) lastDisk = short;
-    if (state.expired) expire(runBoundReason(state, bounds, lastDisk ? { wait: lastDisk, stalled_s: diskStalled } : undefined));
+    if (reason) expire(reason);
     if (expired || now - written >= RECEIPT_MS) { receipt(!expired); written = now; }
   };
   let timer:NodeJS.Timeout|undefined,acquired=false;
@@ -268,7 +307,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     status = await new Promise<number>((resolve, reject) => {
       const ready = (child.stdio as readonly (Readable | Writable | null | undefined)[])[READY_FD] as Readable;
       ready.once("data", () => {
-        bound = new ProgressBound(limits, host.now()); stage = "running";
+        bound = new MeasurementBound(bounds, host.now()); stage = "running";
         try { sample(); }
         catch (error) { expire(`full check run bound cannot observe its slice: ${String(error)}`); }
       });

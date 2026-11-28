@@ -13,17 +13,16 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import {rejectLiveTestEffects} from "../gate/reject-live-test-effects.ts";
 import {spawn} from "node:child_process";
 import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, runDiskCapacity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
-import { MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { MeasurementBound, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { enterLine, readLine } from "../gate/live-admission.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { once } from "node:events";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { readState } from "./state.ts";
 import { alive, OOM_SCORE, processIdentity, readLedger, reserve, type Priority } from "../gate/memory-ledger.ts";
-import { CPU_WEIGHT, RANK_SLICES } from "../gate/ranks.ts";
-import { inheritedCpus, gateCpus } from "../gate/affinity.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { spawnTest,waitFor } from "../gate/test-wait.ts";
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
@@ -33,6 +32,7 @@ import {nodeInstallation} from "../gate/toolchain-fixture.ts";
 import {candidateEnvironmentFixture,candidateVersion,resolutionSubject,assertSessionClosed} from './run-environment-fixture.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
+import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {fixtureToolingSlice} from '../gate/tooling-slice-fixture.ts';
@@ -134,86 +134,79 @@ const entry=(fields:Record<string,unknown>)=>{
 };
 const putWaiting=(ledger:string,value:{id:string})=>writeFileSync(join(ledger,"waiting",`${value.id}.json`),JSON.stringify(value));
 
-test("a run of sleeping processes is held at its stall bound, with the bound and its measured progress, even beside a green summary",t=>{
-  const m=measured(t,"stall",{stall:2},()=>["tail","-f","/dev/null"]);
-  writeFileSync(join(m.run,"summary.json"),JSON.stringify({
-    identities:{commit:COMMIT},environment:{canonical:true},steps:[{name:"program-oracles",verdict:"PASS"}],
-  }));
-  const result=spawnTest("systemd-run",m.args,{encoding:"utf8"});
-  assert.equal(result.status,124,result.stdout+result.stderr);
-  const read=readSummary(m.run,COMMIT,["program-oracles"]);
-  assert.equal(read.steps["program-oracles"],"HELD");
-  assert.match(read.reasons["program-oracles"]!,/^full check run made no progress outside waits for its stall bound of 2 s: in \d+ s it ran [\d.]+ cpu-s, lost \d+ s to higher-ranked CPU work and stalled \d+ s$/);
-  const progress=m.progress()!;
-  assert.deepEqual([progress.live,progress.held===read.reasons["program-oracles"]],[false,true]);
-  assert.ok(progress.stalled_s>=2&&progress.wall_s<20,JSON.stringify(progress));
-});
-
-// A run whose one command asks for a 1 GiB temporary through the one disk
-// wait owner, on a fixture disk of `freeGiB`; the floor is 40 GiB. Its clock
-// is the fixture's: the waiter's startup, however slowly a loaded machine
-// brings it up, spends nothing of the stall bound, which counts only time the
-// fixture moves after the waiter's own report. The bound is longer than one
-// tick: the measurement samples every second, so at most the first tick after
-// the report precedes the sample that sees the wait, and every later one is
-// stall the wait takes. No raw timing site is added:
-// the one remaining bound is the unit's RuntimeMaxSec, a runaway backstop
-// whose expiry is a failure, never a pass -- as for a run that waited for disk
-// without reporting it, which would stand there until the backstop.
-function diskWaiter(t:{after(fn:()=>void|Promise<void>):void},name:string,freeGiB:number){
-  return measured(t,name,{stall:8},run=>[process.execPath,"--input-type=module","-e",`import {TemporaryAdmission} from ${JSON.stringify(new URL("../gate/admission.ts",import.meta.url).href)};
-const admission=new TemporaryAdmission({path:${JSON.stringify(join(run,"capture"))},context:{kind:"standalone"},reservedBytes:2**30});
-const {lease}=await admission.acquire({what:"fixture capture"});lease.release();`],{freeDiskBytes:freeGiB*GiB,ownedClock:true});
+function observedMeasurement(stall_s:number,lifecycle_s:number|null=null,started=0){
+  const bound=new MeasurementBound({stall_s,lifecycle_s,cpu_s:null},started);
+  let held:string|null=null,now=started;
+  return {
+    sample(at:number,change:Partial<Parameters<MeasurementBound['observe']>[0]>={}){
+      now=at;
+      held=bound.observe({now,wallNow:now,cpu:{usageUsec:0,waitingUsec:0},wait:null,disk:null,
+        ...(lifecycle_s===null?{}:{steps:{events:0,running:0}}),...change});
+      return held;
+    },
+    progress(live=false){
+      return bound.progress({live,held,rank:'full-check',group:'/full-check',updated_at:new Date(now).toISOString(),
+        writer:{boot:'fixture',pid:1,start:'1'}})!;
+    },
+  };
 }
 
-test("a run whose temporary waits for disk is held at its stall bound, and its reason names the wait",async t=>{
-  const m=diskWaiter(t,"disk-wait",39.5);
-  m.start();
-  // The admission records its wait before it reports it (admission.ts).
-  await waitFor("the waiter to report its disk wait",()=>/disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor/.test(m.output()),{stopped:m.stopped});
-  assert.equal(m.progress()?.wall_s??0,0,"no tick lands before the wait is reported");
-  // Only now does the run's clock move: each tick is time it waits for disk.
-  for(let ticks=0;!m.progress()?.held;ticks++){assert.ok(ticks<6,`held within six ticks: ${JSON.stringify(m.progress())}`);await tick(m);}
-  assert.equal(await m.status(),124,m.output());
-  const held=readFileSync(join(m.run,MEASUREMENT_HOLD),"utf8").trim();
-  assert.match(held,/^full check run made no progress outside waits for its stall bound of 8 s: in \d+ s it ran [\d.]+ cpu-s, lost \d+ s to higher-ranked CPU work and stalled \d+ s; \d+ s of its stall waiting for disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor$/,"a disk wait is named, never excused");
-  const progress=m.progress()!;
+test("a run of sleeping processes is held at its stall bound, with the bound and its measured progress, even beside a green summary",t=>{
+  rejectLiveTestEffects(t);
+  const run='/runs/core-sleeping';
+  const m=observedMeasurement(2);
+  assert.equal(m.sample(0),null);
+  assert.equal(m.sample(1000),null);
+  const held=m.sample(2000);
+  assert.equal(held,"full check run made no progress outside waits for its stall bound of 2 s: in 2 s it ran 0.0 cpu-s, lost 0 s to higher-ranked CPU work and stalled 2 s");
+  const files=new Map([
+    [join(run,"summary.json"),JSON.stringify({identities:{commit:COMMIT},environment:{canonical:true},steps:[{name:"program-oracles",verdict:"PASS"}]})],
+    [join(run,MEASUREMENT_HOLD),held!+"\n"],
+  ]);
+  const read=readSummary(run,COMMIT,["program-oracles"],undefined,path=>files.get(path)??null);
+  assert.equal(read.steps["program-oracles"],"HELD");
+  assert.equal(read.reasons["program-oracles"],held);
+  assert.deepEqual([m.progress().live,m.progress().held,m.progress().stalled_s],[false,held,2]);
+});
+
+const disk:TemporaryDiskWait={id:'capture',pid:1,identity:'fixture',cgroup:'/full-check',path:'/runs/capture',
+  bytes:GiB,what:'fixture capture',since:'1970-01-01T00:00:00.000Z',freeBytes:39.5*GiB,floorBytes:40*GiB,holders:[]};
+
+test("a run whose temporary waits for disk is held at its stall bound, and its reason names the wait",t=>{
+  rejectLiveTestEffects(t);
+  const m=observedMeasurement(8);
+  assert.equal(m.sample(0,{disk}),null);
+  assert.equal(m.progress().wall_s,0);
+  assert.equal(m.sample(7000,{disk}),null);
+  const held=m.sample(8000,{disk}),progress=m.progress();
+  assert.match(held!,/^full check run made no progress outside waits for its stall bound of 8 s: in 8 s it ran 0\.0 cpu-s, lost 0 s to higher-ranked CPU work and stalled 8 s; 8 s of its stall waiting for disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor$/);
   assert.equal(progress.held,held);
-  assert.ok((progress.disk_stalled_s??0)>0,JSON.stringify(progress));
+  assert.equal(progress.disk_stalled_s,8);
   assert.equal(progress.disk?.what,"fixture capture");
   assert.equal(progress.waited_s.memory??0,0,"a disk wait spends the stall bound");
 });
 
-test("a run whose temporary has its disk is admitted at once, with no disk wait and no hold",async t=>{
-  const m=diskWaiter(t,"disk-free",60);
-  m.start();
-  // The clock never moves: the run ends on its own, or its admission reports a wait.
-  await waitFor("the run to end or its admission to report a disk wait",()=>m.stopped()!==undefined||/disk: /.test(m.output()));
-  assert.doesNotMatch(m.output(),/disk: /,"free disk reports nothing");
-  assert.equal(await m.status(),0,m.output());
-  assert.equal(existsSync(join(m.run,MEASUREMENT_HOLD)),false);
-  const progress=m.progress()!;
+test("a run whose temporary has its disk is admitted at once, with no disk wait and no hold",t=>{
+  rejectLiveTestEffects(t);
+  const m=observedMeasurement(8);
+  assert.equal(m.sample(0),null);
+  assert.equal(m.sample(1000,{cpu:{usageUsec:1000000,waitingUsec:0}}),null);
+  const progress=m.progress();
   assert.deepEqual([progress.disk,progress.disk_stalled_s,progress.held],[null,0,null]);
 });
 
 test("a run outranked for CPU by a weighted spinner, but progressing, is never held, however long past its stall and lifecycle bounds it runs",t=>{
-  // One CPU of this process's, outside the measurement core, for the spinner and the run alike.
-  const cpu=gateCpus(inheritedCpus()).split(",").at(-1)!.split("-").at(-1)!;
-  const spinner=`nts-test-full-check-spinner-${randomUUID()}`;
-  t.after(()=>{spawnTest("systemctl",["--user","stop",spinner],{encoding:"utf8"});});
-  // The spinner at an agent's weight, the run's root at the full check's: siblings in the full check's rank
-  // slice (ranks.ts), whose own weight against the other ranks rank-slices.ts sets and this test leaves alone.
-  const spun=spawnTest("systemd-run",["--user",`--unit=${spinner}`,`--slice=${RANK_SLICES["full-check"]}`,`--property=CPUWeight=${CPU_WEIGHT.agent}`,"--collect","--quiet",
-    "-p","LimitCORE=0","-p","RuntimeMaxSec=120s","taskset","-c",cpu,"sh","-c","while :; do :; done"],{encoding:"utf8"});
-  assert.equal(spun.status,0,spun.stderr);
-  // Its work runs outside any step, as a release build does: the lifecycle bound holds it no more than the stall bound.
-  const m=measured(t,"outranked",{stall:2,lifecycle:2},()=>["taskset","-c",cpu,"sh","-c","i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],{slice:newToolingSlice(true,{},"full-check")});
-  const result=spawnTest("systemd-run",m.args,{encoding:"utf8"});
-  assert.equal(result.status,0,result.stdout+result.stderr);
-  assert.equal(existsSync(join(m.run,"measurement-hold.txt")),false,"never held");
-  const progress=m.progress()!;
-  assert.equal(progress.held,null);
-  assert.ok(progress.wall_s>2&&progress.cpu_lost_s>2&&progress.stalled_s<2&&progress.outside_s<2,`it ran past its stall and lifecycle bounds, losing the CPU to the spinner: ${JSON.stringify(progress)}`);
+  rejectLiveTestEffects(t);
+  const m=observedMeasurement(2,2);
+  assert.equal(m.sample(0),null);
+  assert.equal(m.sample(8000,{cpu:{usageUsec:1000000,waitingUsec:7000000}}),null);
+  const progress=m.progress();
+  assert.deepEqual([progress.wall_s,progress.cpu_lost_s,progress.stalled_s,progress.outside_s,progress.held],[8,7,0,1,null]);
+
+  // The same wall time and actual CPU with no runnable wait spends the stall bound.
+  const sleeping=observedMeasurement(2,2);
+  sleeping.sample(0);
+  assert.match(sleeping.sample(8000,{cpu:{usageUsec:1000000,waitingUsec:0}})!,/stall bound of 2 s/);
 });
 
 test("a run whose own request waits behind a never-released higher-ranked one is not held, and the status names that request and since when",async t=>{
@@ -349,15 +342,15 @@ for(const [what,script,status] of [["exits 3","process.exit(3)",3],["is killed b
 });
 
 test("a run that spins after its last step is held at its lifecycle bound, with no step progress named",t=>{
-  const lifecycle=pathToFileURL(fileURLToPath(new URL("../gate/run-lifecycle.ts",import.meta.url))).href;
-  const m=measured(t,"lifecycle",{stall:60,lifecycle:2},run=>[process.execPath,"--input-type=module","-e",
-    `const {RunLifecycleFeed}=await import(${JSON.stringify(lifecycle)});const feed=new RunLifecycleFeed(${JSON.stringify(run)});feed.started("only");feed.finished("only");for(;;){}`]);
-  const result=spawnTest("systemd-run",m.args,{encoding:"utf8"});
-  assert.equal(result.status,124,result.stdout+result.stderr);
-  assert.match(readFileSync(join(m.run,"measurement-hold.txt"),"utf8"),/^full check run made no step progress for its lifecycle bound of 2 s: no step ran, started or finished for \d+ s of its own time: in \d+ s it ran [\d.]+ cpu-s/);
-  const progress=m.progress()!;
-  // On a loaded machine the spinner may also lose the CPU or wait on its own startup; what holds it is the lifecycle, far inside its stall bound.
-  assert.ok(progress.outside_s>=2&&progress.stalled_s<60&&progress.cpu_s>0,`only its lifecycle held it: ${JSON.stringify(progress)}`);
+  rejectLiveTestEffects(t);
+  const m=observedMeasurement(60,2);
+  assert.equal(m.sample(0,{steps:{events:1,running:1}}),null);
+  assert.equal(m.sample(1000,{steps:{events:2,running:0},cpu:{usageUsec:1000000,waitingUsec:0}}),null);
+  assert.equal(m.sample(2000,{steps:{events:2,running:0},cpu:{usageUsec:2000000,waitingUsec:0}}),null);
+  assert.match(m.sample(3000,{steps:{events:2,running:0},cpu:{usageUsec:3000000,waitingUsec:0}})!,
+    /^full check run made no step progress for its lifecycle bound of 2 s: no step ran, started or finished for 2 s of its own time: in 3 s it ran 3\.0 cpu-s/);
+  const progress=m.progress();
+  assert.deepEqual([progress.outside_s,progress.stalled_s,progress.cpu_s],[2,0,3]);
 });
 
 test("the full check launches each measured commit with its pin, including historical commits",async t=>{
@@ -543,7 +536,8 @@ test('the real pinned wrapper preserves the tree lock across candidate environme
   const cargo=join(bin,'cargo');writeFileSync(cargo,'#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\nprintf "#!/bin/sh\\n" > "$CARGO_TARGET_DIR/release/nts"\n');chmodSync(cargo,0o755);
   writeFileSync(join(bin,'rustup'),'#!/bin/sh\nprintf \'no overrides\\n\'\n',{mode:0o755});
   nodeInstallation(installations,process.versions.node,join(repo.dir,'nodes.jsonl'));
-  const subject=resolutionSubject(observed,session,1)+generatedJavaScript(`import assert from 'node:assert/strict';assert.equal(process.env.NTS_GATE_LOCK_FD,undefined);\nimport {GateResource} from ${JSON.stringify(new URL('../gate/gate-resource.ts',import.meta.url).href)};assert.equal(GateResource.tryAcquire(process.env.NTS_GATE_TREE+'.lock'),null);\nimport {durableRecord as publishSummary} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};publishSummary(process.env.NTS_GATE_RUN_DIR+'/summary.json',{identities:{commit:process.argv[2]},environment:{canonical:true},steps:[{name:'tooling',verdict:'FAIL'}]});\n`);
+  const subject=resolutionSubject(observed,session,1)+generatedJavaScript(`import assert from 'node:assert/strict';assert.equal(process.env.NTS_GATE_LOCK_FD,undefined);\nimport {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
+import {GateResource} from ${JSON.stringify(new URL('../gate/gate-resource.ts',import.meta.url).href)};assert.equal(GateResource.tryAcquire(process.env.NTS_GATE_TREE+'.lock'),null);\nimport {durableRecord as publishSummary} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};publishSummary(process.env.NTS_GATE_RUN_DIR+'/summary.json',{identities:{commit:process.argv[2]},environment:{canonical:true},steps:[{name:'tooling',verdict:'FAIL'}]});\n`);
   repo.git(['add','-f','tooling','.tool-versions']);repo.git(['commit','-qm','private candidate inputs']);
   const script=readFileSync(new URL('../gate/pinned.sh',import.meta.url),'utf8');
   const commit=repo.commit({'tooling/gate/pinned.sh':script,'subject.ts':subject,'tooling/gate/all.sh':`#!/bin/sh\nif [ "$1" = --list ];then echo tooling; exit 0;fi\nexec node subject.ts "$(git rev-parse HEAD)"\n`},'real pinned control');

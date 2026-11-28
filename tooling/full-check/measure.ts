@@ -89,7 +89,9 @@ type Summary = {
 };
 
 const PLATFORM_STEPS = new Set(Object.values(PLATFORM_PROGRAMS).map(programs => programs.step));
-const logOf = (run: string, step: string) => { try { return readFileSync(join(run, `${step}.log`), "utf8"); } catch { return ""; } };
+type RunText = (path: string) => string | null;
+const runText: RunText = path => existsSync(path) ? readFileSync(path, "utf8") : null;
+const logOf = (run: string, step: string, read: RunText) => { try { return read(join(run, `${step}.log`)) ?? ""; } catch { return ""; } };
 
 /** Complete census verdict detail only; an exit status or truncated list proves no identity. */
 export function censusFailureIdentity(text: string): string[] | undefined {
@@ -157,32 +159,35 @@ export function toolingFailureIdentity(text: string): string[] | undefined {
   return failed.length ? [...new Set(failed)].sort() : undefined;
 }
 
-export function readFailureIdentities(run: string, steps: readonly string[]): Record<string, string[]> {
+export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};
   for (const step of steps) {
-    const identity = step === "tooling" ? readToolingIdentity(run) : censusFailureIdentity(logOf(run, step));
+    const identity = step === "tooling" ? readToolingIdentity(run, read) : censusFailureIdentity(logOf(run, step, read));
     if (identity) failures[step] = identity;
   }
   return failures;
 }
 
-function readToolingIdentity(run: string): string[] | undefined {
-  try { return toolingFailureIdentity(readFileSync(join(run, TOOLING_RAW_LOG), "utf8")); } catch { return undefined; }
+function readToolingIdentity(run: string, read: RunText): string[] | undefined {
+  try { return toolingFailureIdentity(read(join(run, TOOLING_RAW_LOG)) ?? ""); } catch { return undefined; }
 }
 
 /** What a run's summary says of each requested step; anything it cannot vouch for is held. */
-export function readSummary(run: string, commit: string, requested: readonly string[], unrun: UnrunPolicy = PLATFORMS_UNRUN_OK): Pick<Measurement, "steps" | "reasons" | "failures"> {
+export function readSummary(run: string, commit: string, requested: readonly string[], unrun: UnrunPolicy = PLATFORMS_UNRUN_OK, read: RunText = runText): Pick<Measurement, "steps" | "reasons" | "failures"> {
   const steps: Record<string, StepResult> = {}, reasons: Record<string, string> = {};
   const hold = (why: string) => { for (const name of requested) { steps[name] = "HELD"; reasons[name] = why; } return { steps, reasons }; };
-  const ceiling = join(run, MEASUREMENT_HOLD);
-  if (existsSync(ceiling)) {
-    try { return hold(readFileSync(ceiling, "utf8").trim()); }
-    catch { return hold("the measurement hold receipt is unreadable"); }
+  try {
+    const ceiling = read(join(run, MEASUREMENT_HOLD));
+    if (ceiling !== null) return hold(ceiling.trim());
+  } catch {
+    return hold("the measurement hold receipt is unreadable");
   }
-  const file = join(run, "summary.json");
-  if (!existsSync(file)) return hold("the run wrote no summary");
   let summary: Summary;
-  try { summary = JSON.parse(readFileSync(file, "utf8")) as Summary; } catch (error) { return hold(`unreadable summary: ${String(error)}`); }
+  try {
+    const text = read(join(run, "summary.json"));
+    if (text === null) return hold("the run wrote no summary");
+    summary = JSON.parse(text) as Summary;
+  } catch (error) { return hold(`unreadable summary: ${String(error)}`); }
   if (!summary.identities?.commit || !commit.startsWith(summary.identities.commit)) return hold(`the summary is of ${summary.identities?.commit ?? "no commit"}, not ${commit.slice(0, 12)}`);
   if (summary.environment?.canonical !== true) return hold("the run was not in the canonical environment");
   const by = new Map((summary.steps ?? []).map(step => [step.name, step]));
@@ -197,7 +202,7 @@ export function readSummary(run: string, commit: string, requested: readonly str
     steps[name] = verdict === "PASS" || (verdict === "SKIPPED" && step.accepted) ? "PASS" : verdict === "FAIL" ? "FAIL" : "HELD";
     if (steps[name] !== "PASS") reasons[name] = `${verdict}${step.reason ? `: ${step.reason}` : ""}`;
     else if (PLATFORM_STEPS.has(name)) {
-      const refused = unrunPlatforms(name, logOf(run, name), unrun).filter(platform => !platform.accepted);
+      const refused = unrunPlatforms(name, logOf(run, name, read), unrun).filter(platform => !platform.accepted);
       if (refused.length) {
         steps[name] = "HELD";
         const allowed = unrun.platforms.length ? `only ${unrun.platforms.join(" and ")}` : "no platform";
@@ -205,7 +210,7 @@ export function readSummary(run: string, commit: string, requested: readonly str
       }
     }
   }
-  const failures = readFailureIdentities(run, requested.filter(name => steps[name] === "FAIL"));
+  const failures = readFailureIdentities(run, requested.filter(name => steps[name] === "FAIL"), read);
   return { steps, reasons, ...(Object.keys(failures).length ? { failures } : {}) };
 }
 
