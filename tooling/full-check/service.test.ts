@@ -39,6 +39,7 @@ import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,readFailureIdentities,readSummary,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
+import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
@@ -2828,10 +2829,14 @@ test("a records run the controller recorded synchronously before units, cut shor
 /** Real receipt validation around the existing deterministic gate fixture. */
 function receiptGate(repo: Repository) {
   const gate = fakeGate(repo), original = gate.run.bind(gate), home = join(repo.root, "landing-verdicts");
+  const files = {
+    mkdir: mkdirSync, write: writeFileSync, read: readFileSync,
+    record: versionedRecord, timestamp: () => "2026-11-06T12:00:00.000Z",
+  };
   const calls: { commit: string; steps: string[]; label: string; reuse: boolean }[] = [];
   let observations = 0;
   const record = (commit: string, steps: string[]) => recordLandingFixture(home, commit,
-    repo.git.run(["rev-parse", `${commit}^{tree}`]), steps);
+    repo.git.run(["rev-parse", `${commit}^{tree}`]), steps, { files });
   gate.run = (commit, steps, label, lastGreen, options) => {
     calls.push({ commit, steps: [...steps], label, reuse: options?.reuseLanding === true });
     const measure = (execute: readonly string[]) => {
@@ -2847,6 +2852,7 @@ function receiptGate(repo: Repository) {
       home, commit, requested: steps, contract: fixtureContract(), lastGreen,
       tree: repo.git.run(["rev-parse", `${commit}^{tree}`]),
       evidenceRun: join(repo.layout.runs, "evidence-" + ++observations), log: () => {}, measure,
+      verdictStore: files,
     });
   };
   return { gate, record, calls };

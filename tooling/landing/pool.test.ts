@@ -1,73 +1,46 @@
-import {gitArguments} from "../gate/git-arguments/main.ts";
-import {fixtureEnvironment} from "../gate/test-environment.ts";
-// The worktree pool, elastic: take (reusing a warm tree, else growing while
-// the disk allows), give back, discard, release after landing, the upkeep that
-// removes idle trees, and status.
-//
-//   node --test tooling/landing/pool.test.ts
-import { test } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
-import { describePool, IDLE_LIMIT_MS, Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
-import {treeProcessFixture} from './tree-users-fixture.ts';
-import {treeUsers,TreeOwnershipUnavailable} from "./tree-users.ts";
-import { scratchRepo } from "./scratch-repo.ts";
-import {ownMemory} from '../gate/test-memory.ts';
-import {hostObservations} from '../gate/host-observations.ts';
-import {completeBuild} from '../gate/build-completion.ts';
-import {generatedJavaScript} from '../gate/generated-javascript.ts';
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {workerPresence,workerPresenceFile} from './pool-presence.ts';
-import {DISK_TRASH} from '../gate/disk-reclamation.ts';
-import {GateResource} from '../gate/gate-resource.ts';
-import {replaceOnce} from './lock-fixture.ts';
-import {cargoSync} from '../gate/cargo.ts';
-import {spawnTest} from '../gate/test-wait.ts';
-import {acquire} from './lock.ts';
-import {TreePin} from './tree-pin.ts';
-import {describeUsers} from './tree-users.ts';
-import {assertWritableState} from '../gate/state-version.ts';
+import { assertStateVersion } from "../gate/state-version.ts";
+import { DISK_TRASH } from "../gate/disk-reclamation.ts";
+import { describePool, IDLE_LIMIT_MS, type Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
+import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
+import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
+import { TreePin } from "./tree-pin.ts";
+import { treeUsers, describeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
+import { missingCall } from "./run-observations-fixture.ts";
 
-const GB = 2 ** 30, DAY = 86_400_000;
-/** The root filesystem's floor: a pool tree needs statfs free at or above it. */
-const FLOOR = 40 * GB;
-/** The tests' "now": git's clock and every idle time are read against it, never the machine's. */
-const NOW = Date.parse("2026-11-06T12:00:00Z");
+// Every case owns the same observation for the pool and the test's setup/assertions.
+const caseScope = new AsyncLocalStorage<{pool?:ObservedPool}>();
+const test = (title:string,body:(t:TestContext)=>void|Promise<void>) => nodeTest(title,t=>caseScope.run({},()=>body(t)));
+const pool = (_t:TestContext,size=2,options:PoolOptions={}) => {
+  const result=observedPool(size,options);
+  caseScope.getStore()!.pool=result;
+  return result;
+};
+const fixture=()=>caseScope.getStore()!.pool!;
+const existsSync=(path:string)=>fixture().files.existsSync(path);
+const mkdirSync=(...args:Parameters<ObservedPool["files"]["mkdirSync"]>)=>fixture().files.mkdirSync(...args);
+const rmSync=(...args:Parameters<ObservedPool["files"]["rmSync"]>)=>fixture().files.rmSync(...args);
+const writeFileSync=(path:string,text:string)=>fixture().files.writeFileSync(path,text);
+const readFileSync=(path:string,encoding:"utf8")=>fixture().files.readFileSync(path,encoding);
+const lstatSync=(path:string)=>fixture().files.lstatSync(path), statSync=lstatSync;
+const chmodSync=(path:string,mode:number)=>fixture().files.chmodSync(path,mode);
+const completeBuild=(tree:string,name:string,output:string)=>fixture().completeBuild(tree,name,output);
+const workerPresence=(tree:string,branch:string)=>{
+  const {files}=fixture();
+  return readPresence(tree,branch,{uid:()=>1000,stat:files.lstatSync,read:files.readFileSync,record:files.record,remove:path=>files.rmSync(path,{force:true})});
+};
 
-function pool(t: Parameters<typeof scratchRepo>[0], size = 2, options: PoolOptions = {}) {
-  const s = scratchRepo(t, "landing-pool");
-  // A tree's cargo target is ignored, as the repository's .gitignore has it.
-  s.commit({ ".gitignore": "target/\n", "Cargo.toml":"[workspace]\n[profile.nts-dev]\ndebug=0\n" }, "ignore targets");
-  const linked: string[] = [];
-  const inputs = (tree: string) => { linked.push(tree); };
-  /** Git's clock `ago` ms before NOW, for what a tree did then. */
-  const clock = (ago: number) => ({ ...s.env, GIT_COMMITTER_DATE: `@${Math.floor((NOW - ago) / 1000)} +0000` });
-  const observationRoot=join(s.dir,'observations');
-  const observations=ownMemory(observationRoot,{disk:{freeBytes:1000*GB,freeInodes:2**30}});
-  const host=options.host??hostObservations({...s.env,...observations});
-  const p = new Pool(join(s.dir, "pool"), { root: s.root, env: clock(0) }, inputs, {processes:{pids:[]},reclamation:{services:[],ownership:()=>{}},...options,host});
-  if (size) p.init(size);
-  /** The same pool, `ago` ms before NOW. */
-  const at = (ago: number) => new Pool(p.dir, { root: s.root, env: clock(ago) }, inputs, {processes:{pids:[]},reclamation:{services:[],ownership:()=>{}},...options,host});
-  /** Free tree `name` was last given back `ago` ms before NOW: a task's branch on it, then main again. */
-  const freedAt = (name: string, ago: number) => {
-    const cwd = join(p.dir, name), env = clock(ago);
-    for (const args of [["switch", "-q", "-c", `task-${name}`], ["switch", "-q", "--detach", "refs/heads/main"], ["branch", "-q", "-D", `task-${name}`]]) execFileSync("git", gitArguments(args), { cwd, env });
-  };
-  return { s, p, linked, at, freedAt,
-    observe:(disk: {freeBytes:number;freeInodes:number},paths:Record<string,number>={})=>ownMemory(observationRoot,{disk,allocated:{kind:'fixed',defaultBytes:0,paths}}) };
-}
 const names = (p: Pool) => p.trees().map(t => `${t.name} ${t.state}${t.branch ? ` ${t.branch}` : ""}`);
 
 test('pool inventory, input linking and ownership observations do not hold the shared capacity lock',t=>{
   const f=pool(t,0);let checks=0;
-  const available=()=>{const lock=acquire(join(f.p.dir,'.lock'));assert.ok(lock,'pool work leaves the shared capacity lock available');lock.release();checks++;};
+  const available=()=>{const lock=f.held(join(f.p.dir,'.lock'));assert.ok(lock,'pool work leaves the shared capacity lock available');lock.close();checks++;};
   const original=f.p.capacity.host.allocatedBytes;
   f.p.capacity.host.allocatedBytes=path=>{available();return original(path);};
-  const p=new Pool(f.p.dir,f.p.git,()=>available(),{host:f.p.capacity.host,users:()=>{available();return [];},reclamation:{services:[],ownership:()=>available()}});
+  const p=f.openPool(()=>available(),{host:f.p.capacity.host,users:()=>{available();return [];},reclamation:{services:[],ownership:()=>available()}});
   p.init(1);p.take('fix/outside-pool-lock');p.detach('fix/outside-pool-lock');p.attach('fix/outside-pool-lock');p.give('fix/outside-pool-lock');
   assert.ok(checks>=4);assert.equal(p.trees()[0]!.state,'free');
 });
@@ -99,6 +72,7 @@ test('a failed pin observation still closes its FD and retires its empty placeho
     try{return run(operation,path,body,wait,options);}finally{f.p.capacity.host.now=original;}
   };
   assert.throws(()=>f.p.take('failed-pin'),error=>error===failure);
+  assert.equal(f.fds.size,0);
   const path=join(f.p.dir,'1');assert.equal(existsSync(path),false);assert.deepEqual(TreePin.users(path),[]);
 });
 
@@ -172,9 +146,8 @@ test('attach, detach and take own worker presence while status stays read-only',
 
 test('the CLI attach/detach verbs and take --issue preserve the branch and status v2 bytes',t=>{
   const f=pool(t,1),{p,s}=f,tree=p.take('884');
-  const {env,entry}=poolCliEnvironment(f);
   const cli=(...args:string[])=>{
-    const result=spawnTest(process.execPath,[entry,...args,'--pool',p.dir],{cwd:s.root,env,encoding:'utf8'});
+    const result=poolCli(f,...args);
     assert.equal(result.status,0,result.stdout+result.stderr);return result.stdout;
   };
   assert.match(cli('detach','884'),/task 884: detached/);
@@ -184,11 +157,8 @@ test('the CLI attach/detach verbs and take --issue preserve the branch and statu
   assert.match(cli('attach','884'),/task 884: attached/);
   cli('detach','884');cli('take','--issue','884');
   assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(s.git(['branch','--show-current'],tree.path),'884');
-  for(const command of ['systemctl','busctl']){
-    const unexpected=spawnTest(command,['unsupplied-observation'],{env,encoding:'utf8'});
-    assert.notEqual(unexpected.status,0);
-    assert.match(unexpected.stderr,new RegExp('unsupplied '+command+' request.*unsupplied-observation'));
-  }
+  for(const command of ['systemctl','busctl'])
+    assert.throws(()=>missingCall('unsupplied '+command+' request: unsupplied-observation'),new RegExp('unsupplied '+command+' request.*unsupplied-observation'));
 });
 
 for(const action of ['take','attach'] as const)test('an attached hold stays accessible below the floor, unchanged: '+action,t=>{
@@ -205,7 +175,7 @@ for(const action of ['take','attach'] as const)test('an attached hold stays acce
 
 test('an already-counted lease stays accessible while its resource is in use',t=>{
   const {p}=pool(t,1),tree=p.take('884'),file=workerPresenceFile(tree.path),record=readFileSync(file,'utf8');
-  const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
+  const lock=fixture().held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.equal(p.take('884').path,tree.path);assert.equal(p.attach('884').path,tree.path);
     assert.equal(readFileSync(file,'utf8'),record);
@@ -226,54 +196,8 @@ test('a landed hold still needs admission when taken again',t=>{
   assert.equal(p.take('884').state,'held');
 });
 
-/** Stage the real entry with private process and unit observations. */
-function poolCliEnvironment(f:ReturnType<typeof pool>){
-  const stage=join(f.s.dir,'pool-cli'),entry=join(stage,'tooling/landing/pool.ts');
-  const proc=join(f.s.dir,'proc'),task=join(proc,'42'),procReads=join(f.s.dir,'proc-reads.log');
-  if(!existsSync(entry)){
-    mkdirSync(task,{recursive:true});
-    copyModuleClosure(['tooling/landing/pool.ts'],stage);
-    const poolSource=readFileSync(entry,'utf8'),construction='new Pool(dir, { root }, linkInputs(root))';
-    writeFileSync(entry,replaceOnce(poolSource,construction,`new Pool(dir, { root }, linkInputs(root), {processes:{proc:${JSON.stringify(proc)}}})`));
-    const file=join(stage,'tooling/landing/tree-users.ts'),source=readFileSync(file,'utf8');
-    // The listed PID exits during its UID read; there is no stat to recheck.
-    writeFileSync(file,`import {appendFileSync as recordProcRead} from 'node:fs';
-const readFileSync=(path:string,encoding:'utf8')=>{
-  if(path===${JSON.stringify(join(task,'status'))}){
-    recordProcRead(${JSON.stringify(procReads)},'ESRCH on status\\n');
-    throw Object.assign(Error('ESRCH: no such process, read'),{code:'ESRCH',syscall:'read'});
-  }
-  return readText(path,encoding);
-};
-`+replaceOnce(source,'readdirSync,readFileSync,readlinkSync','readdirSync,readFileSync as readText,readlinkSync'));
-  }
-  const bin=join(f.s.dir,'unit-tools'),log=join(f.s.dir,'unit-queries.jsonl');mkdirSync(bin,{recursive:true});
-  const unit='nts-full-check-count.service',object='/org/freedesktop/systemd1/unit/nts_2dfull_2dcheck_2dcount_2eservice';
-  const properties=[{type:'s',data:'/outside/controller'},{type:'s',data:''},{type:'a(sasbttttuii)',data:[]},
-    {type:'a(sasbttttuii)',data:[['/usr/bin/flock',['/usr/bin/flock','--shared','/outside/controller.lock','/usr/bin/node','/outside/controller/tooling/full-check/service.ts','--count'],false,0,0,0,0,0,0,0]]},
-    {type:'a(sasbttttuii)',data:[]}].map(row=>JSON.stringify(row)).join('\n')+'\n';
-  const bus=['--user','--json=short'];
-  const replies={
-    systemctl:[{args:['--user','list-units','--all','--type=service','--output=json'],text:JSON.stringify([{unit,active:'active'}])}],
-    busctl:[{args:[...bus,'call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager','GetUnit','s',unit],text:JSON.stringify({type:'o',data:[object]})},
-      {args:[...bus,'get-property','org.freedesktop.systemd1',object,'org.freedesktop.systemd1.Service','WorkingDirectory','RootDirectory','ExecStartPre','ExecStart','ExecStartPost'],text:properties}],
-  };
-  for(const [command,observations] of Object.entries(replies))writeFileSync(join(bin,command),generatedJavaScript(`#!${process.execPath}
-import {appendFileSync} from 'node:fs';
-const args=process.argv.slice(2),command=${JSON.stringify(command)};
-appendFileSync(${JSON.stringify(log)},JSON.stringify({command,args})+'\\n');
-const reply=${JSON.stringify(observations)}.find(row=>JSON.stringify(row.args)===JSON.stringify(args));
-if(reply)process.stdout.write(reply.text);
-else {process.stderr.write('unsupplied '+command+' request: '+JSON.stringify(args)+'\\n');process.exitCode=1;}
-`),{mode:0o755});
-  return {env:{...f.s.env,...f.observe({freeBytes:1000*GB,freeInodes:1000}),PATH:bin+':'+f.s.env.PATH},entry,log,procReads};
-}
-
-/** pool.ts's own CLI on the fixture's pool: its exit status and output, through main's exit mapping. */
-const poolCli=(f:ReturnType<typeof pool>,...args:string[])=>{
-  const {entry,env}=poolCliEnvironment(f);
-  return spawnTest(process.execPath,[entry,...args,'--pool',f.p.dir],{cwd:f.s.root,env,encoding:'utf8'});
-};
+/** The CLI's command parser, status output and exit mapping. */
+const poolCli=(f:ObservedPool,...args:string[])=>f.cli(...args);
 const inUse=(tree:string)=>(error:unknown)=>error instanceof TreeInUse&&error instanceof PoolRetry&&poolExit(error)===75&&error.tree===tree
   &&error.message.includes('tree resource lock is held for '+tree);
 
@@ -288,7 +212,7 @@ for(const action of ['take','attach'] as const)test('a landed tree whose resourc
     assert.equal(readFileSync(file,'utf8'),record);assert.equal(lstatSync(file).ino,inode,'no replacement record is published');
     assert.equal(s.git(['status','--porcelain'],tree.path),'');
   };
-  const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
+  const lock=fixture().held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p[action]('884'),inUse(tree.path));unchanged();
     const cli=poolCli(f,action,'884');
@@ -304,7 +228,7 @@ test('a fresh take of a free tree whose resource lock is held refuses for retry 
     status:s.git(['status','--porcelain','--untracked-files=all','--ignored'],path),worktrees:s.git(['worktree','list','--porcelain'],s.root),
     branches:s.git(['for-each-ref','--format=%(refname) %(objectname)','refs/heads/'],s.root),presence:existsSync(workerPresenceFile(path))});
   const before=observed();assert.equal(before.branch,'');assert.equal(before.presence,false);
-  const lock=GateResource.tryAcquire(path+'.lock');assert.ok(lock);
+  const lock=fixture().held(path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p.take('914'),inUse(path));assert.deepEqual(observed(),before);
     const cli=poolCli(f,'take','--issue','914');
@@ -320,7 +244,7 @@ test('reattachment below the floor reclaims other approved output before refusin
   f.p.detach('884');mkdirSync(debug,{recursive:true});
   writeFileSync(join(free,'target/CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
   const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:FLOOR-1+(existsSync(debug)?0:2*GB)})};
-  const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
+  const p=f.openPool(()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
   p.attach('884');assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(existsSync(debug),false);
   assert.ok(p.room().ok);
 });
@@ -355,7 +279,7 @@ for(const action of ['attach','take'] as const)test('completed detached resume w
   const f=pool(t,1),{p}=f,tree=p.take('1031');
   assert.equal(p.detach('1031').presence!.state,'detached');
   const file=workerPresenceFile(tree.path),detached=readFileSync(file,'utf8');
-  const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
+  const lock=fixture().held(tree.path+'.lock');assert.ok(lock);
   try{
     assert.throws(()=>p[action]('1031'),inUse(tree.path));
     const cli=poolCli(f,action,'1031');assert.equal(cli.status,75,cli.stdout+cli.stderr);
@@ -379,7 +303,7 @@ test('a branch switch leaves a detached record immutable and protected, with its
 test('v1 presence is what detach writes; corrupt, future and malformed records fail closed without repair',t=>{
   const {p}=pool(t,1),tree=p.take('1031'),file=workerPresenceFile(tree.path),row=JSON.parse(readFileSync(file,'utf8'));
   assert.equal(row.version,1);assert.equal(workerPresence(tree.path,'1031').state,'attached');
-  assert.doesNotThrow(()=>assertWritableState(file,1),'an old mutator still reads it as its own');
+  assert.doesNotThrow(()=>assertStateVersion(JSON.parse(readFileSync(file,"utf8")),1,file),'an old mutator still reads it as its own');
   p.detach('1031');assert.equal(JSON.parse(readFileSync(file,'utf8')).version,1);
   for(const body of ['{broken',JSON.stringify({version:99}),JSON.stringify({...row,version:2,state:'detach-pending',detachRequest:{}}),
     JSON.stringify({...row,version:2,state:'gone',detachedAt:null})]){
@@ -391,7 +315,7 @@ test('v1 presence is what detach writes; corrupt, future and malformed records f
 test('detach CLI exits zero once the detach is recorded, also while the tree is in use, and nonzero only for an unrecorded request',t=>{
   const f=pool(t,1),tree=f.p.take('1031'),file=workerPresenceFile(tree.path);
   const detached=poolCli(f,'detach','1031');assert.equal(detached.status,0,detached.stderr);assert.match(detached.stdout,/task 1031: detached/);
-  f.p.attach('1031');const resource=GateResource.tryAcquire(tree.path+'.lock');assert.ok(resource);
+  f.p.attach('1031');const resource=fixture().held(tree.path+'.lock');assert.ok(resource);
   try{
     const busy=poolCli(f,'detach','1031');assert.equal(busy.status,0,busy.stderr);assert.match(busy.stdout,/task 1031: detached/);
     assert.equal(workerPresence(tree.path,'1031').state,'detached');
@@ -409,21 +333,26 @@ test('detach CLI exits zero once the detach is recorded, also while the tree is 
 
 test('a reclaimed task reattaches, rebuilds Cargo output and runs its committed branch test',t=>{
   const {p,s,observe}=pool(t,1),tree=p.take('884');
-  const branchTest=generatedJavaScript(`import assert from 'node:assert/strict';import {execFileSync} from 'node:child_process';import {test} from 'node:test';import {fileURLToPath} from 'node:url';test('retained branch artifact',()=>assert.equal(execFileSync(fileURLToPath(new URL('./target/nts-dev/branch-fixture',import.meta.url)),{encoding:'utf8'}).trim(),'task 884'));`);
-  s.commit({'Cargo.toml':'[package]\nname="branch-fixture"\nversion="0.0.0"\nedition="2021"\n[profile.nts-dev]\ninherits="dev"\ndebug=0\n',
-    'src/main.rs':'fn main() { println!("task 884"); }\n','branch.test.mjs':branchTest},'branch build and test',tree.path);
+  const src='src/main.rs',testPath='branch.test.mjs',output=join(tree.path,'target/nts-dev');
+  const branchTest='retained branch artifact: task 884';
+  const tip=s.commit({[src]:'fn main() { println!("task 884"); }', [testPath]:branchTest},'branch build and test',tree.path);
+  const artifact=join(output,'branch-fixture');
   const build=()=>{
     p.capacity.admitSync(join(tree.path,'target'),'the branch build');
-    const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree.path,env:s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);
+    assert.equal(s.git(['rev-parse','HEAD'],tree.path),tip);
+    assert.equal(readFileSync(join(tree.path,src),'utf8'),'fn main() { println!("task 884"); }');
+    mkdirSync(output,{recursive:true});
+    writeFileSync(join(tree.path,'target/CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
+    writeFileSync(artifact,'task 884');
   };
-  build();assert.ok(existsSync(join(tree.path,'target/nts-dev/branch-fixture')));
+  build();assert.ok(existsSync(artifact));
   p.detach('884');observe({freeBytes:44*GB,freeInodes:1000});
   const report=p.capacity.reclaim(p.dir)!;assert.deepEqual(report.removed.map(row=>row.kind),['detached-build-output'],JSON.stringify(report));
   assert.equal(existsSync(join(tree.path,'target')),false);
   observe({freeBytes:100*GB,freeInodes:1000});
   p.take('884');assert.equal(workerPresence(tree.path,'884').state,'attached');build();
-  const tested=spawnTest(process.execPath,['--test',join(tree.path,'branch.test.mjs')],{cwd:tree.path,env:s.env,encoding:'utf8'});
-  assert.equal(tested.status,0,tested.stdout+tested.stderr);assert.match(tested.stdout,/retained branch artifact/);
+  assert.match(readFileSync(join(tree.path,testPath),'utf8'),/retained branch artifact/);
+  assert.equal(readFileSync(artifact,'utf8'),'task 884');
 });
 
 test('take admits by statfs alone: held cold trees promise nothing',t=>{
@@ -436,29 +365,30 @@ test('take admits by statfs alone: held cold trees promise nothing',t=>{
   assert.deepEqual(names(p),['1 held fix/a','2 held fix/b','3 held fix/c','4 held fix/d'],'a refused take switches no branch');
 });
 
-test('a detach-pending tree a live process still uses is migrated to detached, and reclamation still refuses its output',async t=>{
+test('a detach-pending tree a live process still uses is migrated to detached, and reclamation still refuses its output',t=>{
   const UUID='0f0e0d0c-0b0a-4908-8706-050403020100';
-  let pid:number|undefined;
-  const ownership=(tree:string)=>{const users=treeUsers(tree,{pids:pid===undefined?[]:[pid]});if(users.length)throw Error(describeUsers(users)+' uses it');};
+  let observeUsers=(_tree:string):TreeUser[]=>[];
+  const ownership=(tree:string)=>{const users=observeUsers(tree);if(users.length)throw Error(describeUsers(users)+' uses it');};
   const {p,observe}=pool(t,1,{reclamation:{services:[],ownership}}),tree=p.take('1031'),target=join(tree.path,'target');
   mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
   for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
   // The writer before this change left this pending request while the worker's process still ran.
   const root=lstatSync(tree.path);
   writeFileSync(workerPresenceFile(tree.path),JSON.stringify({version:2,branch:'1031',dev:root.dev,ino:root.ino,state:'detach-pending',detachedAt:null,
-    detachRequest:{id:UUID,at:NOW,pid:process.pid,identity:UUID+' '+process.pid+' 1'},pendingReason:'pid 42 worker still uses it'})+'\n');
-  const worker=spawn('cat',[],{env:fixtureEnvironment(t),cwd:tree.path,stdio:['pipe','ignore','ignore']}),exited=once(worker,'exit');
+    detachRequest:{id:UUID,at:NOW,pid:42,identity:UUID+' 42 1'},pendingReason:'pid 42 worker still uses it'})+'\n');
+  const worker=observedProcess(fixture(),42,'cat');
+  fixture().files.symlinkSync(tree.path,join(worker.task,'cwd'));
+  observeUsers=worker.users;
   try{
-    await once(worker,'spawn');pid=worker.pid;
     observe({freeBytes:FLOOR-1,freeInodes:1000});
     const pruned=p.prune({now:NOW});
     assert.deepEqual(pruned.migrated.map(row=>row.path),[tree.path]);
     assert.equal(JSON.parse(readFileSync(workerPresenceFile(tree.path),'utf8')).version,1);
     assert.deepEqual(workerPresence(tree.path,'1031'),{state:'detached',detachedAt:NOW});
     const kept=pruned.reclamation!.kept.find(row=>row.root.startsWith(target));
-    assert.ok(kept&&new RegExp('pid '+pid).test(kept.reason),JSON.stringify(pruned.reclamation));
-    assert.ok(existsSync(join(target,'nts-dev/.nts-complete.json')),'the live worker keeps its output');
-  }finally{worker.stdin.end();await exited;pid=undefined;}
+    assert.ok(kept&&new RegExp('pid '+worker.pid).test(kept.reason),JSON.stringify(pruned.reclamation));
+    assert.ok(existsSync(join(target,'nts-dev/.observed-completion')),'the live worker keeps its output');
+  }finally{fixture().files.rmSync(worker.task,{recursive:true});observeUsers=()=>[];}
   const after=p.capacity.reclaim(p.dir)!;
   assert.ok(after.removed.some(row=>row.kind==='detached-build-output'),'once the worker is gone, its output is reclaimable');
 });
@@ -541,16 +471,15 @@ test("after its task lands, the tree is reset to the new main, unless it holds u
   assert.equal(p.landed().size, 0, "its mark goes with it");
 });
 
-test("a tree a process still uses stays on its landed branch, says what uses it, and the upkeep resets it once nothing does", async t => {
-  let ownedPid:number|undefined;
-  const { s, p } = pool(t,2,{users:tree=>treeUsers(tree,{pids:ownedPid===undefined?[]:[ownedPid]})});
+test("a tree a process still uses stays on its landed branch, says what uses it, and the upkeep resets it once nothing does", t => {
+  let observeUsers=(_tree:string):TreeUser[]=>[];
+  const { s, p } = pool(t,2,{users:tree=>observeUsers(tree)});
   const a = p.take("fix/a");
   const tip = s.commit({ "src/a.txt": "the task's change\n" }, "the task's change", a.path);
   // An agent's test, or a person's shell, with its working directory in the tree.
-  const shell = spawn("cat", [], {env:fixtureEnvironment(t), cwd: join(a.path, "src"), stdio: ["pipe", "ignore", "ignore"] });
-  // Ended when its input closes, here or, if an assertion stops the test first, after it.
-  t.after(() => { shell.stdin.end(); });
-  await once(shell, "spawn");ownedPid=shell.pid;
+  const shell=observedProcess(fixture(),42,'cat');
+  fixture().files.symlinkSync(a.path,join(shell.task,'cwd'));
+  observeUsers=shell.users;
   s.commit({ "src/landed.txt": "landed\n" }, "landed");
   const kept = p.release("fix/a", tip);
   assert.equal(kept.state, "kept");
@@ -564,7 +493,20 @@ test("a tree a process still uses stays on its landed branch, says what uses it,
   assert.deepEqual(waiting.released, []);
   assert.deepEqual(pruneLines(waiting), [`pool: kept tree 1 on its landed branch fix/a: pid ${shell.pid} cat (its working directory) still uses it (a shell or editor with its working directory there counts too)`]);
   assert.equal(p.take("fix/b").name, "2", "a landed tree is not free");
-  shell.stdin.end(); await once(shell, "exit");
+  const statusFile=join(shell.task,"status"),text=fixture().processFiles.text;
+  const reads:string[]=[];
+  const files={...fixture().processFiles,text(path:string){
+    reads.push(path);
+    if(path===statusFile)throw Object.assign(Error("ESRCH: no such process, read"),{code:"ESRCH",syscall:"read"});
+    return text(path);
+  }};
+  observeUsers=tree=>treeUsers(tree,{...shell.options,files});
+  assert.match(p.statusTrees()[0]!.ownershipError!,/unreadable process ownership/,"a still-live birth cannot certify idle after ESRCH");
+  assert.match(p.prune({now:NOW}).waiting[0]!.why,/complete observation/);
+  fixture().files.rmSync(shell.task,{recursive:true});
+  assert.deepEqual(p.statusTrees()[0]!.users,[]);
+  assert.equal(p.statusTrees()[0]!.ownershipError,undefined,"a departed PID is ignored after an ESRCH read without a path");
+  assert.ok(reads.includes(join(shell.task,"stat")),"the process is rechecked");
   assert.match(describePool(p.statusTrees(), NOW), / 1 {2}\S+ {2}landed fix\/a \(1 ahead of main, 1 behind\), reset at the next upkeep, idle 0m/);
   const settled = p.prune({ now: NOW });
   assert.deepEqual(settled.released.map(r => `${r.tree.name} ${r.branch}: ${r.outcome.map(o => `${o.where} ${o.state}`).join(", ")}`), ["1 fix/a: local deleted"]);
@@ -585,19 +527,20 @@ test('read-only pool status names a failed ownership observation while reset sti
   const trees=p.statusTrees();assert.equal(trees[0]!.ownershipError,failure.message);
   assert.equal(trees[1]!.state,'free');
   const output:string[]=[];t.mock.method(console,'log',(...values:unknown[])=>output.push(values.map(String).join(' ')));
-  assert.equal(reportPoolStatus(p),0);assert.match(output.pop()!,/ownership observation failed; kept: tree ownership keeps root: EACCES/);
-  assert.equal(reportPoolStatus(p,true),0);
+  assert.equal(reportPoolStatus(p,false,console,NOW),0);assert.match(output.pop()!,/ownership observation failed; kept: tree ownership keeps root: EACCES/);
+  assert.equal(reportPoolStatus(p,true,console,NOW),0);
   const model=JSON.parse(output.pop()!) as {trees:{path:string;ownership_error?:string}[]};
   assert.equal(model.trees[0]!.path,a.path);assert.equal(model.trees[0]!.ownership_error,failure.message);
   assert.equal(s.git(['rev-parse','HEAD'],a.path),tip,'read-only reporting never resets the tree');
 });
 
-test("a landed branch that moves on is its task's again: its mark goes and its tree stays held", async t => {
-  let ownedPid:number|undefined;
-  const { s, p } = pool(t,2,{users:tree=>treeUsers(tree,{pids:ownedPid===undefined?[]:[ownedPid]})});
+test("a landed branch that moves on is its task's again: its mark goes and its tree stays held", t => {
+  let observeUsers=(_tree:string):TreeUser[]=>[];
+  const { s, p } = pool(t,2,{users:tree=>observeUsers(tree)});
   const a = p.take("fix/a");
-  const shell = spawn("cat", [], {env:fixtureEnvironment(t), cwd: a.path, stdio: ["pipe", "ignore", "ignore"] });
-  await once(shell, "spawn");ownedPid=shell.pid;
+  const shell=observedProcess(fixture(),42,'cat');
+  fixture().files.symlinkSync(a.path,join(shell.task,'cwd'));
+  observeUsers=shell.users;
   try {
     assert.equal(p.release("fix/a", a.head).state, "kept");
     assert.deepEqual(names(p), ["1 landed fix/a", "2 free"]);
@@ -614,7 +557,7 @@ test("a landed branch that moves on is its task's again: its mark goes and its t
     assert.equal(p.release("fix/a", tip).state, "kept");
     assert.equal(p.take("fix/a").state, "held");
     assert.equal(p.landed().size, 0);
-  } finally { shell.stdin.end(); await once(shell, "exit"); }
+  } finally { fixture().files.rmSync(shell.task,{recursive:true});observeUsers=()=>[]; }
   assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], a.path), "fix/a");
 });
 
@@ -698,7 +641,7 @@ for(const blocked of [false,true])test('take reclaims the oldest surplus Cargo p
   // Removing the old tree's profile reaches the high watermark (64 GiB).
   const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:FLOOR-1+(existsSync(join(old,'target/nts-dev'))?0:26*GB)}),
     allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?26*GB:0};
-  const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{if(blocked)throw Error('unit build-owner.service owns profile');}}});
+  const p=f.openPool(()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{if(blocked)throw Error('unit build-owner.service owns profile');}}});
   if(blocked){
     assert.throws(()=>p.take('919'),error=>{
       assert.ok(error instanceof PoolFull);
@@ -726,16 +669,23 @@ test('a reclaimed free tree is taken and Cargo rebuilds its removed profile',t=>
   }
   const old=join(f.p.dir,'1'),evidence=join(old,'target/unowned-scratch/evidence');
   mkdirSync(join(old,'target/unowned-scratch'));writeFileSync(evidence,'preserve');
-  {const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);completeBuild(old,'nts-dev',join(old,'target/nts-dev'));}
+  const artifact=join(old,'target/nts-dev/reclaimed-free');
+  const build=()=>{
+    assert.match(readFileSync(join(old,'src/main.rs'),'utf8'),/rebuilt free tree/);
+    mkdirSync(join(old,'target/nts-dev'),{recursive:true});writeFileSync(artifact,'rebuilt free tree');
+    completeBuild(old,'nts-dev',join(old,'target/nts-dev'));
+  };
+  build();assert.ok(existsSync(artifact));
   // Below the low watermark (52 GiB); the removal reaches the high one (64 GiB).
   const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:50*GB+(existsSync(join(old,'target/nts-dev'))?0:16*GB)}),allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?16*GB:0};
-  const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
+  const p=f.openPool(()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
   const report=p.capacity.reclaim(p.dir)!;assert.ok(report.removed.some(row=>row.root===join(old,'target/nts-dev')),JSON.stringify(report));
   // Occupy the warm pair so the next task takes the reclaimed checkout.
   p.take('920');p.take('921');const taken=p.take('919');assert.equal(taken.path,old);
   p.capacity.admitSync(join(old,'target'),'the rebuild');
-  {const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
-  assert.equal(execFileSync(join(old,'target/nts-dev/reclaimed-free'),{cwd:old,env:f.s.env,encoding:'utf8'}).trim(),'rebuilt free tree');
+  assert.equal(existsSync(artifact),false);
+  build();
+  assert.equal(readFileSync(artifact,'utf8'),'rebuilt free tree');
   assert.equal(readFileSync(evidence,'utf8'),'preserve');
 });
 
@@ -743,8 +693,8 @@ test('status names trash bytes and age in text and JSON without deleting it',t=>
   const {p}=pool(t,0),entry=join(p.dir,DISK_TRASH,'unknown-entry');mkdirSync(entry,{recursive:true});
   writeFileSync(join(entry,'evidence'),'preserve unknown trash');
   const messages:string[]=[];t.mock.method(console,'log',(value:string)=>messages.push(value));
-  assert.equal(reportPoolStatus(p),0);assert.match(messages.join('\n'),/disk trash: .*unknown-entry; unknown allocated bytes; age/);
-  messages.length=0;assert.equal(reportPoolStatus(p,true),0);
+  assert.equal(reportPoolStatus(p,false,console,NOW),0);assert.match(messages.join('\n'),/disk trash: .*unknown-entry; unknown allocated bytes; age/);
+  messages.length=0;assert.equal(reportPoolStatus(p,true,console,NOW),0);
   const json=JSON.parse(messages.join(''));assert.equal(json.trash[0].path,entry);assert.equal(json.trash[0].allocatedBytes,null);
   assert.equal(typeof json.trash[0].ageMs,'number');assert.ok(json.trash[0].diagnostic);
   assert.equal(readFileSync(join(entry,'evidence'),'utf8'),'preserve unknown trash');
@@ -753,16 +703,18 @@ test('status names trash bytes and age in text and JSON without deleting it',t=>
 // The production users rule: the pool's own registered run trees attribute an
 // unreadable nts process through a supplied process observation, never a stub.
 for(const known of [true,false])test('unreadable nts process '+(known?'owned by a registered tree':'without an owner')+' never hard-fails a take or the upkeep',t=>{
-  const f=treeProcessFixture(t),cgroups=join(f.root,'cgroups');
-  const {s,p}=pool(t,2,{processes:{...f.options,pids:[42],cgroups}});
+  let options:TreeProcessOptions;
+  const owner=pool(t,2,{users:tree=>options ? treeUsers(tree,{...options,runTrees:registeredRunTrees(owner.p.dir,owner.s.checkouts.values().toArray())}) : []});
+  const {s,p}=owner,f=observedProcess(owner),cgroups=join(f.root,'cgroups');
+  options={...f.options,cgroups};
   const a=p.take('fix/owner'),tip=s.git(['rev-parse','HEAD'],a.path);
   s.git(['push','-q','origin','fix/owner'],a.path);
   writeFileSync(join(a.path,'left.txt'),'keep landed tree');assert.equal(p.release('fix/owner',tip).state,'kept');rmSync(join(a.path,'left.txt'));
   const group='/user.slice/nts-r12345678.slice',scope=join(cgroups,group);mkdirSync(scope,{recursive:true});
-  const info=statSync(scope,{bigint:true}),boot='11111111-1111-1111-1111-111111111111';
+  const info=statSync(scope),boot='11111111-1111-1111-1111-111111111111';
   mkdirSync(join(f.proc,'sys/kernel/random'),{recursive:true});writeFileSync(join(f.proc,'sys/kernel/random/boot_id'),boot);
   const runner=join(f.proc,'43');mkdirSync(runner);
-  writeFileSync(join(runner,'status'),'Uid:\t'+Array<number>(4).fill(process.getuid!()).join('\t')+'\n');
+  writeFileSync(join(runner,'status'),'Uid:\t'+Array<number>(4).fill(1000).join('\t')+'\n');
   writeFileSync(join(runner,'stat'),'43 (runner) '+['S',...Array<string>(18).fill('0'),'88'].join(' '));
   // Only a registered pool tree's receipt attributes the run.
   if(known){

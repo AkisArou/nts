@@ -45,14 +45,18 @@ const RECENT = 50;
 const DAY_MS = 86_400_000;
 
 export function landingStatus(root: string, home:string, now:number): LandingStatus {
-  const queue = new Queue(home), s = queue.status(), pid = holder(join(home, "serve.lock"));
+  const queue = new Queue(home), s=queue.status(), pid = holder(join(home, "serve.lock"));
+  return describeLandingStatus(queue,pid,now,name=>revParse({root},name),s);
+}
+
+export function describeLandingStatus(queue: Queue, pid: number | null, now: number, readRef:(name:string)=>string,s=queue.status()): LandingStatus {
   const issue = (branch: string | null) => branch === null ? null : issueOfBranch(branch);
   const change = (e: Entry): Change => ({ id: e.id, sha: e.sha, branch: e.branch, issue: issue(e.branch), by: e.by, first: e.first, submitted_at: e.submitted_at, note: e.note ?? null });
   const checking = queue.checking(), results = queue.results();
   const day = results.filter(r => now - Date.parse(r.at) < DAY_MS);
   const walls = day.flatMap(r => r.state === "landed" && typeof r.wall_s === "number" ? [r.wall_s] : []).sort((a, b) => a - b);
   const count = (state: Result["state"]) => day.filter(r => r.state === state).length;
-  const ref = (name: string) => { try { return revParse({ root }, name); } catch { return null; } };
+  const ref = (name: string) => { try { return readRef(name); } catch { return null; } };
   const main = ref("refs/heads/main"), remote = ref("refs/remotes/origin/main");
   return {
     version: 2, kind: "landing", at: new Date(now).toISOString(),

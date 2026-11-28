@@ -10,7 +10,7 @@ import type {TreePin} from './tree-pin.ts';
 
 export type TreeUser={pid:number;command:string;where:string};
 type ObservedUser=TreeUser&{link:string;path:string};
-export type TreeProcessOptions={proc?:string;self?:number;ownPin?:TreePin;/** A fixture's explicitly owned kernel processes. */pids?:readonly number[];/** Registered pool trees, supplied by their Git owner. */runTrees?:readonly string[];/** Private cgroup filesystem with a supplied proc tree. */cgroups?:string};
+export type TreeProcessOptions={proc?:string;self?:number;ownPin?:TreePin;/** A fixture's explicitly owned kernel processes. */pids?:readonly number[];/** Registered pool trees, supplied by their Git owner. */runTrees?:readonly string[];/** Private cgroup filesystem with a supplied proc tree. */cgroups?:string; files?:TreeProcessFiles};
 export type TreeProcessObservation={users:ObservedUser[];ignored:{pid:number;birth:string;command:string;group:string}[];unreadable:Error[]};
 const PROC='/proc';
 /** Node may omit the path when a read fails after open. The proc reader knows it. */
@@ -22,13 +22,26 @@ function procRead<T>(path:string,read:(path:string)=>T):T{
     throw error;
   }
 }
-const procText=(path:string)=>procRead(path,file=>readFileSync(file,'utf8'));
-const procStat=(pid:number,proc:string)=>procText(join(proc,String(pid),'stat'));
+export type TreeProcessFiles = {
+  uid():number|undefined; self():number;
+  text(path:string):string; entries(path:string):string[]; link(path:string):string; physical(path:string):string;
+  stat(path:string):{uid:number;isFile():boolean;isSymbolicLink():boolean};
+  cgroupStat(path:string):{device:string;inode:string};
+  liveCgroupIdentity:typeof cgroupOwnershipIdentity;
+};
+const liveTreeProcessFiles:TreeProcessFiles={
+  uid:()=>process.getuid?.(),self:()=>process.pid,text:path=>readFileSync(path,'utf8'),entries:readdirSync,
+  link:readlinkSync,physical:realpathSync,stat:lstatSync,
+  cgroupStat:path=>{const info=statSync(path,{bigint:true});return {device:String(info.dev),inode:String(info.ino)};},
+  liveCgroupIdentity:group=>cgroupOwnershipIdentity(group),
+};
+const procText=(path:string,files=liveTreeProcessFiles)=>procRead(path,files.text);
+const procStat=(pid:number,proc:string,files:TreeProcessFiles)=>procText(join(proc,String(pid),'stat'),files);
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 const errorText=(error:unknown)=>error instanceof Error?error.message:String(error);
 const under=(root:string,path:string)=>path===root||path.startsWith(root+sep);
 /** Read-only provenance; no signalling or membership authority. */
-export function processCgroup(pid:number,proc=PROC):string{return procText(join(proc,String(pid),'cgroup'));}
+export function processCgroup(pid:number,proc=PROC,files=liveTreeProcessFiles):string{return procText(join(proc,String(pid),'cgroup'),files);}
 
 /** A missing process observation protects the tree, but is retryable by the pool. */
 export class TreeOwnershipUnavailable extends AggregateError {
@@ -58,33 +71,33 @@ const statObservation=(error:Error,proc:string):OwnershipObservationFailure=>{
   if(error.cause!==undefined)observation(error.cause,{proc});
   return new OwnershipObservationFailure(error.message,{cause:error});
 };
-const statAt=(pid:number,proc:string)=>readProcessStats([pid],id=>procStat(id,proc),(_pid,error)=>{throw statObservation(error,proc);}).get(pid);
+const statAt=(pid:number,proc:string,files:TreeProcessFiles)=>readProcessStats([pid],id=>procStat(id,proc,files),(_pid,error)=>{throw statObservation(error,proc);}).get(pid);
 /** With no prior birth, any live process at the PID leaves the read unproven. */
-function processStillLive(pid:number,proc:string,birth?:string):boolean{
-  const stat=statAt(pid,proc);
+function processStillLive(pid:number,proc:string,files:TreeProcessFiles,birth?:string):boolean{
+  const stat=statAt(pid,proc,files);
   return stat?.live===true&&(birth===undefined||String(stat.started)===birth);
 }
 
 /** Attribution is a read-only use of the run owner's receipt, never a drain grant.
  * A supplied proc filesystem must supply its cgroups too; neither reads the host. */
-function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups}:TreeProcessOptions):string|undefined{
+function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups,files=liveTreeProcessFiles}:TreeProcessOptions):string|undefined{
   if(!runTrees.length)return;
   if(!cgroups&&proc!==PROC)throw Error('missing cgroup filesystem observation');
-  const boot=()=>procText(join(proc,'sys/kernel/random/boot_id')).trim();
+  const boot=()=>procText(join(proc,'sys/kernel/random/boot_id'),files).trim();
   const live=(pid:number,start:string)=>{
     let status:string;
-    try{status=procText(join(proc,String(pid),'status'));}
+    try{status=procText(join(proc,String(pid),'status'),files);}
     catch(error){if(processEntryGone(error))return false;throw error;}
     const uid=/^Uid:\s+(\d+)\s+\d+\s+\d+\s+\d+$/m.exec(status)?.[1];
-    return Number(uid)===process.getuid?.()&&processStillLive(pid,proc,start);
+    return Number(uid)===files.uid()&&processStillLive(pid,proc,files,start);
   };
   // The receipt is the run owner's observed state: absent is undefined, and
   // any other failed read refuses attribution as an observation.
   const receipt=(file:string):string|undefined=>{
     try{
-      const info=lstatSync(file);
-      if(!info.isFile()||info.isSymbolicLink()||info.uid!==process.getuid?.())throw new OwnershipObservationFailure('unowned gate receipt '+file);
-      return readFileSync(file,'utf8');
+      const info=files.stat(file);
+      if(!info.isFile()||info.isSymbolicLink()||info.uid!==files.uid())throw new OwnershipObservationFailure('unowned gate receipt '+file);
+      return files.text(file);
     }catch(error){
       if(missing(error))return;if(error instanceof OwnershipObservationFailure)throw error;
       throw new OwnershipObservationFailure('unreadable gate receipt '+file+': '+errorText(error),{cause:error});
@@ -99,13 +112,12 @@ function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups}:TreeProcessOption
     const scope=owner.scope;
     if(!scope||!under(scope.group,group))continue;
     const identity=()=>{
-      const info=cgroups?statSync(join(cgroups,scope.group),{bigint:true}):undefined;
-      const current=info?{device:String(info.dev),inode:String(info.ino)}:cgroupOwnershipIdentity(scope.group);
+      const current=cgroups?files.cgroupStat(join(cgroups,scope.group)):files.liveCgroupIdentity(scope.group);
       return current.device===scope.device&&current.inode===scope.inode;
     };
     if(owner.boot!==boot()||!live(owner.pid,owner.start)||!identity())throw new OwnershipObservationFailure('unavailable gate owner identity '+file);
     let root:string;
-    try{root=realpathSync(tree);}catch(error){throw new OwnershipObservationFailure('gate run tree changed during attribution '+tree+': '+errorText(error),{cause:error});}
+    try{root=files.physical(tree);}catch(error){throw new OwnershipObservationFailure('gate run tree changed during attribution '+tree+': '+errorText(error),{cause:error});}
     owners.set(root,()=>{
       // A run that drains removes its receipt: a receipt gone, unreadable or
       // replaced since its first read is a changed owner, never a defect.
@@ -119,23 +131,23 @@ function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups}:TreeProcessOption
   return [...owners.keys()][0];
 }
 
-export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,ownPin,pids,runTrees,cgroups}:TreeProcessOptions={}):TreeProcessObservation{
-  const uid=process.getuid?.(),normalized=roots.map(root=>resolve(root));
+export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,ownPin,pids,runTrees,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={}):TreeProcessObservation{
+  const uid=files.uid(),normalized=roots.map(root=>resolve(root));
   const reading:TreeProcessObservation={users:[],ignored:[],unreadable:[]};
-  const names=pids===undefined?readdirSync(proc).filter(name=>/^[1-9][0-9]*$/.test(name)):pids.map(String);
+  const names=pids===undefined?files.entries(proc).filter(name=>/^[1-9][0-9]*$/.test(name)):pids.map(String);
   const candidates:number[]=[];
   for(const pid of names){
     if(Number(pid)===self)continue;
     const dir=join(proc,pid);
     try{
       // Non-dumpable processes may have root-owned proc inodes. status owns UID.
-      const status=procText(join(dir,'status')),owner=/^Uid:\s+(\d+)\s+\d+\s+\d+\s+\d+$/m.exec(status);
+      const status=procText(join(dir,'status'),files),owner=/^Uid:\s+(\d+)\s+\d+\s+\d+\s+\d+$/m.exec(status);
       if(!owner)throw new OwnershipObservationFailure('process has no UID observation');
       if(Number(owner[1])===uid)candidates.push(Number(pid));
     }catch(error){
       observation(error,{proc,cgroups});
       if(processEntryGone(error)){
-        try{if(!processStillLive(Number(pid),proc))continue;}
+        try{if(!processStillLive(Number(pid),proc,files))continue;}
         catch(again){observation(again,{proc,cgroups});}
       }
       reading.unreadable.push(Error('unreadable process ownership '+dir,{cause:error}));
@@ -143,7 +155,7 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
   }
   // Retry malformed stats only after every same-uid candidate was observed.
   // Filtering UID first keeps unrelated users outside this ownership scan.
-  const records=readProcessStats(candidates,pid=>procStat(pid,proc),(pid,error)=>{
+  const records=readProcessStats(candidates,pid=>procStat(pid,proc,files),(pid,error)=>{
     reading.unreadable.push(Error('unreadable process ownership '+join(proc,String(pid)),{cause:statObservation(error,proc)}));
   });
   for(const [number,stat] of records){
@@ -155,36 +167,36 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
       const inspect=(link:string):boolean=>{
         if(ownPin?.owns(Number(pid),link,birth))return false;
         let path:string;
-        try{path=procRead(join(dir,link),file=>readlinkSync(file)).replace(/ \(deleted\)$/,'');}
+        try{path=procRead(join(dir,link),files.link).replace(/ \(deleted\)$/,'');}
         catch(error){if(missing(error))return false;throw error;}
         const root=normalized.find(root=>under(root,path));if(!root)return false;
-        const command=procText(join(dir,'comm')).trim()||'?';
+        const command=procText(join(dir,'comm'),files).trim()||'?';
         const shown=relative(root,path)||'.';
         const where=link==='cwd'?'its working directory':link==='exe'?'its executable '+shown:'an open file '+shown;
         reading.users.push({pid:Number(pid),command,where,link,path});return true;
       };
       if(inspect('cwd')||inspect('exe'))continue;
-      for(const fd of procRead(join(dir,'fd'),file=>readdirSync(file)))if(inspect('fd/'+fd))break;
+      for(const fd of procRead(join(dir,'fd'),files.entries))if(inspect('fd/'+fd))break;
     }catch(error){
       observation(error,{proc,cgroups});
       try{
-        if(!processStillLive(number,proc,birth))continue;
-        const lines=processCgroup(Number(pid),proc).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
+        if(!processStillLive(number,proc,files,birth))continue;
+        const lines=processCgroup(Number(pid),proc,files).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
         if(!group||group.split('/').some(part=>part==='.'||part==='..'))throw new OwnershipObservationFailure('invalid unified cgroup identity');
         const denied=['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'');
         if(denied&&!group.split('/').some(part=>/^nts(?:[.-]|$)/.test(part))){
-          const command=procText(join(dir,'comm')).trim();
-          if(!processStillLive(number,proc,birth))continue;
+          const command=procText(join(dir,'comm'),files).trim();
+          if(!processStillLive(number,proc,files,birth))continue;
           reading.ignored.push({pid:Number(pid),birth,command,group});continue;
         }
         if(denied){
-          const tree=ownedRun(group,{proc,runTrees,cgroups});
+          const tree=ownedRun(group,{proc,runTrees,cgroups,files});
           if(tree){
             // The process must still be the same actor in the same owned unit.
-            const currentGroup=processCgroup(number,proc).trim();
+            const currentGroup=processCgroup(number,proc,files).trim();
             const root=normalized.find(root=>under(root,tree)||under(tree,root));
-            const command=root?procText(join(dir,'comm')).trim()||'?':'';
-            if(!processStillLive(number,proc,birth))continue;
+            const command=root?procText(join(dir,'comm'),files).trim()||'?':'';
+            if(!processStillLive(number,proc,files,birth))continue;
             if(currentGroup!=='0::'+group)throw new OwnershipObservationFailure('process cgroup changed during attribution '+pid);
             if(root)reading.users.push({pid:number,command,where:'its owned gate run in '+tree+'; cgroup '+group,link:'cgroup',path:tree});
             continue;
@@ -196,7 +208,7 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
         // Only a failed read of this candidate can prove its departure.
         const path=(reason as NodeJS.ErrnoException).path;
         if(processEntryGone(reason)&&path!==undefined&&under(resolve(dir),resolve(path))){
-          try{if(!processStillLive(number,proc,birth))continue;}
+          try{if(!processStillLive(number,proc,files,birth))continue;}
           catch(again){observation(again,{proc,cgroups});}
         }
         reading.unreadable.push(Error('tree ownership keeps unreadable process '+pid+': '+errorText(reason),{cause:error}));
@@ -210,8 +222,9 @@ function complete(reading:TreeProcessObservation):void{
 }
 /** Pool reset/release and reclamation consume this same observation and rule. */
 export function treeUsers(tree:string,options:TreeProcessOptions={}):TreeUser[]{
-  let root:string;try{root=realpathSync(tree);}catch(error){if(missing(error))return [];throw error;}
-  const reading=observeTreeProcesses([root],{self:process.pid,...options});
+  const files=options.files??liveTreeProcessFiles;
+  let root:string;try{root=files.physical(tree);}catch(error){if(missing(error))return [];throw error;}
+  const reading=observeTreeProcesses([root],{self:files.self(),...options});
   // A known owner already refuses reset; missing observations never certify idle.
   if(!reading.users.length)complete(reading);
   return reading.users.map(({pid,command,where})=>({pid,command,where}));

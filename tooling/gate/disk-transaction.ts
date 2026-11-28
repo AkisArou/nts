@@ -18,6 +18,13 @@ type PreparationProgress=Preparation&{startedMs:number};
 export type DiskTransaction={pid:number;identity:string;unit:string;operation:string;root:string;phase:string;
   lockHeldMs:number;maximumLockHeldMs:number;status:'completed'|'failed';phases?:DiskPhase[];preparation?:Preparation&{elapsedMs:number}};
 type Owner=Pick<DiskTransaction,'pid'|'identity'|'unit'>;
+function observeOwner():Owner{
+  const pid=process.pid;
+  let identity='',unit='unknown';
+  try{identity=processIdentity(pid)??'';}catch{}
+  try{unit=processCgroup(pid).split(/[\n/]/).reverse().find(part=>/\.(service|scope)$/.test(part))??'unknown';}catch{}
+  return {pid,identity,unit};
+}
 export class DiskTransactions {
   private maximum=0;private total=0;
   private phases:DiskPhase[]|undefined;
@@ -25,13 +32,8 @@ export class DiskTransactions {
   get totalLockHeldMs():number{return this.total;}
   private readonly owner:Owner;
   readonly path:string;readonly clock:Pick<HostObservations,'now'>;readonly observe:((row:DiskTransaction)=>void)|undefined;
-  constructor(path:string,clock:Pick<HostObservations,'now'>,observe?:(row:DiskTransaction)=>void){
-    this.path=path;this.clock=clock;this.observe=observe;
-    const pid=process.pid;
-    let identity='',unit='unknown';
-    try{identity=processIdentity(pid)??'';}catch{}
-    try{unit=processCgroup(pid).split(/[\n/]/).reverse().find(part=>/\.(service|scope)$/.test(part))??'unknown';}catch{}
-    this.owner={pid,identity,unit};
+  constructor(path:string,clock:Pick<HostObservations,'now'>,observe?:(row:DiskTransaction)=>void,owner=observeOwner()){
+    this.path=path;this.clock=clock;this.observe=observe;this.owner=owner;
   }
   private publish(value:unknown):void{
     const temporary=this.path+'.transaction.'+process.pid+'.'+randomUUID();

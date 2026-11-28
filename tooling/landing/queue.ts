@@ -76,24 +76,51 @@ const now = () => new Date().toISOString();
 const readJson = <T>(path: string): T | null => { try { const value:unknown=JSON.parse(readFileSync(path,"utf8"));assertStateVersion(value,1,path);return value as T; } catch(error) {if(error instanceof FutureStateVersionError)throw error;return null;} };
 const files = (dir: string) => { try { return readdirSync(dir).filter(name => name.endsWith(".json")).sort(); } catch { return []; } };
 
+/** The queue owns transaction order; the store owns its state and clock. */
+export type QueueEffects = {
+  mkdir(path: string): void;
+  mutate<T>(lock: string, write: () => T): T;
+  record(path: string, value: unknown, lock: string): void;
+  remove(path: string, lock: string): void;
+  assertWritable(path: string): void;
+  read(path: string): string;
+  readJson: typeof readJson;
+  exists(path: string): boolean;
+  files: typeof files;
+  now: typeof now;
+  uuid(): string;
+};
+
+const liveQueueEffects: QueueEffects = {
+  mkdir: path => mkdirSync(path, { recursive: true }),
+  mutate: withStateLock,
+  record: (path, value, lock) => versionedRecord(path, 1, value, lock),
+  remove(path, lock) { if (existsSync(path)) withStateWrite(path, 1, () => rmSync(path, { force: true }), lock); },
+  assertWritable: path => assertWritableState(path, 1),
+  read: path => readFileSync(path, "utf8"),
+  readJson, exists: existsSync, files, now, uuid: randomUUID,
+};
+
 export class Queue {
   readonly home: string;
-  constructor(home: string) {
+  private readonly effects: QueueEffects;
+  constructor(home: string, effects = liveQueueEffects) {
+    this.effects = effects;
     this.home = home;
-    for (const dir of ["queue", "held", "results", "withdraw"]) mkdirSync(join(home, dir), { recursive: true });
+    for (const dir of ["queue", "held", "results", "withdraw"]) effects.mkdir(join(home, dir));
   }
   private path(...parts: string[]) { return join(this.home, ...parts); }
-  private mutate<T>(write:()=>T):T {return withStateLock(this.path("queue-state"),write);}
-  private record(path:string,value:unknown):void {versionedRecord(path,1,value,this.path("queue-state"));}
-  private remove(path:string):void {if(existsSync(path))withStateWrite(path,1,()=>rmSync(path,{force:true}),this.path("queue-state"));}
+  private mutate<T>(write:()=>T):T {return this.effects.mutate(this.path("queue-state"),write);}
+  private record(path:string,value:unknown):void {this.effects.record(path,value,this.path("queue-state"));}
+  private remove(path:string):void {this.effects.remove(path,this.path("queue-state"));}
 
   /** Queue `sha` to land. `first` puts it ahead of every change waiting (the full check's reverts). */
   submit(sha: string, options: { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string } = {}): Entry {
     return this.mutate(()=>{
       if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`submit wants a full commit id, not ${sha}`);
       const first = options.first === true;
-      const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${randomUUID().slice(0, 8)}`, sha, branch: options.branch ?? null,
-        tree: options.tree ?? null, first, submitted_at: now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
+      const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`, sha, branch: options.branch ?? null,
+        tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
       this.record(this.path("queue", `${this.key(entry)}.json`), entry);
       return entry;
     });
@@ -105,15 +132,15 @@ export class Queue {
 
   /** The changes waiting, in the order they will be checked. */
   waiting(): Entry[] {
-    return files(this.path("queue")).map(name => readJson<Entry>(this.path("queue", name))).filter((e): e is Entry => e !== null);
+    return this.effects.files(this.path("queue")).map(name => this.effects.readJson<Entry>(this.path("queue", name))).filter((e): e is Entry => e !== null);
   }
   /** Move the next waiting change to `checking.json`; null when none waits. */
   take(): Checking | null {
     return this.mutate(()=>{
-      for (const name of files(this.path("queue"))) {
-        const entry = readJson<Entry>(this.path("queue", name));
+      for (const name of this.effects.files(this.path("queue"))) {
+        const entry = this.effects.readJson<Entry>(this.path("queue", name));
         if (!entry) { this.remove(this.path("queue", name)); continue; }
-        const started_at = now();
+        const started_at = this.effects.now();
         const checking: Checking = { ...entry, started_at, first_checking_at: entry.first_checking_at ?? started_at, phase: "checking" };
         this.record(this.path("checking.json"), checking);
         this.remove(this.path("queue", name));
@@ -122,7 +149,7 @@ export class Queue {
       return null;
     });
   }
-  checking(): Checking | null { return readJson<Checking>(this.path("checking.json")); }
+  checking(): Checking | null { return this.effects.readJson<Checking>(this.path("checking.json")); }
   update(fields: Partial<Checking>): Checking {
     return this.mutate(()=>{
       const current = this.checking();
@@ -153,9 +180,9 @@ export class Queue {
       // transition; an incompatible checking/held record cannot leave an answer.
       const checking=this.checking();
       for(const path of [this.path("results",`${entry.id}.json`),this.path("withdraw",entry.id),
-        this.path("held",`${entry.id}.json`)])assertWritableState(path,1);
+        this.path("held",`${entry.id}.json`)])this.effects.assertWritable(path);
       const history = entryOf(checking?.id === entry.id ? checking : entry);
-      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: now(), task: entry.branch, ...result,answerNonce:randomUUID(),
+      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result,answerNonce:this.effects.uuid(),
         submitted_at: history.submitted_at, first_checking_at: history.first_checking_at ?? null, selected_at: history.selected_at ?? null };
       this.record(this.path("results", `${entry.id}.json`), full);
       if (result.state === "held") this.record(this.path("held", `${entry.id}.json`), history);
@@ -167,21 +194,21 @@ export class Queue {
       return full;
     });
   }
-  result(id: string): Result | null { return readJson<Result>(this.path("results", `${id}.json`)); }
+  result(id: string): Result | null { return this.effects.readJson<Result>(this.path("results", `${id}.json`)); }
   results(): Result[] {
-    return files(this.path("results")).map(name => readJson<Result>(this.path("results", name))).filter((r): r is Result => r !== null)
+    return this.effects.files(this.path("results")).map(name => this.effects.readJson<Result>(this.path("results", name))).filter((r): r is Result => r !== null)
       .sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
   }
   held(): Entry[] {
-    return files(this.path("held")).map(name => readJson<Entry>(this.path("held", name))).filter((e): e is Entry => e !== null);
+    return this.effects.files(this.path("held")).map(name => this.effects.readJson<Entry>(this.path("held", name))).filter((e): e is Entry => e !== null);
   }
   /** Queue a held change again, at the front. */
   retry(id: string): Entry {
     return this.mutate(()=>{
-      const entry = readJson<Entry>(this.path("held", `${id}.json`));
+      const entry = this.effects.readJson<Entry>(this.path("held", `${id}.json`));
       if (!entry) throw new Error(`no held change ${id}`);
       if(this.withdrawRequested(id))throw Error(`withdrawal of ${id} has not drained; its check cannot be retried`);
-      const again: Entry = { ...entryOf(entry), first: true, queued_at: now() };
+      const again: Entry = { ...entryOf(entry), first: true, queued_at: this.effects.now() };
       this.record(this.path("queue", `${this.key(again)}.json`), again);
       this.remove(this.path("held", `${id}.json`));
       return again;
@@ -190,7 +217,7 @@ export class Queue {
   /** A readiness observation cannot resurrect a withdrawal or a newer answer. */
   retryDiskReady(id:string,answerNonce:string):Entry|null{
     return this.mutate(()=>{
-      const held=readJson<Entry>(this.path('held',`${id}.json`)),answer=this.result(id);
+      const held=this.effects.readJson<Entry>(this.path('held',`${id}.json`)),answer=this.result(id);
       if(!held||answer?.state!=='held'||!answer.answerNonce||answer.answerNonce!==answerNonce||!answer.diskHold||this.withdrawRequested(id))return null;
       const entry=entryOf(held);
       this.record(this.path('queue',`${this.key(entry)}.json`),entry);
@@ -223,18 +250,18 @@ export class Queue {
         this.answer(found.entry,{state:'withdrawn',message:'withdrawn while waiting for disk: its run already drained'});return 'withdrawn';
       }
       if(found.where==='checking'||found.where==='held'&&this.withdrawRequested(found.entry.id)){
-        this.record(this.path('withdraw',found.entry.id),{version:1,at:now(),request:randomUUID()});return 'requested';
+        this.record(this.path('withdraw',found.entry.id),{version:1,at:this.effects.now(),request:this.effects.uuid()});return 'requested';
       }
-      for (const dir of ["queue", "held"]) for (const name of files(this.path(dir))) {
-        if (readJson<Entry>(this.path(dir, name))?.id === found.entry.id) this.remove(this.path(dir, name));
+      for (const dir of ["queue", "held"]) for (const name of this.effects.files(this.path(dir))) {
+        if (this.effects.readJson<Entry>(this.path(dir, name))?.id === found.entry.id) this.remove(this.path(dir, name));
       }
       this.answer(found.entry, { state: "withdrawn", message: "withdrawn before it was checked" });
       return "withdrawn";
     });
   }
-  withdrawRequested(id: string): boolean { return existsSync(this.path("withdraw", id)); }
+  withdrawRequested(id: string): boolean { return this.effects.exists(this.path("withdraw", id)); }
   withdrawalMarker(id:string):string|undefined{
-    try{return readFileSync(this.path('withdraw',id),'utf8');}
+    try{return this.effects.read(this.path('withdraw',id));}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
   }
 
@@ -252,14 +279,24 @@ export class Queue {
     });
   }
 
-  status(): Status { return readJson<Status>(this.path("status.json")) ?? { version: 1, state: "idle", at: now() }; }
+  status(): Status { return this.effects.readJson<Status>(this.path("status.json")) ?? { version: 1, state: "idle", at: this.effects.now() }; }
   setStatus(fields: Omit<Status, "version" | "at">): void {
     return this.mutate(()=>{
       const previous = this.status();
-      const since = previous.state === fields.state && previous.id === fields.id ? previous.since ?? previous.at : now();
-      this.record(this.path("status.json"), { version: 1, at: now(), since, ...fields });
+      const since = previous.state === fields.state && previous.id === fields.id ? previous.since ?? previous.at : this.effects.now();
+      this.record(this.path("status.json"), { version: 1, at: this.effects.now(), since, ...fields });
     });
   }
+}
+
+/** Report the queue's withdrawal effect through the command's exit status. */
+export function withdrawChange(queue:Queue,id:string,report:(line:string)=>void):number {
+  const done=queue.withdraw(id);
+  report(done === "unknown" ? `no queued, checked or held change is ${id}`
+    : done === "requested" ? `${id}: cancellation requested; withdrawn only after its owned work drains, held if the drain cannot be proved`
+    : done === "too-late" ? `${id}: too late to withdraw; publication has started`
+    : `${id} withdrawn`);
+  return done === "unknown" || done === "too-late" ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------

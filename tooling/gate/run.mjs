@@ -133,7 +133,7 @@ import {workerCapBytes} from "../census/worker-memory.ts";
 import {defaultSlots, frontendBudget} from "./budget.ts";
 import {fixedReservation} from "./reservation.ts";
 import {STEPS, stepTableProblem} from "./step-table.mjs";
-import {programOracleConsumers} from "./program-oracle-consumers.ts";
+import {plannedGateSteps,programOracleConsumers} from "./program-oracle-consumers.ts";
 import {adoptPreparedRunTemporary,ownRunTemporary} from "./run-temporary-lifetime.ts";
 import {closeNodeResolutionSession} from "../differential/oracle-resolution.ts";
 import {gateEnvironment,sealOracleRun,oracleStepEnvironment,reportEnvironment} from './canonical-environment.ts';
@@ -144,9 +144,7 @@ import {typeScriptOracleHandoff} from '../census/typescript-oracle-results.ts';
 import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
-import {build as sharedBuild} from './build.ts';
-import {assertDoctestPreparation} from './doctest-preparation.ts';
-import {reserveJob} from './memory-ledger.ts';
+import {prepareGateDoctests} from './doctest-preparation.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -340,10 +338,7 @@ function requested() {
         "  nothing ran; the steps are:\n" + STEPS.map((s) => `    ${s.name}`).join("\n"),
     );
   }
-  const set = new Set(want);
-  if(want.some(name=>PROGRAM_ORACLE_CONSUMERS.includes(name)))set.add('program-oracles');
-  if(want.some(name=>['typescript-c','typescript-llvm','typescript-jvm'].includes(name)))set.add('typescript-oracles');
-  return STEPS.map((s) => s.name).filter((n) => set.has(n));
+  return plannedGateSteps(STEPS,want);
 }
 
 // ---------------------------------------------------------------------------
@@ -2186,21 +2181,8 @@ const dirty = git("status", "--porcelain", "--untracked-files=no");
 identities.dirty = dirty === null ? null : dirty.split("\n").filter(Boolean).length;
 let doctestSetupFailure;
 if(plan.includes('doctests')){
-  const supplied=env.NTS_DOCTEST_PREPARATION,receipt=supplied??join(RUN_DIR,'doctest-build.json');
   try{
-    const preparationEnv=gateEnvironment(env,{run:RUN_DIR,owned:{CARGO_TARGET_DIR:target,NTS_BUILD_DOCTESTS:'1',NTS_DOCTEST_PREPARATION:receipt}}).env;
-    // pinned.sh and landing prepare through this same build owner. A direct
-    // selection (or an older launcher) admits that work before step scopes.
-    if(!supplied&&!existsSync(receipt)){
-      const hold=await reserveJob({key:'pinned-build',what:'gate doctest prerequisite preparation'},
-        {env:preparationEnv,signal:startupAbort.signal});
-      try{
-        const args=plan.includes('build')?['--profile','release']:['--profile','nts-dev','--no-compiler'];
-        const status=await sharedBuild(args,preparationEnv,ROOT);
-        if(status!==0)throw new ToolingInstrumentError('tooling-setup','doctests shared build preparation exited '+status);
-      }finally{hold.release();await hold.closed;}
-    }
-    assertDoctestPreparation(preparationEnv,ROOT);
+    const receipt=await prepareGateDoctests(plan,env,RUN_DIR,target,ROOT,startupAbort.signal);
     assignOwnedValues(env,{NTS_DOCTEST_PREPARATION:receipt});
   }catch(error){if(isCommandExit(error))throw error;doctestSetupFailure=String(error);}
 }

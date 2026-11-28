@@ -58,8 +58,10 @@ export type Selected = { selection: Selection; kind: ChangeKind; interop: string
   /** The Rust test targets the tests step runs, by root source; absent, every target. */
   rust?: string[] };
 export type Config = {
-  home: string; root: string; remote: string | null; tree: string; target: string; pool: Pool | null;
+  home: string; root: string; remote: string | null; tree: string; target: string;
+  pool: Pick<Pool, "release" | "migratePresence"> & { capacity: Pick<DiskCapacity, "paced"> } | null;
   env?: NodeJS.ProcessEnv;
+  effects?: ServiceEffects;
   select: (base: string, tip: string, paths: string[]) => Selected;
   /** Reserves a selection's memory at the landing's rank, before `select`; the run takes it over (selection-memory.ts). */
   holdSelection: (tip: string, signal?: AbortSignal) => Promise<Reservation>;
@@ -79,12 +81,52 @@ const short = (sha: string) => sha.slice(0, 12);
 /** A change to the landing check or the gate it drives: the service restarts to run the new code. */
 export const ownCode = (paths: readonly string[]) => paths.some(path => /^tooling\/(landing|gate)\//.test(path));
 
+/** The drain owns decision and publication order. These are its effects. */
+export type ServiceEffects = {
+  git: {
+    revParse: typeof revParse; isAncestor: typeof isAncestor; hasCommit: typeof hasCommit;
+    replay: typeof landingReplay; changedPaths: typeof changedPaths; treeOf: typeof treeOf;
+    advance: typeof advanceMain; push: typeof pushMain; pushed: typeof pushedMain;
+    deleteBranch: typeof deleteBranch; commits(config: Config, base: string, tip: string): string[];
+  };
+  queue: (home: string) => Queue;
+  lock(home: string): { release(): void } | null;
+  disk(config: Config): PacedDisk;
+  wallNow(): number;
+  waitForDisk(ms: number): Promise<void>;
+  closeRecovered: typeof recoverLandingCancellation;
+  recordCosts: typeof recordCosts;
+  verdict: typeof writeLandingVerdict;
+  prune: typeof prune;
+};
+const liveServiceEffects: ServiceEffects = {
+  git: {
+    revParse, isAncestor, hasCommit, replay: landingReplay, changedPaths, treeOf,
+    advance: advanceMain, push: pushMain, pushed: pushedMain, deleteBranch,
+    commits: (config, base, tip) => spawnSync("git",gitArguments(["rev-list","--reverse",`${base}..${tip}`]),
+      {cwd:config.root,env:config.env??process.env,encoding:"utf8"}).stdout.split("\n").filter(Boolean),
+  },
+  queue: home => new Queue(home),
+  lock(home) {
+    mkdirSync(home, { recursive: true });
+    return acquire(join(home, "serve.lock"));
+  },
+  disk: config => (config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target),
+  wallNow: Date.now,
+  waitForDisk: ms => pause(ms),
+  closeRecovered: recoverLandingCancellation,
+  recordCosts,
+  verdict: writeLandingVerdict,
+  prune,
+};
+const effectsOf = (config: Config) => config.effects ?? liveServiceEffects;
+
 export type Drained = { state: "drained" | "busy" | "restart" | "held"; answered: Result[] };
 export async function drain(config: Config): Promise<Drained> {
-  mkdirSync(config.home, { recursive: true });
-  const lock = acquire(join(config.home, "serve.lock"));
+  const effects = effectsOf(config);
+  const lock = effects.lock(config.home);
   if (!lock) return { state: "busy", answered: [] };
-  const queue = new Queue(config.home);
+  const queue = effects.queue(config.home);
   const answered: Result[] = [];
   let withdrawals:WithdrawalWatch|undefined;
   let currentHold:string|undefined;
@@ -103,7 +145,7 @@ export async function drain(config: Config): Promise<Drained> {
     const recovered = await recover(config, queue,withdrawals,reportHold);
     if (recovered) answered.push(recovered);
     pushIfBehind(config);
-    const disk=(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target);
+    const disk=effectsOf(config).disk(config);
     for (;;) {
       if(withdrawals.error){watcherFailed(withdrawals.error);return {state:'held',answered};}
       for(const held of queue.held())if(queue.result(held.id)?.diskHold&&queue.withdrawRequested(held.id)){
@@ -125,7 +167,7 @@ export async function drain(config: Config): Promise<Drained> {
       if(!entry){
         if(reading&&!reading.admitted){
           queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:`waiting for disk: ${diskHeld.map(held=>held.id).join(' ')}: ${describeReading(reading)}; automatic retry at original arrival; no run reservation is held`});
-          await pause(config.diskRecheckMs??DISK_RECHECK_MS);continue;
+          await effects.waitForDisk(config.diskRecheckMs??DISK_RECHECK_MS);continue;
         }
         break;
       }
@@ -140,13 +182,13 @@ export async function drain(config: Config): Promise<Drained> {
       // Between runs, still under the drain lock every landing build runs in.
       // Retention never decides a landing: a failure is a log line.
       try { config.retain?.(); } catch (error) { config.log(`incremental retention failed: ${String(error)}; ${short(entry.sha)}'s answer stands`); }
-      if (result.state === "landed" && result.base && result.tip && config.restartAfter?.(changedPaths(git(config), result.base, result.tip))) {
+      if (result.state === "landed" && result.base && result.tip && config.restartAfter?.(effectsOf(config).git.changedPaths(git(config), result.base, result.tip))) {
         queue.setStatus({ state: "idle", message: "restarting to run the code that just landed" });
         return { state: "restart", answered };
       }
     }
     pushIfBehind(config);
-    prune(join(config.home, "runs"), KEEP_DAYS);
+    effects.prune(join(config.home, "runs"), KEEP_DAYS);
     queue.setStatus({ state: "idle" });
     return { state: "drained", answered };
   } finally { withdrawals?.close();lock.release(); }
@@ -163,15 +205,15 @@ const git = (config: Config): Git => ({ root: config.root, env: config.env });
 async function recover(config: Config, queue: Queue,withdrawals:WithdrawalWatch,reportHold:(reason:string)=>void): Promise<Result | null> {
   const checking = queue.checking();
   if (!checking) return null;
-  const main = revParse(git(config), "refs/heads/main");
-  if (checking.phase === "landing" && checking.base && checking.tip && isAncestor(git(config), checking.tip, main)) {
+  const main = effectsOf(config).git.revParse(git(config), "refs/heads/main");
+  if (checking.phase === "landing" && checking.base && checking.tip && effectsOf(config).git.isAncestor(git(config), checking.tip, main)) {
     config.log(`${short(checking.sha)} landed before the service stopped; finishing it`);
     return finishLanding(config, queue, checking, checking.base, checking.tip, null, null, null);
   }
   if(queue.withdrawRequested(checking.id)){
     const cancellation=withdrawals.entry(checking.id);
     try{
-      if(checking.run)await recoverLandingCancellation({tree:config.tree,target:config.target,run:checking.run,commit:checking.tip??checking.sha,steps:[],env:config.env,
+      if(checking.run)await effectsOf(config).closeRecovered({tree:config.tree,target:config.target,run:checking.run,commit:checking.tip??checking.sha,steps:[],env:config.env,
         drainRetry:cancellation.waitForRetry,cancellationHold:reason=>retainCancellation(config,queue,checking,checking.run!,reason,reportHold)});
       return queue.answer(checking,{state:'withdrawn',message:'withdrawn after restart: its recorded groups and gate root are certified empty',...(checking.run?{run:checking.run}:{})});
     }finally{cancellation.close();}
@@ -196,7 +238,7 @@ function retainCancellation(config:Config,queue:Queue,entry:Checking,run:string,
 function unfinished(config: Config, queue: Queue, error: unknown): Result {
   const checking = queue.checking()!;
   config.log(`checking ${short(checking.sha)} failed: ${String(error)}`);
-  if (checking.phase === "landing" && checking.base && checking.tip && isAncestor(git(config), checking.tip, revParse(git(config), "refs/heads/main"))) {
+  if (checking.phase === "landing" && checking.base && checking.tip && effectsOf(config).git.isAncestor(git(config), checking.tip, effectsOf(config).git.revParse(git(config), "refs/heads/main"))) {
     return finishLanding(config, queue, checking, checking.base, checking.tip, null, null, null);
   }
   return queue.answer(checking, { state: "held", message: `held: the check could not finish: ${(error as Error)?.message ?? String(error)}`,
@@ -204,27 +246,27 @@ function unfinished(config: Config, queue: Queue, error: unknown): Result {
 }
 
 function pushIfBehind(config: Config): void {
-  if (!config.remote || pushedMain(git(config), config.remote)) return;
-  const pushed = pushMain(git(config), config.remote);
+  if (!config.remote || effectsOf(config).git.pushed(git(config), config.remote)) return;
+  const pushed = effectsOf(config).git.push(git(config), config.remote);
   config.log(pushed.ok ? `pushed main to ${config.remote}` : `main is not on ${config.remote}: ${pushed.reason}`);
 }
 
 export async function landOne(config: Config, queue: Queue, entry: Checking,cancellation?:Cancellation,disk?:PacedDisk): Promise<Result> {
   const g = git(config);
   if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", message: "withdrawn before its check started" });
-  if (!hasCommit(g, entry.sha)) return queue.answer(entry, { state: "refused", message: `${short(entry.sha)} is not a commit in ${config.root}` });
+  if (!effectsOf(config).git.hasCommit(g, entry.sha)) return queue.answer(entry, { state: "refused", message: `${short(entry.sha)} is not a commit in ${config.root}` });
   for (let round = 1; round <= 3; round++) {
     if(queue.withdrawRequested(entry.id))return queue.answer(entry,{state:'withdrawn',message:'withdrawn before another check started'});
-    const base = revParse(g, "refs/heads/main");
+    const base = effectsOf(config).git.revParse(g, "refs/heads/main");
     queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, message: `rebasing onto main ${short(base)}` });
-    const replay = landingReplay(g, base, entry.sha, entry.branch, config.log);
+    const replay = effectsOf(config).git.replay(g, base, entry.sha, entry.branch, config.log);
     if (replay.state !== 'check') {
       if (replay.state === 'already') return finishLanding(config, queue, entry, base, base, null, null, replay.message);
       return queue.answer(entry, {state:replay.state, base, message:replay.message});
     }
     const {tip} = replay;
     queue.update({ base, tip, phase: "checking" });
-    const paths = changedPaths(g, base, tip);
+    const paths = effectsOf(config).git.changedPaths(g, base, tip);
     const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
     const { selected, steps, run, ran } = checked;
@@ -235,14 +277,14 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     if (ran.state === "held") return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}` });
     if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn while it was checked: green, and not landed" });
     try {
-      const receipt = writeLandingVerdict(config.home, {
-        commit: tip, tree: treeOf(g, tip), submission: entry.sha, landing: entry.id, base, selected, ran,
+      const receipt = effectsOf(config).verdict(config.home, {
+        commit: tip, tree: effectsOf(config).git.treeOf(g, tip), submission: entry.sha, landing: entry.id, base, selected, ran,
       });
       if (!receipt) config.log(`landing verdict ${short(tip)}: no portable contract; the core will execute its requested steps`);
     } catch (error) { config.log(`landing verdict ${short(tip)} could not be recorded: ${String(error)}`); }
     const publication=queue.publish(entry.id,()=>{
       queue.setStatus({ state: "landing", id: entry.id, sha: entry.sha, run, message: `main ${short(base)} -> ${short(tip)}` });
-      return advanceMain(g,base,tip);
+      return effectsOf(config).git.advance(g,base,tip);
     });
     if(publication.withdrawn)return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn after its check drained, before main advanced'});
     const advanced=publication.result;
@@ -277,7 +319,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       const message = `the rules could not select ${short(tip)}'s steps: ${(error as Error).message}`;
       return { answer: queue.answer(entry, { state: selectionInfrastructure(error) ? "held" : "refused", base, tip, message }) };
     }
-    const selectedAt = Date.now();
+    const selectedAt = effectsOf(config).wallNow();
     const steps = landingSteps(selected.selection);
     reportRustRecordDecisions(selected.rustRecords,config.log);
     const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
@@ -291,7 +333,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       if(queue.withdrawRequested(entry.id))return { answer: queue.answer(entry,{state:'withdrawn',base,tip,run,message:'withdrawn before the landing tree was prepared'}) };
       // A selection that builds waits for its target's disk beside the queue.
       if(steps.includes('build')||steps.includes('doctests')){
-        const {reading}=(disk??(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target)).read();
+        const {reading}=(disk??effectsOf(config).disk(config)).read();
         if(!reading.admitted)return { answer: queue.answer(entry,{state:'held',base,tip,run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
           diskHold:{target:resolve(config.target),freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount}}) };
       }
@@ -306,7 +348,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
         cancellationHold:reason=>retainCancellation(config,queue,{...entry,base,tip},run,reason,cancellation?.hold),
         hold: reason => cancellation?cancellation.hold(reason):queue.setStatus({ state: "held", id: entry.id, sha: entry.sha, run, message: reason }) });
       // What the steps cost is for the next estimate; it never decides this one.
-      try { recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
+      try { effectsOf(config).recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
     }
     return { selected, steps, run, ran };
   } finally { await closeSelection(selectionHold); }
@@ -316,7 +358,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
 function finishLanding(config: Config, queue: Queue, entry: Entry, base: string, tip: string, selection: Selection | null, ran: Ran | null, note: string | null): Result {
   const g = git(config);
   // Main has moved: what follows tidies up, and its failures are reported, never a reason to un-land.
-  const pushed = config.remote ? pushMain(g, config.remote) : { ok: true as const };
+  const pushed = config.remote ? effectsOf(config).git.push(g, config.remote) : { ok: true as const };
   let pool: ReturnType<Pool["release"]> | null = null;
   try { pool = entry.branch && config.pool ? config.pool.release(entry.branch, entry.sha) : null; }
   catch (error) { pool = { tree: null, state: "kept", reason: `the pool tree was not released: ${(error as Error).message}` }; }
@@ -325,9 +367,9 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     catch (error) { config.log(`pool: worker presence migration failed: ${String(error)}`); }
   }
   let branch: BranchOutcome[] = [];
-  try { branch = entry.branch ? deleteBranch(g, entry.branch, entry.sha, config.remote) : []; }
+  try { branch = entry.branch ? effectsOf(config).git.deleteBranch(g, entry.branch, entry.sha, config.remote) : []; }
   catch (error) { branch = [{ where: "local", state: "kept", reason: (error as Error).message }]; }
-  const commits = base === tip ? [] : spawnSync("git",gitArguments( ["rev-list", "--reverse", `${base}..${tip}`]), { cwd: config.root, env: config.env ?? process.env, encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+  const commits = base === tip ? [] : effectsOf(config).git.commits(config, base, tip);
   const kept = branch.filter(b => b.state === "kept").map(b => `${b.where} branch kept: ${b.reason}`);
   if (pool?.state === "kept") kept.push(pool.reason!);
   const parts = [note ?? `LANDED ${short(entry.sha)} as ${short(tip)}: main is ${short(tip)}`,
@@ -339,31 +381,38 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     ...(selection ? { landing: landingSteps(selection), deferred: deferredSteps(selection), estimate_s: Math.round(selection.estimate.seconds) } : {}) });
 }
 
+type LandingCosts = ReturnType<typeof readLandingCosts>;
+
+/** Add only measurements compatible with the estimate's CPU basis. */
+export function updateLandingCosts(current: LandingCosts, ran: Ran, kind: ChangeKind) {
+  const steps = Object.fromEntries([...current].map(([key,row])=>[key,{...row,cpu_measure:landingCpuMeasure(key)}]));
+  // A scoped step ran only part of its work. The estimate scales the full step's cost.
+  const narrowed = new Set([...(ran.scopes?.tooling?.files ? ["tooling"] : []), ...(ran.scopes?.rust?.length ? ["tests"] : [])]);
+  for (const step of ran.steps) {
+    if (narrowed.has(step.name)) continue;
+    if (step.verdict !== "PASS" || step.cpu_measure!==landingCpuMeasure(step.name)||!(typeof step.cpu === "number" && Number.isFinite(step.cpu) && step.cpu >= 0)) continue;
+    steps[costKey(step.name, kind)] = { cpu: step.cpu,cpu_measure:step.cpu_measure, ...(typeof step.wall === "number" && step.wall > 0 ? { wall: step.wall } : {}) };
+  }
+  return { version: 2, steps: Object.fromEntries(Object.entries(steps).sort(([a], [b]) => a < b ? -1 : 1)) };
+}
+
 /** The steps that passed, by what they cost, for the next estimate (selection.ts's costs). */
 export function recordCosts(home: string, ran: Ran, kind: ChangeKind): void {
   const file = join(home, "costs.json");
-  withStateWrite(file,2,()=>{
-    const steps = Object.fromEntries([...readLandingCosts(file)].map(([key,row])=>[key,{...row,cpu_measure:landingCpuMeasure(key)}]));
-    // A step the rules narrowed ran a part of itself: its cost would stand in
-    // for the whole step's, which the selection scales by the share it runs.
-    const narrowed = new Set([...(ran.scopes?.tooling?.files ? ["tooling"] : []), ...(ran.scopes?.rust?.length ? ["tests"] : [])]);
-    for (const step of ran.steps) {
-      if (narrowed.has(step.name)) continue;
-      if (step.verdict !== "PASS" || step.cpu_measure!==landingCpuMeasure(step.name)||!(typeof step.cpu === "number" && Number.isFinite(step.cpu) && step.cpu >= 0)) continue;
-      steps[costKey(step.name, kind)] = { cpu: step.cpu,cpu_measure:step.cpu_measure, ...(typeof step.wall === "number" && step.wall > 0 ? { wall: step.wall } : {}) };
-    }
-    durableRecord(file, { version: 2, steps: Object.fromEntries(Object.entries(steps).sort(([a], [b]) => a < b ? -1 : 1)) });
-  });
+  withStateWrite(file,2,()=>durableRecord(file, updateLandingCosts(readLandingCosts(file), ran, kind)));
 }
 
+type RunRetention = { list(path: string): string[]; modified(path: string): number; remove(path: string): void };
+const liveRunRetention: RunRetention = { list: readdirSync, modified: path => statSync(path).mtimeMs, remove: removeRun };
+
 /** Delete run directories older than `days`. */
-export function prune(dir: string, days: number, now = Date.now()): string[] {
+export function prune(dir: string, days: number, now = Date.now(), files = liveRunRetention): string[] {
   const removed: string[] = [];
   let names: string[] = [];
-  try { names = readdirSync(dir); } catch { return removed; }
+  try { names = files.list(dir); } catch { return removed; }
   for (const name of names) {
     const path = join(dir, name);
-    try { if (now - statSync(path).mtimeMs > days * 86_400_000) { removeRun(path); removed.push(path); } } catch { /* gone */ }
+    try { if (now - files.modified(path) > days * 86_400_000) { files.remove(path); removed.push(path); } } catch { /* gone */ }
   }
   return removed;
 }
@@ -384,15 +433,17 @@ export function prepareTree(root: string, tree: string, tip: string, env?: NodeJ
 }
 
 /** The service's configuration on this machine: the shared checkout, origin, the landing tree and target, the pool. */
-export function machineConfig(root: string, select: Config["select"], log: Config["log"] = line => console.log(`landing: ${line}`)): Config {
+export function machineConfig(root: string, select: Config["select"], log: Config["log"] = line => console.log(`landing: ${line}`),
+  pool: () => Config["pool"] = () => existsSync(POOL_HOME) ? new Pool(POOL_HOME, { root }, linkInputs(root)) : null): Config {
   const {home,tree,target}=landingLayout();
   return {
-    home, root, remote: "origin", tree, target, pool: existsSync(POOL_HOME) ? new Pool(POOL_HOME, { root }, linkInputs(root)) : null,
+    home, root, remote: "origin", tree, target, pool: pool(),
     select, holdSelection: (tip, signal) => holdSelection("service", tip, target, { ...(signal ? { signal } : {}), report: log }),
     prepare: tip => prepareTree(root, tree, tip), runSteps: runLanding,watchWithdrawals:createWithdrawalWatch, log, restartAfter: ownCode,
     retain: () => { retainTarget(target, { host: hostObservations(process.env), log }); },
   };
 }
 
+
 /** The budget the selection fits: ten minutes on this machine's slots. */
-export const BUDGET = machineBudget(cpus().length);
+export const landingBudget = () => machineBudget(cpus().length);

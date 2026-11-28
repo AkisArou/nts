@@ -90,7 +90,7 @@ export class DiskCapacity {
   private poolOperationActive=false;
   private readonly poolIntents=new Map<string,DiskIntent>();
   constructor(options:{env?:NodeJS.ProcessEnv;host?:HostObservations;pool?:PoolCapacitySource|null;floors?:readonly DiskFloor[];
-    reclamation?:{services:readonly ReclaimTarget[];ownership:ReclaimOwnership};lockWaitMs?:number;observeTransaction?:(row:DiskTransaction)=>void}={}){
+    reclamation?:{services:readonly ReclaimTarget[];ownership:ReclaimOwnership};lockWaitMs?:number;observeTransaction?:(row:DiskTransaction)=>void;transactionOwner?:ConstructorParameters<typeof DiskTransactions>[3]}={}){
     const env=options.env??process.env;
     this.lockWaitMs=options.lockWaitMs??30_000;this.floors=options.floors??DISK_FLOORS;
     if(env[FIXTURE_ENVIRONMENT]!==undefined&&env[DISK_CAPACITY]===undefined)throw Error('fixture has no '+DISK_CAPACITY+' capability');
@@ -103,7 +103,7 @@ export class DiskCapacity {
       ? declaredTargets(join(homedir(),'.cache'),Object.fromEntries(Object.entries(readKeep()).filter(([,rule])=>rule.kind!=='pool')))
         .map(row=>({...row,service:true})):[];
     this.reclamation=options.reclamation??{services,ownership:liveReclaimOwnership};
-    this.transactions=new DiskTransactions(join(this.pool?.dir??home,this.pool?'.lock':'.disk-lock'),this.host,options.observeTransaction);
+    this.transactions=new DiskTransactions(join(this.pool?.dir??home,this.pool?'.lock':'.disk-lock'),this.host,options.observeTransaction,options.transactionOwner);
     this.state=new DiskState(this.transactions);
   }
   /** One statfs reading of the filesystem that holds `path`. */

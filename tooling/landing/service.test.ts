@@ -1,49 +1,28 @@
-import {STEP_CPU_MEASURE,GNU_CPU_MEASURE} from '../gate/step-time.ts';
-import {fixtureEnvironment,assignTestValues} from "../gate/test-environment.ts";
-// The landing service end to end, in a scratch repository with a local bare
-// origin and a pool of two trees: queue order, rebase and conflict refusal,
-// fast-forward and push, branch deletion here and on origin, the pool tree
-// reset, red, held and retried, withdrawal, recovery and restart.
-//
-//   node --test tooling/landing/service.test.ts
-//
-// The selection and the step runs are stubs (selection.test.ts and the
-// run-*.test.ts files check the real ones); the landing tree is prepared for
-// real, and a check is red when the tree it checks has a file named RED.
-import { test, type TestContext } from "node:test";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { EventEmitter } from "node:events";
+import { dirname, join } from "node:path";
+import { STEP_CPU_MEASURE, GNU_CPU_MEASURE } from "../gate/step-time.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
-import { verdictPath, type LandingVerdict } from "./verdict.ts";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync,writeFileSync } from "node:fs";
-import { dirname,join } from "node:path";
-import {treeUsers,describeUsers} from "./tree-users.ts";
-import { Pool } from "./pool.ts";
+import { assertObservedGroupEmpty, type ProcessGroupBirth } from "../gate/process-group.ts";
+import { workerLifecycle, newWorkerTerminal } from "../gate/worker-lifecycle.ts";
+import { recordPath } from "../differential/oracle-record-paths.ts";
+import { recordsMessage } from "../full-check/records.ts";
+import { certifyCandidateGroups } from "./candidate-environment.ts";
+import { advanceMain, changedPaths, deleteBranch, hasCommit, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf } from "./git.ts";
+import { holder } from "./lock.ts";
 import { workerPresenceFile } from "./pool-presence.ts";
-import { Queue } from "./queue.ts";
-import {createWithdrawalWatch} from './withdrawal-watch.ts';
-import { recordLines, type Ran, type RunOptions } from "./run.ts";
-import { scratchRepo } from "./scratch-repo.ts";
-import { landingCpuMeasure,landingSelection, type Selection } from "./selection.ts";
-import { drain,machineConfig, prepareTree, prune, recordCosts, type Config } from "./service.ts";
-import {holder} from './lock.ts';
-import {lockChild} from './lock-fixture.ts';
-import {generatedJavaScript} from '../gate/generated-javascript.ts';
-import {landingStatus,statusText} from './status.ts';
-import {assertObservedGroupEmpty,ownedProcessGroup} from '../gate/process-group.ts';
-import {durableRecord} from '../gate/durable-record.ts';
-import {randomUUID} from 'node:crypto';
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {testScratch} from '../gate/test-scratch.ts';
-import {pathToFileURL} from 'node:url';
-import {waitFor,spawnTest} from '../gate/test-wait.ts';
-import {ownMemory} from '../gate/test-memory.ts';
-import {declareOwnMembers} from '../gate/test-cgroup-members.ts';
-import {holdSelection} from './selection-memory.ts';
-import {readLedger} from '../gate/memory-ledger.ts';
-import {recordsMessage} from '../full-check/records.ts';
-import {recordPath} from '../differential/oracle-record-paths.ts';
+import { observedPool, observedProcess, NOW, GB } from "./pool-observations-fixture.ts";
+import { Queue, withdrawChange, type QueueEffects, type Result } from "./queue.ts";
+import { createWithdrawalWatch, WithdrawalWatch } from "./withdrawal-watch.ts";
+import { recordLines, recoverLandingCancellation, type Ran, type RunOptions } from "./run.ts";
+import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
+import { selectionJob } from "./selection-memory.ts";
+import { landingCpuMeasure, landingSelection, type Selection } from "./selection.ts";
+import { describeLandingStatus, statusText } from "./status.ts";
+import { drain, machineConfig, ownCode, prune, updateLandingCosts, type Config, type ServiceEffects } from "./service.ts";
+import { verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
 
 function selection(steps: string[]): Selection {
   return landingSelection({ owed: { steps: [...steps, "integrity"] }, paths: [], catalogue: [...steps, "integrity"],
@@ -51,50 +30,136 @@ function selection(steps: string[]): Selection {
     inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "test" }), budget: { slots: 24, frontends: 24, seconds: 600 } });
 }
 
-function service(t: TestContext, overrides: Partial<Config> = {}) {
-  const s = scratchRepo(t, "landing-service");
-  s.commit({"Cargo.toml":"[workspace]\n[profile.nts-dev]\ndebug=0\n",".gitignore":"target/\n"},"fixture build policy");
-  // A fixed disk reading: the host's free disk must not decide whether a fixture's tree can be made.
-  assignTestValues(s.env,ownMemory(join(s.dir,'observations')));
-  declareOwnMembers(s.env,[process.pid]);
-  const ownedProcesses=new Set<number>();
-  const users=(tree:string)=>treeUsers(tree,{pids:[...ownedProcesses]});
-  const pool = new Pool(join(s.dir, "pool"), { root: s.root, env: s.env }, undefined,{users,
-    reclamation:{services:[],ownership:tree=>{const owners=users(tree);if(owners.length)throw Error('fixture owns '+describeUsers(owners));}}});
-  pool.init(2);
-  const logs: string[] = [], checked: string[] = [];
-  const config: Config = {
-    home: join(s.dir, "landing"), root: s.root, remote: "origin", tree: join(s.dir, "landing-tree"), target: join(s.dir, "target"), pool, env: s.env,
-    select: () => ({ selection: selection(["build", "tests", "rustfmt"]), kind: "other", interop: null, doctests: null }),
-    holdSelection: (tip, signal) => holdSelection("service", tip, join(s.dir, "target"), { env: s.env, ...(signal ? { signal } : {}), report: line => logs.push(line) }),
-    prepare: tip => prepareTree(s.root, join(s.dir, "landing-tree"), tip, s.env),
-    runSteps: async (options: RunOptions): Promise<Ran> => {
-      checked.push(options.commit);
-      const red = existsSync(join(options.tree, "RED"));
-      return { state: red ? "red" : "green", message: red ? `tests FAIL; logs ${options.run}` : "green", run: options.run, wall_s: 2, pending: [], refresh: [],
-        steps: options.steps.map(name => ({ name, verdict: red && name === "tests" ? "FAIL" as const : "PASS" as const, cpu: 5, cpu_measure:landingCpuMeasure(name),wall: 1 })) };
+const choice = (steps:string[])=>({selection:selection(steps),kind:"other" as const,interop:null,doctests:null});
+
+function observedService(overrides: Partial<Config> = {}) {
+  const fixture = observedPool(2, {}, "/observed-service");
+  const { s, p: pool, files, host } = fixture, git = s.gitView;
+  s.git(["push","-q","origin","main"]);
+  const home = join(s.dir, "landing"), tree = join(s.dir, "landing-tree"), target = join(s.dir, "target");
+  let now = NOW, ids = 0, locked = false;
+  let emitChanged: (()=>void)|undefined;
+  let watcher:EventEmitter|undefined;
+  const stamp = () => new Date(now++).toISOString();
+  const logs:string[]=[], checked:string[]=[], trace:string[]=[];
+  const iso = () => new Date(now).toISOString();
+  const queueEffects:QueueEffects={
+    mkdir:path=>files.mkdirSync(path,{recursive:true}),
+    mutate:(_lock,write)=>write(),
+    record(path,value) {
+      files.record(path,value);
+      const parent=dirname(path);
+      if(parent===join(home,"withdraw"))emitChanged?.();
+      if(parent===join(home,"results"))trace.push("answer "+(value as Result).state);
     },
-    watchWithdrawals:createWithdrawalWatch,log: line => logs.push(line), ...overrides,
+    remove:path=>files.rmSync(path,{force:true}), assertWritable:()=>{},
+    exists:files.existsSync, read:path=>files.readFileSync(path,"utf8"),
+    readJson:<T>(path:string):T|null=>files.existsSync(path)?JSON.parse(files.readFileSync(path,"utf8")) as T:null,
+    files:path=>files.existsSync(path)?files.readdirSync(path).filter(name=>name.endsWith(".json")):[],
+    now:stamp, uuid:()=>String(++ids).padStart(8,"0"),
   };
-  const queue = new Queue(config.home);
-  /** A task's change, made in its pool tree on its branch, pushed there too. */
-  const task = (branch: string, files: Record<string, string | null>, { push = true } = {}) => {
-    const tree = pool.take(branch);
-    const sha = s.commit(files, `task ${branch}`, tree.path);
-    if (push) s.git(["push", "-q", "origin", branch], tree.path);
-    return { tree: tree.path, sha };
+  const queue = new Queue(home,queueEffects);
+  const store:VerdictStore={
+    read:files.readFileSync,timestamp:iso,record(path,_version,value) {
+      trace.push("receipt");
+      files.mkdirSync(dirname(path),{recursive:true});files.record(path,value);
+    },
   };
-  const submit = (branch: string, sha: string, first = false) => queue.submit(sha, { branch, first });
-  return { s, pool, config, queue, logs, checked, task, submit, ownedProcesses, main: () => s.git(["rev-parse", "main"]), origin: () => s.git(["ls-remote", "origin", "refs/heads/main"]).split("\t")[0] };
+  const effects:ServiceEffects={
+    git:{
+      revParse:(_git,ref)=>revParse(git,ref),
+      isAncestor:(_git,ancestor,tip)=>isAncestor(git,ancestor,tip),
+      hasCommit:(_git,id)=>hasCommit(git,id),
+      replay:(_git,base,id,branch,report)=>{
+        trace.push("replay");
+        return landingReplay(git,base,id,branch,report,(_git,base,id)=>s.rebase(base,id,(commit,path,tip)=>{
+          const measured=/^Records-measured-at: ([0-9a-f]{40})$/m.exec(commit.message)?.[1];
+          if(!measured||path!==recordPath("tests/programs/changed"))return;
+          const source="tests/programs/changed/main.ts";
+          return s.snapshot(measured).files.get(source)!==s.snapshot(tip).files.get(source) ? "tests/programs/changed" : undefined;
+        }));
+      },
+      changedPaths:(_git,base,tip)=>changedPaths(git,base,tip),
+      treeOf:(_git,tip)=>treeOf(git,tip),
+      advance:(_git,base,tip)=>{trace.push("CAS");return advanceMain(git,base,tip);},
+      push:(_git,remote)=>{trace.push("push");return pushMain(git,remote);},
+      pushed:(_git,remote)=>pushedMain(git,remote),
+      deleteBranch:(_git,branch,tip,remote)=>{trace.push("delete branch");return deleteBranch(git,branch,tip,remote);},
+      commits:(_config,base,tip)=>s.git(["rev-list","--reverse",base+".."+tip]).split("\n").filter(Boolean),
+    },
+    queue:asked=>{assert.equal(asked,home);return queue;},
+    lock:()=>{
+      if(locked)return null;
+      locked=true;return {release:()=>{trace.push("unlock");locked=false;}};
+    },
+    disk:config=>pool.capacity.paced(config.target),
+    wallNow:()=>now++,
+    waitForDisk:async ms=>missingCall("disk wait "+ms),
+    closeRecovered:async()=>missingCall("unobserved recovered cancellation"),
+    recordCosts:(_home,ran,kind)=>{updateLandingCosts(new Map(),ran,kind);},
+    verdict:(home,input)=>writeLandingVerdict(home,input,store),
+    prune:()=>[],
+  };
+  const release=pool.release.bind(pool);
+  pool.release=(...args)=>{trace.push("release tree");return release(...args);};
+  const reservations=new Map<string,{what:string;priority:string;held:ReturnType<typeof testReservation>}>();
+  const runSteps = async (options:RunOptions):Promise<Ran>=>{
+    trace.push("check");
+    checked.push(options.commit);
+    const red = files.existsSync(join(options.tree,"RED"));
+    return {state:red?"red":"green",message:red?`tests FAIL; logs ${options.run}`:"green",run:options.run,wall_s:2,pending:[],refresh:[],
+      steps:options.steps.map(name=>({name,verdict:red&&name==="tests"?"FAIL":"PASS",cpu:5,cpu_measure:landingCpuMeasure(name),wall:1}))};
+  };
+  const config:Config={
+    home,root:s.root,remote:"origin",tree,target,pool,effects,env:{},
+    select:()=>choice(["build","tests","rustfmt"]),
+    holdSelection:async tip=>{
+      const id="selection-"+tip, job=selectionJob("service",tip,target,{});
+      const held=testReservation(id,{release:()=>{reservations.delete(id);}});
+      reservations.set(id,{what:job.request.what,priority:job.env.NTS_MEMORY_PRIORITY!,held});
+      return held;
+    },
+    prepare:tip=>{trace.push("prepare");s.checkout(tree,tip,null,true);}, runSteps,
+    watchWithdrawals:(queue,onFailure)=>new WithdrawalWatch(queue,onFailure,(_path,changed)=>{
+      emitChanged=changed;
+      const events=watcher=new EventEmitter();
+      return {on:(type,fn)=>events.on(type,fn),close:()=>{emitChanged=undefined;}};
+    }),
+    log:line=>logs.push(line), ...overrides,
+  };
+  const task = (branch:string,edits:Record<string,string|null>,{push=true,message=`task ${branch}`}={})=>{
+    const tree=pool.take(branch);
+    const sha=s.commit(edits,message,tree.path);
+    if(push)s.git(["push","-q","origin",branch],tree.path);
+    return {tree:tree.path,sha};
+  };
+  const submit=(branch:string,sha:string,first=false)=>queue.submit(sha,{branch,first});
+  return {
+    fixture,s,pool,files,host,config,effects,queue,logs,checked,trace,task,submit,reservations,store,runSteps,
+    main:s.main,origin:()=>s.remote.get("refs/heads/main"),
+    status:(at=now)=>describeLandingStatus(queue,locked?42:null,at,name=>name.startsWith("refs/remotes/")?s.remote.get("refs/heads/main")!:revParse(git,name)),
+    watchFault:(error:Error)=>watcher!.emit("error",error),
+    locked:()=>locked,
+  };
 }
+type ObservedService=ReturnType<typeof observedService>;
+const caseScope=new AsyncLocalStorage<{service?:ObservedService}>();
+const test=(title:string,body:(t:TestContext)=>void|Promise<void>)=>nodeTest(title,t=>caseScope.run({},()=>body(t)));
+function service(_t:TestContext,overrides:Partial<Config>={}){
+  const f=observedService(overrides);caseScope.getStore()!.service=f;return f;
+}
+const active=()=>caseScope.getStore()!.service!;
+const existsSync=(path:string)=>active().files.existsSync(path);
+const mkdirSync=(...args:Parameters<ObservedService["files"]["mkdirSync"]>)=>active().files.mkdirSync(...args);
+const readFileSync=(path:string,encoding:"utf8")=>active().files.readFileSync(path,encoding);
+const writeFileSync=(path:string,text:string)=>active().files.writeFileSync(path,text);
 
 test('a replay names stale oracle fixtures and lands its remaining records; an all-stale submission is withdrawn',async t=>{
   for(const keepOther of [true,false]){
     const f=service(t),fixture='tests/programs/changed',source=`${fixture}/main.ts`,shard=recordPath(fixture);
     const measured=f.s.commit({[source]:'export function old(){return 1;}\n'},'A: measured fixture');
-    const task=f.task('records',{[shard]:'measured at A\n',...(keepOther?{'results/other.tsv':'fresh\n'}:{})});
-    f.s.git(['commit','--amend','-q','-m',recordsMessage({commit:measured,part:'core',main:measured,run:'/runs/core',attempt:1,output:''})],task.tree);
-    const submission=f.s.git(['rev-parse','HEAD'],task.tree);
+    const message=recordsMessage({commit:measured,part:'core',main:measured,run:'/runs/core',attempt:1,output:''});
+    const {sha:submission}=f.task('records',{[shard]:'measured at A\n',...(keepOther?{'results/other.tsv':'fresh\n'}:{})},{message});
     const base=f.s.commit({[source]:'export function old(){return 1;}\nexport function added(){return 2;}\n'},'B: new cases');
     const entry=f.queue.submit(submission,{branch:'records',by:'full-check'});
     await drain(f.config);
@@ -118,9 +183,9 @@ test('a replay names stale oracle fixtures and lands its remaining records; an a
 test('a moved landing base rechecks oracle identity before running the next check',async t=>{
   const f=service(t),fixture='tests/programs/changed',source=`${fixture}/main.ts`,shard=recordPath(fixture);
   const measured=f.s.commit({[source]:'old\n'},'A');
-  const task=f.task('records',{[shard]:'measurement\n','results/other.tsv':'keep\n'});
-  f.s.git(['commit','--amend','-q','-m',recordsMessage({commit:measured,part:'core',main:measured,run:'/runs/core',attempt:1,output:''})],task.tree);
-  const submission=f.s.git(['rev-parse','HEAD'],task.tree),run=f.config.runSteps;
+  const message=recordsMessage({commit:measured,part:'core',main:measured,run:'/runs/core',attempt:1,output:''});
+  const {sha:submission}=f.task('records',{[shard]:'measurement\n','results/other.tsv':'keep\n'},{message});
+  const run=f.config.runSteps;
   let checks=0;
   f.config.runSteps=async options=>{
     checks++;
@@ -172,9 +237,9 @@ test("a successful landing migrates held trees' presence while the verified cont
   const f = service(t);
   const verified = f.main(), controller = join(f.s.dir, "controller");
   f.s.git(["branch", "verified", verified]);
-  f.s.git(["worktree", "add", "-q", "--detach", controller, "verified"]);
+  f.s.checkout(controller, verified, null);
   const held = f.task("worker", { "work.txt": "still held\n" }, { push: false });
-  const { dev, ino } = statSync(held.tree);
+  const { dev, ino } = f.files.statSync(held.tree);
   const file = workerPresenceFile(held.tree);
   const old = { version: 2, branch: "worker", dev, ino, state: "detached", detachedAt: 1000 };
   writeFileSync(file, JSON.stringify(old));
@@ -202,20 +267,20 @@ test("a successful landing migrates held trees' presence while the verified cont
 
 test("the service's selection reserves at the landing's rank and hands its reservation to the run it chose; a selection that stops a change releases it", async t => {
   const handed: [string | undefined, string | undefined, boolean | undefined][] = [];
-  let ledger = "";
-  const f = service(t, { runSteps: async options => {
-    const entry = readLedger(ledger).admitted.find(row => row.id === options.handover?.id);
-    handed.push([entry?.what, entry?.priority, options.handover?.active()]);
-    return { state: "green", message: "green", run: options.run, wall_s: 1, pending: [], refresh: [], steps: options.steps.map(name => ({ name, verdict: "PASS" as const, cpu: 1, cpu_measure: landingCpuMeasure(name), wall: 1 })) };
-  } });
-  ledger = f.s.env.NTS_MEMORY_LEDGER!;
+  const f=service(t);
+  const green=f.config.runSteps;
+  f.config.runSteps=async options=>{
+    const entry=f.reservations.get(options.handover?.id??"");
+    handed.push([entry?.what,entry?.priority,options.handover?.active()]);
+    return green(options);
+  };
   const a = f.task("fix/a", { "src/a.txt": "a\n" });
   f.submit("fix/a", a.sha);
   const landed = await drain(f.config);
   assert.deepEqual(landed.answered.map(r => r.state), ["landed"]);
   const tip = f.queue.result(landed.answered[0]!.id)!.tip!;
   assert.deepEqual(handed, [[`landing selection of ${tip.slice(0, 12)}`, "landing", true]], "its run got the live reservation the selection held");
-  assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] }, "closed once the run returned");
+  assert.equal(f.reservations.size,0,"closed once the run returned");
   // A selection that refuses, holds or owes nothing ends its reservation too.
   for (const select of [() => { throw new Error("broken rules"); }, () => ({ selection: selection([]), kind: "other" as const, interop: null, doctests: null })]) {
     const g = service(t, { select });
@@ -223,7 +288,7 @@ test("the service's selection reserves at the landing's rank and hands its reser
     g.submit("fix/b", b.sha);
     const drained = await drain(g.config);
     assert.equal(drained.answered.length, 1);
-    assert.deepEqual(readLedger(g.s.env.NTS_MEMORY_LEDGER!), { waiting: [], admitted: [] }, drained.answered[0]!.message);
+    assert.equal(g.reservations.size,0,drained.answered[0]!.message);
   }
 });
 
@@ -233,7 +298,7 @@ test("a landing whose records are all current reports their refresh requests apa
   const f = service(t, { runSteps: async options => {
     mkdirSync(options.run, { recursive: true });
     writeFileSync(join(options.run, "records.log"), `  ${refresh}\n  memory-census: every row current\n`);
-    return { state: "green", message: "green", run: options.run, wall_s: 2, ...recordLines(options.run),
+    return { state: "green", message: "green", run: options.run, wall_s: 2, ...recordLines(options.run,active().files),
       steps: options.steps.map(name => ({ name, verdict: "PASS" as const, cpu: 5, cpu_measure: landingCpuMeasure(name), wall: 1 })) };
   } });
   const a = f.task("fix/a", { "README.md": "a\n" });
@@ -316,32 +381,38 @@ test("a held check waits aside, and lands once retried", async t => {
 test('a disk-held entry lets a no-build landing pass and returns at its original arrival once statfs admits',async t=>{
   const f=service(t,{diskRecheckMs:20}),a=f.task('fix/disk',{'src/disk.txt':'build\n'}),b=f.task('fix/docs',{'docs/disk.md':'no build\n'});
   f.pool.give('fix/docs');
-  const observations=dirname(f.s.env.NTS_HOST_OBSERVATIONS!);
-  ownMemory(observations,{disk:{freeBytes:39*2**30,freeInodes:100}});
-  // Reclamation's candidate measurement (du) runs only inside a reclaim, which is paced.
+  f.fixture.observe({freeBytes:39*GB,freeInodes:100});
   const capacity=f.pool.capacity,reclaim=capacity.reclaim.bind(capacity),allocated=capacity.host.allocatedBytes;
-  let reclaims=0,reads=0,reclaiming=false;
-  capacity.reclaim=((...args:Parameters<typeof capacity.reclaim>)=>{reclaims++;reclaiming=true;try{return reclaim(...args);}finally{reclaiming=false;}}) as typeof capacity.reclaim;
+  let reclaims=0,reads=0,reclaiming=false,waits=0;
+  capacity.reclaim=(...args)=>{reclaims++;reclaiming=true;try{return reclaim(...args);}finally{reclaiming=false;}};
   capacity.host.allocatedBytes=path=>{assert.ok(reclaiming,'no du outside a reclaim: '+path);return allocated(path);};
   const reading=capacity.reading.bind(capacity);capacity.reading=path=>{reads++;return reading(path);};
   const ea=f.submit('fix/disk',a.sha),eb=f.submit('fix/docs',b.sha);
   const green=f.config.runSteps;let built=0;
-  f.config.select=(_base,_tip,paths)=>({selection:selection(paths.every(path=>path.startsWith('docs/'))?[]:['build']),kind:'other',interop:null,doctests:null});
+  f.config.select=(_base,_tip,paths)=>choice(paths.every(path=>path.startsWith('docs/'))?[]:['build']);
   f.config.runSteps=async options=>{if(options.steps.includes('build'))built++;return green(options);};
-  let finished=false;const running=drain(f.config).finally(()=>{finished=true;});
-  t.after(async()=>{ownMemory(observations,{disk:{freeBytes:60*2**30,freeInodes:100}});await running;});
-  await waitFor('the no-build entry lands past the disk hold',()=>f.queue.result(eb.id)?.state==='landed'&&f.queue.status().message?.startsWith('waiting for disk:')===true,{stopped:()=>finished?'service ended below the floor':undefined});
-  assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(built,0,'no build starts below the floor');
-  assert.equal(f.queue.checking(),null,'the held entry owns no running check');
-  const status=landingStatus(f.s.root,f.config.home,0);
-  assert.equal(status.service.state,'held');assert.equal(status.checking,null);
-  assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; no run reservation is held`);
-  assert.equal(status.held[0]?.retryWhen,'disk-capacity');assert.match(statusText(status),/automatic retry when disk permits/);
-  const before=reads;
-  await waitFor('the waiting service to re-read statfs',()=>reads>=before+5,{stopped:()=>finished?'service ended below the floor':undefined});
-  assert.equal(reclaims,1,'re-reading statfs never reclaims again before RECLAIM_AGAIN_MS');
-  ownMemory(observations,{disk:{freeBytes:40*2**30,freeInodes:100}});
-  const result=await running;
+  let before=0;
+  f.effects.waitForDisk=async ms=>{
+    assert.equal(ms,20);
+    if(++waits===1){
+      assert.equal(f.queue.result(eb.id)?.state,'landed');
+      assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(built,0,'no build starts below the floor');
+      assert.equal(f.queue.checking(),null,'the held entry owns no running check');
+      assert.equal(f.reservations.size,0);
+      const status=f.status();
+      assert.equal(status.service.state,'held');assert.equal(status.checking,null);
+      assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; no run reservation is held`);
+      assert.equal(status.held[0]?.retryWhen,'disk-capacity');assert.match(statusText(status),/automatic retry when disk permits/);
+      before=reads;
+    }
+    if(waits===6){
+      assert.ok(reads>=before+5);
+      assert.equal(reclaims,1,'re-reading statfs never reclaims again before RECLAIM_AGAIN_MS');
+      f.fixture.observe({freeBytes:40*GB,freeInodes:100});
+    }
+    assert.ok(waits<=6,'capacity observation should admit on the next read');
+  };
+  const result=await drain(f.config);
   assert.equal(result.state,'drained');assert.equal(built,1);
   assert.deepEqual(result.answered.map(row=>[row.id,row.state]),[[ea.id,'held'],[eb.id,'landed'],[ea.id,'landed']]);
   assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')),f.logs.join('\n'));
@@ -349,26 +420,27 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
 
 test('withdrawing a disk-held entry answers it immediately and the idle service exits',async t=>{
   const f=service(t,{diskRecheckMs:20}),a=f.task('fix/disk-withdraw',{'src/withdraw-disk.txt':'build\n'});
-  const observations=dirname(f.s.env.NTS_HOST_OBSERVATIONS!);
-  ownMemory(observations,{disk:{freeBytes:39*2**30,freeInodes:100}});
+  f.fixture.observe({freeBytes:39*GB,freeInodes:100});
   const ea=f.submit('fix/disk-withdraw',a.sha);
-  f.config.select=()=>({selection:selection(['build']),kind:'other',interop:null,doctests:null});
+  f.config.select=()=>choice(['build']);
   let built=0;const green=f.config.runSteps;f.config.runSteps=async options=>{built++;return green(options);};
-  let finished=false;const running=drain(f.config).finally(()=>{finished=true;});
-  t.after(async()=>{f.queue.withdraw(ea.id);await running;});
-  await waitFor('the service names the disk wait',()=>f.queue.status().message?.startsWith('waiting for disk: '+ea.id)===true,{stopped:()=>finished?'service ended before disk wait':undefined});
-  assert.equal(f.queue.checking(),null);assert.equal(f.queue.result(ea.id)?.state,'held');
-  const cliHome=join(f.s.dir,'withdraw-home');mkdirSync(join(cliHome,'.cache'),{recursive:true});
-  symlinkSync(f.config.home,join(cliHome,'.cache/nts-landing'));
-  const withdrew=spawnTest(process.execPath,[new URL('./check.ts',import.meta.url).pathname,'withdraw',ea.id],{cwd:f.s.root,env:{...f.s.env,HOME:cliHome},encoding:'utf8'});
-  assert.equal(withdrew.status,0,withdrew.stdout+withdrew.stderr);assert.match(withdrew.stdout,/withdrawn/);
-  assert.equal((await running).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');assert.equal(built,0);
+  f.effects.waitForDisk=async ()=>{
+    assert.match(f.queue.status().message!,new RegExp('^waiting for disk: '+ea.id));
+    assert.equal(f.queue.checking(),null);assert.equal(f.queue.result(ea.id)?.state,'held');
+    const messages:string[]=[];
+    assert.equal(withdrawChange(f.queue,ea.id,line=>messages.push(line)),0);
+    assert.match(messages.join('\n'),/withdrawn/);
+    assert.equal(f.queue.result(ea.id)?.state,'withdrawn','withdrawal responds before waking the drain');
+  };
+  assert.equal((await drain(f.config)).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');assert.equal(built,0);
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
 });
 
 test("main moved during a check: the change is checked again on the new main", async t => {
   let moved = false;
   const f = service(t);
+  f.config.retain=()=>{f.trace.push("retain");};
+  f.config.restartAfter=()=>{f.trace.push("restart");return true;};
   const green = f.config.runSteps;
   f.config.runSteps = async options => {
     if (!moved) { moved = true; f.s.commit({ "docs/elsewhere.md": "someone wrote main\n" }, "direct"); }
@@ -376,7 +448,8 @@ test("main moved during a check: the change is checked again on the new main", a
   };
   const a = f.task("fix/a", { "src/a.txt": "a\n" });
   const ea = f.submit("fix/a", a.sha);
-  await drain(f.config);
+  assert.equal((await drain(f.config)).state,"restart");
+  assert.deepEqual(f.trace,["replay","prepare","check","CAS","replay","prepare","check","CAS","push","release tree","delete branch","answer landed","retain","restart","unlock"]);
   const r = f.queue.result(ea.id)!;
   assert.equal(r.state, "landed");
   assert.equal(f.checked.length, 2, "checked twice");
@@ -414,7 +487,7 @@ test('an unproved cancellation holds the service and resumes only when its retai
     return {state:'cancelled',message:'scope certified empty',run:options.run,wall_s:1,steps:[],pending:[],refresh:[]};
   };
   const pending=drain(f.config);await started;f.queue.withdraw(ea.id);await retained;
-  const model=landingStatus(f.s.root,f.config.home,Date.parse('2026-11-16T00:00:00Z'));
+  const model=f.status(Date.parse('2026-11-16T00:00:00Z'));
   assert.equal(model.service.state,'held');assert.equal(model.service.running,true);
   assert.equal(model.service.run,f.queue.checking()?.run);
   assert.match(model.service.message!,new RegExp(`service held: cancellation of ${ea.id} could not prove its drain: owned closer`));
@@ -443,7 +516,7 @@ test('a retained closer with no proof stays held across service activity without
   t.after(async()=>{release();await pending;});
   await started;f.queue.withdraw(ea.id);await retained;
   assert.equal(f.queue.withdraw(eb.id),'withdrawn','the queue remains responsive while its owned drain waits');
-  await new Promise<void>(resolve=>setImmediate(resolve));
+  await Promise.resolve();
   assert.equal(answered,false);assert.equal(f.main(),base);
   assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(f.queue.checking()?.id,ea.id);
   assert.equal(f.queue.status().state,'held');assert.equal(f.queue.withdrawRequested(ea.id),true);
@@ -454,13 +527,17 @@ test('a restarted service certifies a persisted held entry whose group is gone a
   const f=service(t),a=f.task('fix/a',{'src/a.txt':'a\n'}),b=f.task('fix/b',{'src/b.txt':'b\n'});
   const ea=f.submit('fix/a',a.sha),eb=f.submit('fix/b',b.sha),base=f.main(),entry=f.queue.take()!;
   const run=join(f.config.home,'runs','interrupted'),groups=join(run,'candidate-groups');mkdirSync(groups,{recursive:true});
-  const pendingFact=join(groups,randomUUID()+'.json.123.'+randomUUID());writeFileSync(pendingFact,'{"unfinished');
-  const child=spawn(process.execPath,['-e','process.stdin.resume()'],{detached:true,env:fixtureEnvironment(t),stdio:['pipe','ignore','ignore']});
-  const closed=once(child,'close'),group=ownedProcessGroup(child);assert.ok(group);
-  t.after(async()=>{child.stdin!.end();await closed;});
-  durableRecord(join(groups,randomUUID()+'.json'),group.observation);
-  assert.throws(()=>assertObservedGroupEmpty(group.observation),/has not drained: live member/);
-  child.stdin!.end();assert.deepEqual(await closed,[0,null]);
+  const nonce='11111111-1111-1111-1111-111111111111';
+  const pendingFact=join(groups,nonce+'.json.123.unfinished');writeFileSync(pendingFact,'{"unfinished');
+  const birth:ProcessGroupBirth={version:1,pid:42,started:99,boot:nonce};
+  writeFileSync(join(groups,nonce+'.json'),JSON.stringify(birth));
+  let live=true;
+  const observations={boot:()=>nonce,pids:()=>live?[42]:[],stat:(pid:number)=>`${pid} (worker) `+['S','1','42','42',...Array<string>(15).fill('0'),'99'].join(' ')};
+  const certify=(directory:string)=>certifyCandidateGroups(directory,{stat:f.files.lstatSync,list:f.files.readdirSync,read:f.files.readFileSync,
+    assertEmpty:value=>assertObservedGroupEmpty(value,observations)});
+  assert.throws(()=>certify(groups),/has not drained: live member/);
+  live=false;
+  f.effects.closeRecovered=options=>recoverLandingCancellation(options,{groups:certify,gate:async()=>{}});
   f.queue.update({base,tip:a.sha,run});f.queue.withdraw(ea.id);
   f.queue.answer(entry,{state:'held',run,message:'service interrupted with cancellation pending'},{retainChecking:true});
   const prepared:string[]=[],prepare=f.config.prepare;f.config.prepare=tip=>{prepared.push(tip);prepare(tip);};
@@ -473,12 +550,6 @@ test('a restarted service certifies a persisted held entry whose group is gone a
 });
 
 test('a watcher fault leaves the current verdict intact, fences a later marker, and takes no next entry',async t=>{
-  const stage=testScratch(t,'landing-watch-fault');copyModuleClosure(['tooling/landing/withdrawal-watch.ts'],stage);
-  const file=join(stage,'tooling/landing/withdrawal-watch.ts'),source=readFileSync(file,'utf8');
-  const anchor="this.watcher.on('error',error=>this.failed(error));";
-  assert.equal(source.split(anchor).length,2);
-  writeFileSync(file,"import {existsSync as fixtureExists} from 'node:fs';\n"+source.replace(anchor,anchor+"\nthis.watcher.on('change',()=>{if(fixtureExists(join(queue.home,'withdraw','watch-error')))this.watcher.emit('error',Error('controlled inotify failure'));});"));
-  const {WithdrawalWatch:FaultingWatch}:typeof import('./withdrawal-watch.ts')=await import(pathToFileURL(file).href);
   for(const arm of ['green','red','marker'] as const){
     const f=service(t),a=f.task('fix/a',{'src/a.txt':'a\n'}),b=f.task('fix/b',{'src/b.txt':'b\n'});
     const ea=f.submit('fix/a',a.sha),eb=f.submit('fix/b',b.sha),base=f.main();
@@ -488,11 +559,9 @@ test('a watcher fault leaves the current verdict intact, fences a later marker, 
       signal=options.signal;hold=options.hold;entered();await closed;
       return {state:arm==='red'?'red':'green',message:'own verdict '+arm,run:options.run,steps:[],pending:[],refresh:[],wall_s:1};
     };
-    f.config.watchWithdrawals=(queue,onFailure)=>new FaultingWatch(queue,onFailure);
     const pending=drain(f.config);t.after(async()=>{release();await pending;});await started;
     hold!('memory: earlier healthy wait');
-    writeFileSync(join(f.config.home,'withdraw','watch-error'),'fault');
-    await waitFor('the recorded withdrawal watcher error',()=>f.queue.status().message?.includes('controlled inotify failure')===true);
+    f.watchFault(Error('controlled inotify failure'));
     assert.match(f.queue.status().message!,/current check held: memory: earlier healthy wait/);
     hold!('memory: later healthy wait');
     assert.match(f.queue.status().message!,/withdrawal watcher failed:.*controlled inotify failure.*current check held: memory: later healthy wait/);
@@ -509,7 +578,7 @@ test('a watcher fault leaves the current verdict intact, fences a later marker, 
 
 test('the production service entry binds only the source-owned real withdrawal watch',t=>{
   const f=service(t);
-  assert.equal(machineConfig(f.s.root,f.config.select).watchWithdrawals,createWithdrawalWatch);
+  assert.equal(machineConfig(f.s.root,f.config.select,f.config.log,()=>null).watchWithdrawals,createWithdrawalWatch);
 });
 
 test("a change already on main lands as nothing, and its branch and tree are still cleaned up", async t => {
@@ -547,28 +616,28 @@ test("a service that stopped after moving main finishes the landing; one that st
 });
 
 test("a landing of the landing check's own code stops the service so the new code runs", async t => {
-  const f = service(t, { restartAfter: paths => paths.some(p => p.startsWith("tooling/landing/")) });
+  const f = service(t, { restartAfter: ownCode });
   const a = f.task("fix/a", { "tooling/landing/check.ts": "// new\n" });
   const b = f.task("fix/b", { "src/b.txt": "b\n" });
   f.submit("fix/a", a.sha); f.submit("fix/b", b.sha);
   // The deployed service publishes the old boot/pid/start format and removes
   // it with its old release. The replacement must respect that live owner.
   const path=join(f.config.home,'serve.lock');
-  const old=lockChild(t,generatedJavaScript(`import {openSync,writeSync,closeSync,readSync,readFileSync,rmSync} from 'node:fs';
-import {processIdentity} from ${JSON.stringify(new URL('./lock.ts',import.meta.url).href)};
-const path=process.argv[1],owner=processIdentity(process.pid),fd=openSync(path,'wx',0o600);
-try{writeSync(fd,owner+'\\n');}finally{closeSync(fd);}process.stdout.write('old-held\\n');
-readSync(0,Buffer.alloc(1),0,1,null);if(readFileSync(path,'utf8').trim()===owner)rmSync(path);`),[path]);
-  await old.wait('old-held');const oldBytes=readFileSync(path);
-  assert.equal(holder(path),old.child.pid);assert.equal((await drain(f.config)).state,'busy');
-  assert.deepEqual(readFileSync(path),oldBytes,'the new reader never rewrites an old live owner');
-  old.child.stdin.end();assert.equal(await old.closed,0,old.errors());assert.equal(existsSync(path),false);
+  const oldOwner='11111111-1111-1111-1111-111111111111 42 17';
+  const oldBytes=oldOwner+'\n';
+  writeFileSync(path,oldBytes);
+  const oldObservation={read:f.files.readFileSync,identity:(pid:number)=>pid===42?oldOwner:null};
+  const acquire=f.effects.lock;
+  f.effects.lock=home=>holder(path,oldObservation)?null:acquire(home);
+  assert.equal(holder(path,oldObservation),42);assert.equal((await drain(f.config)).state,'busy');
+  assert.equal(readFileSync(path,'utf8'),oldBytes,'the new reader never rewrites an old live owner');
+  f.files.rmSync(path);assert.equal(existsSync(path),false);
   const first = await drain(f.config);
   assert.equal(first.state, "restart");
   assert.equal(first.answered.length, 1);
-  assert.equal(holder(path),null,'self-restart releases the service lock before the replacement starts');
+  assert.equal(holder(path,oldObservation),null,'self-restart releases the service lock before the replacement starts');
   assert.equal((await drain(f.config)).answered[0]?.state, "landed");
-  assert.equal(holder(path),null);
+  assert.equal(holder(path,oldObservation),null);
 });
 
 test("a push origin refuses is reported, and the next landing pushes main", async t => {
@@ -617,11 +686,10 @@ test("tidying up after main moved never un-lands a change", async t => {
 test("a landing whose tree a process still uses keeps the tree on its branch and says why; the upkeep resets it once nothing does", async t => {
   const f = service(t);
   const a = f.task("fix/a", { "src/a.txt": "a\n" });
-  // The task's own tests still run in its tree after it queued.
-  const tests = spawn("cat", [], {env:fixtureEnvironment(t), cwd: a.tree, stdio: ["pipe", "ignore", "ignore"] });
-  // Ended when its input closes, here or, if an assertion stops the test first, after it.
-  t.after(() => { tests.stdin.end(); });
-  await once(tests, "spawn");f.ownedProcesses.add(tests.pid!);
+  const tests=observedProcess(f.fixture,42,"cat");
+  f.files.symlinkSync(a.tree,join(tests.task,"cwd"));
+  const pool=f.fixture.openPool(undefined,{processes:tests.options});
+  f.config.pool=pool;
   const ea = f.submit("fix/a", a.sha);
   await drain(f.config);
   const r = f.queue.result(ea.id)!;
@@ -631,11 +699,11 @@ test("a landing whose tree a process still uses keeps the tree on its branch and
     + `\\(a shell or editor with its working directory there counts too\\); the next upkeep resets it once nothing does`));
   assert.equal(f.s.git(["rev-parse", "--abbrev-ref", "HEAD"], a.tree), "fix/a", "nothing changed under the running tests");
   assert.equal(f.s.git(["ls-remote", "--heads", "origin", "fix/a"]), "", "its branch on origin is deleted as before");
-  assert.deepEqual(f.pool.trees().map(t => `${t.name} ${t.state}`), ["1 landed", "2 free"]);
-  tests.stdin.end(); await once(tests, "exit");f.ownedProcesses.delete(tests.pid!);
-  assert.deepEqual(f.pool.prune().released.map(released => `${released.tree.name} ${released.branch}`), ["1 fix/a"]);
-  assert.deepEqual(f.pool.trees().map(t => `${t.name} ${t.state}`), ["1 free", "2 free"]);
-  assert.equal(f.pool.trees()[0]!.head, f.main(), "at the main it landed as");
+  assert.deepEqual(pool.trees().map(t => `${t.name} ${t.state}`), ["1 landed", "2 free"]);
+  f.files.rmSync(tests.task,{recursive:true});
+  assert.deepEqual(pool.prune().released.map(released => `${released.tree.name} ${released.branch}`), ["1 fix/a"]);
+  assert.deepEqual(pool.trees().map(t => `${t.name} ${t.state}`), ["1 free", "2 free"]);
+  assert.equal(pool.trees()[0]!.head, f.main(), "at the main it landed as");
   assert.equal(f.s.git(["branch", "--list", "fix/a"]), "", "and its branch here goes with the reset");
 });
 
@@ -652,22 +720,23 @@ test("a second service finds the first draining and leaves", async t => {
 
 test("the costs of passing steps are kept by kind of change, and old runs are pruned", t => {
   const f = service(t);
-  recordCosts(f.config.home, { state: "green", message: "", run: "", pending: [], refresh: [], wall_s: 1, steps: [
+  const costs=updateLandingCosts(new Map(), { state: "green", message: "", run: "", pending: [], refresh: [], wall_s: 1, steps: [
     { name: "build", verdict: "PASS", cpu: 700,cpu_measure:GNU_CPU_MEASURE,wall: 120 }, { name: "tooling", verdict: "PASS", cpu: 500,cpu_measure:STEP_CPU_MEASURE,wall: 240 },
     { name: "tests", verdict: "FAIL", cpu: 9999 } ] }, "rust");
-  const costs = JSON.parse(readFileSync(join(f.config.home, "costs.json"), "utf8"));
   assert.deepEqual(costs, { version: 2, steps: { "build:rust": { cpu: 700, cpu_measure:GNU_CPU_MEASURE,wall: 120 }, tooling: { cpu: 500,cpu_measure:STEP_CPU_MEASURE,wall: 240 } } });
   // A run is aged by its own time: kept at three days less a minute, deleted after three.
   const runs = join(f.s.dir, "runs"), old = join(runs, "a-run");
   mkdirSync(old, { recursive: true });
-  const made = statSync(old).mtimeMs;
-  assert.deepEqual(prune(runs, 3, made + 3 * 86_400_000 - 60_000), []);
+  const made = f.files.statSync(old).mtimeMs;
+  const storage={list:f.files.readdirSync,modified:(path:string)=>f.files.statSync(path).mtimeMs,
+    remove:(path:string)=>f.files.rmSync(path,{recursive:true})};
+  assert.deepEqual(prune(runs, 3, made + 3 * 86_400_000 - 60_000,storage), []);
   // A red run kept read-only captured inputs (a sealed dependency tree) in its temporary directory.
   const sealed = join(old, "tmp/oracle-dependencies/node-24/tree");
   mkdirSync(join(sealed, "node_modules"), { recursive: true });
   writeFileSync(join(sealed, "node_modules/package.json"), "{}\n");
-  chmodSync(join(sealed, "node_modules"), 0o555); chmodSync(sealed, 0o555);
-  assert.deepEqual(prune(runs, 3, made + 3 * 86_400_000 + 60_000), [old]);
+  f.files.chmodSync(join(sealed, "node_modules"), 0o555); f.files.chmodSync(sealed, 0o555);
+  assert.deepEqual(prune(runs, 3, made + 3 * 86_400_000 + 60_000,storage), [old]);
   assert.equal(existsSync(old), false);
 });
 
@@ -715,18 +784,38 @@ test("the checked tip's portable receipt is durable before main is published and
 
 
 test('the service lands a real memory retry after its build sampler drains',async t=>{
- const {fixture}=await import('./run-fixture.ts');const {runLanding}=await import('./run.ts');
- const run=fixture(t),f=service(t);run.control('rustfmt','pressure');
- f.config.select=()=>({selection:selection(['build','rustfmt']),kind:'other',interop:null,doctests:null});
- // The injected real runner owns an independent repository, and checks its
- // actual commit; the service's task repository owns queue/publication state.
- f.config.runSteps=()=>runLanding(run.options(['build','rustfmt'],{priority:'landing'}));
- const task=f.task('fix/sampler-retry',{'src/retry.txt':'retry control\n'}),entry=f.submit('fix/sampler-retry',task.sha);
- const drained=await drain(f.config);assert.equal(drained.state,'drained');
- const result=f.queue.result(entry.id);assert.ok(result);assert.equal(result.state,'landed',result.message);
- assert.equal(JSON.parse(readFileSync(join(run.run,'landing.json'),'utf8')).state,'green');
- const retry=JSON.parse(readFileSync(join(run.run,'attempt-2/summary.json'),'utf8'));assert.equal(retry.steps.find((row:{name:string})=>row.name==='rustfmt').verdict,'PASS');
- assert.match(readFileSync(join(run.run,'build.log'),'utf8'),/worker drain: .*"stage":"exit"/);
- assert.doesNotMatch(readFileSync(join(run.run,'build.log'),'utf8'),/did not stop within/);
- assert.ok(f.logs.some(line=>line.includes('LANDED')),'service printed its final landing report');
+  const run=observedRun(),f=service(t),runner=run.candidate.runner;
+  const events:string[]=[],terminal=newWorkerTerminal(),reports:string[]=[];
+  const worker=Object.assign(new EventEmitter(),{
+    postMessage(){
+      queueMicrotask(()=>{
+        worker.emit('message',{kind:'stopped',peak:0});
+        Atomics.store(terminal,0,71n);events.push('sampler exit');
+        worker.emit('exit',0);
+      });
+    },
+    unref(){},async terminate(){return missingCall('sampler termination');},
+  });
+  const life=workerLifecycle(worker,'service build sampler',line=>reports.push(line),
+    {wallNow:()=>101,arm:()=>()=>{}},terminal);
+  run.effects.reserve=async (_request,options)=>{
+    void life.closed.then(()=>reports.forEach(line=>options?.report?.(line)));
+    return testReservation('build',{release:()=>life.stop(),closed:life.closed});
+  };
+  run.candidate.runner=request=>{
+    events.push(request.run===run.run?'first gate':'retried gate');
+    return runner(request,request.run===run.run?[{name:'rustfmt',verdict:'INSTRUMENT',instrument:{kind:'memory-pressure'}}]:undefined);
+  };
+  f.config.select=()=>choice(['build','rustfmt']);
+  f.config.runSteps=()=>run.execute(['build','rustfmt'],{priority:'landing'});
+  const task=f.task('fix/sampler-retry',{'src/retry.txt':'retry control\n'}),entry=f.submit('fix/sampler-retry',task.sha);
+  const drained=await drain(f.config);assert.equal(drained.state,'drained');
+  const result=f.queue.result(entry.id);assert.ok(result);assert.equal(result.state,'landed',result.message);
+  assert.equal(JSON.parse(run.files.readFileSync(join(run.run,'landing.json'),'utf8')).state,'green');
+  const retry=JSON.parse(run.files.readFileSync(join(run.run,'attempt-2/summary.json'),'utf8'));assert.equal(retry.steps.find((row:{name:string})=>row.name==='rustfmt').verdict,'PASS');
+  const log=run.files.readFileSync(join(run.run,'build.log'),'utf8');
+  assert.match(log,/worker drain: .*"stage":"exit"/);
+  assert.doesNotMatch(log,/did not stop within/);
+  assert.deepEqual(events,['first gate','sampler exit','retried gate']);
+  assert.ok(f.logs.some(line=>line.includes('LANDED')),'service printed its final landing report');
 });

@@ -10,18 +10,23 @@ export class WithdrawalRequested extends Error {
   constructor(id:string){super(`withdrawal requested for ${id}`);this.id=id;}
 }
 
+type Watch = (directory: string, changed: () => void) => {
+  on(event: "error", listener: (error: Error) => void): unknown;
+  close(): void;
+};
+
 /** One service-owned watch, armed before taking any entry. Subscribing then
  * re-reading the durable marker closes both the startup and subscription race.
  * Watch setup/error failures are loud; cancellation never depends on a timer. */
 export class WithdrawalWatch {
   private readonly entries=new Map<string,{controller:AbortController;marker?:string;generation:number;seen:number;wake?:()=>void}>();
   private failure:Error|undefined;
-  private readonly watcher:ReturnType<typeof watch>;
+  private readonly watcher:ReturnType<Watch>;
   private readonly queue:Queue;
   private readonly onFailure:(error:Error)=>void;
-  constructor(queue:Queue,onFailure:(error:Error)=>void=()=>{}){
+  constructor(queue:Queue,onFailure:(error:Error)=>void=()=>{}, observe:Watch=watch){
     this.queue=queue;this.onFailure=onFailure;
-    try{this.watcher=watch(join(queue.home,'withdraw'),()=>{try{this.refresh();}catch(error){this.failed(error);}});}
+    try{this.watcher=observe(join(queue.home,'withdraw'),()=>{try{this.refresh();}catch(error){this.failed(error);}});}
     catch(error){throw new Error(`landing withdrawal watcher could not start in ${join(queue.home,'withdraw')}: ${String(error)}`,{cause:error});}
     this.watcher.on('error',error=>this.failed(error));
   }

@@ -13,10 +13,14 @@ import {RECORDS,recordPath} from '../differential/oracle-record-paths.ts';
 import { issuesNamed, withFixes } from "../tasks/links.ts";
 import { issueOfBranch } from '../tasks/branch.ts';
 
-export type Git = { root: string; env?: NodeJS.ProcessEnv };
+export type GitResult = { status: number; stdout: string; stderr: string };
+export type Git = { root: string; env?: NodeJS.ProcessEnv;
+  observe?: (args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, input?: string) => GitResult;
+};
 export class GitError extends Error {}
 
-function run(git: Git, args: readonly string[], cwd = git.root, env = git.env ?? process.env, input?: string): { status: number; stdout: string; stderr: string } {
+function run(git: Git, args: readonly string[], cwd = git.root, env = git.env ?? process.env, input?: string): GitResult {
+  if (git.observe) return git.observe(args, cwd, env, input);
   const r = spawnSync("git",gitArguments( args), { cwd, env, encoding: "utf8", maxBuffer: 64 << 20, input });
   if (r.error) throw new GitError(`git ${args[0]}: ${r.error.message}`);
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "").trim() };
@@ -160,9 +164,10 @@ export function namingIssue(git: Git, base: string, tip: string, n: number): str
 type LandingReplay = { state: 'check'; tip: string } | { state: 'already' | 'refused' | 'withdrawn'; message: string };
 
 /** Decide what a submission leaves on this main, before any checkout or steps run. */
-export function landingReplay(git: Git, base: string, sha: string, branch: string | null, report: (line: string) => void): LandingReplay {
+export function landingReplay(git: Git, base: string, sha: string, branch: string | null, report: (line: string) => void,
+  rebase: typeof rebaseOnto = rebaseOnto): LandingReplay {
   const short = (commit: string) => commit.slice(0, 12);
-  const rebased = rebaseOnto(git, base, sha);
+  const rebased = rebase(git, base, sha);
   if ('conflict' in rebased) {
     const message = rebased.reason
       ? `${short(sha)} does not rebase onto main ${short(base)}: ${short(rebased.conflict)} ${rebased.reason}`

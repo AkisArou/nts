@@ -100,6 +100,7 @@ export type Inputs = (tree: string) => void;
 export type PoolOptions = {
   /** Where `give --discard` deletes the task's branch too; null for nowhere. */
   remote?: string | null;
+  effects?: PoolEffects;
   /** A fixture owns the complete disk and allocated-byte observations. */
   host?:HostObservations;
   /** A fixture's owned process observation (tree-users.ts), read by the
@@ -154,14 +155,9 @@ function run(git: Git, args: readonly string[], cwd: string) {
   const r = spawnSync("git", gitArguments(args), { cwd, env: git.env ?? process.env, encoding: "utf8", maxBuffer: 64 << 20 });
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
 }
-function checked(git: Git, args: readonly string[], cwd: string): string {
-  const r = run(git, args, cwd);
-  if (r.status !== 0) throw new Error(`git ${args.join(" ")} in ${cwd}: ${r.stderr || `exit ${r.status}`}`);
-  return r.stdout;
-}
 const taskBranch = (branch: string) => /^[A-Za-z0-9._/-]+$/.test(branch) && branch !== "main" && !branch.startsWith("-") && !branch.includes("..");
 /** 1 for a tree with a cargo target, which a task reuses instead of building cold. */
-const compatible = (tree: PoolTree) => ['nts-dev','clippy'].every(name=>completedBuild(tree.path,name as 'nts-dev'|'clippy',join(tree.path,'target',name))) ? 1 : 0;
+const compatible = (tree: PoolTree, completed: typeof completedBuild) => (['nts-dev','clippy'] as const).every(name=>completed(tree.path,name,join(tree.path,'target',name))) ? 1 : 0;
 
 /** A target's bytes on disk, as the gate measures its temporaries (`du -sx -B1`); null when there is no target. */
 export function duTarget(tree: string): number | null {
@@ -180,53 +176,91 @@ export function registeredRunTrees(dir:string,registered:readonly {path:string}[
   return registered.map(row=>resolve(row.path)).filter(path=>path.startsWith(root+'/')&&/^[1-9][0-9]*$/.test(path.slice(root.length+1)));
 }
 
+/** A pool operation observes repository and ownership state through these ports. */
+export type PoolEffects = {
+  run: typeof run;
+  worktrees: typeof worktrees;
+  revParse: typeof revParse;
+  deleteBranch: typeof deleteBranch;
+  list(path:string):string[];
+  exists(path:string):boolean;
+  mtime(path:string):number;
+  clock():number;
+  capacity: (options: ConstructorParameters<typeof DiskCapacity>[0]) => DiskCapacity;
+  pin: typeof TreePin.open;
+  treeResource(path:string): {close():void} | null;
+  completedBuild: typeof completedBuild;
+  presence: typeof workerPresence;
+  assertPresenceWritable: typeof assertWorkerPresenceWritable;
+  writePresence: typeof writeWorkerPresence;
+  removePresence: typeof removeWorkerPresence;
+  migrationPending: typeof migrationPending;
+  migratePresence: typeof migrateWorkerPresence;
+};
+
+const livePoolEffects: PoolEffects = {
+  run, worktrees, revParse, deleteBranch, list:readdirSync, exists:existsSync, mtime:path=>statSync(path).mtimeMs,
+  clock:Date.now, capacity: options=>new DiskCapacity(options),
+  pin: (path,create)=>TreePin.open(path,create), treeResource:path=>GateResource.tryAcquire(path),
+  completedBuild, presence:workerPresence, assertPresenceWritable:assertWorkerPresenceWritable, writePresence:writeWorkerPresence,
+  removePresence:removeWorkerPresence, migrationPending, migratePresence:migrateWorkerPresence,
+};
+
 export class Pool {
   readonly dir: string; readonly git: Git; readonly inputs: Inputs; readonly remote: string | null;
+  private readonly effects: PoolEffects;
   readonly capacity:DiskCapacity;private readonly users:(tree:string,ownPin?:TreePin)=>TreeUser[];private readonly target: (tree: string) => number | null;
   constructor(dir: string, git: Git, inputs: Inputs = () => {}, options: PoolOptions = {}) {
     this.dir = resolve(dir); this.git = git; this.inputs = inputs; this.remote = options.remote === undefined ? "origin" : options.remote;
-    this.capacity=new DiskCapacity({env:git.env,host:options.host,pool:{dir:this.dir,git},reclamation:options.reclamation});
+    this.effects=options.effects??livePoolEffects;
+    this.capacity=this.effects.capacity({env:git.env,host:options.host,pool:{dir:this.dir,git},reclamation:options.reclamation});
     this.target = options.targetBytes ?? duTarget;
-    const users:(tree:string,ownPin?:TreePin)=>TreeUser[]=options.users??((tree,ownPin)=>treeUsers(tree,{...options.processes,self:undefined,ownPin,runTrees:registeredRunTrees(this.dir,worktrees(this.git))}));
+    const users:(tree:string,ownPin?:TreePin)=>TreeUser[]=options.users??((tree,ownPin)=>treeUsers(tree,{...options.processes,self:undefined,ownPin,runTrees:registeredRunTrees(this.dir,this.effects.worktrees(this.git))}));
     this.users=(tree,ownPin)=>{
       try{const pins=TreePin.users(tree,ownPin);return pins.length?pins:users(tree,ownPin);}
       catch(error){if(error instanceof TreeOwnershipUnavailable)throw new PoolOwnershipUnavailable(error);throw error;}
     };
   }
 
+  private checked(args: readonly string[], cwd: string): string {
+    const r = this.effects.run(this.git,args,cwd);
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")} in ${cwd}: ${r.stderr || `exit ${r.status}`}`);
+    return r.stdout;
+  }
+
   private names(): string[] {
-    try { return readdirSync(this.dir).filter(name => /^[1-9][0-9]*$/.test(name)).sort((a, b) => Number(a) - Number(b)); }
+    try { return this.effects.list(this.dir).filter(name => /^[1-9][0-9]*$/.test(name)).sort((a, b) => Number(a) - Number(b)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   }
   /** When the tree's HEAD last moved: its reflog's newest entry, else its HEAD file's change. */
   private movedAt(path: string): number | null {
-    const r = run(this.git, ["reflog", "-1", "--date=unix", "--format=%gd", "HEAD"], path);
+    const r = this.effects.run(this.git, ["reflog", "-1", "--date=unix", "--format=%gd", "HEAD"], path);
     const at = /@\{(\d+)\}/.exec(r.stdout)?.[1];
     if (r.status === 0 && at) return Number(at) * 1000;
-    const head = run(this.git, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD"], path);
-    try { return head.status === 0 ? statSync(head.stdout).mtimeMs : null; } catch { return null; }
+    const head = this.effects.run(this.git, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD"], path);
+    try { return head.status === 0 ? this.effects.mtime(head.stdout) : null; } catch { return null; }
   }
   /** Each branch marked landed, at the commit that landed (LANDED_REFS). */
   landed(): Map<string, string> {
-    const listed = checked(this.git, ["for-each-ref", "--format=%(objectname) %(refname)", LANDED_REFS], this.git.root);
+    const listed = this.checked(["for-each-ref", "--format=%(objectname) %(refname)", LANDED_REFS], this.git.root);
     return new Map(listed.split("\n").filter(Boolean).map(line => { const [sha, ref] = line.split(" "); return [ref!.slice(LANDED_REFS.length), sha!]; }));
   }
-  private mark(branch: string, sha: string): void { checked(this.git, ["update-ref", `${LANDED_REFS}${branch}`, sha], this.git.root); }
-  private forget(branch: string | null): void { if (branch) checked(this.git, ["update-ref", "-d", `${LANDED_REFS}${branch}`], this.git.root); }
+  private mark(branch: string, sha: string): void { this.checked(["update-ref", `${LANDED_REFS}${branch}`, sha], this.git.root); }
+  private forget(branch: string | null): void { if (branch) this.checked(["update-ref", "-d", `${LANDED_REFS}${branch}`], this.git.root); }
   /** Every tree of the pool, by number, with what holds it: Git's state only. */
   trees(): PoolTree[] {
-    const registered = new Map(worktrees(this.git).map(t => [resolve(t.path), t]));
-    const main = revParse(this.git, "refs/heads/main"), landed = this.landed();
+    const registered = new Map(this.effects.worktrees(this.git).map(t => [resolve(t.path), t]));
+    const main = this.effects.revParse(this.git, "refs/heads/main"), landed = this.landed();
     return this.names().map(name => {
       const path = join(this.dir, name), tree = registered.get(path);
-      if (!tree || !existsSync(join(path, ".git"))) return { name, path, state: "missing" as const, branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null };
-      const changes = checked(this.git, ["status", "--porcelain", "--untracked-files=normal"], path).split("\n").filter(Boolean);
-      const [behind, ahead] = checked(this.git, ["rev-list", "--left-right", "--count", `${main}...${tree.head}`], path).split(/\s+/).map(Number);
+      if (!tree || !this.effects.exists(join(path, ".git"))) return { name, path, state: "missing" as const, branch: null, head: "", changes: [], ahead: 0, behind: 0, movedAt: null };
+      const changes = this.checked(["status", "--porcelain", "--untracked-files=normal"], path).split("\n").filter(Boolean);
+      const [behind, ahead] = this.checked(["rev-list", "--left-right", "--count", `${main}...${tree.head}`], path).split(/\s+/).map(Number);
       // A branch marked landed at the commit its tree is still on: the task is done there.
       const done = tree.branch !== null && landed.get(tree.branch) === tree.head;
       const state: TreeState = done ? "landed" : tree.branch ? "held" : changes.length ? "dirty" : "free";
       return { name, path, state, branch: tree.branch, head: tree.head, changes, ahead: ahead ?? 0, behind: behind ?? 0, movedAt: this.movedAt(path),
-        ...(tree.branch?{presence:workerPresence(path,tree.branch)}:{}) };
+        ...(tree.branch?{presence:this.effects.presence(path,tree.branch)}:{}) };
     });
   }
   /**
@@ -263,7 +297,7 @@ export class Pool {
     return this.capacity.poolTarget(path,()=>{
     let pin:TreePin|undefined;
     try{
-      this.capacity.transactions.run('pool-tree-pin',path,()=>{pin=TreePin.open(path,create);});
+      this.capacity.transactions.run('pool-tree-pin',path,()=>{pin=this.effects.pin(path,create);});
       return body(pin!);
     }finally{
       if(pin)try{
@@ -279,13 +313,13 @@ export class Pool {
     if(!ownPin)return this.pinned(path,true,pin=>this.grow(name,pin));
     const room=this.room();
     if (!room.ok) throw new PoolFull(room);
-    checked(this.git, ["worktree", "add", "-q", "--detach", path, "refs/heads/main"], this.git.root);
+    this.checked(["worktree", "add", "-q", "--detach", path, "refs/heads/main"], this.git.root);
     this.inputs(path);
   }
   /** The lowest number with no folder and no registered tree. */
   private nextName(): string {
-    const registered = new Set(worktrees(this.git).map(t => resolve(t.path)));
-    for (let n = 1; ; n++) if (!existsSync(join(this.dir, String(n))) && !registered.has(join(this.dir, String(n)))) return String(n);
+    const registered = new Set(this.effects.worktrees(this.git).map(t => resolve(t.path)));
+    for (let n = 1; ; n++) if (!this.effects.exists(join(this.dir, String(n))) && !registered.has(join(this.dir, String(n)))) return String(n);
   }
 
   /** Prewarm: create the trees 1..n that are missing, as the disk allows. Never a cap: `take` grows past it. */
@@ -293,7 +327,7 @@ export class Pool {
     if (!Number.isSafeInteger(n) || n < 1) throw new Error(`a pool of ${n} trees`);
     if(!this.room().ok)this.capacity.reclaim(this.dir);
     return this.locked(() => {
-      for (let i = 1; i <= n; i++) if (!existsSync(join(this.dir, String(i)))) this.grow(String(i));
+      for (let i = 1; i <= n; i++) if (!this.effects.exists(join(this.dir, String(i)))) this.grow(String(i));
       return this.trees();
     });
   }
@@ -322,19 +356,19 @@ export class Pool {
           });
           if(result)return result;continue;
         }
-        const available=this.trees(),elsewhere=worktrees(this.git).find(tree=>tree.branch===branch);
+        const available=this.trees(),elsewhere=this.effects.worktrees(this.git).find(tree=>tree.branch===branch);
         if(elsewhere)throw new Error(`${branch} is checked out in ${elsewhere.path}, outside the pool`);
-        const name=available.filter(tree=>tree.state==='free').sort((a,b)=>compatible(b)-compatible(a)||Number(a.name)-Number(b.name))[0]?.name??this.nextName();
+        const name=available.filter(tree=>tree.state==='free').sort((a,b)=>compatible(b,this.effects.completedBuild)-compatible(a,this.effects.completedBuild)||Number(a.name)-Number(b.name))[0]?.name??this.nextName();
         const path=join(this.dir,name),lock=this.treeLock(path);
         try{
           const result=this.pinned(path,true,pin=>{
             const current=this.trees().find(tree=>tree.name===name);
             if(current&&current.state!=='free'&&current.state!=='missing')return null;
-            const registered=worktrees(this.git).some(tree=>resolve(tree.path)===path);
+            const registered=this.effects.worktrees(this.git).some(tree=>resolve(tree.path)===path);
             this.admit(previous);
             if(!registered)this.grow(name,pin);
-            const exists=run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root).status===0;
-            checked(this.git,exists?['switch','-q',branch]:['switch','-q','-c',branch,'refs/heads/main'],path);
+            const exists=this.effects.run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root).status===0;
+            this.checked(exists?['switch','-q',branch]:['switch','-q','-c',branch,'refs/heads/main'],path);
             this.publishPresence(this.trees().find(tree=>tree.name===name)!);
             this.inputs(path);return this.trees().find(tree=>tree.name===name)!;
           });
@@ -362,15 +396,15 @@ export class Pool {
   }
 
   /** The tree's resource lock, held by this pool operation; `TreeInUse` while a gate run or reclamation holds it. */
-  private treeLock(path:string):GateResource{
-    const lock=GateResource.tryAcquire(path+'.lock');
+  private treeLock(path:string):{close():void}{
+    const lock=this.effects.treeResource(path+'.lock');
     if(!lock)throw new TreeInUse(path);
     return lock;
   }
   /** The task branch a presence record names; refuses a tree no task holds, or a record this reader cannot replace. */
   private presenceBranch(tree:PoolTree):string{
     if(!tree.branch||tree.state!=='held'&&tree.state!=='landed')throw Error('worker presence requires a held task branch: '+tree.path);
-    assertWorkerPresenceWritable(tree.path);
+    this.effects.assertPresenceWritable(tree.path);
     return tree.branch;
   }
   /** Publish presence under the pool operation owner and the tree pin. An
@@ -386,7 +420,7 @@ export class Pool {
     if(tree.presence?.diagnostic&&state==='detached')throw Error(tree.presence.diagnostic);
     if(state==='attached'&&tree.presence?.state==='attached'&&!tree.presence.diagnostic&&tree.state!=='landed')return;
     const publish=()=>this.capacity.transactions.run('pool-presence',tree.path,()=>{
-      writeWorkerPresence(tree.path,branch,state,this.capacity.host.wallNow());
+      this.effects.writePresence(tree.path,branch,state,this.capacity.host.wallNow());
       this.capacity.state.advance();
     });
     if(state==='detached'){publish();return;}
@@ -400,7 +434,7 @@ export class Pool {
   private publishPresence(tree:PoolTree):void{
     const branch=this.presenceBranch(tree);
     this.capacity.transactions.run('pool-presence',tree.path,()=>{
-      writeWorkerPresence(tree.path,branch,'attached',this.capacity.host.wallNow());
+      this.effects.writePresence(tree.path,branch,'attached',this.capacity.host.wallNow());
       this.capacity.state.advance();
     });
   }
@@ -434,7 +468,7 @@ export class Pool {
       if (tree.changes.length && !discard) throw new Error(`pool tree ${tree.name} has uncommitted changes, kept: ${tree.changes.slice(0, 5).join("; ")}${tree.changes.length > 5 ? "; ..." : ""} (give it back with --discard to drop them)`);
       const reset = this.resetTree(tree.path, discard);
       if (reset.users.length) throw new Error(`cannot reset ${tree.path}: ${using(reset.users)} (a shell or editor with its working directory there counts too, the asking session's own included: give it back from outside the tree)`);
-      const branch = discard && tree.branch ? deleteBranch(this.git, tree.branch, tree.head, this.remote) : [];
+      const branch = discard && tree.branch ? this.effects.deleteBranch(this.git, tree.branch, tree.head, this.remote) : [];
       // A person's give decides for a landed tree too.
       this.forget(tree.branch);
       return { tree: this.trees().find(t => t.name === tree.name)!, branch };
@@ -480,7 +514,7 @@ export class Pool {
     try { reset = this.resetTree(tree.path, false); }
     catch (error) { if (error instanceof PoolOwnershipUnavailable||error instanceof TreeInUse) return { why: `${error.message}; kept until a complete observation finds nothing uses it` }; throw error; }
     if (reset.users.length) return { why: `${using(reset.users)} (a shell or editor with its working directory there counts too)` };
-    const outcome = deleteBranch(this.git, tree.branch!, landed, null);
+    const outcome = this.effects.deleteBranch(this.git, tree.branch!, landed, null);
     this.forget(tree.branch);
     return { outcome };
   }
@@ -500,14 +534,14 @@ export class Pool {
     const users=this.users(path,pin);
     if(users.length)return {users};
     this.capacity.assertWorkerAbsent(path,pin);
-    assertWorkerPresenceWritable(path);
+    this.effects.assertPresenceWritable(path);
     if (discard) {
-      checked(this.git, ["checkout", "-q", "--detach", "--force", "refs/heads/main"], path);
-      removeWorkerPresence(path);
-      checked(this.git, ["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
+      this.checked(["checkout", "-q", "--detach", "--force", "refs/heads/main"], path);
+      this.effects.removePresence(path);
+      this.checked(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
     } else {
-      checked(this.git, ["switch", "-q", "--detach", "refs/heads/main"], path);
-      removeWorkerPresence(path);
+      this.checked(["switch", "-q", "--detach", "refs/heads/main"], path);
+      this.effects.removePresence(path);
     }
     return {users:[]};
     });
@@ -517,8 +551,8 @@ export class Pool {
   /** Rewrite version-2 presence in the shape historical probes can read. */
   migratePresence(): PresenceUpkeep {
     const out: PresenceUpkeep = { migrated: [], detachWaiting: [] };
-    if (!existsSync(this.dir)) return out;
-    const pending = this.trees().filter(tree => tree.presence?.diagnostic || tree.branch && migrationPending(tree.path, tree.branch));
+    if (!this.effects.exists(this.dir)) return out;
+    const pending = this.trees().filter(tree => tree.presence?.diagnostic || tree.branch && this.effects.migrationPending(tree.path, tree.branch));
     for (const { name } of pending) {
       this.locked(() => {
         const tree = this.trees().find(row => row.name === name);
@@ -528,7 +562,7 @@ export class Pool {
           return;
         }
         const migrated = this.pinned(tree.path, false, () => this.capacity.transactions.run(
-          'pool-presence-migrate', tree.path, () => migrateWorkerPresence(tree.path, tree.branch!)));
+          'pool-presence-migrate', tree.path, () => this.effects.migratePresence(tree.path, tree.branch!)));
         if (migrated) out.migrated.push(this.trees().find(row => row.name === name)!);
       });
     }
@@ -544,10 +578,10 @@ export class Pool {
    * Each operation uses a nonwaiting owner; the shared pool lock never spans
    * a reset, scan or removal.
    */
-  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = Date.now() }: { idleMs?: number; keep?: number; now?: number } = {}): Pruned {
+  prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = this.effects.clock() }: { idleMs?: number; keep?: number; now?: number } = {}): Pruned {
     if(keep<WARM_MINIMUM)throw Error('pool upkeep must keep at least two warm targets');
     const out: Pruned = { released: [], waiting: [], removed: [], kept: [], free: 0,reclamation:null,migrated:[],detachWaiting:[] };
-    if (!existsSync(this.dir)) return out;
+    if (!this.effects.exists(this.dir)) return out;
     for (const name of this.locked(() => this.trees().filter(t => t.state === "landed").map(t => t.name))) {
       this.locked(() => {
         const tree = this.trees().find(t => t.name === name), landed = tree?.branch ? this.landed().get(tree.branch) : undefined;
@@ -636,11 +670,12 @@ export function statusJson(dir: string, trees: readonly MeasuredTree<StatusTree>
 }
 
 /** Read-only reporting never turns an unknown owner into a reset decision. */
-export function reportPoolStatus(pool:Pool,json=false):number{
+type PoolOutput={log:(line:string)=>void;error:(line:string)=>void};
+export function reportPoolStatus(pool:Pool,json=false,output:Pick<PoolOutput,'log'>=console,now?:number):number{
   const trees=pool.measured(pool.statusTrees()),room=pool.room(),trash=pool.trash();
-  if(json)console.log(JSON.stringify(statusJson(pool.dir,trees,room,undefined,trash),null,2));
-  else console.log(`pool ${pool.dir}: ${trees.length} tree${trees.length===1?"":"s"}, ${describeRoom(room)}\n${describePool(trees)}`);
-  if(!json)for(const entry of trash)console.log(`disk trash: ${entry.path}; ${entry.allocatedBytes??'unknown'} allocated bytes; age ${Math.floor(entry.ageMs/1000)}s${entry.ageMs>3_600_000?'; stuck drain':''}${entry.diagnostic?'; '+entry.diagnostic:''}`);
+  if(json)output.log(JSON.stringify(statusJson(pool.dir,trees,room,now,trash),null,2));
+  else output.log(`pool ${pool.dir}: ${trees.length} tree${trees.length===1?"":"s"}, ${describeRoom(room)}\n${describePool(trees,now)}`);
+  if(!json)for(const entry of trash)output.log(`disk trash: ${entry.path}; ${entry.allocatedBytes??'unknown'} allocated bytes; age ${Math.floor(entry.ageMs/1000)}s${entry.ageMs>3_600_000?'; stuck drain':''}${entry.diagnostic?'; '+entry.diagnostic:''}`);
   return 0;
 }
 
@@ -664,33 +699,37 @@ export function pruneLines(pruned: Pruned): string[] {
   return lines;
 }
 
-function main(argv: string[]): number {
+function livePool(dir:string):Pool {
+  const root = sharedCheckout();
+  return new Pool(dir, { root }, linkInputs(root));
+}
+
+export function runPoolCommand(argv: string[], open:(dir:string)=>Pool=livePool, output:PoolOutput=console, now?:()=>number): number {
   const value = (name: string) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
   const dir = value("--pool") ?? POOL_HOME;
   const args = argv.filter((arg, i) => !["--pool", "--issue", "--slug"].includes(arg) && !["--pool", "--issue", "--slug"].includes(argv[i - 1]!));
   const [command] = args;
-  const root = sharedCheckout();
-  const pool = new Pool(dir, { root }, linkInputs(root));
+  const pool = open(dir);
   try {
     // A task's tree is taken by its issue: the branch rule (tooling/tasks/branch.ts) names its branch.
     const issue = value("--issue");
     const target = command === "take" && issue !== undefined ? issueBranch(Number(issue), value("--slug")) : args[1];
     if (command === "status" || command === undefined) {
-      return reportPoolStatus(pool,args.includes("--json"));
-    } else if (command === "take" && target) { const t = pool.take(target); console.log(`${t.path}\n  task ${t.branch}, at ${t.head.slice(0, 12)}`); }
-    else if((command==='attach'||command==='detach')&&target){const t=pool[command](target);console.log(`pool tree ${t.name}, task ${t.branch}: ${t.presence!.state}`);}
+      return reportPoolStatus(pool,args.includes("--json"),output,now?.());
+    } else if (command === "take" && target) { const t = pool.take(target); output.log(`${t.path}\n  task ${t.branch}, at ${t.head.slice(0, 12)}`); }
+    else if((command==='attach'||command==='detach')&&target){const t=pool[command](target);output.log(`pool tree ${t.name}, task ${t.branch}: ${t.presence!.state}`);}
     else if (command === "give" && target) {
       const given = pool.give(target, { discard: args.includes("--discard") });
-      console.log(`pool tree ${given.tree.name} is free, at main ${given.tree.head.slice(0, 12)}`);
-      for (const b of given.branch) console.log(`  branch ${b.where === "local" ? "here" : `on ${pool.remote}`}: ${b.state}${b.reason ? ` (${b.reason})` : ""}`);
-    } else if (command === "init" && target) { pool.init(Number(target)); console.log(describePool(pool.statusTrees())); }
-    else if (command === "prune") { const lines = pruneLines(pool.prune()); console.log(lines.length ? lines.join("\n") : "pool: nothing to remove"); }
-    else { console.error("usage: pool.ts status [--json] | take <branch> | take --issue <N> [--slug <words>] | attach <branch> | detach <branch> | give <branch|tree> [--discard] | init <n> | prune  [--pool <dir>]"); return 2; }
+      output.log(`pool tree ${given.tree.name} is free, at main ${given.tree.head.slice(0, 12)}`);
+      for (const b of given.branch) output.log(`  branch ${b.where === "local" ? "here" : `on ${pool.remote}`}: ${b.state}${b.reason ? ` (${b.reason})` : ""}`);
+    } else if (command === "init" && target) { pool.init(Number(target)); output.log(describePool(pool.statusTrees(),now?.())); }
+    else if (command === "prune") { const lines = pruneLines(pool.prune()); output.log(lines.length ? lines.join("\n") : "pool: nothing to remove"); }
+    else { output.error("usage: pool.ts status [--json] | take <branch> | take --issue <N> [--slug <words>] | attach <branch> | detach <branch> | give <branch|tree> [--discard] | init <n> | prune  [--pool <dir>]"); return 2; }
     return 0;
   } catch (error) {
-    console.error(`pool: ${(error as Error).message}`);
+    output.error(`pool: ${(error as Error).message}`);
     return poolExit(error);
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) process.exitCode = main(process.argv.slice(2));
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) process.exitCode = runPoolCommand(process.argv.slice(2));

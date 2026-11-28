@@ -45,12 +45,21 @@ export function verdictPath(home: string, commit: string): string {
   return join(home, "verdicts", commit + ".json");
 }
 
+export type VerdictStore = {
+  read(path: string, encoding: "utf8"): string;
+  record: typeof versionedRecord;
+  timestamp(): string;
+};
+const liveVerdictStore: VerdictStore = {
+  read: readFileSync, record: versionedRecord, timestamp: () => new Date().toISOString(),
+};
+
 /** An absent contract is the compatibility path for older candidate gates. */
 export function writeLandingVerdict(home: string, input: {
   commit: string; tree: string; submission: string; landing: string; base: string;
   selected: { selection: Selection; interop: string | null; doctests: string | null;rustRecords?:readonly RustRecordDecisionAtRevision[]; tooling?: import('./selection.ts').ToolingScope };
   ran: Ran;
-}): LandingVerdict | undefined {
+}, store = liveVerdictStore): LandingVerdict | undefined {
   const { ran, selected } = input;
   if (!ran.contract) return undefined;
   if (ran.state !== "green" || !validContract(ran.contract) || !ran.steps.every(successful)) {
@@ -64,7 +73,7 @@ export function writeLandingVerdict(home: string, input: {
   const steps: CheckedStep[] = ran.steps.map(outcome => {
     const selection = selected.selection.landing.find(step => step.step === outcome.name);
     if (!selection) throw Error("landing verdict has an unselected step: " + outcome.name);
-    const log = readFileSync(outcome.log ?? join(ran.run, outcome.name + ".log"), "utf8");
+    const log = store.read(outcome.log ?? join(ran.run, outcome.name + ".log"), "utf8");
     const narrowed = selection.form === "sample" ||
       outcome.name === "interop" && !!selected.interop ||
       outcome.name === "doctests" && !!selected.doctests ||
@@ -77,11 +86,11 @@ export function writeLandingVerdict(home: string, input: {
   });
   const receipt: LandingVerdict = {
     version: 1, commit: input.commit, tree: input.tree, submission: input.submission,
-    landing: input.landing, base: input.base, at: new Date().toISOString(), run: ran.run,
+    landing: input.landing, base: input.base, at: store.timestamp(), run: ran.run,
     profile: "nts-dev", binaries: ran.binaries ?? {}, contract: ran.contract, steps, deferred: selected.selection.deferred,
     ...(selected.rustRecords?{rustRecords:readRustRecordDecisions(selected.rustRecords)}:{}),
   };
-  versionedRecord(verdictPath(home,input.commit),1,receipt,join(home,"verdicts"));
+  store.record(verdictPath(home,input.commit),1,receipt,join(home,"verdicts"));
   return receipt;
 }
 
@@ -109,10 +118,10 @@ function checkedReceipt(value: unknown): value is LandingVerdict {
 export type ReusedVerdict = { receipt?: LandingVerdict; reused: CheckedStep[]; execute: string[]; reason?: string };
 
 /** Failure to establish identity executes the caller's whole requested plan. */
-export function readLandingVerdict(home: string, commit: string, tree: string, contract: VerdictContract, requested: readonly string[]): ReusedVerdict {
+export function readLandingVerdict(home: string, commit: string, tree: string, contract: VerdictContract, requested: readonly string[], store: Pick<VerdictStore,"read"> = liveVerdictStore): ReusedVerdict {
   const fallback = (reason: string): ReusedVerdict => ({ reused: [], execute: [...requested], reason });
   let receipt: unknown;
-  try { receipt = JSON.parse(readFileSync(verdictPath(home, commit), "utf8")); }
+  try { receipt = JSON.parse(store.read(verdictPath(home, commit), "utf8")); }
   catch (error) { return fallback("no readable landing verdict: " + (error as Error).message); }
   const newer=futureStateVersion(receipt,1,verdictPath(home,commit));if(newer)return fallback(newer.message);
   if (!checkedReceipt(receipt)) return fallback("landing verdict has an invalid receipt or outcome");

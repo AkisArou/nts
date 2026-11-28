@@ -4,7 +4,7 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // The caller supplies the candidate's current contract under its tree lock.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readLandingVerdict } from "../landing/verdict.ts";
+import { readLandingVerdict, type VerdictStore } from "../landing/verdict.ts";
 import type { VerdictContract } from "../gate/verdict-contract.ts";
 import type { RunRecord } from "./state.ts";
 import { verdictOf, type Measurement } from "./measure.ts";
@@ -40,8 +40,9 @@ export function measureWithLanding(options: {
   home: string; commit: string; tree: string; contract: VerdictContract; requested: readonly string[];
   evidenceRun: string; lastGreen?: RunRecord; log: (line: string) => void;
   measure: (steps: readonly string[], lastGreen?: RunRecord) => Measurement;
+  verdictStore?: Pick<VerdictStore, "read">;
 }): Measurement {
-  const plan = readLandingVerdict(options.home, options.commit, options.tree, options.contract, options.requested);
+  const plan = readLandingVerdict(options.home, options.commit, options.tree, options.contract, options.requested, options.verdictStore);
   if (!plan.receipt) {
     options.log("core landing reuse: " + plan.reason);
     return options.measure(options.requested, options.lastGreen);

@@ -4,10 +4,7 @@ import {fixtureToolingSlice} from '../gate/tooling-slice-fixture.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // Running a landing's steps: the build first, the rest through the gate's own
-// runner, both admitted by the memory ledger, memory pressure retried, pending
-// lines collected. Its tests are run-candidate, run-steps and run-holds:
-//
-//   node --test tooling/landing/run-*.test.ts
+// runner, both admitted by the memory ledger.
 //
 // The tree is a fixture whose tooling/gate holds the real run.mjs and step
 // table beside a stand-in all.sh: each step does what a file in the fixture's
@@ -18,9 +15,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 // it judges before it handles any other step's exit). The
 // fixture has its own HOME, so the runner's binary pins stay in it, and its
 // own memory reading and ledger, so neither the host's memory nor the
-// machine's queue decides a landing here. Each test's real gate run captures
-// its own oracle dependencies, which is most of its time, so the tests are
-// three files by subject that run beside each other.
+// machine's queue decides a landing here. Oracle cases get a private cache.
 import {type TestContext} from "node:test";
 import {execFileSync} from "node:child_process";
 import {chmodSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from "node:fs";
@@ -28,8 +23,10 @@ import {join,dirname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
+import type {fixtureDependencyCache} from "../inputs/dependency-inputs.ts";
 import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
 import {PROFILE,removeRun,type RunOptions} from "./run.ts";
+import {STEPS} from "../gate/step-table.mjs";
 import {newTestScratch} from "../gate/test-scratch.ts";
 
 
@@ -40,16 +37,29 @@ const WAIT_FOR = `import {existsSync,readFileSync,watch} from "node:fs";import {
 export const GATE = dirname(fileURLToPath(new URL("../gate/all.sh", import.meta.url)));
 
 export function fixture(t: TestContext, {coldInstall = true}: {coldInstall?: boolean} = {}) {
+  return runnerFixture(t, tree => oracleWorkspaceFixture(t, tree, {mode: "private", coldInstall}).cache);
+}
+
+/** The Clippy canary uses a checkout without an oracle dependency graph. */
+export function runnerCanary(t: TestContext) {
+  return runnerFixture(t, () => undefined);
+}
+
+function runnerFixture<Cache extends ReturnType<typeof fixtureDependencyCache> | undefined>(
+  t: TestContext, prepare: (tree: string) => Cache,
+) {
   // A red run keeps read-only captured inputs in its temporary directory: removeRun restores them first.
   const own = newTestScratch("landing-run"); t.after(() => removeRun(own));
   const tree = join(own, "tree"), gate = join(tree, "tooling/gate"), controls = join(own, "controls"), home = join(own, "home");
   const target = join(home, ".cache/target"), run = join(home, ".cache/runs/one");
   for (const dir of [gate, controls, target]) mkdirSync(dir, { recursive: true });
   copyModuleClosure(["tooling/gate/run.mjs"],tree);
-  const {cache}=oracleWorkspaceFixture(t,tree,{mode:'private',coldInstall});
+  const cache = prepare(tree);
   writeFileSync(join(tree,".tool-versions"),`nodejs ${process.versions.node}\n`);
   symlinkSync(fileURLToPath(new URL("../gate/times.tsv", import.meta.url)), join(gate, "times.tsv"));
-  const names = execFileSync("sh", [join(GATE, "all.sh"), "--list"], {env:fixtureEnvironment(t), encoding: "utf8" }).trim();
+  const names = cache
+    ? execFileSync("sh", [join(GATE, "all.sh"), "--list"], {env:fixtureEnvironment(t), encoding: "utf8" }).trim()
+    : STEPS.map(row => row.name).join("\n");
   writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh
 controls=${JSON.stringify(controls)}
 if [ "$1" = --list ]; then
@@ -91,6 +101,7 @@ exec node "$(dirname "$0")/run.mjs" "$@"
 `);
   chmodSync(join(gate, "all.sh"), 0o755);
   const git = (...args: string[]) => execFileSync("git", gitArguments(args), { cwd: tree, encoding: "utf8", env: { ...fixtureEnvironment(t), GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@a", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@a" } }).trim();
+  if (!cache) { git("init", "-q", "-b", "main"); git("commit", "--allow-empty", "-qm", "owned runner"); }
   const commit = git("rev-parse", "HEAD");
   const memory = gateFixtureMemory(join(own, "memory"),tree);
   declareOwnMembers(memory,[process.pid]);
@@ -113,7 +124,7 @@ fi
   const control = (step: string, what: string) => writeFileSync(join(controls, step), what);
   const options = (steps: string[], extra: Partial<RunOptions> = {}): RunOptions => ({
     tree, target, run, commit, steps, build: [build,...(steps.includes('build')?[]:['--no-compiler'])], env: { ...fixtureEnvironment(t), HOME: home },
-    ...extra, owned: { ...(extra.owned ?? { NTS_GATE_SLOTS: "4", ...memory, NTS_TOOLING_SLICE: slice }), ...cache.owned },
+    ...extra, owned: { ...(extra.owned ?? { NTS_GATE_SLOTS: "4", ...memory, NTS_TOOLING_SLICE: slice }), ...cache?.owned },
   });
   return { own, tree, target, run, controls, control, options, memory, slice, cache, calls: () => { try { return readFileSync(join(controls, "calls"), "utf8").trim().split("\n"); } catch { return []; } } };
 }

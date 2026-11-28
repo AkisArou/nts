@@ -42,11 +42,13 @@ export function toolchainDirectories(node:string,env:NodeJS.ProcessEnv):string[]
 }
 
 /** `installations` is supplied by code (private fixtures), never a shell override. */
-export function nodeToolchain(pin:string,launcher:NodeJS.ProcessEnv,installations=join(userInfo().homedir,".asdf/installs/nodejs")):{node:string;env:NodeJS.ProcessEnv}{
+const probeNode = (node:string,env:NodeJS.ProcessEnv): Pick<import("node:child_process").SpawnSyncReturns<string>,"status"|"stdout"|"error"> =>
+  spawnSync(node,["--version"],{env,encoding:"utf8"});
+export function nodeToolchain(pin:string,launcher:NodeJS.ProcessEnv,installations=join(userInfo().homedir,".asdf/installs/nodejs"),probe=probeNode):{node:string;env:NodeJS.ProcessEnv}{
   if(!/^\d+\.\d+\.\d+$/.test(pin))throw new ToolingInstrumentError("tooling-setup","invalid Node toolchain pin: "+pin);
   const node=resolve(installations,pin,"bin/node");
   const env={...launcher,PATH:dirname(node)+(launcher.PATH?delimiter+launcher.PATH:"")};
-  const found=spawnSync(node,["--version"],{env,encoding:"utf8"});
+  const found=probe(node,env);
   if(found.status!==0||(found.stdout??"").trim()!=="v"+pin){
     const why=found.error?.message??`reported ${JSON.stringify((found.stdout??"").trim())} (exit ${found.status})`;
     throw new ToolingInstrumentError("tooling-setup",`pinned Node ${pin} is not available at ${node}: ${why}; install it with: asdf install nodejs ${pin}`);

@@ -6,7 +6,11 @@ import {hostObservations} from './host-observations.ts';
 // Importing and scheduling a worker can take seconds on a loaded host. This is
 // a wedged-service bound, never a command's execution or inactivity allowance.
 export const WORKER_DRAIN_MS=60_000;
-export type WorkerTransport=Pick<Worker,'on'|'postMessage'|'unref'|'terminate'>;
+export type WorkerTransport=Pick<Worker,'postMessage'|'unref'|'terminate'>&{
+  on(event:'message',listener:(message:unknown)=>void):void;
+  on(event:'error',listener:(error:Error)=>void):void;
+  on(event:'exit',listener:(code:number)=>void):void;
+};
 export type WorkerDrainClock={arm:(callback:()=>void,milliseconds:number)=>()=>void;wallNow:()=>number};
 export function workerDrainClock(env:NodeJS.ProcessEnv):WorkerDrainClock{
   const host=hostObservations(env);

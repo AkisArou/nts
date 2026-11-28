@@ -3,17 +3,13 @@ import {STEP_CPU_MEASURE,GNU_CPU_MEASURE,readStepBaseline} from '../gate/step-ti
 //
 //   node --test tooling/landing/selection.test.ts
 //
-// The changed paths here are made up: owed.mjs reads a tooling test for the
-// repository paths it names and charges those paths the tooling step, so a
-// real compiler source named here would make every compiler change owe it.
-// A path inside a crate's directory gets that crate's rules, real or not.
+// Changed paths and their readers are supplied by the cases.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { allSteps, gateSteps, inCorpus, LANDING, owed } from "../gate/owed.mjs";
+import { readFileSync } from "node:fs";
+import { gateSteps, inCorpus, LANDING, owed } from "../gate/owed.mjs";
 import { STEPS } from "../gate/step-table.mjs";
+import { selectorFixture } from "../gate/selector-observations-fixture.ts";
 import {
   landingCpuMeasure,costKey, costLookup, deferredSteps, describeSelection, landingSelection, landingSteps, machineBudget, owedReach, readBaseline,
   readLandingCosts, recompilesRust, stepSeconds, type Owed, type SelectionInput, type StepCost, type StepRow, type Table,
@@ -22,7 +18,7 @@ import {
 const budget = machineBudget(32); // 24 slots, as the gate sizes itself on this machine
 const rows = new Map<string, StepRow>((STEPS as StepRow[]).map(row => [row.name, row]));
 const table = LANDING as Table;
-const catalogue: string[] = allSteps();
+const catalogue: string[] = STEPS.map(row => row.name);
 const measured = (cpu: number, wall?: number): StepCost => ({ cpu, ...(wall ? { wall } : {}), measured: true, source: "fixture" });
 
 /** A full core gate's CPU per step (seconds), as one measured on 2026-11-06. */
@@ -179,15 +175,19 @@ test("the estimate is the build, then the work or the longest step, whichever is
   assert.equal(s.estimate.seconds, 100 + 500);
 });
 
-test("recorded costs: the landing check's own by kind of change, then the baseline, then a minute at full width", t => {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "landing-costs-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, "costs.json");
-  writeFileSync(file, JSON.stringify({ version: 2, steps: {
+test("recorded costs: the landing check's own by kind of change, then the baseline, then a minute at full width", () => {
+  const file = "/observed/costs.json";
+  const data = new Map([[file, JSON.stringify({ version: 2, steps: {
     "build:rust": { cpu: 700, wall: 120,cpu_measure:GNU_CPU_MEASURE }, "build:other": { cpu: 4,cpu_measure:GNU_CPU_MEASURE }, tooling: { cpu: 500, wall: 240,cpu_measure:STEP_CPU_MEASURE },legacy:{cpu:0.1,cpu_measure:GNU_CPU_MEASURE},
     "tests:nonsense": { cpu: 1 }, bogus: { cpu: -1 },
-  } }));
-  const own = readLandingCosts(file);
+  } })]]);
+  const read = (path: string) => {
+    const text = data.get(path);
+    if (text === undefined) throw Object.assign(Error("missing cost record"), { code: "ENOENT" });
+    return text;
+  };
+  const costRecord = (path: string) => readLandingCosts(path, assert.fail, read);
+  const own = costRecord(file);
   assert.deepEqual([...own.keys()].sort(), ["build:other", "build:rust", "tooling"]);
   const baseline = readBaseline(`# step\twall\tcpu\tslots\ntests\t219.1\t3253.8\t8\t${STEP_CPU_MEASURE}\nclippy\t0.3\t0.2\t6\t${STEP_CPU_MEASURE}\nbad\tx\ty\t1\n`);
   const rust = costLookup(own, baseline, "rust", rows, budget), other = costLookup(own, baseline, "other", rows, budget);
@@ -199,9 +199,9 @@ test("recorded costs: the landing check's own by kind of change, then the baseli
   assert.deepEqual(rust("examples"), { cpu: 60 * 8, measured: false, source: "default" });
   assert.equal(costKey("tests", "rust"), "tests:rust");
   assert.equal(costKey("examples", "rust"), "examples");
-  assert.deepEqual([...readLandingCosts(join(dir, "missing.json"))], []);
-  writeFileSync(file, "{not json");
-  assert.deepEqual([...readLandingCosts(file)], []);
+  assert.deepEqual([...costRecord("/observed/missing.json")], []);
+  data.set(file, "{not json");
+  assert.deepEqual([...costRecord(file)], []);
   // The committed baseline parses.
   const committed=readFileSync(new URL("../gate/times.tsv",import.meta.url),'utf8');
   for(const [name,row] of readStepBaseline(committed))assert.equal(readBaseline(committed).has(name),row.cpu_measure===landingCpuMeasure(name));
@@ -217,7 +217,21 @@ test("a change recompiles Rust when it touches a crate, a Rust source, the lock 
 });
 
 test("the rules and the table together: docs, a tool and the compiler's core", () => {
-  const owes = (path: string): Owed => { const rules = owed([{ path, added: false }]); return { steps: gateSteps(rules), reach: owedReach(rules, catalogue) }; };
+  const toolPath = "tooling/landing/queue.ts";
+  const observations = selectorFixture({ [toolPath]: ["tests", "jvm-members"] }, path => path.endsWith(".rs"));
+  const crates = new Map([
+    ["compiler/core", { name: "nts-core", deps: [], users: ["tooling/cli"], doctests: false, runtimeTargets: [] }],
+    ["tooling/cli", { name: "nts-cli", deps: ["compiler/core"], users: [], doctests: false, runtimeTargets: [] }],
+  ]);
+  observations.crates = () => crates;
+  observations.crateOf = path => [...crates.keys()].find(crate => path.startsWith(crate + "/")) ?? null;
+  observations.dependents = crate => [crate, ...crates.get(crate)!.users];
+  observations.testDependents = observations.dependents;
+  observations.graph.toolingReach = { covering: path => new Set(path === toolPath ? ["tooling/landing/service.test.ts"] : []) };
+  const owes = (path: string): Owed => {
+    const rules = owed([{ path, added: false }], undefined, observations);
+    return { steps: gateSteps(rules), reach: owedReach(rules, catalogue) };
+  };
   const docs = landingSelection({ owed: owes("docs/landing-example.md"), paths: ["docs/landing-example.md"], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });
   assert.ok(docs.landing.every(l => l.form === "tree"), describeSelection(docs));
   const tool = landingSelection({ owed: owes("tooling/landing/queue.ts"), paths: ["tooling/landing/queue.ts"], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });

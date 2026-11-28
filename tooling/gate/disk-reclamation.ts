@@ -46,6 +46,20 @@ export type ReclaimOptions={
 };
 type Identity={path:string;dev:number;ino:number;uid:number};
 type Candidate={tree:string;root:string;kind:ReclaimKind;identity:Identity[];service:boolean;target:string;movedAt:number;branch?:string;lock?:TargetLock};
+type ReclaimOrder = Pick<Candidate,'root'|'target'|'kind'|'movedAt'>;
+/** Order candidates and retain the current warm targets from one inventory. */
+export function orderReclamation(candidates:ReclaimOrder[],poolTargets:ReclaimTarget[],warmth:(target:ReclaimTarget)=>number,triggered:boolean,keep?:number){
+  // Keep one useful free target under pressure, two during idle upkeep. Stale markers and mere empty folders cannot
+  // displace a current completed generation; recent use breaks equal warmth.
+  const warmTargets=poolTargets.filter(target=>candidates.some(row=>row.target===target.target&&row.kind==='free-build-output'));
+  warmTargets.sort((a,b)=>warmth(b)-warmth(a)||(candidates.find(row=>row.target===b.target)?.movedAt??0)-(candidates.find(row=>row.target===a.target)?.movedAt??0)||a.tree.localeCompare(b.tree));
+  const warmMinimum=triggered?1:Math.max(2,keep??2);
+  const warmReason=warmMinimum===1?'one warm free target retained under pressure':'two warm free targets retained';
+  const retained=new Set(warmTargets.filter(target=>warmth(target)>0).slice(0,warmMinimum).map(row=>row.target));
+  const rank:Record<ReclaimKind,number>={'obsolete-profile':0,'test-scratch':1,'legacy-scratch':1,'unbuilt-checkout':2,'free-build-output':3,'detached-build-output':4};
+  candidates.sort((a,b)=>rank[a.kind]-rank[b.kind]||a.movedAt-b.movedAt||a.root.localeCompare(b.root));
+  return {retained,warmReason};
+}
 class TaskBranch extends Error{}
 const under=(root:string,path:string)=>path===root||path.startsWith(root+sep);
 const errorText=(error:unknown)=>error instanceof Error?error.message:String(error);
@@ -593,16 +607,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       if(!target.service)offerBuildOutput(target,disk,'free-build-output',movedAt);
     }catch(error){candidates.length=start;if(!missing(error))keep(target.tree,error);}
   }
-  // Keep one useful free target under pressure, two during idle upkeep. Stale markers and mere empty folders cannot
-  // displace a current completed generation; recent use breaks equal warmth.
-  const warmTargets=poolTargets.filter(target=>candidates.some(row=>row.target===target.target&&row.kind==='free-build-output'));
   const warmth=(target:ReclaimTarget)=>['nts-dev','clippy'].filter(name=>isDirectory(join(target.target,name))&&marker(join(target.target,name),name as BuildOutputName)==='current').length;
-  warmTargets.sort((a,b)=>warmth(b)-warmth(a)||(candidates.find(row=>row.target===b.target)?.movedAt??0)-(candidates.find(row=>row.target===a.target)?.movedAt??0)||a.tree.localeCompare(b.tree));
-  const warmMinimum=report.triggered?1:Math.max(2,options.maintenance?.keep??2);
-  const warmReason=warmMinimum===1?'one warm free target retained under pressure':'two warm free targets retained';
-  const retained=new Set(warmTargets.filter(target=>warmth(target)>0).slice(0,warmMinimum).map(row=>row.target));
-  const rank:Record<ReclaimKind,number>={'obsolete-profile':0,'test-scratch':1,'legacy-scratch':1,'unbuilt-checkout':2,'free-build-output':3,'detached-build-output':4};
-  candidates.sort((a,b)=>rank[a.kind]-rank[b.kind]||a.movedAt-b.movedAt||a.root.localeCompare(b.root));
+  const {retained,warmReason}=orderReclamation(candidates,poolTargets,warmth,report.triggered,options.maintenance?.keep);
   for(const candidate of candidates){
     const {root,tree,kind}=candidate;
     const freeBytes=options.freeBytes();report.after=freeBytes;

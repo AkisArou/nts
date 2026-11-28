@@ -16,6 +16,9 @@ export const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).diges
 export function nodePin(root=ROOT,revision?:string):string {
  const path=relative(ROOT,fileURLToPath(VERSION_INPUT));
  const text=revision===undefined?readFileSync(join(root,path),'utf8'):execFileSync('git',gitArguments(['-C',root,'show',revision+':'+path]),{encoding:'utf8'});
+ return parseNodePin(text);
+}
+export function parseNodePin(text:string):string {
  const entries=text.split('\n').filter(line=>/^nodejs\s/.test(line));
  const pin=entries.length===1?/^nodejs\s+(\d+\.\d+\.\d+)\s*$/.exec(entries[0])?.[1]:undefined;
  if(!pin)throw Error('.tool-versions must name exactly one Node release');

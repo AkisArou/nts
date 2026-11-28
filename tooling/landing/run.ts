@@ -60,7 +60,7 @@ import { gateEnvironmentError } from "../gate/environment.ts";
 import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
-import {hostObservations} from '../gate/host-observations.ts';
+import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 import { STANDING_GATE_POLICY } from "../gate/verdict-policy.ts";
 import { cpus } from "node:os";
 import { machineBudget } from "./selection.ts";
@@ -183,13 +183,13 @@ async function certifyDrain(options:RunOptions,check:()=>void|Promise<void>):Pro
   }
 }
 
-async function runCandidate(options:RunOptions,node:string,request:Parameters<typeof candidateCommandAsync>[1],launcher:NodeJS.ProcessEnv,gate=false,log?:string){
+async function runCandidate(options:RunOptions,effects:LandingRunEffects,node:string,request:Parameters<typeof candidateCommandAsync>[1],launcher:NodeJS.ProcessEnv,gate=false,log?:string){
   options.signal?.throwIfAborted();
-  const result=await candidateCommandAsync(node,request,launcher,{signal:options.signal,retainDrain:true,groupDirectory:join(options.run,'candidate-groups'),cancelled:()=>options.cancellationHold?.('waiting for the owned candidate command and its children to close')});
+  const result=await effects.candidate(node,request,launcher,{signal:options.signal,retainDrain:true,groupDirectory:join(options.run,'candidate-groups'),cancelled:()=>options.cancellationHold?.('waiting for the owned candidate command and its children to close')});
   await certifyDrain(options,()=>result.certifyDrain?.());
   if(result.cancelled){
-    if(log)appendFileSync(log,`${result.stdout??''}${result.stderr??''}`);
-    if(gate)await certifyGateDrain(options,node,launcher,request.run,request.owned);
+    if(log)effects.files.appendFileSync(log,`${result.stdout??''}${result.stderr??''}`);
+    if(gate)await effects.certifyGateDrain(options,node,launcher,request.run,request.owned);
     options.signal?.throwIfAborted();
   }
   return result;
@@ -215,11 +215,12 @@ async function certifyGateDrain(options:RunOptions,node:string,launcher:NodeJS.P
 /** A restart never replays a held cancellation into its still-owned tree.
  * Stored spawn facts grant only absence checks; the existing gate root owner
  * alone can reap its dead runner's scopes. No signal is reconstructed here. */
-export async function recoverLandingCancellation(options:RunOptions):Promise<void>{
+export async function recoverLandingCancellation(options:RunOptions,
+  effects={groups:certifyCandidateGroups,gate:certifyGateDrain}):Promise<void>{
   const lifetime=new RunLifetime(undefined);
   try{
-    await certifyDrain(options,()=>certifyCandidateGroups(join(options.run,'candidate-groups')));
-    await certifyGateDrain(options,process.execPath,launcherEnvironment(options.env),options.run,options.owned??{});
+    await certifyDrain(options,()=>effects.groups(join(options.run,'candidate-groups')));
+    await effects.gate(options,process.execPath,launcherEnvironment(options.env),options.run,options.owned??{});
   }finally{lifetime.complete();}
 }
 
@@ -261,13 +262,55 @@ export function launcherEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJ
 /** The run's rank, for memory and CPU alike (gate/ranks.ts): the service's landings', or the caller's (`check.ts rerun` names an agent's). */
 const runRank = (options: Pick<RunOptions, "priority">): Priority => options.priority ?? "landing";
 
-export async function runLanding(options: RunOptions): Promise<Ran> {
+type RunFiles = {
+  mkdirSync(path: string, options: { recursive: true }): void;
+  existsSync(path: string): boolean;
+  readFileSync(path: string): Buffer;
+  readFileSync(path: string, encoding: "utf8"): string;
+  readdirSync(path: string): string[];
+  writeFileSync(path: string, text: string): void;
+  appendFileSync(path: string, text: string): void;
+  rmSync(path: string, options: { force: true }): void;
+};
+
+/** The observations and effects of a landing attempt, acquired by the entry point. */
+export type LandingRunEffects = {
+  host(env: NodeJS.ProcessEnv): Pick<HostObservations, "wallNow">;
+  machineWidth(): number;
+  files: RunFiles;
+  toolchain(tree: string, launcher: NodeJS.ProcessEnv, installations?: string): ReturnType<typeof nodeToolchain>;
+  environment: typeof gateEnvironmentError;
+  reserve: typeof reserveJob;
+  disk: (env: NodeJS.ProcessEnv) => Pick<DiskCapacity, "admit">;
+  command: typeof gateCommand;
+  candidate: typeof candidateCommandAsync;
+  instrument: typeof readStepInstrument;
+  certifyGateDrain: typeof certifyGateDrain;
+};
+
+const runFiles: RunFiles = { mkdirSync, existsSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync };
+export const liveLandingRunEffects: LandingRunEffects = {
+  host: hostObservations,
+  machineWidth: () => cpus().length,
+  files: runFiles,
+  toolchain: (tree, launcher, installations) => nodeToolchain(nodePin(tree), launcher, installations),
+  environment: gateEnvironmentError,
+  reserve: reserveJob,
+  disk: env => new DiskCapacity({ env }),
+  command: gateCommand,
+  candidate: candidateCommandAsync,
+  instrument: readStepInstrument,
+  certifyGateDrain,
+};
+
+export async function runLanding(options: RunOptions, effects: LandingRunEffects = liveLandingRunEffects): Promise<Ran> {
   const lifetime=new RunLifetime(options.signal);
-  try{return await runLandingOwned({...options,signal:lifetime.signal},lifetime);}
+  try{return await runLandingOwned({...options,signal:lifetime.signal},lifetime,effects);}
   finally{lifetime.complete();}
 }
-async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<Ran>{
-  const clock=hostObservations({...options.env??process.env,...options.owned});
+async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:LandingRunEffects):Promise<Ran>{
+  const {mkdirSync,existsSync,readFileSync,appendFileSync,writeFileSync}=effects.files;
+  const clock=effects.host({...options.env??process.env,...options.owned});
   const started = clock.wallNow();
   const { tree, target, run } = options;
   const rustRecords=options.rustRecords===undefined?undefined:readRustRecordDecisions(options.rustRecords);
@@ -276,7 +319,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
   let contract: VerdictContract | undefined;
   let probeContract: (() => Promise<VerdictContract | undefined>) | undefined;
   const finish = (state: Ran["state"], message: string): Ran => {
-    const ran: Ran = { state, message, run, steps: results, ...recordLines(run), wall_s: (clock.wallNow() - started) / 1000,
+    const ran: Ran = { state, message, run, steps: results, ...recordLines(run,effects.files), wall_s: (clock.wallNow() - started) / 1000,
       scopes: { interop: options.interop ?? null, doctests: options.doctests ?? null,
         ...(options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {}),
         ...(options.rust?.length && options.steps.includes("tests") ? { rust: [...options.rust] } : {}) },
@@ -287,7 +330,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
   const execute=async():Promise<Ran>=>{
     options.signal?.throwIfAborted();
     let selected: ReturnType<typeof nodeToolchain>;
-    try { selected=nodeToolchain(nodePin(tree),launcherEnvironment(options.env),options.nodeInstallations); }
+    try { selected=effects.toolchain(tree,launcherEnvironment(options.env),options.nodeInstallations); }
     catch(error) { return finish("held", String(error)); }
     const launcher=selected.env;
     const owned = {
@@ -313,7 +356,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
       if (!existsSync(helper)) return undefined;
       const file = join(run, "verdict-contract.json");
       try {
-        const result = await runCandidate(options,selected.node, {
+        const result = await runCandidate(options,effects,selected.node, {
           tree, run: join(run, "contract"), owned, discardTemporary: true,
           command: [selected.node, helper, file],
         }, launcher);
@@ -330,7 +373,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
     contract = await probeContract();
     const rest = options.steps.filter(step => step !== "build");
     let environment: string | null;
-    try { environment = rest.length ? gateEnvironmentError(tree, rest, options.interop ?? null, launcher) : null; }
+    try { environment = rest.length ? effects.environment(tree, rest, options.interop ?? null, launcher) : null; }
     catch (error) { return finish("held", `the tree's gate could not say what its steps need: ${(error as Error).message}`); }
     if (environment) return finish("held", `environment: ${environment}`);
 
@@ -358,7 +401,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
       if (options.steps.includes("build")||options.steps.includes('doctests')) {
         const log = preparationLog(options,1);
         try {
-          hold = await reserveJob({ key: "landing-build", units: BUILD_WIDTH, what: `landing build of ${options.commit.slice(0, 12)}`,
+          hold = await effects.reserve({ key: "landing-build", units: BUILD_WIDTH, what: `landing build of ${options.commit.slice(0, 12)}`,
             ...(handover ? { replaces: handover.id } : {}) },
             { env: { ...launcher, ...owned },signal:options.signal, report: line => appendFileSync(log, `${line}\n`) });
           lifetime.move();
@@ -375,10 +418,10 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
         let diskFullRetried = false;
         for (let attempt = 1; ; attempt++) {
           options.signal?.throwIfAborted();
-          const built = await buildCompiler(options, selected.node, launcher, { ...owned, ...hold.env }, attempt);
+          const built = await buildCompiler(options, effects, selected.node, launcher, { ...owned, ...hold.env }, attempt);
           if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "disk-full") {
             if (diskFullRetried) Object.assign(built, secondDiskFull(built));
-            else { diskFullRetried = true; await readmitDisk(options, launcher, owned, [preparationName]); continue; }
+            else { diskFullRetried = true; await readmitDisk(options, effects, launcher, owned, [preparationName]); continue; }
           } else if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
           if(built.verdict==='PASS'&&preparationName==='doctests'){
             const {name:_name,binaries:_binaries,...evidence}=built;doctestPreparation=evidence;
@@ -389,7 +432,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
         }
       } else hold = handover;
       if (!rest.length) return finish("green", "green");
-      const ran=await finishSteps(options, selected.node, launcher, owned, rest, results, finish, hold,closeBuildHold);
+      const ran=await finishSteps(options, effects, selected.node, launcher, owned, rest, results, finish, hold,closeBuildHold);
       const doctests=results.find(row=>row.name==='doctests');
       if(doctests&&doctestPreparation)doctests.preparation=doctestPreparation;
       return ran;
@@ -418,7 +461,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
     contract=undefined;
   }
   if(ran.state==='green'&&contract){ran.contract=contract;ran.binaries=results.find(row=>row.name==='build')?.binaries??results.find(row=>row.binaries)?.binaries??{};}
-  const lines=recordLines(run);ran.pending=lines.pending;ran.refresh=lines.refresh;ran.wall_s=(clock.wallNow()-started)/1000;
+  const lines=recordLines(run,effects.files);ran.pending=lines.pending;ran.refresh=lines.refresh;ran.wall_s=(clock.wallNow()-started)/1000;
   writeFileSync(join(run,'landing.json'),JSON.stringify(ran,null,2)+'\n');
   return ran;
 }
@@ -429,7 +472,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
  * reservation (or, with nothing to build, the selection's); a run that did
  * not take it over never needs it again.
  */
-async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, rest: readonly string[],
+async function finishSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, rest: readonly string[],
   results: StepResult[], finish: (state: Ran["state"], message: string) => Ran, hold: Reservation | undefined,closeBuildHold:()=>Promise<void>): Promise<Ran> {
   const rows = new Map<string, StepResult>();
   const diskFull = new Set<string>();
@@ -438,7 +481,7 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
     options.signal?.throwIfAborted();
     const dir = attempt === 1 ? options.run : join(options.run, `attempt-${attempt}`);
     const handover: Record<string, string> = attempt === 1 && hold && !hold.inherited ? { NTS_MEMORY_HANDOVER: hold.id } : {};
-    const measured = await runSteps(options, node, launcher, { ...owned, NTS_GATE_RUN_DIR: dir, NTS_GATE_STEPS: pending.join(" "), ...handover }, dir, pending);
+    const measured = await runSteps(options, effects, node, launcher, { ...owned, NTS_GATE_RUN_DIR: dir, NTS_GATE_STEPS: pending.join(" "), ...handover }, dir, pending);
     if (attempt === 1) await closeBuildHold();
     if ("held" in measured) { for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held }); results.push(...rest.map(step => rows.get(step)!)); return finish("held", measured.held); }
     for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
@@ -451,7 +494,7 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
     for (const name of full) diskFull.add(name);
     const pressured = retry.filter(row => row.instrument?.kind !== "disk-full").map(row => row.name);
     if (pressured.length) options.hold?.(`memory pressure kept ${pressured.join(" ")} from measuring: they run again once memory allows`);
-    if (full.length) await readmitDisk(options, launcher, owned, full);
+    if (full.length) await readmitDisk(options, effects, launcher, owned, full);
     pending = retry.map(row => row.name);
   }
   results.push(...rest.map(step => rows.get(step) ?? { name: step, verdict: "NOT RUN" as const, reason: "the runner did not report it" }));
@@ -479,11 +522,11 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
  * machine. The first build's log follows what the reservation said while it
  * waited.
  */
-async function buildCompiler(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
+async function buildCompiler(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
   try{
-    await new DiskCapacity({env:{...launcher,...owned}}).admit(options.target,`landing build of ${options.commit.slice(0,12)}`,
-      {signal:options.signal,report:line=>appendFileSync(preparationLog(options,attempt),line+'\n')});
-    return await buildCompilerAdmitted(options,node,launcher,owned,attempt);
+    await effects.disk({...launcher,...owned}).admit(options.target,`landing build of ${options.commit.slice(0,12)}`,
+      {signal:options.signal,report:line=>effects.files.appendFileSync(preparationLog(options,attempt),line+'\n')});
+    return await buildCompilerAdmitted(options,effects,node,launcher,owned,attempt);
   }catch(error){options.signal?.throwIfAborted();return {name:options.steps.includes('build')?'build':'doctests',verdict:'INSTRUMENT',reason:String(error),log:preparationLog(options,attempt)};}
 }
 /** A step disk-full again after its one retry: held by name when an errno
@@ -495,24 +538,25 @@ function secondDiskFull(row: StepResult): Pick<StepResult, "verdict" | "reason">
 }
 /** Before a disk-full step runs again: its filesystem admits by statfs,
  * reclaiming and waiting while it is below its floor. */
-async function readmitDisk(options: RunOptions, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, steps: readonly string[]): Promise<void> {
+async function readmitDisk(options: RunOptions, effects: LandingRunEffects, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, steps: readonly string[]): Promise<void> {
   options.hold?.(`disk full (ENOSPC) in ${steps.join(" ")}: they run again once, when the disk admits again`);
-  await new DiskCapacity({env:{...launcher,...owned}}).admit(options.target,`landing rerun of ${steps.join(" ")} after a full disk`,
-    {signal:options.signal,report:line=>appendFileSync(join(options.run,'disk.log'),line+'\n')});
+  await effects.disk({...launcher,...owned}).admit(options.target,`landing rerun of ${steps.join(" ")} after a full disk`,
+    {signal:options.signal,report:line=>effects.files.appendFileSync(join(options.run,'disk.log'),line+'\n')});
 }
 function preparationLog(options:RunOptions,attempt:number):string{
   const name=options.steps.includes('build')?'build':'doctest-preparation';
   return join(options.run,`${name}${attempt===1?'':'-'+attempt}.log`);
 }
-async function buildCompilerAdmitted(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
+async function buildCompilerAdmitted(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
+  const {existsSync,rmSync,appendFileSync,readFileSync}=effects.files;
   const compilerSelected=options.steps.includes('build'),name=compilerSelected?'build':'doctests';
   const log = preparationLog(options,attempt), time = `${log}.time`, instrumentFile = `${log}.instrument.json`;
   // The run's slots, as the gate sizes itself: the steps after it get the same.
-  const slots = machineBudget(cpus().length).slots;
+  const slots = machineBudget(effects.machineWidth()).slots;
   const command = options.build ?? [node, join(options.tree,relative(fileURLToPath(SOURCE_ROOT),fileURLToPath(BUILD_OWNER))), "--profile", PROFILE,
     ...(options.steps.includes('build')?[]:['--no-compiler'])];
   const timed = existsSync("/usr/bin/time") ? ["/usr/bin/time", "-f", "%e %U %S %M", "-o", time, ...command] : [...command];
-  const launch = gateCommand(timed[0]!, timed.slice(1), { rank: runRank(options), env: launcher });
+  const launch = effects.command(timed[0]!, timed.slice(1), { rank: runRank(options), env: launcher });
   // The gate runner's step-result protocol (run.mjs): the build owner publishes
   // a typed instrument failure (a disk refusal, a setup fault) there, and it
   // is the build's verdict whatever the exit status says. The owner classifies
@@ -522,7 +566,7 @@ async function buildCompilerAdmitted(options: RunOptions, node: string, launcher
   // memory pressure. Only the owner's own death by a signal is retried below.
   rmSync(instrumentFile,{force:true});
   const step={NTS_GATE_STEP:name,NTS_GATE_STEP_ATTEMPT:String(attempt),NTS_GATE_STEP_RESULT:instrumentFile};
-  const r = await runCandidate(options,node, { tree: options.tree, run: options.run, owned:{...owned,CARGO_BUILD_JOBS:String(slots),...step}, command: [launch.command, ...launch.args] }, launcher,false,log);
+  const r = await runCandidate(options,effects,node, { tree: options.tree, run: options.run, owned:{...owned,CARGO_BUILD_JOBS:String(slots),...step}, command: [launch.command, ...launch.args] }, launcher,false,log);
   appendFileSync(log, `${r.stdout ?? ""}${r.stderr ?? ""}`);
   let cpu: number | undefined, wall: number | undefined;
   try {
@@ -531,7 +575,7 @@ async function buildCompilerAdmitted(options: RunOptions, node: string, launcher
   } catch { /* unmeasured */ }
   const measured = { ...(cpu !== undefined ? { cpu,cpu_measure:GNU_CPU_MEASURE } : {}), ...(wall !== undefined ? { wall } : {}), log };
   let instrument:ReturnType<typeof readStepInstrument>;
-  try{instrument=readStepInstrument(instrumentFile,step.NTS_GATE_STEP,step.NTS_GATE_STEP_ATTEMPT);}
+  try{instrument=effects.instrument(instrumentFile,step.NTS_GATE_STEP,step.NTS_GATE_STEP_ATTEMPT);}
   catch(error){return {name,verdict:'INSTRUMENT',reason:`the build's instrument result was unreadable: ${String(error)}`,...measured};}
   if(instrument)return {name,verdict:instrument.verdict,reason:instrument.reason,...measured,
     instrument:{kind:instrument.kind,verdict:instrument.verdict}};
@@ -568,10 +612,11 @@ export function gateInterruption(summary: Pick<Summary, "interrupted" | "fail_fa
 
 type Summary = { identities?: { commit?: string | null; nts?: { sha256?: string | null }; nts_suite?: { sha256?: string | null } };
   interrupted?: unknown; fail_fast?: boolean; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string};diagnostics?:{state:string} };
-async function runSteps(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, dir: string, steps: readonly string[]): Promise<{ rows: StepResult[] } | { held: string }> {
+async function runSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, dir: string, steps: readonly string[]): Promise<{ rows: StepResult[] } | { held: string }> {
+  const {mkdirSync,writeFileSync,readFileSync}=effects.files;
   mkdirSync(dir, { recursive: true });
-  const launch = gateCommand("sh", [join(options.tree, "tooling/gate/all.sh")], { rank: runRank(options), env: launcher });
-  const r = await runCandidate(options,node, { tree: options.tree, run: dir, owned, command: [launch.command, ...launch.args] }, launcher,true,join(dir,'gate.log'));
+  const launch = effects.command("sh", [join(options.tree, "tooling/gate/all.sh")], { rank: runRank(options), env: launcher });
+  const r = await runCandidate(options,effects,node, { tree: options.tree, run: dir, owned, command: [launch.command, ...launch.args] }, launcher,true,join(dir,'gate.log'));
   writeFileSync(join(dir, "gate.log"), `${r.stdout ?? ""}${r.stderr ?? ""}`);
   let summary: Summary;
   try { summary = JSON.parse(readFileSync(join(dir, "summary.json"), "utf8")) as Summary; }
@@ -601,7 +646,7 @@ async function runSteps(options: RunOptions, node: string, launcher: NodeJS.Proc
  * refresh request, which the full check answers after landing and which is no
  * pending row; a landing counts the two apart.
  */
-export function recordLines(run: string): { pending: string[]; refresh: string[] } {
+export function recordLines(run: string, {readdirSync,readFileSync}: Pick<RunFiles,"readdirSync"|"readFileSync"> = runFiles): { pending: string[]; refresh: string[] } {
   const pending = new Set<string>(), refresh = new Set<string>();
   const visit = (dir: string, depth: number) => {
     let names: string[] = [];

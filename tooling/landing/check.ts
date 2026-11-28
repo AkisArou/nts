@@ -26,21 +26,25 @@ import { rankedScopeArgs } from "../gate/scopes/bound-slice.ts";
 import { gateEnvironmentError } from "../gate/environment.ts";
 import { changedPaths, isAncestor, revParse, sharedCheckout } from "./git.ts";
 import { holder } from "./lock.ts";
-import { ensureService, LANDING_HOME, Queue, submit, type Result } from "./queue.ts";
+import { ensureService, LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
 import {landingStatus,reportLandingStatus} from "./status.ts";
 import {Pool,POOL_HOME,registeredRunTrees} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
 import { describeSelection } from "./selection.ts";
 import { closeSelection, holdSelection, SELECTION_RANK } from "./selection-memory.ts";
 import type { Selected } from "./service.ts";
-import { BUDGET, drain, machineConfig } from "./service.ts";
+import { drain, landingBudget, machineConfig } from "./service.ts";
 import { landingLayout } from "./layout.ts";
-/** The landing tree's per-target tests record, which estimates a narrowed tests step. */
-const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
 import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
 import { registerCommandCloser } from '../differential/command-entry/main.ts';
 import { GateResource } from '../gate/gate-resource.ts';
 import { rerunIn } from './rerun.ts';
+
+/** The landing tree's per-target tests record, which estimates a narrowed tests step. */
+const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
+
+/** The budget the selection fits: ten minutes on this machine's slots. */
+const BUDGET = landingBudget();
 
 const say = (line: string) => console.log(`landing: ${line}`);
 const short = (sha: string) => sha.slice(0, 12);
@@ -174,7 +178,7 @@ async function main(argv: string[]): Promise<number> {
   try { root = sharedCheckout(); } catch (error) { say((error as Error).message); return 2; }
   if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,Date.now()),argv.includes("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
   if (first === "serve") return serve(root);
-  if (first === "withdraw" && second) { const done = new Queue(LANDING_HOME).withdraw(second); say(done === "unknown" ? `no queued, checked or held change is ${second}` : done === "requested" ? `${second}: cancellation requested; withdrawn only after its owned work drains, held if the drain cannot be proved` : done === "too-late" ? `${second}: too late to withdraw; publication has started` : `${second} withdrawn`); return done === "unknown" || done === "too-late" ? 1 : 0; }
+  if (first === "withdraw" && second) return withdrawChange(new Queue(LANDING_HOME), second, say);
   if (first === "retry" && second) { const entry = new Queue(LANDING_HOME).retry(second); say(`${entry.id} queued again, first; ${ensureService(root)}`); return 0; }
   if (first === "rerun" && second && option(argv, "--step")) {
     try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }

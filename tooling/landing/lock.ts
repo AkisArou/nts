@@ -22,9 +22,9 @@ export function processIdentity(pid: number): string | null {
 export type Lock = { path: string; owner: string; release: () => void };
 
 type Owner={text:string;pid:number};
-function readOwner(path:string):Owner|undefined{
+function readOwner(path:string,read:(path:string)=>Buffer=readFileSync):Owner|undefined{
   let bytes:Buffer;
-  try{bytes=readFileSync(path);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  try{bytes=read(path);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
   const text=bytes.toString('utf8').trim();
   const match=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ([1-9][0-9]*) [0-9]+$/.exec(text);
   const pid=Number(match?.[1]);
@@ -93,9 +93,9 @@ export function acquire(path: string): Lock | null {
 }
 
 /** Who holds the lock at `path`, when a live process does. */
-export function holder(path: string): number | null {
-  const held=readOwner(path);
-  return held&&processIdentity(held.pid)===held.text?held.pid:null;
+export function holder(path: string, observe: { read(path:string):Buffer; identity(pid:number):string|null } = {read:readFileSync,identity:processIdentity}): number | null {
+  const held=readOwner(path,observe.read);
+  return held&&observe.identity(held.pid)===held.text?held.pid:null;
 }
 
 export class LockWaitError extends ToolingInstrumentError {

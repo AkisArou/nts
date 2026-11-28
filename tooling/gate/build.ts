@@ -9,7 +9,19 @@ import {runTestProfile} from './test-profile.ts';
 import {runAsCommand,isCommandExit} from '../differential/command-entry/main.ts';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
 
-export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd()):Promise<number>{
+type BuildEffects = {
+  remove: (file:string)=>void;
+  admit:(target:string,what:string,env:NodeJS.ProcessEnv)=>Promise<void>;
+  cargo:typeof cargoSync;
+  runTests:typeof runTestProfile;
+};
+const liveBuildEffects: BuildEffects = {
+  remove: file => rmSync(file,{force:true}),
+  admit: (target,what,env) => new DiskCapacity({env}).admit(target,what),
+  cargo:cargoSync, runTests:runTestProfile,
+};
+
+export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),effects=liveBuildEffects):Promise<number>{
   const [flag,profile,...tail]=args,gate=tail.indexOf('--gate'),rest=gate<0?tail:tail.slice(0,gate);
   if(flag!=='--profile'||!['release','nts-dev'].includes(profile??'')||rest.some(arg=>arg!=='--no-compiler'))
     throw new ToolingInstrumentError('tooling-setup','build: expected --profile <release|nts-dev> [--no-compiler] [--gate steps...]');
@@ -24,15 +36,15 @@ export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process
   const preparation=env.NTS_BUILD_DOCTESTS==='1'?env.NTS_DOCTEST_PREPARATION:undefined;
   if(env.NTS_BUILD_DOCTESTS==='1'&&(!preparation||resolve(preparation)!==preparation))
     throw new ToolingInstrumentError('tooling-setup','build: doctests needs an absolute preparation receipt');
-  if(preparation)rmSync(preparation,{force:true});
+  if(preparation)effects.remove(preparation);
   // The build's target filesystem must be above its floor (statfs).
-  if(profile==='nts-dev'||preparation)await new DiskCapacity({env}).admit(resolve(cwd,env.CARGO_TARGET_DIR??'target'),'the '+profile+' build');
+  if(profile==='nts-dev'||preparation)await effects.admit(resolve(cwd,env.CARGO_TARGET_DIR??'target'),'the '+profile+' build',env);
   if(!rest.includes('--no-compiler')){
-    const ran=cargoSync(['build','--profile',profile!],{cwd,env,stdio:'inherit'});
+    const ran=effects.cargo(['build','--profile',profile!],{cwd,env,stdio:'inherit'});
     if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
     if(ran.status!==0)return ran.status??2;
   }
-  return preparation?await runTestProfile('doctests-build',[],env,cwd,{artifacts:preparation}):0;
+  return preparation?await effects.runTests('doctests-build',[],env,cwd,{artifacts:preparation}):0;
 }
 
 runAsCommand(import.meta.url,async()=>{

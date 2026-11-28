@@ -14,9 +14,9 @@ import {HOST_OBSERVATIONS,hostObservations,type HostObservations} from './host-o
 /** The environment owner binds a launcher's explicit resource packet before
  * another version's factory allocates. Validation and sampling stay with the
  * observation owner; descriptor and held view share one input set. */
-export function acquireHostObservations(base:NodeJS.ProcessEnv,owned:Readonly<Record<string,string>>):{readonly descriptor:string|undefined;readonly observations:HostObservations}{
+export function acquireHostObservations(base:NodeJS.ProcessEnv,owned:Readonly<Record<string,string>>,observe=hostObservations):{readonly descriptor:string|undefined;readonly observations:HostObservations}{
   const inputs={...base,...owned};
-  return {descriptor:inputs[HOST_OBSERVATIONS],observations:hostObservations(inputs)};
+  return {descriptor:inputs[HOST_OBSERVATIONS],observations:observe(inputs)};
 }
 
 export const HOST_CAPABILITIES = [
