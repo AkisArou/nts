@@ -1,7 +1,8 @@
 import {createHash} from 'node:crypto';
 import {dirname,join,resolve,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import type {OracleExecutionIO,OracleIdentity,OraclePrepared,OracleRuntimeNode} from './oracle-emit.ts';
+import {acceptOracleProgram,emitOptions,type EmitOptions,type OracleExecutionIO,type OracleIdentity,type OraclePrepared,type OracleRuntimeNode,type ProgramEmission} from './oracle-emit.ts';
+import {OracleFilesystem,type OracleFilesystemQueries} from './oracle-filesystem.ts';
 import {capturedModuleIdentity,oracleModuleHooks,OracleResolutionDomain,ORACLE_NODE_RESOLUTION_RECIPE,oracleRuntimeQueryFacts,type OracleHookInputs} from './oracle-runtime.ts';
 
 /** Supply only observed operations. Unexpected access fails at its owner. */
@@ -137,4 +138,47 @@ export function hookObservations(){
   const hook=oracleModuleHooks(io);
   const context=(parent=root+'/app/main.mjs',conditions=['node','import'])=>({parentURL:pathToFileURL(parent).href,conditions,importAttributes:{}});
   return {root,roots,io,hook,context,dir,file,packageFile,put,domains,nodes,current,currentBytes,capturedBytes,extensions,events,live:()=>live,routes,sources,assets,entries};
+}
+
+/** The producer announces the bytes it actually checked and emitted. The
+ * consumer verifies them against its own source observation. */
+export function programAcceptanceObservations(source='console.log(19);\n',declaration?:string){
+  const root='/oracle/project',output='/oracle/owner/output';
+  const entry=join(root,'src/main.ts'),project=join(root,'tsconfig.json'),types=join(root,'src/types.d.ts');
+  const files=new Map([[entry,Buffer.from(source)]]);
+  if(declaration!==undefined)files.set(types,Buffer.from(declaration));
+  const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+  const observedBytes=Object.fromEntries([...files].map(([path,bytes])=>[path,hash(bytes)]));
+  const requestSha256='1'.repeat(64);
+  const options:EmitOptions={configFilePath:project,target:13,module:7,moduleResolution:3,noEmit:true};
+  const preparedOptions={...options,...emitOptions(output,options)};
+  const proof={
+    beforeFiles:[...files.keys()],afterFiles:[...files.keys()],beforeEdges:[],afterEdges:[],
+    beforeDiagnostics:{semantic:[]},afterDiagnostics:{semantic:[]},emitDiagnostics:[] as unknown[],
+    beforeOptions:options,afterOptions:preparedOptions,
+    changedOptions:Object.keys(preparedOptions).filter(key=>JSON.stringify(Reflect.get(options,key))!==JSON.stringify(Reflect.get(preparedOptions,key))),
+  };
+  const compile:ProgramEmission={
+    version:1,requestSha256,project,options:preparedOptions,
+    inventory:[...files.keys()].map(path=>({path,declaration:path===types,external:false,defaultLibrary:false})),
+    observations:Object.entries(observedBytes).map(([path,value])=>({kind:'file',path,value})),
+    outputs:[{path:join(output,'src/main.js'),sourceFileName:entry,text:source}],
+    inputHashes:{checking:{...observedBytes},emission:{...observedBytes}},
+    placementOverlays:[],checkerImports:[],deferredImports:[],emitSkipped:false,diagnostics:'',
+    proof,
+  };
+  const reported:ProgramEmission[]=[];
+  let qualityClock=0;
+  const accept=(record=compile,status=0)=>{
+    const filesystem=new OracleFilesystem(undefined,observed<OracleFilesystemQueries>('Program filesystem',{
+      bytes:path=>requiredObservation('Program bytes',files,path),
+      physicalPath:path=>path,
+      now:()=>++qualityClock,
+    }));
+    return acceptOracleProgram({status,stdout:JSON.stringify(record),stderr:''},{
+      requestSha256:()=>requestSha256,entry,project,output,filesystem,toolchainInputs:new Map(),
+      recordResult:record=>{reported.push(record);},
+    });
+  };
+  return {root,entry,project,types,compile,accept,reported,files,proof};
 }

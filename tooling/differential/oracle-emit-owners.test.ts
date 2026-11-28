@@ -23,7 +23,9 @@ import {REPOSITORY,verifyToolchain} from "./oracle-services.ts";
 import {removeOracleSnapshot} from "./oracle-snapshot.ts";
 import {OUTCOME_ORACLE_PRELOADS,outcomeSourceAssets} from "../conformance/outcomes-project.ts";
 import {type HostObservation} from './oracle-filesystem.ts';
-import {type EmittedFile,toolchain,oracleExecution,prepareOracle,workspace,execute,prepare,changedSnapshot,boundedCompiler} from './oracle-emit-fixture.ts';
+import {toolchain,oracleExecution,prepareOracle,workspace,execute,prepare,changedSnapshot,boundedCompiler} from './oracle-emit-fixture.ts';
+
+import {programAcceptanceObservations} from './oracle-test-observations.ts';
 
 test('an unsealed image refuses before publishing a consumer directory or starting a producer',t=>{
   const root=workspace(t,{'src/main.ts':'console.log(19);'}),directory=join(root,'unprepared');
@@ -241,17 +243,13 @@ test('gate and standalone seals share owner emissions until their own run ends',
   });
 });
 
-test('a new actual emit diagnostic prevents publication after checking succeeds',async t=>{
-  const root=workspace(t,{'src/main.ts':'console.log(19);\n'}),worker=new OracleWorker(join(root,'worker'),toolchain);
-  try{
-    await assert.rejects(worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'emitted')}],async(...args)=>{
-      const run=await boundedCompiler(...args);assert.equal(run.status,0,run.stderr);
-      const record=JSON.parse(run.stdout);
-      assert.ok(Object.values(record.proof.beforeDiagnostics).every(channel=>Array.isArray(channel)&&channel.length===0));
-      record.proof.emitDiagnostics.push({code:2322,category:1,fileName:join(root,'src/main.ts'),pos:0,end:1,text:'known emit-only error'});
-      return {...run,stdout:JSON.stringify(record)+'\n'};
-    }),/actual emit diagnostics were not accepted/);
-  }finally{worker.close();}
+test('a new actual emit diagnostic prevents publication after checking succeeds',()=>{
+  const f=programAcceptanceObservations();
+  assert.equal(f.accept().diagnostics,'');
+  const record=structuredClone(f.compile);
+  assert.ok(Object.values(f.proof.beforeDiagnostics).every(channel=>Array.isArray(channel)&&channel.length===0));
+  record.proof={...f.proof,emitDiagnostics:[{code:2322,category:1,fileName:f.entry,pos:0,end:1,text:'known emit-only error'}]};
+  assert.throws(()=>f.accept(record),/actual emit diagnostics were not accepted/);
 });
 
 test('a package route cannot substitute another existing owner output',async t=>{
@@ -357,50 +355,36 @@ try{const file=loader.oracleCapturedFile(${JSON.stringify(candidate)});console.l
   });
 });
 
-test('public program output ownership is mandatory before any executable is published',async t=>{
-  const root=workspace(t,{'src/main.ts':'console.log(19);\n'}),worker=new OracleWorker(join(root,'worker'),toolchain);
-  try{
-    const request={entry:join(root,'src/main.ts'),directory:join(root,'clean')};
-    const [clean]=await worker.prepareBatch([request],boundedCompiler);assert.ok(clean);
-    const run=execute(root,oracleExecution(clean));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');
-    const stored=JSON.parse(readFileSync(clean.manifest,'utf8'));
-    const proof=JSON.parse(readFileSync(join(dirname(clean.manifest),'program/program-result.json'),'utf8')).proof;
-    assert.deepEqual(proof.beforeFiles,proof.afterFiles);assert.deepEqual(proof.beforeEdges,proof.afterEdges);assert.deepEqual(proof.beforeDiagnostics,proof.afterDiagnostics);
-    const changed=Object.keys({...proof.beforeOptions,...proof.afterOptions}).filter(key=>JSON.stringify(proof.beforeOptions[key])!==JSON.stringify(proof.afterOptions[key])).sort();
-    assert.deepEqual(changed,[...proof.changedOptions].sort());assert.ok(changed.includes('noEmit'));
-    for(const key of ['module','moduleResolution','jsx','experimentalDecorators'])assert.deepEqual(proof.beforeOptions[key],proof.afterOptions[key],key+' belongs to the project');
-    assert.equal(proof.afterOptions.target,13);
-    assert.equal(proof.afterOptions.useDefineForClassFields,true);
-    assert.ok(changed.every(key=>oracleOwner.ORACLE_EMIT_OPTIONS.some(item=>item.name===key)));
-    assert.ok(Object.keys(stored.groups[0].emitted).includes(request.entry));
-    for(const owner of [undefined,join(root,'foreign.ts')]){
-      const directory=join(root,owner?'foreign':'missing-owner');
-      await assert.rejects(worker.prepareBatch([{...request,directory}],async(...args)=>{
-        const run=await boundedCompiler(...args);assert.equal(run.status,0,run.stderr);
-        const record=JSON.parse(run.stdout),file=record.outputs.find((output:EmittedFile)=>/\.[cm]?jsx?$/.test(output.path));assert.ok(file);
-        if(owner)file.sourceFileName=owner;else delete file.sourceFileName;
-        return {...run,stdout:JSON.stringify(record)+'\n'};
-      }),/executable has no captured source owner/);
-      for(const item of readdirSync(directory))assert.equal(existsSync(join(directory,item,'manifest.json')),false,'invalid producer ownership cannot publish a manifest');
-    }
-  }finally{worker.close();}
+test('public program output ownership is mandatory before any executable is published',()=>{
+  const f=programAcceptanceObservations(),record=f.accept(),proof=f.proof;
+  assert.deepEqual(proof.beforeFiles,proof.afterFiles);assert.deepEqual(proof.beforeEdges,proof.afterEdges);
+  assert.deepEqual(proof.beforeDiagnostics,proof.afterDiagnostics);
+  const changed=Object.keys({...proof.beforeOptions,...proof.afterOptions})
+    .filter(key=>JSON.stringify(Reflect.get(proof.beforeOptions,key))!==JSON.stringify(Reflect.get(proof.afterOptions,key))).sort();
+  assert.deepEqual(changed,[...proof.changedOptions].sort());assert.ok(changed.includes('noEmit'));
+  for(const key of ['module','moduleResolution','jsx','experimentalDecorators'])
+    assert.deepEqual(Reflect.get(proof.beforeOptions,key),Reflect.get(proof.afterOptions,key),key+' belongs to the project');
+  assert.equal(record.options.target,13);assert.equal(record.options.useDefineForClassFields,true);
+  assert.ok(changed.every(key=>oracleOwner.ORACLE_EMIT_OPTIONS.some(item=>item.name===key)));
+  assert.ok(record.outputs.some(file=>file.sourceFileName===f.entry));
+  for(const owner of [undefined,join(f.root,'foreign.ts')]){
+    const mutated=structuredClone(f.compile),file=mutated.outputs[0]!;
+    if(owner)file.sourceFileName=owner;else delete file.sourceFileName;
+    assert.throws(()=>f.accept(mutated),/executable has no captured source owner/);
+  }
 });
 
-test('the complete declared input join includes nonemitted declaration files',async t=>{
-  const root=workspace(t,{'src/main.ts':"import type {Marker} from './types.js';const value:Marker={value:19};console.log(value.value);\n",'src/types.d.ts':'export interface Marker{value:number}\n'});
-  const declaration=join(root,'src/types.d.ts'),worker=new OracleWorker(join(root,'worker'),toolchain);
-  try{
-    const request={entry:join(root,'src/main.ts'),directory:join(root,'clean')};
-    const [prepared]=await worker.prepareBatch([request],boundedCompiler);assert.ok(prepared);
-    const run=execute(root,oracleExecution(prepared));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');
-    await assert.rejects(worker.prepareBatch([{...request,directory:join(root,'missing-input')}],async(...args)=>{
-      const run=await boundedCompiler(...args);assert.equal(run.status,0,run.stderr);
-      const record=JSON.parse(run.stdout);assert.ok(record.inventory.some((file:oracleOwner.EmitGroup['sourceInventory'][number])=>file.path===declaration&&file.declaration));
-      assert.ok(record.observations.some((row:HostObservation)=>row.kind==='file'&&row.path===declaration&&typeof row.value==='string'));
-      record.observations=record.observations.filter((row:HostObservation)=>row.kind!=='file'||row.path!==declaration);
-      return {...run,stdout:JSON.stringify(record)+'\n'};
-    }),/program input has no captured file answer/);
-  }finally{worker.close();}
+test('the complete declared input join includes nonemitted declaration files',()=>{
+  const f=programAcceptanceObservations(
+    "import type {Marker} from './types.js';const value:Marker={value:19};console.log(value.value);\n",
+    'export interface Marker{value:number}\n',
+  );
+  const record=f.accept();
+  assert.ok(record.inventory.some(file=>file.path===f.types&&file.declaration));
+  assert.ok(record.observations.some(row=>row.kind==='file'&&row.path===f.types&&typeof row.value==='string'));
+  assert.ok(!record.outputs.some(output=>output.sourceFileName===f.types));
+  record.observations=record.observations.filter(row=>row.kind!=='file'||row.path!==f.types);
+  assert.throws(()=>f.accept(record),/program input has no captured file answer/);
 });
 
 test('checking intent never becomes the bytes of an imported config JSON module',async t=>{
@@ -428,18 +412,16 @@ test('checking intent never becomes the bytes of an imported config JSON module'
   }
 });
 
-test('both program byte joins preserve BOM, Unicode and nonemitted type inputs',async t=>{
-  const root=workspace(t,{'src/main.ts':'\uFEFFimport type {Marker} from "./types.js";\r\nconst value:Marker={value:"é"};console.log(value.value);\r\n','src/types.d.ts':'export interface Marker{value:string}\n'});
-  const declaration=join(root,'src/types.d.ts'),worker=new OracleWorker(join(root,'worker'),toolchain);
-  try{
-    const request={entry:join(root,'src/main.ts'),directory:join(root,'clean')};
-    const [prepared]=await worker.prepareBatch([request],boundedCompiler);assert.ok(prepared);
-    const run=execute(root,oracleExecution(prepared));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'é\n');
-    for(const program of ['checking','emission'])await assert.rejects(worker.prepareBatch([{...request,directory:join(root,program+'-wrong-bytes')}],async(...args)=>{
-      const run=await boundedCompiler(...args);assert.equal(run.status,0,run.stderr);
-      const record=JSON.parse(run.stdout);assert.ok(record.inputHashes[program][declaration]);
-      record.inputHashes[program][declaration]='0'.repeat(64);
-      return {...run,stdout:JSON.stringify(record)+'\n'};
-    }),/program input bytes differ from captured original/);
-  }finally{worker.close();}
+test('both program byte joins preserve BOM, Unicode and nonemitted type inputs',()=>{
+  const source='\uFEFFimport type {Marker} from "./types.js";\r\nconst value:Marker={value:"é"};console.log(value.value);\r\n';
+  const f=programAcceptanceObservations(source,'export interface Marker{value:string}\n');
+  const control=f.accept();
+  const bytes=createHash('sha256').update(Buffer.from(source)).digest('hex');
+  assert.equal(control.inputHashes.checking[f.entry],bytes);assert.equal(control.inputHashes.emission[f.entry],bytes);
+  for(const program of ['checking','emission'] as const){
+    const record=structuredClone(f.compile);
+    assert.ok(record.inputHashes[program][f.types]);
+    record.inputHashes[program][f.types]='0'.repeat(64);
+    assert.throws(()=>f.accept(record),/program input bytes differ from captured original/);
+  }
 });

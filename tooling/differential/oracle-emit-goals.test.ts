@@ -18,6 +18,8 @@ import {OUTCOME_ORACLE_PRELOADS,outcomeSourceAssets} from "../conformance/outcom
 import {OracleFilesystem} from './oracle-filesystem.ts';
 import {type EmittedFile,toolchain,oracleExecution,prepareOracle,workspace,execute,bare,prepare,ordinaryProject,diagnostics,boundedCompiler} from './oracle-emit-fixture.ts';
 
+import {programAcceptanceObservations} from './oracle-test-observations.ts';
+
 test("a missing project exit cannot become completed diagnostic attribution in either order",async t=>{
   for(const missingFirst of [false,true]){
     const bad=workspace(t,{'src/main.ts':"const value:number='wrong'; console.log(value);\n"});
@@ -397,18 +399,11 @@ console.log('application');\n`});
   }
 });
 
-test("a zero compiler status cannot hide a diagnostic",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(7);\n"});
-  const worker=new OracleWorker(join(root,'worker'),toolchain);
-  try{
-    await assert.rejects(worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'emitted')}],async(...args)=>{
-      const run=await boundedCompiler(...args);assert.equal(run.status,0);
-      const record=JSON.parse(run.stdout);record.diagnostics='error TS9999: diagnostic status mismatch\n';
-      return {...run,stdout:JSON.stringify(record)+'\n'};
-    }),/oracle public emit was not measured: 0;.*TS9999/s);
-    for(const item of readdirSync(join(root,'emitted')))
-      assert.equal(existsSync(join(root,'emitted',item,'manifest.json')),false);
-  }finally{worker.close();}
+test("a zero compiler status cannot hide a diagnostic",()=>{
+  const f=programAcceptanceObservations('console.log(7);\n');
+  assert.equal(f.accept().diagnostics,'');
+  const record={...f.compile,diagnostics:'error TS9999: diagnostic status mismatch\n'};
+  assert.throws(()=>f.accept(record,0),/oracle public emit was not measured: 0;.*TS9999/s);
 });
 
 test("rewritten mts and cts imports retain their module goals and governed CJS holds",async t=>{
