@@ -176,7 +176,7 @@ import { compileSync, compileActive, serialRun, closeMemoryRun } from "../census
 import { OUTCOMES as FIXTURES, OUTCOME_ORACLE_PRELOADS, outcomeSourceAssets, materialise as materialiseIn, nativeOutput, outcomeFixtures, runMode } from "./outcomes-project.ts";
 import { acceptedChange } from "./outcome-transition.ts";
 import { compilerExternalStop, compilerStop, compilerStopped } from "./compile-diagnostics.ts";
-import { judge, outcomeInventory, outcomeRecord, RECORD } from "./outcomes-verdict.ts";
+import { completedOutcome, judge, outcomeInventory, outcomeRecord, RECORD } from "./outcomes-verdict.ts";
 import { provenanceOf } from "./pin.ts";
 import { acceptedLine, pendingLine } from "../records/pending.ts";
 import { beforeTerminalDiagnostic, nativeDecline, outputPrefixes } from "./output-prefix.ts";
@@ -467,7 +467,7 @@ async function measure(name) {
   }
   if (nts.category !== "completed") return { run: "build", ...nts, node: nts.category === "not-measured" ? null : await runNode(dir) };
   const node = await runNode(dir);
-  return { run: "build", category: nts.nts === node ? "agrees" : "wrong-answer", nts: nts.nts, node };
+  return completedOutcome(nts.nts,node);
 }
 
 // --- self-checks, before any fixture counts ----------------------------------

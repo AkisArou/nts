@@ -49,10 +49,22 @@ export function nodeCompileCacheRoot(env:NodeJS.ProcessEnv=process.env):string{
 }
 
 /** Storage is owned by the caller's lifetime; shell cache overrides choose neither path. */
+export function assertCacheTemporaryHandoff(launcher:NodeJS.ProcessEnv,home:string,assertTemporary=assertRunTemporary):void{
+  if(!launcher[ENVIRONMENT_CONTEXT])return;
+  try{
+    const context=JSON.parse(launcher[ENVIRONMENT_CONTEXT]) as Context;
+    if(context.report?.version!==1||!context.owned||typeof context.report.canonical!=="boolean")throw new Error("invalid canonical handoff");
+    assertTemporary(context.temporary,home);
+    if(launcher.TMPDIR!==context.temporary.path)throw new Error("canonical TMPDIR differs from its registered temporary");
+  }catch(error){throw Error(`owned Node cache temporary: ${(error as Error).message}`);}
+}
+
 export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{temporary:string}):{TMPDIR:string;NODE_COMPILE_CACHE:string} {
+  let result:{TMPDIR:string;NODE_COMPILE_CACHE:string};
+  let home:string;
   try {
     const cache=nodeCompileCacheRoot(launcher);
-    const temporary=options.temporary,home=hostEnvironment(launcher).HOME!;
+    const temporary=options.temporary;home=hostEnvironment(launcher).HOME!;
     const under=(root:string,path:string)=>{const part=relative(root,path);return part!==""&&part!==".."&&!part.startsWith("../")&&!isAbsolute(part);};
     const roots=[join(userInfo().homedir,".cache"),join(home,".cache")];
     if(typeof temporary!=="string"||!isAbsolute(temporary)||roots.some(root=>resolve(root)===resolve(temporary))||!roots.some(root=>under(root,temporary)))throw new Error(`not an absolute home-cache path: ${String(temporary)}`);
@@ -60,14 +72,10 @@ export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{tempor
     if(!stat.isDirectory()||stat.isSymbolicLink()||stat.uid!==process.getuid?.())throw new Error(`not an owned real directory: ${temporary}`);
     const actual=realpathSync(temporary);
     if(roots.some(root=>existsSync(root)&&realpathSync(root)===actual)||!roots.some(root=>existsSync(root)&&under(realpathSync(root),actual)))throw new Error(`directory escapes the home cache: ${temporary}`);
-    if(launcher[ENVIRONMENT_CONTEXT]){
-      const context=JSON.parse(launcher[ENVIRONMENT_CONTEXT]) as Context;
-      if(context.report?.version!==1||!context.owned||typeof context.report.canonical!=="boolean")throw new Error("invalid canonical handoff");
-      assertRunTemporary(context.temporary,home);
-      if(launcher.TMPDIR!==context.temporary.path)throw new Error("canonical TMPDIR differs from its registered temporary");
-    }
-    return {TMPDIR:temporary,NODE_COMPILE_CACHE:cache};
+    result={TMPDIR:temporary,NODE_COMPILE_CACHE:cache};
   }catch(error){throw new Error(`owned Node cache temporary: ${(error as Error).message}`);}
+  assertCacheTemporaryHandoff(launcher,home);
+  return result;
 }
 
 /**

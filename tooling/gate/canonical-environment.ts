@@ -265,25 +265,20 @@ export async function sealOracleRun(planned:GateEnvironment,signal?:AbortSignal,
       await startNodeResolutionSession(sessionDirectory,nodeResolutionOptions(execution,planned.env,bootstrap),planned.env,owner.pid,onSession);
     }
   }catch(error){if(isCommandExit(error))throw error;if(error instanceof CaseBudgetError)throw error;throw new ToolingInstrumentError('tooling-setup',String(error));}
+  return bindOracleSeal(planned,context,cap);
+}
+
+/** The child, the canonical report and the owned values carry the same sealed capability. */
+export function bindOracleSeal(planned:GateEnvironment,context:Context,cap:unknown):GateEnvironment{
   const next=JSON.stringify(cap);
   const report={...planned.report,host:{...planned.report.host,NTS_ORACLE_DEPENDENCIES:next}};
   const owned={...context.owned,NTS_ORACLE_DEPENDENCIES:next};
   return {...planned,report,env:{...planned.env,NTS_ORACLE_DEPENDENCIES:next,[ENVIRONMENT_CONTEXT]:JSON.stringify({...context,report,owned})}};
 }
 
-/** Standalone commands acquire the same services as the gate parent. Library
- * consumers never prepare. Ambient entries re-enter once so every import and
- * descendant sees the exact sealed environment, without rewriting process.env.
- * A no-op callback at the start of a legacy entry admits the remainder only in
- * that sealed child; the preparing parent transfers its child's exit status. */
-export async function withPreparedOracle(
-  main:(env:NodeJS.ProcessEnv)=>void|number|Promise<void|number>,
-  options:{entry:string;ambient?:boolean;admission?:JobRequest;owned?:NodeJS.ProcessEnv},
-):Promise<void|number>{
-  const entry=process.argv[1];
-  if(!entry||pathToFileURL(resolve(entry)).href!==options.entry)throw new ToolingInstrumentError('tooling-setup','oracle preparation must run at its command entry: '+options.entry);
-  const source=realpathSync(resolve(dirname(fileURLToPath(import.meta.url)),'../..'));
-  const launcher=process.env,values=strings(options.owned??{});
+type EntryCapability={source?:string;seal?:unknown;admission?:{kind:string;temporary?:RunTemporary}};
+/** Preserve the enclosing capability while deciding whether this source owns its seal. */
+export function oracleEntryInputs(launcher:NodeJS.ProcessEnv,values:Readonly<Record<string,string>>){
   const context:Context|undefined=launcher[ENVIRONMENT_CONTEXT]?JSON.parse(launcher[ENVIRONMENT_CONTEXT]):undefined;
   if(context){
     if(context.report?.version!==1||!context.owned)throw new ToolingInstrumentError('tooling-setup','invalid oracle entry environment handoff');
@@ -293,13 +288,44 @@ export async function withPreparedOracle(
   }
   const base={...launcher};assignOwnedValues(base,values);
   const raw=base.NTS_ORACLE_DEPENDENCIES;
-  let inherited:{source?:string;seal?:unknown}|undefined;
+  let inherited:EntryCapability|undefined;
   if(raw)try{inherited=JSON.parse(raw);}catch(error){if(isCommandExit(error))throw error;throw new ToolingInstrumentError('tooling-setup','invalid oracle dependency command handoff');}
+  return {base,inherited};
+}
+
+export function oracleEntryStorage(home:string,inherited:EntryCapability|undefined){
+  const enclosing=inherited?.admission?.kind==='gate'?inherited.admission.temporary:undefined;
+  return {enclosing,parent:enclosing?join(enclosing.path,'oracle-entries'):join(home,'.cache/nts/oracle-entries')};
+}
+
+export const reuseOracleEntry=(inherited:EntryCapability|undefined,source:string):boolean=>
+  Boolean(inherited?.seal&&inherited.source===source);
+
+/** Dispose only after setup has finished adding resources, even on refusal. */
+export async function closeOracleEntry(setupClosed:Promise<void>,fx:{
+  child:()=>Promise<void>|undefined;session:()=>Promise<void>;admission:()=>Promise<void>;remove:()=>void;
+}):Promise<void>{
+  await setupClosed;
+  try{try{await fx.child();}finally{await fx.session();}}
+  finally{try{await fx.admission();}finally{fx.remove();}}
+}
+
+/** Standalone commands acquire the same services as the gate parent. Library
+ * consumers never prepare. Ambient entries re-enter once so every import and
+ * descendant sees the exact sealed environment, without rewriting process.env.
+ * The preparing parent transfers its child's exit status. */
+export async function withPreparedOracle(
+  main:(env:NodeJS.ProcessEnv)=>void|number|Promise<void|number>,
+  options:{entry:string;ambient?:boolean;admission?:JobRequest;owned?:NodeJS.ProcessEnv},
+):Promise<void|number>{
+  const entry=process.argv[1];
+  if(!entry||pathToFileURL(resolve(entry)).href!==options.entry)throw new ToolingInstrumentError('tooling-setup','oracle preparation must run at its command entry: '+options.entry);
+  const source=realpathSync(resolve(dirname(fileURLToPath(import.meta.url)),'../..'));
+  const values=strings(options.owned??{}),{base,inherited}=oracleEntryInputs(process.env,values);
   if(inherited?.seal){
     assertSealedOracleRun(base);
-    if(inherited.source===source)return main(base);
-    // A foreign handoff is only an image candidate. Preparation validates
-    // this source independently before issuing its own canonical seal.
+    if(reuseOracleEntry(inherited,source))return main(base);
+    // A foreign seal supplies an image candidate; this source prepares its own.
   }
   const abort=new AbortController();
   let finishSetup!:()=>void;
@@ -314,28 +340,22 @@ export async function withPreparedOracle(
     const admission=await reserveJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{signal:abort.signal});
     let planned:GateEnvironment|undefined,session:NodeResolutionSession|undefined,sessionClosed:Promise<void>|undefined,childClosed:Promise<void>|undefined;
     let run:{path:string;dev:number;ino:number;uid:number}|undefined;
-    registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:async()=>{
-      await setupClosed;
-      try{
-        try{await childClosed;}
-        finally{if(session){await closeNodeResolutionSession(session);await sessionClosed;}}
-      }finally{
-        try{admission.release();await admission.closed;}
-        finally{
-          if(run){
-            const same=()=>{const actual=lstatSync(run!.path);if(!actual.isDirectory()||actual.isSymbolicLink()||actual.dev!==run!.dev||actual.ino!==run!.ino||actual.uid!==run!.uid)throw new ToolingInstrumentError('tooling-cleanup','oracle entry run directory changed: '+run!.path);};
-            same();if(planned)discardRunTemporary(planned.temporary,planned.env.HOME!,planned.observations);same();
-            removable(run.path);rmSync(run.path,{recursive:true});
-          }
+    registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:()=>closeOracleEntry(setupClosed,{
+      child:()=>childClosed,
+      session:async()=>{if(session){await closeNodeResolutionSession(session);await sessionClosed;}},
+      admission:async()=>{admission.release();await admission.closed;},
+      remove:()=>{
+        if(run){
+          const same=()=>{const actual=lstatSync(run!.path);if(!actual.isDirectory()||actual.isSymbolicLink()||actual.dev!==run!.dev||actual.ino!==run!.ino||actual.uid!==run!.uid)throw new ToolingInstrumentError('tooling-cleanup','oracle entry run directory changed: '+run!.path);};
+          same();if(planned)discardRunTemporary(planned.temporary,planned.env.HOME!,planned.observations);same();
+          removable(run.path);rmSync(run.path,{recursive:true});
         }
-      }
-    }});
+      },
+    })});
     unbindWaiting();
     const home=base.HOME||userInfo().homedir;
-    const capability=raw?JSON.parse(raw):undefined;
-    const enclosing=capability?.admission?.kind==='gate'?capability.admission.temporary:undefined;
+    const {enclosing,parent}=oracleEntryStorage(home,inherited);
     if(enclosing)assertRunTemporary(enclosing,home);
-    const parent=enclosing?join(enclosing.path,'oracle-entries'):join(home,'.cache/nts/oracle-entries');
     mkdirSync(parent,{recursive:true});
     const path=mkdtempSync(join(parent,'entry-')),identity=lstatSync(path);
     run={path,dev:identity.dev,ino:identity.ino,uid:identity.uid};

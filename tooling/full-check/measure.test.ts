@@ -299,7 +299,7 @@ function observedGate(t:TestContext){
     if(request.command.includes("--input-type=module")){
       const ranks=request.command[3]?.includes("PRIORITIES")??false;
       launches.push({kind:ranks?"ranks":"slice-name",commit:at,node,request});
-      const receipt=ranks?request.command.at(-1)!:request.command.at(-2)!;
+      const receipt=request.command.at(-1)!;
       mkdirSync(dirname(receipt),{recursive:true});
       writeFileSync(receipt,ranks?JSON.stringify(variants.get(at)?.ranks??["full-check","culprit-search"]):newToolingSlice(false,{},"full-check"));
       return result(0);
