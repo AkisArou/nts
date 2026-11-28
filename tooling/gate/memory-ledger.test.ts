@@ -30,6 +30,7 @@ import {generatedJavaScript} from './generated-javascript.ts';
 import {createServer,connect} from 'node:net';
 
 import {departingCgroupPreload} from './cgroup-files-fixture.ts';
+import {gitArguments} from './git-arguments/main.ts';
 
 const GiB = 2 ** 30;
 const ADMIT = fileURLToPath(new URL("admit.ts", import.meta.url));
@@ -137,6 +138,22 @@ test("backfill is only draining growth, charges each grant once, and preserves t
   assert.deepEqual([...admissible(room, [higher, { ...lower, seq: 8 }])], [lower.id], 'arrival after the blocker is still running work');
 });
 
+type LedgerReader = { reserve: typeof reserve };
+
+// The ledger every tree before #1118 runs: main's reader at the commit before
+// arrival growths, taken from git, so the test decides against the real one.
+const OLDER_READER = "c1f247a3297e8b8fdb39db2411a5386aade9a06b";
+async function olderReader(t: TestContext): Promise<LedgerReader> {
+  const root = testScratch(t, "older-ledger-reader"), repository = fileURLToPath(new URL("../..", import.meta.url));
+  const archive = spawnSync("git", gitArguments(["archive", OLDER_READER, "tooling"]), { cwd: repository, maxBuffer: 2 ** 28 });
+  assert.equal(archive.status, 0, String(archive.stderr));
+  const unpacked = spawnSync("tar", ["-x", "-C", root], { input: archive.stdout });
+  assert.equal(unpacked.status, 0, String(unpacked.stderr));
+  const module = await import(pathToFileURL(join(root, "tooling/gate/memory-ledger.ts")).href) as LedgerReader;
+  assert.equal(typeof module.reserve, "function");
+  return module;
+}
+
 type Fixture = {
   dir: string; meminfo: string; env: NodeJS.ProcessEnv;
   /** The fixture's own scheduling history, where its jobs' peaks go. */
@@ -146,7 +163,8 @@ type Fixture = {
   /** What each admitted job uses, by what it is for; unset is nothing. */
   used: Map<string, number>;
   decisions: Decision[]; lines: string[];
-  ask(request: ReserveRequest, extra?: Partial<ReserveOptions>): Promise<Reservation>;
+  /** Asks through `reader`, this tree's ledger unless another is given. */
+  ask(request: ReserveRequest, extra?: Partial<ReserveOptions>, reader?: LedgerReader): Promise<Reservation>;
   of(what: string): Decision[];
   stopped(): string | undefined;
 };
@@ -164,8 +182,8 @@ function fixture(t: TestContext): Fixture {
   // Every request still waiting when its test ends is withdrawn.
   const ending = new AbortController();
   t.after(() => ending.abort());
-  const ask = (request: ReserveRequest, extra: Partial<ReserveOptions> = {}) => {
-    const asked = reserve(request, {
+  const ask = (request: ReserveRequest, extra: Partial<ReserveOptions> = {}, reader: LedgerReader = {reserve}) => {
+    const asked = reader.reserve(request, {
       env, everyMs: 10, signal: ending.signal, report: line => lines.push(line), observe: decision => decisions.push(decision),
       used: (entry: LedgerEntry) => used.get(entry.what) ?? 0, ...extra,
     });
@@ -613,9 +631,118 @@ test("an arrival marker is read only on a growth that does not drain", async t =
   assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"draining and arriving together");
   writeFileSync(path,JSON.stringify({...JSON.parse(text),arrives:false})+"\n");
   assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"only true marks an arrival");
+  writeFileSync(path,JSON.stringify({...JSON.parse(text),arrivalOrder:false})+"\n");
+  assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"only true marks this reader's writer");
   writeFileSync(path,text);
   job.release();await assert.rejects(arriving);
   (await blocker).release();
+});
+
+// Mixed readers (#1118): main's reader before arrival growths, from git, and
+// this one decide against one queue. A run holds 13 of 15 GiB (room 2); its
+// arrival growth and an equal-rank request each want 4. Room then becomes 5:
+// either fits, both do not. `pending` is a request that must stay waiting.
+async function mixedReaders(t: TestContext) {
+  const f = fixture(t), older = await olderReader(t);
+  f.memory(17);
+  const run = await f.ask({ bytes: 13 * GiB, what: "arrival run" });
+  const refused = (what: string) => waitFor(`${what} is refused`, () => f.of(what).some(d => !d.admitted), { stopped: f.stopped });
+  const arrive = async () => {
+    const growth = run.grow(4 * GiB, { arrives: true });growth.catch(() => {});
+    await waitFor("the arrival growth is refused", () => f.decisions.some(d => d.grows === run.id && !d.admitted), { stopped: f.stopped });
+    return growth;
+  };
+  const waits = (what: string) => readLedger(f.dir).waiting.some(e => e.what === what);
+  // A deadlock leaves both waiting for ever: bound the wait well inside the test's own.
+  const settled = (what: string, ready: () => boolean) => waitFor(what, ready, { stopped: f.stopped, timeoutMs: 20_000 });
+  return { f, older, run, refused, arrive, waits, settled };
+}
+
+test("an arrival growth and an older reader's request it would deadlock with are ordered as the older reader orders them", async t => {
+  const { f, older, run, refused, arrive, waits, settled } = await mixedReaders(t);
+  const request = f.ask({ bytes: 4 * GiB, what: "older tree" }, {}, older);
+  await refused("older tree");
+  const growth = await arrive();
+  const written = readLedger(f.dir).waiting.find(e => e.grows === run.id)!;
+  assert.deepEqual([written.arrives, written.arrivalOrder, readLedger(f.dir).waiting.find(e => e.what === "older tree")?.arrivalOrder], [true, true, undefined]);
+  f.memory(20);
+  await settled("the growth is admitted", () => run.bytes === 17 * GiB);
+  await growth;
+  await waitFor("the older reader decides again", () => f.of("older tree").filter(d => !d.admitted).length >= 3, { stopped: f.stopped });
+  assert.ok(waits("older tree"), "the older reader also puts the growth first, so its request waits behind it");
+  run.release();
+  (await request).release();
+});
+
+test("an arrival growth stays behind an equal-rank request of this reader that came first", async t => {
+  const { f, run, refused, arrive, waits, settled } = await mixedReaders(t);
+  const request = f.ask({ bytes: 4 * GiB, what: "newer tree" });
+  await refused("newer tree");
+  const growth = await arrive();
+  f.memory(20);
+  const held = await request;
+  await settled("the growth decides again", () => f.decisions.filter(d => d.grows === run.id && !d.admitted).length >= 3);
+  assert.equal(run.bytes, 13 * GiB);assert.ok(readLedger(f.dir).waiting.some(e => e.grows === run.id));
+  assert.ok(!waits("newer tree"));
+  held.release();await growth;assert.equal(run.bytes, 17 * GiB);
+  run.release();
+});
+
+test("an older reader's request between an arrival growth's two places keeps one order with this reader's entries behind it", async t => {
+  const { f, older, run, refused, arrive, settled } = await mixedReaders(t);
+  const first = f.ask({ bytes: 4 * GiB, what: "older tree" }, {}, older);
+  await refused("older tree");
+  const second = f.ask({ bytes: 4 * GiB, what: "newer tree" });
+  await refused("newer tree");
+  const growth = await arrive();
+  // While all three wait: growth, older request, newer request in both
+  // readers. An order taken pair by pair would put the newer request before
+  // the growth and the growth before the older request: a cycle.
+  const count = (what: string) => f.of(what).length;
+  const [olderSeen, newerSeen] = [count("older tree"), count("newer tree")];
+  await waitFor("both requests decide beside the waiting growth", () => count("older tree") > olderSeen + 1 && count("newer tree") > newerSeen + 1, { stopped: f.stopped });
+  const after = (what: string) => f.of(what).at(-1)!;
+  assert.deepEqual([after("older tree").ahead, after("newer tree").ahead], [1, 2]);
+  f.memory(20);
+  await settled("the growth is admitted", () => run.bytes === 17 * GiB);
+  await growth;
+  await waitFor("both requests decide behind it", () => f.of("older tree").length >= 4 && f.of("newer tree").length >= 4, { stopped: f.stopped });
+  assert.deepEqual([after("older tree").admitted, after("older tree").ahead, after("newer tree").admitted, after("newer tree").ahead], [false, 0, false, 1],
+    "growth, older request, newer request: the same order in both readers");
+  run.release();
+  const held = await first;held.release();
+  (await second).release();
+});
+
+test("an older reader's growth below the run's place goes first in both readers", async t => {
+  const f = fixture(t), older = await olderReader(t);
+  f.memory(17);
+  const earlier = await f.ask({ bytes: 2 * GiB, what: "older job" }, {}, older);
+  const run = await f.ask({ bytes: 11 * GiB, what: "arrival run" });
+  const olderGrowth = earlier.grow(4 * GiB);olderGrowth.catch(() => {});
+  await waitFor("the older growth is refused", () => f.decisions.some(d => d.grows === earlier.id && !d.admitted), { stopped: f.stopped });
+  const growth = run.grow(4 * GiB, { arrives: true });growth.catch(() => {});
+  await waitFor("the arrival growth is refused", () => f.decisions.some(d => d.grows === run.id && !d.admitted), { stopped: f.stopped });
+  f.memory(20);
+  await olderGrowth;
+  await waitFor("the arrival growth decides again", () => f.decisions.filter(d => d.grows === run.id && !d.admitted).length >= 3, { stopped: f.stopped });
+  assert.deepEqual([earlier.bytes, run.bytes], [6 * GiB, 11 * GiB]);
+  earlier.release();await growth;assert.equal(run.bytes, 15 * GiB);
+  run.release();
+});
+
+test("an older reader's request after an arrival growth waits behind it in both readers", async t => {
+  const { f, older, run, refused, arrive, waits, settled } = await mixedReaders(t);
+  const growth = await arrive();
+  const request = f.ask({ bytes: 4 * GiB, what: "older tree" }, {}, older);
+  await refused("older tree");
+  f.memory(20);
+  await settled("the growth is admitted", () => run.bytes === 17 * GiB);
+  await growth;
+  await waitFor("the older reader decides again", () => f.of("older tree").filter(d => !d.admitted).length >= 3, { stopped: f.stopped });
+  assert.ok(waits("older tree"));
+  run.release();
+  (await request).release();
 });
 
 test("a smaller phase returns capacity to a waiting neighbour, and the next larger phase queues for it", async t => {

@@ -448,10 +448,15 @@ export type LedgerEntry = {
    * Growth only, never draining: asks for work its owner has not started, so
    * it waits at its own arrival within the owner's priority rather than at
    * the owner's admitted place. An older reader ignores it and orders the
-   * growth at that admitted place, earlier in its queue: its own decision is
-   * only more cautious, and room still comes from admitted entries alone.
+   * growth at that admitted place; see `reservationOrder` for how the two
+   * readers agree.
    */
   arrives?: boolean;
+  /**
+   * Written by a reader that orders arrival growths at their arrival (#1118):
+   * every entry this reader writes. An entry without it is an older reader's.
+   */
+  arrivalOrder?: true;
   /** Admitted only: grant bytes still protected for that cohort; shrink returns them first. */
   drained?: number;
   /** The steps or jobs this reservation sized without a measurement of their own in their history. */
@@ -485,8 +490,9 @@ const LEDGER_REMEDY="this tree's ledger reader predates the protocol that wrote 
  * fails closed by name rather than deciding wrongly. Version 4 (#924)
  * carries the culprit-search rank, which a version-3 reader cannot order;
  * version 3 carries protected drained bytes; version 2 everything else. An
- * arrival growth (`arrives`) needs no version: an older reader that ignores
- * it decides only more cautiously.
+ * arrival growth (`arrives`) needs no version: where an older reader would
+ * order it differently, this reader orders it as that one does
+ * (`reservationOrder`).
  */
 const wireVersion = (entry: Pick<LedgerEntry, "priority" | "drained">): 2 | 3 | 4 =>
   entry.priority === "culprit-search" ? 4 : (entry.drained ?? 0) > 0 ? 3 : 2;
@@ -517,6 +523,7 @@ function parseEntry(text: string, file: string): LedgerEntry {
       || (entry.grows !== null && (typeof entry.grows !== "string" || !ID.test(entry.grows)))
       || (entry.draining !== undefined && (typeof entry.draining !== 'boolean' || entry.grows === null))
       || (entry.arrives !== undefined && (entry.arrives !== true || entry.grows === null || entry.draining === true))
+      || (entry.arrivalOrder !== undefined && entry.arrivalOrder !== true)
       || (entry.drained !== undefined && (entry.grows !== null || !Number.isSafeInteger(entry.drained) || entry.drained <= 0 || entry.drained > entry.bytes))
       || !keyList(entry.unmeasured) || !keyList(entry.over)
       || (entry.liveUse !== undefined && typeof entry.liveUse !== "boolean")
@@ -552,7 +559,7 @@ function writeEntry(dir: string, state: State, entry: LedgerEntry): void {
   // The protected promise, and the culprit-search rank, change admission
   // meaning. Old readers must fail closed while either exists, and may read
   // the compatible state once it is gone.
-  const wire={...entry,version:wireVersion(entry)};
+  const wire={...entry,version:wireVersion(entry),arrivalOrder:true};
   writeFileSync(temporary, `${JSON.stringify(wire)}\n`, { mode: 0o600 });
   renameSync(temporary, entryPath(dir, state, entry.id));
 }
@@ -810,17 +817,51 @@ function amount(bytes: number, what: string, verb: string): void {
 
 const reservationEnv = (id: string, dir: string, priority: Priority): Record<string, string> => ({ [RESERVATION_ENV]: id, [PRIORITY_ENV]: priority, ...(dir === LEDGER_DIR ? {} : { [LEDGER_ENV]: dir }) });
 
-/** The one scheduling owner of admitted work: its oldest live reserving ancestor.
+/**
+ * The one scheduling owner of admitted work: its oldest live reserving ancestor.
  * Growth belongs to the admitted job; a new independent request owns its ticket.
- * An arrival growth takes its owner's priority and keeps its own arrival. */
-function reservationOrder(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>): {priority: Priority; order: number} {
+ *
+ * An arrival growth takes its owner's priority and keeps its own arrival,
+ * unless an older reader's equal-rank request (an entry without
+ * `arrivalOrder`) waits between its owner's place and its arrival. An older
+ * reader ignores `arrives` and orders every growth at its owner's place: with
+ * room for either but not both, each reader would put the other's request
+ * first and neither would be admitted. There the growth takes its owner's
+ * place, as the older reader orders it.
+ *
+ * Why the readers then agree. The growth's order is a function of the shared
+ * ledger, so every reader of this version computes the same one, and each
+ * entry has one order: the sort stays consistent. An older reader's request
+ * is never inside the interval this reader moves the growth across: one
+ * inside it is what keeps the growth at its owner's place. So in both readers
+ * the growth stands on the same side of every older reader's request. What
+ * differs is only where the growth stands among this version's entries,
+ * which only this version decides. An older reader decides only its own
+ * request, and an ordinary request is admitted exactly when everything before
+ * it fits beside it, whatever their order among themselves. A draining growth
+ * can backfill behind a blocked head, so there that order also counts: an
+ * older reader may admit its draining growth where this version would first
+ * admit one of its own entries. That changes who goes first, never how much
+ * is admitted, since each decision counts only the admitted entries. Once no
+ * older reader's request waits, none of this applies.
+ */
+function reservationOrder(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>, waiting: readonly LedgerEntry[] = []): {priority: Priority; order: number} {
   let owner = entry.grows === null ? entry : admitted.get(entry.grows) ?? entry;
   const seen = new Set<string>();
   for (;;) {
     if (seen.has(owner.id)) throw new Error(`memory: reservation ancestry contains a cycle at ${owner.id}`);
     seen.add(owner.id);
     const parent = owner.drawsOn === undefined ? undefined : admitted.get(owner.drawsOn);
-    if (parent === undefined) return {priority: owner.priority, order: entry.arrives === true ? entry.seq : owner.seq};
+    if (parent === undefined) {
+      if (entry.arrives !== true) return {priority: owner.priority, order: owner.seq};
+      const place = owner.seq, priority = owner.priority;
+      const older = waiting.some(other => {
+        if (other.id === entry.id || other.arrivalOrder === true) return false;
+        const at = reservationOrder(other, admitted);
+        return at.priority === priority && place < at.order && at.order < entry.seq;
+      });
+      return {priority, order: older ? place : entry.seq};
+    }
     owner = parent;
   }
 }
@@ -880,7 +921,7 @@ export type LedgerWait = { kind: "memory" | "priority"; id: string; what: string
 export function ledgerWait(dir: string, group: string, priority: Priority, env: NodeJS.ProcessEnv = process.env): LedgerWait | null {
   const admitted = liveReservations(dir);
   const waiting = readEntries(dir, "waiting").filter(entry => alive(entry.waiter) && alive(entry.owner))
-    .map(entry => ({ entry, order: reservationOrder(entry, admitted) }))
+    .map((entry, _, all) => ({ entry, order: reservationOrder(entry, admitted, all) }))
     .sort((a, b) => queueOrder({ priority: a.order.priority, seq: a.entry.seq, order: a.order.order }, { priority: b.order.priority, seq: b.entry.seq, order: b.order.order }));
   const inGroup = (entry: LedgerEntry) => (entry.measure.cgroup !== null && within(entry.measure.cgroup.path, group))
     || [entry.waiter.pid, entry.owner.pid].some(pid => { const own = cgroupOf(pid); return own !== null && within(own, group); });
@@ -1152,7 +1193,7 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
   const roomBytes = availableBytes - pendingBytes - SYSTEM_FLOOR_BYTES;
   // What the queue could be given were every admitted job to end.
   const freeBytes = availableBytes + usedBytes - SYSTEM_FLOOR_BYTES;
-  const everyone = [...waiting, self].map(entry => ({...entry, ...reservationOrder(entry, admitted)})).sort(queueOrder);
+  const everyone = [...waiting, self].map(entry => ({...entry, ...reservationOrder(entry, admitted, waiting)})).sort(queueOrder);
   // What each request draws on the unused part of the reservation it draws
   // on, in the queue's order: it asks the queue only for the rest.
   const left = new Map<string, number>(), draws = new Map<string, number>();
@@ -1217,7 +1258,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   if (self.grows !== null && grown === undefined) refuse(`memory: ${self.what}'s reservation has ended, so its ${requestFor(self)} is dropped`);
   if (registered && !listed) report(`memory: ${self.what}'s ${requestFor(self)} left the ledger while it waited; it asks again, at the back of the queue`);
   if (!listed) self.seq = 1 + Math.max(0, ...waiting.map(entry => entry.seq), ...[...admitted.values()].map(entry => entry.seq));
-  const policy = reservationOrder(self, admitted);
+  const policy = reservationOrder(self, admitted, waiting);
   self.priority = policy.priority;
 
   const { availableBytes } = context.host.memory();
