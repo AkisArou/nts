@@ -515,24 +515,7 @@ impl FuncBuilder<'_> {
                 }
                 continue;
             }
-            if self.kind_of(member) != Some(syntax::PROPERTY_DECLARATION)
-                || !self
-                    .node(member)
-                    .modifiers
-                    .contains(nts_semantic_schema::DeclarationModifiers::STATIC)
-            {
-                continue;
-            }
-            let Some([_, Some(name), _, _, _]) = self.child_slots::<5>(member) else {
-                continue;
-            };
-            let Some(symbol) = self.node(name).symbol else {
-                continue;
-            };
-            let Some(initializer) = self.module.deferred.get(&symbol.0).copied() else {
-                continue;
-            };
-            let Some(global) = self.module.variables.get(&symbol.0).copied() else {
+            let Some((global, initializer)) = self.deferred_static_field(member) else {
                 continue;
             };
             let want = self.module.types[global as usize].clone();
@@ -541,6 +524,23 @@ impl FuncBuilder<'_> {
             self.write_place(member, &Place::Global(global), value)?;
         }
         Ok(())
+    }
+
+    /// The field write and initializer that belong to class evaluation.
+    pub(super) fn deferred_static_field(&self, member: NodeId) -> Option<(u32, NodeId)> {
+        if self.kind_of(member) != Some(syntax::PROPERTY_DECLARATION)
+            || !super::is_static_member(self.snapshot, member)
+        {
+            return None;
+        }
+        let [_, Some(name), _, _, _] = self.child_slots::<5>(member)? else {
+            return None;
+        };
+        let symbol = self.node(name).symbol?.0;
+        Some((
+            *self.module.variables.get(&symbol)?,
+            *self.module.deferred.get(&symbol)?,
+        ))
     }
 
     /// `const [a, b] = pair` at module scope: destructure, then store.

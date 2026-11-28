@@ -62,6 +62,39 @@ fn has(prepared: &hir::Prepared, name: &str) -> bool {
 }
 
 #[test]
+fn a_cut_static_block_keeps_its_class_members() {
+    let prepared = prepared_program("a-cut-static-block-keeps-its-class");
+    for name in [
+        "module#init",
+        "Subject#constructor",
+        "Subject#value",
+        "Control#constructor",
+        "Control#value",
+        "probe",
+        "control",
+    ] {
+        assert!(has(&prepared, name), "`{name}` survives");
+    }
+    let cuts: Vec<_> = prepared
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "NTS1005")
+        .collect();
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert!(
+        cuts[0]
+            .message
+            .contains("The cut includes calls to `present`")
+    );
+    assert!(prepared.program.uncompiled.iter().any(|entry| {
+        entry.name == "readCount"
+            && entry
+                .reason
+                .contains("which a module statement evaluation skips")
+    }));
+}
+
+#[test]
 fn a_catch_raising_check_refuses_its_source_statement_or_body() {
     let prepared = prepared_program("a-raising-check-in-a-catch-keeps-its-source-owner");
     for name in ["module#init", "probe", "live", "probeLazy"] {

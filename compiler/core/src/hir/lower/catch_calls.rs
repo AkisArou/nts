@@ -176,12 +176,12 @@ pub(in crate::hir) fn refuse_uncarried(lowered: &mut Lowered) -> bool {
     if refused.is_empty() && cuts.is_empty() {
         return false;
     }
-    let spans = cut_module_statements(lowered, cuts);
+    let regions = cut_module_statements(lowered, cuts);
     let is_cut_declaration = |func: &Func| {
         !super::evaluates_module_scope(&func.name)
-            && spans
+            && regions
                 .iter()
-                .any(|span| contains(*span, func.origin.location))
+                .any(|region| contains(*region, func.origin.location))
     };
     let mut fallback = BTreeMap::new();
     let mut removed = FxHashSet::default();
@@ -289,9 +289,9 @@ fn cut_module_statements(
     reports
         .into_iter()
         .rev()
-        .map(|(cut, diagnostic, calls)| {
+        .flat_map(|(cut, diagnostic, calls)| {
             cut.report(lowered, diagnostic, &calls);
-            cut.location
+            cut.evaluated_regions
         })
         .collect()
 }

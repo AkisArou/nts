@@ -815,7 +815,8 @@ fn drop_the_unlowerable(
 /// A source statement and the module bindings that depend on its evaluation.
 #[derive(Debug, Clone)]
 pub(super) struct StatementCut {
-    pub(super) location: nts_diagnostics::Location,
+    location: nts_diagnostics::Location,
+    pub(super) evaluated_regions: Vec<nts_diagnostics::Location>,
     names: Vec<String>,
     assigned: Vec<u32>,
     raising_sites: Vec<nts_diagnostics::Location>,
@@ -965,12 +966,31 @@ impl FuncBuilder<'_> {
         raising_sites: Vec<nts_diagnostics::Location>,
     ) -> StatementCut {
         let deferred = !raising_sites.is_empty();
+        let mut assigned = Vec::new();
+        // A module-level class's constructor and methods are lowered on
+        // their own. Only its static blocks and field initializers create
+        // values as part of this statement's evaluation.
+        let roots = if deferred && self.kind_of(statement) == Some(syntax::CLASS_DECLARATION) {
+            self.children(statement)
+                .into_iter()
+                .filter_map(|member| {
+                    if self.kind_of(member) == Some(syntax::CLASS_STATIC_BLOCK) {
+                        return Some(member);
+                    }
+                    let (global, initializer) = self.deferred_static_field(member)?;
+                    assigned.push(global);
+                    Some(initializer)
+                })
+                .collect()
+        } else {
+            vec![statement]
+        };
         // A pending check has lowered the whole statement, including any
         // declarations hoisted out of its nested blocks. An immediate error
         // uses the written destinations and the top-level declaration names,
         // even when the compiler could not allocate storage for them.
-        let mut declarations = if deferred {
-            vec![statement]
+        let mut declarations: Vec<_> = if deferred {
+            roots.iter().rev().copied().collect()
         } else {
             self.children(statement)
                 .into_iter()
@@ -996,7 +1016,9 @@ impl FuncBuilder<'_> {
             }
         }
         let mut writes = Vec::new();
-        self.assigned_symbols(statement, &mut writes);
+        for &root in &roots {
+            self.assigned_symbols(root, &mut writes);
+        }
         let mut names = Vec::new();
         for name in bindings {
             if deferred {
@@ -1018,13 +1040,15 @@ impl FuncBuilder<'_> {
             }
         }
         let mut seen = rustc_hash::FxHashSet::default();
-        let assigned: Vec<u32> = writes
-            .iter()
-            .filter_map(|symbol| self.module.variables.get(symbol).copied())
-            .filter(|global| seen.insert(*global))
-            .collect();
+        assigned.extend(
+            writes
+                .iter()
+                .filter_map(|symbol| self.module.variables.get(symbol).copied()),
+        );
+        assigned.retain(|global| seen.insert(*global));
         StatementCut {
             location: self.location(statement),
+            evaluated_regions: roots.into_iter().map(|root| self.location(root)).collect(),
             names,
             assigned,
             raising_sites,
