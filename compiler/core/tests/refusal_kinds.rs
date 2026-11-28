@@ -1,6 +1,5 @@
 //! Ambient explanation entries are distinct from bodies actually refused.
-#[path = "../../test-support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use camino::Utf8Path;
 use nts_core::hir::{self, Uncompiled, UncompiledKind};
