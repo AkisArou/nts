@@ -10,7 +10,7 @@ import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy
 import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
-import { MEASUREMENT_HOLD, readMeasurementProgress, type RunBounds } from "./measure-command.ts";
+import { MEASUREMENT_HOLD, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {nodeToolchain} from "../gate/toolchain.ts";
@@ -24,7 +24,15 @@ import { LANDING_HOME } from "../landing/queue.ts";
 import { treeOf } from "../landing/git.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
-import type { Priority } from "../gate/ranks.ts";
+import { RANK_SLICES, type Priority } from "../gate/ranks.ts";
+
+/**
+ * The ledger a measured candidate's own code reserves in, an owned value
+ * (which no candidate's canonical environment counts as an experiment): one
+ * a test supplies, else the run folder's own (measure-command.ts's
+ * `runLedger`), which no other job writes.
+ */
+export const candidateLedger = (owned: Readonly<Record<string, string>> | undefined, run: string) => owned?.NTS_MEMORY_LEDGER ?? runLedger(run);
 
 /**
  * A step's result as the full check reads it: a skip the policy accepts is a
@@ -227,9 +235,9 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       NTS_GATE_LOCK_FD: '8', CARGO_TARGET_DIR: layout.target,
       NTS_BIN: join(layout.target, 'release/nts'), NTS_SUITE_BIN: join(layout.target, 'release/nts-suite'),
       // Setup reserves nothing, and runs at the rank every candidate knows;
-      // the measured run reserves its memory in the machine's ledger at its
-      // own rank (`ranked` below): it waits its turn there, and yields to
-      // higher ranks' work, so nothing here waits for the host's.
+      // the measured run waits its turn in the machine's memory line at its
+      // own rank, admitted by this code before it starts (measure-command.ts),
+      // and reserves in a ledger of its own (`ranked` below).
       NTS_MEMORY_PRIORITY: FULL_CHECK_RANK,
     };
     let out: number | undefined;
@@ -255,24 +263,6 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         }, launcher, { output: out, treeLock: lock.fd });
       }
       if (bounds === undefined) return prepared;
-      // A historical runner validates its own slice grammar. Ask that version
-      // to construct the boundary, using its canonical environment and Node.
-      const namingModule = join(layout.tree, "tooling/gate/tooling-slice.ts");
-      let slice: string;
-      if (existsSync(namingModule)) {
-        const namingRun = join(run, "slice-name"), receipt = join(run, "tooling-slice");
-        const namingHost = { ...launcher };
-        delete namingHost.NTS_TOOLING_SLICE;
-        const named = candidateCommand(selected.node, {
-          tree: layout.tree, run: namingRun, owned: { ...owned, NTS_GATE_RUN_DIR: namingRun },
-          standalone: true, discardTemporary: true,
-          command: [selected.node, "--input-type=module", "-e",
-            'import {writeFileSync} from "node:fs";const {newToolingSlice}=await import(process.argv[1]);writeFileSync(process.argv[3],newToolingSlice(false,JSON.parse(process.argv[2])));',
-            pathToFileURL(namingModule).href, JSON.stringify({ NTS_TOOLING_SLICE: launcher.NTS_TOOLING_SLICE }), receipt],
-        }, namingHost, { output: out, treeLock: lock.fd });
-        if (named.status !== 0 || named.error || named.signal) return named;
-        slice = toolingSlice({ NTS_TOOLING_SLICE: readFileSync(receipt, "utf8") })!;
-      } else slice = newToolingSlice(false, launcher);
       // A runner older than its step lifecycle publishes none to bound.
       if (!existsSync(join(layout.tree, "tooling/gate/run-lifecycle.ts"))) bounds = { ...bounds, lifecycle_s: null };
       // A candidate's own ledger reads the rank: one that predates the rank
@@ -299,7 +289,31 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
           placed = FULL_CHECK_RANK;
         }
       }
-      const ranked = { ...owned, NTS_MEMORY_PRIORITY: placed };
+      // A historical runner validates its own slice grammar. Ask that version
+      // to construct the boundary, using its canonical environment and Node,
+      // inside the slice of the rank the run is placed at (ranks.ts's
+      // RANK_SLICES, named so every slice grammar since #633 accepts them).
+      const parentSlice = launcher.NTS_TOOLING_SLICE ?? RANK_SLICES[placed];
+      const namingModule = join(layout.tree, "tooling/gate/tooling-slice.ts");
+      let slice: string;
+      if (existsSync(namingModule)) {
+        const namingRun = join(run, "slice-name"), receipt = join(run, "tooling-slice");
+        const namingHost = { ...launcher };
+        delete namingHost.NTS_TOOLING_SLICE;
+        const named = candidateCommand(selected.node, {
+          tree: layout.tree, run: namingRun, owned: { ...owned, NTS_GATE_RUN_DIR: namingRun },
+          standalone: true, discardTemporary: true,
+          command: [selected.node, "--input-type=module", "-e",
+            'import {writeFileSync} from "node:fs";const {newToolingSlice}=await import(process.argv[1]);writeFileSync(process.argv[3],newToolingSlice(false,JSON.parse(process.argv[2])));',
+            pathToFileURL(namingModule).href, JSON.stringify({ NTS_TOOLING_SLICE: parentSlice }), receipt],
+        }, namingHost, { output: out, treeLock: lock.fd });
+        if (named.status !== 0 || named.error || named.signal) return named;
+        slice = toolingSlice({ NTS_TOOLING_SLICE: readFileSync(receipt, "utf8") })!;
+      } else slice = newToolingSlice(false, { NTS_TOOLING_SLICE: parentSlice }, placed);
+      // Its own ledger in its run folder (a test's owned one stands): no stale
+      // file of a machine ledger holds it, and the controller has admitted it
+      // (measure-command.ts).
+      const ranked = { ...owned, NTS_MEMORY_PRIORITY: placed, NTS_MEMORY_LEDGER: candidateLedger(options.owned, run) };
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);

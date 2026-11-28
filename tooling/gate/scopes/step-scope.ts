@@ -65,6 +65,34 @@ export function memoryEvents(group: string): MemoryEvents {
   return events;
 }
 
+/**
+ * Why the kernel killed processes of a step, from its memory events (over its
+ * whole subtree) and the memory.max of each cgroup above it: `own` at the
+ * step's own runaway bound; `inside` at a limit within it (a case's cap);
+ * `ancestor` when no limit within it ran out but one above it could have;
+ * `machine` when no cgroup limit could have, so the machine itself ran out
+ * of memory. Null when nothing was killed. Only `machine` is pressure the
+ * step did not make: it runs again (run.mjs), never a verdict.
+ */
+export type KillCause = "own" | "inside" | "ancestor" | "machine";
+export function killCause(events: Pick<MemoryEvents, "oom" | "oom_kill" | "own_oom">, ancestorMax: readonly string[]): KillCause | null {
+  if (!(events.oom_kill > 0)) return null;
+  if (events.own_oom > 0) return "own";
+  if (events.oom > 0) return "inside";
+  return ancestorMax.some(max => max.trim() !== "max") ? "ancestor" : "machine";
+}
+
+/** The memory.max of each cgroup above `group`, nearest first, below the root (which has none), through `host`; "unread" where it cannot be read. */
+export function ancestorMemoryMax(host: Pick<HostObservations, "cgroupText">, group: string): string[] {
+  const parts = group.split("/").filter(Boolean), limits: string[] = [];
+  for (let at = parts.length - 1; at >= 1; at--) {
+    try { limits.push(host.cgroupText(`/${parts.slice(0, at).join("/")}`, "memory.max")); }
+    // Unread, it may hold a limit: the kill is never taken for the machine's.
+    catch { limits.push("unread"); }
+  }
+  return limits;
+}
+
 /** The most the cgroup and everything under it has held, or null where the kernel does not say. */
 function memoryPeak(group: string): number | null {
   try {
@@ -268,7 +296,7 @@ export class GateScopes {
     if (this.temporary) mkdirSync(parent, { recursive: true });
     this.directory = env.NTS_GATE_RUN_DIR ?? mkdtempSync(join(parent, "run-"));
     mkdirSync(this.directory, { recursive: true });
-    this.slice = newToolingSlice(false, env);
+    this.slice = newToolingSlice(false, env, rank);
     this.owner = ownerFile ? claimRunOwner(ownerFile, this.slice, reapPreviousRoot) : undefined;
     const owner = requireOwnUnit();
     this.group = startBoundSlice(this.slice, owner, { rank });

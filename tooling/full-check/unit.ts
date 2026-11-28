@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, OOM_SCORE } from "../gate/ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -46,6 +46,9 @@ export const BENCH_UNIT = `${UNIT}-bench`;
  * 4-5 excluded; the first to go when the machine runs out of memory; and no
  * core dumps of the gate's deliberate crashes stored.
  */
+/** The slice the full check's own units run in: its rank's (ranks.ts's RANK_SLICES). */
+export const UNIT_SLICE = `Slice=${RANK_SLICES["full-check"]}`;
+
 export function lowPriority(cpus = "0-3 6-31"): string[] {
   return ["Nice=19", `CPUWeight=${CPU_WEIGHT["full-check"]}`, "IOWeight=20", `CPUAffinity=${cpus}`, `OOMScoreAdjust=${OOM_SCORE["full-check"]}`, "LimitCORE=0"];
 }
@@ -81,6 +84,7 @@ export function unitText(options: UnitOptions): string {
     `ExecStart=${exec.map(argument).join(" ")}`,
     "Restart=always",
     "RestartSec=60",
+    UNIT_SLICE,
     ...lowPriority(),
     "KillMode=control-group",
     "TimeoutStopSec=120",
@@ -110,6 +114,7 @@ export function countServiceText(options: Pick<UnitOptions, "node" | "layout" | 
     `WorkingDirectory=${layout.controller.replaceAll("%", "%%")}`,
     `ExecStart=${exec.map(argument).join(" ")}`,
     "TimeoutStartSec=30min",
+    UNIT_SLICE,
     ...lowPriority(),
     ...environment(options.env),
     "",

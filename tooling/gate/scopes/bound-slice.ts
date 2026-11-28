@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { checkedUnitName, childSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
 import { ToolingInstrumentError } from "../step-result.ts";
-import { CPU_WEIGHT, RANK_SLICE, type Priority } from "../ranks.ts";
+import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "../ranks.ts";
 
 /**
  * The user-manager unit this process runs in, from its cgroup: the last
@@ -73,10 +73,14 @@ const checked=(command:string,args:string[]):string=>{
   return result.stdout.trim();
 };
 
-/** Whether systemd places `slice` directly under `nts.slice`, where every
- * rank's runs compete: its name has one component after `nts-`. */
+/** Whether `slice` is a run's root, competing beside the other runs of its
+ * rank: a slice directly in a rank's slice (ranks.ts's RANK_SLICES), or one
+ * an older launcher put directly under `nts.slice`. A rank's own slice is not
+ * a run's root: rank-slices.ts sets its properties. */
 export function rankRoot(slice:string):boolean{
-  return /^nts-[^-]+\.slice$/.test(slice);
+  if(Object.values(RANK_SLICES).includes(slice))return false;
+  const rank=rankOfSlice(slice);
+  return rank===undefined?/^nts-[^-]+\.slice$/.test(slice):new RegExp(`^${RANK_SLICES[rank].slice(0,-6)}-[^-]+\\.slice$`).test(slice);
 }
 
 /**
@@ -99,6 +103,8 @@ export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;
   if(!boundTo)throw new ToolingInstrumentError('tooling-setup','tooling slice requires a bound owner');
   checkedUnitName(slice);checkedUnitName(boundTo);
   if(rankRoot(slice)&&policy.rank===undefined)throw new ToolingInstrumentError('tooling-setup',`root slice ${slice} names no rank: a run under nts.slice competes at its rank's CPU weight (ranks.ts)`);
+  const placed=rankOfSlice(slice);
+  if(rankRoot(slice)&&placed!==undefined&&placed!==policy.rank)throw new ToolingInstrumentError('tooling-setup',`root slice ${slice} lies in the ${placed} rank's slice, but its launcher names the ${policy.rank} rank (ranks.ts)`);
   let created=false;
   const memory=policy.max!==undefined?['MemoryMax','t',String(policy.max),'MemorySwapMax','t','0']:[];
   const cpu=policy.rank===undefined?[]:rankProperties(slice,policy.rank);

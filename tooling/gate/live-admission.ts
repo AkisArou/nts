@@ -1,0 +1,378 @@
+// Live memory admission: whether a job may start now, from what the machine
+// holds now, and in what order waiting jobs start. It replaces the memory
+// ledger's reservations (memory-ledger.ts) for the trial of #1144; the ledger
+// still decides beside it, and its decision is only recorded (`counterfactual`
+// records below), so the trial can say what it would have held.
+//
+// **A job starts when it is first in line and the machine has room**
+// (`decideStart`):
+//
+//   room = MemAvailable - landing headroom        (none for a landing itself)
+//   start when room >= START_FLOOR_BYTES and memory PSI full avg10 < PRESSURE_FULL_MAX
+//
+// The floor is the same for every job: nothing here knows or forecasts a
+// job's size. The kernel enforces what admission cannot: the landing's slice
+// is protected (MemoryLow) and the lower ranks' slices are reclaimed first
+// (MemoryHigh), set by rank-slices.ts; the OOM scores (ranks.ts) order kills.
+//
+// **The landing headroom** is what a landing is expected to take that it does
+// not hold yet: the p90 of its runs' measured cgroup peaks (`run-peak`
+// records, written by the gate runner at a landing run's end), less what the
+// landing's slice holds now while it holds any process, or the whole p90 while
+// a landing only waits. With fewer than LANDING_MIN_SAMPLES peaks it is the
+// largest so far, and zero before the first.
+//
+// **The line.** One file per waiting job under `<ledger>/waiters/`, naming its
+// rank, its arrival and its process (pid, boot, start time). Waiters are
+// ordered by rank (ranks.ts), then by arrival. A reader drops a waiter whose
+// process has gone. A waiter starts only at the head of the line: with one
+// floor for every job, a head that cannot start means nobody behind it could.
+// Nothing is held once a job starts: there are no sizes, sums or promises.
+//
+// **The trial log** is `<ledger>/live/<UTC day>.jsonl`, one JSON line per
+// event: each `start` (its wait, the room and pressure it saw, the landing
+// slice's protection and events, the rank slices' memory stall counters), a
+// `settled` sample sixty seconds after a start, each ledger `counterfactual`,
+// and each `run-peak`. It is evidence for the trial's report and the
+// landing headroom; a failed write is said once and changes no decision.
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { HostObservationError, type HostObservations } from "./host-observations.ts";
+import { PRIORITIES, RANK_SLICE, RANK_SLICES, type Priority } from "./ranks.ts";
+
+/** Room every job needs to start: the 2 GiB the system keeps, and 2 GiB to begin in. */
+export const START_FLOOR_BYTES = 4 * 2 ** 30;
+/**
+ * Memory PSI `full` avg10 (percent) at or above which nothing starts. Across
+ * 43,756 samples of 30 landing runs since 2026-11-27, its p99 was 0.74 and its
+ * largest 5.73: only a machine thrashing reaches it.
+ */
+export const PRESSURE_FULL_MAX = 5;
+/** The landing peaks the headroom's p90 is taken over, and how many it needs before it is a p90. */
+export const LANDING_PEAK_SAMPLES = 20;
+export const LANDING_MIN_SAMPLES = 5;
+export const ADMISSION_POLL_MS = 1000;
+/** How long after a start its `settled` sample is taken. */
+export const SETTLE_MS = 60_000;
+const WAIT_REPORT_MS = 300_000;
+export const WAITERS_DIR = "waiters";
+export const TRIAL_LOG_DIR = "live";
+export const TRIAL_LOG_VERSION = 1;
+
+/** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
+export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
+
+/** What a decision reads of the machine. */
+export type AdmissionObservation = {
+  availableBytes: number;
+  /** Memory PSI `full` avg10 of the whole machine, in percent. */
+  memoryFullAvg10: number;
+  /** What the landing's slice holds while it holds any process; null while it holds none. */
+  landingChargeBytes: number | null;
+  landingP90Bytes: number;
+  /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
+  landingUnread?: string;
+};
+
+export type StartDecision = {
+  start: boolean;
+  /** Why it waits; null when it starts. */
+  reason: string | null;
+  roomBytes: number; headroomBytes: number;
+  /** Live waiters ahead of it, and the first of them. */
+  ahead: number; head: Waiter | null;
+};
+
+const rankIndex = (rank: Priority) => PRIORITIES.indexOf(rank);
+
+/** The line's order: rank, then arrival, then process and id, so every reader agrees. */
+export function waiterOrder(a: Waiter, b: Waiter): number {
+  return rankIndex(a.rank) - rankIndex(b.rank) || a.arrived - b.arrived || a.pid - b.pid || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** What a running or waiting landing is still expected to take: its p90 less what its slice holds. */
+export function landingHeadroom(observation: AdmissionObservation, waiters: readonly Waiter[]): number {
+  if (observation.landingChargeBytes !== null) return Math.max(0, observation.landingP90Bytes - observation.landingChargeBytes);
+  return waiters.some(waiter => waiter.rank === "landing") ? observation.landingP90Bytes : 0;
+}
+
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+
+/**
+ * Whether `self` starts now, among the live `waiters` (which may include
+ * `self`), on `observation`. A pure function of its arguments.
+ */
+export function decideStart(self: Waiter, waiters: readonly Waiter[], observation: AdmissionObservation): StartDecision {
+  const line = waiters.filter(waiter => waiter.id !== self.id).sort(waiterOrder);
+  const before = line.filter(waiter => waiterOrder(waiter, self) < 0);
+  const headroomBytes = self.rank === "landing" ? 0 : landingHeadroom(observation, line);
+  const roomBytes = observation.availableBytes - headroomBytes;
+  const head = before[0] ?? null;
+  const common = { roomBytes, headroomBytes, ahead: before.length, head };
+  if (head !== null) return { start: false, reason: `${before.length} ahead of it, first ${head.what} (${head.rank})`, ...common };
+  if (roomBytes < START_FLOOR_BYTES) {
+    return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}) is below the ${gib(START_FLOOR_BYTES)} start floor`, ...common };
+  }
+  if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
+    return { start: false, reason: `memory pressure (full avg10 ${observation.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%`, ...common };
+  }
+  return { start: true, reason: null, ...common };
+}
+
+/** p90 of the newest LANDING_PEAK_SAMPLES landing peaks, nearest rank; the largest below LANDING_MIN_SAMPLES; zero with none. */
+export function landingP90(peaks: readonly number[]): number {
+  const recent = peaks.slice(-LANDING_PEAK_SAMPLES);
+  if (recent.length === 0) return 0;
+  const sorted = [...recent].sort((a, b) => a - b);
+  if (sorted.length < LANDING_MIN_SAMPLES) return sorted.at(-1)!;
+  return sorted[Math.ceil(0.9 * sorted.length) - 1]!;
+}
+
+// ---------------------------------------------------------------------------
+// The line's files.
+// ---------------------------------------------------------------------------
+
+/** A waiter's process, by the boot it runs in, its pid and its start time (memory-ledger.ts's ProcessIdentity). */
+export type WaiterProcess = Pick<Waiter, "pid" | "boot" | "start">;
+
+const waiterFile = (waiter: Waiter) => `${rankIndex(waiter.rank)}-${String(waiter.arrived).padStart(15, "0")}-${waiter.pid}-${waiter.id}.json`;
+
+function validWaiter(value: unknown): value is Waiter {
+  const w = value as Waiter;
+  return typeof w === "object" && w !== null && typeof w.id === "string" && (PRIORITIES as readonly string[]).includes(w.rank)
+    && Number.isSafeInteger(w.arrived) && Number.isSafeInteger(w.pid) && w.pid > 0 && typeof w.boot === "string" && typeof w.start === "string" && typeof w.what === "string";
+}
+
+/** Joins the line in `dir` (a ledger directory); returns the file to leave it by. */
+export function enterLine(dir: string, waiter: Waiter): string {
+  const line = join(dir, WAITERS_DIR), name = waiterFile(waiter), path = join(line, name), temporary = join(line, `.tmp-${name}`);
+  mkdirSync(line, { recursive: true });
+  writeFileSync(temporary, JSON.stringify(waiter) + "\n");
+  renameSync(temporary, path);
+  return path;
+}
+
+export function leaveLine(path: string): void {
+  rmSync(path, { force: true });
+}
+
+/**
+ * The live waiters in `dir`'s line. A waiter whose process has gone is
+ * dropped, its file removed; an unreadable file is skipped (a writer renames
+ * a whole file into place, so only a foreign file is unreadable).
+ */
+export function readLine(dir: string, alive: (waiter: WaiterProcess) => boolean): Waiter[] {
+  const line = join(dir, WAITERS_DIR);
+  let names: string[];
+  try { names = readdirSync(line); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  const waiters: Waiter[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.startsWith(".tmp-")) continue;
+    let value: unknown;
+    try { value = JSON.parse(readFileSync(join(line, name), "utf8")); }
+    catch { continue; }
+    if (!validWaiter(value)) continue;
+    if (alive(value)) waiters.push(value);
+    else rmSync(join(line, name), { force: true });
+  }
+  return waiters.sort(waiterOrder);
+}
+
+// ---------------------------------------------------------------------------
+// The trial log.
+// ---------------------------------------------------------------------------
+
+export type TrialRecord = { version: typeof TRIAL_LOG_VERSION; kind: "start" | "settled" | "counterfactual" | "run-peak"; at: string } & Record<string, unknown>;
+
+const unwritable = new Set<string>();
+
+/** Appends one record to `dir`'s trial log; never throws. */
+export function appendTrial(dir: string, record: Omit<TrialRecord, "version" | "at"> & { at?: string }, report: (line: string) => void = console.error): void {
+  const log = join(dir, TRIAL_LOG_DIR);
+  try {
+    const at = record.at ?? new Date().toISOString();
+    mkdirSync(log, { recursive: true });
+    appendFileSync(join(log, `${at.slice(0, 10)}.jsonl`), JSON.stringify({ version: TRIAL_LOG_VERSION, ...record, at }) + "\n");
+  } catch (error) {
+    if (unwritable.has(dir)) return;
+    unwritable.add(dir);
+    report(`memory: cannot write the admission trial's log in ${log}; admission is unchanged: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The landing runs' peaks the trial log holds, oldest first, from its newest two day files. */
+export function landingPeaks(dir: string): number[] {
+  const log = join(dir, TRIAL_LOG_DIR);
+  let days: string[];
+  try { days = readdirSync(log).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort().slice(-2); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  const peaks: number[] = [];
+  for (const day of days) for (const line of readFileSync(join(log, day), "utf8").split("\n")) {
+    if (!line.includes('"run-peak"')) continue;
+    try {
+      const record = JSON.parse(line) as TrialRecord;
+      if (record.kind === "run-peak" && record.rank === "landing" && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) peaks.push(record.peak_bytes as number);
+    } catch { /* a torn line from a crashed writer */ }
+  }
+  return peaks;
+}
+
+/** Records a run's root-slice peak at its end; a landing run's sizes the landing headroom. */
+export function recordRunPeak(dir: string, rank: Priority, what: string, peakBytes: number, report?: (line: string) => void): void {
+  appendTrial(dir, { kind: "run-peak", rank, what, peak_bytes: peakBytes }, report);
+}
+
+// ---------------------------------------------------------------------------
+// The machine as admission reads it.
+// ---------------------------------------------------------------------------
+
+const MANAGER = /^(\/user\.slice\/user-\d+\.slice\/user@\d+\.service)(?:\/|$)/;
+
+/** The cgroup of `nts.slice`, under the user manager this process runs beneath. */
+export function rankParentGroup(host: Pick<HostObservations, "ownCgroup">): string {
+  const own = host.ownCgroup(), manager = MANAGER.exec(own)?.[1];
+  const uid = process.getuid?.() ?? 1000;
+  return `${manager ?? `/user.slice/user-${uid}.slice/user@${uid}.service`}/${RANK_SLICE}`;
+}
+
+/** The cgroup of a rank's slice. */
+export const rankGroup = (host: Pick<HostObservations, "ownCgroup">, rank: Priority) => `${rankParentGroup(host)}/${RANK_SLICES[rank]}`;
+
+/** What a decision reads, through `host`; the landing peaks from `dir`'s trial log. */
+export function liveObservation(host: HostObservations, dir: string): AdmissionObservation {
+  const { availableBytes } = host.memory();
+  const memoryFullAvg10 = host.machinePressure().resources.memory.full.avg10;
+  const landing = rankGroup(host, "landing");
+  let landingChargeBytes: number | null = null, landingUnread: string | undefined;
+  // No `nts.slice` or landing slice yet is no landing. The machine's memory
+  // and pressure above decide, and fail by name when they cannot be read.
+  try {
+    if (host.cgroupChildren(rankParentGroup(host)).includes(landing)) {
+      const population = host.cgroupPopulation(landing);
+      if (population.pids.length + population.unnamed > 0) landingChargeBytes = host.cgroupCharge(landing);
+    }
+  } catch (error) {
+    if (!(error instanceof HostObservationError)) throw error;
+    landingUnread = error.message;
+  }
+  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingP90(landingPeaks(dir)), ...(landingUnread ? { landingUnread } : {}) };
+}
+
+/**
+ * What a start record keeps beyond its decision, for the trial's report: the
+ * landing slice's protection as the kernel holds it (`memory.low`) and its
+ * low/high events; each rank slice's memory stall (memory.pressure `some`
+ * total) and high events. Read only for the record: a reading that fails is
+ * recorded as null. The machine's OOM kills are the kernel journal's.
+ */
+export function trialSample(host: HostObservations): Record<string, unknown> {
+  const quiet = <T>(read: () => T): T | null => { try { return read(); } catch { return null; } };
+  const events = (group: string) => quiet(() => Object.fromEntries(host.cgroupText(group, "memory.events").trim().split("\n").map(line => {
+    const [name, value] = line.split(" "); return [name, Number(value)];
+  })));
+  const ranks = Object.fromEntries(PRIORITIES.map(rank => {
+    const group = rankGroup(host, rank);
+    return [rank, {
+      memory_low: quiet(() => host.cgroupText(group, "memory.low").trim()),
+      memory_high: quiet(() => host.cgroupText(group, "memory.high").trim()),
+      events: events(group),
+      stall_some_usec: quiet(() => host.cgroupPressure(group).resources.memory.some.totalUsec),
+      stall_full_usec: quiet(() => host.cgroupPressure(group).resources.memory.full.totalUsec),
+    }];
+  }));
+  return { ranks, nts_memory_low: quiet(() => host.cgroupText(rankParentGroup(host), "memory.low").trim()) };
+}
+
+// ---------------------------------------------------------------------------
+// Waiting in line.
+// ---------------------------------------------------------------------------
+
+export type LiveAdmissionOptions = {
+  rank: Priority; what: string;
+  /** The ledger directory whose line it waits in and whose trial log it writes. */
+  dir: string;
+  host: HostObservations;
+  /** What the ledger would have reserved for it, for the trial's size classes. */
+  askedBytes?: number;
+  key?: string;
+  signal?: AbortSignal;
+  report?: (line: string) => void;
+  everyMs?: number;
+  /** The decision's observation; production reads the machine through `host`. */
+  observe?: () => AdmissionObservation;
+  /** This process, as its waiter names it, and whether a waiter's process still runs (memory-ledger.ts's processIdentity). */
+  self: WaiterProcess;
+  alive: (waiter: WaiterProcess) => boolean;
+  /** Before deciding: sets the rank slices' kernel properties (rank-slices.ts). Absent, nothing is set. */
+  prepare?: (observation: AdmissionObservation) => void;
+  /** The trial sample a start records; production reads the machine (`trialSample`). Absent, none is kept. */
+  sample?: () => Record<string, unknown>;
+};
+
+export type LiveStart = { id: string; waitedMs: number; decision: StartDecision; observation: AdmissionObservation };
+
+/**
+ * Waits in `dir`'s line at `rank` until `decideStart` lets this process
+ * start; leaves the line on start, abort or failure. Records the start.
+ */
+export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStart> {
+  const { rank, what, dir, host } = options;
+  const report = options.report ?? console.error;
+  const { pid, boot, start } = options.self;
+  const waiter: Waiter = { id: randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
+  const observe = options.observe ?? (() => liveObservation(host, dir));
+  const every = options.everyMs ?? ADMISSION_POLL_MS;
+  const from = host.now();
+  let file: string | undefined, reportedAt: number | undefined, prepared = false;
+  try {
+    file = enterLine(dir, waiter);
+    for (;;) {
+      options.signal?.throwIfAborted();
+      let observation: AdmissionObservation;
+      try { observation = observe(); }
+      catch (error) {
+        if (!(error instanceof HostObservationError)) throw error;
+        // A missing observation is named; the job waits for it rather than starting blind.
+        if (reportedAt === undefined) { reportedAt = host.now(); report(`memory: ${what} waits: admission cannot read the machine: ${error.message}`); }
+        await pause(every, undefined, { signal: options.signal });
+        continue;
+      }
+      if (!prepared && options.prepare) { options.prepare(observation); prepared = true; }
+      const decision = decideStart(waiter, readLine(dir, options.alive), observation);
+      if (decision.start) {
+        leaveLine(file); file = undefined;
+        const waitedMs = host.now() - from;
+        if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
+        appendTrial(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
+          asked_bytes: options.askedBytes ?? null, waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
+          available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
+          landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}), ...(options.sample ? { sample: options.sample() } : {}) }, report);
+        if (options.sample) settle(dir, waiter.id, host, report);
+        return { id: waiter.id, waitedMs, decision, observation };
+      }
+      const now = host.now();
+      if (reportedAt === undefined || now - reportedAt >= WAIT_REPORT_MS) {
+        report(`memory: ${what} ${reportedAt === undefined ? "waits" : `still waits after ${Math.round((now - from) / 1000)} s`} (${rank}): ${decision.reason}`);
+        reportedAt = now;
+      }
+      await pause(every, undefined, { signal: options.signal });
+    }
+  } catch (error) {
+    // Withdrawn: the caller's own reason, not the timer's.
+    throw options.signal?.aborted ? options.signal.reason : error;
+  } finally {
+    if (file !== undefined) leaveLine(file);
+  }
+}
+
+/** The machine a minute after a start, if this process still runs then: the trial's measure of starts in a burst. */
+function settle(dir: string, id: string, host: HostObservations, report: (line: string) => void): void {
+  setTimeout(() => {
+    try {
+      appendTrial(dir, { kind: "settled", id, available_bytes: host.memory().availableBytes, memory_full_avg10: host.machinePressure().resources.memory.full.avg10 }, report);
+    } catch { /* the sample is evidence only */ }
+  }, SETTLE_MS).unref();
+}

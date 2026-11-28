@@ -2204,6 +2204,35 @@ the tooling strict checker owns the source's type checking.
   is printed by name in place of the census, and the wait goes on. A gate
   run's measure is its steps' slice and its runner's process tree outside it
   (`OwnerSpec.tree`), so the runner is no longer outside the ledger.
+- **Live admission decides; the machine's ledger only records** (the trial
+  of #1144). Where this bullet and the ledger's above disagree, this one
+  holds while the trial runs.
+  - The machine's ledger (`~/.cache/nts-gate/admission-trial`) admits every
+    request at once. It writes what it would have decided to its trial log
+    (`live/<UTC day>.jsonl`, `counterfactual` records).
+  - A job of its own, and each ordinary growth (a gate step's start), first
+    waits in the live line (`tooling/gate/live-admission.ts`). The line is one
+    file per waiter, ordered by rank and then arrival; a dead waiter's file is
+    dropped. The head starts when MemAvailable, less the headroom of a running
+    or waiting landing, is at least the start floor, and memory PSI `full`
+    avg10 is under its threshold. That headroom is the p90 of landing runs'
+    measured peaks less what the landing's slice holds.
+  - Nothing is held once a job starts: there are no sizes, sums or promises.
+    A job inside another's reservation, a takeover and a draining growth start
+    at once.
+  - Each rank's work runs in its own slice under `nts.slice` (ranks.ts's
+    `RANK_SLICES`). `tooling/gate/rank-slices.ts` gives each slice its rank's
+    CPU weight. It gives the landing's slice and `nts.slice` MemoryLow at the
+    landing p90, and each lower rank MemoryHigh at MemTotal less that p90 and
+    the floor. The system units above carry the owner's MemoryLow.
+  - A step the kernel killed with no cgroup limit reached is a
+    `memory-pressure` instrument result (`killCause`), run again like any
+    other.
+  - The full check's controller admits each measured run in the line at its
+    rank before the run's slice exists (`measure-command.ts`). The run's own
+    code reserves in a ledger in its run folder, so a commit from before the
+    trial is admitted by today's code. Code from before the trial still queues
+    in `~/.cache/nts-gate/admission`.
 - **CPUs 4 and 5 stay reserved for measurement;** heavy work runs at low
   priority; a process is stopped by its systemd unit, never by a PID found
   in `ps`.

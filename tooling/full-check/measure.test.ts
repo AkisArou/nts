@@ -14,11 +14,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {spawn} from "node:child_process";
-import { censusFailureIdentity, fullCheckBound, pinnedGate, readSummary, RUN_BOUND_FLOOR_S, verdictOf } from "./measure.ts";
-import { MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
+import { candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readSummary, RUN_BOUND_FLOOR_S, verdictOf } from "./measure.ts";
+import { MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, readMeasurementProgress, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { enterLine, readLine } from "../gate/live-admission.ts";
+import { gateEnvironment } from "../gate/canonical-environment.ts";
+import { once } from "node:events";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { readState } from "./state.ts";
-import { OOM_SCORE, processIdentity, readLedger, reserve, type Priority } from "../gate/memory-ledger.ts";
+import { alive, OOM_SCORE, processIdentity, readLedger, reserve, type Priority } from "../gate/memory-ledger.ts";
+import { CPU_WEIGHT, RANK_SLICES } from "../gate/ranks.ts";
 import { inheritedCpus, gateCpus } from "../gate/affinity.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
 import { spawnTest,waitFor } from "../gate/test-wait.ts";
@@ -89,7 +93,7 @@ function measured(t:{after(fn:()=>void|Promise<void>):void},name:string,bounds:{
     ...(options.freeDiskBytes===undefined?{}:{disk:{freeBytes:options.freeDiskBytes,freeInodes:100}}),
     ...(options.availableKiB===undefined?{}:{availableKiB:options.availableKiB,resident:{kind:"live"}})});
   mkdirSync(join(memory.NTS_MEMORY_LEDGER,"waiting"),{recursive:true});
-  const slice=options.slice??newToolingSlice(true),unit=`nts-test-full-check-${name}-${randomUUID()}`;
+  const slice=options.slice??newToolingSlice(true,process.env,options.rank??"full-check"),unit=`nts-test-full-check-${name}-${randomUUID()}`;
   const args=["--user",`--unit=${unit}`,...toolingSliceArgs(process.env,"agent"),"--collect","--quiet","--pipe","--wait",
     "-p","LimitCORE=0","-p","Nice=19","-p","CPUAffinity=0-3 6-31","-p","RuntimeMaxSec=120s",
     ...(options.oomScore===undefined?[]:["-p",`OOMScoreAdjust=${options.oomScore}`]),
@@ -195,12 +199,13 @@ test("a run outranked for CPU by a weighted spinner, but progressing, is never h
   const cpu=gateCpus(inheritedCpus()).split(",").at(-1)!.split("-").at(-1)!;
   const spinner=`nts-test-full-check-spinner-${randomUUID()}`;
   t.after(()=>{spawnTest("systemctl",["--user","stop",spinner],{encoding:"utf8"});});
-  // The spinner at an agent's weight, the run at the full check's: siblings under nts.slice (ranks.ts).
-  const spun=spawnTest("systemd-run",["--user",`--unit=${spinner}`,...toolingSliceArgs({},"agent"),"--collect","--quiet",
+  // The spinner at an agent's weight, the run's root at the full check's: siblings in the full check's rank
+  // slice (ranks.ts), whose own weight against the other ranks rank-slices.ts sets and this test leaves alone.
+  const spun=spawnTest("systemd-run",["--user",`--unit=${spinner}`,`--slice=${RANK_SLICES["full-check"]}`,`--property=CPUWeight=${CPU_WEIGHT.agent}`,"--collect","--quiet",
     "-p","LimitCORE=0","-p","RuntimeMaxSec=120s","taskset","-c",cpu,"sh","-c","while :; do :; done"],{encoding:"utf8"});
   assert.equal(spun.status,0,spun.stderr);
   // Its work runs outside any step, as a release build does: the lifecycle bound holds it no more than the stall bound.
-  const m=measured(t,"outranked",{stall:2,lifecycle:2},()=>["taskset","-c",cpu,"sh","-c","i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],{slice:newToolingSlice(true,{})});
+  const m=measured(t,"outranked",{stall:2,lifecycle:2},()=>["taskset","-c",cpu,"sh","-c","i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],{slice:newToolingSlice(true,{},"full-check")});
   const result=spawnTest("systemd-run",m.args,{encoding:"utf8"});
   assert.equal(result.status,0,result.stdout+result.stderr);
   assert.equal(existsSync(join(m.run,"measurement-hold.txt")),false,"never held");
@@ -240,7 +245,8 @@ for(const slow of [false,true])test(`a run holding memory at no CPU, which a hig
   const m=measured(t,"circular",{stall:2},run=>[process.execPath,fileURLToPath(new URL("../gate/admit.ts",import.meta.url)),
     "--bytes","600M","--priority","full-check","--what","a hung holder","--",...(slow?slowed:[]),process.execPath,"-e",
     "globalThis.held=Buffer.alloc(512*2**20,1);require('fs').writeFileSync(process.argv[1],'');require('child_process').spawnSync('tail',['-f','/dev/null'])",join(run,"holding")],
-    {availableKiB:floor+GiB/1024,ownedClock:true});
+    // Room above the controller's start floor (live-admission.ts) until the run is in its slice.
+    {availableKiB:floor+3*GiB/1024,ownedClock:true});
   const ledger=m.memory.NTS_MEMORY_LEDGER,machine=join(dirname(m.runs),"machine");
   m.start();
   await waitFor("the holder to hold its memory",()=>existsSync(join(m.run,"holding")),{stopped:m.stopped});
@@ -677,4 +683,38 @@ test("the real recorded-C census filter preserves failure identities, failure st
   const missing = recordedCensus(t, green.replace("  pass-count: 1\n", ""), 0);
   assert.equal(missing.status, 1);
   assert.match(missing.stdout, /no pass-count line: the run measured nothing/);
+});
+
+test("the controller admits a measured run in the memory line at its rank before anything of it starts, behind a higher-ranked waiter",async t=>{
+  const m=measured(t,"admitted",{stall:60},run=>["sh","-c",`: > ${join(run,"started")}`],{rank:"culprit-search"});
+  const ledger=m.memory.NTS_MEMORY_LEDGER;
+  const sleeper=spawn("tail",["-f","/dev/null"],{stdio:"ignore"});
+  t.after(()=>{sleeper.kill();});
+  await once(sleeper,"spawn");
+  enterLine(ledger,{id:"landing",rank:"landing",arrived:0,...processIdentity(sleeper.pid!)!,what:"a landing"});
+  m.start();
+  await waitFor("the run to wait in the line",()=>readLine(ledger,alive).some(waiter=>waiter.rank==="culprit-search"),{stopped:m.stopped});
+  assert.equal(existsSync(join(m.run,"started")),false,"nothing of the run starts while it waits");
+  assert.equal(m.progress(),null,"its bound has not started: its slice does not exist yet");
+  sleeper.kill();
+  assert.equal(await m.status(),0,m.output());
+  assert.ok(existsSync(join(m.run,"started")),"it started once the landing ahead of it had gone");
+  assert.equal(readLine(ledger,alive).length,0,"it left the line, and the dead landing's file went");
+  assert.match(m.output(),/memory: full check run \S+ waits \(culprit-search\): 1 ahead of it, first a landing \(landing\)/);
+});
+
+test("a measured candidate reserves in its run folder's own ledger, an owned value that keeps the run canonical",t=>{
+  const run="/runs/core-probe";
+  assert.equal(candidateLedger(undefined,run),runLedger(run));
+  assert.equal(runLedger(run),"/runs/core-probe/ledger");
+  assert.equal(candidateLedger({NTS_MEMORY_LEDGER:"/test/ledger"},run),"/test/ledger","a test's owned ledger stands");
+  // As the candidate's canonical environment sees it (nts-scratch/1144/env-check: the same at verified and before 11-20).
+  const dir=newTestScratch("measure-candidate-ledger");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const launcher={PATH:process.env.PATH,HOME:process.env.HOME};
+  const owned=gateEnvironment(launcher,{run:join(dir,"owned"),standalone:true,owned:{NTS_MEMORY_LEDGER:runLedger(dir),NTS_MEMORY_PRIORITY:"culprit-search"}});
+  assert.equal(owned.report.canonical,true);
+  assert.equal(owned.env.NTS_MEMORY_LEDGER,runLedger(dir));
+  const shell=gateEnvironment({...launcher,NTS_MEMORY_LEDGER:runLedger(dir)},{run:join(dir,"launcher"),standalone:true});
+  assert.deepEqual(shell.report.experiments.map(experiment=>experiment.name),["NTS_MEMORY_LEDGER"],"the same value from a shell makes the run an experiment");
 });

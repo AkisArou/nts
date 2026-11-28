@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gateEnvironment } from "./canonical-environment.ts";
-import { CPU_WEIGHT, OOM_SCORE, PRIORITIES, RANK_SLICE, type Priority } from "./ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, PRIORITIES, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "./ranks.ts";
 import { rankedScopeArgs, rankProperties, rankRoot, startBoundSlice, underRankSlice } from "./scopes/bound-slice.ts";
 import { cpuControls } from "./scopes/cpu-limits.ts";
 import { scopeArgs } from "./affinity.ts";
@@ -30,7 +30,7 @@ import { removable } from "./run-temporary.ts";
 import { ownMemory } from "./test-memory.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
-import { stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
 import { serviceArgs } from "../landing/queue.ts";
 import { lowPriority } from "../full-check/unit.ts";
 
@@ -48,38 +48,60 @@ test("the ranks are ordered the same way for memory, the OOM killer and the CPU"
   for (const weight of weights) assert.ok(Number.isInteger(weight) && weight >= 1 && weight <= 10000, "cgroup v2 cpu.weight's range");
 });
 
-test("a unit outside any run goes among every rank's work at the rank its launcher names, and one inside a run joins the run", () => {
-  for (const rank of PRIORITIES) assert.deepEqual(toolingSliceArgs({}, rank), [`--slice=${RANK_SLICE}`, `--property=CPUWeight=${CPU_WEIGHT[rank]}`]);
-  assert.deepEqual(toolingSliceArgs({ NTS_MEMORY_PRIORITY: "full-check" }, "landing"), [`--slice=${RANK_SLICE}`, "--property=CPUWeight=1000"],
+test("a unit outside any run goes into its rank's slice at the rank its launcher names, and one inside a run joins the run", () => {
+  for (const rank of PRIORITIES) assert.deepEqual(toolingSliceArgs({}, rank), [`--slice=${RANK_SLICES[rank]}`, `--property=CPUWeight=${CPU_WEIGHT[rank]}`]);
+  assert.deepEqual(toolingSliceArgs({ NTS_MEMORY_PRIORITY: "full-check" }, "landing"), [`--slice=${RANK_SLICES.landing}`, "--property=CPUWeight=1000"],
     "the named rank decides, never a variable the process happens to carry");
   assert.deepEqual(toolingSliceArgs({ NTS_TOOLING_SLICE: "nts-r12345678.slice" }, "landing"), ["--slice=nts-r12345678.slice"], "a run's root already carries its rank");
 });
 
 test("a gate command's cpuset scope goes where its launcher places it, at the launcher's rank", () => {
   // The delegated-cpuset path: the landing's build and runner keep the landing's weight, the full check's its own.
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} }).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICE}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
-  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} }).slice(2, 4), [`--slice=${RANK_SLICE}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} }).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICES.landing}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} }).slice(2, 4), [`--slice=${RANK_SLICES["full-check"]}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: { NTS_TOOLING_SLICE: "nts-r12345678.slice" } }).slice(2, 4), ["--slice=nts-r12345678.slice", "--quiet"]);
 });
 
-test("every root slice under nts.slice carries its rank's weight, and a slice nested in a run carries none", () => {
-  assert.ok(rankRoot("nts-r12345678.slice") && rankRoot("nts-c0123456789abcdef.slice"));
+test("every run's root carries its rank's weight, and a slice nested in a run carries none", () => {
+  assert.ok(rankRoot("nts-r12345678.slice") && rankRoot("nts-c0123456789abcdef.slice"), "an older launcher's root directly under nts.slice");
+  for (const rank of PRIORITIES) {
+    const root = `${RANK_SLICES[rank].slice(0, -6)}-r12345678.slice`;
+    assert.ok(rankRoot(root), root);
+    assert.ok(!rankRoot(RANK_SLICES[rank]), "a rank's own slice is not a run's root");
+    assert.equal(rankOfSlice(root), rank);
+    assert.ok(!rankRoot(`${root.slice(0, -6)}-s23456789.slice`));
+  }
   assert.ok(!rankRoot("nts-r12345678-s23456789.slice") && !rankRoot("nts.slice"));
   for (const rank of PRIORITIES) assert.deepEqual(rankProperties("nts-r12345678.slice", rank), ["CPUWeight", "t", String(CPU_WEIGHT[rank])]);
   assert.deepEqual(rankProperties("nts-r12345678-s23456789.slice", "landing"), []);
+});
+
+test("each rank's slice is one component every slice grammar since #633 accepts, so an old commit can name its run inside it", () => {
+  // The grammar at verified and before 11-20 was this same one (nts-scratch/1144/slice-grammar.txt).
+  for (const rank of PRIORITIES) {
+    assert.equal(toolingSlice({ NTS_TOOLING_SLICE: RANK_SLICES[rank] }), RANK_SLICES[rank]);
+    const run = newToolingSlice(false, { NTS_TOOLING_SLICE: RANK_SLICES[rank] });
+    assert.match(run, new RegExp(`^${RANK_SLICES[rank].slice(0, -6)}-r[a-z0-9]{8}\\.slice$`));
+    assert.equal(rankOfSlice(run), rank);
+    assert.match(newToolingSlice(false, {}, rank), new RegExp(`^${RANK_SLICES[rank].slice(0, -6)}-r`), "a run outside any run goes into its rank's slice");
+  }
+  assert.equal(new Set(Object.values(RANK_SLICES)).size, PRIORITIES.length);
+  assert.equal(rankOfSlice("nts-r12345678.slice"), undefined);
 });
 
 test("a root slice that names no rank is refused by name before anything is created", () => {
   // Refused before busctl runs: an unranked root would silently compete at the default weight.
   assert.throws(() => startBoundSlice("nts-r12345678.slice", "nts-test-owner.scope"), /root slice nts-r12345678\.slice names no rank/);
   assert.throws(() => startBoundSlice("nts-r12345678.slice", "nts-test-owner.scope", { max: 2 ** 30 }), /names no rank/);
+  assert.throws(() => startBoundSlice(`${RANK_SLICES.landing.slice(0, -6)}-r12345678.slice`, "nts-test-owner.scope", { rank: "agent" }),
+    /lies in the landing rank's slice, but its launcher names the agent rank/, "a root in another rank's slice");
 });
 
 test("a job started outside nts.slice gets a scope of its own there, bound to the unit it was started in; one inside a run stays", () => {
   assert.equal(rankedScopeArgs("agent", {}, { cgroup: IN_A_RUN }), null);
   assert.ok(underRankSlice(IN_A_RUN) && !underRankSlice(AGENT_SHELL));
   assert.deepEqual(rankedScopeArgs("agent", {}, { cgroup: AGENT_SHELL }), ["--user", "--scope", "--quiet", "--collect",
-    `--slice=${RANK_SLICE}`, "--property=CPUWeight=100", "--property=BindsTo=tmux-spawn-1.scope", "--property=After=tmux-spawn-1.scope", "--"]);
+    `--slice=${RANK_SLICES.agent}`, "--property=CPUWeight=100", "--property=BindsTo=tmux-spawn-1.scope", "--property=After=tmux-spawn-1.scope", "--"]);
   assert.deepEqual(rankedScopeArgs("landing", { NTS_TOOLING_SLICE: "nts-r12345678.slice" }, { cgroup: IN_A_RUN, memoryMax: "1073741824" }),
     ["--user", "--scope", "--quiet", "--collect", "--slice=nts-r12345678.slice", "--property=BindsTo=nts-s34567890.scope",
       "--property=After=nts-s34567890.scope", "--property=MemoryMax=1073741824", "--property=MemorySwapMax=0", "--"], "a memory cap always takes a scope");
@@ -89,10 +111,10 @@ test("a job started outside nts.slice gets a scope of its own there, bound to th
 
 test("the landing service, an agent's unit and the full check's units ask for their rank's weight", () => {
   const args = serviceArgs("/srv/main", { PATH: "/usr/bin", HOME: "/home/u" });
-  assert.ok(args.includes(`--slice=${RANK_SLICE}`), args.join(" "));
+  assert.ok(args.includes(`--slice=${RANK_SLICES.landing}`), args.join(" "));
   assert.equal(args[args.indexOf(`CPUWeight=${CPU_WEIGHT.landing}`) - 1], "-p", args.join(" "));
   const agent = startArgs("w1", ["run"], { PATH: "/usr/bin", HOME: "/home/u" }, "/work");
-  assert.ok(agent.includes(`--slice=${RANK_SLICE}`) && agent.includes(`CPUWeight=${CPU_WEIGHT.agent}`), agent.join(" "));
+  assert.ok(agent.includes(`--slice=${RANK_SLICES.agent}`) && agent.includes(`CPUWeight=${CPU_WEIGHT.agent}`), agent.join(" "));
   assert.ok(lowPriority().includes(`CPUWeight=${CPU_WEIGHT["full-check"]}`));
 });
 

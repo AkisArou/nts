@@ -103,7 +103,8 @@ import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
 import {CaseBudgetError, ToolingInstrumentError, instrumentPolicy, readStepInstrument} from "./step-result.ts";
-import {GateScopes} from "./scopes/step-scope.ts";
+import {GateScopes, ancestorMemoryMax, killCause} from "./scopes/step-scope.ts";
+import {recordRunPeak} from "./live-admission.ts";
 import {RESERVATION_PER_PEAK, diskClaim, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
@@ -1738,7 +1739,9 @@ function start(step, slots, rider = false) {
     const phaseKilled = phases?.findLast(row => row.killed > 0);
     const memory = { peak_bytes: peak, reserved_bytes: reservedBytes, over: (peak !== null && peak > reservedBytes) || (phases?.some(row => row.over) ?? false), basis: sized.basis,
       grant_bytes: limitOf(step.name, owned), grown_bytes: owned.grown, bound_bytes: scope.workerLimit,supervisor_bound_bytes:scope.limits.max,
-      killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0, ...(phases ? {phases} : {}) };
+      killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0, ...(phases ? {phases} : {}),
+      // Why the kernel killed any of its processes (step-scope.ts's killCause).
+      kill_cause: events === null ? null : killCause(events, ancestorMemoryMax(host, scope.group)) };
     if (owned.grown > 0) memoryRecord.steps_grown++;
     if (memory.killed > 0) memoryRecord.steps_killed++;
     const extra = { exit: code, signal, wall, cpu, user, sys, cpu_measure:measurement?.cpu_measure,gnu_time:gnuTime,maxrss_kb: maxrss, slots, log, started_at: new Date(started).toISOString(), scope: drained, scope_entry: entered,
@@ -1780,6 +1783,11 @@ function start(step, slots, rider = false) {
       const result = phaseKilled ?? memory;
       const subject = phaseKilled ? `phase ${phaseKilled.name}` : 'the step';
       const reason = `memory: the kernel killed ${result.killed} process(es) of ${subject} at its runaway bound of ${gib(result.bound_bytes)} (counted for ${gib(result.grant_bytes)}); ${signal ? `killed by ${signal}` : `exit ${code}`}`;
+      finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "memory-pressure", verdict: "INSTRUMENT", reason } });
+    } else if (memory.kill_cause === "machine" && (signal || code !== 0) && !instrument) {
+      // Killed by the machine running out, under no cgroup limit: pressure
+      // other work made, never a verdict about the change. It runs again.
+      const reason = `memory: the kernel killed ${events?.oom_kill ?? 0} process(es) of the step with no cgroup limit reached: the machine ran out of memory; ${signal ? `killed by ${signal}` : `exit ${code}`}`;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "memory-pressure", verdict: "INSTRUMENT", reason } });
     } else {
       const status = signal ? `killed by ${signal}` : `exit ${code}`;
@@ -2123,6 +2131,10 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     }
     try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
     try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
+    // The run's whole peak, for the trial's log: a landing run's sizes the
+    // landing headroom (live-admission.ts). Evidence only; it never fails the run.
+    try{if(scopes&&reservation)recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,host.cgroupMemoryPeak(scopes.group),line=>process.stderr.write(`run.mjs: ${line}\n`));}
+    catch(error){if(isCommandExit(error))throw error;}
     try{scopes?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{reservation?.release();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{await reservation?.closed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}

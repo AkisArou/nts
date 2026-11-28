@@ -24,7 +24,9 @@
 //
 // It waits its turn in the ledger (./memory-ledger.ts), printing a line when
 // it starts waiting and one when it is admitted, and then *becomes* the
-// command (execve). The command keeps this process's pid and start time, and
+// command (execve). In #1144's trial the machine's ledger only records, and
+// its turn is the live line's (./live-admission.ts): rank, then arrival, and
+// room above the start floor. The command keeps this process's pid and start time, and
 // those name the reservation's owner. So the reservation lasts exactly as long
 // as the command, however the command ends: the next decision drops it once
 // the command has exited. The command receives its signals itself, which no
@@ -200,6 +202,9 @@ function describeStatus(status: LedgerStatus): string {
     `  waiting (${status.waiting.length})${status.waiting.length ? ":" : ": none"}`,
     ...status.waiting.map((entry, at) => `    ${String(at + 1).padStart(2)}. ${entry.priority.padEnd(RANK_WIDTH)} ${entry.grows === null ? "" : "grows by "}${gib(entry.bytes)}  `
       + `waited ${Math.round(entry.waited_s)} s  pid ${entry.waiter_pid}${entry.live ? "" : "  (gone)"}  ${entry.what}`),
+    `  admission: ${status.admission === "live" ? "the live line decides; the ledger only records what it would have held (#1144's trial)" : "the ledger's queue decides"}`,
+    `  live line (${status.line.length})${status.line.length ? ":" : ": none"}`,
+    ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";

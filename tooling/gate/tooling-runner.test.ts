@@ -94,8 +94,9 @@ test("full-check worker names fit twice their physical nesting depth",()=>{
     }
     if(repetition===0)assert.ok(Buffer.byteLength(parent)<128,parent);
   }
-  assert.equal(Buffer.byteLength(parent),189);
-  assert.equal(parent.split("-").length-1,24);
+  // Its root lies in its rank's slice (ranks.ts's RANK_SLICES): one component more than a root directly under nts.slice.
+  assert.equal(Buffer.byteLength(parent),199);
+  assert.equal(parent.split("-").length-1,25);
 });
 
 test("tooling naming accepts existing receipts and compact children of older launchers",()=>{
@@ -114,7 +115,7 @@ test("unit-name budget exhaustion is a named setup instrument before manager ent
   assert.throws(()=>checkedUnitName("a".repeat(250)+".scope"),exhausted);
   assert.throws(()=>checkedUnitName(String.fromCodePoint(0xe9).repeat(125)+".scope"),exhausted);
   let parent=newToolingSlice(false,{});
-  for(let level=0;level<23;level++)parent=newToolingSlice(false,{NTS_TOOLING_SLICE:parent});
+  for(let level=0;level<22;level++)parent=newToolingSlice(false,{NTS_TOOLING_SLICE:parent});
   assert.equal(Buffer.byteLength(parent),249);
   assert.throws(()=>newToolingSlice(false,{NTS_TOOLING_SLICE:parent}),exhausted);
 });

@@ -37,7 +37,16 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 // check's own, or a culprit search's for a probe. Its slice takes that rank's
 // CPU weight, its processes that rank's OOM score (`placeForOom`: a probe
 // starts inside the full check's unit, at its score), and its ledger waits
-// are read at that rank. What it measured is kept
+// are read at that rank.
+//
+// **The controller admits the run** (live-admission.ts) before its slice
+// exists: it waits in the machine's line at the run's rank, so a candidate
+// whose own code predates live admission is admitted by this code, whatever
+// its own does. The candidate's own ledger is its run folder's
+// (`runLedger`, set by measure.ts as an owned value, which no candidate's
+// canonical environment counts as an experiment): stale files of the
+// machine's ledgers can never hold it, and its own waits there are read for
+// the bound. A test's owned NTS_MEMORY_LEDGER stands for both. What it measured is kept
 // in the run folder while it runs (MEASUREMENT_PROGRESS), for
 // `service.ts --status`.
 import { spawn } from "node:child_process";
@@ -52,7 +61,9 @@ import { stopToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { LEDGER_DIR, LEDGER_ENV, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
+import { alive, LEDGER_DIR, LEDGER_ENV, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
+import { admitLive, trialSample } from "../gate/live-admission.ts";
+import { ensureRankSlices } from "../gate/rank-slices.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
 import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
@@ -66,6 +77,9 @@ const RECEIPT_MS = 5000;
 export const MEASUREMENT_SETUP_HANG_MS = 30_000;
 /** The scope's descriptor for its readiness byte, closed before the command runs. */
 const READY_FD = 9;
+
+/** The ledger a measured run's own code reserves in: one of its own, in its run folder. */
+export const runLedger = (run: string) => join(run, "ledger");
 
 /** A run's bounds: stalled seconds; seconds with no step progress, or null for
  * a runner that publishes no lifecycle; and CPU seconds, or null when no
@@ -123,7 +137,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     throw new Error("a full-check measurement needs a run, its own slice, positive bounds and a rank");
   }
   const unit = `nts-full-check-measure-${randomUUID()}`;
-  const env = process.env, host = hostObservations(env), ledger = env[LEDGER_ENV] ?? LEDGER_DIR;
+  const env = process.env, host = hostObservations(env);
+  // The line this controller admits the run in, and the ledger the run's own code reserves in.
+  const line = env[LEDGER_ENV] ?? LEDGER_DIR, ledger = env[LEDGER_ENV] ?? runLedger(run);
   const writer = processIdentity(process.pid)!;
   const hold = (reason: string) => {
     console.error(reason);
@@ -211,6 +227,12 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   let stage = "finding its own unit";
   try {
     const owner = requireOwnUnit();
+    // The run starts when the machine's line lets it, before anything of it exists.
+    stage = "waiting in the memory line";
+    const machine = line === LEDGER_DIR;
+    await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
+      ...(machine ? { prepare: observation => { try { ensureRankSlices(observation.landingP90Bytes, host.memory().totalBytes); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
+        sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;

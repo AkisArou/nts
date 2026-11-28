@@ -2,12 +2,13 @@
 import { spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { ToolingInstrumentError } from "./step-result.ts";
-import { CPU_WEIGHT, RANK_SLICE, type Priority } from "./ranks.ts";
+import { CPU_WEIGHT, RANK_SLICES, priorityOf, type Priority } from "./ranks.ts";
 
 import {RESIDENT_WORKER_COMPONENT,isResidentWorkerComponent} from '../census/worker-identity.ts';
 
-export function newToolingSlice(fixture = false, env: NodeJS.ProcessEnv = process.env): string {
-  return childSlice(toolingSlice(env), unitComponent(fixture ? "t" : "r"));
+/** A new run slice: inside the enclosing tooling run's slice, else directly in `rank`'s slice (ranks.ts's RANK_SLICES). */
+export function newToolingSlice(fixture = false, env: NodeJS.ProcessEnv = process.env, rank: Priority = priorityOf(env)): string {
+  return childSlice(toolingSlice(env) ?? RANK_SLICES[rank], unitComponent(fixture ? "t" : "r"));
 }
 
 /** A random component needs uniqueness among the units sharing its parent. */
@@ -40,14 +41,14 @@ export function toolingSlice(env: NodeJS.ProcessEnv = process.env): string | und
 
 /**
  * Where a unit that systemd-run starts for nts work goes. Inside a tooling
- * run, that run's slice, which already carries the run's rank. Otherwise
- * beside every other rank's work under `nts.slice`, with its rank's CPU
- * weight (ranks.ts), never in the user manager's default `app.slice`, where
- * it would split the machine with all of `nts.slice` whatever its rank.
+ * run, that run's slice, which already carries the run's rank. Otherwise in
+ * its rank's slice under `nts.slice` (ranks.ts's RANK_SLICES), with its rank's
+ * CPU weight, never in the user manager's default `app.slice`, where it would
+ * split the machine with all of `nts.slice` whatever its rank.
  */
 export function toolingSliceArgs(env: NodeJS.ProcessEnv, priority: Priority): string[] {
   const slice = toolingSlice(env);
-  return slice ? [`--slice=${slice}`] : [`--slice=${RANK_SLICE}`, `--property=CPUWeight=${CPU_WEIGHT[priority]}`];
+  return slice ? [`--slice=${slice}`] : [`--slice=${RANK_SLICES[priority]}`, `--property=CPUWeight=${CPU_WEIGHT[priority]}`];
 }
 
 /** Slice ancestry is encoded in names; preserve the resident run's own suffix. */

@@ -24,7 +24,7 @@ import {LANDING_HOME} from './layout.ts';
 export {LANDING_HOME} from './layout.ts';
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
-import { CPU_WEIGHT, OOM_SCORE, RANK_SLICE } from "../gate/ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder } from "./lock.ts";
 import type {DiskBuildRefusal} from '../differential/command-entry/instrument.ts';
@@ -280,12 +280,12 @@ export function serviceRunning(home = LANDING_HOME): boolean {
 /**
  * The systemd-run arguments of the service's unit. Its work is the last a
  * machine out of memory kills (OOM_SCORE), and the first a contended CPU
- * serves: among every rank's work, at the landing's CPU weight (CPU_WEIGHT),
- * its build and runner with it.
+ * serves: in the landing's own slice (RANK_SLICES), at the landing's CPU
+ * weight (CPU_WEIGHT), its build and runner with it.
  */
 export function serviceArgs(root: string, env: NodeJS.ProcessEnv = process.env): string[] {
   return ["--user", `--unit=${SERVICE_UNIT}`, "--collect", "--quiet", "-p", "LimitCORE=0", "-p", `OOMScoreAdjust=${OOM_SCORE.landing}`,
-    `--slice=${RANK_SLICE}`, "-p", `CPUWeight=${CPU_WEIGHT.landing}`,
+    `--slice=${RANK_SLICES.landing}`, "-p", `CPUWeight=${CPU_WEIGHT.landing}`,
     `--working-directory=${root}`, ...systemdEnvironment(env), process.execPath, join(root, "tooling/landing/check.ts"), "serve"];
 }
 

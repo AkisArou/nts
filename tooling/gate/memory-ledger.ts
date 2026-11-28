@@ -158,11 +158,22 @@ import { historyFile, KEY, TOOLING_ROOT, peakReservation, bindJobBasis, jobReser
 import {caseIdentity} from "./case-memory.ts";
 import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./memory-holders.ts";
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
+import {admitLive,appendTrial,readLine,trialSample,type AdmissionObservation} from "./live-admission.ts";
+import {ensureRankSlices} from "./rank-slices.ts";
 export type {HeldPart} from "./memory-holders.ts";
 
 /** Kept free beyond every reservation, for the rest of the system. */
 export const SYSTEM_FLOOR_BYTES = 2 * 2 ** 30;
-export const LEDGER_DIR = join(homedir(), ".cache/nts-gate/admission");
+/**
+ * The machine's ledger, in the admission trial of #1144: it records what it
+ * would have reserved and admits at once, while the live line
+ * (live-admission.ts) decides who starts. Its own directory, so a tree whose
+ * code predates the trial, which still waits in PRE_TRIAL_LEDGER_DIR, never
+ * reads an entry this code writes, nor this code one of its.
+ */
+export const LEDGER_DIR = join(homedir(), ".cache/nts-gate/admission-trial");
+/** The ledger older code still admits by; its history is the trial's measured baseline (ledger-history.ts). */
+export const PRE_TRIAL_LEDGER_DIR = join(homedir(), ".cache/nts-gate/admission");
 /** The reservation a child process runs inside; `Reservation.env` sets it. */
 export const RESERVATION_ENV = "NTS_MEMORY_RESERVATION";
 /** Another ledger directory, for tests; `Reservation.env` passes it on. */
@@ -267,7 +278,8 @@ export function processIdentity(pid: number): ProcessIdentity | null {
   return stat === undefined || !stat.live ? null : { boot: bootId(), pid, start: String(stat.started) };
 }
 
-const alive = (who: ProcessIdentity) => who.boot === bootId() && processIdentity(who.pid)?.start === who.start;
+/** Whether `who` still runs: its pid names the same process of this boot. */
+export const alive = (who: ProcessIdentity) => who.boot === bootId() && processIdentity(who.pid)?.start === who.start;
 
 type Table = ReadonlyMap<number, { ppid: number }>;
 
@@ -718,6 +730,14 @@ export type ReserveOptions = {
    */
   used?: (entry: LedgerEntry) => number | readonly HeldPart[];
   joint?: JointAdmission;
+  /**
+   * `live`: a request of its own and each ordinary growth wait in the live
+   * line (live-admission.ts); the ledger then admits at once and records what
+   * it would have decided. `ledger`: the ledger's own queue decides. The
+   * machine's ledger (LEDGER_DIR) is live during the trial; any other
+   * directory, a test's own, keeps the ledger's queue unless told.
+   */
+  admission?: "live" | "ledger";
 };
 
 export type Reservation = {
@@ -851,6 +871,15 @@ export type LedgerWait = { kind: "memory" | "priority"; id: string; what: string
  * group pays for that plan: it measures every admitted job.
  */
 export function ledgerWait(dir: string, group: string, priority: Priority, env: NodeJS.ProcessEnv = process.env): LedgerWait | null {
+  // A waiter of the group's in the live line waits for memory (live-admission.ts):
+  // the line starts no one behind its head, so what it waits for has its own bound.
+  const line = readLine(dir, alive);
+  const mine = line.findIndex(waiter => { const own = cgroupOf(waiter.pid); return own !== null && within(own, group); });
+  if (mine >= 0) {
+    const waiter = line[mine]!, ahead = line.slice(0, mine).find(other => { const own = cgroupOf(other.pid); return own === null || !within(own, group); });
+    return { kind: "memory", id: waiter.id, what: waiter.what, priority: waiter.rank, since: new Date(waiter.arrived).toISOString(),
+      behind: ahead ? { id: ahead.id, what: ahead.what, priority: ahead.rank } : null };
+  }
   const admitted = liveReservations(dir);
   const waiting = readEntries(dir, "waiting").filter(entry => alive(entry.waiter) && alive(entry.owner))
     .map(entry => ({ entry, order: reservationOrder(entry, admitted) }))
@@ -1010,10 +1039,38 @@ function measureFor(host:HostObservations, owner: ProcessIdentity, cgroup: strin
 
 type Context = {
   dir: string; host: HostObservations; every: number;
+  /** The live line decides; the ledger admits at once and records what it would have decided (ReserveOptions.admission). */
+  live: boolean;
+  /** The machine's own ledger: its admissions set the rank slices and sample the machine for the trial's log. */
+  machine: boolean;
   report: (line: string) => void; observe: (decision: Decision) => void;
   /** An entry's measured use as parts; `where` also names each tree process's cgroup, for the holders census. */
   measure: (entry: LedgerEntry, table: () => Table, exclude: ReadonlySet<number>, where: boolean) => HeldPart[];
 };
+
+const slicesFailed = new Set<string>();
+
+/**
+ * Waits in the live line at `priority` (live-admission.ts). On the machine's
+ * own ledger it first sets the rank slices' properties for the landing
+ * headroom it reads (rank-slices.ts; a failure is said once, and the slices
+ * keep their last values), and samples the machine for the trial's log.
+ */
+async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal?: AbortSignal): Promise<void> {
+  const { dir, host, report } = context;
+  const prepare = (observation: AdmissionObservation) => {
+    try { ensureRankSlices(observation.landingP90Bytes, host.memory().totalBytes); }
+    catch (error) {
+      if (slicesFailed.has(dir)) return;
+      slicesFailed.add(dir);
+      report(`memory: the rank slices' properties could not be set; they keep their last values: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const self = processIdentity(process.pid);
+  if (self === null) throw new Error("this process has no identity in /proc");
+  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, ...(signal ? { signal } : {}),
+    ...(context.machine ? { prepare, sample: () => trialSample(host) } : {}) });
+}
 
 /** Repeats the holders census while a request still waits, by the run's monotonic clock. */
 const HOLDERS_EVERY_MS = 300_000;
@@ -1156,7 +1213,7 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
 /** What a history record says of one decision, apart from its kind, time and wait (ledger-history-record.ts). */
 type DecisionState = Omit<LedgerHistoryRecord, "version" | "kind" | "at" | "waited_s">;
 
-function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission): { decision: Decision; registered: boolean; state: () => DecisionState } {
+function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission): { decision: Decision; registered: boolean; state: () => DecisionState; counterfactual: boolean } {
   const { dir, report } = context;
   for (const state of ["waiting", "admitted"] as const) mkdirSync(join(dir, state), { recursive: true });
   // What a writer left between its write and its rename: none writes without the lock.
@@ -1199,8 +1256,11 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   const { pendingBytes, promised, roomBytes, everyone, draws, fits, plan, memoryFits } = admissionPlan({ admitted, waiting, self, accounts, availableBytes,
     liveUse: entry => usedOf(context.measure(entry, read, NONE, false)) });
   const drawnBytes = draws.get(self.id) ?? 0;
-  const resourceBusy = memoryFits && joint !== undefined && !joint.acquire();
-  const go = memoryFits && !resourceBusy;
+  // Live, the line has already let it start: the ledger admits it, and what
+  // it would have decided instead is the trial's counterfactual.
+  const admits = memoryFits || context.live;
+  const resourceBusy = admits && joint !== undefined && !joint.acquire();
+  const go = admits && !resourceBusy;
   const backfilled = go && plan.backfilled.has(self.id);
   if (go && grown !== undefined) {
     // The growth joins its reservation: one entry, and one measure, per job.
@@ -1247,7 +1307,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   });
   return {
     decision: { id: self.id, what: self.what, admitted: go, backfilled, grows: self.grows, availableBytes, pendingBytes, roomBytes, ahead, fits, drawnBytes },
-    registered: !go && !resourceBusy, state,
+    registered: !go && !resourceBusy, state, counterfactual: context.live && !memoryFits,
   };
 }
 
@@ -1309,6 +1369,7 @@ async function wait(context: Context, self: LedgerEntry, signal: AbortSignal | u
       if (outcome === undefined) { await pause(context.every, undefined, { signal }); continue; }
       registered = outcome.registered;
       const { decision, state: decided } = outcome;
+      if (outcome.counterfactual) appendTrial(context.dir, { kind: "counterfactual", ledger: "would wait", ...decided() }, context.report);
       const record = (kind: LedgerHistoryKind) => appendLedgerHistory(context.dir, () => ({ version: LEDGER_HISTORY_VERSION, kind, at: new Date().toISOString(),
         waited_s: waitedFrom === undefined ? 0 : Math.round((context.host.now() - waitedFrom) / 1000), ...decided() }), context.report);
       if (decision.admitted) {
@@ -1372,6 +1433,9 @@ function holding(self: LedgerEntry, context: Context): Reservation {
       if (growing !== null) throw new Error(`memory: ${self.what} already waits to grow; it grows by one request at a time`);
       const never = neverFits(bytes + more, context.host.memory().totalBytes, `${self.what} asks to grow by ${gib(more)} to ${gib(bytes + more)}`);
       if (never !== null) throw new RangeError(never);
+      // Live, an ordinary growth starts new work and waits in the line; a
+      // draining one completes work already started.
+      if (context.live && !draining) await waitInLine(context, reservationOrder(self, liveReservations(dir)).priority, `${self.what} (growth)`, more, signal);
       const waiter = processIdentity(process.pid);
       if (waiter === null) throw new Error("this process has no identity in /proc");
       // A request of its own in the queue, owned as the reservation is: it
@@ -1475,10 +1539,16 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
     ...(drawsOn !== undefined ? { drawsOn } : {}),
   };
   const used = options.used;
+  const machine = dir === resolve(LEDGER_DIR);
   const context: Context = {
     dir, host, report, every: options.everyMs ?? POLL_MS, observe: options.observe ?? (() => {}),
+    live: (options.admission ?? (machine ? "live" : "ledger")) === "live", machine,
     measure: used ? entry => { const supplied = used(entry); return typeof supplied === "number" ? suppliedParts(entry, supplied) : [...supplied]; } : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where),
   };
+  // A job of its own waits in the live line. One drawing on another job's
+  // reservation runs inside that job, and one taking a reservation over
+  // continues its job: neither starts anything new.
+  if (context.live && drawsOn === undefined && request.replaces === undefined) await waitInLine(context, priority, what, bytes, options.signal);
   const { decision, waitedMs } = await wait(context, self, options.signal, () => `waits for ${gib(bytes)}`, undefined, options.joint);
   const reservation = holding(self, context);
   try { context.observe(decision); }
@@ -1788,6 +1858,13 @@ export type LedgerStatus = {
   waiting: { id: string; what: string; priority: Priority; bytes: number; grows: string | null; draining: boolean; owner_pid: number; waiter_pid: number; since: string; waited_s: number; live: boolean }[];
   /** Who holds the machine's memory, by cgroup, ledgered and not (memory-holders.ts); the missing observation by name when the census cannot be read. */
   holders: MemoryHolders | { unavailable: string };
+  /**
+   * `live`: the ledger only records, and the live line (live-admission.ts)
+   * decides; `line` is that line, in its order, each with how long it has
+   * waited. `ledger`: the queue above decides, and `line` is empty.
+   */
+  admission: "live" | "ledger";
+  line: { id: string; what: string; rank: Priority; pid: number; arrived: string; waited_s: number }[];
 };
 
 /** The ledger's state, read without the lock: each admitted job with what it uses now, the queue in order, and the room between them. */
@@ -1799,6 +1876,9 @@ export function ledgerStatus(options: { dir?: string; env?: NodeJS.ProcessEnv } 
   let table: Table | undefined;
   const read = () => table ??= processTable();
   const now = Date.now();
+  const admission = dir === resolve(LEDGER_DIR) ? "live" as const : "ledger" as const;
+  const line = readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid,
+    arrived: new Date(waiter.arrived).toISOString(), waited_s: Math.max(0, (now - waiter.arrived) / 1000) }));
   // A dead entry is dropped by the next decision, so it uses and promises nothing.
   const live = new Map(view.admitted.filter(entry => entry.live).map(entry => [entry.id, entry]));
   const host = hostObservations(env);
@@ -1825,7 +1905,7 @@ export function ledgerStatus(options: { dir?: string; env?: NodeJS.ProcessEnv } 
   const head = waiting.find(entry => entry.live) ?? null;
   const pending = pendingFor(admitted.filter(entry => entry.live).map(entry => ({ entry: {...entry,drained:entry.drained_bytes}, used: entry.used_bytes, lent: entry.lent_bytes })), head);
   return {
-    version: 1, kind: "memory", at: new Date(now).toISOString(), ledger: dir,
+    version: 1, kind: "memory", at: new Date(now).toISOString(), ledger: dir, admission, line,
     machine: { total_bytes: totalBytes, available_bytes: availableBytes, floor_bytes: SYSTEM_FLOOR_BYTES },
     pending_bytes: pending, room_bytes: availableBytes - pending - SYSTEM_FLOOR_BYTES,
     admitted,

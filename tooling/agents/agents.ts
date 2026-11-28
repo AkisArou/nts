@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { systemdEnvironment } from "../gate/environment.ts";
-import { CPU_WEIGHT, OOM_SCORE, RANK_SLICE } from "../gate/ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 
 export const AGENT_PREFIX = "nts-agent-";
 /** An agent's CPUs: every CPU but the measurement pair 4-5 (AGENTS.md). */
@@ -72,7 +72,7 @@ export function parseCommand(argv: readonly string[]): AgentCommand {
 
 /** The systemd-run argv that starts an agent: as the landing service starts (queue.ts), with an agent's priority. */
 export function startArgs(name: string, argv: readonly string[], env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
-  return ["--user", `--unit=${agentUnit(name)}`, "--collect", "--quiet", `--slice=${RANK_SLICE}`,
+  return ["--user", `--unit=${agentUnit(name)}`, "--collect", "--quiet", `--slice=${RANK_SLICES.agent}`,
     "-p", "LimitCORE=0", "-p", "Nice=19", "-p", `CPUWeight=${CPU_WEIGHT.agent}`, "-p", `OOMScoreAdjust=${OOM_SCORE.agent}`, "-p", `CPUAffinity=${AGENT_CPUS}`,
     `--working-directory=${cwd}`, ...systemdEnvironment(env), "--", ...argv];
 }

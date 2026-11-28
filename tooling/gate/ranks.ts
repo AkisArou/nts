@@ -60,3 +60,25 @@ export const CPU_WEIGHT: Readonly<Record<Priority, number>> = { landing: 1000, "
 
 /** The parent under which every rank's work competes. */
 export const RANK_SLICE = "nts.slice";
+
+/**
+ * Each rank's own slice under `nts.slice`, where every unit and run of that
+ * rank is placed (tooling-slice.ts's `newToolingSlice` and `toolingSliceArgs`,
+ * the landing service, an agent's unit, the full check's units). Its
+ * properties -- the rank's CPU weight, and the landing's MemoryLow or a lower
+ * rank's MemoryHigh -- are set by one owner (rank-slices.ts). The rank's
+ * weight therefore shares a contended CPU between ranks, not between runs.
+ *
+ * Each name is one slice component of the form every slice grammar since
+ * #633 accepts (`[rtc]` and eight more), so a commit from before the rank
+ * slices, measured by the full check, can name its run inside one
+ * (full-check/measure.ts passes the rank's slice as its parent).
+ */
+export const RANK_SLICES: Readonly<Record<Priority, string>> = {
+  landing: "nts-rlandings.slice", "culprit-search": "nts-rculprits.slice", agent: "nts-ragentjob.slice", "full-check": "nts-rbackgrnd.slice",
+};
+
+/** The rank whose slice holds `slice` (a slice unit name), or undefined outside every rank's slice. */
+export function rankOfSlice(slice: string): Priority | undefined {
+  return PRIORITIES.find(rank => slice === RANK_SLICES[rank] || slice.startsWith(RANK_SLICES[rank].slice(0, -6) + "-"));
+}
