@@ -65,6 +65,73 @@ fn abandoned_callback_cycles_leave_no_live_storage() {
     )
     .unwrap();
     let expected = checked(Command::new("node").arg(dir.join("expected.mjs")));
+    let prepared = prepare_counted(&dir);
+    for (name, frame) in [("captured", false), ("framePlaced", true)] {
+        let func = prepared
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == name)
+            .unwrap();
+        assert!(
+            func.values.iter().any(
+                |op| matches!(op.kind, OpKind::ObjectNew { frame: actual } if actual == frame)
+            ),
+            "{name} must exercise its storage mode"
+        );
+    }
+    run_counted(&dir, &prepared.program, &expected);
+}
+
+#[test]
+fn counted_array_append_and_overwrite_leave_no_live_storage() {
+    let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = ScratchDir::in_target("counted-array-write");
+    std::fs::write(
+        dir.join("main.ts"),
+        include_str!(
+            "../../../../tests/programs/a-reference-array-write-at-the-next-slot/src/main.ts"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        format!(r#"{{"extends":"{root}/tsconfig.fixtures.json","files":["main.ts"]}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("drive.c"),
+        r#"
+#include "nts_runtime.h"
+#include <stdio.h>
+extern double writeReferenceSlot(double);
+extern double writeManagedSlot(double);
+int main(void) {
+  double (*stores[])(double) = {writeReferenceSlot, writeManagedSlot};
+  for (int i = 0; i < 32; ++i) {
+    for (size_t store = 0; store < sizeof(stores) / sizeof(stores[0]); ++store) {
+      for (int at = 1; at <= 2; ++at) {
+        const double length = stores[store](at);
+        if (length != (at == 1 ? 2.0 : 3.0)) return 1;
+        nts_collect_cycles();
+        if (nts_live_count() != 0 || nts_live_bytes() != 0) {
+          fprintf(stderr, "store %zu index %d: %zu objects, %zu bytes remain\n",
+                  store, at, nts_live_count(), nts_live_bytes());
+          return 2;
+        }
+      }
+    }
+  }
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+    let prepared = prepare_counted(&dir);
+    run_counted(&dir, &prepared.program, b"");
+}
+
+fn prepare_counted(dir: &Utf8Path) -> hir::Prepared {
     let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&dir.join("tsconfig.json"))
@@ -86,22 +153,12 @@ fn abandoned_callback_cycles_leave_no_live_storage() {
         "{:?}",
         prepared.diagnostics
     );
-    for (name, frame) in [("captured", false), ("framePlaced", true)] {
-        let func = prepared
-            .program
-            .funcs
-            .iter()
-            .find(|func| func.name == name)
-            .unwrap();
-        assert!(
-            func.values.iter().any(
-                |op| matches!(op.kind, OpKind::ObjectNew { frame: actual } if actual == frame)
-            ),
-            "{name} must exercise its storage mode"
-        );
-    }
-    let c = nts_codegen_c::emit(&prepared.program, hir::native::NativeAbi::LP64);
-    let llvm = nts_codegen_llvm::emit(&prepared.program, nts_codegen_llvm::Platform::SYSV_X86_64);
+    prepared
+}
+
+fn run_counted(dir: &Utf8Path, program: &hir::Program, expected: &[u8]) {
+    let c = nts_codegen_c::emit(program, hir::native::NativeAbi::LP64);
+    let llvm = nts_codegen_llvm::emit(program, nts_codegen_llvm::Platform::SYSV_X86_64);
     assert!(c.is_complete(), "{:?}", c.diagnostics);
     assert!(llvm.diagnostics.is_empty(), "{:?}", llvm.diagnostics);
     std::fs::write(dir.join("program.c"), c.writer.text()).unwrap();
@@ -117,7 +174,7 @@ fn abandoned_callback_cycles_leave_no_live_storage() {
         for poison in [false, true] {
             let binary = dir.join(format!("run-{input}-{poison}"));
             let mut cc = Command::new("clang");
-            cc.current_dir(&*dir).args([
+            cc.current_dir(dir.as_std_path()).args([
                 "-std=c11",
                 "-O1",
                 "-Wall",

@@ -3465,27 +3465,26 @@ static inline void nts_array_reserve(NtsArray *a) {
   }
 }
 
-/* The out-of-line half of `nts_slot_or_grow`: an append, or the abort the
- * in-range check already fell through to.
- *
- * Reached only when the index is *not* a slot the array already has, so this is
- * the log-n path and the one that may `malloc`. The header's comment carries
- * why the split is where it is.
- *
- * The new slot is left holding whatever the allocation did, and the caller
- * stores into it on the very next line -- which is the same contract
- * `nts_array_push` has with itself, one statement apart rather than two. It is
- * sound for exactly the element types that take no reference count, because a
- * counted store first loads what the slot held so that it can release it, and a
- * slot that did not exist a moment ago held nothing to load. */
+/* The out-of-line half of `nts_slot_or_grow`. Only index == length
+ * appends, since other out-of-range writes would create holes or properties.
+ * A counted store reads the previous contents before replacing them. A
+ * fresh counted slot holds a null pointer or an undefined tag, both zero. */
 uint32_t nts_append_slot(NtsArray *a, double index) {
-  if (!(index == (double)(uint32_t)index &&
-        (uint32_t)index == a->header.length)) {
-    nts_bounds(index, a->header.length);
+  const uint32_t length = a->header.length;
+  if (index != (double)length) {
+    nts_bounds(index, length);
   }
   nts_array_reserve(a);
+#ifdef NTS_PROVIDER_RC
+  const NtsDescriptor *descriptor = a->header.descriptor;
+  if (descriptor->references || descriptor->erased ||
+      descriptor->element == NTS_ARRAY_FOREIGN) {
+    memset((unsigned char *)a->elements + (size_t)length * descriptor->size, 0,
+           descriptor->size);
+  }
+#endif
   a->header.length++;
-  return (uint32_t)index;
+  return length;
 }
 
 /* Inlined, which is the largest number in `benches/cases/array-predicates`:
