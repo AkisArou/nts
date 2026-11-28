@@ -358,9 +358,21 @@ test("a run that spins after its last step is held at its lifecycle bound, with 
   assert.ok(progress.outside_s>=2&&progress.stalled_s<60&&progress.cpu_s>0,`only its lifecycle held it: ${JSON.stringify(progress)}`);
 });
 
-test("the full check launches each measured commit with its pin, including historical commits",t=>{
+test("the full check launches each measured commit with its pin, including historical commits",async t=>{
   const repo=scratchRepo(t,"full-check-toolchain"),paths=layout(repo.dir),installations=join(repo.dir,"installed"),log=join(repo.dir,"node-launches.jsonl");
-  const legacySlice=`nts-tooling-${randomUUID().replaceAll("-","")}.slice`;
+  const legacySuffix=`-run${randomUUID().replaceAll("-","")}.slice`;
+  const candidate=generatedJavaScript(`
+import {writeFileSync} from "node:fs";
+import {join} from "node:path";
+import {durableRecord} from ${JSON.stringify(new URL("../gate/durable-record.ts",import.meta.url).href)};
+import {hostObservations} from ${JSON.stringify(new URL("../gate/host-observations.ts",import.meta.url).href)};
+const run=process.env.NTS_GATE_RUN_DIR;
+if(!process.env.NTS_TOOLING_SLICE.endsWith(${JSON.stringify(legacySuffix)}))throw Error("historical slice grammar changed");
+writeFileSync(join(run,"observed-node"),process.env.PATH);
+writeFileSync(join(run,"observed-rank"),process.env.NTS_MEMORY_PRIORITY);
+writeFileSync(join(run,"observed-cgroup"),hostObservations({}).ownCgroup());
+durableRecord(join(run,"summary.json"),{identities:{commit:process.argv[1]},environment:{canonical:true},steps:[{name:"tooling",verdict:"PASS"}]});
+`);
   for(const pin of ["99.1.0","99.2.0"])nodeInstallation(installations,pin,log);
   const script=`#!/bin/sh
 if [ -n "$NTS_GATE_SETUP_ONLY" ];then
@@ -370,18 +382,27 @@ if [ -n "$NTS_GATE_SETUP_ONLY" ];then
 fi
 [ "$1" = --environment-ready ] && shift
 printf %s "\${NTS_TOOLING_FILES-(none)}" > "$NTS_GATE_RUN_DIR/observed-tooling-files"
-node --input-type=module -e 'import {writeFileSync} from "node:fs";import {join} from "node:path";if(process.env.NTS_TOOLING_SLICE!==${JSON.stringify(legacySlice)})throw Error("historical slice grammar changed");const run=process.env.NTS_GATE_RUN_DIR;writeFileSync(join(run,"observed-node"),process.env.PATH);writeFileSync(join(run,"observed-rank"),process.env.NTS_MEMORY_PRIORITY);writeFileSync(join(run,"summary.json"),JSON.stringify({identities:{commit:process.argv[1]},environment:{canonical:true},steps:[{name:"tooling",verdict:"PASS"}]}));' "$1"
+node --input-type=module -e '${candidate}' "$1"
 `;
   candidateEnvironmentFixture(repo.root);
   const naming=join(repo.root,"tooling/gate/tooling-slice.ts");
   writeFileSync(join(repo.root,"tooling/gate/current-tooling-slice.ts"),readFileSync(naming));
-  writeFileSync(naming,`export * from './current-tooling-slice.ts';export function newToolingSlice(){return ${JSON.stringify(legacySlice)};}
-export function toolingSlice(env=process.env){const value=env.NTS_TOOLING_SLICE;if(value!==undefined&&value!==${JSON.stringify(legacySlice)})throw Error('historical slice grammar changed');return value;}\n`);
+  writeFileSync(naming,`export * from './current-tooling-slice.ts';
+export function newToolingSlice(fixture,env){return env.NTS_TOOLING_SLICE.slice(0,-6)+${JSON.stringify(legacySuffix)};}\n`);
   repo.git(['add','-f','tooling']);repo.git(['commit','-qm','private environment']);
   const old=repo.commit({".tool-versions":"nodejs 99.1.0\n","tooling/gate/pinned.sh":script},"first pin");
   const next=repo.commit({".tool-versions":"nodejs 99.2.0\n"},"next pin");
-  const {slice}=fixtureToolingSlice(t);
-  const gate=pinnedGate(paths,repo.root,()=>{},{nodeInstallations:installations,owned:{...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:slice},env:{...hostEnvironment(process.env),HOME:repo.dir}});
+  const {slice,group}=fixtureToolingSlice(t);
+  const host={...hostEnvironment(process.env),HOME:repo.dir};
+  const env={...host,NTS_TOOLING_SLICE:slice};
+  const owned={...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:slice};
+  const nodeInvocations=()=>readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line) as string[]);
+  const assertPlacement=(run:string)=>{
+    const cgroup=readFileSync(join(run,"observed-cgroup"),"utf8").trim();
+    assert.equal(dirname(cgroup),join(group,slice.slice(0,-6)+legacySuffix),cgroup);
+    return cgroup;
+  };
+  const gate=pinnedGate(paths,repo.root,()=>{},{nodeInstallations:installations,owned,env});
   for(const [commit,pin] of [[old,"99.1.0"],[next,"99.2.0"]]){
     const result=gate.run(commit!,["tooling"],pin!);
     assert.equal(result.verdict,"green",JSON.stringify(result.reasons)+"\n"+readFileSync(join(result.run,"full-check.log"),"utf8"));
@@ -390,34 +411,55 @@ export function toolingSlice(env=process.env){const value=env.NTS_TOOLING_SLICE;
   const missing=repo.commit({".tool-versions":"nodejs 99.3.0\n"},"missing pin");
   const result=gate.run(missing,["tooling"],"missing");
   assert.equal(result.verdict,"held");assert.match(result.reasons.tooling!,/asdf install nodejs 99\.3\.0/);
-  const invocations=readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line) as string[]);
-  assert.equal(invocations.filter(args=>args.includes("--input-type=module")).length,4,"both pins construct their slice and execute their private binary");
+  assert.equal(nodeInvocations().filter(args=>args.includes("--input-type=module")).length,4,"both pins construct their slice and execute their private binary");
   const historical = gate.run(old, ["tooling"], "historical-reuse-fallback", undefined, { reuseLanding: true });
   assert.equal(historical.verdict, "green", JSON.stringify(historical.reasons));
   assert.deepEqual(historical.steps, { tooling: "PASS" }, "a historical candidate without a portable contract executes the requested check");
   assert.equal(readFileSync(join(historical.run,"observed-rank"),"utf8"),"full-check","a run the controller names no rank for is the full check's");
   // A probe runs at the rank the controller names where the candidate's own
   // table knows it, and at the full check's where the candidate predates it.
-  const lines:string[]=[],ranked=pinnedGate(paths,repo.root,line=>lines.push(line),{nodeInstallations:installations,owned:{...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:slice},env:{...hostEnvironment(process.env),HOME:repo.dir}});
+  const lines:string[]=[],ranked=pinnedGate(paths,repo.root,line=>lines.push(line),{nodeInstallations:installations,owned,env});
   // The fixture's candidates carry this tree's own table.
   const table=readFileSync(fileURLToPath(new URL("../gate/ranks.ts",import.meta.url)),"utf8");
   assert.equal(repo.git(["show",`${next}:tooling/gate/ranks.ts`]),table.trimEnd());
-  const probe=ranked.run(next!,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
-  assert.equal(probe.verdict,"green",JSON.stringify(probe.reasons));
-  assert.equal(readFileSync(join(probe.run,"observed-rank"),"utf8"),"culprit-search");
+  for (const rank of ["culprit-search","full-check"] as const) {
+    await t.test(`a ${rank} run stays in the enclosing tooling slice`,t=>{
+      const placed=ranked.run(next!,["tooling"],rank==="culprit-search"?"core-probe":"core",undefined,
+        rank==="culprit-search"?{rank}:undefined);
+      assert.equal(placed.verdict,"green",JSON.stringify(placed.reasons));
+      assert.equal(readFileSync(join(placed.run,"observed-rank"),"utf8"),rank);
+      t.diagnostic(assertPlacement(placed.run));
+      assert.equal(readFileSync(join(placed.run,"observed-tooling-files"),"utf8"),"(none)");
+    });
+  }
   const older=table.replace('"landing", "culprit-search", "agent"','"landing", "agent"');
   assert.notEqual(older,table,"the historical table drops the rank");
   const predates=repo.commit({".tool-versions":"nodejs 99.2.0\n","tooling/gate/ranks.ts":older},"a table before the culprit-search rank");
   const fallback=ranked.run(predates,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
   assert.equal(fallback.verdict,"green",JSON.stringify(fallback.reasons));
   assert.equal(readFileSync(join(fallback.run,"observed-rank"),"utf8"),"full-check");
+  assertPlacement(fallback.run);
   assert.ok(lines.includes(`${predates.slice(0,12)} predates the culprit-search rank; measuring it at full-check`),lines.join("\n"));
   // A culprit probe narrows the tooling step to the red run's failed files, a
   // code-owned value that keeps the run canonical; other runs pass none.
   const narrowed=ranked.run(next!,["tooling"],"narrowed-probe",undefined,{rank:"culprit-search",tooling:["tooling/b.test.ts","tooling/a.test.ts"]});
   assert.equal(narrowed.verdict,"green",JSON.stringify(narrowed.reasons));
   assert.equal(readFileSync(join(narrowed.run,"observed-tooling-files"),"utf8"),"tooling/a.test.ts\ntooling/b.test.ts");
-  assert.equal(readFileSync(join(probe.run,"observed-tooling-files"),"utf8"),"(none)");
+  await t.test("a candidate naming an agent slice for a standalone culprit probe is held before measurement",()=>{
+    const wrongSlice=newToolingSlice(false,{},"agent");
+    const wrong=repo.commit({
+      "tooling/gate/ranks.ts":table,
+      "tooling/gate/tooling-slice.ts":`export * from './current-tooling-slice.ts';
+export function newToolingSlice(){return ${JSON.stringify(wrongSlice)};}\n`,
+    },"a candidate that ignores its requested slice parent");
+    const standalone=pinnedGate(paths,repo.root,()=>{},{nodeInstallations:installations,owned,env:host});
+    const held=standalone.run(wrong,["tooling"],"wrong-parent",undefined,{rank:"culprit-search"});
+    assert.equal(readFileSync(join(held.run,"tooling-slice"),"utf8"),wrongSlice);
+    assert.equal(held.verdict,"held");
+    assert.equal(held.reasons.tooling,`Error: measurement slice ${wrongSlice} must be a direct child of ${RANK_SLICES["culprit-search"]}`);
+    assert.equal(nodeInvocations().some(args=>args[0]?.endsWith("/measure-command.ts")&&args.includes(held.run)),false,
+      "the measurement supervisor never starts");
+  });
 });
 
 test("after a measured run, still under its gate-tree lock, the full check retains its target's incremental state and the verdict stands",t=>{

@@ -25,7 +25,7 @@ import { LANDING_HOME } from "../landing/queue.ts";
 import { treeOf } from "../landing/git.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
-import { RANK_SLICES, type Priority } from "../gate/ranks.ts";
+import { RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -356,8 +356,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const toolingFiles = tooling?.length && steps.includes("tooling") ? [...tooling].sort().join("\n") : undefined;
       // A historical runner validates its own slice grammar. Ask that version
       // to construct the boundary, using its canonical environment and Node,
-      // inside the slice of the rank the run is placed at (ranks.ts's
-      // RANK_SLICES, named so every slice grammar since #633 accepts them).
+      // inside the enclosing tooling run or the chosen rank's slice.
+      // Every slice grammar since #633 accepts the rank slice names.
       const parentSlice = launcher.NTS_TOOLING_SLICE ?? RANK_SLICES[placed];
       const namingModule = join(layout.tree, "tooling/gate/tooling-slice.ts");
       let slice: string;
@@ -375,6 +375,10 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         if (named.status !== 0 || named.error || named.signal) return named;
         slice = toolingSlice({ NTS_TOOLING_SLICE: readFileSync(receipt, "utf8") })!;
       } else slice = newToolingSlice(false, { NTS_TOOLING_SLICE: parentSlice }, placed);
+      const namedParent = `${slice.slice(0, slice.lastIndexOf("-"))}.slice`;
+      if (namedParent !== parentSlice || rankOfSlice(slice) !== rankOfSlice(parentSlice)) {
+        throw new Error(`measurement slice ${slice} must be a direct child of ${parentSlice}`);
+      }
       // Its own ledger and disk capability in its run folder (a test's owned
       // ones stand): no stale file of a machine ledger and no pool tree holds
       // it, and the controller has admitted it (measure-command.ts).
