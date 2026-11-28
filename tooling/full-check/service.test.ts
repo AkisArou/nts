@@ -1,6 +1,6 @@
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts} from './cost-retention.ts';
-import {hostObservations} from '../gate/host-observations.ts';
+import {suppliedHost} from '../gate/reject-live-test-effects.ts';
 import {censusReport, recordedCensus} from "./census-log-fixture.ts";
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
@@ -21,8 +21,11 @@ import {test, type TestContext} from "node:test";
 import {randomUUID} from 'node:crypto';
 import {testScratch} from '../gate/test-scratch.ts';
 import {waitFor,spawnTest} from '../gate/test-wait.ts';
-import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun, recording, stubBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
+import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
+const observedGit=(tree:string)=>new Git(tree,{});
+const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
+const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
 import {reachesAny} from "./culprit.ts";
@@ -81,6 +84,7 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
     bench: options.bench ?? stubBench(),
     publisher: options.publisher ?? publishEveryRun,
     pins: join(repo.root, "pins"),
+    pinClock:{now:()=>0,wallNow:()=>options.now?.getTime()??Date.parse("2026-11-06T12:00:00Z")},
     push: commit => {
       const r = repo.git.try(["push", "-q", "origin", `${commit}:refs/heads/verified`]);
       return { ok: r.status === 0, line: r.status === 0 ? `pushed ${commit}` : r.stderr };
@@ -337,8 +341,9 @@ test("missing or invalid landing evidence is named and retains full-check rank",
 
 test('disk-full core results hold without a culprit and retry normally after owned room returns',async t=>{
   const repo=repository(t),commit=repo.commit({'a.txt':'unchanged product'},'records only'),gate=fakeGate(repo),now=new Date('2026-11-06T12:00:00Z');
-  const observed=join(repo.root,'owned-disk'),env={...fixtureEnvironment(t),...ownMemory(observed,{disk:{freeBytes:39*2**30,freeInodes:100}})};
-  const capacity=new DiskCapacity({env,pool:null}),ordinary=gate.run.bind(gate);
+  let freeBytes=39*2**30;
+  const host=suppliedHost({disk:()=>({freeBytes,freeInodes:100,mount:"fixture-disk"})});
+  const capacity=new DiskCapacity({env:{},host,pool:null}),ordinary=gate.run.bind(gate);
   gate.steps=()=>({all:['tests','doctests'],wide:[]});
   gate.run=(...args)=>{
     const measurement=ordinary(...args);
@@ -359,7 +364,7 @@ test('disk-full core results hold without a culprit and retry normally after own
   const held=readState(repo.layout.state);
   assert.equal(held.core.last_run?.verdict,'held');assert.deepEqual(held.culprits,[]);assert.deepEqual(fx.submitted,[]);assert.deepEqual(fx.told,[]);
   assert.ok(fx.lines.some(line=>line.includes('disk full (ENOSPC)')));assert.ok(!fx.lines.some(line=>line.includes('culprit search')));
-  ownMemory(observed,{disk:{freeBytes:100*2**30,freeInodes:100}});now.setMinutes(now.getMinutes()+31);
+  freeBytes=100*2**30;now.setMinutes(now.getMinutes()+31);
   await cycle(fx);
   assert.equal(readState(repo.layout.state).core.last_run?.verdict,'green');assert.equal(repo.git.commit('refs/heads/verified'),commit);
   assert.deepEqual(gate.measured.map(row=>row.label),['core','core']);assert.deepEqual(fx.submitted,[]);
@@ -2402,7 +2407,7 @@ test("the controller moves to verified only while no count reads its tree", t =>
   // As the count's service holds it while it counts: flock --shared on the controller's lock.
   mkdirSync(dirname(layout.controllerLock), { recursive: true });
   const count = openSync(layout.controllerLock, "a");
-  assert.equal(spawnSync("flock", ["--shared", "--nonblock", "8"], {env:fixtureEnvironment(t), stdio: ["ignore", "ignore", "inherit", null, null, null, null, null, count] }).status, 0);
+  assert.equal(spawnSync("flock", ["--shared", "--nonblock", "8"], {stdio: ["ignore", "ignore", "inherit", null, null, null, null, null, count] }).status, 0);
   const linked: string[] = [], link = (tree: string) => { linked.push(new Git(tree, repo.git.env).commit("HEAD")!); };
   assert.equal(followVerified(repo.git, layout, repo.dir, link), false);
   assert.deepEqual([repo.git.commit("HEAD"), linked], [first, []], "the tree does not move while the count reads it");
@@ -3016,7 +3021,7 @@ test("a newer main on another case confirms the original red and holds without r
 test('the hourly raw-cost log omits non-runs but names a held collector lock',t=>{
   const repo=repository(t),runs=join(repo.root,'raw-cost-runs');mkdirSync(runs);
   writeFileSync(join(runs,'service.log'),'not a run');mkdirSync(join(runs,'probe/costs'),{recursive:true});
-  const host=hostObservations(ownMemory(join(repo.root,'raw-cost-observations')));
+  const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
   countOnce(fx);assert.ok(!fx.lines.some(line=>line.includes('raw costs')),fx.lines.join('\n'));
   const lock=GateResource.tryAcquire(runs+'.cost-retention.lock');assert.ok(lock);
@@ -3036,7 +3041,7 @@ test('the hourly raw-cost log keeps a stopped red run quiet and names incomplete
     return run;
   };
   const red=make('red','red'),green=make('green','green');
-  const host=hostObservations(ownMemory(join(repo.root,'terminal-policy-observations')));
+  const host=suppliedHost({});
   const fx=counting(repo,{pruneCosts:()=>pruneRawCosts({roots:[runs],host,ownership:()=>{}})});
   countOnce(fx);
   const lines=fx.lines.filter(line=>line.startsWith('raw costs:'));

@@ -148,6 +148,8 @@ export type Effects = {
   publisher: Publisher;
   /** Where pins live (pin.ts's PINS). */
   pins: string;
+  /** Clock observed by the pin's exclusion and publication. */
+  pinClock?: Parameters<typeof runPin>[5];
   /** Push a commit to the remote's `verified`. */
   push: (commit: string) => { ok: boolean; line: string };
   /** Comment on GitHub issue `n` and reopen it (revert.ts's reopenIssue). */
@@ -882,7 +884,7 @@ async function writeRecords(fx: Effects, state: State, part: Part, commit: strin
   state[part].records = records;
   try {
     doing(fx, state, "records", commit, () => {
-      records.pin = runPin(fx.pins, commit, fx.git.subject(commit), join(fx.layout.target, "release/nts"), run);
+      records.pin = runPin(fx.pins, commit, fx.git.subject(commit), join(fx.layout.target, "release/nts"), run, fx.pinClock);
       startRecords(fx, state, part, records);
     }, at);
   } catch (error) {

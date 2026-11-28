@@ -4,19 +4,33 @@ import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import os from 'node:os';
 import type {TestContext} from 'node:test';
+import type {HostObservations} from './host-observations.ts';
+
+/** Unlisted machine observations have no fallback. */
+export function suppliedHost(readings:Partial<HostObservations>):HostObservations{
+  return new Proxy(readings,{
+    get(target,name){return Reflect.has(target,name)?Reflect.get(target,name):()=>{throw Error('missing supplied host observation: '+String(name));};},
+  }) as HostObservations;
+}
 
 /** Fail a decision test if an observation or effect escapes its supplied adapters. */
-export function rejectLiveTestEffects(t:TestContext):void{
+export function rejectLiveTestEffects(t:TestContext,effects:{
+  filesystem?:Readonly<Record<string,(...args:never[])=>unknown>>;
+  spawnSync?:(...args:never[])=>unknown;
+}={}):void{
   const calls:string[]=[];
   const deny=(operation:string)=>()=>{
     calls.push(operation);
     throw Error('decision test attempted live '+operation);
   };
   for(const key of ['exec','execSync','execFile','execFileSync','fork','spawn','spawnSync'] as const)
-    t.mock.method(child,key,deny('child_process.'+key));
-  for(const key of ['accessSync','existsSync','lstatSync','mkdirSync','openSync','readdirSync','readFileSync','readlinkSync',
-    'realpathSync','renameSync','rmSync','statSync','statfsSync','symlinkSync','writeFileSync'] as const)
-    t.mock.method(fs,key,deny('fs.'+key));
+    t.mock.method(child,key,key==='spawnSync'&&effects.spawnSync?effects.spawnSync:deny('child_process.'+key));
+  for(const key of [
+    'accessSync','appendFileSync','chmodSync','closeSync','copyFileSync','existsSync','fstatSync','fsyncSync','linkSync','lstatSync','mkdirSync','mkdtempSync',
+    'openSync','readdirSync','readFileSync','readlinkSync','readSync','realpathSync','renameSync','rmSync','statSync','statfsSync','symlinkSync',
+    'unlinkSync','utimesSync','writeFileSync','writeSync',
+  ] as const)
+    t.mock.method(fs,key,effects.filesystem?.[key]??deny('fs.'+key));
   for(const key of ['access','lstat','mkdir','open','readdir','readFile','readlink','realpath','rename','rm','stat','statfs','writeFile'] as const)
     t.mock.method(fs.promises,key,deny('fs.promises.'+key));
   for(const key of ['availableParallelism','cpus','freemem','loadavg','totalmem','uptime'] as const)

@@ -115,7 +115,8 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
  * measurement lock does not admit the first attempts for, one each;
  * `noRecord` runs and keeps nothing.
  */
-export function stubBench(options: { slower?: string[]; coverage?: OwnBestCoverage | null; stray?: boolean; refuse?: string[]; noRecord?: boolean } = {}): Bench & { calls: string[] } {
+const checkoutGit=(tree:string)=>new Git(tree,testEnvironment());
+export function stubBench(options: { slower?: string[]; coverage?: OwnBestCoverage | null; stray?: boolean; refuse?: string[]; noRecord?: boolean } = {}, gitOf=checkoutGit): Bench & { calls: string[] } {
   const calls: string[] = [], refusals = [...options.refuse ?? []];
   const bench = (tree: string, run: string): BenchAttempt => {
     calls.push(tree);
@@ -126,7 +127,7 @@ export function stubBench(options: { slower?: string[]; coverage?: OwnBestCovera
     }
     writeFileSync(join(run, "bench.log"), "nts-bench\n");
     if (options.noRecord) return { admitted: true, status: 1 };
-    const git = new Git(tree, testEnvironment());
+    const git = gitOf(tree);
     const id = `2026-11-07-${git.run(["rev-parse", "--short=12", "HEAD"])}-${calls.length}`;
     mkdirSync(join(tree, RUNS), { recursive: true });
     writeFileSync(join(tree, RUNS, `${id}.json`), `${JSON.stringify({ id, slower: options.slower ?? [], coverage: options.coverage === undefined ? { "nts C": coverage(1, 1), "nts LLVM": coverage(1, 1), "nts JVM": coverage(1, 1) } : options.coverage })}\n`);
@@ -155,8 +156,8 @@ export function renderStandIn(tree: string): void {
  * results-only commit on the tree's HEAD, main; nothing when main has them
  * already. Its log ends as the real one's does, with the record's path.
  */
-export const publishEveryRun: Publisher = (tree, record, log) => {
-  const git = new Git(tree, testEnvironment()), path = `${RUNS}/${basename(record)}`;
+export const publishEveryRun = ((tree:string, record:string, log:string, gitOf=checkoutGit) => {
+  const git = gitOf(tree), path = `${RUNS}/${basename(record)}`;
   mkdirSync(join(tree, RUNS), { recursive: true });
   writeFileSync(join(tree, path), readFileSync(record));
   renderStandIn(tree);
@@ -164,7 +165,7 @@ export const publishEveryRun: Publisher = (tree, record, log) => {
   if (git.run(["diff", "--cached", "--name-only"])) git.run(["commit", "-q", "-m", `results: retain benchmark run ${basename(record, ".json")}`, "--", path, FULL_MD]);
   writeFileSync(log, `${join(tree, path)}\n`);
   return { status: 0, output: `${join(tree, path)}\n` };
-};
+}) satisfies Publisher;
 
 export type StubQueue = {
   submitted: { commit: string; first: boolean }[]; withdrawn: string[];

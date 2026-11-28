@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,relative} from 'node:path';
 import type {TestContext} from 'node:test';
-import {testScratch} from '../gate/test-scratch.ts';
+import {observeFilesystem} from './filesystem-observations-fixture.ts';
 import {Git,type GitResult} from './git.ts';
 import {layout} from './layout.ts';
 import type {Repository} from './repository-fixture.ts';
@@ -240,7 +240,7 @@ const fixtures=new WeakMap<TestContext,{root:string;histories:History[];count:nu
 export function repository(t:TestContext):Repository{
   let fixture=fixtures.get(t);
   if(!fixture){
-    fixture={root:testScratch(t,'full-check-observations'),histories:[],count:0};
+    fixture={root:observeFilesystem(t),histories:[],count:0};
     fixtures.set(t,fixture);
     const histories=fixture.histories;
     t.mock.method(Git.prototype,'try',function(this:Git,args:string[],input?:string){
