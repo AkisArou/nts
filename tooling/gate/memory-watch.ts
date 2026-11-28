@@ -23,9 +23,16 @@
 //     It does not count itself, and once the reservation has ended (released,
 //     dropped, or its owner gone) it adds the most it saw, per worker, to the
 //     scheduling history under the job's key (step-scheduling.ts) and exits.
+//
+// On the machine's ledger, in the admission trial, it also follows the job for
+// the trial log (live-admission.ts's TrialFollow): both ways in take its
+// `settled` sample a minute after the start, which a process that becomes
+// its command never could; the process writes its `end` record, and on a
+// thread the job's own release does.
 import { setTimeout as pause } from "node:timers/promises";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { admittedEntry, entryUsage, noteOver, noteSampledPeak, recordJobPeak, WATCH_MS } from "./memory-ledger.ts";
+import { admittedEntry, entryGroup, entryUsage, noteOver, noteSampledPeak, recordJobPeak, trialFollow, WATCH_MS } from "./memory-ledger.ts";
+import type { TrialFollow } from "./live-admission.ts";
 import {HostObservationError,hostObservations} from "./host-observations.ts";
 import {recordWorkerTerminal} from './worker-lifecycle.ts';
 import { KEY } from "./step-scheduling.ts";
@@ -38,11 +45,15 @@ import {registerCommandCloser,runAsCommand} from '../differential/command-entry/
  * held; `seen` is told each new most. `exclude` is a process in the measure
  * that is not the job's.
  */
-export async function watchReservation(ledger: string, id: string, key: string, options: { exclude?: number; seen?: (bytes: number) => void; signal?: AbortSignal; env?:NodeJS.ProcessEnv } = {}): Promise<number> {
+export async function watchReservation(ledger: string, id: string, key: string, options: { exclude?: number; seen?: (bytes: number) => void; signal?: AbortSignal; env?:NodeJS.ProcessEnv;
+  /** The trial's follow: its `settled` sample is taken here; `observeCgroup` also reads the job's cgroup for the `end` this caller writes. */
+  follow?: TrialFollow; observeCgroup?: boolean } = {}): Promise<number> {
   let peak = 0, over = false;
   for (;;) {
     const entry = admittedEntry(ledger, id);
     if (entry === null) return peak;
+    options.follow?.tick();
+    if (options.observeCgroup) options.follow?.observe(entryGroup(entry));
     try {
       const held = entryUsage(entry, { exclude: options.exclude,env:options.env });
       if (held > peak) {
@@ -72,7 +83,8 @@ function startThread():void {
     if(message.kind==='stop')ending.abort();
     else if(message.kind==='start'){
       if(started)throw new Error('memory sampler started twice');started=true;
-      void watchReservation(ledger,id,key,{env:observations,signal:ending.signal,seen:bytes=>Atomics.store(cell,0,BigInt(bytes))}).then(most=>{
+      const follow=trialFollow(ledger,id,observations);
+      void watchReservation(ledger,id,key,{env:observations,signal:ending.signal,seen:bytes=>Atomics.store(cell,0,BigInt(bytes)),...(follow?{follow}:{})}).then(most=>{
         port.postMessage({kind:'stopped',peak:most});port.close();
       },error=>{port.close();throw error;});
     }else throw new Error('memory sampler received an unknown message');
@@ -83,11 +95,12 @@ async function main():Promise<void> {
   if(!ledger||!id||!history||!scope||!key||!KEY.test(key)||(basis!=="job"&&basis!=="worker"&&basis!=="case")||!Number.isSafeInteger(units)||units<1
     ||(basis!=="worker"&&units!==1)||(basis==="case")!==(caseKey!==undefined)||extra.length)
     throw new Error('usage: node tooling/gate/memory-watch.ts <ledger> <reservation> <history> <key> <job|worker|case> <workers> <scope> [<case key>]');
-  const ending=new AbortController();
-  const watch=watchReservation(ledger,id,key,{exclude:process.pid,signal:ending.signal});
+  const ending=new AbortController(),follow=trialFollow(ledger,id,process.env);
+  const watch=watchReservation(ledger,id,key,{exclude:process.pid,signal:ending.signal,...(follow?{follow,observeCgroup:true}:{})});
   const unregister=registerCommandCloser('memory watcher '+key,{cancel:()=>ending.abort(),close:()=>ending.abort(),closed:async()=>{await watch;}});
   try{
   const most=await watch;
+  follow?.end(most);
   if(most>0)try{
     enterWatcherFlush(scope,process.env);
     const warning=recordJobPeak({history,units,sampleBasis:basis,...(caseKey===undefined?{}:{case:{history,key:caseKey}})},key,most);

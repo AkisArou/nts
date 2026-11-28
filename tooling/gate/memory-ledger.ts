@@ -158,8 +158,8 @@ import { historyFile, KEY, TOOLING_ROOT, peakReservation, bindJobBasis, jobReser
 import {caseIdentity} from "./case-memory.ts";
 import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./memory-holders.ts";
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
-import {admitLive,appendTrial,readLine,trialSample,type AdmissionObservation} from "./live-admission.ts";
-import {ensureRankSlices} from "./rank-slices.ts";
+import {admitLive,appendTrial,readLine,trialSample,TrialFollow,type AdmissionObservation} from "./live-admission.ts";
+import {keepRankSlices} from "./rank-slices.ts";
 export type {HeldPart} from "./memory-holders.ts";
 
 /** Kept free beyond every reservation, for the rest of the system. */
@@ -738,6 +738,12 @@ export type ReserveOptions = {
    * directory, a test's own, keeps the ledger's queue unless told.
    */
   admission?: "live" | "ledger";
+  /**
+   * A follower outside this request's process writes its start's `settled`
+   * and `end` records in the trial log (live-admission.ts's TrialFollow): a
+   * job whose peak a watcher samples (`reserveJob`, `admit.ts --key`).
+   */
+  followed?: boolean;
 };
 
 export type Reservation = {
@@ -871,15 +877,6 @@ export type LedgerWait = { kind: "memory" | "priority"; id: string; what: string
  * group pays for that plan: it measures every admitted job.
  */
 export function ledgerWait(dir: string, group: string, priority: Priority, env: NodeJS.ProcessEnv = process.env): LedgerWait | null {
-  // A waiter of the group's in the live line waits for memory (live-admission.ts):
-  // the line starts no one behind its head, so what it waits for has its own bound.
-  const line = readLine(dir, alive);
-  const mine = line.findIndex(waiter => { const own = cgroupOf(waiter.pid); return own !== null && within(own, group); });
-  if (mine >= 0) {
-    const waiter = line[mine]!, ahead = line.slice(0, mine).find(other => { const own = cgroupOf(other.pid); return own === null || !within(own, group); });
-    return { kind: "memory", id: waiter.id, what: waiter.what, priority: waiter.rank, since: new Date(waiter.arrived).toISOString(),
-      behind: ahead ? { id: ahead.id, what: ahead.what, priority: ahead.rank } : null };
-  }
   const admitted = liveReservations(dir);
   const waiting = readEntries(dir, "waiting").filter(entry => alive(entry.waiter) && alive(entry.owner))
     .map(entry => ({ entry, order: reservationOrder(entry, admitted) }))
@@ -1056,10 +1053,10 @@ const slicesFailed = new Set<string>();
  * headroom it reads (rank-slices.ts; a failure is said once, and the slices
  * keep their last values), and samples the machine for the trial's log.
  */
-async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal?: AbortSignal): Promise<void> {
+async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal: AbortSignal | undefined, id: string, settle: boolean): Promise<void> {
   const { dir, host, report } = context;
   const prepare = (observation: AdmissionObservation) => {
-    try { ensureRankSlices(observation.landingP90Bytes, host.memory().totalBytes); }
+    try { keepRankSlices(observation.landingP90Bytes, host.memory().totalBytes, host.now()); }
     catch (error) {
       if (slicesFailed.has(dir)) return;
       slicesFailed.add(dir);
@@ -1068,7 +1065,7 @@ async function waitInLine(context: Context, priority: Priority, what: string, as
   };
   const self = processIdentity(process.pid);
   if (self === null) throw new Error("this process has no identity in /proc");
-  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, ...(signal ? { signal } : {}),
+  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, id, settle, ...(signal ? { signal } : {}),
     ...(context.machine ? { prepare, sample: () => trialSample(host) } : {}) });
 }
 
@@ -1433,9 +1430,6 @@ function holding(self: LedgerEntry, context: Context): Reservation {
       if (growing !== null) throw new Error(`memory: ${self.what} already waits to grow; it grows by one request at a time`);
       const never = neverFits(bytes + more, context.host.memory().totalBytes, `${self.what} asks to grow by ${gib(more)} to ${gib(bytes + more)}`);
       if (never !== null) throw new RangeError(never);
-      // Live, an ordinary growth starts new work and waits in the line; a
-      // draining one completes work already started.
-      if (context.live && !draining) await waitInLine(context, reservationOrder(self, liveReservations(dir)).priority, `${self.what} (growth)`, more, signal);
       const waiter = processIdentity(process.pid);
       if (waiter === null) throw new Error("this process has no identity in /proc");
       // A request of its own in the queue, owned as the reservation is: it
@@ -1444,9 +1438,14 @@ function holding(self: LedgerEntry, context: Context): Reservation {
         draining, drained: undefined, replaces: undefined, drawsOn: undefined, drawn: undefined };
       const withdraw = new AbortController();
       growing = { id: request.id, withdraw };
+      const withdrawn = signal ? AbortSignal.any([signal, withdraw.signal]) : withdraw.signal;
       let outcome: Awaited<ReturnType<typeof wait>>;
       try {
-        outcome = await wait(context, request, signal ? AbortSignal.any([signal, withdraw.signal]) : withdraw.signal,
+        // Live, an ordinary growth starts new work and waits in the line; a
+        // draining one completes work already started. A release while it
+        // waits there withdraws it, as it withdraws one waiting in the queue.
+        if (context.live && !draining) await waitInLine(context, reservationOrder(self, liveReservations(dir)).priority, `${self.what} (growth)`, more, withdrawn, request.id, true);
+        outcome = await wait(context, request, withdrawn,
           () => `waits to grow by ${gib(more)} to ${gib(bytes + more)}`,
           // With the entry's own write, so no shrink in between can write the
           // entry without these bytes.
@@ -1548,7 +1547,7 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
   // A job of its own waits in the live line. One drawing on another job's
   // reservation runs inside that job, and one taking a reservation over
   // continues its job: neither starts anything new.
-  if (context.live && drawsOn === undefined && request.replaces === undefined) await waitInLine(context, priority, what, bytes, options.signal);
+  if (context.live && drawsOn === undefined && request.replaces === undefined) await waitInLine(context, priority, what, bytes, options.signal, self.id, options.followed !== true);
   const { decision, waitedMs } = await wait(context, self, options.signal, () => `waits for ${gib(bytes)}`, undefined, options.joint);
   const reservation = holding(self, context);
   try { context.observe(decision); }
@@ -1635,6 +1634,17 @@ function caseSizing(request: Omit<JobRequest, "what">, history: string, env: Nod
 }
 
 const WATCHER = new URL("./memory-watch.ts", import.meta.url);
+
+/** The cgroup its owner runs in now (an admit.ts job moves into a scope of its own after admission), else the one its measure names. */
+export function entryGroup(entry: LedgerEntry): string | null {
+  return cgroupOf(entry.owner.pid) ?? entry.measure.cgroup?.path ?? null;
+}
+const heldGroup = (held: Pick<Reservation, "ledger" | "id">) => { const entry = admittedEntry(held.ledger, held.id); return entry === null ? null : entryGroup(entry); };
+
+/** The trial's follow of reservation `id` in `ledger`: the machine's ledger's jobs only, as only they started through the live line. */
+export function trialFollow(ledger: string, id: string, env: NodeJS.ProcessEnv, options: { settle?: boolean; report?: (line: string) => void } = {}): TrialFollow | undefined {
+  return resolve(ledger) === resolve(LEDGER_DIR) ? new TrialFollow(ledger, id, hostObservations(env), options) : undefined;
+}
 /** How often the watcher of a job's peak samples what its reservation's measure holds. */
 export const WATCH_MS = POLL_MS;
 
@@ -1725,10 +1735,14 @@ export async function reserveJob(request: JobRequest,
   const sizing = jobSizing(request, env);
   const held = await reserve({ bytes: sizing.bytes, what: request.what, priority: priorityOf(env), liveUse: sizing.basis === "live", unmeasured: sizing.basis === "measured" ? [] : [request.key],
     ...(request.replaces === undefined ? {} : { replaces: request.replaces }) },
-    { env, signal: options.signal, report });
+    { env, signal: options.signal, report, followed: true });
   if (held.inherited) return held;
   let sampler:ReturnType<typeof samplePeak>;
   try{sampler=samplePeak(held,request.key,env,report);}catch(error){held.release();throw error;}
+  // The trial's end record: this process's release outlives the job's work
+  // (its sampler thread takes the settled sample, live-admission.ts).
+  const follow = trialFollow(held.ledger, held.id, env, { settle: false, report });
+  follow?.observe(heldGroup(held));
   // What the environment named before, so that the release leaves it so: a
   // ledger the job was already given stays its ledger.
   const before = new Map(Object.keys(held.env).map(name => [name, env[name]]));
@@ -1741,7 +1755,7 @@ export async function reserveJob(request: JobRequest,
     if (released) return;
     released = true;
     let peak:number;
-    try{peak=sampler.stop();}
+    try{peak=sampler.stop();follow?.observe(heldGroup(held));follow?.end(peak);}
     finally {
       try {
         held.release();

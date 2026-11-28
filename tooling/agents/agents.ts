@@ -8,8 +8,8 @@
 //   node tooling/agents/agents.ts list [--json]
 //
 // Each unit runs with `--collect` (gone once it ends), off the measurement
-// CPUs 4-5, under nts.slice at Nice=19 and an agent's CPU weight beside every
-// rank's runs (so even its unadmitted work is ranked), with no core dumps and the
+// CPUs 4-5, in the agents' rank slice (ranks.ts's RANK_SLICES) at Nice=19 and
+// an agent's CPU weight (so even its unadmitted work is ranked), with no core dumps and the
 // agent OOM score (ranks.ts's CPU_WEIGHT and OOM_SCORE: a contended CPU
 // serves an agent after a landing, and the kernel kills an agent's work after
 // the full check's, before a landing's). It runs in the caller's working

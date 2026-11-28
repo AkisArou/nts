@@ -31,10 +31,14 @@
 //
 // **The trial log** is `<ledger>/live/<UTC day>.jsonl`, one JSON line per
 // event: each `start` (its wait, the room and pressure it saw, the landing
-// slice's protection and events, the rank slices' memory stall counters), a
-// `settled` sample sixty seconds after a start, each ledger `counterfactual`,
-// and each `run-peak`. It is evidence for the trial's report and the
-// landing headroom; a failed write is said once and changes no decision.
+// slice's protection and events, the rank slices' memory stall counters),
+// each ledger `counterfactual`, and each `run-peak`. A started job is
+// followed by a process that outlives its start (`TrialFollow`): a `settled`
+// sample sixty seconds after it, and an `end` with its peak, its memory stall
+// and the kernel's kills in its cgroup. A start's id is the id of the ledger
+// entry it admits, so its follow names the same id. It is evidence for the
+// trial's report and the landing headroom; a failed write is said once and
+// changes no decision.
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -185,7 +189,7 @@ export function readLine(dir: string, alive: (waiter: WaiterProcess) => boolean)
 // The trial log.
 // ---------------------------------------------------------------------------
 
-export type TrialRecord = { version: typeof TRIAL_LOG_VERSION; kind: "start" | "settled" | "counterfactual" | "run-peak"; at: string } & Record<string, unknown>;
+export type TrialRecord = { version: typeof TRIAL_LOG_VERSION; kind: "start" | "settled" | "end" | "counterfactual" | "run-peak"; at: string } & Record<string, unknown>;
 
 const unwritable = new Set<string>();
 
@@ -203,21 +207,26 @@ export function appendTrial(dir: string, record: Omit<TrialRecord, "version" | "
   }
 }
 
-/** The landing runs' peaks the trial log holds, oldest first, from its newest two day files. */
+/** The newest LANDING_PEAK_SAMPLES landing runs' peaks the trial log holds, oldest first, however old: day files are read newest first until there are enough. */
 export function landingPeaks(dir: string): number[] {
   const log = join(dir, TRIAL_LOG_DIR);
   let days: string[];
-  try { days = readdirSync(log).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort().slice(-2); }
+  try { days = readdirSync(log).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort().reverse(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   const peaks: number[] = [];
-  for (const day of days) for (const line of readFileSync(join(log, day), "utf8").split("\n")) {
-    if (!line.includes('"run-peak"')) continue;
-    try {
-      const record = JSON.parse(line) as TrialRecord;
-      if (record.kind === "run-peak" && record.rank === "landing" && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) peaks.push(record.peak_bytes as number);
-    } catch { /* a torn line from a crashed writer */ }
+  for (const day of days) {
+    const found: number[] = [];
+    for (const line of readFileSync(join(log, day), "utf8").split("\n")) {
+      if (!line.includes('"run-peak"')) continue;
+      try {
+        const record = JSON.parse(line) as TrialRecord;
+        if (record.kind === "run-peak" && record.rank === "landing" && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) found.push(record.peak_bytes as number);
+      } catch { /* a torn line from a crashed writer */ }
+    }
+    peaks.unshift(...found);
+    if (peaks.length >= LANDING_PEAK_SAMPLES) break;
   }
-  return peaks;
+  return peaks.slice(-LANDING_PEAK_SAMPLES);
 }
 
 /** Records a run's root-slice peak at its end; a landing run's sizes the landing headroom. */
@@ -310,6 +319,14 @@ export type LiveAdmissionOptions = {
   prepare?: (observation: AdmissionObservation) => void;
   /** The trial sample a start records; production reads the machine (`trialSample`). Absent, none is kept. */
   sample?: () => Record<string, unknown>;
+  /** The start's id: the ledger entry it admits, which its follow names too. A fresh one when absent. */
+  id?: string;
+  /**
+   * Whether this process takes the start's `settled` sample itself. False
+   * when another process or thread follows the job (`TrialFollow`): a
+   * process that becomes its command (admit.ts) never reaches its timer.
+   */
+  settle?: boolean;
 };
 
 export type LiveStart = { id: string; waitedMs: number; decision: StartDecision; observation: AdmissionObservation };
@@ -322,7 +339,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const { rank, what, dir, host } = options;
   const report = options.report ?? console.error;
   const { pid, boot, start } = options.self;
-  const waiter: Waiter = { id: randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
+  const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
   const observe = options.observe ?? (() => liveObservation(host, dir));
   const every = options.everyMs ?? ADMISSION_POLL_MS;
   const from = host.now();
@@ -350,7 +367,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
           asked_bytes: options.askedBytes ?? null, waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
           available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
           landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}), ...(options.sample ? { sample: options.sample() } : {}) }, report);
-        if (options.sample) settle(dir, waiter.id, host, report);
+        if (options.sample && options.settle !== false) settle(dir, waiter.id, host, report);
         return { id: waiter.id, waitedMs, decision, observation };
       }
       const now = host.now();
@@ -368,11 +385,71 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   }
 }
 
-/** The machine a minute after a start, if this process still runs then: the trial's measure of starts in a burst. */
+/** The machine now, as a `settled` record keeps it: the trial's measure of starts in a burst. */
+function settledRecord(dir: string, id: string, host: HostObservations, report: (line: string) => void): void {
+  try {
+    appendTrial(dir, { kind: "settled", id, available_bytes: host.memory().availableBytes, memory_full_avg10: host.machinePressure().resources.memory.full.avg10 }, report);
+  } catch { /* the sample is evidence only */ }
+}
+
+/** The machine a minute after a start, if this process still runs then and its event loop is free. */
 function settle(dir: string, id: string, host: HostObservations, report: (line: string) => void): void {
-  setTimeout(() => {
-    try {
-      appendTrial(dir, { kind: "settled", id, available_bytes: host.memory().availableBytes, memory_full_avg10: host.machinePressure().resources.memory.full.avg10 }, report);
-    } catch { /* the sample is evidence only */ }
-  }, SETTLE_MS).unref();
+  setTimeout(() => settledRecord(dir, id, host, report), SETTLE_MS).unref();
+}
+
+/** What a follow reads of a job's cgroup: its memory stall totals and the kernel's kills there. */
+export type CgroupMemoryReading = { group: string; identity: string; stallSomeUsec: number; stallFullUsec: number; oomKill: number };
+
+/** A cgroup's reading through `host`, or null when it cannot be read (gone, or never there). */
+export function cgroupMemoryReading(host: Pick<HostObservations, "cgroupPressure" | "cgroupText">, group: string): CgroupMemoryReading | null {
+  try {
+    const pressure = host.cgroupPressure(group);
+    const kills = Number(/^oom_kill (\d+)$/m.exec(host.cgroupText(group, "memory.events"))?.[1] ?? NaN);
+    if (!Number.isSafeInteger(kills)) return null;
+    return { group, identity: pressure.identity, stallSomeUsec: pressure.resources.memory.some.totalUsec, stallFullUsec: pressure.resources.memory.full.totalUsec, oomKill: kills };
+  } catch { return null; }
+}
+
+/**
+ * Follows one started job for the trial log, from a process or thread that
+ * lives as long as the job does (memory-watch.ts, or the job's own release):
+ * `tick` writes its `settled` sample once SETTLE_MS have passed since `from`;
+ * `observe` reads its cgroup, keeping the first and the newest reading of the
+ * cgroup it is in now (a job that moves into a scope of its own starts that
+ * scope's counters afresh); `end` writes its `end` record once.
+ */
+export class TrialFollow {
+  readonly id: string;
+  private readonly dir: string;
+  private readonly host: HostObservations;
+  private readonly options: { from?: number; settle?: boolean; report?: (line: string) => void };
+  private readonly from: number;
+  private settled = false;
+  private ended = false;
+  private first: CgroupMemoryReading | null = null;
+  private last: CgroupMemoryReading | null = null;
+  constructor(dir: string, id: string, host: HostObservations, options: { from?: number; settle?: boolean; report?: (line: string) => void } = {}) {
+    this.dir = dir; this.id = id; this.host = host; this.options = options;
+    this.from = options.from ?? host.now();
+  }
+  tick(): void {
+    if (this.settled || this.options.settle === false || this.host.now() - this.from < SETTLE_MS) return;
+    this.settled = true;
+    settledRecord(this.dir, this.id, this.host, this.options.report ?? console.error);
+  }
+  observe(group: string | null): void {
+    if (group === null) return;
+    const reading = cgroupMemoryReading(this.host, group);
+    if (reading === null) return;
+    if (this.last === null || this.last.identity !== reading.identity) this.first = reading;
+    this.last = reading;
+  }
+  end(peakBytes: number): void {
+    if (this.ended) return;
+    this.ended = true;
+    const { first, last } = this;
+    appendTrial(this.dir, { kind: "end", id: this.id, peak_bytes: peakBytes, cgroup: last?.group ?? null,
+      ...(first && last ? { stall_some_s: (last.stallSomeUsec - first.stallSomeUsec) / 1e6, stall_full_s: (last.stallFullUsec - first.stallFullUsec) / 1e6, oom_kill: last.oomKill - first.oomKill }
+        : { unread: "the job's cgroup could not be read" }) }, this.options.report ?? console.error);
+  }
 }

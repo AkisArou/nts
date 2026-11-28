@@ -67,30 +67,34 @@ export function memoryEvents(group: string): MemoryEvents {
 
 /**
  * Why the kernel killed processes of a step, from its memory events (over its
- * whole subtree) and the memory.max of each cgroup above it: `own` at the
- * step's own runaway bound; `inside` at a limit within it (a case's cap);
- * `ancestor` when no limit within it ran out but one above it could have;
- * `machine` when no cgroup limit could have, so the machine itself ran out
- * of memory. Null when nothing was killed. Only `machine` is pressure the
- * step did not make: it runs again (run.mjs), never a verdict.
+ * whole subtree) and the times each cgroup above it reached its own
+ * memory.max (`ancestorOoms`, read as the step started and as it ended):
+ * `own` at the step's own runaway bound; `inside` at a limit within it (a
+ * case's cap); `ancestor` when a cgroup above it reached its limit meanwhile,
+ * or one could not be read either time; `machine` when no cgroup limit did,
+ * so the machine itself ran out of memory. Null when nothing was killed. Only
+ * `machine` is pressure the step did not make: it runs again (run.mjs), never
+ * a verdict.
  */
 export type KillCause = "own" | "inside" | "ancestor" | "machine";
-export function killCause(events: Pick<MemoryEvents, "oom" | "oom_kill" | "own_oom">, ancestorMax: readonly string[]): KillCause | null {
+export function killCause(events: Pick<MemoryEvents, "oom" | "oom_kill" | "own_oom">, before: readonly (number | null)[], after: readonly (number | null)[]): KillCause | null {
   if (!(events.oom_kill > 0)) return null;
   if (events.own_oom > 0) return "own";
   if (events.oom > 0) return "inside";
-  return ancestorMax.some(max => max.trim() !== "max") ? "ancestor" : "machine";
+  if (before.length !== after.length) return "ancestor";
+  return after.some((count, at) => count === null || before[at] === null || count > before[at]!) ? "ancestor" : "machine";
 }
 
-/** The memory.max of each cgroup above `group`, nearest first, below the root (which has none), through `host`; "unread" where it cannot be read. */
-export function ancestorMemoryMax(host: Pick<HostObservations, "cgroupText">, group: string): string[] {
-  const parts = group.split("/").filter(Boolean), limits: string[] = [];
+/** How many times each cgroup above `group` reached its own memory.max (memory.events.local `oom`), nearest first, below the root; null where it cannot be read. */
+export function ancestorOoms(host: Pick<HostObservations, "cgroupText">, group: string): (number | null)[] {
+  const parts = group.split("/").filter(Boolean), counts: (number | null)[] = [];
   for (let at = parts.length - 1; at >= 1; at--) {
-    try { limits.push(host.cgroupText(`/${parts.slice(0, at).join("/")}`, "memory.max")); }
-    // Unread, it may hold a limit: the kill is never taken for the machine's.
-    catch { limits.push("unread"); }
+    try {
+      const count = Number(/^oom (\d+)$/m.exec(host.cgroupText(`/${parts.slice(0, at).join("/")}`, "memory.events.local"))?.[1] ?? NaN);
+      counts.push(Number.isSafeInteger(count) ? count : null);
+    } catch { counts.push(null); }
   }
-  return limits;
+  return counts;
 }
 
 /** The most the cgroup and everything under it has held, or null where the kernel does not say. */

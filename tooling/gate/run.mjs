@@ -103,7 +103,7 @@ import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
 import {CaseBudgetError, ToolingInstrumentError, instrumentPolicy, readStepInstrument} from "./step-result.ts";
-import {GateScopes, ancestorMemoryMax, killCause} from "./scopes/step-scope.ts";
+import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak} from "./live-admission.ts";
 import {RESERVATION_PER_PEAK, diskClaim, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
@@ -1569,6 +1569,8 @@ function start(step, slots, rider = false) {
     report(step.name); stop(`step scope setup failed: ${error.message}`); return;
   }
   try{diagnostics?.beginStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);stop(`host observation: ${error}`);return;}
+  // The limits above it as it starts: a kill it suffers with none of them reached is the machine's (killCause).
+  const ancestorsAtStart = ancestorOoms(host, scope.group);
   // The bound samples the step's slice: what it ran, and how long it was
   // runnable while none of it ran (cpu.pressure `full`), which spends nothing
   // (step-bound.ts). A sample is one observation, the counters with the
@@ -1741,7 +1743,7 @@ function start(step, slots, rider = false) {
       grant_bytes: limitOf(step.name, owned), grown_bytes: owned.grown, bound_bytes: scope.workerLimit,supervisor_bound_bytes:scope.limits.max,
       killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0, ...(phases ? {phases} : {}),
       // Why the kernel killed any of its processes (step-scope.ts's killCause).
-      kill_cause: events === null ? null : killCause(events, ancestorMemoryMax(host, scope.group)) };
+      kill_cause: events === null ? null : killCause(events, ancestorsAtStart, ancestorOoms(host, scope.group)) };
     if (owned.grown > 0) memoryRecord.steps_grown++;
     if (memory.killed > 0) memoryRecord.steps_killed++;
     const extra = { exit: code, signal, wall, cpu, user, sys, cpu_measure:measurement?.cpu_measure,gnu_time:gnuTime,maxrss_kb: maxrss, slots, log, started_at: new Date(started).toISOString(), scope: drained, scope_entry: entered,

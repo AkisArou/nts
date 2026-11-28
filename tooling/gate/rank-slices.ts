@@ -76,3 +76,21 @@ export function ensureRankSlices(landingP90Bytes: number, totalBytes: number, ru
   }
   return [...changes.keys()];
 }
+
+/** How long a process trusts the rank slices to keep what it last set, before it reads them again. */
+export const RANK_SLICES_KEPT_MS = 10 * 60_000;
+let kept: { landingP90Bytes: number; totalBytes: number; at: number } | undefined;
+
+/**
+ * `ensureRankSlices`, once per process for the same landing p90 and machine
+ * until RANK_SLICES_KEPT_MS have passed on the caller's monotonic clock (`now`, HostObservations): a gate run admits each step start,
+ * and must not wait on the user manager each time. Null when it trusted
+ * what it set before; else the units it changed.
+ */
+export function keepRankSlices(landingP90Bytes: number, totalBytes: number, now: number,
+  ensure: (landingP90Bytes: number, totalBytes: number) => string[] = ensureRankSlices): string[] | null {
+  if (kept && kept.landingP90Bytes === landingP90Bytes && kept.totalBytes === totalBytes && now - kept.at < RANK_SLICES_KEPT_MS) return null;
+  const changed = ensure(landingP90Bytes, totalBytes);
+  kept = { landingP90Bytes, totalBytes, at: now };
+  return changed;
+}

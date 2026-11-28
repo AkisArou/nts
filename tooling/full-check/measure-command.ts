@@ -63,7 +63,7 @@ import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { alive, LEDGER_DIR, LEDGER_ENV, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
 import { admitLive, trialSample } from "../gate/live-admission.ts";
-import { ensureRankSlices } from "../gate/rank-slices.ts";
+import { keepRankSlices } from "../gate/rank-slices.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
 import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
@@ -231,7 +231,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     stage = "waiting in the memory line";
     const machine = line === LEDGER_DIR;
     await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
-      ...(machine ? { prepare: observation => { try { ensureRankSlices(observation.landingP90Bytes, host.memory().totalBytes); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
+      ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.memory().totalBytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
         sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).

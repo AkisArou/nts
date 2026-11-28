@@ -12,9 +12,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, readLine, recordRunPeak, START_FLOOR_BYTES, PRESSURE_FULL_MAX,
-  TRIAL_LOG_DIR, type AdmissionObservation, type Waiter,
+  TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, type AdmissionObservation, type Waiter,
 } from "./live-admission.ts";
-import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
+import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
+import { mkdirSync } from "node:fs";
+import type { HostObservations } from "./host-observations.ts";
 import { alive, processIdentity, reserve } from "./memory-ledger.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations } from "./host-observations.ts";
@@ -143,6 +145,18 @@ test("a withdrawn waiter leaves the line", async t => {
   assert.equal(readLine(dir, alive).length, 0);
 });
 
+test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
+  const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, TRIAL_LOG_DIR);
+  mkdirSync(log, { recursive: true });
+  const peak = (bytes: number, rank = "landing") => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", peak_bytes: bytes, at: "x" });
+  writeFileSync(join(log, "2026-11-20.jsonl"), [peak(5 * GiB), peak(6 * GiB)].join("\n") + "\n");
+  writeFileSync(join(log, "2026-11-26.jsonl"), JSON.stringify({ version: 1, kind: "start", id: "a" }) + "\n");
+  writeFileSync(join(log, "2026-11-27.jsonl"), peak(9 * GiB, "agent") + "\n");
+  assert.deepEqual(landingPeaks(dir), [5 * GiB, 6 * GiB], "two days with no landing keep the older peaks");
+  writeFileSync(join(log, "2026-11-28.jsonl"), Array.from({ length: 25 }, (_, i) => peak((i + 1) * GiB)).join("\n") + "\n");
+  assert.deepEqual(landingPeaks(dir), Array.from({ length: 20 }, (_, i) => (i + 6) * GiB), "only the newest twenty");
+});
+
 test("the landing's run peaks in the trial log size its headroom; other ranks' do not", t => {
   const dir = testScratch(t, "live-admission-peaks");
   recordRunPeak(dir, "landing", "landing run", 9 * GiB, () => {});
@@ -162,6 +176,7 @@ test("in the trial the machine's ledger admits at once and records that it would
   const days = readdirSync(join(dir, TRIAL_LOG_DIR));
   const log = days.flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
   assert.deepEqual(log.map(record => record.kind), ["start", "counterfactual"]);
+  assert.equal(log[0].id, reservation.id, "a start's id is the entry it admits, which its follow names");
   assert.equal(log[1].ledger, "would wait");
   assert.equal(log[1].request.bytes, 12 * GiB);
   assert.equal(log[1].request.fits, false, "the ledger's own reading: it could not fit even were every admitted job to end");
@@ -196,11 +211,63 @@ test("the rank slices: weights by rank, the landing and nts.slice protected to t
 });
 
 test("a step killed with no cgroup limit reached was killed by the machine running out; any limit that could have reached keeps it the step's", () => {
-  const unlimited = ["max\n", "max\n"];
-  assert.equal(killCause({ oom: 0, oom_kill: 0, own_oom: 0 }, unlimited), null, "nothing killed");
-  assert.equal(killCause({ oom: 1, oom_kill: 2, own_oom: 1 }, unlimited), "own", "at its own runaway bound");
-  assert.equal(killCause({ oom: 1, oom_kill: 1, own_oom: 0 }, unlimited), "inside", "a case's cap within it");
-  assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, ["max\n", "8589934592\n"]), "ancestor", "a limit above it could have");
-  assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, ["max\n", "unread"]), "ancestor", "an unread limit is never taken for none");
-  assert.equal(killCause({ oom: 0, oom_kill: 3, own_oom: 0 }, unlimited), "machine");
+  const before = [0, 4];
+  assert.equal(killCause({ oom: 0, oom_kill: 0, own_oom: 0 }, before, before), null, "nothing killed");
+  assert.equal(killCause({ oom: 1, oom_kill: 2, own_oom: 1 }, before, before), "own", "at its own runaway bound");
+  assert.equal(killCause({ oom: 1, oom_kill: 1, own_oom: 0 }, before, before), "inside", "a case's cap within it");
+  assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, before, [0, 5]), "ancestor", "a cgroup above it reached its own limit meanwhile");
+  assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, before, [0, null]), "ancestor", "an unread limit is never taken for none");
+  assert.equal(killCause({ oom: 0, oom_kill: 1, own_oom: 0 }, before, [0]), "ancestor", "its ancestry changed");
+  assert.equal(killCause({ oom: 0, oom_kill: 3, own_oom: 0 }, before, before), "machine", "a limit that exists but was not reached is no cause");
+});
+
+test("a started job's follow writes its settled sample once a minute has passed, and its end with its cgroup's stall and kills", t => {
+  const dir = testScratch(t, "live-admission-follow");
+  let now = 1000, available = 7 * GiB, stall = 1_000_000, kills = 1, identity = "scope:1";
+  const pressure = (some: number) => ({ identity, resources: { memory: { some: { avg10: 0, totalUsec: some }, full: { avg10: 0, totalUsec: some / 2 } } } });
+  const host = { now: () => now, memory: () => ({ availableBytes: available, totalBytes: 32 * GiB }),
+    machinePressure: () => ({ identity: "machine", resources: { memory: { full: { avg10: 0.5, totalUsec: 0 } } } }),
+    cgroupPressure: () => pressure(stall), cgroupText: () => `low 0\nhigh 3\nmax 0\noom 0\noom_kill ${kills}\n` } as unknown as HostObservations;
+  const follow = new TrialFollow(dir, "job-1", host, { report: () => {} });
+  const records = () => readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+  follow.observe("/job.scope");
+  now += SETTLE_MS - 1; follow.tick();
+  assert.throws(() => records(), /ENOENT/, "nothing before a minute");
+  now += 1; available = 5 * GiB; follow.tick(); follow.tick();
+  assert.deepEqual(records().map(r => [r.kind, r.id, r.available_bytes, r.memory_full_avg10]), [["settled", "job-1", 5 * GiB, 0.5]], "once");
+  stall = 4_000_000; kills = 3; follow.observe("/job.scope");
+  follow.end(6 * GiB); follow.end(7 * GiB);
+  const end = records().filter(r => r.kind === "end");
+  assert.equal(end.length, 1);
+  assert.deepEqual([end[0].id, end[0].peak_bytes, end[0].cgroup, end[0].stall_some_s, end[0].stall_full_s, end[0].oom_kill], ["job-1", 6 * GiB, "/job.scope", 3, 1.5, 2]);
+  // A job that moves into a scope of its own is counted from that scope's first reading.
+  const moved = new TrialFollow(dir, "job-2", host, { settle: false, report: () => {} });
+  moved.observe("/admit.scope"); identity = "scope:2"; stall = 500_000; moved.observe("/job.scope"); stall = 700_000; moved.observe("/job.scope");
+  moved.end(GiB);
+  assert.equal(records().find(r => r.kind === "end" && r.id === "job-2").stall_some_s, 0.2);
+  now += 10 * SETTLE_MS; moved.tick();
+  assert.equal(records().filter(r => r.kind === "settled").length, 1, "a follow told not to settle never does");
+});
+
+test("a process trusts the rank slices it set for the same p90 and machine, and reads them again after ten minutes or a change", () => {
+  const calls: number[] = [];
+  const ensure = (p90: number) => { calls.push(p90); return []; };
+  assert.deepEqual(keepRankSlices(7 * GiB, 32 * GiB, 0, ensure), []);
+  assert.equal(keepRankSlices(7 * GiB, 32 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), null);
+  assert.deepEqual(keepRankSlices(8 * GiB, 32 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), [], "a new p90");
+  assert.deepEqual(keepRankSlices(8 * GiB, 32 * GiB, 2 * RANK_SLICES_KEPT_MS, ensure), [], "ten minutes on");
+  assert.deepEqual(calls, [7 * GiB, 8 * GiB, 8 * GiB]);
+});
+
+test("a growth waiting in the live line is withdrawn by its reservation's release", async t => {
+  const root = testScratch(t, "live-admission-growth");
+  const memory = join(root, "memory"), env = ownMemory(memory, { availableKiB: 6 * 2 ** 20 }), dir = env.NTS_MEMORY_LEDGER;
+  const reservation = await reserve({ bytes: GiB, what: "a gate run", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: () => 0, everyMs: 5 });
+  ownMemory(memory, { availableKiB: 2 * 2 ** 20 });
+  const growing = reservation.grow(GiB);
+  await waitFor("the growth to wait in the line", () => readLine(dir, alive).length === 1);
+  await assert.rejects(reservation.grow(GiB), /already waits to grow/, "one growth at a time, from the moment it waits in the line");
+  reservation.release();
+  await assert.rejects(growing, /released while it waited to grow/);
+  assert.equal(readLine(dir, alive).length, 0);
 });

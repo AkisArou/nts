@@ -333,6 +333,12 @@ An oracle test's supplied canonical environment is already sealed with
   `target/debug` held every landing on the disk floor.
 - A native snapshot of a large program can take gigabytes: cap parallel frontends,
   and check `journalctl -k` for OOM kills before blaming a crash.
+- **During #1144's memory trial, the live line admits and the ledger only
+  records.** Jobs start by rank and arrival when live room covers one start
+  floor; nothing below about yields, sizing or waiting for reserved memory
+  decides a start then
+  ([the workflow](docs/workflow.md#the-machine), "Live admission decides").
+  `admit.ts` and its keys are used as before.
 - **Heavy work reserves its memory in the machine's one ledger**
   (`tooling/gate/memory-ledger.ts`), a queue for every job on the machine:
   the landing check first, then the full check's culprit-search probes and

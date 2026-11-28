@@ -700,7 +700,12 @@ test("the controller admits a measured run in the memory line at its rank before
   assert.equal(await m.status(),0,m.output());
   assert.ok(existsSync(join(m.run,"started")),"it started once the landing ahead of it had gone");
   assert.equal(readLine(ledger,alive).length,0,"it left the line, and the dead landing's file went");
-  assert.match(m.output(),/memory: full check run \S+ waits \(culprit-search\): 1 ahead of it, first a landing \(landing\)/);
+  // Its start, as the trial log keeps it: at its rank, after the wait behind the landing.
+  const starts=readdirSync(join(ledger,"live")).flatMap(day=>readFileSync(join(ledger,"live",day),"utf8").trim().split("\n").map(line=>JSON.parse(line) as {kind:string;rank:string;what:string;waited_s:number}))
+    .filter(record=>record.kind==="start");
+  assert.equal(starts.length,1,JSON.stringify(starts));
+  assert.deepEqual([starts[0]!.rank,starts[0]!.what],["culprit-search",`full check run ${m.run}`]);
+  assert.ok(starts[0]!.waited_s>0,"it started after its wait");
 });
 
 test("a measured candidate reserves in its run folder's own ledger, an owned value that keeps the run canonical",t=>{

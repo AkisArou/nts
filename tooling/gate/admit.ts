@@ -202,8 +202,9 @@ function describeStatus(status: LedgerStatus): string {
     `  waiting (${status.waiting.length})${status.waiting.length ? ":" : ": none"}`,
     ...status.waiting.map((entry, at) => `    ${String(at + 1).padStart(2)}. ${entry.priority.padEnd(RANK_WIDTH)} ${entry.grows === null ? "" : "grows by "}${gib(entry.bytes)}  `
       + `waited ${Math.round(entry.waited_s)} s  pid ${entry.waiter_pid}${entry.live ? "" : "  (gone)"}  ${entry.what}`),
-    `  admission: ${status.admission === "live" ? "the live line decides; the ledger only records what it would have held (#1144's trial)" : "the ledger's queue decides"}`,
-    `  live line (${status.line.length})${status.line.length ? ":" : ": none"}`,
+    // The trial's live line, where it decides (#1144); a ledger whose queue decides has none.
+    ...(status.admission === "live" ? [`  admission: the live line decides; the ledger only records what it would have held`,
+      `  live line (${status.line.length})${status.line.length ? ":" : ": none"}`] : []),
     ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
@@ -251,7 +252,9 @@ async function main(argv: readonly string[]): Promise<void> {
   try {
     reservation = await reserve({ bytes: options.bytes, what: options.what, priority: options.priority,
       liveUse: options.job?.basis === "live",
-      unmeasured: options.job && options.job.basis !== "measured" ? [options.job.key] : [] }, { report: say, signal: waiting.signal, joint });
+      unmeasured: options.job && options.job.basis !== "measured" ? [options.job.key] : [] },
+      // A keyed job's peak watcher outlives this process, which becomes the command: it follows the start (memory-watch.ts).
+      { report: say, signal: waiting.signal, joint, followed: options.job !== undefined });
   } catch (error) {
     cleanup();
     if (stoppedBy === undefined) throw error;
