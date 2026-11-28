@@ -9,7 +9,7 @@ import {gitArguments} from './git-arguments/main.ts';
 import {withPackageManager} from '../inputs/package-manager.ts';
 import {dependencyCache,installDependencies,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 
-test('final selection retains library, implicit own-library, dev and launched-bin bytes through a real Cargo workspace',async t=>{
+test('final selection retains library, own-library, dev and launched-bin declared bytes through a real Cargo workspace',async t=>{
   const root=testScratch(t,'rust-linked-final-selection'),env=fixtureEnvironment(t);
   const shared=testScratch(t,'rust-linked-install-store');
   const cache=dependencyCache(shared);
@@ -44,27 +44,13 @@ step "tooling" node tooling/empty.test.ts
   await withPackageManager(root,{},manager=>manager.run(['install','--offline','--lockfile-only','--ignore-scripts']));
   await installDependencies(shared,root);
   const catalog=installationCatalogTrust(shared,root);assert.ok(catalog);
-  // Cargo may create a lockfile. Acquire once through its owner, track that
-  // result, then start a fresh inventory generation before the actual build.
+  // Cargo may create a lockfile: acquire it once through its owner and track it.
   node(`import {cargoRuntimeTargets} from ${url('./cargo-inputs.ts')};cargoRuntimeTargets(process.cwd());`);git(['add','.']);
-  const prepared=JSON.parse(node(`import {readFileSync,mkdirSync} from 'node:fs';
-import {cargoRuntimeTargets,cargoInputPaths} from ${url('./cargo-inputs.ts')};
-import {buildRustSelectorMaterial,writeRustSelectorRecord,selectorTrackedFiles} from ${url('./rust-selector-build.ts')};
-const root=process.cwd(),inventory=cargoRuntimeTargets(root),composition=[];
-const manifest=JSON.parse(readFileSync('tooling/gate/rust-runtime-inputs.json','utf8'));
-const material=buildRustSelectorMaterial({sourceRoot:root,manifest,inventory:()=>cargoRuntimeTargets(root),declarations:'tooling/gate/rust-runtime-inputs.json',
-engine:['Cargo.toml'],cargoInputs:cargoInputPaths(root),tracked:()=>selectorTrackedFiles(root),composition:(source,row)=>composition.push({source,...row})});
-mkdirSync('results/gate-inputs',{recursive:true});writeRustSelectorRecord('results/gate-inputs/rust-runtime.json',material);
-console.log(JSON.stringify({inventory,composition,files:material.targets[0].roles.files}));`)) as {inventory:{source:string}[];composition:{readerCount:number;roots:{reason:string;target:{source:string}}[]}[];files:string[]};
-  assert.deepEqual(prepared.inventory.map(row=>row.source),[target.source]);assert.equal(prepared.composition[0]!.readerCount,5);
-  for(const name of ['own','normal','dev','bin'])assert.ok(prepared.files.includes('docs/'+name+'.ts'));
-  git(['add','.']);git(['commit','-qm','accepted inherited reader projection']);
-  const result=JSON.parse(node(`import {owed,gateSteps,rustRecordDecision} from ${url('./owed.mjs')};
-import {acceptedRustSelectorIdentity} from ${url('./rust-selector.ts')};
-const trust={acceptedRustRecordBlob:acceptedRustSelectorIdentity(process.cwd()).blob,dependencyCatalog:${JSON.stringify(catalog)}};
+  git(['commit','-qm','declared inherited readers']);
+  const result=JSON.parse(node(`import {owed,gateSteps} from ${url('./owed.mjs')};
+const trust={acceptedRustRecordBlob:null,dependencyCatalog:${JSON.stringify(catalog)}};
 const choose=name=>gateSteps(owed([{path:'docs/'+name+'.ts',before:'// old\\nconstant\\n',after:'// new\\nconstant\\n',sameMode:true}],trust));
-console.log(JSON.stringify({steps:Object.fromEntries(['own','normal','dev','bin','unread'].map(name=>[name,choose(name)])),decision:rustRecordDecision(trust)}));`)) as {steps:Record<string,string[]>;decision:{record:string;reason:string}};
-  assert.equal(result.decision.record,'trusted');assert.match(result.decision.reason,/installation catalog current/);
+console.log(JSON.stringify({steps:Object.fromEntries(['own','normal','dev','bin','unread'].map(name=>[name,choose(name)]))}));`)) as {steps:Record<string,string[]>};
   const selected=result.steps;
   for(const name of ['own','normal','dev','bin'])for(const step of ['tests','addons'])assert.ok(selected[name]!.includes(step),name+' retains '+step);
   for(const step of ['tests','addons'])assert.ok(!selected.unread!.includes(step),'unread comment keeps precision: '+step);

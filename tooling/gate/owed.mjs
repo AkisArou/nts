@@ -87,15 +87,16 @@ import { mergeRuleMetadata } from "./rule-metadata.ts";
 import { selectRange, SelectionInfrastructureError, selectionInfrastructure, stepSuccessorProblem, withCommittedSelectorSource, withSelectorSources } from "./owed-range.ts";
 import {parseNameStatus,contentChanges} from "./change-paths.ts";
 import {discoverToolingTests,isToolingTest,readToolingTestExclusions,toolingTestStep,TOOLING_TEST_EXCLUSIONS} from "./tooling-discovery.ts";
+import {lintsPath} from "./test-code.ts";
 import { STEP_SUCCESSORS } from "./step-successors.ts";
 import { STEPS } from "./step-table.mjs";
 import { programOracleConsumers } from "./program-oracle-consumers.ts";
 import { moduleGraph } from "./module-closure.ts";
 import {readerObservationDependency,readerObservationIndex,readerDependencyIndex} from './reader-observations.ts';
 import {removedProjectMatches} from './project-discovery.ts';
-import {rustSelectorInputs,rustSelectorTrust} from './rust-selector-selection.ts';
+import {rustSelectorTrust,RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
+import {bindRustRuntimeDeclarations,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {withRustSelectorSource} from './rust-selector-write.ts';
-import {reportRustRecordDecisions} from './rust-selector-decision.ts';
 import {sameOracleObservation} from '../differential/oracle-runtime.ts';
 import {matchesModuleMember,selectionInput} from "./reader-inputs/main.ts";
 import {collectFullGateCensus,runFullGateCensus} from "./full-gate-census.ts";
@@ -173,7 +174,7 @@ const FULL_SELECTOR_POLICY_DATA = [
 export const SELECTOR_POLICY_DATA = [...FULL_SELECTOR_POLICY_DATA,
   "tooling/gate/rust-runtime-inputs.json", "results/gate-inputs/rust-runtime.json"];
 
-export const TREE_CHECKS = ["rustfmt", "format", "reformat", "records", "old-paths", "primitives", "config", "licenses", "audit", "test-host", "tooling-types", "gate-inputs", "benchmark-identities"];
+export const TREE_CHECKS = ["rustfmt", "format", "reformat", "records", "old-paths", "primitives", "config", "licenses", "audit", "test-host", "tooling-types", "benchmark-identities"];
 const benchmarkRecord = path => /^results\/benchmarks\/(?:runs\/[^/]+\.json|full\.md)$/.test(path);
 
 /**
@@ -280,7 +281,8 @@ export const LANDING = {
   tooling: { form: "as-is" },
   "test-host": { form: "tree" },
   "tooling-types": { form: "tree" },
-  "gate-inputs": { form: "tree" },
+  "services-smoke": { form: "as-is" },
+  "gate-inputs": { form: "after" },
   "benchmark-identities": { form: "tree" },
   // The pin, the inventory and the features audit: seconds, and what a change
   // to a feature's classification owes for what it classified.
@@ -432,6 +434,7 @@ export const ASKS = {
   tooling: ["valid", "do the gate's own tools pass their tests (tokens, owed)"],
   "test-host": ["hygiene", "do tooling tests and their dependencies obey host observation ownership"],
   "tooling-types": ["hygiene", "does every registered TypeScript project keep or lower its diagnostic counts"],
+  "services-smoke": ["hygiene", "do both services still load from this tree, and does its landing selection still select"],
   "gate-inputs": ["hygiene", "does every newly placed gate input keep the full-fallback inventory from growing"],
 };
 
@@ -1323,8 +1326,19 @@ export const RULES = [
     name: "the landing check",
     when: (p) => p.startsWith("tooling/landing/"),
     settled: true,
-    steps: ["tooling"],
+    steps: ["tooling", "services-smoke"],
     arms: [{ kind: "answers", asks: "does a dry run still name a change's landing steps, its deferred steps and the estimate", run: "node tooling/landing/check.ts HEAD --dry-run" }],
+  },
+  {
+    // The landing's slow list (tooling-slow.json): read from both committed
+    // endpoints by the landing service (landing/rules.ts), never by a step.
+    name: "the tooling slow list",
+    when: (/** @type {string} */ p) => p === "tooling/gate/tooling-slow.json",
+    settled: true,
+    steps: ["tooling"],
+    // Its reader's tests; a file leaving it runs through its own change.
+    toolingFiles: ["tooling/landing/tooling-scope.test.ts"],
+    arms: [],
   },
   {
     // The full check after landing (tooling/full-check/service.ts): a service
@@ -1333,7 +1347,7 @@ export const RULES = [
     name: "the full check",
     when: (p) => p.startsWith("tooling/full-check/"),
     settled: true,
-    steps: ["tooling"],
+    steps: ["tooling", "services-smoke"],
     arms: [{ kind: "answers", asks: "does the service still read its state and count the machine", run: "node tooling/full-check/service.ts --status; node tooling/full-check/count.ts" }],
   },
   {
@@ -1383,9 +1397,30 @@ function nodeHarness(path) {
   return NODE_HARNESS.some((p) => path === p || path.startsWith(p.endsWith("/") ? p : `${p}/`));
 }
 
-/** Ordinary changes retain the compiled checks and cheap tree invariants. */
-const ALL_RUST_TARGETS = 'Rust installation catalog requires all targets';
-const ALWAYS = { name: "every change", when: () => true, steps: ["clippy", "tests", "rustfmt", "old-paths", "test-host", "tooling-types", "gate-inputs"], arms: [] };
+/** The selector's own self-test, run as a tooling entry beside the collected test files. */
+export const TOOLING_SELF_TEST = "tooling/gate/owed.mjs";
+/** Every ordinary change owes the cheap tree invariants, seconds each. */
+const ALWAYS = { name: "every change", when: () => true, steps: ["old-paths", "test-host", "tooling-types"], arms: [] };
+/** What compiling and testing Rust owes: only a Rust input owes it. */
+export const RUST_STEPS = ["clippy", "tests", "rustfmt"];
+const RUST_INPUT = "a Rust input";
+const TIMING_LINT = "the test timing lint", TIMING_LINT_TEST = "tooling/gate/test-timing.test.ts";
+/** The rule naming the paths that owe every tooling test file: the step's runner reaches them, or no test file does. */
+const WHOLE_TOOLING_SUITE = "the whole tooling suite: the tooling runner reaches the path, or no test file's declared reach does";
+/**
+ * A path Cargo compiles or configures: the compiler and its runtime, any
+ * workspace package's directory (tooling/cli, tooling/bench, ...), Rust
+ * source, Cargo's manifests, lock and configuration, the toolchain pin and
+ * the format and lint configuration. What a Rust test reads at run time is
+ * not here: it owes `tests` through the declarations' reach.
+ * @param {string} path
+ */
+export function rustInput(path) {
+  return /^(?:compiler|runtime)\//.test(path) || /\.rs$/.test(path)
+    || /(?:^|\/)(?:Cargo\.toml|Cargo\.lock|build\.rs)$/.test(path) || path.startsWith(".cargo/")
+    || /^(?:rust-toolchain(?:\.toml)?|\.?rustfmt\.toml|\.?clippy\.toml)$/.test(path)
+    || crateOf(path) !== null;
+}
 
 /**
  * `{ path, added, deleted }` for the change asked about. A rename or copy is
@@ -1734,7 +1769,12 @@ function stepInputGraph(options) {
       });
     };
     const imports = (file, body) => [...body.matchAll(/(?:from\s+|import\s*\(\s*|require\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => rel(resolve(TREE, dirname(file), m[1])));
-    const map = new InputMap(), byteReaders = new InputMap();
+    // `tooling` keyed by test entry rather than by step: what each collected
+    // test file (and the selector self-test) reaches, so a change owes the
+    // test files that reach it and not the whole suite.
+    // `toolingHarness`: what the step's own runner reaches (the commands all.sh
+    // names for it); a change there changes how every test file runs.
+    const map = new InputMap(), byteReaders = new InputMap(), toolingReach = new InputMap(), toolingHarness = new InputMap();
     const declared = new Set();
     const membership = new Set();
     const directories = new Map();
@@ -1751,101 +1791,81 @@ function stepInputGraph(options) {
     /** @type {Map<string,import('./module-closure.ts').UnavailableInput&{steps:Set<string>}>} */
     const unavailableInputs=new Map();
     const modules = moduleGraph({sourceRoot:TREE,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
-    const directory = (/** @type {import('./module-closure.ts').DirectoryDeclaration|import('./rust-selector-record.ts').RustSelectorRoles['directories'][number]} */ row,/** @type {string} */ step) => {
+    /** The tooling test files each structural fact was read for, beside its
+     * steps (`entries` is a membership row's own field).
+     * @param {{steps:Set<string>,testFiles?:Set<string>}} fact @param {string|undefined} entry */
+    const credit=(fact,entry)=>{if(entry!==undefined)(fact.testFiles??=new Set()).add(entry);};
+    const directory = (/** @type {import('./module-closure.ts').DirectoryDeclaration|import('./rust-selector-record.ts').RustSelectorRoles['directories'][number]} */ row,/** @type {string} */ step,/** @type {string|undefined} */ entry=undefined) => {
       const reader=row.reader==="<entry>"?"tooling/gate/all.sh":row.reader;
       const key=[reader,row.directory,row.kind,row.member??"",row.fixture?.entry??"",row.fixture?.owner??"",JSON.stringify(row.context??null)].join("\0");
-      if(row.member)map.declareMember(row.directory,row.member,step);
+      if(row.member){map.declareMember(row.directory,row.member,step);if(entry!==undefined)toolingReach.declareMember(row.directory,row.member,entry);}
       // A declared data population includes future members. Private grants
       // suppress only their production population and never claim it here.
-      if((row.kind==='data'||row.kind==='inspection'||row.kind==='conservative')&&!row.fixture){map.add(row.directory,step);byteReaders.add(row.directory,step);}
+      if((row.kind==='data'||row.kind==='inspection'||row.kind==='conservative')&&!row.fixture){
+        map.add(row.directory,step);byteReaders.add(row.directory,step);if(entry!==undefined)toolingReach.add(row.directory,entry);
+      }
       const declaration=directories.get(key)??{...row,reader,steps:new Set()};
-      declaration.steps.add(step);directories.set(key,declaration);
+      declaration.steps.add(step);credit(declaration,entry);directories.set(key,declaration);
     };
-    const metadata=(/** @type {Pick<import('./module-closure.ts').InputSnapshot,'optionalFiles'|'memberships'|'observations'|'unavailableInputs'>&Partial<Pick<import('./module-closure.ts').InputSnapshot,'projectMatches'>>} */ snapshot,/** @type {string} */ step)=>{
+    const metadata=(/** @type {Pick<import('./module-closure.ts').InputSnapshot,'optionalFiles'|'memberships'|'observations'|'unavailableInputs'>&Partial<Pick<import('./module-closure.ts').InputSnapshot,'projectMatches'>>} */ snapshot,/** @type {string} */ step,/** @type {string|undefined} */ entry=undefined)=>{
+      const bytes=(/** @type {string} */ path)=>{map.add(path,step);byteReaders.add(path,step);if(entry!==undefined)toolingReach.add(path,entry);};
       for(const row of snapshot.unavailableInputs??[]){
         const key=JSON.stringify(row),fact=unavailableInputs.get(key)??{...structuredClone(row),steps:new Set()};
-        fact.steps.add(step);unavailableInputs.set(key,fact);
+        fact.steps.add(step);credit(fact,entry);unavailableInputs.set(key,fact);
       }
       for(const row of snapshot.optionalFiles.filter(selectionInput)){
         const key=JSON.stringify([row.reader,row.path,row.context.entry,Object.entries(row.context.dataNamespaces).sort()]);
-        const fact=optionalFiles.get(key)??{...row,steps:new Set()};fact.steps.add(step);optionalFiles.set(key,fact);
-        map.add(row.path,step);byteReaders.add(row.path,step);
+        const fact=optionalFiles.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);optionalFiles.set(key,fact);
+        bytes(row.path);
       }
       for(const row of snapshot.memberships){
         const key=JSON.stringify([row.reader,row.directory,row.context.entry,Object.entries(row.context.dataNamespaces).sort()]);
-        const fact=memberships.get(key)??{...row,steps:new Set()};fact.steps.add(step);memberships.set(key,fact);
+        const fact=memberships.get(key)??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);memberships.set(key,fact);
       }
       for(const row of snapshot.projectMatches??[]){
         const key=JSON.stringify([row.reader,row.context.entry,Object.entries(row.context.dataNamespaces).sort(),row.request]);
         const previous=projectMatches.get(key);
         if(previous&&!sameOracleObservation(previous.files,row.files))throw Error('project matches changed during selection: '+row.request.path);
-        const fact=previous??{...structuredClone(row),steps:new Set()};fact.steps.add(step);projectMatches.set(key,fact);
+        const fact=previous??{...structuredClone(row),steps:new Set()};fact.steps.add(step);credit(fact,entry);projectMatches.set(key,fact);
       }
       for(const row of snapshot.observations){
         const key=JSON.stringify([row.reader,row.protocol,row.observation.kind,row.observation.path,row.context.entry,Object.entries(row.context.dataNamespaces).sort(),row.capability??null]);
         const previous=observations.get(key);
         if(previous&&!sameOracleObservation(previous.observation.value,row.observation.value))throw Error('reader observation changed during selection: '+row.observation.path);
-        const fact=previous??{...row,steps:new Set()};fact.steps.add(step);observations.set(key,fact);
+        const fact=previous??{...row,steps:new Set()};fact.steps.add(step);credit(fact,entry);observations.set(key,fact);
         if(!row.observationOnly)delete fact.observationOnly;
         if(previous){
           const causes=new Map(fact.causes.map(value=>[JSON.stringify(value),value]));
           for(const value of row.causes)causes.set(JSON.stringify(value),value);fact.causes=[...causes.values()];
         }
         const dependency=readerObservationDependency(TREE,row);
-        if(!row.observationOnly&&dependency?.bytes){map.add(dependency.path,step);byteReaders.add(dependency.path,step);}
+        if(!row.observationOnly&&dependency?.bytes)bytes(dependency.path);
       }
     };
     /** @type {Map<string,{named:string[],other:string[],data?:string[],directories?:import('./module-closure.ts').DirectoryDeclaration[],bytes?:import('./module-closure.ts').ByteInputDeclaration[],metadata?:Pick<import('./module-closure.ts').InputSnapshot,'optionalFiles'|'memberships'|'observations'|'unavailableInputs'|'projectMatches'>}>} */
     const inferred = new Map();
     const add = (/** @type {string} */ input, /** @type {string} */ step) => { map.add(input, step); };
-    try {return modules.withDescriptions(describe=>{try {for (const m of text.matchAll(/^step "([a-z0-9-]+)"\s+(.+)$/gm)) {
-      const step = m[1], rawCommand = m[2];
-      if(!step||rawCommand===undefined)throw new Error("canonical gate step has no name or command");
-      const command = rawCommand.trim();
-      // Dynamic collection is an execution input just like a literal script
-      // argument. Start from those exact entries so their imports/readers keep
-      // their step reach after all.sh stops naming fixed folder globs.
-      const queue = step === "tooling" ? [...toolingTests.files]
-        : toolingTests.exclusions.filter(row=>row.step===step).map(row=>row.path);
-      const entries = [...queue];
-      // The step's function, and every all.sh function it calls (llvm calls
-      // backend_examples, which runs agree.mjs).
-      const fns = [command.split(/\s+/)[0]];
-      for (let k = 0; k < fns.length; k++) {
-        const body = bodies.get(fns[k]);
-        if (body === undefined) continue;
-        queue.push(...named(body));
-        entries.push(...exact(body));
-        // Called: a function name where a command starts, not any word.
-        for (const m of code(body).matchAll(/(?:^|[;&|(]|\$\(|then|do|else)\s*([a-z_][a-z0-9_]*)\b/gm)) {
-          if (bodies.has(m[1]) && !fns.includes(m[1])) fns.push(m[1]);
-        }
-      }
-      queue.push(...named(` ${command.replace(/^\.\//, "")}`));
-      entries.push(...exact(` ${command.replace(/^\.\//, "")}`));
+    /** One walk of a step's entries: their module graph, then the shell and
+     * Python inference queue. An `entry` also credits every input it reaches
+     * to that tooling test file.
+     * @param {Parameters<Parameters<ReturnType<typeof moduleGraph>['withDescriptions']>[0]>[0]} describe
+     * @param {string} step @param {string[]} moduleEntries @param {string[]} queue @param {string|undefined} entry */
+    const walkWith = (describe, step, moduleEntries, queue, entry) => {
+      const harness = step === "tooling" && entry === undefined;
+      const reach = (/** @type {string} */ input) => { map.add(input, step); if (entry !== undefined) toolingReach.add(input, entry); else if (harness) toolingHarness.add(input, step); };
       // The parser follows import/export declarations, never data strings
       // containing import-shaped text or paths quoted by a private fixture.
       const placed = new Set();
-      // A canonical directory argument is a corpus/data input. Its tracked
-      // members are not host tooling modules whose new URL expressions run.
-      const moduleEntries=[];
-      for(const input of new Set(entries)){
-        if(statSync(join(TREE,input)).isDirectory()){
-          const files=trackedFiles().filter(path=>path.startsWith(input+"/"));
-          directory({reader:"<entry>",directory:input,files,kind:"data"},step);
-          membership.add(input);add(input,step);
-        }else moduleEntries.push(input);
-      }
-      entries.splice(0,entries.length,...moduleEntries);
+      const entries=[...moduleEntries];
       while (entries.length) {
         const batch = [...new Set(entries.splice(0))].filter(input => !placed.has(input));
         if (!batch.length) break;
-        const snapshot=describe(batch, row => directory(row,step),row=>byteReaders.add(row.path,step));
-        metadata(snapshot,step);
+        const snapshot=describe(batch, row => directory(row,step,entry),row=>{byteReaders.add(row.path,step);if(entry!==undefined)toolingReach.add(row.path,entry);});
+        metadata(snapshot,step,entry);
         for(const input of snapshot.placingFiles)declared.add(input);
         for (const input of snapshot.files) {
           if (placed.has(input)) continue;
-          placed.add(input); add(input, step);
+          placed.add(input); reach(input);
         }
         // Corpus bytes are inputs, not host modules: their quoted paths and
         // imports must never turn into readers of unrelated repository data.
@@ -1858,7 +1878,7 @@ function stepInputGraph(options) {
         const input = normalize(queued).split("\\").join("/");
         if (seen.has(input)) continue;
         seen.add(input);
-        add(input, step);
+        reach(input);
         let references=inferred.get(input);
         if(!references){
         const abs = join(TREE, input);
@@ -1899,39 +1919,75 @@ function stepInputGraph(options) {
         }
         inferred.set(input,references);
         }
-        if(references.metadata)metadata(references.metadata,step);
-        for(const row of references.directories??[])directory(row,step);
-        for(const row of references.bytes??[])byteReaders.add(row.path,step);
-        for(const data of references.data??[])add(data,step);
+        if(references.metadata)metadata(references.metadata,step,entry);
+        for(const row of references.directories??[])directory(row,step,entry);
+        for(const row of references.bytes??[]){byteReaders.add(row.path,step);if(entry!==undefined)toolingReach.add(row.path,entry);}
+        for(const data of references.data??[])reach(data);
         queue.push(...references.named, ...references.other);
       }
+    };
+    try {return modules.withDescriptions(describe=>{const walk=(/** @type {string} */ step,/** @type {string[]} */ moduleEntries,/** @type {string[]} */ queue,/** @type {string|undefined} */ entry)=>walkWith(describe,step,moduleEntries,queue,entry);try {for (const m of text.matchAll(/^step "([a-z0-9-]+)"\s+(.+)$/gm)) {
+      const step = m[1], rawCommand = m[2];
+      if(!step||rawCommand===undefined)throw new Error("canonical gate step has no name or command");
+      const command = rawCommand.trim();
+      // Dynamic collection is an execution input just like a literal script
+      // argument. Start from those exact entries so their imports/readers keep
+      // their step reach after all.sh stops naming fixed folder globs.
+      // Each collected tooling test is walked as its own entry, so its reach
+      // is kept per file; the step's other entries (the runner all.sh names)
+      // reach the step without any test file of their own.
+      const attributed = step === "tooling" ? [...toolingTests.files, ...(existsSync(join(TREE, TOOLING_SELF_TEST)) ? [TOOLING_SELF_TEST] : [])] : [];
+      const queue = step === "tooling" ? []
+        : toolingTests.exclusions.filter(row=>row.step===step).map(row=>row.path);
+      const entries = [...queue];
+      // The step's function, and every all.sh function it calls (llvm calls
+      // backend_examples, which runs agree.mjs).
+      const fns = [command.split(/\s+/)[0]];
+      for (let k = 0; k < fns.length; k++) {
+        const body = bodies.get(fns[k]);
+        if (body === undefined) continue;
+        queue.push(...named(body));
+        entries.push(...exact(body));
+        // Called: a function name where a command starts, not any word.
+        for (const m of code(body).matchAll(/(?:^|[;&|(]|\$\(|then|do|else)\s*([a-z_][a-z0-9_]*)\b/gm)) {
+          if (bodies.has(m[1]) && !fns.includes(m[1])) fns.push(m[1]);
+        }
+      }
+      queue.push(...named(` ${command.replace(/^\.\//, "")}`));
+      entries.push(...exact(` ${command.replace(/^\.\//, "")}`));
+      // A canonical directory argument is a corpus/data input. Its tracked
+      // members are not host tooling modules whose new URL expressions run.
+      const moduleEntries=[];
+      for(const input of new Set(entries)){
+        if(statSync(join(TREE,input)).isDirectory()){
+          const files=trackedFiles().filter(path=>path.startsWith(input+"/"));
+          directory({reader:"<entry>",directory:input,files,kind:"data"},step);
+          membership.add(input);add(input,step);
+        }else moduleEntries.push(input);
+      }
+      walk(step,moduleEntries,queue,undefined);
+      for(const entry of attributed)walk(step,[entry],[entry],entry);
     }
     // Reuse ends with the step loop. Detached facts belong to the final
     // graph; Rust selection has no further use for inference snapshots.
     }finally{inferred.clear();}
-    // Cargo routes consume the same canonical graph roles as post-run
-    // validation. Accepted records replace only their expensive discovery.
+    // **What the Rust tests read**, from their declarations
+    // (rust-runtime-inputs.json) and the modules those declarations import,
+    // walked like any step's entries. Compiled reads (`include_str!`, the
+    // crate's own package directory) are the crate graph's, in `owed`. No
+    // stored record is consulted, so a change no Rust test reads owes none.
     const catalogue=new Set(allSteps());
-    /** @type {import('./rust-selector-decision.ts').RustRecordDecision|undefined} */
-    let rustRecord;
-    /** @type {Set<string>} */
-    const allRustSteps=new Set();
-    if(readsRustInputs(catalogue)){
-      const selected=rustSelectorInputs(TREE,rustRuntimeTargets(),message=>console.error(message),trust);
-      rustRecord=selected.decision;
-      if(selected.state==='live'&&selected.allRust)for(const step of ['tests','doctests','addons'])if(catalogue.has(step))allRustSteps.add(step);
-      for(const {target,roles}of selected.targets)for(const step of ['tests','doctests']){
-        if(!catalogue.has(step)||!(step==='tests'?target.unitTests:target.doctests))continue;
-        for(const path of roles.files)map.add(path,step);
-        for(const path of roles.placingFiles)declared.add(path);
-        for(const row of roles.directories)directory(row,step);
-        metadata({...roles,observations:[]},step);
-        for(const row of roles.byteInputs){map.add(row.path,step);byteReaders.add(row.path,step);}
-        for(const row of roles.typedDependencies){
-          const key=JSON.stringify(row),fact=projectedDependencies.get(key)??{...structuredClone(row),steps:new Set()};fact.steps.add(step);projectedDependencies.set(key,fact);
-          if(!row.dependency.observationOnly&&row.dependency.bytes){map.add(row.dependency.path,step);byteReaders.add(row.dependency.path,step);}
-        }
-      }
+    if(catalogue.has('tests')){
+      const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(TREE,RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
+      const rust=moduleGraph({sourceRoot:TREE,declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
+      try{
+        rust.withDescriptions(describeRust=>{
+          const snapshot=describeRust([...declarations.keys()].sort(),row=>directory(row,'tests'),row=>byteReaders.add(row.path,'tests'));
+          metadata(snapshot,'tests');
+          for(const path of snapshot.placingFiles)declared.add(path);
+          for(const path of snapshot.files)map.add(path,'tests');
+        });
+      }finally{rust.close();}
     }
     // **Hand-overs through the runner.** run.mjs gives one step another's
     // output (`if (step.name === "definitions" && plan.includes("integrity-
@@ -1945,7 +2001,7 @@ function stepInputGraph(options) {
       for(const inputs of [map,byteReaders])for(const steps of inputs.values())if(steps.has(giver))steps.add(taker);
       for(const facts of [directories,optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs])for(const row of facts.values())if(row.steps.has(giver))row.steps.add(taker);
     }
-    return { reach: map, byteReaders, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,rustRecord,allRustSteps,
+    return { reach: map, byteReaders, toolingReach, toolingHarness, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
       observationIndex:observations.size?readerObservationIndex(TREE,observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
       projectedIndex:projectedDependencies.size?readerDependencyIndex(projectedDependencies.values(),row=>row.dependency,trackedFiles(),modules.membershipIndex()):undefined,
       membershipIndex:memberships.size?modules.membershipIndex():undefined,tracked:new Set(trackedFiles()) };
@@ -1955,8 +2011,6 @@ function stepInputGraph(options) {
 
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
 export function stepInputs(options) { return stepInputGraph(options).reach; }
-/** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
-export function rustRecordDecision(options) { const row=stepInputGraph(options).rustRecord;return row?structuredClone(row):undefined; }
 
 function declaredInput(/** @type {string} */ path,/** @type {import('./rust-selector-selection.ts').RustSelectorOptions} */ options) {
   const graph=stepInputGraph(options);
@@ -2130,9 +2184,26 @@ function rulesFor(/** @type {string} */ path,/** @type {boolean} */ added) {
 export function owed(changes,options) {
   const trust=rustSelectorTrust(TREE,options);
   const out = [];
+  const metadataGraph=stepInputGraph(trust);
+  /** The tooling test files a path's change owes: those whose entry reaches
+   * it, and the path itself when it is a collected test. A path the step's
+   * own runner reaches, or that no entry reaches, owes the whole suite
+   * (`toolingOwed`), under a rule that names it.
+   * @param {string} path @returns {string[]|"all"} */
+  const toolingOf = (path) => {
+    // What the step's own runner runs on changes how every file runs.
+    if (metadataGraph.toolingHarness.covering(path).size) return "all";
+    const files = new Set(metadataGraph.toolingReach.covering(path));
+    if (isToolingTest(path) && toolingTestStep(path, once("tooling-test-exclusions",()=>readToolingTestExclusions(TREE,allSteps()))) === "tooling") files.add(path);
+    return files.size ? [...files].sort() : "all";
+  };
   // `projects`: the interop projects these steps owe, when the source can
-  // say; otherwise every one (see `interopOwed`).
-  const add = (name, path, steps, extra = {}, projects = null) => {
+  // say; otherwise every one (see `interopOwed`). `tooling`: the test files
+  // its `tooling` step owes, when not those reaching `path` (`toolingOf`).
+  /** @param {string} name @param {string} path @param {readonly string[]} steps
+   * @param {import('./rule-metadata.ts').RuleMetadata} [extra] @param {readonly string[]|null} [projects]
+   * @param {string[]|"all"} [tooling] @returns {any} */
+  const add = (name, path, steps, extra = {}, projects = null, tooling = undefined) => {
     let r = out.find((x) => x.name === name);
     if (!r) { r = { name, paths: [], steps: [], arms: [], precise: true }; out.push(r); }
     Object.assign(r, mergeRuleMetadata(r, extra));
@@ -2147,35 +2218,41 @@ export function owed(changes,options) {
     if (steps.includes("interop")) {
       r.interop = !projects || r.interop === "all" ? "all" : [...new Set([...(r.interop ?? []), ...projects])];
     }
+    if (steps.includes("tooling")) {
+      const files = tooling ?? toolingOf(path);
+      r.tooling = files === "all" || r.tooling === "all" ? "all" : [...new Set([...(r.tooling ?? []), ...files])].sort();
+      // The fallback names each path that widens the step to every file.
+      if (files === "all" && name !== WHOLE_TOOLING_SUITE) add(WHOLE_TOOLING_SUITE, path, ["tooling"], {}, null, "all");
+    }
     return r;
   };
+  /** A structural fact's test entries, or the whole suite when no test read it. */
+  const entriesOf = (/** @type {{steps:Set<string>,testFiles?:Set<string>}} */ row) => row.testFiles?.size ? [...row.testFiles].sort() : "all";
   const full = [];
   const all = crates();
 
   // Structural reads precede prose and record precision: a new Markdown child
   // can change an enumeration even though editing its prose cannot.
-  const metadataGraph=stepInputGraph(trust);
   if(metadataGraph.projectMatches.size&&changes.some((/** @type {import('./reader-metadata.ts').MetadataChange} */ change)=>change.deleted)){
     /** @type {Iterable<StepProjectMatch>} */
     const matches=metadataGraph.projectMatches.values();
     const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source)=>{
       for(const [row,paths]of removedProjectMatches(source.tree,matches,changes,source.revision))
-        for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true});
+        for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
     };
     const base=options?.projectBase??trust.committedSource;
     if(base)compare(base);else withCommittedSelectorSource(TREE,compare);
   }
   if(changes.length)for(const row of metadataGraph.unavailableInputs.values())
-    add('installation inputs unknown: '+row.reason+' (read by '+row.reader+')',changes[0].path,[...row.steps],{precise:false,wide:true});
-  if(changes.length&&metadataGraph.allRustSteps.size)add(ALL_RUST_TARGETS,changes[0].path,[...metadataGraph.allRustSteps],{precise:false,wide:true});
+    add('installation inputs unknown: '+row.reason+' (read by '+row.reader+')',changes[0].path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
   for(const [row,subjects]of metadataGraph.observationIndex?.affected(changes)??[])
-    for(const path of subjects)add(row.observation.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true});
+    for(const path of subjects)add(row.observation.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
   for(const [row,subjects]of metadataGraph.projectedIndex?.affected(changes)??[])
     for(const path of subjects)add(row.dependency.kind+' read by '+row.reader,path,[...row.steps],{precise:false,wide:true});
   if(metadataGraph.membershipIndex)for(const row of metadataGraph.memberships.values()){
     if(!metadataGraph.membershipIndex.affected(row,changes))continue;
     for(const change of changes)if(row.directory===''||change.path===row.directory||change.path.startsWith(row.directory+'/'))
-      add('directory membership read by '+row.reader,change.path,[...row.steps],{precise:false,wide:true});
+      add('directory membership read by '+row.reader,change.path,[...row.steps],{precise:false,wide:true},null,entriesOf(row));
   }
   let ordinary = false;
   for (const change of changes) {
@@ -2221,7 +2298,7 @@ export function owed(changes,options) {
     let unrun = false; // an instrument no step's scripts were found to run
     const matchedRules=rulesFor(path,added);
     for (const rule of matchedRules) {
-      add(rule.name, path, rule.steps, { arms: rule.arms, full: rule.full, wide: rule.wide }, rule.interop?.());
+      add(rule.name, path, rule.steps, { arms: rule.arms, full: rule.full, wide: rule.wide }, rule.interop?.(), rule.toolingFiles);
       gave += rule.steps.length;
       if (rule.full) gave += 1;
       if (rule.settled) settled = true;
@@ -2230,6 +2307,14 @@ export function owed(changes,options) {
     // A settled rule is the claim that no gate step reaches the path, which is
     // the question an unplaced instrument leaves open.
     if (unrun && !settled) unplaced = "an instrument no step's scripts were found to run";
+    // What Cargo compiles or configures owes clippy, rustfmt and the Rust
+    // tests. It places nothing: a Rust input no rule reads still owes the
+    // full gate below.
+    if (rustInput(path)) add(RUST_INPUT, path, RUST_STEPS, { wide: false });
+    // The test timing lint reads every test file and shared fixture module as
+    // data, by its own predicate: exactly those owe its test. Like the Rust
+    // input, this reader places nothing.
+    if (lintsPath(path)) add(TIMING_LINT, path, ["tooling"], { wide: false }, null, [TIMING_LINT_TEST]);
 
     // The crate graph.
     const roots = new Set();
@@ -2243,8 +2328,8 @@ export function owed(changes,options) {
         // Compilation is independent of a harness's runtime byte readers.
         // Embedded source bytes and production dependencies retain the same
         // Cargo unit/doctest routes as a direct Rust source change.
-        const crate=all.get(dir),compiled=['clippy',...(crate.runtimeTargets.some(target=>target.unitTests)?['tests']:[]),...(crate.doctests?['doctests']:[])];
-        const compiledRow=add('a Rust compile input through Cargo',via,compiled,{wide:false});
+        const crate=all.get(dir),compiled=['clippy','rustfmt',...(crate.runtimeTargets.some((/** @type {{unitTests:boolean}} */ target)=>target.unitTests)?['tests']:[]),...(crate.doctests?['doctests']:[])];
+        const compiledRow=add('a Rust compile input through Cargo',via,compiled,{wide:false},null,toolingOf(path));
         if(crate.doctests)compiledRow.doctests=[...new Set([...(compiledRow.doctests??[]),crate.name])];
         gave+=compiled.length;
         if (rules.length === 0) {
@@ -2252,7 +2337,7 @@ export function owed(changes,options) {
           continue;
         }
         for (const rule of rules) {
-          add(dir === root && rulesFor(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.());
+          add(dir === root && rulesFor(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path));
           gave += rule.steps.length + (rule.full ? 1 : 0);
         }
       }
@@ -2307,7 +2392,6 @@ export function owed(changes,options) {
  */
 export function owingByReach(changes, step, options) {
   const rules = /** @type {{name:string,full?:boolean,steps:readonly string[]}[]} */ (owed(changes, options));
-  if (rules.some(rule => rule.name === ALL_RUST_TARGETS)) throw new SelectionInfrastructureError('reach is unknown while the installation catalog owes every Rust target; publish the tree installation first');
   return rules.filter(rule => rule.name !== ALWAYS.name && !rule.name.startsWith('installation inputs unknown') && (rule.full || rule.steps.includes(step))).map(rule => rule.name);
 }
 
@@ -2347,6 +2431,22 @@ export function interopOwed(rules) {
   return [...new Set(owing.flatMap((r) => r.interop))].sort();
 }
 
+/**
+ * Which tooling test files the rules owe: null when they owe no `tooling`,
+ * "all" when the full gate is owed or any rule owing it has a path no test
+ * file reaches, else the files. The runner reads the list from
+ * NTS_TOOLING_FILES and runs only those.
+ * @param {readonly {steps:readonly string[],full?:boolean,tooling?:string[]|"all"}[]} rules
+ * @returns {string[]|"all"|null}
+ */
+export function toolingOwed(rules) {
+  if (!gateSteps(rules).includes("tooling")) return null;
+  if (rules.some((r) => r.full)) return "all";
+  const owing = rules.filter((r) => r.steps.includes("tooling"));
+  if (owing.some((r) => r.tooling === "all" || !r.tooling)) return "all";
+  return [...new Set(owing.flatMap((r) => /** @type {string[]} */ (r.tooling)))].sort();
+}
+
 /** A backend cannot run without this run's measured reference population. */
 export function withTypeScriptOracles(steps) {
   const consumers=programOracleConsumers(STEPS);
@@ -2359,6 +2459,7 @@ export function withTypeScriptOracles(steps) {
   return result;
 }
 
+/** @param {readonly {steps:readonly string[],full?:boolean,wide?:boolean,precise?:boolean}[]} rules @returns {string[]} */
 export function gateSteps(rules) {
   if (rules.length === 0) return [];
   if (rules.every(r => r.precise)) return withTypeScriptOracles([...new Set(rules.flatMap(r => r.steps))]);
@@ -2370,11 +2471,14 @@ export function gateSteps(rules) {
     // The full gate is every core step; a rule both full and wide (the runner,
     // the gate trees' inputs) owes every step there is.
     const every = rules.some((r) => r.full && r.wide);
-    return withTypeScriptOracles(["build", ...ALWAYS.steps, ...all.filter((s) => s !== "build" && !ALWAYS.steps.includes(s) && (every || landing(s)))]);
+    const lead = [...RUST_STEPS, ...ALWAYS.steps];
+    return withTypeScriptOracles(["build", ...lead, ...all.filter((s) => s !== "build" && !lead.includes(s) && (every || landing(s)))]);
   }
-  const always = new Set(ALWAYS.steps);
-  const rest = rules.flatMap((r) => r.steps).filter((s) => !always.has(s) && s !== "build" && landing(s));
-  return withTypeScriptOracles(["build", ...ALWAYS.steps, ...new Set(rest)]);
+  const owedSteps = new Set(rules.flatMap((r) => r.steps));
+  // The Rust checks lead when owed: they hold the longest steps.
+  const lead = [...RUST_STEPS.filter(s => owedSteps.has(s)), ...ALWAYS.steps];
+  const rest = rules.flatMap((r) => r.steps).filter((s) => !lead.includes(s) && s !== "build" && landing(s));
+  return withTypeScriptOracles(["build", ...lead, ...new Set(rest)]);
 }
 
 // **Seen to select before it is trusted**, on the three changes that motivated it.
@@ -2413,10 +2517,10 @@ export function selfTest(options) {
   // Its own steps first, then what the crates that link it add (the CLI, the
   // suite, the bench driver): a crate's own rule never stands in for theirs.
   const order = gateSteps(checkedOwed([{ path: "compiler/codegen/llvm/src/lib.rs", added: false }]));
-  const graph=stepInputGraph(trust),forced=new Set(graph.allRustSteps);
+  const graph=stepInputGraph(trust),forced=new Set();
   for(const row of graph.unavailableInputs.values())for(const step of row.steps)forced.add(step);
-  const ordinaryOrder=order.filter(step=>!forced.has(step)||ALWAYS.steps.includes(step));
-  const expectedOrdinaryPrefix="build clippy tests rustfmt old-paths test-host tooling-types gate-inputs program-oracles llvm llvm-rc assembles";
+  const ordinaryOrder=order.filter(step=>!forced.has(step)||ALWAYS.steps.includes(step)||RUST_STEPS.includes(step));
+  const expectedOrdinaryPrefix="build clippy tests rustfmt old-paths test-host tooling-types program-oracles llvm llvm-rc assembles";
   const ordinaryPrefixLength=expectedOrdinaryPrefix.split(" ").length;
   if (ordinaryOrder.slice(0, ordinaryPrefixLength).join(" ") !== expectedOrdinaryPrefix || !order.includes("corpus") || order.includes("bench-agree")) return `the LLVM backend's steps: ${order.join(" ")}`;
   if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??TREE).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')
@@ -2455,10 +2559,6 @@ function withAcceptedSource(operation) {
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} trust */
 function checkAcceptedSource(trust) {
   const broken=selfTest(trust);
-  if(!broken&&trust.committedSource){
-    const decision=rustRecordDecision(trust);
-    if(decision)reportRustRecordDecisions([{revision:trust.committedSource.revision,decision}],line=>console.log('  '+line));
-  }
   return broken;
 }
 /** The CLI and pooled entry run this same accepted-source self-test. */
@@ -2478,7 +2578,6 @@ function main() {
         return {full:rules.some(rule=>rule.full),reasons:rules.filter(rule=>rule.full).map(rule=>rule.name),policyReasons:rules.filter(rule=>rule.full&&!rule.fallback).map(rule=>rule.name)};
       },inputDirectoryDeclarations(trust));
       const graph=stepInputGraph(trust);
-      if(graph.rustRecord)census.rustSelection={allTargets:graph.allRustSteps.size>0,decision:structuredClone(graph.rustRecord)};
       if(graph.unavailableInputs.size)census.unavailableInputs=inputMetadataDeclarations(trust).unavailableInputs;
       return census;
     },{record:argv.includes("--record"),initialize:argv.includes("--initialize")});
@@ -2486,8 +2585,7 @@ function main() {
       ?withRustSelectorSource(TREE,source=>collect(rustSelectorTrust(TREE,{...accepted,committedSource:source})))
       :collect(accepted);
     if(argv.includes("--json"))console.log(JSON.stringify({census,problems},null,2));
-    else console.log(`gate input placement: ${census.full.length} of ${census.tracked} tracked files owe the full gate; ${census.unplaced.length} unplaced fallback, ${census.policy.length} full by policy; ${census.directories.length} directory declarations, ${census.conservative.length} paths under conservative dependencies`+
-      (census.rustSelection?`; all Rust targets ${census.rustSelection.allTargets?'owed':'selected by reach'}: ${census.rustSelection.decision.reason}`:''));
+    else console.log(`gate input placement: ${census.full.length} of ${census.tracked} tracked files owe the full gate; ${census.unplaced.length} unplaced fallback, ${census.policy.length} full by policy; ${census.directories.length} directory declarations, ${census.conservative.length} paths under conservative dependencies`);
     if(problems.length){console.error(problems.join("\n"));process.exitCode=1;}
     return;
   }

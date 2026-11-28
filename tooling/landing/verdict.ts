@@ -48,7 +48,7 @@ export function verdictPath(home: string, commit: string): string {
 /** An absent contract is the compatibility path for older candidate gates. */
 export function writeLandingVerdict(home: string, input: {
   commit: string; tree: string; submission: string; landing: string; base: string;
-  selected: { selection: Selection; interop: string | null; doctests: string | null;rustRecords?:readonly RustRecordDecisionAtRevision[] };
+  selected: { selection: Selection; interop: string | null; doctests: string | null;rustRecords?:readonly RustRecordDecisionAtRevision[]; tooling?: import('./selection.ts').ToolingScope };
   ran: Ran;
 }): LandingVerdict | undefined {
   const { ran, selected } = input;
@@ -67,7 +67,8 @@ export function writeLandingVerdict(home: string, input: {
     const log = readFileSync(outcome.log ?? join(ran.run, outcome.name + ".log"), "utf8");
     const narrowed = selection.form === "sample" ||
       outcome.name === "interop" && !!selected.interop ||
-      outcome.name === "doctests" && !!selected.doctests;
+      outcome.name === "doctests" && !!selected.doctests ||
+      outcome.name === "tooling" && !!selected.tooling && (selected.tooling.files !== null || selected.tooling.deferred.length > 0);
     return {
       outcome:{...outcome,...(outcome.cpu!==undefined?{cpu_measure:outcome.cpu_measure??GNU_CPU_MEASURE}:{})}, coverage: narrowed ? "selected" : "full",
       notices: [...new Set(log.split("\n").filter(isListedLine).map(line => line.trim()))],

@@ -3,7 +3,7 @@ import {runAsCommand,registerCommandCloser} from "../differential/command-entry/
 import {resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {spawn} from "node:child_process";
-import {mkdirSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
 import {homedir} from "node:os";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
@@ -133,10 +133,11 @@ function reportTimes(result:ToolingResult,root:string):number {
 async function runToolingEntries(files:string[],selectorSelfTest=false):Promise<ToolingResult>{
   if(!process.env.NTS_GATE_TOKENS||process.env.NTS_GATE_TOKEN_HELD){
     if(!selectorSelfTest)return runScopedTooling(files);
-    const clock=hostObservations().now,started=clock(),replies:ToolingEntryReply[]=[],names=['@tooling-tests',TOOLING_SELF_TEST_FILE];
+    const tests=files.filter(file=>resolve(file)!==TOOLING_SELF_TEST_FILE);
+    const clock=hostObservations().now,started=clock(),replies:ToolingEntryReply[]=[],names=[...(tests.length?['@tooling-tests']:[]),TOOLING_SELF_TEST_FILE];
     let failure:unknown;
-    for(const [index,path] of names.entries())try{
-      const result=await runScopedTooling(index===0?files:[path],index===0?{}:{selectorSelfTest:'only'});
+    for(const path of names)try{
+      const result=await runScopedTooling(path==='@tooling-tests'?tests:[path],path==='@tooling-tests'?{}:{selectorSelfTest:'only'});
       replies.push({path,bucket:'tooling',result});
     }catch(error){replies.push({path,bucket:'infrastructure-error',why:String(error)});failure??=error;}
     return toolingFileResults(names,replies,{version:1,wallMs:clock()-started,concurrency:1,files:replies.flatMap(row=>row.result?.times?.files??[])},{},failure);
@@ -161,12 +162,18 @@ runAsCommand(import.meta.url,async()=>{
       const {runToolingWorker}=await import('./tooling-test-worker.ts');
       await runToolingWorker(readToolingRequest(JSON.parse(args[1])));
     } else if(args[0]===TOOLING_COLLECTOR_COMMAND[1]) {
-      if(args.length!==1)throw new ToolingInstrumentError("tooling-setup","the tooling collector takes no file arguments");
-      const {discoverToolingTests}=await import("./tooling-discovery.ts");
+      const {collectorArguments,discoverToolingTests,toolingCollection,TOOLING_SELF_TEST_ENTRY}=await import("./tooling-discovery.ts");
+      const {listed,deferred}=collectorArguments(args.slice(1),process.env);
       const root=resolve(fileURLToPath(new URL("../..",import.meta.url))),selection=discoverToolingTests(root);
       process.stdout.write(`tooling tests: ${selection.files.length} collected, ${selection.exclusions.length} explicitly assigned to another step, ${selection.inventoryCount} inventoried\n`);
       for(const row of selection.exclusions)process.stdout.write(`  ${row.path}: ${row.step} (${row.reason})\n`);
-      process.exitCode=reportTimes(await runToolingEntries(selection.files.map(file=>resolve(root,file)),true),root);
+      const plan=toolingCollection(selection,listed,deferred,path=>existsSync(resolve(root,path)));
+      if(listed.length)process.stdout.write(`tooling tests: ${plan.run.length+plan.deferred.length} listed by the change's reach\n`);
+      for(const path of plan.deferred)process.stdout.write(`  deferred to the full check (slow list): ${path}\n`);
+      for(const path of plan.deleted)process.stdout.write(`  deleted by this change, not run: ${path}\n`);
+      if(!plan.run.length){process.stdout.write('tooling tests: nothing left to run here\n');return;}
+      const selfTest=plan.run.includes(TOOLING_SELF_TEST_ENTRY),files=plan.run.filter(path=>path!==TOOLING_SELF_TEST_ENTRY);
+      process.exitCode=reportTimes(await runToolingEntries((files.length?files:[TOOLING_SELF_TEST_ENTRY]).map(file=>resolve(root,file)),selfTest),root);
     } else if(args[0]==='--step') {
       if(args.length!==2||!args[1])throw new ToolingInstrumentError('tooling-setup','the tooling step runner needs exactly one step name');
       const {toolingTestsForStep}=await import('./tooling-discovery.ts');

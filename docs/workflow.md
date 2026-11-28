@@ -135,12 +135,42 @@ already maps them. Examples:
 | Chromium (`runtime/chromium`, `tooling/chromium`) | Chromium's own tests and binding checks |
 | `runtime/node` | the node module tests and their conformance cases |
 | the compiler (`compiler/`, `runtime/c`) | build, lint, the unit tests of the crates it touches and of the backends, and a smoke sample of the conformance suites on C |
-| the gate or the landing tools (`tooling/gate`, `tooling/landing`, `tooling/full-check`) | their own tests |
+| tooling TypeScript (`tooling/`, outside a Cargo package) | the tree checks and the tooling test files the change reaches |
+| the landing tools (`tooling/landing`, `tooling/full-check`) | those, and `services-smoke`: both services load and a landing dry run of HEAD selects, from the candidate tree |
 | tests only | the new or changed tests, on every backend |
 | docs only | the tree checks, which take seconds |
 
 A Chromium change never waits for the compiler's suites, and a compiler
 change never runs Chromium's.
+
+**Only a Rust input owes the Rust checks.** clippy, rustfmt and the Rust
+tests are owed by `compiler/`, `runtime/`, any Cargo package's directory
+(`tooling/cli`, `tooling/bench`, `tooling/differential`, ...), Rust source,
+Cargo's manifests, lock and configuration, the toolchain pin and the format
+and lint configuration. A path the Rust tests read at run time owes the
+tests alone: the reach of `tooling/gate/rust-runtime-inputs.json`'s
+declarations and the modules they import, walked fresh like any step's
+entries, and the crates' `include_str!` reads. No stored record decides it.
+Every other ordinary change owes only `old-paths`, `test-host` and
+`tooling-types` beyond its readers.
+
+**The tooling step runs the test files a change reaches.** Each collected
+test file is walked as its own entry, so the selector keeps, per file, the
+static imports, `new URL` and reader inputs it reaches. A change owes the
+files whose reach includes a changed path, and every changed test file. A
+path the step's own runner reaches, or one no test file's reach includes,
+owes the whole suite, and the rule naming it lists the path. The landing
+passes the files in `NTS_TOOLING_FILES` and the slow ones in
+`NTS_TOOLING_DEFERRED`, which only its code sets: a shell that sets either is
+refused. The slow list, `tooling/gate/tooling-slow.json`, holds the slowest
+files with their measured seconds; a file in both main's list and the
+change's runs only in the full check, and the landing names each one it
+deferred. A file leaves the list when its rewrite lands. The full check runs
+every file, and `gate-inputs`.
+
+**A tooling-only change proves with its focused tests and `check.ts <commit>
+--dry-run`**, without `inner.ts`. `inner.ts --no-agree` is for a
+change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
 
 The decisions log is append-only: dated entries go at its end, and a correction
 or superseding decision adds a new entry referencing the old one. Its exact

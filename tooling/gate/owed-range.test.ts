@@ -361,8 +361,7 @@ test("a rule cannot narrow its own committed range and dirty policy cannot alter
   git("commit", "-qm", "classify a previously unmatched path");
   const tip = git("rev-parse", "HEAD");
   const selected = selectRange(repo, `${base}..${tip}`);
-  assert.equal(selected.rustRecords?.length,2);
-  for(const row of selected.rustRecords!){assert.equal(row.decision.record,'trusted');assert.match(row.decision.reason,/installation catalog current/);}
+  assert.equal(selected.rustRecords,undefined,'no Rust selector record is consulted');
   const expanded = (v: RuleView) => v.checks.steps === "all" ? v.catalogue : v.checks.steps;
   const oldOnly = expanded(selected.views[0]).filter(s => !expanded(selected.views[1]).includes(s));
   assert.ok(oldOnly.length > 0, "the candidate-only control must really narrow the old obligations");
@@ -485,20 +484,20 @@ test("transitive imports and rule data both prevent stable-selector narrowing wh
   }
 });
 
-test('the CLI self-test keeps accepted Rust answers trusted beside ignored outputs and sees committed input edits',t=>{
+test('the CLI self-test is stable beside ignored outputs and consults no Rust selector record',t=>{
   const directory=mkdtempSync(join(tmpdir(),'owed-committed-self-test-')),repo=join(directory,'repo');
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   const env={...fixtureEnvironment(t),GIT_AUTHOR_NAME:'t',GIT_AUTHOR_EMAIL:'t@t',GIT_COMMITTER_NAME:'t',GIT_COMMITTER_EMAIL:'t@t'};
   const ignored='ignored-control.tsbuildinfo';fixtureRepository(t,repo,env,{ignoredRuntimeInput:ignored});
   const run=()=>execFileSync(process.execPath,['tooling/gate/owed.mjs','--self-test'],{cwd:repo,env,encoding:'utf8',stdio:['ignore','pipe','pipe']});
-  const clean=run();assert.match(clean,/Rust selector [a-f0-9]{12}: trusted;.*installation catalog current/);
+  const clean=run();assert.match(clean,/self-test: each change selects its arms/);
+  assert.doesNotMatch(clean,/Rust selector/,'no record decision is consulted');
   writeFileSync(join(repo,ignored),'retained ignored build output\n');
-  assert.equal(run(),clean,'ignored caller outputs do not change canonical answers or the trusted decision');
+  assert.equal(run(),clean,'ignored caller outputs do not change canonical answers');
   writeFileSync(join(repo,'docs/runtime-input.txt'),'real committed runtime input edit\n');
   const git=(args:string[])=>execFileSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8',stdio:['ignore','pipe','pipe']});
   git(['add','--','docs/runtime-input.txt']);git(['commit','-qm','candidate runtime input changes']);
-  const changed=run();assert.match(changed,/Rust selector [a-f0-9]{12}: stale-live;/);
-  assert.doesNotMatch(changed,/Rust selector [a-f0-9]{12}: trusted;/);
+  assert.equal(run(),clean,'a committed runtime input edit leaves the self-test unchanged');
 });
 
 test("the real unchanged selector reaches a newly added census test without a core fallback",async t=>{
@@ -510,12 +509,13 @@ test("the real unchanged selector reaches a newly added census test without a co
   const base=git("rev-parse","HEAD"),path="tooling/census/new-scope-control.test.ts";
   writeFileSync(join(repo,path),"import {test} from 'node:test';test('new leaf',()=>{});\n");git("add",path);git("commit","-qm","new leaf");
   const selected=selectRange(repo,`${base}..HEAD`);
-  assert.equal(selected.rustRecords?.length,2);
-  for(const row of selected.rustRecords!){assert.equal(row.decision.record,'trusted');assert.match(row.decision.reason,/installation catalog current/);}
+  assert.equal(selected.rustRecords,undefined,'no Rust selector record is consulted');
   assert.deepEqual(selected.candidateNewPaths?.paths,[path]);
   assert.ok(selected.checks.steps.includes("tooling"));
   assert.equal(selected.views.some(view=>view.rules.some(rule=>rule.name==="owes the full gate")),false);
-  assert.deepEqual([...selected.checks.steps].sort(),["build","clippy","gate-inputs","old-paths","rustfmt","test-host","tests","tooling","tooling-types"]);
+  assert.deepEqual([...selected.checks.steps].sort(),["build","old-paths","test-host","tooling","tooling-types"],"a tooling leaf owes no Rust step");
+  assert.ok(selected.checks.tooling?.split("\n").includes(path),"the new test owes itself");
+  assert.ok(selected.checks.tooling!.split("\n").length<20,"and the few files whose type project reads it, never the whole suite");
 });
 
 const LIFETIME_BOUND_MS=120_000;

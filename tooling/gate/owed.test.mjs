@@ -25,13 +25,14 @@ import {spawnTest} from './test-wait.ts';
 import {testScratch} from './test-scratch.ts';
 import {rustSelectorTrust} from './rust-selector-selection.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
+import {discoverToolingTests} from './tooling-discovery.ts';
 
-test('the real selector self-test preserves ordinary order with an explicit missing-catalog fallback',t=>{
+test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
   /** @type {WeakRef<Map<unknown,unknown>>|undefined} */
   let inference;
-  let snapshots=0,phaseSeen=false,refuse=false;
-  const set=Map.prototype.set,error=console.error;
+  let snapshots=0,refuse=false;
+  const set=Map.prototype.set;
   // Observe the actual inference cache, rather than a second fixture cache.
   // Its metadata is a complete snapshot; the final memo stores detached facts.
   // MockTracker retains call arguments, including the snapshots being measured.
@@ -47,20 +48,11 @@ test('the real selector self-test preserves ordinary order with an explicit miss
     }
     return result;
   };
-  t.mock.method(console,'error',
-    /** @param {...unknown} args */
-    (...args)=>{
-    if(typeof args[0]==='string'&&args[0].startsWith('Rust selector ')){
-      assert.ok(inference,'the ordinary step-discovery cache was exercised');
-      assert.equal(queryObjects(InferenceSnapshot),0,'the first completed inference snapshot is released before the Rust phase');
-      assert.equal(inference.deref()?.size??0,0,'step inference is empty before Rust selection/projection');
-      phaseSeen=true;
-    }
-    error(...args);
-  });
   const trust={acceptedRustRecordBlob:null,dependencyCatalog:null};
   assert.equal(selfTest(trust),null);
-  assert.ok(phaseSeen);assert.ok(snapshots>0);
+  assert.ok(snapshots>0);
+  assert.equal(inference?.deref()?.size??0,0,'step inference is empty once the graph is built');
+  assert.equal(queryObjects(InferenceSnapshot),0,'completed inference snapshots are released');
   const inputs=stepInputs(trust),captured=snapshots;
   assert.equal(selfTest(trust),null);
   assert.equal(stepInputs(trust),inputs,'a later call reuses the same memoized final graph');
@@ -678,7 +670,8 @@ test("a quoted runtime/* fixture alias does not make tooling read the Chromium r
   for(const path of ["runtime/chromium/host/host.c", "runtime/chromium/adapter/dom_bridge.cc", "runtime/chromium/examples/todo/main.ts"])
     for(const added of [false, true]) {
       const rules = owed([{path,added}]);
-      assert.deepEqual([...gateSteps(rules)].sort(), everyChangeSteps(), path);
+      // The runtime is a Rust input; the alias adds no tooling reach.
+      assert.deepEqual([...gateSteps(rules)].sort(), [...new Set([...everyChangeSteps(), ...policy.RUST_STEPS])].sort(), path);
       assert.ok(rules.some(rule => rule.name === "the Chromium runtime"));
     }
   assert.deepEqual([...stepsFor("tooling/chromium/processes.ts")].sort(), actualReader);
@@ -710,6 +703,90 @@ test("the real Chromium runtime readers are complete", () => {
   assert.ok(stepsFor('runtime/chromium/dom/types/dom-testing.d.ts').includes('tests'));
 });
 
+test("a leaf tooling change owes the cheap tree checks and only the test files that reach it",()=>{
+  const rules=owed([{path:"tooling/gate/ledger-history.ts",added:false}]),steps=gateSteps(rules);
+  for(const step of ["old-paths","test-host","tooling-types","tooling"])assert.ok(steps.includes(step),step);
+  for(const step of [...policy.RUST_STEPS,"gate-inputs"])assert.ok(!steps.includes(step),"a tooling leaf owes no "+step+": "+steps.join(" "));
+  const files=policy.toolingOwed(rules);
+  assert.ok(Array.isArray(files),"a narrowed scope, not the whole suite");
+  assert.ok(files.includes("tooling/gate/ledger-history.test.ts")&&files.length<20,files.join(" "));
+  // A changed or new test file owes itself, never the whole suite.
+  for(const added of [false,true]){
+    const own=policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.test.ts",added}]));
+    assert.ok(Array.isArray(own)&&own.includes("tooling/gate/ledger-history.test.ts"),String(own));
+  }
+  // A new test owes itself and the lint that reads every test file.
+  const fresh=policy.toolingOwed(owed([{path:"tooling/gate/new-leaf.test.ts",added:true}]));
+  assert.deepEqual(fresh,["tooling/gate/new-leaf.test.ts","tooling/gate/test-timing.test.ts"]);
+});
+
+test("a whole-tree lint that reads files as data owes its test for a fixture module or a test file it scans",()=>{
+  // #1143 went red on test-timing.test.ts alone after a fixture module gained
+  // sleep loops: the lint reads every test file and fixture module as data.
+  for(const path of ["tooling/landing/run-fixture.ts","tooling/landing/queue.test.ts","tooling/gate/new-scanned.test.ts"]){
+    const files=policy.toolingOwed(owed([{path,added:path.includes("new-")}]));
+    assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts"),path+": "+String(files));
+  }
+});
+
+test("the timing lint and its reviewed list keep their own narrow reach, outside the runner's",()=>{
+  // owed.mjs reads only the lint's path predicate (test-code.ts), so the lint
+  // and the reviewed list it checks stay out of the runner's closure.
+  for(const path of ["tooling/gate/test-timing-reviewed.ts","tooling/gate/test-timing.ts"]){
+    const files=policy.toolingOwed(owed([{path,added:false}]));
+    assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts")&&files.length<20,path+": "+String(files));
+  }
+});
+
+test("a hub module owes every test file that reaches it, and the step's runner owes the whole suite by name",()=>{
+  const hub=policy.toolingOwed(owed([{path:"tooling/gate/test-wait.ts",added:false}]));
+  assert.ok(Array.isArray(hub)&&hub.length>50,"a hub keeps a file list: "+(Array.isArray(hub)?hub.length:hub));
+  assert.ok(hub.length<discoverToolingTests(fileURLToPath(new URL("../..",import.meta.url))).files.length,"a hub is not every file");
+  for(const path of ["tooling/gate/tooling-runner.ts","tooling/gate/tooling-file-worker.ts","tooling/gate/tooling-test-runner.ts"]){
+    const runner=owed([{path,added:false}]);
+    assert.equal(policy.toolingOwed(runner),"all",path+" changes how every file runs");
+    assert.ok(runner.some(rule=>rule.name.startsWith("the whole tooling suite")&&/** @type {readonly string[]} */(rule.paths).includes(path)),"the fallback names "+path);
+  }
+});
+
+test("an undeclared tooling path owes the whole suite by name; a declared one its readers",()=>{
+  const unplaced=owed([{path:"tooling/conformance/unplaced-tool.ts",added:true}]);
+  assert.ok(unplaced.some(rule=>rule.full&&/** @type {readonly string[]} */(rule.paths).some(path=>path.startsWith("tooling/conformance/unplaced-tool.ts"))),"an undeclared path keeps the full fallback, named");
+  assert.equal(policy.toolingOwed(unplaced),"all");
+  // A settled rule that owes the step for a tooling path no test reaches
+  // names it; the lint's test is not a reader of an ordinary module.
+  const helper=owed([{path:"tooling/landing/new-helper.ts",added:true}]);
+  assert.ok(!helper.some(rule=>rule.full),"a settled rule places it");
+  assert.equal(policy.toolingOwed(helper),"all");
+  assert.ok(helper.some(rule=>rule.name.startsWith("the whole tooling suite")&&/** @type {readonly string[]} */(rule.paths).includes("tooling/landing/new-helper.ts")));
+  // Control: a module under the same rule that tests import owes just its readers.
+  const read=policy.toolingOwed(owed([{path:"tooling/landing/rerun.ts",added:false}]));
+  assert.ok(Array.isArray(read)&&read.length<20&&!read.includes("tooling/gate/test-timing.test.ts"),String(read));
+  const unread=owed([{path:".github/unread-control.yml",added:true}]);
+  assert.equal(policy.toolingOwed(unread),"all");
+  assert.ok(unread.some(rule=>rule.name.startsWith("the whole tooling suite")&&/** @type {readonly string[]} */(rule.paths).includes(".github/unread-control.yml")));
+  // Control: a rule that names its readers' tests owes just those.
+  assert.deepEqual(policy.toolingOwed(owed([{path:"tooling/gate/tooling-slow.json",added:false}])),["tooling/landing/tooling-scope.test.ts"]);
+  // Control: the same kind of file, declared by the tests that import it.
+  assert.ok(Array.isArray(policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.ts",added:false}]))));
+});
+
+test("a Rust input owes clippy, rustfmt and the Rust tests; a file only tooling reads owes none",()=>{
+  for(const path of ["tooling/bench/src/main.rs","tooling/cli/src/main.rs","compiler/core/src/lib.rs","Cargo.lock","tooling/bench/Cargo.toml","runtime/c/nts_runtime.h"]){
+    const steps=gateSteps(owed([{path,added:false}]));
+    for(const step of policy.RUST_STEPS)assert.ok(steps.includes(step),path+" owes "+step);
+  }
+  // The differential crate executes its TypeScript modules: inside the crate,
+  // they owe its tests. A module a Rust test's declaration imports owes the tests.
+  assert.ok(gateSteps(owed([{path:"tooling/differential/oracle-filesystem.ts",added:false}])).includes("tests"));
+  const declared=gateSteps(owed([{path:"tooling/gate/active-command.ts",added:false}]));
+  assert.ok(declared.includes("tests")&&!declared.includes("clippy"),declared.join(" "));
+  // Control: a module no Rust test reads.
+  const leaf=gateSteps(owed([{path:"tooling/gate/ledger-history.ts",added:false}]));
+  for(const step of policy.RUST_STEPS)assert.ok(!leaf.includes(step),step);
+  assert.ok(!gateSteps(owed([{path:"docs/workflow.md",added:false}])).includes("clippy"));
+});
+
 test("every nested tooling test owes its recursive collector without an unknown-path full gate",()=>{
   for(const path of ["tooling/new/deep/a.test.ts","tooling/bench/run-session.test.ts","tooling/bootstrap/typescript.test.ts","tooling/conformance/web-platform/host-tests.test.ts"]){
     const rules=owed([{path,added:true}]);
@@ -730,7 +807,7 @@ test("the offline Node migration inventory owes its discovered tooling tests", (
     const rules = owed([{path, added}]);
     assert.ok(rules.some(rule => rule.name === "the node migration work-list inventory"));
     assert.ok(!rules.some(rule => rule.full), path);
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "clippy", "gate-inputs", "jvm-members", "old-paths", "rustfmt", "test-host", "tests", "tooling", "tooling-types"], path);
+    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", "tooling", "tooling-types"], path);
     for (const step of ["addons", "profile", "integrity", "bench-agree", "interop"])
       assert.ok(!gateSteps(rules).includes(step), `${path} does not execute ${step}`);
   }
@@ -742,7 +819,7 @@ test("the offline Node transcription proof owes its discovered tooling tests", (
     const rules = owed([{path, added}]);
     assert.ok(rules.some(rule => rule.name === "the node transcription proof"));
     assert.ok(!rules.some(rule => rule.full), path);
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "clippy", "gate-inputs", "jvm-members", "old-paths", "rustfmt", "test-host", "tests", "tooling", "tooling-types"], path);
+    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", "tooling", "tooling-types"], path);
   }
   assert.ok(owed([{path:"tooling/conformance/unplaced-transcription.mjs",added:true}]).some(rule => rule.full));
 });
@@ -905,7 +982,7 @@ test("the tooling load experiment has exact placement and a manual full round", 
 });
 
 test("tool-written result outputs owe tree checks while recorded baselines retain their readers", () => {
-  const tree = new Set(["rustfmt","format","reformat","records","old-paths","primitives","config","licenses","audit","test-host","tooling-types","gate-inputs","benchmark-identities"]);
+  const tree = new Set(["rustfmt","format","reformat","records","old-paths","primitives","config","licenses","audit","test-host","tooling-types","benchmark-identities"]);
   for (const path of ["results/benchmarks/cells.tsv","results/typed-release/cells.tsv","results/suite/corpus.md","results/a-new-tool/measurements.json"]) {
     const got=stepsFor(path);
     assert.ok(got.length>0);
@@ -1194,7 +1271,7 @@ test("a private timing fixture does not make committed step estimates a verdict 
 
 test("Chromium manual assets keep policy checks while matched tooling sources owe the suite", () => {
   const always = everyChangeSteps();
-  assert.ok(always.includes("clippy") && !always.includes("blockers"), `every change owes ${always.join(" ")}`);
+  assert.ok(!always.includes("clippy") && !always.includes("blockers"), `every change owes ${always.join(" ")}`);
   // verify.ts:71 invokes generate.py, and chromium.ts generate reads args.gn.
   // The settled Chromium rule assigns that manual route; no tooling step runs
   // it. Their former suite reach came only from raw config-discovery listings.
@@ -1204,7 +1281,8 @@ test("Chromium manual assets keep policy checks while matched tooling sources ow
     "runtime/chromium/host/host.c", "runtime/chromium/adapter/dom_bridge.cc", "runtime/chromium/examples/todo/main.ts",
     "runtime/chromium/embedder/program/check.ts", "runtime/chromium/docs/lib-dom.md", "runtime/chromium/dom/types/dom-testing.d.ts",
   ]) {
-    const expected=p.startsWith('tooling/')?[...new Set([...always,'jvm-members','tooling-types',...(p.endsWith('.ts')?['tooling']:[])])].sort():always;
+    // The runtime is a Rust input: compiled or read by the Rust tests.
+    const expected=p.startsWith('tooling/')?[...new Set([...always,'jvm-members','tooling-types',...(p.endsWith('.ts')?['tooling']:[])])].sort():[...new Set([...always,...policy.RUST_STEPS])].sort();
     assert.deepEqual([...stepsFor(p)].sort(), expected, p);
   }
 });

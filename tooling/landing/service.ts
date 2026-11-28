@@ -52,7 +52,9 @@ import {hostObservations} from '../gate/host-observations.ts';
 
 export const KEEP_DAYS = 3;
 
-export type Selected = { selection: Selection; kind: ChangeKind; interop: string | null; doctests: string | null;rustRecords?:import('../gate/rust-selector-decision.ts').RustRecordDecisionAtRevision[] };
+export type Selected = { selection: Selection; kind: ChangeKind; interop: string | null; doctests: string | null;rustRecords?:import('../gate/rust-selector-decision.ts').RustRecordDecisionAtRevision[];
+  /** The tooling step's files and slow-list deferrals (selection.ts); absent, the whole suite. */
+  tooling?: import('./selection.ts').ToolingScope };
 export type Config = {
   home: string; root: string; remote: string | null; tree: string; target: string; pool: Pool | null;
   env?: NodeJS.ProcessEnv;
@@ -224,7 +226,8 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
     const { selected, steps, run, ran } = checked;
-    const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
+    const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection),
+      ...(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? { deferred_tests: selected.tooling.deferred } : {}), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'});
     if (ran.state === "red") return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
     if (ran.state === "held") return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}` });
@@ -278,7 +281,8 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
     queue.update({ run, selected_at: new Date(selectedAt).toISOString() });
     queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `${steps.join(" ")} on ${short(tip)}, ~${Math.round(selected.selection.estimate.seconds)} s` });
-    config.log(`${short(entry.sha)} as ${short(tip)} on main ${short(base)}: ${steps.join(" ") || "nothing to run"}; deferred ${deferredSteps(selected.selection).join(" ") || "none"}`);
+    config.log(`${short(entry.sha)} as ${short(tip)} on main ${short(base)}: ${steps.join(" ") || "nothing to run"}; deferred ${deferredSteps(selected.selection).join(" ") || "none"}`
+      +(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? `; slow tests left to the full check: ${selected.tooling.deferred.join(" ")}` : ""));
     let ran: Ran;
     if (!steps.length) ran = { state: "green", message: "nothing to run", run, steps: [], pending: [], refresh: [], wall_s: 0 };
     else {
@@ -293,6 +297,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       try { config.prepare(tip); }
       catch (error) { return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` }) }; }
       ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, steps, interop: selected.interop, doctests: selected.doctests,
+        ...(selected.tooling ? { tooling: selected.tooling } : {}),
         rustRecords:selected.rustRecords,handover:selectionHold,
         ceiling: landingCeiling(selected.selection.estimate.seconds),
         env: config.env,signal:cancellation?.signal,drainRetry:cancellation?.waitForRetry,

@@ -64,8 +64,44 @@ export type Landing = {
   for?: string[];
   seconds: number; cost: StepCost;
 };
-export type Why = "after landing" | "not its own fixtures" | "sample not built yet" | "over the budget" | "no landing form";
-export type Deferred = { step: string; why: Why; sample?: string };
+export type Why = "after landing" | "not its own fixtures" | "sample not built yet" | "over the budget" | "no landing form" | "slow tests";
+/** `files`: the slow-listed tooling test files a change reached, which only the full check runs. */
+export type Deferred = { step: string; why: Why; sample?: string; files?: string[] };
+/**
+ * What the `tooling` step runs at landing: `files`, the test files the
+ * change's reach owes (null: the whole suite), less `deferred`, the slow
+ * list's files among them, which run only in the full check.
+ */
+export type ToolingScope = { files: string[] | null; deferred: string[] };
+
+/**
+ * The landing's tooling scope from the rules' scope (`Checks.tooling`, null
+ * for the whole suite) and the slow lists of main and of the change: a file
+ * is deferred only when both list it, so a change cannot defer its own tests.
+ */
+export function toolingScope(scope: string | null, mainSlow: readonly string[], tipSlow: readonly string[]): ToolingScope {
+  const tip = new Set(tipSlow), slow = [...new Set(mainSlow)].filter(path => tip.has(path)).sort();
+  if (scope === null) return { files: null, deferred: slow };
+  const owed = [...new Set(scope.split("\n").filter(Boolean))].sort(), deferred = new Set(slow);
+  return { files: owed.filter(path => !deferred.has(path)), deferred: owed.filter(path => deferred.has(path)) };
+}
+
+/** The tooling scope of a change that owes the tooling step; a change that owes none has none, and defers no slow test. */
+export function owedToolingScope(steps: readonly string[] | "all", scope: string | null, mainSlow: readonly string[], tipSlow: readonly string[]): ToolingScope | undefined {
+  return steps === "all" || steps.includes("tooling") ? toolingScope(scope, mainSlow, tipSlow) : undefined;
+}
+
+/** The slow list's paths (tooling/gate/tooling-slow.json), or none when absent. */
+export function readToolingSlow(text: string | null): string[] {
+  if (text === null) return [];
+  const value = JSON.parse(text) as { version?: unknown; files?: unknown };
+  if (value.version !== 1 || !Array.isArray(value.files)) throw new Error("invalid tooling slow list");
+  return value.files.map(row => {
+    const { path, seconds } = (row ?? {}) as { path?: unknown; seconds?: unknown };
+    if (typeof path !== "string" || !/^tooling\/\S+$/.test(path) || typeof seconds !== "number" || !(seconds > 0)) throw new Error(`invalid tooling slow list row: ${JSON.stringify(row)}`);
+    return path;
+  });
+}
 export type Estimate = {
   seconds: number; build: number; work: number; longest: number; longestStep: string | null;
   /** What the steps that never move cost alone: above the budget, nothing deferrable is to blame. */
@@ -83,6 +119,10 @@ export type SelectionInput = {
   rows: ReadonlyMap<string, StepRow>;
   cost: (step: string) => StepCost;
   budget: Budget;
+  /** The tooling step's scope, when the rules narrowed it or a slow list applies. */
+  tooling?: ToolingScope;
+  /** The share of the whole suite that scope runs: its cost scales with it. */
+  toolingShare?: number;
 };
 
 /** The steps that never move to the full check. */
@@ -91,14 +131,20 @@ const FIXED = new Set(["tree", "as-is"]);
 export function landingSelection(input: SelectionInput): Selection {
   const owed = input.owed.steps === "all" ? [...input.catalogue] : [...input.owed.steps];
   const deferred: Deferred[] = [];
+  // Slow tests the change reached run only in the full check; a scope with
+  // nothing else left defers the whole step.
+  const slow = owed.includes("tooling") && input.tooling?.deferred.length ? input.tooling.deferred : [];
+  const toolingEmpty = owed.includes("tooling") && input.tooling?.files?.length === 0;
   const chosen = new Map<string, Landing>();
   const land = (step: string, form: Landing["form"], owedStep?: string) => {
     const known = chosen.get(step);
     if (known) { if (owedStep) known.for = [...(known.for ?? []), owedStep]; return; }
-    const cost = input.cost(step);
+    const full = input.cost(step), share = step === "tooling" ? input.toolingShare : undefined;
+    const cost = share === undefined ? full : { ...full, cpu: full.cpu * share, ...(full.wall === undefined ? {} : { wall: full.wall * share }) };
     chosen.set(step, { step, form, ...(owedStep ? { for: [owedStep] } : {}), cost, seconds: stepSeconds(cost, input.rows.get(step), input.budget) });
   };
   for (const step of owed) {
+    if (step === "tooling" && toolingEmpty) continue;
     const row = input.table[step];
     if (!row) { deferred.push({ step, why: "no landing form" }); continue; }
     if (row.form === "tree" || row.form === "as-is") land(step, row.form);
@@ -178,6 +224,7 @@ export function landingSelection(input: SelectionInput): Selection {
   for (const step of input.owed.reach ?? []) {
     if (!owed.includes(step) && !kept.has(step) && !final.some(d => d.step === step)) final.push({ step, why: "after landing" });
   }
+  if (slow.length) final.push({ step: "tooling", why: "slow tests", files: [...slow] });
   const total = estimate(landing, input.budget);
   const alone = estimate(landing.filter(s => fixed.has(s.step)), input.budget).seconds;
   return { owed, landing, deferred: final, estimate: { ...total, fixed: alone }, budget: input.budget, fits: total.seconds <= input.budget.seconds };
@@ -310,6 +357,7 @@ export function describeSelection(selection: Selection): string {
   lines.push(`deferred to the full check (${deferredSteps(selection).length}):`);
   if (!selection.deferred.length) lines.push("  none");
   for (const [why, rows] of groups) lines.push(`  ${why}: ${rows.map(d => d.sample && why !== "after landing" ? `${d.step} (${d.sample})` : d.step).join(" ")}`);
+  for (const d of selection.deferred) for (const file of d.files ?? []) lines.push(`    ${file}`);
   const parts = [`build ${minutes(e.build)}`, `work ${minutes(e.work)} on ${budget.slots} slots`, `longest ${e.longestStep ?? "none"} ${minutes(e.longest)}`];
   lines.push(`estimate: ${minutes(e.seconds)} of ${minutes(budget.seconds)} (${parts.join(", ")})`);
   if (!selection.fits) lines.push(`  over the budget: the steps that never move take ~${minutes(e.fixed)} on their own`);

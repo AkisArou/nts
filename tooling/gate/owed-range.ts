@@ -20,7 +20,7 @@ import {installationCatalogTrust,installationCatalogPath,installationIdentityPat
 import {readDependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
 
 type Arm = { kind: string; asks: string; run: string; if?: string };
-type Rule = { name: string; paths: string[]; steps: string[]; arms: Arm[]; full?: boolean; wide?: boolean; doctests?: string[] };
+type Rule = { name: string; paths: string[]; steps: string[]; arms: Arm[]; full?: boolean; wide?: boolean; doctests?: string[]; tooling?: string[] | "all" };
 export type StepSuccessors = Record<string, { steps: string[]; reason?: string }>;
 export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
 export type RangeSelection = { base: string; tip: string; checks: Checks; views: RuleView[]; candidateNewPaths?: { identity: string; paths: string[] }; acceptedRustRecord?: {revision:string;blob:string}|null;rustRecords?:RustRecordDecisionAtRevision[] };
@@ -170,6 +170,7 @@ function readView(text: string, revision: string): RuleView {
       || (view.checks.steps !== "all" && !strings(view.checks.steps))
       || (view.checks.interop !== null && typeof view.checks.interop !== "string")
       || (view.checks.doctests != null && typeof view.checks.doctests !== "string")
+      || (view.checks.tooling != null && typeof view.checks.tooling !== "string")
       || !Array.isArray(view.rules) || view.rules.some(r => !r || typeof r.name !== "string" || !strings(r.paths) || !strings(r.steps) || !Array.isArray(r.arms))) {
     throw new Error(`invalid owed selection at ${revision}`);
   }
@@ -216,6 +217,7 @@ export function unionViews(views: RuleView[]): Checks {
     // selected project/crate subset in either endpoint.
     if (successors.includes("interop")) expanded[0].interop = null;
     if (successors.includes("doctests")) expanded[0].doctests = null;
+    if (successors.includes("tooling")) expanded[0]!.tooling = null;
     return successors;
   });
   const joined = unionChecks(expanded[0], expanded[1]);
@@ -379,9 +381,12 @@ async function endpoint(tree: string, revision: string, changes:PathChange[],tru
     const rules: Rule[] = m.owed(paths,trust);
     const projects = typeof m.interopOwed==="function"?m.interopOwed(rules):null;
     const doctests = [...new Set(rules.flatMap(r => r.doctests ?? []))];
+    // Older rules owe the whole tooling suite: no scope.
+    const tooling = typeof m.toolingOwed==="function"?m.toolingOwed(rules):null;
     return { revision, checks: { steps: rules.some(r => r.full && r.wide) ? "all" : m.gateSteps(rules),
       interop: Array.isArray(projects) && projects.length ? projects.join(" ") : null,
-      doctests: doctests.length ? doctests.join(" ") : null },
+      doctests: doctests.length ? doctests.join(" ") : null,
+      tooling: Array.isArray(tooling) && tooling.length ? tooling.join("\n") : null },
       catalogue: m.allSteps(), ...(m.STEP_SUCCESSORS === undefined ? {} : { successors: m.STEP_SUCCESSORS }),
       rules };
   };

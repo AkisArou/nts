@@ -7,7 +7,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} fro
 import {join,resolve} from "node:path";
 import {tmpdir} from "node:os";
 import {fileURLToPath} from "node:url";
-import {collectToolingTests,discoverToolingTests,isToolingTest,parseToolingTestExclusions,toolingTestInventory,toolingTestStep,toolingTestsForStep,validateToolingCoverage,type ToolingTestExclusion} from "./tooling-discovery.ts";
+import {collectorArguments,collectToolingTests,discoverToolingTests,isToolingTest,parseToolingTestExclusions,toolingCollection,toolingTestInventory,toolingTestStep,toolingTestsForStep,validateToolingCoverage,TOOLING_SELF_TEST_ENTRY,type ToolingTestExclusion} from "./tooling-discovery.ts";
 import {STEPS} from './step-table.mjs';
 import {shellCommands} from './shell-commands.ts';
 
@@ -117,4 +117,27 @@ test("the actual tooling tree has no test outside collection or the named exclus
   assert.equal(result.exclusions.find(row=>row.path===population)?.step,'integrity');
   assert.equal(toolingTestStep(population,result.exclusions),'integrity');
   assert.equal(isToolingTest("tooling/another/nested.test.mjs"),true);
+});
+
+test("a collection runs the listed entries, less the deferred, and refuses a path the step does not own",()=>{
+  const selection={files:["tooling/a.test.ts","tooling/b.test.ts","tooling/c.test.ts"],exclusions:[{path:"tooling/wide.test.ts",step:"integrity",reason:"wide"}]};
+  const present=new Set(["tooling/a.test.ts","tooling/b.test.ts","tooling/c.test.ts","tooling/wide.test.ts","tooling/helper.ts"]);
+  const exists=(path:string)=>present.has(path);
+  assert.deepEqual(toolingCollection(selection,[],[],exists),{run:["tooling/a.test.ts","tooling/b.test.ts","tooling/c.test.ts",TOOLING_SELF_TEST_ENTRY].sort(),deferred:[],deleted:[]},"no list: every entry and the selector self-test");
+  assert.deepEqual(toolingCollection(selection,["tooling/b.test.ts","tooling/a.test.ts"],["tooling/b.test.ts"],exists),{run:["tooling/a.test.ts"],deferred:["tooling/b.test.ts"],deleted:[]});
+  assert.deepEqual(toolingCollection(selection,[],["tooling/c.test.ts"],exists).deferred,["tooling/c.test.ts"],"the whole suite less the slow list");
+  assert.deepEqual(toolingCollection(selection,["tooling/a.test.ts","tooling/gone.test.ts"],[],exists),{run:["tooling/a.test.ts"],deferred:[],deleted:["tooling/gone.test.ts"]},"a deleted entry is reported, not run");
+  assert.throws(()=>toolingCollection(selection,["tooling/helper.ts"],[],exists),/listed path tooling\/helper\.ts is not a collected tooling test entry/);
+  assert.throws(()=>toolingCollection(selection,["tooling/wide.test.ts"],[],exists),/belongs to step integrity/);
+  assert.throws(()=>toolingCollection(selection,[],["tooling/helper.ts"],exists),/deferred path/);
+});
+
+test("the collector's arguments: files, after an optional --defer list closed by --",()=>{
+  assert.deepEqual(collectorArguments([]),{listed:[],deferred:[]});
+  assert.deepEqual(collectorArguments(["tooling/a.test.ts"]),{listed:["tooling/a.test.ts"],deferred:[]});
+  assert.deepEqual(collectorArguments(["--defer","tooling/s.test.ts","--","tooling/a.test.ts"]),{listed:["tooling/a.test.ts"],deferred:["tooling/s.test.ts"]});
+  assert.throws(()=>collectorArguments(["--defer","tooling/s.test.ts"]),/ends with --/);
+  assert.throws(()=>collectorArguments(["--all"]),/takes files, not --all/);
+  assert.deepEqual(collectorArguments([],{NTS_TOOLING_FILES:"tooling/new folder/a.test.ts\ntooling/b.test.ts",NTS_TOOLING_DEFERRED:"tooling/s.test.ts"}),
+    {listed:["tooling/new folder/a.test.ts","tooling/b.test.ts"],deferred:["tooling/s.test.ts"]},"a landing's lists, one path per line, spaces kept");
 });

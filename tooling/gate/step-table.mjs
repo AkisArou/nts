@@ -112,6 +112,10 @@ export const STEPS = [
   { name: "tooling-types", slots: 1, treeOnly: true, doc: "every tooling module is strictly checked; legacy diagnostics may only fall" },
   { name: "gate-inputs", slots: 1, treeOnly: true, doc: "the inventory of full-gate inputs may only fall" },
   { name: "test-host", slots: 1, treeOnly: true, doc: "test dependencies obey host observation ownership" },
+  // No committed baseline: the by-hand run (#1136) took 4.9 min wall and
+  // 4.8 CPU minutes, 344 s of it waiting for memory a gate step never waits
+  // for; the selection itself is two endpoint graphs of about 2 min each.
+  { name: "services-smoke", slots: 1, bound: 1200, doc: "both services load, and a landing dry run of HEAD selects" },
   // A test entry owns one measured case lease and an independently bounded
   // worker. Idle controllers hold no case promise; files use the shared pool.
   { name: "tooling", elastic: true, slots: 15, min: 1, doc: "the gate's own tools pass their tests", capabilities: ["jvm", "android"] },

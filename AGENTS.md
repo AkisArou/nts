@@ -208,7 +208,17 @@ full check holds it to (all.sh's `test262_cases`, `test262_builtins_cases`,
 against a pin). They take minutes, and they caught seventeen regressions that
 fixtures, examples and blockers did not.
 
-Before you land, run `node tooling/gate/inner.ts --no-agree`. It uses the gate's
+**A tooling-only change proves with its focused tests and `node
+tooling/landing/check.ts <commit> --dry-run`**, without `inner.ts`.
+Tooling-only means every path is tooling TypeScript, a tooling script or
+docs; Rust under `tooling/` (any Cargo package's directory) is not. Its
+landing owes the tree checks and the tooling test files its change reaches
+(the tests whose declared imports and readers include a changed path), less
+the slow list in `tooling/gate/tooling-slow.json`, which only the full check
+runs.
+
+Before a change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust
+crate lands, run `node tooling/gate/inner.ts --no-agree`. It uses the gate's
 formatting and Clippy commands, builds a fresh compiler, seals the oracle
 capability and tests every crate you touched *and the backend crates*
 (`nts-codegen-{c,llvm,jvm}`). Its test owner sets `NTS_CHECKERS=1` to bound each

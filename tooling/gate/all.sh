@@ -2546,6 +2546,9 @@ step "compile-time-rc" compile_time_rc
 # Every tooling/**/*.test.{ts,mjs}, except exact entries assigned to another
 # step in tooling-test-exclusions.json. Discovery checks its coverage against
 # an independent inventory before the existing scoped test runner starts.
+# A landing narrows it to the files its change reaches (NTS_TOOLING_FILES)
+# and leaves the slow list to the full check (NTS_TOOLING_DEFERRED), which
+# the runner reads; both are set by the landing's code, never by a shell.
 tooling_tests() {
   if [ -n "${NTS_GATE_RUN_DIR:-}" ]; then
     tooling_log="$NTS_GATE_RUN_DIR/tooling-tests.raw.log"
@@ -2566,6 +2569,23 @@ tooling_tests() {
   return $status
 }
 step "tooling" tooling_tests
+# The landing check and the full check start from their own commands: a
+# change to either loads both services' module graphs and runs a landing dry
+# run of HEAD from the candidate tree, so it cannot land a service that fails
+# to load or a selection that fails to select. Neither reads the machine's
+# queue or state, which other versions write: the dry run takes the costs of
+# an empty record, and inside this step it holds the step's own memory
+# reservation (memory-ledger.ts `reserveJob`), so it never waits behind the
+# landing that runs it.
+services_smoke() {
+  smoke_costs=$(mktemp -d "${TMPDIR:-$HOME/.cache}/services-smoke.XXXXXX") || return 2
+  node --input-type=module -e "await import('./tooling/full-check/service.ts');await import('./tooling/landing/service.ts')" &&
+    node tooling/landing/check.ts HEAD --dry-run --costs "$smoke_costs/costs.json"
+  smoke_status=$?
+  rm -rf "$smoke_costs"
+  return $smoke_status
+}
+step "services-smoke" services_smoke
 step "test-host" node tooling/gate/test-host-audit.ts
 step "tooling-types" node tooling/gate/tooling-types.ts
 step "gate-inputs" node tooling/gate/owed.mjs --full-census

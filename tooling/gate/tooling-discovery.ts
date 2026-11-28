@@ -53,7 +53,11 @@ export function collectToolingTests(root:string):string[] {
       if(entry.name==="node_modules")continue;
       const child=`${path}/${entry.name}`;
       if(entry.isDirectory())walk(child);
-      else if(entry.isFile()&&isToolingTest(child))files.push(child);
+      else if(entry.isFile()&&isToolingTest(child)){
+        // A landing passes its narrowed list one path per line.
+        if(/[\r\n]/.test(child))throw new Error(`tooling test entry path holds a line break: ${JSON.stringify(child)}`);
+        files.push(child);
+      }
       else if(entry.isSymbolicLink()&&isToolingTest(child))throw new Error(`tooling test entry must be a regular file: ${child}`);
     }
   }
@@ -86,6 +90,45 @@ export function discoverToolingTests(root:string):{files:string[];exclusions:Too
   const files=collectToolingTests(root).filter(path=>!excluded.has(path));
   validateToolingCoverage(inventory,files,exclusions);
   return {files,exclusions,inventoryCount:inventory.length};
+}
+/** What a collection runs: every collected entry, or the listed ones. */
+export type ToolingCollection={run:string[];deferred:string[];deleted:string[]};
+/** The selector self-test entry, beside the collected test files. */
+export const TOOLING_SELF_TEST_ENTRY='tooling/gate/owed.mjs';
+/**
+ * The entries a `--collect` run starts: the listed files when a landing lists
+ * them, else every collected entry and the selector self-test, less the
+ * deferred ones. A listed or deferred path must be a collected entry; one the
+ * change deleted is reported, not run. Anything else is refused by name, so a
+ * narrowed list can never name a file the step does not own.
+ */
+export function toolingCollection(selection:{files:readonly string[];exclusions:readonly ToolingTestExclusion[]},listed:readonly string[],deferred:readonly string[],exists:(path:string)=>boolean):ToolingCollection{
+  const owned=new Set([...selection.files,TOOLING_SELF_TEST_ENTRY]),deleted=new Set<string>();
+  const check=(path:string,role:string):boolean=>{
+    if(owned.has(path))return true;
+    const assigned=selection.exclusions.find(row=>row.path===path);
+    if(assigned)throw new ToolingInstrumentError('tooling-setup',`${role} tooling entry ${path} belongs to step ${assigned.step}, not tooling`);
+    if(exists(path))throw new ToolingInstrumentError('tooling-setup',`${role} path ${path} is not a collected tooling test entry`);
+    deleted.add(path);return false;
+  };
+  const wanted=listed.length?[...new Set(listed)].filter(path=>check(path,'listed')):[...owned];
+  const skip=new Set([...new Set(deferred)].filter(path=>check(path,'deferred')));
+  return {run:wanted.filter(path=>!skip.has(path)).sort(),deferred:wanted.filter(path=>skip.has(path)).sort(),deleted:[...deleted].sort()};
+}
+/** `--collect [--defer <file>... --] [<file>...]`: the listed entries, or
+ * every collected one, less the deferred. A landing's code sets the same two
+ * lists in NTS_TOOLING_FILES and NTS_TOOLING_DEFERRED, one path per line. */
+export function collectorArguments(args:readonly string[],env:NodeJS.ProcessEnv={}):{listed:string[];deferred:string[]}{
+  const lines=(value:string|undefined)=>(value??'').split('\n').filter(Boolean);
+  const deferred:string[]=lines(env.NTS_TOOLING_DEFERRED);let rest=[...args];
+  if(rest[0]==='--defer'){
+    const end=rest.indexOf('--');
+    if(end<0)throw new ToolingInstrumentError('tooling-setup','the tooling collector\'s --defer list ends with --');
+    deferred.push(...rest.slice(1,end));rest=rest.slice(end+1);
+  }
+  const option=rest.find(arg=>arg.startsWith('-'));
+  if(option!==undefined)throw new ToolingInstrumentError('tooling-setup',`the tooling collector takes files, not ${option}`);
+  return {listed:[...rest,...lines(env.NTS_TOOLING_FILES)],deferred};
 }
 /** Named wide owners run precisely the entries assigned by the same table
  * that removes them from ordinary tooling collection. */

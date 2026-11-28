@@ -95,7 +95,8 @@ export type StepResult = {
 };
 export type Ran = { state: "green" | "red" | "held" | "cancelled"; message: string; run: string; steps: StepResult[]; pending: string[]; refresh: string[]; wall_s: number;
   /** The narrowing the rules chose, so `check.ts rerun` runs a step as the landing did. */
-  scopes?: { interop: string | null; doctests: string | null };
+  /** `tooling`: the tooling step's files and the slow tests left to the full check, when it ran narrowed. */
+  scopes?: { interop: string | null; doctests: string | null; tooling?: import('./selection.ts').ToolingScope };
   rustRecords?:RustRecordDecisionAtRevision[];
   contract?: VerdictContract; binaries?: BinaryIdentities };
 export type RunOptions = {
@@ -104,6 +105,8 @@ export type RunOptions = {
   /** The landing steps, as all.sh names them; `build` is the compiler's build. */
   steps: readonly string[];
   interop?: string | null; doctests?: string | null;
+  /** The tooling step's files and slow-list deferrals (selection.ts). */
+  tooling?: import('./selection.ts').ToolingScope;
   /** The launcher's environment: only its host capabilities reach a step. */
   env?: NodeJS.ProcessEnv;
   /** The priority this run reserves memory at: the service's landings by default; `check.ts rerun` names an agent's. */
@@ -264,7 +267,8 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
   let probeContract: (() => Promise<VerdictContract | undefined>) | undefined;
   const finish = (state: Ran["state"], message: string): Ran => {
     const ran: Ran = { state, message, run, steps: results, ...recordLines(run), wall_s: (clock.wallNow() - started) / 1000,
-      scopes: { interop: options.interop ?? null, doctests: options.doctests ?? null },
+      scopes: { interop: options.interop ?? null, doctests: options.doctests ?? null,
+        ...(options.tooling && options.steps.includes("tooling") ? { tooling: options.tooling } : {}) },
       ...(rustRecords?{rustRecords}:{}),
       };
     return ran;
@@ -286,6 +290,8 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
       // The scopes the rules narrowed a step to: the touched crates' doc tests, the interop projects a change reaches.
       ...(options.doctests && options.steps.includes("doctests") ? { NTS_DOCTEST_CRATES: options.doctests } : {}),
       ...(options.interop && options.steps.includes("interop") ? { NTS_INTEROP_PROJECTS: options.interop } : {}),
+      ...(options.tooling?.files?.length && options.steps.includes("tooling") ? { NTS_TOOLING_FILES: options.tooling.files.join("\n") } : {}),
+      ...(options.tooling?.deferred.length && options.steps.includes("tooling") ? { NTS_TOOLING_DEFERRED: options.tooling.deferred.join("\n") } : {}),
       // A stuck step holds the queue for minutes, not the hour the full check allows.
       ...(options.ceiling !== undefined ? { NTS_GATE_STEP_CEILING_S: String(options.ceiling) } : {}),
       ...options.owned,

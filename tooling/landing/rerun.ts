@@ -9,7 +9,7 @@
 //   - the step, which must be one the landing ran, with the compiler's build
 //     first when the landing built one;
 //   - the narrowing the rules chose (landing.json's `scopes`: the interop
-//     projects and doc-test crates), and the landing's ceiling;
+//     projects, doc-test crates and tooling test files), and the landing's ceiling;
 //   - the host capabilities the landing's runner recorded (summary.json's
 //     `environment.host`: JAVA_HOME, ANDROID_HOME, PATH, ...), never the
 //     caller's shell, so a unit that dropped them cannot drop them here. Only
@@ -155,6 +155,7 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   say(`${describeRerun(plan, step)}; runs ${plan.steps.join(" ")}; logs ${run}`);
   const ran = await (options.runSteps ?? runLanding)({
     tree, target: join(tree, "target"), run, commit: plan.commit, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
+    ...(plan.recorded.scopes?.tooling ? { tooling: plan.recorded.scopes.tooling } : {}),
     priority: "agent", signal, env: plan.env,
     ...(plan.result.estimate_s !== undefined ? { ceiling: landingCeiling(plan.result.estimate_s) } : {}),
     owned: { ...(traceRustInputs ? { NTS_RUST_INPUT_TRACE: join(run, "rust-inputs"), NTS_GATE_COSTS_DIR: join(run, "observation-costs") } : {}), ...options.owned },
