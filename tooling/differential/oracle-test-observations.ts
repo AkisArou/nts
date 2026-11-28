@@ -1,3 +1,9 @@
+import {createHash} from 'node:crypto';
+import {dirname,join,resolve,sep} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import type {OracleExecutionIO,OracleIdentity,OraclePrepared,OracleRuntimeNode} from './oracle-emit.ts';
+import {capturedModuleIdentity,oracleModuleHooks,OracleResolutionDomain,ORACLE_NODE_RESOLUTION_RECIPE,oracleRuntimeQueryFacts,type OracleHookInputs} from './oracle-runtime.ts';
+
 /** Supply only observed operations. Unexpected access fails at its owner. */
 export function observed<T extends object>(owner:string,answers:Partial<T>):T{
   return new Proxy(answers,{
@@ -11,4 +17,124 @@ export function observed<T extends object>(owner:string,answers:Partial<T>):T{
 export function requiredObservation<Key,Value>(owner:string,answers:ReadonlyMap<Key,Value>,key:Key):Value{
   if(!answers.has(key))throw Error(`missing ${owner} observation: ${String(key)}`);
   return answers.get(key)!;
+}
+const hash='0'.repeat(64);
+export const observedOracleIdentity:OracleIdentity={
+  version:1,toolchainCaptureSha256:hash,publisherSha256:hash,runtimeModulesSha256:hash,childBootstrapSha256:hash,
+  executionSha256:hash,assetsSha256:hash,resolutionSha256:hash,filesystemSha256:hash,runtimeSha256:hash,
+  emitterSha256:hash,loaderSha256:hash,toolchainRecordSha256:hash,options:'observed',
+  typescript:{version:'observed',rootPackageSha256:hash,packageSha256:hash,nativeSha256:hash,nativePackageSha256:hash},
+};
+
+/** A retained stream follows its object when a new pathname replaces it. */
+export function executionObservations(){
+  const files=new Map<string,{text:string}>(),streams=new Set<{text:string}>();
+  const manifest='/oracle/manifest.json',loaderState='unused';
+  const prepared:OraclePrepared={
+    manifest,loaderState,args:[],identity:observedOracleIdentity,
+    env:{NTS_ORACLE_EMIT_MANIFEST:manifest,NTS_ORACLE_EMIT_STATUS:loaderState,NTS_ORACLE_TYPESCRIPT:'/oracle/typescript'},
+    snapshot:{version:1,manifestSha256:hash,index:{path:join('runtime-index',hash+'.json'),sha256:hash}},
+  };
+  let serial=0;
+  const create=(path:string,text:string)=>{
+    if(files.has(path))throw Error('duplicate execution observation: '+path);
+    const file={text};files.set(path,file);return file;
+  };
+  const io=observed<OracleExecutionIO>('execution I/O',{
+    mkdir(){},
+    privateDirectory:prefix=>prefix+ ++serial,
+    writeNew:create,
+    openEvents(path){
+      const file=create(path,'');streams.add(file);
+      return {read(){
+        if(!streams.has(file))throw Error('event stream closed: '+path);
+        return file.text;
+      },close(){
+        if(!streams.delete(file))throw Error('event stream already closed: '+path);
+      }};
+    },
+  });
+  return {
+    prepared,io,count:()=>streams.size,
+    write(path:string,text:string){
+      const file=files.get(path);
+      if(file)file.text=text;else create(path,text);
+    },
+    append(path:string,text:string){requiredObservation('event stream',files,path).text+=text;},
+    rename(source:string,target:string){
+      files.set(target,requiredObservation('event stream',files,source));files.delete(source);
+    },
+  };
+}
+
+/** The child resolver runs against a captured graph and explicit current
+ * answers. Its next hook is provided by each test. */
+export function hookObservations(){
+  const root='/session/tree/application',nodes=new Map<string,OracleRuntimeNode>();
+  const capturedBytes=new Map<string,Buffer>(),current=new Map<string,OracleRuntimeNode>();
+  const currentBytes=new Map<string,Buffer>();
+  const roots=[root+'/app'],events:string[]=[],extensions=['.js','.json','.node'];
+  const entries=new Map<string,unknown>();
+  const put=(path:string,node:OracleRuntimeNode)=>{
+    nodes.set(path,node);current.set(path,{...node});
+  };
+  const dir=(path:string)=>{
+    if(path!==root&&path.startsWith(root+sep)&&!nodes.has(dirname(path)))dir(dirname(path));
+    put(path,{kind:'directory'});
+  };
+  const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+  const file=(path:string,text:string,facts:Partial<OracleRuntimeNode>={})=>{
+    dir(dirname(path));
+    const bytes=Buffer.from(text);capturedBytes.set(path,bytes);currentBytes.set(path,bytes);
+    put(path,{kind:'file',sha256:hash(bytes),...facts});
+  };
+  const packageFile=(directory:string,main:string|null=null)=>{
+    file(join(directory,'package.json'),JSON.stringify({type:'module',main}),{package:{valid:true,main,name:null,exports:null}});
+  };
+  dir(root);dir(root+'/app');packageFile(root+'/app');
+  const identity=capturedModuleIdentity(path=>{
+    const node=nodes.get(path);
+    return node?.kind==='symlink'?resolve(dirname(path),node.link!):undefined;
+  });
+  const tree={root,identity},trees=new Map([[root,tree]]),treeFor=(file:string)=>file.startsWith(root+sep)?tree:undefined;
+  const runtimeKinds={get:(path:string)=>nodes.get(path)?.kind};
+  const runtimeLinks={get:(path:string)=>nodes.get(path)?.link};
+  const runtimeHashes={get:(path:string)=>nodes.get(path)?.sha256};
+  const domains=()=>new OracleResolutionDomain({
+    recipe:ORACLE_NODE_RESOLUTION_RECIPE,roots,excluded:[],
+    aliases:path=>{
+      const node=nodes.get(path);return node?.kind==='symlink'?resolve(dirname(path),node.link!):undefined;
+    },
+    lookup:path=>nodes.get(path),
+  });
+  let time=0,live=0;
+  const routes=new Map<string,NonNullable<ReturnType<OracleHookInputs['compiled']>>>();
+  const sources=new Map<string,NonNullable<ReturnType<OracleHookInputs['sources']['get']>>>();
+  const assets=new Map<string,string>();
+  const liveBytes=(path:string)=>requiredObservation('runtime bytes',currentBytes,path);
+  const io:OracleHookInputs={
+    descriptor:{entry:'/app/main.mjs'},index:entries,trees,treeFor,sources,executions:routes,outputOwners:routes,
+    ownerImports:new Map(),assetsBySource:assets,runtimeHashes,bootstrapFiles:new Map(),bootstrapURL:'data:text/javascript,bootstrap',
+    bootstrap:()=>undefined,plainParents:new Set(),plainLoads:new Set(),authoredInputs:new Set(),governedOriginals:new Map(),
+    dependencyRoot:undefined,dependencySource:undefined,dependencyFiles:new Set(),executionDriver:undefined,
+    compiled:file=>routes.get(file),
+    publishedExecution:source=>requiredObservation('source routes',sources,source)[0]!.execution,
+    domainProofs:{get:key=>{if(key!==root)throw Error('missing domain observation: '+key);const domain=domains();return domain.prove.bind(domain);}},
+    runtimeQueryFacts:(_root,queries)=>oracleRuntimeQueryFacts({runtimeRoots:[root],identity,runtimeKinds,runtimeLinks,runtimeHashes},queries),
+    replayRuntime(kind,path){
+      const node=current.get(path);
+      if(kind==='runtimeKind')return node?.kind??null;
+      if(kind==='readlink')return node?.link??null;
+      if(kind==='file')return hash(liveBytes(path));
+      throw Error('missing runtime observation: '+kind+' '+path);
+    },
+    read:liveBytes,pathPresent:path=>current.has(path),now:()=>++time,
+    extensionRegistry:()=>({keys:extensions,matches:extensions.length===3}),
+    inputType:()=>false,builtin:name=>name.startsWith('node:'),nodeMajor:26,liveResolution:()=>{live++;},
+    route:file=>join('/session',file),plainReceipt:()=>{throw Error('missing plain CommonJS receipt observation');},
+    instrument(error){events.push(String(error));throw error;},
+  };
+  const hook=oracleModuleHooks(io);
+  const context=(parent=root+'/app/main.mjs',conditions=['node','import'])=>({parentURL:pathToFileURL(parent).href,conditions,importAttributes:{}});
+  return {root,roots,io,hook,context,dir,file,packageFile,put,domains,nodes,current,currentBytes,capturedBytes,extensions,events,live:()=>live,routes,sources,assets,entries};
 }

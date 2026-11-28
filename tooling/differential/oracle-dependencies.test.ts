@@ -51,6 +51,7 @@ function fixture(){
   const images=new Map<string,DependencyEntry[]>();
   const waits=new Set<string>(),leases=new Set<string>(),locks=new Set<string>();
   const report:string[]=[],builds:string[]=[];
+  const node={...NODE};
   let serial=0n,tick=0,exit=0,wait=false;
   const now=()=>++tick;
   const host=observed<HostObservations>('host',{now});
@@ -94,7 +95,7 @@ function fixture(){
           if(file!==root&&file!==join(root,'packages/one'))throw Error('missing importer realpath observation: '+file);
           return file;
         },
-        runtime:{node:io.node.version,platform:io.node.platform,arch:io.node.arch},
+        runtime:{node:node.version,platform:node.platform,arch:node.arch},
       });
     },
   });
@@ -111,7 +112,7 @@ function fixture(){
   };
   const helper=()=>digest('fixture provisioner');
   const io=observed<DependencyCaptureIO>('dependency capture',{
-    repository,helper,node:{...NODE},
+    repository,helper,node,
     host:()=>host,
     seal:{inspect,now,append:(path,text)=>write(path,(stored.get(path)?.bytes.toString()??'')+text)},
     wallNow:()=>1000+tick,

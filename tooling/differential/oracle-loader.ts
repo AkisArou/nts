@@ -10,7 +10,7 @@ import {runtimeAssets} from './runtime-paths/main.ts';
 import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
 export * as oracleNodeHarness from './oracle-node-harness.ts';
 import {observeOracleAssets} from './oracle-assets.ts';
-import {dependencySealReady,dependencySealError,checkerImportIdentity,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleFileUrlErrorProof,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
+import {dependencySealReady,dependencySealError,checkerImportIdentity,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
 import type {OracleSnapshotIdentity,OracleRuntimeNode,OracleRuntimeDescriptor,OracleRuntimeRoute,OwnerImportRoute} from './oracle-emit.ts';
 
 let originalPath:(file:string)=>string=()=>{throw Error('oracle loader has not completed bootstrap');};
@@ -198,7 +198,7 @@ const domain=(root:string)=>{
     for(let prefix=file;;prefix=dirname(prefix)){if(runtimeNode(prefix)?.excluded)return true;if(prefix===dirname(prefix))return false;}
   }},lookup:runtimeNode});domains.set(root,value);return value;
 };
-const domainProofs={get:(root:string)=>domain(root).prove.bind(domain(root))},domainFiles={get:(root:string)=>domain(root).queryFile.bind(domain(root))},domainIdentities={get:(_root:string)=>runtimeIdentity};
+const domainProofs={get:(root:string)=>domain(root).prove.bind(domain(root))},domainFiles={get:(root:string)=>domain(root).queryFile.bind(domain(root))};
 const runtimeRoots=[...trees.values()].map(tree=>tree.root).concat(dependencyRoot?[dependencyRoot]:[]);
 const replayRuntime=(kind:HostObservation['kind'],file:string):HostObservation['value']=>{
   try{
@@ -209,43 +209,8 @@ const replayRuntime=(kind:HostObservation['kind'],file:string):HostObservation['
     throw Error('unsupported oracle runtime query operation: '+kind);
   }catch(error){if(['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code??''))return null;throw error;}
 };
-const runtimeQueryFacts=(treeRoot:string,queries:{path:string}[],assetBytes=false)=>{
-  const facts=new Map<string,HostObservation>(),identity=domainIdentities.get(treeRoot)!;
-  const put=(kind:HostObservation['kind'],path:string,value:HostObservation['value'])=>{
-    const key=kind+'\0'+path,previous=facts.get(key);
-    if(previous&&JSON.stringify(previous.value)!==JSON.stringify(value))throw Error('conflicting oracle runtime query facts: '+path);
-    facts.set(key,{kind,path,value});
-  };
-  const prefixes=(file:string)=>{
-    const root=runtimeRoots.filter(root=>file===root||file.startsWith(root+sep)).sort((a,b)=>b.length-a.length)[0];
-    if(!root)throw Error('oracle runtime query leaves owned namespace: '+file);
-    const parts=relative(root,file).split(sep).filter(Boolean);let current=root;
-    for(let index=0;index<=parts.length;index++){
-      const kind=runtimeKinds.get(current)??null;put('runtimeKind',current,kind);
-      if(kind==='symlink'){
-        const text=runtimeLinks.get(current);if(text===undefined)throw Error('oracle runtime link has no recorded text: '+current);
-        put('readlink',current,text);break;
-      }
-      if(kind!=='directory'||index===parts.length)break;
-      current=join(current,parts[index]!);
-    }
-  };
-  for(const query of queries){
-    const trace=identity.trace(query.path);
-    prefixes(query.path);for(const alias of trace.aliases)prefixes(alias);
-    // A complete captured cycle has no final file. Validate every traversed
-    // link, then let Node produce its ordinary ELOOP for this filesystem use.
-    if(trace.path===null)continue;
-    prefixes(trace.path);
-    // Candidate module bytes do not select a path. Node's package metadata
-    // does; executable bytes are checked once at the load-result boundary.
-    if(runtimeKinds.get(trace.path)==='file'&&(assetBytes||basename(trace.path)==='package.json')){
-      const expected=runtimeHashes.get(trace.path);if(!expected)throw Error('oracle runtime query file has no byte owner: '+trace.path);
-      put('file',trace.path,expected);
-    }
-  }
-  return [...facts.values()];
-};
+const queryInputs={runtimeRoots,identity:runtimeIdentity,runtimeKinds,runtimeLinks,runtimeHashes};
+const runtimeQueryFacts=(_treeRoot:string,queries:{path:string}[],assetBytes=false)=>oracleRuntimeQueryFacts(queryInputs,queries,assetBytes);
 // An explicit site names an authored input. This qualifies scope only; Node's
 // actual load format still decides whether it is CommonJS outside capture.
 const authoredInputs=new Set<string>(),plainParents=new Set<string>(),plainLoads=new Set<string>();
@@ -355,224 +320,21 @@ takeHarnessCapability=()=>{
   issuedHarnessCapability=true;
   return Object.freeze({commonJS:authoredCommonJS,child:(file:string,parent:string)=>prepareChild(file,parent).context,worker:workerLaunch});
 };
-registerHooks({
-  resolve(specifier,context,next){
-    const unprepared=(reason:string):never=>instrument(Error(reason));
-    // Node's synchronous CJS resolver takes filesystem paths; its ESM resolver
-    // takes URLs. This changes only the handoff spelling, never the format.
-    const resolveFile=(url:URL)=>next(context.conditions.includes('require')?fileURLToPath(url)+url.search+url.hash:url.href,context);
-    const sourceOf=(url:URL)=>{
-      const file=fileURLToPath(url),selected=executions.get(file)??outputOwners.get(file),tree=treeFor(file);
-      let original=selected?.source??(tree?resolve(parse(descriptor.entry).root,relative(tree.root,file)):file);
-      if(dependencyRoot&&original.startsWith(dependencyRoot+sep))original=join(dependencySource!,relative(dependencyRoot,original));
-      return original;
-    };
-    const canonical=(result:ReturnType<typeof next>)=>{
-      if(!result.url.startsWith('file:'))return result;
-      const url=new URL(result.url),original=sourceOf(url);
-      let target:string|undefined;
-      if(/\.[cm]?tsx?$/.test(url.pathname)){
-        const owners=new Set([...trees.values()].map(tree=>tree.identity(original)).filter(file=>file!==null&&sources.has(file)));
-        const source=sources.has(original)?original:owners.size===1?[...owners][0]!:undefined;
-        const selected=source&&sources.get(source);
-        if(!selected)return unprepared('oracle TypeScript import was not prepared: '+original);
-        target=publishedExecution(source!);
-      }else{
-        const selected=executions.get(fileURLToPath(url));
-        // Raw assets already in an owned tree keep Node's own context. An
-        // application copy must not jump into a different project's view.
-        const owned=treeFor(fileURLToPath(url))&&runtimeHashes.get(fileURLToPath(url));
-        target=selected?publishedExecution(selected.source):owned?fileURLToPath(url):assetsBySource.get(original);
-      }
-      if(!target||target===fileURLToPath(url))return result;
-      const routed=pathToFileURL(target);routed.search=url.search;routed.hash=url.hash;
-      return resolveFile(routed);
-    };
-    const plainResult=(result:ReturnType<typeof next>)=>{
-      if(!result.url.startsWith('file:'))return result;
-      const url=new URL(result.url);
-      if(/\.[cm]?tsx?$/.test(url.pathname))return canonical(result);
-      if(executions.has(fileURLToPath(url))||outputOwners.has(fileURLToPath(url)))return canonical(result);
-      plainLoads.add(result.url);return result;
-    };
-    const directRequest=(parentURL:string|undefined)=>{
-      try{
-        if(specifier.startsWith('file:'))return new URL(specifier);
-        if(isAbsolute(specifier))return pathToFileURL(specifier);
-        if(parentURL?.startsWith('file:')&&(specifier==='.'||specifier==='..'||specifier.startsWith('./')||specifier.startsWith('../')))
-          return context.conditions.includes('require')?pathToFileURL(resolve(dirname(fileURLToPath(parentURL)),specifier)):new URL(specifier,parentURL);
-      }catch{}
-      return undefined;
-    };
-    const direct=directRequest(context.parentURL);
-    const commonjs=context.conditions.includes('require');
-    if(!commonjs&&specifier===bootstrapURL)return next(specifier,context);
-    if(oracleFileUrlErrorProof({nodeMajor:Number(process.versions.node.split('.')[0]),mode:commonjs?'cjs':'esm',specifier})){
-      liveResolutions++;
-      // Delegate the error unchanged, including Node's input/module fields.
-      // A rejection proof cannot authorize an unexpected successful target.
-      const result=next(specifier,context);
-      return unprepared('oracle invalid file URL unexpectedly resolved: '+result.url);
-    }
-    const boot=direct&&bootstrap(direct);
-    if(boot&&(!commonjs||isAbsolute(specifier)))return next(commonjs?fileURLToPath(boot):boot,context);
-    if(isBuiltin(specifier))return next(specifier,context);
-    if(context.parentURL&&plainParents.has(context.parentURL))return plainResult(next(specifier,context));
-    if(commonjs&&!isAbsolute(specifier))return unprepared('oracle unproved CommonJS route: '+specifier);
-    if(direct){
-      const original=sourceOf(direct);
-      if(authoredInputs.has(original)){
-        const url=pathToFileURL(original);url.search=direct.search;url.hash=direct.hash;
-        const result=resolveFile(url);
-        if(result.format==='commonjs')return plainResult(result);
-        // An authored ESM entry keeps the governed captured route.
-      }
-    }
-    if(!commonjs&&descriptor.resolution){
-      if(JSON.stringify(context.conditions)!==JSON.stringify(descriptor.resolution.conditions.esm))return unprepared('oracle resolution conditions identity changed');
-      const parentURL=context.parentURL&&governedOriginals.get(context.parentURL)||context.parentURL;
-      const parentFile=parentURL?.startsWith('file:')?fileURLToPath(parentURL):undefined;
-      // Validate the exact checker relation before a prepared route may use
-      // it, including every occurrence of a deferred package-.ts import.
-      const parent=parentFile&&executions.get(parentFile);if(parent)ownerImports.get(parent.source);
-      const attributes=Object.fromEntries(Object.entries(context.importAttributes).sort(([a],[b])=>a.localeCompare(b,'en')));
-      const key=parentFile?'resolve\0'+JSON.stringify([parentFile,specifier,attributes]):undefined;
-      let saved=(key&&index.get(key)) as {url:string;format?:string;importAttributes?:Record<string,string|undefined>}|undefined;
-      let entryRoute=false;
-      // Node applies input-type to a file used as the initial entry only.
-      // Keep that entry on the bounded live path so Node raises its own
-      // ERR_INPUT_TYPE_NOT_ALLOWED. Imported files from eval keep their routes.
-      // A possible spelling in NODE_OPTIONS also chooses that live path;
-      // Node itself interprets the environment's quoting and option value.
-      const stringEntry=context.parentURL===undefined&&(process.execArgv.some(flag=>flag==='--input-type'||flag.startsWith('--input-type='))||process.env.NODE_OPTIONS?.includes('--input-type'));
-      if(!saved&&!stringEntry&&direct&&sourceOf(direct)===descriptor.entry){
-        const file=fileURLToPath(direct);saved=index.get(treeFor(file)?'entry\0'+file:'entry') as typeof saved;entryRoute=!!saved;
-      }
-      if(saved){
-        if(typeof saved.url!=='string'||typeof saved.format!=='string'&&!saved.url.startsWith('node:'))return unprepared('oracle prepared Node route is invalid');
-        if(saved.url.startsWith('node:'))return {...saved,shortCircuit:true};
-        if(!saved.url.startsWith('file:'))return unprepared('oracle prepared Node route has no captured owner');
-        const url=new URL(saved.url),file=fileURLToPath(url);
-        if(!runtimeHashes.get(file)||!treeFor(file)&&!dependencyFiles.has(file))return unprepared('oracle prepared Node route has no captured owner: '+file);
-        if(entryRoute&&direct){url.search=direct.search;url.hash=direct.hash;}
-        return {...saved,url:url.href,shortCircuit:true};
-      }
-    }
-    liveResolutions++;
-    const extensions=commonjs?createRequire(import.meta.url).extensions:requireExtensions;
-    if(commonjs&&(extensions!==requireExtensions||JSON.stringify(Object.keys(extensions))!==JSON.stringify(defaultExtensions)))return unprepared('oracle CommonJS extension domain was not captured: '+specifier);
-    if(context.parentURL&&governedOriginals.has(context.parentURL))context={...context,parentURL:governedOriginals.get(context.parentURL)};
-    const parent=context.parentURL?.startsWith('file:')?executions.get(fileURLToPath(context.parentURL)):undefined;
-    const mapped=parent&&ownerImports.get(parent.source)?.get(specifier);
-    const actualSpecifier=mapped?pathToFileURL(route(mapped.execution)).href:specifier;
-    const owners=parent?sources.get(parent.source):undefined;
-    const contexts=owners&&owners.length>1?owners.map(owner=>({...context,parentURL:pathToFileURL(owner.execution).href})):[context];
-    let planned:{owner:typeof context;specifier:string;driver?:boolean;facts?:HostObservation[]}[];
-    try{planned=contexts.map(owner=>{
-      const request=mapped?new URL(actualSpecifier):directRequest(owner.parentURL);let target=request&&new URL(request),tree=owner.parentURL?.startsWith('file:')?treeFor(fileURLToPath(owner.parentURL)):undefined;
-      if(target){
-        const file=fileURLToPath(target),original=sourceOf(target);
-        if(file===executionDriver?.path)return {owner,specifier,driver:true as const};
-        if(/\.[cm]?tsx?$/.test(target.pathname)){
-          const canonical=tree?.identity(original),source=sources.has(original)?original:canonical&&sources.has(canonical)?canonical:undefined;
-          if(!source)return unprepared('oracle TypeScript import was not prepared: '+original);
-          const candidates=sources.get(source)!,selected=(tree&&candidates.find(item=>treeFor(item.execution)===tree))??candidates[0]!;
-          target=pathToFileURL(selected.execution);target.search=request!.search;target.hash=request!.hash;tree=treeFor(selected.execution);
-        }else if(outputOwners.has(file)){const selected=pathToFileURL(publishedExecution(outputOwners.get(file)!.source));selected.search=target.search;selected.hash=target.hash;target=selected;}
-        else if(!treeFor(file)&&!(dependencyRoot&&file.startsWith(dependencyRoot+sep))){
-          if(tree)target=pathToFileURL(join(tree.root,relative(parse(file).root,file)));
-          else {const captured=assetsBySource.get(original);if(captured)target=pathToFileURL(captured);}
-          target.search=request!.search;target.hash=request!.hash;
-        }
-        tree??=treeFor(fileURLToPath(target));
-      }
-      const domainRoot=tree?.root??(dependencyRoot&&(owner.parentURL?.startsWith('file:')&&fileURLToPath(owner.parentURL).startsWith(dependencyRoot+sep)||target&&fileURLToPath(target).startsWith(dependencyRoot+sep))?dependencyRoot:undefined);
-      if(!domainRoot)return unprepared('oracle resolution context was not captured: '+specifier);
-      if(commonjs&&target&&(target.search||target.hash))return unprepared('oracle unproved CommonJS URL identity: '+specifier);
-      const proof=domainProofs.get(domainRoot)!({nodeMajor:Number(process.versions.node.split('.')[0]),mode:commonjs?'cjs':'esm',specifier:actualSpecifier,
-        parent:owner.parentURL?.startsWith('file:')?fileURLToPath(owner.parentURL):target?fileURLToPath(target):'',...(target?{direct:fileURLToPath(target)}:{}),extensions:Object.keys(extensions)});
-      if(!proof.complete)return unprepared('oracle resolution context was not captured: '+specifier+'; '+proof.reason);
-      return {owner,specifier:target?(commonjs?fileURLToPath(target)+target.search+target.hash:target.href):actualSpecifier,facts:runtimeQueryFacts(domainRoot,proof.queries)};
-    });}catch(error){return instrument(error);}
-    // All domains and their current typed answers are checked before any
-    // owner calls Node, so a successful fallback cannot hide an unknown input.
-    try{validateHostObservations(planned.flatMap(item=>item.facts??[]),replayRuntime);}catch(error){return instrument(error);}
-    const outcomes=planned.map(item=>{try{return {ok:true as const,result:next(item.specifier,item.owner)};}catch(error){return {ok:false as const,error};}});
-    const first=outcomes[0]!;
-    if(outcomes.some(outcome=>outcome.ok!==first.ok))return unprepared('ambiguous oracle emitted import contexts: '+specifier);
-    if(!first.ok){
-      if(outcomes.length>1){
-        const describe=(error:unknown)=>{if(!(error instanceof Error))return undefined;const values:Record<string,unknown>={};for(const key of Object.getOwnPropertyNames(error).sort()){const descriptor=Object.getOwnPropertyDescriptor(error,key)!;if(!('value' in descriptor))return undefined;values[key]=descriptor.value;}try{return JSON.stringify(values);}catch{return undefined;}};
-        const expected=describe(first.error);if(!expected||outcomes.some(outcome=>!outcome.ok&&describe(outcome.error)!==expected))return unprepared('ambiguous oracle emitted failure contexts: '+specifier);
-      }
-      throw first.error;
-    }
-    const results=outcomes.map(outcome=>{if(!outcome.ok)throw Error('inconsistent oracle resolution outcome');return outcome.result;});
-    for(const result of results){
-      if(result.url.startsWith('node:'))continue;
-      if(!result.url.startsWith('file:'))return unprepared('oracle module URL has no captured owner: '+result.url);
-      const file=fileURLToPath(result.url),owned=file===executionDriver?.path||treeFor(file)&&runtimeHashes.get(file)!==undefined||dependencyFiles.has(file)||outputOwners.has(file);
-      if(!owned)return unprepared('oracle resolved module has no captured owner: '+result.url);
-    }
-    const keys=results.map(result=>JSON.stringify([result.url.startsWith('file:')?sourceOf(new URL(result.url))+new URL(result.url).search+new URL(result.url).hash:result.url,result.format??null]));
-    if(keys.some(key=>key!==keys[0]))return unprepared('ambiguous oracle emitted import contexts: '+specifier);
-    return canonical(first.result);
+registerHooks(oracleModuleHooks({
+  descriptor,index,trees,treeFor,sources,executions,outputOwners,ownerImports,assetsBySource,runtimeHashes,bootstrapFiles,
+  bootstrapURL,bootstrap,plainParents,plainLoads,authoredInputs,governedOriginals,dependencyRoot,dependencySource,dependencyFiles,
+  executionDriver,domainProofs,runtimeQueryFacts,replayRuntime,read:runtimeIO.read,
+  pathPresent(file){try{lstatSync(file);return true;}catch(error){if(['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code??''))return false;throw error;}},
+  now:()=>performance.now(),
+  extensionRegistry(cjs){
+    const extensions=cjs?createRequire(import.meta.url).extensions:requireExtensions;
+    const keys=Object.keys(extensions);
+    return {keys,matches:extensions===requireExtensions&&JSON.stringify(keys)===JSON.stringify(defaultExtensions)};
   },
-  load(url,context,next){
-    const loadCaptured=(target:string)=>{
-      const file=fileURLToPath(target),expected=file===executionDriver?.path?executionDriver.sha256:runtimeHashes.get(file)??bootstrapFiles.get(file);
-      if(!expected)return instrument(Error('oracle module has no matching captured owner: '+file));
-      const selected=compiled(file),map=selected?.map;
-      if(selected&&!file.endsWith('.json')&&!map)return instrument(Error('oracle prepared map route is missing: '+file));
-      if(map?.kind==='file'){
-        const selectedMap=selected!.execution+'.oracle.map';
-        if(map.input.sha256===null){
-          let present=false;try{lstatSync(selectedMap);present=true;}catch(error){if(!['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code??''))return instrument(error);}
-          if(present)return instrument(Error('oracle absent captured map appeared: '+selectedMap));
-        }else{
-          const expected=runtimeHashes.get(selectedMap);
-          if(!expected||hash(runtimeIO.read(selectedMap))!==expected)return instrument(Error('oracle captured source map changed: '+selectedMap));
-        }
-      }
-      const result=next(target,context);
-      // A native addon is opened by Node itself. It retains the existing
-      // exact owned-file check; source-bearing formats return these bytes.
-      if(result.format==='addon'){
-        if(hash(runtimeIO.read(file))!==expected)return instrument(Error('oracle captured addon changed: '+file));
-        return result;
-      }
-      const source=result.source??runtimeIO.read(file);
-      const bytes=typeof source==='string'?Buffer.from(source):ArrayBuffer.isView(source)?Buffer.from(source.buffer,source.byteOffset,source.byteLength):Buffer.from(source);
-      if(hash(bytes)!==expected)return instrument(Error('oracle filesystem file changed: '+file));
-      return result.source===undefined||result.source===null?{...result,source:bytes}:result;
-    };
-    if(url===bootstrapURL)return next(url,context);
-    if(url.startsWith('file:')&&bootstrap(url))return loadCaptured(url);
-    if(url.startsWith('file:')&&/\.[cm]?tsx?$/.test(new URL(url).pathname))return instrument(Error('oracle TypeScript import was not prepared: '+fileURLToPath(url)));
-    if(plainLoads.has(url)&&url.startsWith('file:')){
-      const file=fileURLToPath(url);
-      // Some ordinary .js loads have no format yet. nextLoad is Node's
-      // authority and returns bytes/format before the module executes.
-      const result=next(url,context);
-      if(result.format==='commonjs'||result.format==='json'||result.format==='addon'){
-        if(result.format==='commonjs')plainReceipt(file);
-        return result;
-      }
-      if(result.format===undefined||result.format===null)return instrument(Error('oracle plain Node transition format is unproved: '+url));
-      const captured=assetsBySource.get(file),expected=captured&&runtimeHashes.get(captured);
-      if(result.format!=='module'||!captured||!expected)return instrument(Error('oracle plain Node transition has no captured owner: '+url));
-      const owned=pathToFileURL(captured);const original=new URL(url);owned.search=original.search;owned.hash=original.hash;
-      governedOriginals.set(url,owned.href);
-      return loadCaptured(owned.href);
-    }
-    if(url.startsWith('file:')){
-      const file=fileURLToPath(url);
-      if(file!==executionDriver?.path&&!treeFor(file)&&!(dependencyRoot&&file.startsWith(dependencyRoot+sep)))return instrument(Error('oracle module has no matching captured owner: '+file));
-      return loadCaptured(url);
-    }else if(!url.startsWith('node:'))return instrument(Error('oracle module URL has no captured owner: '+url));
-    return next(url,context);
-  },
-});
+  inputType:()=>process.execArgv.some(flag=>flag==='--input-type'||flag.startsWith('--input-type='))||process.env.NODE_OPTIONS?.includes('--input-type'),
+  builtin:isBuiltin,nodeMajor:Number(process.versions.node.split('.')[0]),liveResolution(){liveResolutions++;},
+  route,compiled,publishedExecution,plainReceipt,instrument,
+}));
 observeOracleAssets({trees:[...trees.values()].map(tree=>({tree:tree.root,identity:runtimeIdentity,contains:(file:string)=>{try{const fact=runtimeNode(file);if(!fact)return false;validateHostObservations(runtimeQueryFacts(tree.root,[{path:file}],true),replayRuntime);return true;}catch(error){return instrument(error);}}})),instrument:reason=>{appendEvent({version:1,status:'instrument',reason});}});
 appendEvent({version:1,status:'ready'});
 if(existsSync(eventOwner))appendEvent({version:1,status:'child-ready',execution:basename(dirname(state))});

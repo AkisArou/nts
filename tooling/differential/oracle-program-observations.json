@@ -1,0 +1,290 @@
+{
+  "version": 1,
+  "typescript": "7.1.0-beta",
+  "defaults": [
+    {
+      "target": null,
+      "input": {},
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "1cbd7be26c8135f8ec577317986e4bf4bc4afb6c74d3bf7e694287452413105d",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "1cbd7be26c8135f8ec577317986e4bf4bc4afb6c74d3bf7e694287452413105d",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ES5",
+      "removed": [
+        5108
+      ]
+    },
+    {
+      "target": "ES2015",
+      "input": {
+        "target": 2
+      },
+      "carried": {
+        "module": 5,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "191f45bb946e1ccc2e0d59edd585d10cf52ecca9eb09d98f1ea8330013e131d0",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "191f45bb946e1ccc2e0d59edd585d10cf52ecca9eb09d98f1ea8330013e131d0",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2016",
+      "input": {
+        "target": 3
+      },
+      "carried": {
+        "module": 5,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "69c74fe44bee30ce4f8c4bb74cac28f8a5e548a5df9cfcf2bbab012ef6043d33",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "69c74fe44bee30ce4f8c4bb74cac28f8a5e548a5df9cfcf2bbab012ef6043d33",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2017",
+      "input": {
+        "target": 4
+      },
+      "carried": {
+        "module": 5,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "93469763ae6621bcb5c96fb693c83229afd182f0edd1e307b7fd272d246500a7",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "93469763ae6621bcb5c96fb693c83229afd182f0edd1e307b7fd272d246500a7",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2018",
+      "input": {
+        "target": 5
+      },
+      "carried": {
+        "module": 5,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "ff711e8b048d3559cab246a5470d60bea0795852a144eacb77782c19fc18cc4b",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "ff711e8b048d3559cab246a5470d60bea0795852a144eacb77782c19fc18cc4b",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2019",
+      "input": {
+        "target": 6
+      },
+      "carried": {
+        "module": 5,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "7d2cbd009628008379d5a2542dbeac57f57ef5e2c976a36fdc6f453a3a5f7b3a",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "7d2cbd009628008379d5a2542dbeac57f57ef5e2c976a36fdc6f453a3a5f7b3a",
+        "diagnostics": "87c821da9cff371b14c25b9e068311854f713a77b431ae0989cd9e64c5bd3090",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2020",
+      "input": {
+        "target": 7
+      },
+      "carried": {
+        "module": 6,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "c217c6fc7e12ac4993cd439588196da26ca977dfabfd140fcffc6ac10a3d368f",
+        "diagnostics": "00fa53161c999783ec0e5c54040b2295d5ffa56dd00477518af880f1adfd5082",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "c217c6fc7e12ac4993cd439588196da26ca977dfabfd140fcffc6ac10a3d368f",
+        "diagnostics": "00fa53161c999783ec0e5c54040b2295d5ffa56dd00477518af880f1adfd5082",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2021",
+      "input": {
+        "target": 8
+      },
+      "carried": {
+        "module": 6,
+        "useDefineForClassFields": false
+      },
+      "implicit": {
+        "files": "928b993e97fc74da6a3d0eb1c1713fa4d3923e96599a427082520eea05fa891b",
+        "diagnostics": "00fa53161c999783ec0e5c54040b2295d5ffa56dd00477518af880f1adfd5082",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      },
+      "explicit": {
+        "files": "928b993e97fc74da6a3d0eb1c1713fa4d3923e96599a427082520eea05fa891b",
+        "diagnostics": "00fa53161c999783ec0e5c54040b2295d5ffa56dd00477518af880f1adfd5082",
+        "output": "7218c698a27620cecebc046a9cb4761f87450f49bd811f9400d12b738afcbf80"
+      }
+    },
+    {
+      "target": "ES2022",
+      "input": {
+        "target": 9
+      },
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "ab70822f92428e4ebe39f471cb602fb6f51f69fa4de682efa051bc8a55fdcfca",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "ab70822f92428e4ebe39f471cb602fb6f51f69fa4de682efa051bc8a55fdcfca",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ES2023",
+      "input": {
+        "target": 10
+      },
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "94cdb257d4012ebc079b62704c88e7aae4fc535208e62dfb24f752deff64719f",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "94cdb257d4012ebc079b62704c88e7aae4fc535208e62dfb24f752deff64719f",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ES2024",
+      "input": {
+        "target": 11
+      },
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "c1ad9095d027f932babc6030f82c66f0fb452ca783141048e0d5541147c5a39b",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "c1ad9095d027f932babc6030f82c66f0fb452ca783141048e0d5541147c5a39b",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ES2025",
+      "input": {
+        "target": 12
+      },
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "83da865d68611d321dcb7de50385829ed613ab45a0845a387ea8725e060777d9",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "83da865d68611d321dcb7de50385829ed613ab45a0845a387ea8725e060777d9",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ES2026",
+      "input": {
+        "target": 13
+      },
+      "carried": {
+        "module": 7,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "1cbd7be26c8135f8ec577317986e4bf4bc4afb6c74d3bf7e694287452413105d",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "1cbd7be26c8135f8ec577317986e4bf4bc4afb6c74d3bf7e694287452413105d",
+        "diagnostics": "a372a953e6a1ae175eee89e794ba251c22acd7000def93432fb5fdc81ce2dee8",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    },
+    {
+      "target": "ESNext",
+      "input": {
+        "target": 99
+      },
+      "carried": {
+        "module": 99,
+        "useDefineForClassFields": true
+      },
+      "implicit": {
+        "files": "cb17da60106eea4acee98529c7a3a1fcb5b8d18ef85db974cc45a43d95fd7417",
+        "diagnostics": "2512cce3fee33a347bbb2519e16d29b883c5daadc74609224cb68215c50f3593",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      },
+      "explicit": {
+        "files": "cb17da60106eea4acee98529c7a3a1fcb5b8d18ef85db974cc45a43d95fd7417",
+        "diagnostics": "2512cce3fee33a347bbb2519e16d29b883c5daadc74609224cb68215c50f3593",
+        "output": "7756b359fd10969483c36bf8a404055bb2ddf6cfb388d9f47193c7499c92f612"
+      }
+    }
+  ]
+}

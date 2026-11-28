@@ -7,7 +7,7 @@ import {testEnvironment} from '../gate/test-environment.ts';
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gateEnvironment} from '../gate/canonical-environment.ts';
@@ -44,7 +44,7 @@ if(mode==='--consume'){
   assert.equal(cap.source,source);assert.equal(process.cwd(),source);
   const ledger=join(cap.directory,'oracle-dependency-calls.jsonl'),counts:number[]=[];
   const count=()=>{counts.push(readFileSync(ledger,'utf8').trim().split('\n').length);};
-  let accountingPassed=false;
+  let accountingClosed=false;
   try{
     const first=await captureDependencies(cap,undefined,accounting.env);count();
     assert.equal(await captureDependencies(cap,undefined,accounting.env),first);count();
@@ -53,9 +53,18 @@ if(mode==='--consume'){
     const acquisitions=readFileSync(ledger,'utf8').trim().split('\n').map(line=>JSON.parse(line) as {mode:string;wallMs:number;sealed?:boolean;helperProcess?:boolean});
     assert.deepEqual(acquisitions.map(row=>row.mode),['cold','hit']);
     const cold=acquisitions[0],image=JSON.parse(readFileSync(first,'utf8'));assert.ok(cold);assert.ok(cold.wallMs>0);assert.ok(image.cost.peakBytes>0);
-    console.log(JSON.stringify({producerSource:source,counts,modes:acquisitions.map(row=>row.mode)}));
-    accountingPassed=true;
-  }finally{finishRunTemporary(accounting.temporary,accounting.env.HOME!,accountingPassed,{host:accounting.observations});}
+    const semantic=join(dirname(first),'semantic.json'),tree=join(dirname(first),'tree');
+    const readyBytes=readFileSync(first),semanticBytes=readFileSync(semantic);
+    assert.ok(existsSync(join(tree,'node_modules')));
+    const close=finishRunTemporary(accounting.temporary,accounting.env.HOME!,false,{host:accounting.observations});
+    accountingClosed=true;
+    assert.equal(close.state,'retained after red',JSON.stringify(close));
+    assert.equal(close.oracle_images?.length,1,JSON.stringify(close));
+    const dropped=close.oracle_images?.[0];assert.ok(dropped);
+    assert.equal(dropped.path,tree);assert.equal(dropped.state,'dropped',JSON.stringify(close));assert.ok(dropped.bytes!==null&&dropped.bytes>0);
+    assert.equal(existsSync(tree),false);assert.deepEqual(readFileSync(first),readyBytes);assert.deepEqual(readFileSync(semantic),semanticBytes);
+    console.log(JSON.stringify({producerSource:source,counts,modes:acquisitions.map(row=>row.mode),registeredImageDropped:true}));
+  }finally{if(!accountingClosed)finishRunTemporary(accounting.temporary,accounting.env.HOME!,false,{host:accounting.observations});}
   const fake=join(own,'nts');writeFileSync(fake,'#!/bin/sh\nexit 0\n',{mode:0o755});
   const names=execFileSync('sh',[fileURLToPath(GATE_LIST),'--list'],{env:testEnvironment(),encoding:'utf8'}).trim();
   const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";

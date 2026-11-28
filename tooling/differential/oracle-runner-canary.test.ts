@@ -8,6 +8,8 @@ import {prepareChildObserver,observedSpawnSync,type ChildUsage} from '../gate/ch
 import {fileInput} from '../gate/reader-inputs/main.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
 import {testScratch} from '../gate/test-scratch.ts';
+import {observePinnedPrograms} from './oracle-program-observations.ts';
+import programObservations from './oracle-program-observations.json' with {type:'json'};
 
 test('the owned oracle runner prepares, accounts for and hands off a real dependency image',t=>{
   {
@@ -25,9 +27,11 @@ test('the owned oracle runner prepares, accounts for and hands off a real depend
     t.diagnostic(JSON.stringify({kind:'producer-fixture-cost',basis:'wait4 of the complete fixture and waited descendants',usage}));
     assert.ok(usage,'the real fixture retains waited wall and CPU');
     assert.equal(result.status,0,result.stdout+result.stderr);assert.equal(result.signal,null);
-    const rows=result.stdout.trim().split('\n').map(line=>JSON.parse(line) as {counts?:number[];modes?:string[];step?:string;zeroMemoryConsumed?:boolean;producerSource:string});
+    const rows=result.stdout.trim().split('\n').map(line=>JSON.parse(line) as {counts?:number[];modes?:string[];step?:string;zeroMemoryConsumed?:boolean;registeredImageDropped?:boolean;producerSource:string});
     assert.ok(rows.some(row=>JSON.stringify(row.counts)==='[1,2,2]'&&JSON.stringify(row.modes)==='["cold","hit"]'));
     assert.ok(rows.some(row=>row.step==='PASS'&&row.zeroMemoryConsumed===true));
+    assert.ok(rows.some(row=>row.registeredImageDropped===true));
     assert.ok(rows.every(row=>row.producerSource!==resolve(fileURLToPath(new URL('../..',import.meta.url)))),'the installer executes from its fixture source');
   }
+  assert.deepEqual(observePinnedPrograms(),programObservations,'oracle Program observations changed. Regenerate with oracle-program-observations.ts --record.');
 });

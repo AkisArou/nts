@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {dependencySealIdentity,dependencySealReady,ownsDependencyRun,capturedPackageMetadata,type DependencyRunSeal} from './oracle-filesystem.ts';
 import {dependencyImageReady,liveSealIO,type DependencySealIO} from './oracle-seal/main.ts';
 import {execFileSync} from 'node:child_process';
-import {appendFileSync,chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -107,7 +107,7 @@ export function dependencyCapability(source:string,directory:string,admission:Te
   return {version:1,source,sourceRevision,lockfileSha256:hash(repository.read(source,'pnpm-lock.yaml')),
     helperSha256:helper(),producerSha256:producerIdentity(source,repository),directory:resolve(directory),admission,ownerStep,...(temporary?{temporary}:{})};
 }
-const liveProtection={inventory:dependencyInventory,links:(path:string)=>lstatSync(path).nlink,chmod:chmodSync};
+const liveProtection={inventory:dependencyInventory,links:(path:string)=>lstatSync(path).nlink,chmod:(path:string,mode:number)=>chmodSync(path,mode)};
 export function protectDependencyImage(root:string,io:typeof liveProtection=liveProtection):Entry[]{
   const entries=io.inventory(root);
   for(const entry of entries)if(entry.kind==='file'&&io.links(join(root,entry.path))!==1)throw Error('oracle dependency image shares a regular-file inode: '+entry.path);

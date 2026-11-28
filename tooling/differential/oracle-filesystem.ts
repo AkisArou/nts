@@ -52,28 +52,44 @@ const physicalPath=(path:string):string=>lookup(path,path,()=>realpathSync.nativ
 const linkText=(path:string):string|null=>lookup<string|null>(path,null,()=>{
   if(!lstatSync(path).isSymbolicLink())return null;const bytes=readlinkSync(path,{encoding:'buffer'}),text=bytes.toString('utf8');if(!Buffer.from(text).equals(bytes))throw Error('oracle filesystem link has a non-UTF8 target: '+path);return text;
 },'EINVAL');
-function answer(kind:ObservationKind,path:string):HostObservation['value']{
+function answer(kind:ObservationKind,path:string):HostObservation['value']{return query(liveQueries,kind,path);}
+export {answer as readHostObservation};
+export function validateHostObservations(observations:HostObservation[],read:(kind:ObservationKind,path:string)=>HostObservation['value']=answer,now?:()=>number):{count:number;wallMs:number}{return validateRuntimeObservations(observations,read,now);}
+export type InputIdentity={state:'resolved';path:string}|{state:'missing'|'not-directory';path:string;component:string;kind:string|null};
+
+export type OracleFilesystemQueries={
+  bytes(path:string):Buffer|null;
+  metadata(path:string):Stats|null;
+  directoryEntries(path:string):DirectoryEntries;
+  physicalPath(path:string):string;
+  linkText(path:string):string|null;
+  runtimeEntries(path:string):string[];
+  runtimeKind(path:string):string|null;
+  now():number;
+};
+const liveQueries:OracleFilesystemQueries={bytes,metadata,directoryEntries,physicalPath,linkText,runtimeEntries,runtimeKind,now:()=>performance.now()};
+function query(queries:OracleFilesystemQueries,kind:ObservationKind,path:string):HostObservation['value']{
   switch(kind){
-    case 'file':{const value=bytes(path);return value===null?null:digest(value);}
-    case 'fileExists':return metadata(path)?.isFile()??false;
-    case 'directoryExists':return metadata(path)?.isDirectory()??false;
-    case 'entries':return directoryEntries(path);
-    case 'realpath':return physicalPath(path);
-    case 'readlink':return linkText(path);
-    case 'runtimeEntries':return runtimeEntries(path);
-    case 'runtimeKind':return runtimeKind(path);
-    case 'stat':return statFact(metadata(path));
+    case 'file':{const value=queries.bytes(path);return value===null?null:digest(value);}
+    case 'fileExists':return queries.metadata(path)?.isFile()??false;
+    case 'directoryExists':return queries.metadata(path)?.isDirectory()??false;
+    case 'entries':return queries.directoryEntries(path);
+    case 'realpath':return queries.physicalPath(path);
+    case 'readlink':return queries.linkText(path);
+    case 'runtimeEntries':return queries.runtimeEntries(path);
+    case 'runtimeKind':return queries.runtimeKind(path);
+    case 'stat':return statFact(queries.metadata(path));
   }
 }
-export {answer as readHostObservation};
-export function validateHostObservations(observations:HostObservation[],read:(kind:ObservationKind,path:string)=>HostObservation['value']=answer):{count:number;wallMs:number}{return validateRuntimeObservations(observations,read);}
-export type InputIdentity={state:'resolved';path:string}|{state:'missing'|'not-directory';path:string;component:string;kind:string|null};
 
 /** One instance per preparation worker; reset between fully drained batches. */
 export class OracleFilesystem{
   private observations=new Map<string,HostObservation>();
   private readonly onObservation:((row:HostObservation)=>void)|undefined;
-  constructor(onObservation?:(row:HostObservation)=>void){this.onObservation=onObservation;}
+  private readonly queries:OracleFilesystemQueries;
+  constructor(onObservation?:(row:HostObservation)=>void,queries:OracleFilesystemQueries=liveQueries){
+    this.onObservation=onObservation;this.queries=queries;
+  }
   clear(){this.observations.clear();}
   private record<T extends HostObservation['value']>(kind:ObservationKind,path:string,value:T):T{
     path=resolve(path);
@@ -85,20 +101,20 @@ export class OracleFilesystem{
     const row={kind,path,value};this.observations.set(key,row);this.onObservation?.(row);return value;
   }
   readBytes(path:string):Buffer|null{
-    path=resolve(path);const value=bytes(path);this.record('file',path,value===null?null:digest(value));return value;
+    path=resolve(path);const value=this.queries.bytes(path);this.record('file',path,value===null?null:digest(value));return value;
   }
   readFile=(path:string):string|null=>this.readBytes(path)?.toString('utf8')??null;
-  fileExists=(path:string):boolean=>{path=resolve(path);return this.record('fileExists',path,metadata(path)?.isFile()??false);};
-  directoryExists=(path:string):boolean=>{path=resolve(path);return this.record('directoryExists',path,metadata(path)?.isDirectory()??false);};
-  getAccessibleEntries=(path:string):DirectoryEntries=>{path=resolve(path);return this.record('entries',path,directoryEntries(path));};
-  realpath=(path:string):string=>{path=resolve(path);return this.record('realpath',path,physicalPath(path));};
-  readlink=(path:string):string|null=>{path=resolve(path);return this.record('readlink',path,linkText(path));};
-  runtimeEntries=(path:string):string[]=>{path=resolve(path);return this.record('runtimeEntries',path,runtimeEntries(path));};
-  runtimeKind=(path:string):string|null=>{path=resolve(path);return this.record('runtimeKind',path,runtimeKind(path));};
+  fileExists=(path:string):boolean=>{path=resolve(path);return this.record('fileExists',path,this.queries.metadata(path)?.isFile()??false);};
+  directoryExists=(path:string):boolean=>{path=resolve(path);return this.record('directoryExists',path,this.queries.metadata(path)?.isDirectory()??false);};
+  getAccessibleEntries=(path:string):DirectoryEntries=>{path=resolve(path);return this.record('entries',path,this.queries.directoryEntries(path));};
+  realpath=(path:string):string=>{path=resolve(path);return this.record('realpath',path,this.queries.physicalPath(path));};
+  readlink=(path:string):string|null=>{path=resolve(path);return this.record('readlink',path,this.queries.linkText(path));};
+  runtimeEntries=(path:string):string[]=>{path=resolve(path);return this.record('runtimeEntries',path,this.queries.runtimeEntries(path));};
+  runtimeKind=(path:string):string|null=>{path=resolve(path);return this.record('runtimeKind',path,this.queries.runtimeKind(path));};
   /** Preserve the SDK's actual mode/size/mtime answer, rather than its optional
    * fakeStat policy. Captured values remain primitive and JSON-portable. */
   stat=(path:string):NonNullable<ReturnType<typeof metadata>>|undefined=>{
-    path=resolve(path);const value=metadata(path);this.record('stat',path,statFact(value));return value??undefined;
+    path=resolve(path);const value=this.queries.metadata(path);this.record('stat',path,statFact(value));return value??undefined;
   };
   /** Canonical reader capture records the actual followed identity, including
    * dangling targets. lstat/readlink facts retain each in-root component; a
@@ -118,7 +134,7 @@ export class OracleFilesystem{
       const state=JSON.stringify([current,parts]);if(seen.has(state))throw Error('reader input alias cycle: '+path);seen.add(state);
       const part=parts.shift()!;if(part==='.')continue;if(part==='..'){current=dirname(current);continue;}
       current=join(current,part);
-      const local=inside(current),kind=local?this.runtimeKind(current):runtimeKind(current),final=parts.length===0;
+      const local=inside(current),kind=local?this.runtimeKind(current):this.queries.runtimeKind(current),final=parts.length===0;
       if(!local)externalFact?.({kind:'runtimeKind',path:current,value:kind});
       if(kind==='symlink'&&(!final||followFinal||directoryRequired)){
         const text=this.readlink(current);if(text===null)throw Error('reader input alias changed during capture: '+current);
@@ -141,7 +157,7 @@ export class OracleFilesystem{
     }
   }
   merge(observations:HostObservation[]){
-    validateHostObservations(observations);
+    validateHostObservations(observations,(kind,path)=>query(this.queries,kind,path),this.queries.now);
     for(const observation of observations)this.record(observation.kind,observation.path,observation.value);
   }
   captured(exclude:readonly string[]|((path:string)=>boolean)=[]):HostObservation[]{

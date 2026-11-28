@@ -21,6 +21,8 @@ import {type HostObservation} from './oracle-filesystem.ts';
 import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
 import {toolchain,closeOracleExecution,oracleExecution,prepareOracle,workspace,execute,bare,prepare,snapshotRecords,changedSnapshot,ordinaryProject,boundedCompiler} from './oracle-emit-fixture.ts';
 
+import {executionObservations} from './oracle-test-observations.ts';
+
 test("captured runtime assets preserve fs identity and caught misses hold only their execution",async t=>{
   const root=workspace(t,{
     'src/main.mjs':`import fs from 'node:fs';
@@ -658,11 +660,11 @@ test("a captured worker is independent of a changed installed declaration librar
 });
 
 
-test("append-only loader events retain either parent/child instrument order and reject incomplete streams",async t=>{
-  const root=workspace(t,{"src/main.ts":"export {};"}),loaderState=join(root,'events.jsonl');
+test("append-only loader events retain either parent/child instrument order and reject incomplete streams",()=>{
+  const fixture=executionObservations(),loaderState=fixture.prepared.loaderState;
   const ready=JSON.stringify({version:1,status:'ready'})+'\n';
   const instrument=JSON.stringify({version:1,status:'instrument',reason:'child undeclared input'})+'\n';
-  const prepared=(await prepare(root)),check=(raw:string)=>{const own=oracleExecution(prepared);try{writeFileSync(own.loaderState,raw);return oracleLoaderReady(own);}finally{closeOracleExecution(own);}};
+  const check=(raw:string)=>{const own=oracleExecution(fixture.prepared,undefined,[],fixture.io);try{fixture.write(own.loaderState,raw);return oracleLoaderReady(own);}finally{closeOracleExecution(own);}};
   assert.equal(oracleLoaderReady({loaderState}).ready,false);
   for(const raw of [ready,ready+ready]){
     assert.deepEqual(check(raw),{ready:true});

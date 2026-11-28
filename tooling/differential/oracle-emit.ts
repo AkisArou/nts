@@ -13,7 +13,7 @@ import {createRequire,isBuiltin} from 'node:module';
 import {appendFileSync,chmodSync,openSync,closeSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {dependencySealReady,dependencySealError,ownsDependencyRun,checkerImportIdentity,OracleFilesystem,OraclePathPrefixes,validateHostObservations,OracleResolutionDomain,capturedPackageMetadata,ORACLE_NODE_RESOLUTION_RECIPE,capturedModuleIdentity,writeOracleSnapshotIndex,readOracleSnapshotIndex,type OracleSnapshotReference,type CheckerImportRelation,type CapturedModulePath,type CapturedAlias,type HostObservation} from './oracle-filesystem.ts';
+import {dependencySealReady,dependencySealError,ownsDependencyRun,checkerImportIdentity,OracleFilesystem,OraclePathPrefixes,readHostObservation,validateHostObservations,OracleResolutionDomain,capturedPackageMetadata,ORACLE_NODE_RESOLUTION_RECIPE,capturedModuleIdentity,writeOracleSnapshotIndex,readOracleSnapshotIndex,type OracleSnapshotReference,type CheckerImportRelation,type CapturedModulePath,type CapturedAlias,type HostObservation,type ObservationKind} from './oracle-filesystem.ts';
 
 import {startNodeResolutionSession,queryNodeResolutions,nodeResolutionOptions,type NodeResolutionSession,type NodeResolutionQuery} from './oracle-resolution.ts';
 import {ORACLE_RUNTIME_FILES,ORACLE_EXECUTION_FILES,oracleIdentityFor,nodeResolutionDirectory,parseOracleLoaderEvents,sourceAssetPath,oracleTranspileFileName,type SourceAssetRule,type OracleManifest} from './oracle-runtime.ts';
@@ -37,36 +37,63 @@ export type OracleSnapshotIdentity={version:1;index:OracleSnapshotReference;mani
 export type OraclePrepared={manifest:string;loaderState:string;identity:OracleIdentity;snapshot?:OracleSnapshotIdentity;args:string[];env:{NTS_ORACLE_EMIT_MANIFEST:string;NTS_ORACLE_EMIT_STATUS:string;NTS_ORACLE_TYPESCRIPT:string;NTS_ORACLE_SNAPSHOT?:string}};
 
 type OracleHealth={ready:true}|{ready:false;why:string};
-type EventReader={descriptor:number|undefined;result?:OracleHealth};
+type EventStream={read():string;close():void};
+type EventReader={stream:EventStream|undefined;result?:OracleHealth};
+type SnapshotIndex=Pick<ReturnType<typeof readOracleSnapshotIndex>,'get'>;
+export interface OracleExecutionIO {
+  mkdir(path:string):void;
+  privateDirectory(prefix:string):string;
+  read(path:string):Buffer;
+  writeNew(path:string,text:string):void;
+  realpath(path:string):string;
+  openEvents(path:string):EventStream;
+  index(directory:string,reference:OracleSnapshotReference):SnapshotIndex;
+  observe(kind:ObservationKind,path:string):HostObservation['value'];
+  now():number;
+}
+const liveExecutionIO:OracleExecutionIO={
+  mkdir:path=>{mkdirSync(path,{recursive:true});},
+  privateDirectory:mkdtempSync,
+  read:readFileSync,
+  writeNew:(path,text)=>writeFileSync(path,text,{flag:'wx'}),
+  realpath:realpathSync,
+  openEvents(path){
+    const descriptor=openSync(path,'wx+',0o600);
+    return {read:()=>readFileSync(descriptor,'utf8'),close:()=>closeSync(descriptor)};
+  },
+  index:readOracleSnapshotIndex,
+  observe:readHostObservation,
+  now:()=>performance.now(),
+};
 const eventReaders=new WeakMap<object,EventReader>();
 const finishedSnapshots=new WeakMap<object,OracleHealth>();
 const snapshotKey=(prepared:Pick<OraclePrepared,'manifest'|'snapshot'>)=>prepared.snapshot??prepared;
-const parentSnapshots=new WeakMap<OracleSnapshotIdentity,{index:ReturnType<typeof readOracleSnapshotIndex>;descriptor:OracleRuntimeDescriptor;canonical:ReturnType<typeof capturedModuleIdentity>}>();
-function parentSnapshot(prepared:OraclePrepared){
+const parentSnapshots=new WeakMap<OracleSnapshotIdentity,{index:SnapshotIndex;descriptor:OracleRuntimeDescriptor;canonical:ReturnType<typeof capturedModuleIdentity>}>();
+function parentSnapshot(prepared:OraclePrepared,io=liveExecutionIO){
   const snapshot=prepared.snapshot;if(!snapshot||snapshot.version!==1)throw Error('oracle snapshot parent identity is missing');
   const previous=parentSnapshots.get(snapshot);if(previous)return previous;
-  const index=readOracleSnapshotIndex(dirname(prepared.manifest),snapshot.index),descriptor=index.get('descriptor') as OracleRuntimeDescriptor;
+  const index=io.index(dirname(prepared.manifest),snapshot.index),descriptor=index.get('descriptor') as OracleRuntimeDescriptor;
   if(descriptor?.version!==1||JSON.stringify(descriptor.identity)!==JSON.stringify(prepared.identity))throw Error('oracle snapshot parent descriptor changed');
   const aliases=descriptor.trees.flatMap(tree=>tree.aliases.filter(alias=>alias.target.startsWith(tree.root+sep)).map(alias=>({path:resolve(parse(descriptor.entry).root,relative(tree.root,alias.path)),target:resolve(parse(descriptor.entry).root,relative(tree.root,alias.target))})));
   const result={index,descriptor,canonical:capturedModuleIdentity(aliases)};parentSnapshots.set(snapshot,result);return result;
 }
 /** Only the supervising parent calls this, after its complete process tree
  * drains and before it publishes a verdict or removes original inputs. */
-export function finishOracleSnapshot(prepared:Pick<OraclePrepared,'manifest'|'snapshot'>):OracleHealth{
+export function finishOracleSnapshot(prepared:Pick<OraclePrepared,'manifest'|'snapshot'>,io=liveExecutionIO):OracleHealth{
   const key=snapshotKey(prepared),previous=finishedSnapshots.get(key);if(previous)return previous;
   let result:OracleHealth;
   try{
     const snapshot=prepared.snapshot;
     if(!snapshot||snapshot.version!==1||!/^[a-f0-9]{64}$/.test(snapshot.manifestSha256))throw Error('oracle snapshot finalization identity is missing');
-    const bytes=readFileSync(prepared.manifest);
+    const bytes=io.read(prepared.manifest);
     if(hash(bytes)!==snapshot.manifestSha256)throw Error('oracle snapshot original proof changed');
     const record:OracleManifest=JSON.parse(bytes.toString('utf8'));
     if(record.version!==3||record.status!=='complete')throw Error('oracle snapshot original proof is incomplete');
     if(JSON.stringify(record.runtimeIndex)!==JSON.stringify(snapshot.index))throw Error('oracle snapshot index has a different original proof');
-    const descriptor=readOracleSnapshotIndex(dirname(prepared.manifest),snapshot.index).get('descriptor') as OracleRuntimeDescriptor|undefined;
+    const descriptor=io.index(dirname(prepared.manifest),snapshot.index).get('descriptor') as OracleRuntimeDescriptor|undefined;
     if(descriptor?.version!==1||JSON.stringify(descriptor.identity)!==JSON.stringify(record.identity))throw Error('oracle snapshot descriptor has a different producer identity');
     if(Object.keys(descriptor.runtimeAssets??{}).length!==Object.keys(snapshot.assets??{}).length||Object.entries(descriptor.runtimeAssets??{}).some(([file,sha256])=>snapshot.assets?.[file]!==sha256))throw Error('oracle snapshot generated assets have a different parent identity');
-    validateHostObservations(record.observations);
+    validateHostObservations(record.observations,io.observe,io.now);
     result={ready:true};
   }catch(error){result={ready:false,why:'oracle snapshot finalization held: '+(error instanceof Error?error.message:String(error))};}
   finishedSnapshots.set(key,Object.freeze(result));return result;
@@ -79,7 +106,7 @@ export function oracleSnapshotReady(prepared:Pick<OraclePrepared,'manifest'|'sna
 /** A descriptor belongs to one fresh execution, never to its mutable pathname. */
 export function closeOracleExecution(prepared:object):void{
   const owner=eventReaders.get(prepared);
-  if(owner?.descriptor!==undefined){const descriptor=owner.descriptor;owner.descriptor=undefined;closeSync(descriptor);}
+  if(owner?.stream){const stream=owner.stream;owner.stream=undefined;stream.close();}
   if(owner&&!owner.result)owner.result=Object.freeze({ready:false,why:'oracle execution result was not drained'});
 }
 /** Called after supervisor drain; the immutable result survives descriptor close. */
@@ -88,7 +115,7 @@ export function oracleLoaderReady(prepared:Pick<OraclePrepared,'loaderState'>):O
   if(!owner)return {ready:false,why:'oracle execution has no owned event reader'};
   if(owner.result)return owner.result;
   const read=():OracleHealth=>{try{
-    const events=parseOracleLoaderEvents(readFileSync(owner.descriptor!,'utf8'));
+    const events=parseOracleLoaderEvents(owner.stream!.read());
     if(events.instrument!==undefined)return {ready:false,why:events.instrument};
     const incomplete=[...events.children].find(([,status])=>status!=='ready'&&status!=='launch-failed');
     if(incomplete)return {ready:false,why:'oracle child did not complete bootstrap: '+incomplete[0]};
@@ -99,36 +126,36 @@ export function oracleLoaderReady(prepared:Pick<OraclePrepared,'loaderState'>):O
 }
 
 /** A file execution owns a new event path; nested children append to that path. */
-export function oracleExecution(prepared:OraclePrepared,driver?:string,plainNodeInputs:string[]=[]):OraclePrepared{
+export function oracleExecution(prepared:OraclePrepared,driver?:string,plainNodeInputs:string[]=[],io=liveExecutionIO):OraclePrepared{
   if(finishedSnapshots.has(snapshotKey(prepared)))throw Error('oracle snapshot execution requested after finalization');
-  const root=join(dirname(prepared.manifest),'states');mkdirSync(root,{recursive:true});
-  const own=mkdtempSync(join(root,'execution-')),loaderState=join(own,'events.jsonl');
+  const root=join(dirname(prepared.manifest),'states');io.mkdir(root);
+  const own=io.privateDirectory(join(root,'execution-')),loaderState=join(own,'events.jsonl');
   if(!prepared.snapshot)throw Error('oracle snapshot execution has no parent identity');
-  writeFileSync(join(own,'snapshot-owner.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot.manifestSha256,indexSha256:prepared.snapshot.index.sha256})+'\n',{flag:'wx'});
+  io.writeNew(join(own,'snapshot-owner.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot.manifestSha256,indexSha256:prepared.snapshot.index.sha256})+'\n');
   if(driver){
-    const path=realpathSync(driver);
-    writeFileSync(join(own,'module-inputs.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot?.manifestSha256??hash(readFileSync(prepared.manifest)),driver:{path,sha256:hash(readFileSync(path))}})+'\n',{flag:'wx'});
+    const path=io.realpath(driver);
+    io.writeNew(join(own,'module-inputs.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot?.manifestSha256??hash(io.read(prepared.manifest)),driver:{path,sha256:hash(io.read(path))}})+'\n');
   }
   if(plainNodeInputs.length){
     // The capture already observed corpus aliases. Join logical caller paths
     // with original bytes through those facts, without another host realpath.
-    const {index,canonical}=parentSnapshot(prepared);
+    const {index,canonical}=parentSnapshot(prepared,io);
     const paths=plainNodeInputs.map(file=>{const path=canonical(resolve(file));if(path===null)throw Error('plain Node input has a cyclic captured alias: '+file);return path;});
     const inputs=[...new Set(paths)].map(path=>{
       const asset=index.get('asset\0'+path) as {path:string;sha256:string}|undefined,sha256=asset?.sha256;
       if(!sha256||index.get('source\0'+path))throw Error('plain Node input has no captured original bytes or is governed TypeScript: '+path);
       return {path,sha256};
     });
-    writeFileSync(join(own,'plain-node-inputs.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot!.manifestSha256,inputs})+'\n',{flag:'wx'});
+    io.writeNew(join(own,'plain-node-inputs.json'),JSON.stringify({version:1,manifestSha256:prepared.snapshot!.manifestSha256,inputs})+'\n');
   }
   const execution={...prepared,loaderState,env:{...prepared.env,NTS_ORACLE_EMIT_STATUS:loaderState}};
-  const descriptor=openSync(loaderState,'wx+',0o600);
-  try{eventReaders.set(execution,{descriptor});return execution;}catch(error){closeSync(descriptor);throw error;}
+  const stream=io.openEvents(loaderState);
+  try{eventReaders.set(execution,{stream});return execution;}catch(error){stream.close();throw error;}
 }
 
 /** A harness executes its captured inputs, including files it reads itself. */
-export function oracleRuntimeFiles(prepared:OraclePrepared,sources:string[]):string[]{
-  const {index,descriptor,canonical}=parentSnapshot(prepared);
+export function oracleRuntimeFiles(prepared:OraclePrepared,sources:string[],io=liveExecutionIO):string[]{
+  const {index,descriptor,canonical}=parentSnapshot(prepared,io);
   const tree=descriptor.trees.find(tree=>relative(dirname(prepared.manifest),tree.root)==='tree/application');
   if(!tree)throw Error('oracle runtime application tree is missing');
   return sources.map(source=>{
@@ -137,11 +164,11 @@ export function oracleRuntimeFiles(prepared:OraclePrepared,sources:string[]):str
     const file=join(tree.root,relative(parse(source).root,join(parent,basename(source))));
     const actual=capturedModuleIdentity(path=>{const value=index.get('path\0'+path) as OracleRuntimeNode|undefined;return value?.kind==='symlink'?resolve(dirname(path),value.link!):undefined;})(file);
     const fact=actual&&index.get('path\0'+actual) as OracleRuntimeNode|undefined;
-    if(!fact||fact.kind!=='file'||!fact.sha256||fact.sha256!==hash(readFileSync(file)))throw Error('oracle runtime file has no matching captured owner: '+source);
+    if(!fact||fact.kind!=='file'||!fact.sha256||fact.sha256!==hash(io.read(file)))throw Error('oracle runtime file has no matching captured owner: '+source);
     return file;
   });
 }
-export function oracleRuntimeFile(prepared:OraclePrepared,source:string):string{return oracleRuntimeFiles(prepared,[source])[0]!;}
+export function oracleRuntimeFile(prepared:OraclePrepared,source:string,io=liveExecutionIO):string{return oracleRuntimeFiles(prepared,[source],io)[0]!;}
 
 
 async function invoke(compiler:string,args:string[],cwd:string):Promise<CompilerResult>{
@@ -172,7 +199,12 @@ function normalizedMap(bytes:Buffer,base:URL):Buffer{
     map.sourceRoot='';return Buffer.from(JSON.stringify(map));
   }catch{return bytes;}
 }
-function sourceMaps(group:EmitGroup,filesystem:OracleFilesystem,producerOutput=group.output):void{
+const liveMapIO={
+  read:(file:string):Buffer=>readFileSync(file),
+  write:(file:string,bytes:string|Buffer):void=>writeFileSync(file,bytes),
+  exists:(file:string):boolean=>existsSync(file),
+};
+export function sourceMaps(group:EmitGroup,filesystem:Pick<OracleFilesystem,'readBytes'>,producerOutput=group.output,io=liveMapIO):void{
   const inventory=new Set(group.compilerOutputs);
   for(const file of inventory){
     if(!/\.[cm]?jsx?$/.test(file))continue;
@@ -180,13 +212,13 @@ function sourceMaps(group:EmitGroup,filesystem:OracleFilesystem,producerOutput=g
     // The owner's map options are unchanged. Without a compiler map, preserve
     // every byte, including authored map URLs; Node selects their presentation.
     if(!group.options.sourceMap&&!group.options.inlineSourceMap){group.maps[key]={kind:'none'};continue;}
-    const code=readFileSync(file,'utf8'),matches=[...code.matchAll(/\/\/# sourceMappingURL=([^\r\n]+)/g)],match=matches.at(-1);
+    const code=io.read(file).toString('utf8'),matches=[...code.matchAll(/\/\/# sourceMappingURL=([^\r\n]+)/g)],match=matches.at(-1);
     if(!match||!code.trimEnd().endsWith(match[0]))throw Error('oracle emitted JavaScript has no final compiler map: '+file);
     const reference=match[1]!;
     const producerFile=join(producerOutput,key);
     if(reference.startsWith('data:application/json;base64,')){
       const bytes=normalizedMap(Buffer.from(reference.slice('data:application/json;base64,'.length),'base64'),pathToFileURL(producerFile));
-      writeFileSync(file,code.slice(0,match.index)+'//# sourceMappingURL=data:application/json;base64,'+bytes.toString('base64')+code.slice(match.index!+match[0].length));
+      io.write(file,code.slice(0,match.index)+'//# sourceMappingURL=data:application/json;base64,'+bytes.toString('base64')+code.slice(match.index!+match[0].length));
       group.maps[key]={kind:'inline'};continue;
     }
     // Node 26 dataFromUrl ignores absolute URL protocols other than data.
@@ -198,7 +230,7 @@ function sourceMaps(group:EmitGroup,filesystem:OracleFilesystem,producerOutput=g
         const [format,data='']=absolute.pathname.split(',',2),parts=format!.split(';');
         if(parts[0]==='application/json'){
           const bytes=normalizedMap(parts.at(-1)==='base64'?Buffer.from(data,'base64'):Buffer.from(data),pathToFileURL(producerFile));
-          writeFileSync(file,code.slice(0,match.index)+'//# sourceMappingURL=data:application/json;base64,'+bytes.toString('base64')+code.slice(match.index!+match[0].length));
+          io.write(file,code.slice(0,match.index)+'//# sourceMappingURL=data:application/json;base64,'+bytes.toString('base64')+code.slice(match.index!+match[0].length));
           group.maps[key]={kind:'inline'};continue;
         }
       }
@@ -207,14 +239,14 @@ function sourceMaps(group:EmitGroup,filesystem:OracleFilesystem,producerOutput=g
     const url=new URL(reference,pathToFileURL(producerFile));
     if(url.protocol!=='file:')throw Error('oracle source-map URL cannot be captured: '+url.href);
     const input=fileURLToPath(url),part=relative(producerOutput,input),owned=part!== '..'&&!part.startsWith('..'+sep)&&!isAbsolute(part);
-    const published=join(group.output,part),compiler=owned&&inventory.has(published),bytes=compiler?readFileSync(published):filesystem.readBytes(input);
+    const published=join(group.output,part),compiler=owned&&inventory.has(published),bytes=compiler?io.read(published):filesystem.readBytes(input);
     if(owned&&!compiler&&bytes!==null)throw Error('oracle source-map input has no compiler output owner: '+input);
     const output=key+'.oracle.map',target=join(group.output,output);
-    if(existsSync(target))throw Error('oracle source-map output namespace is occupied: '+target);
-    if(bytes!==null)writeFileSync(target,normalizedMap(bytes,url));
+    if(io.exists(target))throw Error('oracle source-map output namespace is occupied: '+target);
+    if(bytes!==null)io.write(target,normalizedMap(bytes,url));
     group.maps[key]={kind:'file',input:{kind:compiler?'compiler':owned?'owned':'host',path:owned?part:input,sha256:bytes===null?null:hash(bytes)},output};
     const captured=encodeURIComponent(basename(target));
-    writeFileSync(file,code.slice(0,match.index)+'//# sourceMappingURL='+captured+code.slice(match.index!+match[0].length));
+    io.write(file,code.slice(0,match.index)+'//# sourceMappingURL='+captured+code.slice(match.index!+match[0].length));
   }
 }
 
@@ -257,13 +289,82 @@ function effectiveOriginalRoot(options:EmitOptions):string{
   const config=String(options.configFilePath);
   return checksCommonSourceDirectory?dirname(config):parse(config).root;
 }
-function emitOptions(output:string,options:EmitOptions):EmitOptions{
+export function emitOptions(output:string,options:EmitOptions):EmitOptions{
   return Object.fromEntries(ORACLE_EMIT_OPTIONS.filter(item=>!('when' in item)||item.when(options)).map(item=>[item.name,item.value(output,options)]));
 }
 type DeferredImport={file:string;specifier:string;target:string;diagnostic:Diagnostic;relationSha256:string};
 type PlacementOverlay={path:string;originalSha256:string;bytes:string;changedKeys:string[]};
-type ProgramEmission={version:1;requestSha256:string;project:string;options:EmitOptions;inventory:EmitGroup['sourceInventory'];observations:HostObservation[];
+export type ProgramEmission={version:1;requestSha256:string;project:string;options:EmitOptions;inventory:EmitGroup['sourceInventory'];observations:HostObservation[];
   outputs:{path:string;text:string;sourceFileName?:string}[];inputHashes:{checking:Record<string,string>;emission:Record<string,string>};overlay?:{path:string;originalSha256:string;bytes:string;changedKey:'compilerOptions.noEmit'};placementOverlays:PlacementOverlay[];checkerImports:CheckerImportRelation[];deferredImports:DeferredImport[];emitSkipped:boolean;diagnostics:string;instrument?:string;proof?:unknown};
+interface ProgramAcceptance {
+  requestSha256():string;
+  project:string;
+  entry:string;
+  output:string;
+  filesystem:Pick<OracleFilesystem,'merge'|'captured'|'realpath'>;
+  toolchainInputs:ReadonlyMap<string,string>;
+  recordResult(record:ProgramEmission):void;
+}
+/** Validate the producer reply before any output can enter the owner graph. */
+export function acceptOracleProgram(result:CompilerResult,{requestSha256,project,entry,output,filesystem,toolchainInputs,recordResult}:ProgramAcceptance):ProgramEmission{
+  let record:ProgramEmission;try{record=JSON.parse(result.stdout);}catch{throw Error('oracle public emit result was not measured: '+result.stdout+result.stderr);}
+  if(record?.version!==1||record.requestSha256!==requestSha256()||record.project!==project||!Array.isArray(record.observations)||!Array.isArray(record.outputs)||!Array.isArray(record.inventory)||!Array.isArray(record.deferredImports)||!Array.isArray(record.placementOverlays))throw Error('oracle public emit result identity mismatch');
+  filesystem.merge(record.observations);
+  const answers=new Map(filesystem.captured().filter(row=>row.kind==='file').map(row=>[row.path,row.value]));
+  if(!record.inputHashes||typeof record.inputHashes.checking!=='object'||typeof record.inputHashes.emission!=='object')throw Error('oracle program input byte inventory is missing');
+  const inventory=record.inventory.map(fact=>fact.path).sort();
+  const inventorySet=new Set(inventory);
+  if([...Object.keys(record.inputHashes.checking),...Object.keys(record.inputHashes.emission)].some(file=>!inventorySet.has(file)))throw Error('oracle program input byte inventory contains an unowned file');
+  for(const fact of record.inventory){
+    if(!fact||typeof fact.path!=='string'||!isAbsolute(fact.path)||['declaration','external','defaultLibrary'].some(key=>typeof (fact as Record<string,unknown>)[key]!=='boolean'))throw Error('invalid oracle program input fact');
+    const original=toolchainInputs.get(fact.path)??answers.get(fact.path);
+    if(typeof original!=='string')throw Error('oracle program input has no captured file answer: '+fact.path);
+    for(const program of result.status===0?['checking','emission'] as const:['checking'] as const){
+      const served=record.inputHashes[program][fact.path];
+      if(served!==original&&!(served===undefined&&toolchainInputs.has(fact.path)))throw Error('oracle program input bytes differ from captured original: '+fact.path);
+    }
+  }
+  if(record.overlay&&(record.overlay.path!==project||record.overlay.changedKey!=='compilerOptions.noEmit'||answers.get(project)!==record.overlay.originalSha256))throw Error('oracle checking overlay has no original config owner');
+  for(const overlay of record.placementOverlays??[])if(answers.get(overlay.path)!==overlay.originalSha256||overlay.changedKeys.some(key=>!['outDir','declarationDir','tsBuildInfoFile'].includes(key)))throw Error('oracle reference placement has no original config owner: '+overlay.path);
+  recordResult(record);
+  if(record.instrument)throw Error(record.instrument);
+  if(result.status!==0||record.emitSkipped||record.diagnostics){
+    if(result.status===2&&record.diagnostics)throw new TypeScriptDiagnosticError(2,record.diagnostics);
+    throw Error('oracle public emit was not measured: '+result.status+'; '+record.diagnostics);
+  }
+  type Edge={file:string;imports:{text:string;pos:number;end:number;runtime?:boolean;resolved:{resolvedFileName:string}|null}[]};
+  const proof=record.proof as {emitDiagnostics?:Diagnostic[];beforeEdges:Edge[];afterEdges:Edge[];beforeDiagnostics:Record<string,Diagnostic[]>;afterDiagnostics:Record<string,Diagnostic[]>&{semantic:Diagnostic[]}};
+  if(!Array.isArray(record.checkerImports)||!Array.isArray(proof?.beforeEdges)||JSON.stringify(proof.beforeEdges)!==JSON.stringify(proof.afterEdges))throw Error('oracle checker import relation has no checking graph');
+  const checkerEdges=new Map(proof.beforeEdges.map(edge=>[edge.file,edge.imports])),relations=new Map<string,CheckerImportRelation>();
+  for(const relation of record.checkerImports){
+    const edge=checkerEdges.get(relation.file)?.find(edge=>edge.text===relation.specifier&&edge.pos===relation.pos&&edge.end===relation.end);
+    if(!edge?.resolved||filesystem.realpath(edge.resolved.resolvedFileName)!==relation.target||record.inputHashes.checking[relation.file]!==relation.sourceSha256)throw Error('oracle checker import relation differs from its checking graph');
+    relations.set(checkerImportIdentity(relation),relation);
+  }
+  const deferred=new Set(record.deferredImports.map(item=>JSON.stringify(item.diagnostic)));
+  if(Object.values(proof.beforeDiagnostics).some(items=>items.length)||Object.values(proof.afterDiagnostics).flat().some(diagnostic=>!deferred.has(JSON.stringify(diagnostic))))throw Error('oracle checker import relation has an unaccepted diagnostic');
+  for(const item of record.deferredImports){
+    const relation=relations.get(item.relationSha256),diagnostic=item.diagnostic;
+    if(!relation||relation.file!==item.file||relation.specifier!==item.specifier||relation.target!==item.target||diagnostic.code!==2877||diagnostic.fileName!==item.file||diagnostic.pos<relation.pos||diagnostic.end>relation.end||!proof.afterDiagnostics.semantic.some(actual=>JSON.stringify(actual)===JSON.stringify(diagnostic)))throw Error('oracle checker import relation does not discharge its exact TS2877');
+  }
+  if(!Array.isArray(proof?.emitDiagnostics)||proof.emitDiagnostics.some(diagnostic=>!record.deferredImports.some(item=>JSON.stringify(item.diagnostic)===JSON.stringify(diagnostic))))throw Error('oracle actual emit diagnostics were not accepted: '+project);
+  if(record.outputs.length===0)throw Error('oracle TypeScript did not emit '+entry);
+  const sources=new Map(record.inventory.map(fact=>[fact.path,fact]));
+  const outputs=new Set<string>(),owners=new Map<string,string>();
+  for(const item of record.outputs){
+    const file=resolve(item.path),part=relative(output,file);
+    if(!isAbsolute(item.path)||part==='..'||part.startsWith('..'+sep)||isAbsolute(part)||outputs.has(file)||typeof item.text!=='string')throw Error('oracle compiler output escapes or conflicts with its owned namespace: '+item.path);
+    outputs.add(file);
+    const executable=/\.[cm]?jsx?$/.test(file),fact=item.sourceFileName?sources.get(item.sourceFileName):undefined;
+    if(executable&&(!fact||fact.declaration||fact.external||fact.defaultLibrary))throw Error('oracle emitted executable has no captured source owner: '+file+'; source: '+item.sourceFileName);
+    if(item.sourceFileName&&!fact)throw Error('oracle emitted output names a source outside its program: '+item.sourceFileName);
+    if(fact&&!fact.declaration&&!fact.external&&!fact.defaultLibrary&&(executable||file.endsWith('.json'))){
+      const previous=owners.get(fact.path);if(previous&&previous!==file)throw Error('oracle source has ambiguous executable outputs: '+fact.path);
+      owners.set(fact.path,file);
+    }
+  }
+  return record;
+}
 type SourceEdge={file:string;imports:{text:string;pos:number;end:number;runtime?:boolean;resolved:{resolvedFileName:string}|null}[]};
 type TranspileImport=Omit<DeferredImport,'diagnostic'>;
 type TranspileEmission={producer:'transpileModule';project:string;options:EmitOptions;inventory:EmitGroup['sourceInventory'];
@@ -1051,65 +1152,13 @@ export class OracleWorker{
     return [fileURLToPath(import.meta.url),'--emit-program',file,hash(bytes)];
   }
   private acceptProgram(group:EmitGroup,result:CompilerResult){
-    let record:ProgramEmission;try{record=JSON.parse(result.stdout);}catch{throw Error('oracle public emit result was not measured: '+result.stdout+result.stderr);}
-    const context=this.contexts.get(group)!,request=join(context.directory,'program-request.json');
-    if(record?.version!==1||record.requestSha256!==hash(readFileSync(request))||record.project!==group.project||!Array.isArray(record.observations)||!Array.isArray(record.outputs)||!Array.isArray(record.inventory)||!Array.isArray(record.deferredImports)||!Array.isArray(record.placementOverlays))throw Error('oracle public emit result identity mismatch');
-    this.filesystem.merge(record.observations);
-    const answers=new Map(this.filesystem.captured().filter(row=>row.kind==='file').map(row=>[row.path,row.value]));
-    if(!record.inputHashes||typeof record.inputHashes.checking!=='object'||typeof record.inputHashes.emission!=='object')throw Error('oracle program input byte inventory is missing');
-    const inventory=record.inventory.map(fact=>fact.path).sort();
-    const inventorySet=new Set(inventory);
-    if([...Object.keys(record.inputHashes.checking),...Object.keys(record.inputHashes.emission)].some(file=>!inventorySet.has(file)))throw Error('oracle program input byte inventory contains an unowned file');
-    for(const fact of record.inventory){
-      if(!fact||typeof fact.path!=='string'||!isAbsolute(fact.path)||['declaration','external','defaultLibrary'].some(key=>typeof (fact as Record<string,unknown>)[key]!=='boolean'))throw Error('invalid oracle program input fact');
-      const original=this.toolchainInputs.get(fact.path)??answers.get(fact.path);
-      if(typeof original!=='string')throw Error('oracle program input has no captured file answer: '+fact.path);
-      for(const program of result.status===0?['checking','emission'] as const:['checking'] as const){
-        const served=record.inputHashes[program][fact.path];
-        if(served!==original&&!(served===undefined&&this.toolchainInputs.has(fact.path)))throw Error('oracle program input bytes differ from captured original: '+fact.path);
-      }
-    }
-    if(record.overlay&&(record.overlay.path!==group.project||record.overlay.changedKey!=='compilerOptions.noEmit'||answers.get(group.project)!==record.overlay.originalSha256))throw Error('oracle checking overlay has no original config owner');
-    for(const overlay of record.placementOverlays??[])if(answers.get(overlay.path)!==overlay.originalSha256||overlay.changedKeys.some(key=>!['outDir','declarationDir','tsBuildInfoFile'].includes(key)))throw Error('oracle reference placement has no original config owner: '+overlay.path);
-    writeFileSync(join(context.directory,'program-result.json'),JSON.stringify(record,null,2)+'\n');
-    if(record.instrument)throw Error(record.instrument);
-    if(result.status!==0||record.emitSkipped||record.diagnostics){
-      if(result.status===2&&record.diagnostics)throw new TypeScriptDiagnosticError(2,record.diagnostics);
-      throw Error('oracle public emit was not measured: '+result.status+'; '+record.diagnostics);
-    }
-    type Edge={file:string;imports:{text:string;pos:number;end:number;runtime?:boolean;resolved:{resolvedFileName:string}|null}[]};
-    const proof=record.proof as {emitDiagnostics?:Diagnostic[];beforeEdges:Edge[];afterEdges:Edge[];beforeDiagnostics:Record<string,Diagnostic[]>;afterDiagnostics:Record<string,Diagnostic[]>&{semantic:Diagnostic[]}};
-    if(!Array.isArray(record.checkerImports)||!Array.isArray(proof?.beforeEdges)||JSON.stringify(proof.beforeEdges)!==JSON.stringify(proof.afterEdges))throw Error('oracle checker import relation has no checking graph');
-    const checkerEdges=new Map(proof.beforeEdges.map(edge=>[edge.file,edge.imports])),relations=new Map<string,CheckerImportRelation>();
-    for(const relation of record.checkerImports){
-      const edge=checkerEdges.get(relation.file)?.find(edge=>edge.text===relation.specifier&&edge.pos===relation.pos&&edge.end===relation.end);
-      if(!edge?.resolved||this.filesystem.realpath(edge.resolved.resolvedFileName)!==relation.target||record.inputHashes.checking[relation.file]!==relation.sourceSha256)throw Error('oracle checker import relation differs from its checking graph');
-      relations.set(checkerImportIdentity(relation),relation);
-    }
-    const deferred=new Set(record.deferredImports.map(item=>JSON.stringify(item.diagnostic)));
-    if(Object.values(proof.beforeDiagnostics).some(items=>items.length)||Object.values(proof.afterDiagnostics).flat().some(diagnostic=>!deferred.has(JSON.stringify(diagnostic))))throw Error('oracle checker import relation has an unaccepted diagnostic');
-    for(const item of record.deferredImports){
-      const relation=relations.get(item.relationSha256),diagnostic=item.diagnostic;
-      if(!relation||relation.file!==item.file||relation.specifier!==item.specifier||relation.target!==item.target||diagnostic.code!==2877||diagnostic.fileName!==item.file||diagnostic.pos<relation.pos||diagnostic.end>relation.end||!proof.afterDiagnostics.semantic.some(actual=>JSON.stringify(actual)===JSON.stringify(diagnostic)))throw Error('oracle checker import relation does not discharge its exact TS2877');
-    }
-    if(!Array.isArray(proof?.emitDiagnostics)||proof.emitDiagnostics.some(diagnostic=>!record.deferredImports.some(item=>JSON.stringify(item.diagnostic)===JSON.stringify(diagnostic))))throw Error('oracle actual emit diagnostics were not accepted: '+group.project);
-    if(record.outputs.length===0)throw Error('oracle TypeScript did not emit '+group.entry);
-    group.sourceInventory=record.inventory;
-    const sources=new Map(record.inventory.map(fact=>[fact.path,fact]));
-    const outputs=new Set<string>(),owners=new Map<string,string>();
-    for(const item of record.outputs){
-      const file=resolve(item.path),part=relative(context.producerOutput,file);
-      if(!isAbsolute(item.path)||part==='..'||part.startsWith('..'+sep)||isAbsolute(part)||outputs.has(file)||typeof item.text!=='string')throw Error('oracle compiler output escapes or conflicts with its owned namespace: '+item.path);
-      outputs.add(file);
-      const executable=/\.[cm]?jsx?$/.test(file),fact=item.sourceFileName?sources.get(item.sourceFileName):undefined;
-      if(executable&&(!fact||fact.declaration||fact.external||fact.defaultLibrary))throw Error('oracle emitted executable has no captured source owner: '+file+'; source: '+item.sourceFileName);
-      if(item.sourceFileName&&!fact)throw Error('oracle emitted output names a source outside its program: '+item.sourceFileName);
-      if(fact&&!fact.declaration&&!fact.external&&!fact.defaultLibrary&&(executable||file.endsWith('.json'))){
-        const previous=owners.get(fact.path);if(previous&&previous!==file)throw Error('oracle source has ambiguous executable outputs: '+fact.path);
-        owners.set(fact.path,file);
-      }
-    }
-    context.record=record;group.options=record.options;group.compilerStatus=0;
+    const context=this.contexts.get(group)!;
+    const record=acceptOracleProgram(result,{
+      requestSha256:()=>hash(readFileSync(join(context.directory,'program-request.json'))),project:group.project,entry:group.entry,
+      output:context.producerOutput,filesystem:this.filesystem,toolchainInputs:this.toolchainInputs,
+      recordResult:record=>writeFileSync(join(context.directory,'program-result.json'),JSON.stringify(record,null,2)+'\n'),
+    });
+    group.sourceInventory=record.inventory;context.record=record;group.options=record.options;group.compilerStatus=0;
     return record.inventory.filter(f=>!f.declaration&&!f.external&&!f.defaultLibrary).map(f=>f.path);
   }
   private expandOwners(job:Job,group:EmitGroup){

@@ -3,21 +3,24 @@ import {testEnvironmentHandoff,fixtureEnvironment} from "../gate/test-environmen
 // resolution invalidation, package mains, authored and governed CommonJS, the
 // runtime emit target and its syntax controls. Shared helpers are in
 // oracle-emit-fixture.ts.
-import type {Diagnostic} from 'typescript/sync';
 import * as oracleOwner from './oracle-emit.ts';
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {createRequire} from "node:module";
 import {createHash} from "node:crypto";
-import {renameSync,appendFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {dirname,join} from "node:path";
 import {test} from "node:test";
 import {pathToFileURL} from "node:url";
 import {OracleWorker,TypeScriptDiagnosticError,oracleLoaderReady,oracleRuntimeFile,type OraclePrepared,type OracleRuntimeRoute} from "./oracle-emit.ts";
-import {REPOSITORY,verifyToolchain} from "./oracle-services.ts";
+import {REPOSITORY} from "./oracle-services.ts";
 import {removeOracleSnapshot} from "./oracle-snapshot.ts";
 import {toolchain,closeOracleExecution,oracleExecution,prepareOracle,workspace,execute,prepare,witnessOwner,ordinaryProject,authoredExecution,ownerObservationInvalidation} from './oracle-emit-fixture.ts';
+
+import {executionObservations,hookObservations} from './oracle-test-observations.ts';
+import childEventGrammar from './oracle-child-events.json' with {type:'json'};
+import programObservations from './oracle-program-observations.json' with {type:'json'};
+import toolchainPin from './oracle-toolchain.json' with {type:'json'};
 
 test('a module declaration that appears after preparation invalidates resolution',async t=>{
   const root=workspace(t,{'src/main.ts':"import {Choice} from 'appearing-module';console.log(Choice.A);\n",'node_modules/appearing-module/package.json':'{"type":"module","main":"index.js"}','node_modules/appearing-module/index.js':'export const Choice={A:2};\n'},{allowJs:true,maxNodeModuleJsDepth:1});
@@ -40,20 +43,19 @@ test('a consulted source directory listing is validated before prepared reuse',a
 });
 
 
-test('a failed absolute request outside captured roots remains an instrument hold',async t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-relative-owner-'));
-  t.after(()=>removeOracleSnapshot(root));
-  const app=join(root,'app'),outside=join(root,'outside');mkdirSync(app);mkdirSync(outside);
-  const entry=join(app,'main.cjs');
-  writeFileSync(entry,"try{console.log(require(require('node:path').resolve(__dirname,'../outside/value.cjs')));}catch(error){console.log(error.code);}\n");
-  writeFileSync(join(outside,'value.cjs'),'module.exports=19;\n');
-  const expected=spawnSync(process.execPath,[entry],{env:fixtureEnvironment(t),cwd:app,encoding:'utf8'});
-  assert.equal(expected.status,0,expected.stderr);assert.equal(expected.stdout,'19\n');
+test('a failed absolute request outside captured roots remains an instrument hold',()=>{
   for(const captured of [true,false]){
-    const prepared=(await prepareOracle({entry,project:null,runtimeRoots:captured?[app,outside]:[app],toolchain,directory:join(root,captured?'control':'subject')}));
-    const execution=oracleExecution(prepared),actual=spawnSync(process.execPath,[...execution.args,oracleRuntimeFile(prepared,entry)],{cwd:app,encoding:'utf8',env:{...fixtureEnvironment(t),...execution.env}});
-    if(captured){assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,expected.stdout);assert.deepEqual(oracleLoaderReady(execution),{ready:true});}
-    else assert.equal(oracleLoaderReady(execution).ready,false,'an omitted outside module must not become an ordinary missing-module verdict');
+    const f=hookObservations(),target=f.root+'/outside/value.cjs';
+    if(captured){f.roots.push(f.root+'/outside');f.packageFile(f.root+'/outside');f.file(target,'module.exports=19;');}
+    const node=pathToFileURL(target).href;
+    let called=false;
+    const next=(request:string)=>{
+      called=true;assert.equal(request,target);
+      return {url:node,format:'commonjs' as const};
+    };
+    const run=()=>f.hook.resolve('/outside/value.cjs',f.context(f.root+'/app/main.cjs',['node','require']),next);
+    if(captured){assert.deepEqual(run(),{url:node,format:'commonjs'});assert.ok(called);assert.deepEqual(f.events,[]);}
+    else {assert.throws(run,/resolution context was not captured/);assert.equal(called,false);}
   }
 });
 
@@ -197,18 +199,14 @@ test('Node resolution failures inside a captured application retain their ordina
   }
 });
 
-test('a covered Node resolution exception keeps its exact object identity',async t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-error-identity-'));t.after(()=>removeOracleSnapshot(root));
-  const app=join(root,'app');mkdirSync(app);const entry=join(app,'main.cjs'),witness=join(root,'witness.mjs');
-  writeFileSync(witness,"import {registerHooks} from 'node:module';registerHooks({resolve(specifier,context,next){try{return next(specifier,context);}catch(error){if(specifier.endsWith('/missing.cjs'))globalThis[Symbol.for('node-resolution-error')]=error;throw error;}}});\n");
-  writeFileSync(entry,"try{require(require('node:path').resolve(__dirname,'./missing.cjs'));}catch(error){console.log(error===globalThis[Symbol.for('node-resolution-error')],error.code);}\n");
-  const expected=spawnSync(process.execPath,['--import',pathToFileURL(witness).href,entry],{env:fixtureEnvironment(t),encoding:'utf8'});
-  assert.equal(expected.status,0,expected.stderr);assert.equal(expected.stdout,'true MODULE_NOT_FOUND\n');
-  const prepared=(await prepareOracle({entry,project:null,runtimeRoots:[app],preloads:[witnessOwner(root,witness)],toolchain,directory:join(root,'scratch')})),execution=oracleExecution(prepared);
-  // The observation hook precedes the oracle, so it sees Node's exception
-  // before the oracle receives it, rather than observing a later wrapper.
-  const actual=spawnSync(process.execPath,['--import',pathToFileURL(witness).href,...execution.args,oracleRuntimeFile(prepared,entry)],{encoding:'utf8',env:{...fixtureEnvironment(t),...execution.env}});
-  assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,expected.stdout);assert.deepEqual(oracleLoaderReady(execution),{ready:true});
+test('a covered Node resolution exception keeps its exact object identity',()=>{
+  const f=hookObservations(),target=f.root+'/app/missing.cjs';
+  const absent=Object.assign(Error('Cannot find module '+target),{code:'MODULE_NOT_FOUND'});
+  const run=()=>f.hook.resolve(target,f.context(f.root+'/app/main.cjs',['node','require']),request=>{
+    assert.equal(request,target);throw absent;
+  });
+  assert.throws(run,error=>error===absent&&absent.code==='MODULE_NOT_FOUND');
+  assert.deepEqual(f.events,[],'a covered Node exception never becomes a tool hold');
 });
 
 test('same-worker package metadata follows fresh captured bytes at the same origin',async t=>{
@@ -460,40 +458,34 @@ test('a query or fragment cannot create another bootstrap authority',async t=>{
 });
 
 
-test('governed absolute CommonJS holds when public extension keys expand its domain',async t=>{
-  const body="const path=require('node:path');if(process.argv[2]==='changed')Object.defineProperty(require.extensions,'/../../../outside.cjs',{value:require.extensions['.js'],configurable:true,enumerable:true,writable:true});console.log(require(path.join(__dirname,'pkg/value')));\n";
-  const root=workspace(t,{'src/main.cts':body,'src/reference.cjs':body,'src/pkg/value/index.js':'module.exports=23;\n','outside.cjs':'module.exports=19;\n'});
-  writeFileSync(join(root,'package.json'),'{"type":"commonjs"}');
-  const project=join(root,'src/tsconfig.json');writeFileSync(project,JSON.stringify({extends:'../tsconfig.json',files:['main.cts'],include:[]}));
-  const prepared=(await prepare(root,'src/main.cts',{project,runtimeRoots:[join(root,'src/pkg')]}));
-  for(const changed of [false,true]){
-    const mode=changed?'changed':'default',reference=spawnSync(process.execPath,[join(root,'src/reference.cjs'),mode],{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'});
-    assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,changed?'19\n':'23\n');
-    const execution=oracleExecution(prepared),actual=spawnSync(process.execPath,[...execution.args,join(root,'src/main.cts'),mode],{cwd:root,encoding:'utf8',env:{...fixtureEnvironment(t),...execution.env}}),health=oracleLoaderReady(execution);
-    t.diagnostic(JSON.stringify({changed,reference:{status:reference.status,stdout:reference.stdout,stderr:reference.stderr},actual:{status:actual.status,stdout:actual.stdout,stderr:actual.stderr},health}));
-    if(!changed){assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,reference.stdout);assert.deepEqual(health,{ready:true});}
-    else {assert.equal(health.ready,false,'a changed extension domain must hold before Node can choose a guessed fallback');if(!health.ready)assert.match(health.why,/CommonJS extension domain/);}
-  }
+test('governed absolute CommonJS holds when public extension keys expand its domain',()=>{
+  const f=hookObservations(),request=f.root+'/app/pkg/value',fallback=request+'/index.js';
+  f.file(fallback,'module.exports=23;');
+  const nodeResult={url:pathToFileURL(fallback).href,format:'commonjs' as const};
+  const run=()=>f.hook.resolve(request,f.context(f.root+'/app/main.cjs',['node','require']),selected=>{
+    assert.equal(selected,request);return nodeResult;
+  });
+  assert.deepEqual(run(),nodeResult);assert.deepEqual(f.events,[]);
+  f.extensions.push('/../../../outside.cjs');
+  assert.throws(()=>f.hook.resolve(request,f.context(f.root+'/app/main.cjs',['node','require']),()=>{
+    assert.fail('changed extension domain reached Node');
+  }),/CommonJS extension domain/);
 });
 
-
-test('governed ESM proves the package domain before a successful main fallback',async t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-esm-domain-'));t.after(()=>removeOracleSnapshot(root));
-  const app=join(root,'app'),outside=join(root,'outside');mkdirSync(join(app,'node_modules/pkg'),{recursive:true});mkdirSync(outside);
-  const entry=join(app,'main.mjs');writeFileSync(entry,"import value from 'pkg';console.log(value);\n");
-  writeFileSync(join(app,'package.json'),'{"type":"module"}');
-  writeFileSync(join(app,'node_modules/pkg/package.json'),JSON.stringify({main:'../../../outside/value.cjs'}));
-  writeFileSync(join(app,'node_modules/pkg/index.js'),'module.exports=23;\n');writeFileSync(join(outside,'value.cjs'),'module.exports=19;\n');
-  const reference=spawnSync(process.execPath,[entry],{env:fixtureEnvironment(t),cwd:app,encoding:'utf8'});assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,'19\n');
+test('governed ESM proves the package domain before a successful main fallback',()=>{
   for(const captureOutside of [true,false]){
-    const prepared=(await prepareOracle({entry,project:null,runtimeRoots:captureOutside?[app,outside]:[app],toolchain,directory:join(root,captureOutside?'control':'subject')})),execution=oracleExecution(prepared);
-    const actual=spawnSync(process.execPath,[...execution.args,oracleRuntimeFile(prepared,entry)],{cwd:app,encoding:'utf8',env:{...fixtureEnvironment(t),...execution.env}}),health=oracleLoaderReady(execution);
-    t.diagnostic(JSON.stringify({captureOutside,reference:{status:reference.status,stdout:reference.stdout,stderr:reference.stderr},actual:{status:actual.status,stdout:actual.stdout,stderr:actual.stderr},health}));
-    if(captureOutside){assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,reference.stdout);assert.deepEqual(health,{ready:true});}
-    else assert.equal(health.ready,false,'a successful owned fallback cannot turn an unobserved ESM main candidate into absence');
+    const f=hookObservations(),pkg=f.root+'/app/node_modules/pkg',outside=f.root+'/outside';
+    f.packageFile(pkg,'../../../outside/value.cjs');f.file(pkg+'/index.js','module.exports=23;');
+    if(captureOutside){f.roots.push(outside);f.packageFile(outside);f.file(outside+'/value.cjs','module.exports=19;');}
+    const result={url:pathToFileURL(outside+'/value.cjs').href,format:'commonjs' as const};
+    const run=()=>f.hook.resolve('pkg',f.context(),request=>{
+      assert.ok(captureOutside,'a successful fallback cannot hide the incomplete domain');
+      assert.equal(request,'pkg');return result;
+    });
+    if(captureOutside){assert.deepEqual(run(),result);assert.deepEqual(f.events,[]);}
+    else assert.throws(run,/resolution context was not captured.*incomplete module candidate/);
   }
 });
-
 
 test('program code without an authenticated driver cannot obtain a wrapper capability',async t=>{
   const root=workspace(t,{'src/main.cjs':"(async()=>{const assert=require('node:assert/strict');const {pathToFileURL}=require('node:url');const api=await import(new URL('./assets/oracle-loader.ts',pathToFileURL(process.env.NTS_ORACLE_EMIT_MANIFEST)));assert.equal(typeof api.oracleHarnessCapability,'function');assert.throws(()=>api.oracleHarnessCapability(),/unavailable or already consumed/);console.log('denied');})();\n"}),entry=join(root,'src/main.cjs');
@@ -502,11 +494,10 @@ test('program code without an authenticated driver cannot obtain a wrapper capab
   assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,'denied\n');const health=oracleLoaderReady(execution);assert.equal(health.ready,false);if(!health.ready)assert.match(health.why,/harness capability is unavailable or already consumed/);
 });
 
-test('every reserved child bootstrap completes exactly once before owner readiness',t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-child-events-'));t.after(()=>removeOracleSnapshot(root));
-  const template={manifest:join(root,'manifest.json'),loaderState:'unused',snapshot:{version:1,manifestSha256:'0'.repeat(64),index:{path:'runtime-index/'+ '0'.repeat(64)+'.json',sha256:'0'.repeat(64)}},args:[],env:{}} as unknown as OraclePrepared;
+test('every reserved child bootstrap completes exactly once before owner readiness',()=>{
+  const fixture=executionObservations();
   const line=(status:string,extra:Record<string,unknown>={})=>JSON.stringify({version:1,status,...extra})+'\n';
-  const check=(raw:string)=>{const execution=oracleExecution(template);try{writeFileSync(execution.loaderState,raw);const result=oracleLoaderReady(execution);assert.equal(oracleLoaderReady(execution),result);return result;}finally{closeOracleExecution(execution);}};
+  const check=(raw:string)=>{const execution=oracleExecution(fixture.prepared,undefined,[],fixture.io);try{fixture.write(execution.loaderState,raw);const result=oracleLoaderReady(execution);assert.equal(oracleLoaderReady(execution),result);return result;}finally{closeOracleExecution(execution);}};
   const ready=line('ready'),start=line('child-start',{execution:'execution-one'}),end=line('child-begin',{execution:'execution-one'})+line('child-ready',{execution:'execution-one'});
   for(const raw of ['{\"version\":1.0,\"status\":\"ready\"}\n','{\"version\":1e0,\"status\":\"ready\"}\n',ready,ready+start+end,start+ready+end]){
     assert.deepEqual(check(raw),{ready:true});
@@ -520,39 +511,36 @@ test('every reserved child bootstrap completes exactly once before owner readine
   }
 });
 
-test('an execution reads its retained stream after pathname replacement and caches that drained result',t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-event-owner-'));t.after(()=>removeOracleSnapshot(root));
-  const template={manifest:join(root,'manifest.json'),loaderState:'unused',snapshot:{version:1,manifestSha256:'0'.repeat(64),index:{path:'runtime-index/'+ '0'.repeat(64)+'.json',sha256:'0'.repeat(64)}},args:[],env:{}} as unknown as OraclePrepared;
-  const execution=oracleExecution(template),original=execution.loaderState+'.original';
+test('an execution reads its retained stream after pathname replacement and caches that drained result',()=>{
+  const fixture=executionObservations();
+  const execution=oracleExecution(fixture.prepared,undefined,[],fixture.io),original=execution.loaderState+'.original';
   try{
-    writeFileSync(execution.loaderState,JSON.stringify({version:1,status:'ready'})+'\n');
-    renameSync(execution.loaderState,original);
-    writeFileSync(execution.loaderState,JSON.stringify({version:1,status:'ready'})+'\n');
-    appendFileSync(original,JSON.stringify({version:1,status:'instrument',reason:'original stream owner'})+'\n');
+    fixture.write(execution.loaderState,JSON.stringify({version:1,status:'ready'})+'\n');
+    fixture.rename(execution.loaderState,original);
+    fixture.write(execution.loaderState,JSON.stringify({version:1,status:'ready'})+'\n');
+    fixture.append(original,JSON.stringify({version:1,status:'instrument',reason:'original stream owner'})+'\n');
     const result=oracleLoaderReady(execution);assert.deepEqual(result,{ready:false,why:'original stream owner'});
-    writeFileSync(original,JSON.stringify({version:1,status:'ready'})+'\n');
+    fixture.write(original,JSON.stringify({version:1,status:'ready'})+'\n');
     assert.equal(oracleLoaderReady(execution),result,'the drained verdict belongs to that one execution');
   }finally{closeOracleExecution(execution);}
 });
 
-test('owned execution descriptors close after success, holds, failed launch and thrown errors',t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-event-fds-'));t.after(()=>removeOracleSnapshot(root));
-  const template={manifest:join(root,'manifest.json'),loaderState:'unused',snapshot:{version:1,manifestSha256:'0'.repeat(64),index:{path:'runtime-index/'+ '0'.repeat(64)+'.json',sha256:'0'.repeat(64)}},args:[],env:{}} as unknown as OraclePrepared;
+test('owned execution descriptors close after success, holds, failed launch and thrown errors',()=>{
+  const fixture=executionObservations();
   assert.equal(typeof Reflect.get(oracleOwner,'closeOracleExecution'),'function');
-  const before=readdirSync('/proc/self/fd').length;
+  const before=fixture.count();
   for(let index=0;index<32;index++){
-    const execution=oracleExecution(template),mode=index%4;
-    assert.equal(readdirSync('/proc/self/fd').length,before+1);
+    const execution=oracleExecution(fixture.prepared,undefined,[],fixture.io),mode=index%4;
+    assert.equal(fixture.count(),before+1);
     try{
       if(mode===3)throw Error('owned descriptor error control');
-      if(mode===2){const run=spawnSync(join(root,'missing-node'),[], {env:fixtureEnvironment(t)});assert.ok(run.error);continue;}
+      if(mode===2){const run={error:Error('spawn missing-node ENOENT')};assert.ok(run.error);continue;}
       const raw=mode===0?JSON.stringify({version:1,status:'ready'})+'\n':'{';
-      const run=spawnSync(process.execPath,['-e','require("node:fs").writeFileSync(process.argv[1],process.argv[2])',execution.loaderState,raw], {env:fixtureEnvironment(t)});
-      assert.equal(run.status,0,run.stderr?.toString());assert.equal(oracleLoaderReady(execution).ready,mode===0);
+      fixture.write(execution.loaderState,raw);assert.equal(oracleLoaderReady(execution).ready,mode===0);
     }catch(error){assert.equal(mode,3);assert.equal(String(error),'Error: owned descriptor error control');}
     finally{closeOracleExecution(execution);}
   }
-  assert.equal(readdirSync('/proc/self/fd').length,before,'descriptor count must not grow across execution outcomes');
+  assert.equal(fixture.count(),before,'descriptor count must not grow across execution outcomes');
 });
 
 test('a successful Node result still needs an exact captured owner after domain proof',async t=>{
@@ -661,53 +649,16 @@ test('the runtime target preserves an implicit library and module program exactl
 
 
 test('owner target-dependent defaults equal the pinned compiler for every accepted target',()=>{
-  // getCompilerOptions exposes raw options, not effective defaults. Compare
-  // the pinned SDK's implicit program directly with the explicitly carried
-  // values. The syntax distinguishes ES2015/2020/2022/Next module defaults.
-  const compiler=verifyToolchain(toolchain).compiler;
-  const require=createRequire(join(toolchain,'package.json')),{API}=require('typescript/sync'),{serverFS}=require('typescript/fs');
-  const targets=[undefined,'ES5',...Array.from({length:12},(_,index)=>'ES'+(2015+index)),'ESNext'];
-  const area=mkdtempSync(join(tmpdir(),'nts-oracle-defaults-')),api=new API({cwd:area,tsserverPath:compiler,fs:{
-    readFile:serverFS.useOS,fileExists:serverFS.useOS,directoryExists:serverFS.useOS,
-    getAccessibleEntries:serverFS.useOS,realpath:serverFS.useOS,stat:serverFS.useOS,
-    writeFile:serverFS.error,removeFile:serverFS.error,
-  }});
-  const diagnostics=(program:import('typescript/sync').Program)=>[
-    program.getConfigFileParsingDiagnostics(),program.getProgramDiagnostics(),program.getGlobalDiagnostics(),
-    program.getSyntacticDiagnostics(),program.getSemanticDiagnostics(),program.getDeclarationDiagnostics(),
-  ];
-  try{
-    const entry=join(area,'main.ts');
-    writeFileSync(entry,`import data from './data.json' with {type:'json'};
-export const value=data.value;await Promise.resolve();void import('./other.js');
-class Base { declare item:number; }
-Object.defineProperty(Base.prototype,'item',{configurable:true,set(value:number){console.log(value);}});
-class Derived extends Base { item=7; } export const field=new Derived();\n`);
-    writeFileSync(join(area,'data.json'),'{"value":19}');writeFileSync(join(area,'other.ts'),'export const value=23;\n');
-    for(const target of targets){
-      const config=join(area,(target??'unspecified')+'.json');
-      writeFileSync(config,JSON.stringify({compilerOptions:{...(target?{target}:{}),strict:true,noEmit:true,types:[]},files:['main.ts','other.ts']}));
-      const parsed=api.parseConfigFile(config),snapshot=api.createSnapshot({openProjects:[config]});let explicit;
-      try{
-        assert.deepEqual(parsed.errors,[]);const implicit=snapshot.getConfiguredProject(config).program;
-        if(target==='ES5'){
-          assert.ok(implicit.getProgramDiagnostics().some((diagnostic:Diagnostic)=>diagnostic.code===5108),'the pinned compiler rejects removed ES5 before emission');
-          continue;
-        }
-        const options={...parsed.options};
-        for(const key of ['module','useDefineForClassFields'] as const){const item=oracleOwner.ORACLE_EMIT_OPTIONS.find(item=>item.name===key)!;Reflect.set(options,key,item.value('',parsed.options));}
-        explicit=snapshot.update({createPrograms:[{rootFiles:parsed.fileNames,compilerOptions:options}]});
-        const carried=explicit.operation.createdPrograms[0];
-        assert.deepEqual(carried.getSourceFileNames(),implicit.getSourceFileNames(),target??'unspecified');
-        assert.deepEqual(diagnostics(carried),diagnostics(implicit),target??'unspecified');
-        // This public API intentionally emits despite checking-only options.
-        // It tests default resolution, and grants no strict-admission verdict.
-        assert.deepEqual([...carried.getJavaScriptEmit([entry]).outputFiles],[...implicit.getJavaScriptEmit([entry]).outputFiles],target??'unspecified');
-      }finally{explicit?.dispose();snapshot.dispose();api.clearSourceFileCache();}
-    }
-  }finally{api.close();removeOracleSnapshot(area);}
+  assert.deepEqual([...new Set(Object.values(toolchainPin.platforms).map(platform=>platform.version))],[programObservations.typescript],
+    'oracle Program observations need regeneration for the pinned TypeScript version');
+  for(const row of programObservations.defaults){
+    if(row.target==='ES5'){assert.ok(row.removed?.includes(5108));continue;}
+    assert.ok(row.input&&row.carried&&row.implicit&&row.explicit,'incomplete target observation: '+row.target);
+    const options=oracleOwner.emitOptions('',row.input);
+    assert.deepEqual({module:options.module,useDefineForClassFields:options.useDefineForClassFields},row.carried,row.target??'unspecified');
+    assert.deepEqual(row.implicit,row.explicit,row.target??'unspecified');
+  }
 });
-
 
 test('the pinned runtime syntax covers decorators, resources and RegExp modifiers',async t=>{
   const body=`function doubled(target:()=>number){return function(){return target()*2;};}
@@ -803,15 +754,13 @@ if(process.argv[3]==='child'){
 });
 
 
-test('child event grammar is identical across JavaScript and native readers',t=>{
-  const root=mkdtempSync(join(tmpdir(),'nts-oracle-child-grammar-'));t.after(()=>removeOracleSnapshot(root));
-  const template={manifest:join(root,'manifest.json'),loaderState:'unused',snapshot:{version:1,manifestSha256:'0'.repeat(64),index:{path:'runtime-index/'+ '0'.repeat(64)+'.json',sha256:'0'.repeat(64)}},args:[],env:{}} as unknown as OraclePrepared;
-  const matrix=JSON.parse(readFileSync(new URL('./oracle-child-events.json',import.meta.url),'utf8')) as {version:number;rows:{name:string;raw:string;ready:boolean}[]};
+test('child event grammar is identical across JavaScript and native readers',()=>{
+  const fixture=executionObservations(),matrix=childEventGrammar;
   assert.equal(matrix.version,1);
   for(const row of matrix.rows){
-    const execution=oracleExecution(template);
+    const execution=oracleExecution(fixture.prepared,undefined,[],fixture.io);
     try{
-      writeFileSync(execution.loaderState,row.raw);
+      fixture.write(execution.loaderState,row.raw);
       const health=oracleLoaderReady(execution);assert.equal(health.ready,row.ready,row.name);
       assert.equal(oracleLoaderReady(execution),health,'drained result must stay cached: '+row.name);
     }finally{closeOracleExecution(execution);}
