@@ -536,6 +536,84 @@ test("an admitted job grows before later equal-rank arrivals, which retain their
   for(const held of [job,first,second])held.release();
 });
 
+test("a growth for work its owner has not started waits at its own arrival, behind the equal-rank requests that came first (#1118)", async t => {
+  const f=fixture(t),job=await f.ask({bytes:10*GiB,what:"between steps"}); // room for 8
+  const early=f.ask({bytes:9*GiB,what:"early arrival"});
+  await waitFor("early arrival waits",()=>f.of("early arrival").some(d=>!d.admitted),{stopped:f.stopped});
+  const arriving=job.grow(2*GiB,{arrives:true});
+  await waitFor("the arrival growth waits",()=>f.decisions.some(d=>d.grows===job.id&&!d.admitted),{stopped:f.stopped});
+  assert.ok(f.decisions.filter(d=>d.grows===job.id).every(d=>!d.admitted&&d.ahead===1),"it fits the room, but arrived after the blocked head");
+  // Only the waiting arrival growth carries the newer protocol; an older reader refuses it by name.
+  const waiting=readLedger(f.dir).waiting.find(e=>e.grows===job.id);assert.ok(waiting);
+  const file=join(f.dir,"waiting",`${waiting!.id}.json`),wire=JSON.parse(readFileSync(file,"utf8"));
+  assert.deepEqual([wire.version,wire.arrives,JSON.parse(readFileSync(join(f.dir,"admitted",`${job.id}.json`),"utf8")).version],[5,true,2]);
+  const older=spawnSync(process.execPath,["--input-type=module","-e",
+    `const { assertStateVersion } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL("./state-version.ts",import.meta.url))).href)});
+assertStateVersion(JSON.parse(process.argv[2]), 4, process.argv[1]);`,file,readFileSync(file,"utf8")],{env:testEnvironment(),encoding:"utf8"});
+  assert.notEqual(older.status,0);assert.match(older.stderr,/unsupported future state version 5; this reader supports through 4/);
+  const late=f.ask({bytes:GiB,what:"late arrival"});
+  await waitFor("late arrival waits behind both",()=>f.of("late arrival").some(d=>!d.admitted),{stopped:f.stopped});
+  assert.ok(f.of("late arrival").every(d=>!d.admitted&&d.ahead===2));
+  f.memory(25);
+  const [first,second]=await Promise.all([early,late,arriving]);
+  assert.equal(job.bytes,12*GiB);
+  assert.deepEqual(readLedger(f.dir).admitted.map(e=>[e.what,e.version,e.arrives]).sort(),
+    [["between steps",2,undefined],["early arrival",2,undefined],["late arrival",2,undefined]],"admitted, its bytes join the owner's entry at the older version");
+  for(const held of [job,first!,second!])held.release();
+});
+
+test("an arrival growth keeps its owner's rank: ahead of an earlier full-check request, behind a later landing", async t => {
+  const f=fixture(t),job=await f.ask({bytes:10*GiB,what:"agent run"}); // room for 8
+  const lower=f.ask({bytes:9*GiB,what:"full-check job",priority:"full-check"});
+  await waitFor("the full-check job waits",()=>f.of("full-check job").some(d=>!d.admitted),{stopped:f.stopped});
+  await job.grow(2*GiB,{arrives:true});
+  const growth=f.decisions.find(d=>d.grows===job.id)!;
+  assert.deepEqual([growth.admitted,growth.ahead],[true,0],"an earlier lower-rank arrival is not ahead of it");
+  const arriving=job.grow(5*GiB,{arrives:true}); // room for 6, behind the landing below
+  await waitFor("the second arrival growth waits",()=>f.decisions.filter(d=>d.grows===job.id).length>=2,{stopped:f.stopped});
+  const landing=await f.ask({bytes:5*GiB,what:"landing",priority:"landing"});
+  assert.equal(f.of("landing").at(-1)?.ahead,0,"a later landing goes first");
+  landing.release();f.memory(30);await arriving;
+  const held=await lower;
+  for(const reservation of [job,held])reservation.release();
+});
+
+test("tryGrow grows when one decision at the admitted place admits it, and otherwise queues nothing", async t => {
+  const f=fixture(t),job=await f.ask({bytes:10*GiB,what:"probing run"}); // room for 8
+  assert.equal(await job.tryGrow(2*GiB),true);assert.equal(job.bytes,12*GiB);
+  const early=f.ask({bytes:9*GiB,what:"early arrival"}); // room for 6
+  await waitFor("early arrival waits",()=>f.of("early arrival").some(d=>!d.admitted),{stopped:f.stopped});
+  assert.equal(await job.tryGrow(GiB),true,"at its admitted place, ahead of the later arrival");
+  assert.equal(await job.tryGrow(7*GiB),false,"more than the room");
+  assert.equal(job.bytes,13*GiB);
+  assert.deepEqual(readLedger(f.dir).waiting.map(e=>e.what),["early arrival"],"a refused probe leaves nothing in the queue");
+  await job.shrink(4*GiB);
+  const held=await early;
+  await assert.rejects(job.grow(GiB,{draining:true,arrives:true}),/either drains started work or arrives for new work, not both/);
+  held.release();job.release();
+  await assert.rejects(job.tryGrow(GiB),/has been released, so it cannot grow/);
+});
+
+test("an arrival marker is read only on a growth that does not drain", async t => {
+  const f=fixture(t),job=await f.ask({bytes:10*GiB,what:"job"});
+  const file=join(f.dir,"admitted",`${job.id}.json`),original=readFileSync(file,"utf8");
+  writeFileSync(file,JSON.stringify({...JSON.parse(original),version:5,arrives:true})+"\n");
+  assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"a request of its own never arrives as a growth");
+  writeFileSync(file,original);
+  const blocker=f.ask({bytes:9*GiB,what:"blocker"});
+  await waitFor("blocker waits",()=>f.of("blocker").some(d=>!d.admitted),{stopped:f.stopped});
+  const arriving=job.grow(9*GiB,{arrives:true});arriving.catch(()=>{});
+  await waitFor("the arrival growth waits",()=>readLedger(f.dir).waiting.some(e=>e.grows===job.id),{stopped:f.stopped});
+  const growth=readLedger(f.dir).waiting.find(e=>e.grows===job.id)!,path=join(f.dir,"waiting",`${growth.id}.json`),text=readFileSync(path,"utf8");
+  writeFileSync(path,JSON.stringify({...JSON.parse(text),draining:true})+"\n");
+  assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"draining and arriving together");
+  writeFileSync(path,JSON.stringify({...JSON.parse(text),version:4})+"\n");
+  assert.throws(()=>readLedger(f.dir),/is not a memory ledger entry/,"an arrival below version 5");
+  writeFileSync(path,text);
+  job.release();await assert.rejects(arriving);
+  (await blocker).release();
+});
+
 test("a smaller phase returns capacity to a waiting neighbour, and the next larger phase queues for it", async t => {
   const f = fixture(t);
   const run = await f.ask({bytes:10 * GiB, what:"phase run"});
@@ -1605,13 +1683,13 @@ test("borrowers inherit rank and admission order across multiple ancestors",asyn
 test("future ledger entries refuse reads, updates and release without changing their bytes",async t=>{
   const f=fixture(t),held=await f.ask({bytes:GiB,what:"future owner"});
   const path=join(f.dir,"admitted",held.id+".json"),original=readFileSync(path,"utf8");
-  const future=JSON.stringify({...JSON.parse(original),version:5,extra:"unknown"})+"\n";
+  const future=JSON.stringify({...JSON.parse(original),version:6,extra:"unknown"})+"\n";
   writeFileSync(path,future);
-  const remedy=/unsupported future state version 5; this reader supports through 4; left untouched; this tree's ledger reader predates the protocol that wrote it; rebase onto main$/;
+  const remedy=/unsupported future state version 6; this reader supports through 5; left untouched; this tree's ledger reader predates the protocol that wrote it; rebase onto main$/;
   assert.throws(()=>readLedger(f.dir),remedy,"it says what its operator does");
-  await assert.rejects(held.noteOver("future-key"),/unsupported future state version 5/);
+  await assert.rejects(held.noteOver("future-key"),/unsupported future state version 6/);
   held.release();
-  assert.match(f.lines.join("\n"),/release cleanup failed.*future state version 5.*rebase onto main/);
+  assert.match(f.lines.join("\n"),/release cleanup failed.*future state version 6.*rebase onto main/);
   assert.equal(readFileSync(path,"utf8"),future);
 });
 

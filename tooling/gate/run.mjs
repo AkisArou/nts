@@ -123,7 +123,7 @@ import {CaseCosts} from "./case-costs.ts";
 import {CaseMemoryBroker} from './case-memory-broker.ts';
 import {ownerEmissionCalls} from "./owner-emission-calls.ts";
 import {STEP_CPU_MEASURE,parseGnuTime,measuredStepTime,readStepBaseline,currentStepCpu} from './step-time.ts';
-import {gib, machineMemory, priorityOf, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES} from "./memory-ledger.ts";
+import {gib, machineMemory, priorityOf, PRIORITIES, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES} from "./memory-ledger.ts";
 import {workerCapBytes} from "../census/worker-memory.ts";
 
 import {defaultSlots, frontendBudget} from "./budget.ts";
@@ -914,6 +914,17 @@ let pending = [];
 // run's growth behind it for ever. The two blocks of slack keep a run whose
 // steps start and end from asking and giving back around every one of them.
 //
+// **Between steps, below culprit-search rank, it holds nothing for a step it
+// has not started** (`adjustBetweenSteps`). With no step running, an agent's or
+// the full check's run whose next step does not fit first asks the ledger
+// once, at its admitted place, for the shortfall (`tryGrow`): admitted now,
+// the step starts as it always did. Refused, the run gives back all but one
+// block -- the runner's own processes -- and asks for the step's whole demand
+// at its own arrival (`arrives`), behind the equal-rank jobs that came first,
+// so an idle reservation never holds a queue that fits. A landing's or a
+// culprit search's run keeps its promise for its next step and its admitted
+// place: its bound is the machine's promise, and it heads the queue already.
+//
 // **A fixed step that waits is not starved by tokens.** The first fixed step
 // that waits, and could start once tokens return, has its slots withheld from
 // token grants (`withhold`), and its memory too when the reservation already
@@ -938,6 +949,10 @@ const GiB = 2 ** 30;
 // each one ledger decision, and is never more than a block above what it
 // asked for.
 const BLOCK = GiB;
+// Whether the run keeps its next step's demand and its admitted place between
+// steps: a landing's and a culprit search's do, an agent's and the full check's
+// do not (see "Memory").
+const RETAINS_BETWEEN_STEPS = PRIORITIES.indexOf(PRIORITY) < PRIORITIES.indexOf("agent");
 const SAMPLE_MS = 250;
 /** @type {import('./memory-ledger.ts').Reservation|null} */
 let reservation = null;
@@ -1128,9 +1143,14 @@ function limitOf(name, r) {
   const step = BY_NAME.get(name);
   return r.elastic ? Math.max(heldBytes(name, r), tokenBytes(step)) + r.extra : grantOf(name, r);
 }
-let growth = null; // { bytes, draining, controller, withdrawn } while a growth waits
+let growth = null; // { bytes, draining, arrives, controller, withdrawn } while a growth waits
 /** @type {Promise<void> | null} */
 let drainReturn = null;
+// Between steps: a probe or a give-back in flight, and whether the probe for
+// the waiting step was refused, so its growth now asks at its own arrival.
+/** @type {Promise<void> | null} */
+let betweenSteps = null;
+let arrival = false;
 // What the run must hold for the first step that waits only for memory to
 // start beside what runs (schedule); 0 when none waits.
 let memoryWanted = 0;
@@ -1410,7 +1430,7 @@ async function reserveMemory() {
 // needs any more, give back slack beyond two blocks. Yielding retains only
 // the already-started cohort's demand and may grow only to let it drain.
 function adjustMemory() {
-  if (stopping || summaryWritten || !reservation || drainReturn) return;
+  if (stopping || summaryWritten || !reservation || drainReturn || betweenSteps) return;
   if (running.size === 0 && reservation.drained > 0) {
     // Nothing in the finishing cohort remains. Return its protected grant
     // before a pending step can become new draining work; re-enter next turn.
@@ -1425,6 +1445,11 @@ function adjustMemory() {
     return;
   }
   const u = used(), yielding = outranked();
+  if (!RETAINS_BETWEEN_STEPS && running.size === 0 && !yielding && memoryWanted > reserved() && memoryWanted <= capacity) {
+    adjustBetweenSteps();
+    return;
+  }
+  arrival = false;
   const wanted = [...running.values()].reduce((sum, r) => sum + (r.draining ? 0 : r.want), 0);
   const drainTarget = Math.max(u.bytes + wanted, tokenDemand(u, 0, 0));
   // Keep pending step wants until sampling feeds them into grants, and the
@@ -1458,13 +1483,61 @@ function adjustMemory() {
     // Running work can drain while this ticket waits. Keep a useful partial
     // grant, but withdraw an excess before its stale size blocks a fitting job.
     // Its finally schedules the replacement only after cancellation settles.
-    if ((bytes < growth.bytes || yielding && !growth.draining) && !growth.withdrawn) { growth.withdrawn = true; growth.controller.abort(); }
+    // An arrival ticket asks for a step not yet started: work already running
+    // that wants memory is not queued behind it.
+    const started = growth.arrives && (wanted > 0 || tokenShort(u) > 0);
+    if ((bytes < growth.bytes || yielding && !growth.draining || started) && !growth.withdrawn) { growth.withdrawn = true; growth.controller.abort(); }
     return;
   }
   if (bytes <= 0 || yielding && !draining) return;
+  requestGrowth(bytes, draining, false);
+}
+
+// No step runs, and the next one waits for memory the run does not hold
+// (see "Memory"): at agent or full-check rank the run keeps nothing for it.
+// It asks once, at its admitted place, for the shortfall; refused, it gives
+// back all but one block and asks for the step's demand at its own arrival.
+// Each ledger step completes before the next pass decides again.
+function adjustBetweenSteps() {
+  const short = Math.ceil((memoryWanted - reserved()) / BLOCK) * BLOCK;
+  if (growth) {
+    // A ticket at the admitted place (asked while steps ran) would hold the
+    // queue for unstarted work; an arrival ticket larger than the gap is
+    // withdrawn as any excessive ticket is. Each settles before its replacement.
+    if ((!growth.arrives || short < growth.bytes) && !growth.withdrawn) { growth.withdrawn = true; growth.controller.abort(); }
+    return;
+  }
+  const flight = (/** @type {Promise<void>} */ step) => {
+    betweenSteps = step.catch(error => {
+      // The ledger failed under the run: no step can be given memory now.
+      if (!stopping && !summaryWritten) reportMemoryFailure(error, line => process.stderr.write(line + "\n"), stop);
+    })
+      .finally(() => { betweenSteps = null; setImmediate(schedule); });
+  };
+  if (!arrival) {
+    flight(reservation.tryGrow(short).then(admitted => {
+      if (admitted) { memoryRecord.growths++; noteSize(); }
+      else arrival = true;
+    }));
+    return;
+  }
+  const back = Math.floor((reserved() - BLOCK) / BLOCK) * BLOCK;
+  if (back > 0) {
+    memoryRecord.shrinks++;
+    process.stderr.write(`-- memory: no step runs and the next waits for ${gib(memoryWanted)}: the run gives back ${gib(back)} and asks at its own arrival\n`);
+    flight(reservation.shrink(back));
+    return;
+  }
+  requestGrowth(short, false, true);
+}
+
+// Asks the ledger for `bytes` more, one growth at a time: for started work
+// at the run's admitted place, or, `arrives`, for its next step at its own
+// arrival. Withdrawn, it settles before its replacement is asked.
+function requestGrowth(bytes, draining, arrives) {
   const controller = new AbortController(), asked = Date.now();
-  growth = { bytes, draining, controller, withdrawn: false };
-  reservation.grow(bytes, { signal: controller.signal, draining }).then(() => {
+  growth = { bytes, draining, arrives, controller, withdrawn: false };
+  reservation.grow(bytes, { signal: controller.signal, draining, arrives }).then(() => {
     memoryRecord.growths++;
     noteSize();
   }, error => {

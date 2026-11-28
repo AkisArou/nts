@@ -77,11 +77,14 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 //
 // **A reservation can grow and shrink**, for a job whose need moves while it
 // runs (a gate run, as its steps start and end). `grow` asks for more exactly
-// as a new request would: at the reservation's priority and admitted order, before later requests
-// that arrived before it. Once admitted, the bytes join the reservation's own
-// entry, so a job is one entry and one measure however its size moves.
-// `shrink` gives bytes back at once. A growth whose reservation has ended is
-// dropped by the next decision.
+// as a new request would: at the reservation's priority and admitted order,
+// before later requests of its priority. A growth for work the job has not
+// started (`arrives`: a gate run's next step) waits at its own arrival instead,
+// behind the equal-rank requests that arrived before it; `tryGrow` asks one
+// decision at the admitted order and queues nothing if it is refused. Once
+// admitted, the bytes join the reservation's own entry, so a job is one entry
+// and one measure however its size moves. `shrink` gives bytes back at once.
+// A growth whose reservation has ended is dropped by the next decision.
 //
 // **Owners.** A reservation lasts as long as its owner, a process named by
 // boot, pid and start time; a waiting request also lasts only as long as the
@@ -435,12 +438,18 @@ export type CgroupRef = { path: string; inode: string };
 /** What counts as the job's memory: its owner's process tree, a cgroup, or both (the cgroup, and the tree's processes outside it). */
 export type Measure = { tree: boolean; cgroup: CgroupRef | null };
 export type LedgerEntry = {
-  version: 2 | 3 | 4; id: string; seq: number; bytes: number; what: string; priority: Priority;
+  version: 2 | 3 | 4 | 5; id: string; seq: number; bytes: number; what: string; priority: Priority;
   owner: ProcessIdentity; waiter: ProcessIdentity; measure: Measure; since: string;
   /** For a waiting request to grow an admitted reservation, that reservation's id; null for one of its own. */
   grows: string | null;
   /** Growth only: completes the owner's finite cohort of already-started work. */
   draining?: boolean;
+  /**
+   * Growth only, never draining: asks for work its owner has not started, so
+   * it waits at its own arrival within the owner's priority rather than at
+   * the owner's admitted place.
+   */
+  arrives?: boolean;
   /** Admitted only: grant bytes still protected for that cohort; shrink returns them first. */
   drained?: number;
   /** The steps or jobs this reservation sized without a measurement of their own in their history. */
@@ -465,18 +474,21 @@ export type LedgerEntry = {
   fits?: boolean;
 };
 type State = "waiting" | "admitted";
-const LEDGER_READER_VERSION=4;
+const LEDGER_READER_VERSION=5;
 /** What an older reader's operator does on meeting a newer entry. */
 const LEDGER_REMEDY="this tree's ledger reader predates the protocol that wrote it; rebase onto main";
 /**
  * The version an entry is written at: the oldest whose readers understand it.
  * A version tells an older reader that an entry's meaning is beyond it, so it
- * fails closed by name rather than deciding wrongly. Version 4 (#924) carries
- * the culprit-search rank, which a version-3 reader cannot order; version 3
- * carries protected drained bytes; version 2 everything else.
+ * fails closed by name rather than deciding wrongly. Version 5 (#1118) is a
+ * growth that waits at its own arrival, which an older reader would order at
+ * its owner's admitted place; version 4 (#924) carries the culprit-search
+ * rank, which a version-3 reader cannot order; version 3 carries protected
+ * drained bytes; version 2 everything else. Only a waiting arrival growth is
+ * written at version 5: admitted, its bytes join its owner's entry.
  */
-const wireVersion = (entry: Pick<LedgerEntry, "priority" | "drained">): 2 | 3 | 4 =>
-  entry.priority === "culprit-search" ? 4 : (entry.drained ?? 0) > 0 ? 3 : 2;
+const wireVersion = (entry: Pick<LedgerEntry, "priority" | "drained" | "arrives">): 2 | 3 | 4 | 5 =>
+  entry.arrives === true ? 5 : entry.priority === "culprit-search" ? 4 : (entry.drained ?? 0) > 0 ? 3 : 2;
 
 const entryPath = (dir: string, state: State, id: string) => join(dir, state, `${id}.json`);
 
@@ -488,14 +500,14 @@ function identity(value: unknown): value is ProcessIdentity {
 const keyList = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(key => typeof key === "string" && KEY.test(key)));
 
 function parseEntry(text: string, file: string): LedgerEntry {
-  const parsed = JSON.parse(text) as Omit<LedgerEntry, "version" | "grows"> & { version: 1 | 2 | 3 | 4; grows?: string | null };
+  const parsed = JSON.parse(text) as Omit<LedgerEntry, "version" | "grows"> & { version: 1 | 2 | 3 | 4 | 5; grows?: string | null };
   assertStateVersion(parsed,LEDGER_READER_VERSION,file,LEDGER_REMEDY);
   // Version 1 has the same fields and no growth: an admit.ts from before
   // reservations could grow may still write one, so it reads as a request of
   // its own rather than one that stops every decision.
   const entry = (parsed?.version === 1 && !("grows" in parsed) ? { ...parsed, version: 2, grows: null } : parsed) as LedgerEntry;
   const measure = entry?.measure, cgroup = measure?.cgroup;
-  if ((entry?.version !== 2 && entry?.version !== 3 && entry?.version !== 4)
+  if ((entry?.version !== 2 && entry?.version !== 3 && entry?.version !== 4 && entry?.version !== 5)
       || typeof entry.id !== "string" || !ID.test(entry.id) || !Number.isSafeInteger(entry.seq)
       || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || typeof entry.what !== "string" || !PRIORITIES.includes(entry.priority)
       || entry.version !== wireVersion(entry)
@@ -503,6 +515,7 @@ function parseEntry(text: string, file: string): LedgerEntry {
       || (cgroup !== null && (typeof cgroup?.path !== "string" || typeof cgroup.inode !== "string"))
       || (entry.grows !== null && (typeof entry.grows !== "string" || !ID.test(entry.grows)))
       || (entry.draining !== undefined && (typeof entry.draining !== 'boolean' || entry.grows === null))
+      || (entry.arrives !== undefined && (entry.arrives !== true || entry.grows === null || entry.draining === true))
       || (entry.drained !== undefined && (entry.grows !== null || !Number.isSafeInteger(entry.drained) || entry.drained <= 0 || entry.drained > entry.bytes))
       || !keyList(entry.unmeasured) || !keyList(entry.over)
       || (entry.liveUse !== undefined && typeof entry.liveUse !== "boolean")
@@ -743,8 +756,18 @@ export type Reservation = {
    * asks nothing for explicit growth or shrink. `draining` declares only
    * already-started finite work, never the next step: it may backfill a
    * non-fitting higher head, with its promise protected until shrink/release.
+   * `arrives` declares work not yet started (a gate run's next step): the
+   * request waits at its own arrival within this reservation's priority, behind
+   * equal-rank requests that arrived before it, never at its admitted place.
    */
-  grow(bytes: number, options?: { signal?: AbortSignal; draining?: boolean }): Promise<void>;
+  grow(bytes: number, options?: { signal?: AbortSignal; draining?: boolean; arrives?: boolean }): Promise<void>;
+  /**
+   * Grows by `bytes` only if one decision, at this reservation's priority and
+   * admission order, admits it now; otherwise it leaves nothing in the queue.
+   * True once the bytes are held. Inside a parent's reservation, and for a
+   * live job, it asks for nothing, as `grow` does there.
+   */
+  tryGrow(bytes: number): Promise<boolean>;
   /**
    * Gives `bytes` back without waiting in the queue: `bytes` drops when it is
    * called, and the entry once the ledger's lock is free. A reservation keeps
@@ -785,7 +808,8 @@ function amount(bytes: number, what: string, verb: string): void {
 const reservationEnv = (id: string, dir: string, priority: Priority): Record<string, string> => ({ [RESERVATION_ENV]: id, [PRIORITY_ENV]: priority, ...(dir === LEDGER_DIR ? {} : { [LEDGER_ENV]: dir }) });
 
 /** The one scheduling owner of admitted work: its oldest live reserving ancestor.
- * Growth belongs to the admitted job; a new independent request owns its ticket. */
+ * Growth belongs to the admitted job; a new independent request owns its ticket.
+ * An arrival growth takes its owner's priority and keeps its own arrival. */
 function reservationOrder(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>): {priority: Priority; order: number} {
   let owner = entry.grows === null ? entry : admitted.get(entry.grows) ?? entry;
   const seen = new Set<string>();
@@ -793,7 +817,7 @@ function reservationOrder(entry: LedgerEntry, admitted: ReadonlyMap<string, Ledg
     if (seen.has(owner.id)) throw new Error(`memory: reservation ancestry contains a cycle at ${owner.id}`);
     seen.add(owner.id);
     const parent = owner.drawsOn === undefined ? undefined : admitted.get(owner.drawsOn);
-    if (parent === undefined) return {priority: owner.priority, order: owner.seq};
+    if (parent === undefined) return {priority: owner.priority, order: entry.arrives === true ? entry.seq : owner.seq};
     owner = parent;
   }
 }
@@ -951,6 +975,7 @@ function inside(parent: string | undefined, dir: string, pid: number, what: stri
     get bytes() { return held; },
     get drained() { return Math.min(held, admittedEntry(dir, entry.id)?.drained ?? 0); },
     grow: async more => { amount(more, what, "grows by"); held += more; },
+    tryGrow: async more => { amount(more, what, "grows by"); held += more; return true; },
     shrink: async less => {
       amount(less, what, "gives back");
       if (less >= held) throw new RangeError(`memory: ${what} holds ${gib(held)}, so it cannot give back ${gib(less)}; release it instead`);
@@ -1156,7 +1181,7 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
 /** What a history record says of one decision, apart from its kind, time and wait (ledger-history-record.ts). */
 type DecisionState = Omit<LedgerHistoryRecord, "version" | "kind" | "at" | "waited_s">;
 
-function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission): { decision: Decision; registered: boolean; state: () => DecisionState } {
+function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission, probe = false): { decision: Decision; registered: boolean; state: () => DecisionState } {
   const { dir, report } = context;
   for (const state of ["waiting", "admitted"] as const) mkdirSync(join(dir, state), { recursive: true });
   // What a writer left between its write and its rename: none writes without the lock.
@@ -1219,6 +1244,9 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
     if (on !== undefined && drawnBytes) report(`memory: ${self.what} drew ${gib(drawnBytes)} of its ${gib(self.bytes)} on ${admitted.get(on)!.what}'s unused reservation`);
   } else if (resourceBusy) {
     if (listed) removeQuietly(entryPath(dir, "waiting", self.id));
+  } else if (probe) {
+    // A probe that is not admitted now leaves the queue as it found it.
+    if (listed) removeQuietly(entryPath(dir, "waiting", self.id));
   } else if (!listed || self.fits !== fits) {
     // Waiting, it says whether it could fit, which `outranked` reads.
     self.fits = fits;
@@ -1247,7 +1275,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   });
   return {
     decision: { id: self.id, what: self.what, admitted: go, backfilled, grows: self.grows, availableBytes, pendingBytes, roomBytes, ahead, fits, drawnBytes },
-    registered: !go && !resourceBusy, state,
+    registered: !go && !resourceBusy && !probe, state,
   };
 }
 
@@ -1352,6 +1380,16 @@ function holding(self: LedgerEntry, context: Context): Reservation {
   let released = false;
   let closed=Promise.resolve();
   let growing: { id: string; withdraw: AbortController } | null = null;
+  // A request of its own in the queue, owned as the reservation is: it lasts
+  // no longer than the reservation's owner.
+  const growthRequest = (more: number, draining: boolean, arrives: boolean): LedgerEntry => {
+    const never = neverFits(bytes + more, context.host.memory().totalBytes, `${self.what} asks to grow by ${gib(more)} to ${gib(bytes + more)}`);
+    if (never !== null) throw new RangeError(never);
+    const waiter = processIdentity(process.pid);
+    if (waiter === null) throw new Error("this process has no identity in /proc");
+    return { ...self, id: randomUUID(), seq: 0, bytes: more, waiter, since: new Date().toISOString(), grows: self.id,
+      draining, arrives: arrives || undefined, drained: undefined, replaces: undefined, drawsOn: undefined, drawn: undefined };
+  };
   // Writes the entry with what the handle holds now. A shrink gives back its
   // own part first, then what it drew on another reservation.
   const rewrite = () => rewriteEntry(dir, self.id, entry => {
@@ -1364,20 +1402,15 @@ function holding(self: LedgerEntry, context: Context): Reservation {
     active: () => !released && admittedEntry(dir, self.id) !== null,
     get bytes() { return self.liveUse ? peakReservation([Math.max(1, usedOf(context.measure(self, processTable, NONE, false)))]) : bytes; },
     get drained() { return drained; },
-    async grow(more, { signal, draining = false }: { signal?: AbortSignal; draining?: boolean } = {}) {
+    async grow(more, { signal, draining = false, arrives = false }: { signal?: AbortSignal; draining?: boolean; arrives?: boolean } = {}) {
       amount(more, self.what, "grows by");
       if (typeof draining !== 'boolean') throw new TypeError(`memory: ${self.what}'s draining growth option must be boolean`);
+      if (typeof arrives !== 'boolean') throw new TypeError(`memory: ${self.what}'s arrival growth option must be boolean`);
+      if (draining && arrives) throw new TypeError(`memory: ${self.what}'s growth either drains started work or arrives for new work, not both`);
       if (released) throw new Error(`memory: ${self.what}'s reservation has been released, so it cannot grow`);
       if (self.liveUse) return; // No forecast: live accounting follows its use instead.
       if (growing !== null) throw new Error(`memory: ${self.what} already waits to grow; it grows by one request at a time`);
-      const never = neverFits(bytes + more, context.host.memory().totalBytes, `${self.what} asks to grow by ${gib(more)} to ${gib(bytes + more)}`);
-      if (never !== null) throw new RangeError(never);
-      const waiter = processIdentity(process.pid);
-      if (waiter === null) throw new Error("this process has no identity in /proc");
-      // A request of its own in the queue, owned as the reservation is: it
-      // lasts no longer than the reservation's owner.
-      const request: LedgerEntry = { ...self, id: randomUUID(), seq: 0, bytes: more, waiter, since: new Date().toISOString(), grows: self.id,
-        draining, drained: undefined, replaces: undefined, drawsOn: undefined, drawn: undefined };
+      const request = growthRequest(more, draining, arrives);
       const withdraw = new AbortController();
       growing = { id: request.id, withdraw };
       let outcome: Awaited<ReturnType<typeof wait>>;
@@ -1392,6 +1425,27 @@ function holding(self: LedgerEntry, context: Context): Reservation {
       } finally { growing = null; }
       context.observe(outcome.decision);
       if (outcome.waitedMs !== null) context.report(`memory: ${self.what} grew by ${gib(more)} to ${gib(bytes)} after ${Math.round(outcome.waitedMs / 1000)} s`);
+    },
+    async tryGrow(more) {
+      amount(more, self.what, "grows by");
+      if (released) throw new Error(`memory: ${self.what}'s reservation has been released, so it cannot grow`);
+      if (self.liveUse) return true;
+      if (growing !== null) throw new Error(`memory: ${self.what} already waits to grow; it grows by one request at a time`);
+      const request = growthRequest(more, false, false);
+      // One decision under the lock; a busy lock is tried again, as a wait's is.
+      for (let retry = LOCK_RETRY_MS; ; retry = Math.min(2 * retry, Math.max(context.every, LOCK_RETRY_MS))) {
+        if (released) throw new Error(`memory: ${self.what}'s reservation was released while it asked to grow`);
+        const lock = lockLedger(dir);
+        if (lock === null) { await pause(retry); continue; }
+        let outcome: ReturnType<typeof decide>;
+        try { outcome = decide(context, request, false, undefined, true); }
+        finally { lock.release(); }
+        // With the entry's own write, so no shrink in between can write the
+        // entry without these bytes.
+        if (outcome.decision.admitted) { bytes += more; if (outcome.decision.backfilled) drained += more; }
+        context.observe(outcome.decision);
+        return outcome.decision.admitted;
+      }
     },
     outranked: () => !released && outrankedIn(dir, self),
     noteOver: async key => { if (!released) await noteOver(dir, self.id, key); },
@@ -1706,6 +1760,7 @@ export async function reserveJob(request: JobRequest,
     get bytes() { return held.bytes; },
     get drained() { return held.drained; },
     grow: (bytes, growOptions) => held.grow(bytes, growOptions),
+    tryGrow: bytes => held.tryGrow(bytes),
     shrink: bytes => held.shrink(bytes),
     outranked: () => held.outranked(),
     noteOver: key => held.noteOver(key),

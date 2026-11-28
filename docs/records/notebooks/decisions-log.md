@@ -5233,3 +5233,19 @@ phase can proceed after any growth is admitted and the runner verifies the
 kernel bounds. The smaller grant returns obsolete bytes through the existing
 locked ledger shrink. The step keeps its disk lease and overall execution
 budget. A kernel kill at a phase's runaway bound is memory pressure.
+
+## Between steps, only a landing or culprit search keeps its promise (11-28)
+
+For #1118, the coordinator approved two linked changes. Measured case: the
+11-28 04:28 run here-8c2d1a8348fa held 12 GiB with 0.24 GiB live and no
+step running. It asked to grow by the last 1 GiB of its next step's 13 GiB
+forecast at its admitted place. A 5.9 GiB build, a landing build and hir-compare
+cases waited behind it for up to 1,005 s. Releasing alone would not have
+helped: a growth for unstarted work at the admitted place stays a
+non-fitting head. So a growth may now arrive (`arrives`, ledger version 5)
+at its own place within its owner's priority, and an agent's or the full
+check's run uses it between steps. The run first probes once at its admitted
+place (`tryGrow`), so back-to-back steps that fit do not churn. Refused, it
+gives back all but one block. Landing and culprit-search runs keep the
+previous path unchanged.
+

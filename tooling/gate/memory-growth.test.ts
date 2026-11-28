@@ -7,6 +7,7 @@ import {createContext,runInContext} from 'node:vm';
 import {SourceFacts} from './source-facts.ts';
 import {testEnvironment} from './test-environment.ts';
 import {peakReservation} from './step-scheduling.ts';
+import {admissible,type Queued} from './memory-ledger.ts';
 import {reportMemoryFailure,sampleCgroup,CgroupDeparted,HostObservationError} from './host-observations.ts';
 
 const GiB=2**30;
@@ -28,14 +29,26 @@ function policy(name='adjustMemory'){
   }finally{lease.dispose();api.close();}
 }
 
-function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,deferAll=false,backfill=false}={}){
+// The production adjustment and the functions it hands work to, in one
+// context: assignments to the run's module state land on `state`.
+function adjustment(state:object):()=>void{
+  const context=createContext(state);
+  for(const name of ['requestGrowth','adjustBetweenSteps'])runInContext(policy(name),context);
+  return runInContext('('+policy()+')',context) as ()=>void;
+}
+
+// `retains`: a landing's or culprit search's run, which keeps its next step's
+// demand between steps; false is an agent's or the full check's.
+// `tryAdmits`: whether one decision at the admitted place admits a probe now.
+function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,deferAll=false,backfill=false,retains=true,tryAdmits=false}={}){
   let allocated=initial,drained=0,active=0,maximumActive=0,reschedules=0;
-  const calls:number[]=[],kinds:boolean[]=[],cancelled:number[]=[],reports:string[]=[];
+  const calls:number[]=[],kinds:boolean[]=[],arrivals:boolean[]=[],cancelled:number[]=[],reports:string[]=[],tries:number[]=[],shrinks:number[]=[];
   const closed=Promise.withResolvers<void>();
   const pending:{bytes:number;draining:boolean;answer:ReturnType<typeof Promise.withResolvers<void>>;done:boolean}[]=[];
   void closed.promise.catch(()=>{});
   const state={
     stopping:false,summaryWritten:false,yielding:false,outrankedNow:false,drainReturn:null as Promise<void>|null,withholdBytes:0,memoryWanted:21*GiB,phaseReturnBytes:0,
+    RETAINS_BETWEEN_STEPS:retains,betweenSteps:null as Promise<void>|null,arrival:false,
     capacity:32*GiB,BLOCK:GiB,running:new Map<string,{draining:boolean;want:number}>(),growth:null as null|{bytes:number;draining:boolean;controller:AbortController;withdrawn:boolean},
     memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
     used:()=>({bytes:0}),outranked:():boolean=>state.yielding,reserved:()=>allocated,tokenShort:()=>0,
@@ -46,10 +59,14 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
     setImmediate:(callback:()=>void):NodeJS.Immediate=>{reschedules++;return setImmediate(callback);},
     reservation:{
       get drained(){return drained;},
-      shrink:async(bytes:number)=>{allocated-=bytes;drained=Math.max(0,drained-bytes);},
-      grow:(bytes:number,{signal,draining}:{signal:AbortSignal;draining:boolean}):Promise<void>=>{
+      shrink:async(bytes:number)=>{shrinks.push(bytes);allocated-=bytes;drained=Math.max(0,drained-bytes);},
+      tryGrow:async(bytes:number)=>{
+        assert.equal(active,0,'a probe never runs beside a growth');tries.push(bytes);
+        if(tryAdmits)allocated+=bytes;return tryAdmits;
+      },
+      grow:(bytes:number,{signal,draining,arrives}:{signal:AbortSignal;draining:boolean;arrives:boolean}):Promise<void>=>{
         if(calls.length>=8)return Promise.reject(Error('controlled ledger operation loop'));
-        assert.equal(active,0,'the old request settles before replacement');active++;maximumActive=Math.max(maximumActive,active);calls.push(bytes);kinds.push(draining);
+        assert.equal(active,0,'the old request settles before replacement');active++;maximumActive=Math.max(maximumActive,active);calls.push(bytes);kinds.push(draining);arrivals.push(arrives);
         const answer=Promise.withResolvers<void>();
         if(calls.length===1||deferAll){
           const flight={bytes,draining,answer,done:false};pending.push(flight);
@@ -64,9 +81,9 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
       },
     },
   };
-  const adjust=runInContext('('+policy()+')',createContext(state)) as ()=>void;
-  state.schedule=()=>{if(state.stopping)return;adjust();if(!state.growth)closed.resolve();};
-  return {state,adjust,closed:closed.promise,calls,kinds,cancelled,reports,
+  const adjust=adjustment(state);
+  state.schedule=()=>{if(state.stopping)return;adjust();if(!state.growth&&!state.betweenSteps)closed.resolve();};
+  return {state,adjust,closed:closed.promise,calls,kinds,arrivals,cancelled,reports,tries,shrinks,
     allocated:()=>allocated,maximumActive:()=>maximumActive,reschedules:()=>reschedules,
     rejectFirst(error:Error){const first=pending.find(flight=>!flight.done);assert.ok(first);first.done=true;active--;first.answer.reject(error);},
     grantFirst(){const first=pending.find(flight=>!flight.done);assert.ok(first);first.done=true;allocated+=first.bytes;if(first.draining&&(backfill||state.yielding))drained+=first.bytes;active--;first.answer.resolve();}};
@@ -330,4 +347,101 @@ test('the runner ends a departed scope sample while retaining its measured peak'
   for(const error of [new CgroupDeparted('/other',Error('wrong group')),new HostObservationError('named EIO observation')]){
     failure=error;assert.throws(()=>sample(step),value=>value===error);
   }
+});
+
+// Between steps (#1118). Turns of the event loop until `ready`, bounded.
+async function until(ready:()=>boolean,what:string){
+  for(let turn=0;turn<200&&!ready();turn++)await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(ready(),what);
+}
+
+// The 11-28 04:28 run (here-8c2d1a8348fa): its tooling step ended, nothing
+// runs, and its next step, tests, forecasts 13 GiB beside the 12 it holds.
+const between=(options:Parameters<typeof controlledGrowth>[0]={})=>{
+  const run=controlledGrowth({allocated:12*GiB,...options});
+  run.state.memoryWanted=13*GiB;run.state.used=()=>({bytes:0});
+  return run;
+};
+
+test('an agent-rank run between steps that cannot grow now gives back all but a block and asks at its own arrival',async()=>{
+  const run=between({retains:false});
+  run.adjust();
+  assert.deepEqual(run.tries,[GiB],'one decision at its admitted place first');assert.deepEqual(run.calls,[]);
+  await until(()=>run.calls.length===1,'the arrival growth is asked once the give-back is written');
+  assert.deepEqual(run.shrinks,[11*GiB]);assert.equal(run.allocated(),GiB);
+  assert.deepEqual(run.calls,[12*GiB]);assert.deepEqual(run.arrivals,[true]);assert.deepEqual(run.kinds,[false]);
+  for(let i=0;i<4;i++)run.adjust();
+  assert.deepEqual([run.tries,run.shrinks,run.calls],[[GiB],[11*GiB],[12*GiB]],'a waiting arrival is not asked or given back again');
+  run.grantFirst();await run.closed;
+  assert.equal(run.allocated(),13*GiB);assert.equal(run.state.arrival,false,'the next step fits: ordinary adjustment resumes');
+  assert.equal(run.maximumActive(),1);assert.deepEqual(run.reports.filter(line=>!line.startsWith('-- memory: no step runs')),[]);
+});
+
+test('a landing-rank run between steps keeps its promise and grows at its admitted place, as before',async()=>{
+  const run=between({retains:true});
+  run.adjust();
+  assert.deepEqual(run.tries,[]);assert.deepEqual(run.shrinks,[]);
+  assert.deepEqual(run.calls,[GiB]);assert.deepEqual(run.arrivals,[false]);assert.equal(run.allocated(),12*GiB);
+  run.grantFirst();await run.closed;
+  assert.equal(run.allocated(),13*GiB);assert.equal(run.state.memoryRecord.shrinks,0);assert.deepEqual(run.reports,[]);
+});
+
+test('an agent-rank run between steps whose growth fits now grows directly, with no give-back',async()=>{
+  const run=between({retains:false,tryAdmits:true});
+  run.adjust();
+  assert.deepEqual(run.tries,[GiB]);
+  await run.closed;
+  assert.equal(run.allocated(),13*GiB);assert.deepEqual(run.shrinks,[]);assert.deepEqual(run.calls,[]);
+  assert.equal(run.state.memoryRecord.growths,1);assert.equal(run.state.memoryRecord.shrinks,0);
+  // Back-to-back steps: the next one waits again and fits again, with no churn.
+  run.state.memoryWanted=14*GiB;run.adjust();await until(()=>!run.state.betweenSteps,'the second probe settles');
+  assert.deepEqual(run.tries,[GiB,GiB]);assert.deepEqual(run.shrinks,[]);assert.equal(run.allocated(),14*GiB);
+});
+
+test('an admitted-place ticket left when the last agent-rank step ends is withdrawn before the run asks at its arrival',async()=>{
+  const run=between({retains:false,deferAll:true});
+  run.state.running.set('tooling',{draining:false,want:0});
+  run.adjust();
+  assert.deepEqual(run.calls,[GiB]);assert.deepEqual(run.arrivals,[false]);assert.deepEqual(run.tries,[],'with a step running nothing changes');
+  run.state.running.clear();run.adjust();
+  assert.deepEqual(run.cancelled,[GiB],'unstarted work never keeps the admitted place');
+  await until(()=>run.calls.length===2,'the arrival growth replaces it');
+  assert.deepEqual(run.tries,[GiB]);assert.deepEqual(run.shrinks,[11*GiB]);
+  assert.deepEqual(run.calls,[GiB,12*GiB]);assert.deepEqual(run.arrivals,[false,true]);
+  run.grantFirst();await run.closed;assert.equal(run.allocated(),13*GiB);assert.equal(run.maximumActive(),1);
+});
+
+test('started work that wants memory withdraws an arrival ticket rather than wait behind it',async()=>{
+  const run=between({retains:false,deferAll:true});
+  run.adjust();await until(()=>run.calls.length===1,'the arrival growth is asked');
+  run.state.running.set('started',{draining:false,want:2*GiB});run.adjust();
+  assert.deepEqual(run.cancelled,[12*GiB]);
+  await until(()=>run.calls.length===2,'started work asks at the admitted place');
+  assert.deepEqual(run.arrivals,[true,false]);
+  run.grantFirst();await run.closed;
+});
+
+// The ledger's own decision on the 11-28 04:31:39 census (the landing build's
+// wait record in ~/.cache/nts-gate/admission/history/2026-11-28.jsonl): the
+// queue, the room it saw, and what the run held, before and after this rule.
+test('replay of the 11-28 04:31 census: the run gives back its idle promise and the queue behind it is admitted',()=>{
+  const available=18329718784,pending=13822036640,floor=2147483648,run={bytes:12884901888,used:259556704};
+  const room=available-pending-floor;assert.equal(room,2360198496,'the recorded room');
+  const behind:Queued[]=[
+    {id:'1049 candidate nts-dev compiler',bytes:6305087488,priority:'agent',seq:10},
+    ...[11,12,13,14,15].map(seq=>({id:`1049 prepared HIR ${seq}`,bytes:134217728,priority:'agent' as const,seq})),
+    {id:'landing build of 9a92d81122fb',bytes:GiB,priority:'agent',seq:16},
+  ];
+  // Today: the run's growth for tests holds its admitted place (order 1).
+  const today=admissible(room,[{id:'run',bytes:GiB,priority:'agent',seq:30,order:1,grows:'run-entry'},...behind]);
+  assert.deepEqual([...today],['run'],'nothing behind the run is admitted');
+  // After: the run holds one block, and asks for 12 GiB at its own arrival (04:28, after these).
+  const promise=(bytes:number)=>Math.max(0,bytes-run.used);
+  const after=room+promise(run.bytes)-promise(GiB);
+  const admitted=admissible(after,[{id:'run',bytes:12*GiB,priority:'agent',seq:30,grows:'run-entry'},...behind]);
+  assert.deepEqual([...admitted].sort(),behind.map(q=>q.id).sort(),'every job that waited behind the run is admitted');
+  assert.ok(after-behind.reduce((sum,q)=>sum+q.bytes,0)<12*GiB,'the run waits for its step behind them');
+  // A landing that arrives later still goes first, whatever the agents hold.
+  const landing:Queued={id:'landing',bytes:5*GiB,priority:'landing',seq:40};
+  assert.equal([...admissible(after,[landing,{id:'run',bytes:12*GiB,priority:'agent',seq:30,grows:'run-entry'},...behind])][0],'landing');
 });

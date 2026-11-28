@@ -1837,6 +1837,15 @@ the tooling strict checker owns the source's type checking.
   its active grants, withheld memory and slack before giving bytes back.
   It never releases the promise before publishing growth, so a later
   neighbour cannot enter between those two operations.
+  Between steps, with no step running, only a landing's or a culprit
+  search's run keeps that promise. An agent's or the full check's run whose
+  next step does not fit asks one decision at its admitted place for the
+  shortfall (`tryGrow`). Admitted, the step starts. Refused, the run gives back
+  all but one block and asks for the step's demand as an arrival growth
+  (`arrives`). That request waits at its own arrival within the run's
+  priority, behind equal-rank requests that came first. Only such a waiting
+  growth is written at ledger version 5. Growth for started work keeps the
+  admitted place.
   A pending growth ticket cannot exceed the current rounded, capacity-limited
   gap. If work drains, an excessive ticket is withdrawn before a replacement
   is scheduled. A smaller useful ticket may finish as a partial grant. A grant
@@ -2550,6 +2559,16 @@ death; an absent timestamp remains explicit after forced termination.
   pending wants. A completed growth re-enters scheduling on the next event-loop
   turn, so sampling, feeding, time bounds and child completion keep running
   ([log](records/notebooks/decisions-log.md#gate-memory-adjustment-retains-pending-demand-11-16)).
+
+- **Between steps, only a landing's or a culprit search's run keeps its next
+  step's promise.** Retention between steps protects a run's time bound. That
+  matters only at the ranks whose bound is a promise and whose work already
+  heads the queue. At agent and full-check rank, an idle promise and a growth
+  at the admitted place for unstarted work held every fitting equal-rank job
+  behind a non-fitting head. Such a run probes once at its admitted place,
+  then releases to one block and asks at its own arrival. Back-to-back steps
+  that fit cause no give-back. A landing's own decisions are unchanged
+  ([log](records/notebooks/decisions-log.md#between-steps-only-a-landing-or-culprit-search-keeps-its-promise-11-28)).
 
 - **Resource acquisition and option identity share their real owner.** A Node
   resolution helper launches with the explicit environment that supplied its
