@@ -30,11 +30,11 @@
     {"path":"tooling/records/record-pending-outcomes.test.ts","seconds":99.2},
     {
       "path": "tooling/differential/oracle-runner-canary.test.ts",
-      "seconds": 64.6,
+      "seconds": 91.9,
       "measured": {
-        "commit": "29952eb63b69d1879734429a3385c11b9011da7d",
-        "log": "~/.cache/nts-pool/14/target/1148-canary-green.log",
-        "sha256": "19cb7e9218fdefa69a9e4173faa85d21ce2434f65e04fcfb142ebfbc29b868fa"
+        "commit": "59d4aa740db0850bd98426f86f6f7804447a00ce",
+        "log": "~/.cache/nts-pool/14/target/1148-review-canary.log",
+        "sha256": "d9be7823a3a3681164f20bd2d85962be2d586c6dc12a68a2d94174feb364c62f"
       }
     }
   ]
