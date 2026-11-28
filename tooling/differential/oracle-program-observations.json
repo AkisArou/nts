@@ -310,6 +310,15 @@
           "source": "src/value.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./value.ts",
+            "target": "src/value.ts"
+          }
+        ],
+        "src/value.ts": []
+      },
       "diagnostics": []
     },
     "mts-import": {
@@ -334,6 +343,15 @@
           "source": "src/value.mts"
         }
       ],
+      "imports": {
+        "src/main.mts": [
+          {
+            "text": "./value.mts",
+            "target": "src/value.mts"
+          }
+        ],
+        "src/value.mts": []
+      },
       "diagnostics": []
     },
     "cts-import": {
@@ -358,6 +376,15 @@
           "source": "src/value.cts"
         }
       ],
+      "imports": {
+        "src/main.cts": [
+          {
+            "text": "./value.cts",
+            "target": "src/value.cts"
+          }
+        ],
+        "src/value.cts": []
+      },
       "diagnostics": []
     },
     "nodenext-commonjs": {
@@ -382,6 +409,15 @@
           "source": "src/value.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./value.ts",
+            "target": "src/value.ts"
+          }
+        ],
+        "src/value.ts": []
+      },
       "diagnostics": []
     },
     "nodenext-module": {
@@ -406,6 +442,15 @@
           "source": "src/value.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./value.ts",
+            "target": "src/value.ts"
+          }
+        ],
+        "src/value.ts": []
+      },
       "diagnostics": []
     },
     "preserve-types": {
@@ -428,6 +473,15 @@
           "source": "src/types.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./types.ts",
+            "target": "src/types.ts"
+          }
+        ],
+        "src/types.ts": []
+      },
       "diagnostics": []
     },
     "preserve-script": {
@@ -450,6 +504,10 @@
           "source": "src/types.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": [],
+        "src/types.ts": []
+      },
       "diagnostics": []
     },
     "decorated": {
@@ -466,6 +524,9 @@
           "source": "src/main.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": []
+      },
       "diagnostics": []
     },
     "undecorated": {
@@ -482,6 +543,9 @@
           "source": "src/main.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": []
+      },
       "diagnostics": []
     },
     "set-fields": {
@@ -498,6 +562,9 @@
           "source": "src/main.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": []
+      },
       "diagnostics": []
     },
     "define-fields": {
@@ -514,6 +581,9 @@
           "source": "src/main.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": []
+      },
       "diagnostics": []
     },
     "runtime-syntax": {
@@ -530,6 +600,9 @@
           "source": "src/main.ts"
         }
       ],
+      "imports": {
+        "src/main.ts": []
+      },
       "diagnostics": []
     },
     "old-runtime-syntax": {
@@ -543,6 +616,299 @@
         2318,
         18062
       ]
+    },
+    "mixed-node-next": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/c.cjs",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.c = void 0;\nexports.c = 19;\n",
+          "imports": [],
+          "source": "src/c.cts"
+        },
+        {
+          "file": "src/m.mjs",
+          "text": "export const m = 23;\n",
+          "imports": [],
+          "source": "src/m.mts"
+        },
+        {
+          "file": "src/main.mjs",
+          "text": "import { c } from './c.cjs';\nimport { m } from './m.mjs';\nconsole.log(c + m);\n",
+          "imports": [
+            "./c.cjs",
+            "./m.mjs"
+          ],
+          "source": "src/main.mts"
+        }
+      ],
+      "imports": {
+        "src/main.mts": [
+          {
+            "text": "./c.cts",
+            "target": "src/c.cts"
+          },
+          {
+            "text": "./m.mts",
+            "target": "src/m.mts"
+          }
+        ],
+        "src/c.cts": [],
+        "src/m.mts": []
+      },
+      "diagnostics": []
+    },
+    "node-package-ts": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/index.js",
+          "text": "var Choice;\n(function (Choice) {\n    Choice[Choice[\"Value\"] = 19] = \"Value\";\n})(Choice || (Choice = {}));\nexport const value = Choice.Value;\n",
+          "imports": [],
+          "source": "src/index.ts"
+        },
+        {
+          "file": "src/main.js",
+          "text": "import { value } from './index.js';\nconsole.log(value);\n",
+          "imports": [
+            "./index.js"
+          ],
+          "source": "src/main.ts"
+        }
+      ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./index.ts",
+            "target": "src/index.ts"
+          }
+        ],
+        "src/index.ts": []
+      },
+      "diagnostics": []
+    },
+    "node-package-mts": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/index.mjs",
+          "text": "var Choice;\n(function (Choice) {\n    Choice[Choice[\"Value\"] = 19] = \"Value\";\n})(Choice || (Choice = {}));\nexport const value = Choice.Value;\n",
+          "imports": [],
+          "source": "src/index.mts"
+        },
+        {
+          "file": "src/main.mjs",
+          "text": "import { value } from './index.mjs';\nconsole.log(value);\n",
+          "imports": [
+            "./index.mjs"
+          ],
+          "source": "src/main.mts"
+        }
+      ],
+      "imports": {
+        "src/main.mts": [
+          {
+            "text": "./index.mts",
+            "target": "src/index.mts"
+          }
+        ],
+        "src/index.mts": []
+      },
+      "diagnostics": []
+    },
+    "node-package-cts": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/index.cjs",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.value = void 0;\nvar Choice;\n(function (Choice) {\n    Choice[Choice[\"Value\"] = 19] = \"Value\";\n})(Choice || (Choice = {}));\nexports.value = Choice.Value;\n",
+          "imports": [],
+          "source": "src/index.cts"
+        },
+        {
+          "file": "src/main.cjs",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst index_cts_1 = require(\"./index.cjs\");\nconsole.log(index_cts_1.value);\n",
+          "imports": [
+            "./index.cjs"
+          ],
+          "source": "src/main.cts"
+        }
+      ],
+      "imports": {
+        "src/main.cts": [
+          {
+            "text": "./index.cts",
+            "target": "src/index.cts"
+          }
+        ],
+        "src/index.cts": []
+      },
+      "diagnostics": []
+    },
+    "tsx-rewrite": {
+      "options": {
+        "target": 13,
+        "module": 99,
+        "moduleResolution": 100
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "import { value } from './value.js';\nconsole.log(value);\n",
+          "imports": [
+            "./value.js"
+          ],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/value.js",
+          "text": "export const value = 19;\n",
+          "imports": [],
+          "source": "src/value.tsx"
+        }
+      ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./value.tsx",
+            "target": "src/value.tsx"
+          }
+        ],
+        "src/value.tsx": []
+      },
+      "diagnostics": []
+    },
+    "tsx-preserve": {
+      "options": {
+        "target": 13,
+        "module": 99,
+        "moduleResolution": 100
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "import { value } from './value.jsx';\nconsole.log(value);\n",
+          "imports": [
+            "./value.jsx"
+          ],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/value.jsx",
+          "text": "export const value = 19;\n",
+          "imports": [],
+          "source": "src/value.tsx"
+        }
+      ],
+      "imports": {
+        "src/main.ts": [
+          {
+            "text": "./value.tsx",
+            "target": "src/value.tsx"
+          }
+        ],
+        "src/value.tsx": []
+      },
+      "diagnostics": []
+    },
+    "namespace-enums": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nvar Choice;\n(function (Choice) {\n    Choice[Choice[\"A\"] = 4] = \"A\";\n})(Choice || (Choice = {}));\nvar Units;\n(function (Units) {\n    Units.base = 10;\n})(Units || (Units = {}));\n(function (Units) {\n    function twice() { return Units.base * 2; }\n    Units.twice = twice;\n})(Units || (Units = {}));\nclass Box {\n    value;\n    constructor(value) {\n        this.value = value;\n    }\n}\nconsole.log(JSON.stringify([Choice.A, Units.twice(), 3 /* Flags.Both */, new Box(8).value]));\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "imports": {
+        "src/main.ts": []
+      },
+      "diagnostics": []
+    },
+    "enum-negative-zero": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nvar E;\n(function (E) {\n    E[E[\"NegativeZero\"] = 0] = \"NegativeZero\";\n})(E || (E = {}));\nconsole.log(JSON.stringify([Object.is(E.NegativeZero, -0), Object.is(-0, -0)]));\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "imports": {
+        "src/main.ts": []
+      },
+      "diagnostics": []
+    },
+    "commonjs-filename": {
+      "options": {
+        "target": 13,
+        "module": 199,
+        "moduleResolution": 99
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.value = void 0;\nexports.value = 9;\nconsole.log(exports.value, __filename.endsWith('/src/main.ts'));\n",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "imports": {
+        "src/main.ts": []
+      },
+      "diagnostics": []
+    },
+    "original-stack": {
+      "options": {
+        "target": 13,
+        "module": 99,
+        "moduleResolution": 100,
+        "sourceMap": true
+      },
+      "outputs": [
+        {
+          "file": "src/main.js",
+          "text": "\"use strict\";\nclass Box {\n    value;\n    constructor(value) {\n        this.value = value;\n    }\n}\nfunction fail() {\n    const box = new Box(3);\n    throw new Error('stack-' + box.value);\n}\nfail();\n//# sourceMappingURL=main.js.map",
+          "imports": [],
+          "source": "src/main.ts"
+        },
+        {
+          "file": "src/main.js.map",
+          "text": "{\"version\":3,\"file\":\"main.js\",\"sources\":[\"../../src/main.ts\"],\"names\":[],\"mappings\":\";AAAA,MAAM,GAAG;IACY,KAAK;IAAxB,YAAmB,KAAY;qBAAZ,KAAK;IAAU,CAAC;CACpC;AACD,SAAS,IAAI;IACX,MAAM,GAAG,GAAC,IAAI,GAAG,CAAC,CAAC,CAAC,CAAC;IACrB,MAAM,IAAI,KAAK,CAAC,QAAQ,GAAC,GAAG,CAAC,KAAK,CAAC,CAAC;AACtC,CAAC;AACD,IAAI,EAAE,CAAC\"}",
+          "imports": [],
+          "source": "src/main.ts"
+        }
+      ],
+      "imports": {
+        "src/main.ts": []
+      },
+      "diagnostics": []
     }
   }
 }

@@ -98,6 +98,7 @@ type ProjectObservation={
   outputs:Output[];
   imports?:Record<string,{text:string;target?:string;runtime?:boolean}[]>;
   diagnostics?:string;
+  probes?:string[];
 };
 
 const syntaxKey=(text:string)=>text.replace(/\n?\/\/# sourceMappingURL=[^\r\n]+(?:\r?\n)?$/,'').trimEnd();
@@ -155,8 +156,12 @@ export function programWorkerFixture(source:Record<string,string>,observedProjec
     commands.push(request.project);
     const input=projectConfig(request.project),status=input.diagnostics?2:0;
     const inventory=(input.inputs??input.roots).map(name=>({path:join(root,name),declaration:/\.d\.[cm]?ts$/.test(name),external:false,defaultLibrary:false}));
-    const observations=inventory.map(fact=>({kind:'file' as const,path:fact.path,value:hash(data.read(fact.path))}));
-    const hashes=Object.fromEntries(observations.map(fact=>[fact.path,fact.value]));
+    const observations:{kind:'file';path:string;value:string|null}[]=inventory.map(fact=>({kind:'file' as const,path:fact.path,value:hash(data.read(fact.path))}));
+    const hashes=Object.fromEntries(inventory.map(fact=>[fact.path,hash(data.read(fact.path))]));
+    for(const name of input.probes??[]){
+      const path=join(root,name),bytes=data.bytes(path);
+      observations.push({kind:'file',path,value:bytes?hash(bytes):null});
+    }
     const edges=inventory.map(fact=>({file:fact.path,imports:(input.imports?.[relative(root,fact.path)]??[]).map((item,i)=>({
       text:item.text,pos:i,end:i+item.text.length,runtime:item.runtime,resolved:item.target?{resolvedFileName:join(root,item.target)}:null,
     }))}));
@@ -215,6 +220,6 @@ export function programWorkerFixture(source:Record<string,string>,observedProjec
     assert.equal(typeof output,'string','missing published source: '+source);
     return join(dirname(prepared.manifest),output);
   };
-  return {root,worker,io,data,run,commands,request,json,storedSnapshots,path:(name:string)=>join(root,name),
+  return {root,worker,io,data,run,commands,request,json,storedSnapshots,observeSyntax:(text:string,imports:string[])=>{moduleLookups.set(syntaxKey(text),imports);},path:(name:string)=>join(root,name),
     url:(name:string)=>pathToFileURL(join(root,name)).href,finish,published};
 }

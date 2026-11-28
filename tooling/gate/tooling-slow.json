@@ -7,13 +7,11 @@
     "sha256": "08e2849dff7bece4a19fba289a2f9f309d15ede0ccc568d701c2ca6a6ae2226b"
   },
   "files": [
-    {"path":"tooling/differential/oracle-dependencies.test.ts","seconds":394.5},
     {"path":"tooling/records/record-pending-selector.test.ts","seconds":389.2},
     {"path":"tooling/landing/pool.test.ts","seconds":326.3},
     {"path":"tooling/gate/owed.test.mjs","seconds":321.6},
     {"path":"tooling/full-check/service.test.ts","seconds":265.5},
     {"path":"tooling/gate/check-report-consumers.test.ts","seconds":257.9},
-    {"path":"tooling/differential/oracle-emit-execution.test.ts","seconds":243.6},
     {"path":"tooling/gate/owed-range.test.ts","seconds":183},
     {"path":"tooling/census/typescript-record-cli.test.ts","seconds":178.1},
     {"path":"tooling/gate/owed.mjs","seconds":150.9},
@@ -28,9 +26,7 @@
     {"path":"tooling/gate/precise-changes.test.ts","seconds":118.8},
     {"path":"tooling/landing/service.test.ts","seconds":117},
     {"path":"tooling/landing/run-holds.test.ts","seconds":113.6},
-    {"path":"tooling/differential/oracle-emit-goals.test.ts","seconds":106.1},
     {"path":"tooling/landing/run-candidate.test.ts","seconds":103.9},
-    {"path":"tooling/records/record-pending-outcomes.test.ts","seconds":99.2},
-    {"path":"tooling/differential/oracle-emit-resolution.test.ts","seconds":91.1}
+    {"path":"tooling/records/record-pending-outcomes.test.ts","seconds":99.2}
   ]
 }

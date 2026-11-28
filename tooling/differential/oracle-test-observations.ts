@@ -195,7 +195,7 @@ export function diagnostics(text:string,cwd:string){
     return result;
 }
 
-export function ownerEmissionObservations(rows:HostObservation[]){
+export function ownerEmissionObservations(rows:HostObservation[],diagnostics=''){
   const files=new Map<string,Buffer>(),current=new Map<string,HostObservation>();
   const key=(kind:ObservationKind,path:string)=>JSON.stringify([kind,path]);
   for(const row of rows)current.set(key(row.kind,row.path),row);
@@ -210,7 +210,8 @@ export function ownerEmissionObservations(rows:HostObservation[]){
     produce(file,sha256){
       const request=JSON.parse(io.read(file).toString('utf8'));
       const record={...structuredClone(template),requestSha256:sha256,project:request.project,
-        options:{...template.options,outDir:request.output},observations:structuredClone([...current.values()])};
+        options:{...template.options,outDir:request.output},diagnostics,emitSkipped:!!diagnostics,observations:structuredClone([...current.values()])};
+      if(diagnostics)record.proof={beforeDiagnostics:{semantic:[]},afterDiagnostics:{semantic:[]}};
       records.push(record);return record;
     },
     writeImmutable(file,text){

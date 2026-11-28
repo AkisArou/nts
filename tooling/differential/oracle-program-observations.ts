@@ -84,13 +84,22 @@ export function observePinnedPrograms(){
       try{
         const checkingDiagnostics=diagnostics(checking).flat();
         const {target,module,moduleResolution}=parsed.options;
-        const options={target,module,moduleResolution};
+        const options={target,module,moduleResolution,sourceMap:parsed.options.sourceMap,useDefineForClassFields:parsed.options.useDefineForClassFields};
         if(sample.expectedDiagnostic!==undefined){
           const codes=checkingDiagnostics.map(diagnostic=>diagnostic.code);
           assert.ok(codes.includes(sample.expectedDiagnostic),name+' did not report its expected diagnostic');
           return [name,{options,outputs:[],diagnostics:codes}];
         }
         assert.deepEqual(checkingDiagnostics,[],name+' diagnostics');
+        const imports=Object.fromEntries(sample.roots.map(file=>{
+          const source=checking.getSourceFile(join(area,file));
+          assert.ok(source,name+' missing Program source '+file);
+          return [file,source.imports.flatMap(literal=>{
+            if(!('text' in literal)||typeof literal.text!=='string')return [];
+            const target=checking.getResolvedModuleFromModuleSpecifier(literal)?.resolvedFileName;
+            return [{text:literal.text,...(target&&local(target)?{target:relative(area,target)}:{})}];
+          })];
+        }));
         const output=program.getJavaScriptEmit(parsed.fileNames);
         assert.equal(output.emitSkipped,false,name);
         assert.deepEqual(output.diagnostics,[],name);
@@ -104,7 +113,7 @@ export function observePinnedPrograms(){
             return {file:part,text:value.text,imports,...(source?{source}:{})};
           }finally{lease.dispose();}
         });
-        return [name,{options,outputs:files,diagnostics:[]}];
+        return [name,{options,outputs:files,imports,diagnostics:[]}];
       }finally{program.dispose();checking.dispose();api.clearSourceFileCache();}
     }));
     return {version:1,typescript:identity.version,defaults,samples};

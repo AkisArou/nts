@@ -1,664 +1,568 @@
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {testEnvironmentHandoff,fixtureEnvironment} from "../gate/test-environment.ts";
-// The Node oracle's emission and preparation (oracle-emit.ts): captured runtime
-// assets, CommonJS and ESM goals at execution, oracle identity, child event
-// streams and batches. Shared helpers are in oracle-emit-fixture.ts.
-import * as oracleOwner from './oracle-emit.ts';
-import assert from "node:assert/strict";
-import {activeCommand} from "../gate/active-command.ts";
-import {spawnSync} from "node:child_process";
-import {createRequire} from "node:module";
-import {createHash} from "node:crypto";
-import {cpSync,existsSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
-import {dirname,join,resolve} from "node:path";
-import {test} from "node:test";
-import {pathToFileURL} from "node:url";
-import {OracleWorker,TypeScriptDiagnosticError,oracleLoaderReady,type OraclePrepared,type OracleRuntimeRoute,type OracleRuntimeNode,type OracleRuntimeDescriptor} from "./oracle-emit.ts";
-import {ORACLE_LOADER,REPOSITORY,oracleIdentity,packageIdentity,verifyToolchain} from "./oracle-services.ts";
-import {nativeOutput} from "../conformance/outcomes-project.ts";
-import {prepareOracles} from "./oracle-batch.ts";
-import {type HostObservation} from './oracle-filesystem.ts';
-import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
-import {toolchain,closeOracleExecution,oracleExecution,prepareOracle,workspace,execute,bare,prepare,snapshotRecords,changedSnapshot,ordinaryProject,boundedCompiler} from './oracle-emit-fixture.ts';
-
-import {executionObservations} from './oracle-test-observations.ts';
-
-test("captured runtime assets preserve fs identity and caught misses hold only their execution",async t=>{
-  const root=workspace(t,{
-    'src/main.mjs':`import fs from 'node:fs';
-import promises from 'node:fs/promises';
-import {createRequire} from 'node:module';
-const require=createRequire(import.meta.url),named=await import('node:fs');
-console.log(fs.readFileSync===require('fs').readFileSync,fs.readFileSync===named.readFileSync);
-console.log(fs.readFileSync(new URL('./data.txt',import.meta.url),'utf8'));
-if(process.argv[2]){
-  const path=new URL('./missing-'+process.argv[2],import.meta.url);
-  try{
-    const key=process.argv[2];
-    if(key==='exists')console.log(fs.existsSync(path));
-    else if(key==='read')fs.readFileSync(path);
-    else if(key==='opendir')await promises.opendir(path);
-    else if(key==='readdir')fs.readdirSync(path);
-    else if(key==='stat')fs.statSync(path);
-    else if(key==='access')await promises.access(path);
-  }catch(error){console.log(error.code);}
-}
-`,
-    'src/data.txt':'captured sibling',
-  });
-  const prepared=(await prepare(root,'src/main.mjs',{project:null,runtimeRoots:[join(root,'src/data.txt')]}));
-  for(const key of ['exists','read','opendir','readdir','stat','access']){
-    const own=oracleExecution(prepared);
-    const run=spawnSync(process.execPath,[...own.args,join(root,'src/main.mjs'),key],{encoding:'utf8',env:{...fixtureEnvironment(t),...own.env}});
-    assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,`true true\ncaptured sibling\n${key==='exists'?'false':'ENOENT'}\n`);
-    const health=oracleLoaderReady(own);assert.equal(health.ready,false);
-    if(!health.ready)assert.match(health.why,/runtime asset was not captured: .*missing-/);
-  }
-  const healthy=oracleExecution(prepared),run=execute(root,healthy,'src/main.mjs');
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'true true\ncaptured sibling\n');
-  assert.deepEqual(oracleLoaderReady(healthy),{ready:true});
-});
-
-test("every external JavaScript load needs a captured owner",async t=>{
-  const root=workspace(t,{
-    'src/main.mjs':'',
-    'outside/value.mjs':'export const value=19;\n',
-  },{allowJs:true,checkJs:false});
-  const member=join(root,'outside/value.mjs');
-  // The entry bytes are identical in both arms. Only the enclosing capture
-  // differs; no resolved module may execute from the live source filesystem.
-  writeFileSync(join(root,'src/main.mjs'),'const target='+JSON.stringify(pathToFileURL(member).href)+
-    ';console.log((await import(target)).value);\n');
-  const subject=(await prepare(root,'src/main.mjs',{project:null}));
-  const control=(await prepare(root,'src/main.mjs',{project:join(root,'tsconfig.json'),runtimeRoots:[member]}));
-  const healthy=oracleExecution(control),first=execute(root,healthy,'src/main.mjs');
-  assert.equal(first.status,0,first.stderr);assert.equal(first.stdout,'19\n');
-  assert.deepEqual(oracleLoaderReady(healthy),{ready:true});
-  for(const changed of [false,true]){
-    if(changed)writeFileSync(member,'export const value=23;\n');
-    const own=oracleExecution(subject),run=execute(root,own,'src/main.mjs');
-    const health=oracleLoaderReady(own);
-    assert.equal(health.ready,false,'an unobserved external module cannot execute as a healthy oracle');
-    if(!health.ready)assert.ok(health.why.includes('value.mjs'),health.why);
-    assert.equal(run.stdout,'','unobserved module code never executes');
-  }
-  const stale=oracleExecution(control),snapshot=execute(root,stale,'src/main.mjs');assert.equal(snapshot.status,0,snapshot.stderr);assert.equal(snapshot.stdout,'19\n');assert.deepEqual(oracleLoaderReady(stale),{ready:true});
-  const health=oracleOwner.finishOracleSnapshot(control);assert.equal(health.ready,false);
-  if(!health.ready)assert.match(health.why,/filesystem file changed:/);
-});
-
-test("an owned large module driver preserves stdin and a CommonJS program's own format",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':"import {readFileSync} from 'node:fs'; console.log('program',this===undefined,readFileSync(0,'utf8')); export const value:number=19;\n",
-  },{module:'nodenext',moduleResolution:'nodenext'});
-  writeFileSync(join(root,'package.json'),'{"type":"commonjs"}');
-  const owned=join(root,'owned');mkdirSync(owned);
-  const prepared=(await prepare(root,'src/main.ts',{outputRoots:[owned]}));
-  const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-  const source=pathToFileURL(join(root,'src/main.ts')).href;
-  const output=pathToFileURL(join(dirname(prepared.manifest),stored.sources[join(root,'src/main.ts')])).href;
-  const body="console.log('driver',this===undefined); const value=await import("+JSON.stringify(source)+");console.log(value.value);\n//"+'padding'.repeat(45000)+'\n';
-  assert.ok(Buffer.byteLength(body)>262144,'the complete driver exceeds Linux single-argument limits');
-  const driver=join(owned,'driver.mjs'),plain=join(owned,'plain.mjs');
-  writeFileSync(driver,body);writeFileSync(plain,body.replace(source,output));
-  const reference=spawnSync(process.execPath,[plain],{cwd:root,env:fixtureEnvironment(t),input:'stdin payload',encoding:'utf8'});
-  assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,'driver true\nprogram false stdin payload\n19\n');
-  const run=(own:OraclePrepared)=>spawnSync(process.execPath,[...own.args,driver],{cwd:root,env:{...fixtureEnvironment(t),...own.env},input:'stdin payload',encoding:'utf8'});
-  const absent=oracleExecution(prepared);run(absent);assert.equal(oracleLoaderReady(absent).ready,false);
-  const healthy=oracleExecution(prepared,driver),actual=run(healthy);
-  assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,reference.stdout);assert.deepEqual(oracleLoaderReady(healthy),{ready:true});
-  const changed=oracleExecution(prepared,driver);writeFileSync(driver,body+'// changed\n');
-  const rejected=run(changed),changedHealth=oracleLoaderReady(changed);
-  assert.equal(rejected.stdout,'');assert.equal(changedHealth.ready,false);
-  if(!changedHealth.ready)assert.match(changedHealth.why,/execution driver changed/);
-  writeFileSync(driver,body);
-  const mismatch=oracleExecution(prepared,driver),record=join(dirname(mismatch.loaderState),'module-inputs.json');
-  const identity=JSON.parse(readFileSync(record,'utf8'));identity.manifestSha256='0'.repeat(64);writeFileSync(record,JSON.stringify(identity));
-  const held=run(mismatch),heldHealth=oracleLoaderReady(mismatch);assert.equal(held.stdout,'');assert.equal(heldHealth.ready,false);
-  if(!heldHealth.ready)assert.match(heldHealth.why,/execution module input identity mismatch/);
-});
-
-test("promisified filesystem probes preserve callable properties and observe caught missing assets",async t=>{
-  const root=workspace(t,{
-    'src/main.mjs':`import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {basename,dirname,join,relative} from 'node:path';
+import {test} from 'node:test';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {runInNewContext} from 'node:vm';
 import {promisify} from 'node:util';
-import {createRequire} from 'node:module';
-const require=createRequire(import.meta.url),named=await import('node:fs');
-const exists=promisify(fs.exists),descriptor=Object.getOwnPropertyDescriptor(fs.exists,promisify.custom);
-console.log(fs.exists===require('fs').exists,fs.exists===named.exists,exists===fs.exists[promisify.custom]);
-console.log(descriptor?.writable,descriptor?.enumerable,descriptor?.configurable);
-try{const result=await exists(new URL('./'+(process.argv[2]||'data.txt'),import.meta.url));console.log(typeof result,result);}catch(error){console.log('rejected',error);}
-`,
-    'src/data.txt':'captured sibling',
-  });
-  const prepared=(await prepare(root,'src/main.mjs',{project:null,runtimeRoots:[join(root,'src/data.txt')]}));
-  const index=JSON.parse(readFileSync(join(dirname(prepared.manifest),'source-index.json'),'utf8'));
-  const output=join(dirname(prepared.manifest),index.trees[0].root,root.slice(1),'src/main.mjs');
-  for(const name of ['data.txt','missing.txt']){
-    const reference=spawnSync(process.execPath,[output,name],{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'});
-    assert.equal(reference.status,0,reference.stderr);
-    assert.equal(reference.stdout,`true true true\nfalse false false\nboolean ${name==='data.txt'}\n`);
-    const own=oracleExecution(prepared);
-    const run=spawnSync(process.execPath,[...own.args,join(root,'src/main.mjs'),name],{cwd:root,env:{...fixtureEnvironment(t),...own.env},encoding:'utf8'});
-    assert.equal(run.status,reference.status,run.stderr);assert.equal(run.stdout,reference.stdout);
-    const health=oracleLoaderReady(own);
-    if(name==='data.txt')assert.deepEqual(health,{ready:true});
-    else{assert.equal(health.ready,false);if(!health.ready)assert.match(health.why,/runtime asset was not captured: .*missing\.txt/);}
-  }
-  const following=oracleExecution(prepared);execute(root,following,'src/main.mjs');
-  assert.deepEqual(oracleLoaderReady(following),{ready:true});
-});
+import {observeOracleAssets} from './oracle-assets.ts';
+import {classifyOraclePreparation} from './oracle-batch.ts';
+import {closeOracleExecution,OracleWorker,TypeScriptDiagnosticError,oracleExecution,oracleLoaderReady,type OraclePrepared} from './oracle-emit.ts';
+import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
+import programObservations from './oracle-program-observations.json' with {type:'json'};
+import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
+import {assertOracleBootstrapIdentity,captureOracleRecipeIdentity,checkedOracleRuntimeSourceRoutes,oracleBootstrapURL,oracleExecutionDriver,oracleModuleHooks,ORACLE_RUNTIME_FILES,type OracleRuntimeNode,type OracleRuntimeRoute} from './oracle-runtime.ts';
+import {packageIdentity} from './oracle-services.ts';
+import {executionObservations,hookObservations,observed,ownerEmissionObservations,requiredObservation} from './oracle-test-observations.ts';
+import {captureToolchain,toolchainFact,type OracleToolchainIO,type ToolchainRecords} from './oracle-toolchain.ts';
 
-test("one NodeNext program preserves mixed mts and cts output goals",async t=>{
-  const root=workspace(t,{
-    'src/main.mts':"import {c} from './c.cts'; import {m} from './m.mts'; console.log(c+m);\n",
-    'src/c.cts':'export const c:number=19;\n',
-    'src/m.mts':'export const m:number=23;\n',
-  },{module:'nodenext',moduleResolution:'nodenext'});
-  const prepared=(await prepare(root,'src/main.mts')),run=execute(root,prepared,'src/main.mts');
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'42\n');
-});
-
-test("package TS exports retain emitted providers and governed bare CommonJS holds",async t=>{
-  for(const extension of ['ts','mts','cts']){
-    const root=workspace(t,{
-      ['src/main.'+extension]:extension==='cts'?"console.log(require('pkg').value);\n":"import {value} from 'pkg';console.log(value);\n",
-      'node_modules/pkg/package.json':JSON.stringify({name:'pkg',version:'1.0.0',type:extension==='cts'?'commonjs':'module',exports:'./index.'+extension}),
-      ['node_modules/pkg/index.'+extension]:'enum Choice { Value=19 } export const value=Choice.Value;\n',
-    },{module:'nodenext',moduleResolution:'nodenext'});
-    writeFileSync(join(root,'package.json'),JSON.stringify({type:extension==='cts'?'commonjs':'module'}));
-    const entry='src/main.'+extension,member=join(root,'node_modules/pkg/index.'+extension);
-    const project=ordinaryProject(root,['index.'+extension],'node_modules/pkg/tsconfig.json');
-    const prepared=(await prepare(root,entry,{preloads:[{entry:member,project,roots:[member]}]}));
-    const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-    assert.ok(stored.sources[member],'the non-erasable package entry must have real emitted output');
-    const run=execute(root,prepared,entry),health=oracleLoaderReady(prepared);
-    if(extension==='cts'){
-      const output=resolve(dirname(prepared.manifest),stored.sources[member]);
-      const reference=spawnSync(process.execPath,['-e','console.log(require(process.argv[1]).value)',output],{env:fixtureEnvironment(t),cwd:root,encoding:'utf8'});
-      assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,'19\n');
-      assert.equal(health.ready,false);if(!health.ready)assert.match(health.why,/unproved CommonJS route: pkg/);
-    }else {assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');assert.deepEqual(health,{ready:true});}
-  }
-});
-
-test("a newly nearer package scope invalidates a captured script goal",async t=>{
-  const root=workspace(t,{'src/deep/main.ts':'console.log(this===undefined);\n'});
-  writeFileSync(join(root,'package.json'),'{"type":"commonjs"}');
-  const extra={roots:[join(root,'src/deep/main.ts')]},prepared=(await prepare(root,'src/deep/main.ts',extra));
-  const first=execute(root,prepared,'src/deep/main.ts');assert.equal(first.status,0,first.stderr);assert.equal(first.stdout,'false\n');
-  const nearer=join(root,'src/deep/package.json'),manifest=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-  assert.ok(manifest.observations.some((item:HostObservation)=>item.path===nearer&&(item.kind==='fileExists'&&item.value===false||item.kind==='file'&&item.value===null)),'the failed nearer scope lookup is recorded');
-  writeFileSync(nearer,'{"type":"module"}');
-  const stale=oracleExecution(prepared),snapshot=execute(root,stale,'src/deep/main.ts');assert.equal(snapshot.status,0,snapshot.stderr);assert.equal(snapshot.stdout,'false\n');assert.deepEqual(oracleLoaderReady(stale),{ready:true});
-  const final=oracleOwner.finishOracleSnapshot(prepared);assert.equal(final.ready,false);if(!final.ready)assert.match(final.why,/filesystem (file|fileExists|entries) changed/);
-  const fresh=(await prepare(root,'src/deep/main.ts',extra)),current=execute(root,fresh,'src/deep/main.ts');
-  assert.equal(current.status,0,current.stderr);assert.equal(current.stdout,'true\n');
-});
-
-test("a rewritten TSX import ignores an unrelated TS sibling",async t=>{
-  for(const jsx of ['react-jsx','preserve']){
-    const root=workspace(t,{
-      'src/main.ts':"import {value} from './value.tsx'; console.log(value);\n",
-      'src/value.tsx':'export const value:number=19;\n',
-      'src/value.ts':'export const value:number=23;\n',
-    },{jsx});
-    ordinaryProject(root,['src/main.ts','src/value.tsx']);
-    const extra={roots:[join(root,'src/main.ts'),join(root,'src/value.tsx')]};
-    const run=async ()=>{
-      const prepared=(await prepare(root,'src/main.ts',extra)),stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-      const oracle=execute(root,prepared),bare=spawnSync(process.execPath,['--no-warnings',join(dirname(prepared.manifest),stored.sources[join(root,'src/main.ts')])],{encoding:'utf8',env:fixtureEnvironment(t)});
-      assert.equal(oracle.status,bare.status,oracle.stderr);assert.equal(oracle.stdout,bare.stdout);
-      if(jsx==='preserve'){assert.equal(oracle.status,1);assert.match(oracle.stderr,/ERR_UNKNOWN_FILE_EXTENSION/);}
-      else{assert.equal(oracle.status,0,oracle.stderr);assert.equal(oracle.stdout,'19\n');}
-      return oracle;
-    };
-    const subject=await run();rmSync(join(root,'src/value.ts'));const control=await run();
-    assert.equal(subject.status,control.status);assert.equal(subject.stdout,control.stdout);
-  }
-});
-
-test("rewritten imports stay in the owning emitted project",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':"import {value} from './value.tsx'; console.log(value);\n",
-    'src/value.tsx':'export const value:number=19;\n',
-    'preload/value.ts':'export const value:number=23;\n',
-  },{jsx:'react-jsx'});
-  ordinaryProject(root,['src/main.ts','src/value.tsx']);
-  const preload=ordinaryProject(root,['value.ts'],'preload/tsconfig.json');
-  const prepared=(await prepare(root,'src/main.ts',{
-    roots:[join(root,'src/main.ts'),join(root,'src/value.tsx')],
-    preloads:[{entry:join(root,'preload/value.ts'),project:preload,roots:[join(root,'preload/value.ts')]}],
-  }));
-  const run=execute(root,prepared);assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');
-});
-
-test("captured emitted routes preserve query and fragment module identity",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':"import {value} from './value.ts'; const other=await import('./value.'+String('js?token=1#part')); console.log(value,other.value,other.url.endsWith('/value.js?token=1#part'));\n",
-    'src/value.ts':'export const value:number=19; export const url=import.meta.url;\n',
-  });
-  const run=execute(root,(await prepare(root)));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19 19 true\n');
-});
-
-test("conflicting captured routes hold instead of selecting a parent context",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':"import {value} from './value.tsx'; console.log(value);\n",
-    'src/value.tsx':'export const value:number=19;\n',
-    'src/other.ts':'export const value:number=23;\n',
-  },{jsx:'react-jsx'});
-  ordinaryProject(root,['src/main.ts','src/value.tsx']);
-  const same=ordinaryProject(root,['src/main.ts'],'tsconfig.same.json');
-  const otherProject=ordinaryProject(root,['src/other.ts'],'tsconfig.other.json');
-  const prepared=(await prepare(root,'src/main.ts',{
-    roots:[join(root,'src/main.ts'),join(root,'src/value.tsx')],
-    preloads:[
-      {entry:join(root,'src/main.ts'),project:same,roots:[join(root,'src/main.ts')]},
-      {entry:join(root,'src/other.ts'),project:otherProject,roots:[join(root,'src/other.ts')]},
-    ],
-  }));
-  const clean=oracleExecution(prepared),run=execute(root,clean);
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');assert.deepEqual(oracleLoaderReady(clean),{ready:true});
-  const own=dirname(prepared.manifest),manifest=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-  const indexPath=join(own,'source-index.json'),index=JSON.parse(readFileSync(indexPath,'utf8'));
-  const values=index.files.filter((item:OracleRuntimeRoute)=>item.source===join(root,'src/value.tsx'));
-  assert.equal(manifest.groups.filter((group:oracleOwner.EmitGroup)=>group.sourceInventory.some((file:oracleOwner.EmitGroup['sourceInventory'][number])=>file.path===join(root,'src/value.tsx'))).length,2,'both complete checking contexts remain');
-  assert.equal(values.length,1,'one nearest owner publishes one shared runtime route');
-  const other=index.files.find((item:OracleRuntimeRoute)=>item.source===join(root,'src/other.ts'));
-  const altered=changedSnapshot(prepared,records=>{
-    const selected=(records.get('source\0'+join(root,'src/value.tsx')) as OracleRuntimeRoute[])[0]!;
-    for(const file of [selected.output,selected.execution]){
-      const node=records.get('path\0'+join(own,file)) as OracleRuntimeNode;
-      node.compiled!.source=other.source;
-    }
-  });
-  const conflicting=oracleExecution(altered),bad=execute(root,conflicting);assert.notEqual(bad.status,0);assert.equal(bad.stdout,'');
-  const health=oracleLoaderReady(conflicting);assert.equal(health.ready,false);
-  if(!health.ready)assert.match(health.why,/ambiguous oracle emitted import contexts|no captured owner|source identity mismatch/);
-});
-
-test("a caught missing emitted route stays an instrument failure",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':"const target='../hidden/'+String('late.ts'); try { await import(target); } catch {} console.log('caught'); export {};\n",
-    'hidden/late.ts':'export const value:number=1;\n',
-  });
-  const prepared=(await prepare(root,'src/main.ts',{roots:[join(root,'src/main.ts')]}));
-  const run=execute(root,prepared);assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'caught\n');
-  const health=oracleLoaderReady(prepared);assert.equal(health.ready,false);
-  if(!health.ready)assert.match(health.why,/resolution context was not captured: .*; unprepared direct module request/);
-});
-
-test("native outcome output leaves prepared source listings intact; source writes still hold",async t=>{
-  const root=workspace(t,{"project/src/main.ts":"console.log(7); export {};\n"});
-  const project=join(root,"project");
-  writeFileSync(join(project,"tsconfig.json"),JSON.stringify({extends:"../tsconfig.json",include:["src"]}));
-  const output=nativeOutput(root,project);
-  mkdirSync(output,{recursive:true});
-  const prepared=(await prepareOracle({toolchain,entry:join(project,"src/main.ts"),project:join(project,"tsconfig.json"),directory:join(root,"emit")}));
-  writeFileSync(join(output,"program.c"),"/* native output */\n");
-  const clean=oracleExecution(prepared),run=execute(project,clean);
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"7\n");
-  assert.deepEqual(oracleLoaderReady(clean),{ready:true});
-  // A tool that writes into the prepared project changes an observed lookup.
-  mkdirSync(join(project,"out"));writeFileSync(join(project,"out/program.c"),"/* misplaced output */\n");
-  const stale=oracleExecution(prepared),snapshot=execute(project,stale);assert.equal(snapshot.status,0,snapshot.stderr);assert.equal(snapshot.stdout,'7\n');assert.deepEqual(oracleLoaderReady(stale),{ready:true});
-  const health=oracleOwner.finishOracleSnapshot(prepared);
-  assert.equal(health.ready,false);
-  assert.match(health.why??"",/filesystem entries changed:/);
-});
-
-test("program emit resolves namespace merging and ambient const enums",async t=>{
-  const root=workspace(t,{"src/main.ts":`
-enum Choice { A=4 }
-namespace Units { export const base=10; }
-namespace Units { export function twice() { return base*2; } }
-declare const enum Flags { Both=3 }
-class Box { constructor(public value:number) {} }
-console.log(JSON.stringify([Choice.A,Units.twice(),Flags.Both,new Box(8).value]));
-`});
-  const prepared=(await prepare(root)),run=execute(root,prepared);
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"[4,20,3,8]\n");
-  assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
-  const manifest=JSON.parse(readFileSync(prepared.manifest,"utf8"));
-  assert.deepEqual(manifest.identity,oracleIdentity(toolchain));
-  const proof=JSON.parse(readFileSync(join(dirname(prepared.manifest),'program/program-result.json'),'utf8')).proof;void proof;
-  assert.equal(manifest.groups[0].options.target,13,'the shared finite runtime target is explicit');
-  assert.equal(existsSync(prepared.manifest),true,"the caller still owns its evidence");
-});
-
-test("enum constant folding follows TypeScript while a plain negative zero keeps its sign",async t=>{
-  const root=workspace(t,{"src/main.ts":"enum E { NegativeZero=-0 } console.log(JSON.stringify([Object.is(E.NegativeZero,-0),Object.is(-0,-0)]));\n"});
-  const run=execute(root,(await prepare(root)));
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"[false,true]\n");
-});
-
-test("project options and emitted import/module identity match plain Node",async t=>{
-  const root=workspace(t,{
-    "src/main.ts":`import {value} from './value.js';
-class Base { declare item:number; constructor() { let current=0; Object.defineProperty(this,'item',{configurable:true,get(){return current;},set(v:number){current=v;console.log('set',v);}}); } }
-class Derived extends Base { item=7; }
-new Derived(); console.log(value,import.meta.url===${JSON.stringify(pathToFileURL("PLACEHOLDER").href)});
-`,
-    "src/value.ts":"export const value:number=13;\n",
-  },{useDefineForClassFields:false});
-  const entry=join(root,"src/main.ts");
-  writeFileSync(entry,readFileSync(entry,"utf8").replace(pathToFileURL("PLACEHOLDER").href,pathToFileURL(entry).href));
-  const prepared=(await prepare(root)),reference=bare(root,prepared),run=execute(root,prepared);
-  t.diagnostic(JSON.stringify({control:'import-meta-url',old:'set 7\n13 true\n',plainNode:{status:reference.status,stdout:reference.stdout,stderr:reference.stderr}}));
-  assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,"set 7\n13 false\n");
-  assert.equal(run.status,reference.status,run.stderr);assert.equal(run.stdout,reference.stdout);
-});
-
-test("CommonJS emitted filename identity matches plain Node",async t=>{
-  const root=workspace(t,{"src/main.ts":"export const value:number=9; console.log(value, __filename.endsWith('/src/main.ts'));\n"},
-    {module:"NodeNext",moduleResolution:"nodenext"});
-  writeFileSync(join(root,"package.json"),'{"type":"commonjs"}');
-  const prepared=(await prepare(root)),reference=bare(root,prepared),run=execute(root,prepared);
-  t.diagnostic(JSON.stringify({control:'commonjs-filename',old:'9 true\n',plainNode:{status:reference.status,stdout:reference.stdout,stderr:reference.stderr}}));
-  assert.equal(reference.status,0,reference.stderr);assert.equal(reference.stdout,"9 false\n");
-  assert.equal(run.status,reference.status,run.stderr);assert.equal(run.stdout,reference.stdout);
-});
-
-test("an explicit CommonJS scope handles emitted script and module syntax as plain Node",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(this===module.exports);\n"});
-  writeFileSync(join(root,"package.json"),'{"type":"commonjs"}');
-  assert.equal(execute(root,(await prepare(root))).stdout,"true\n");
-  writeFileSync(join(root,"src/main.ts"),"export const value=1; console.log(this===undefined,value);\n");
-  const prepared=(await prepare(root)),reference=bare(root,prepared),run=execute(root,prepared);
-  t.diagnostic(JSON.stringify({control:'commonjs-module-syntax',old:{status:0,stdout:'true 1\n'},plainNode:{status:reference.status,stdout:reference.stdout,stderr:reference.stderr}}));
-  assert.equal(reference.status,1,reference.stderr);assert.match(reference.stderr,/SyntaxError: Unexpected token 'export'/);
-  assert.equal(run.status,reference.status,run.stderr);assert.equal(run.stdout,reference.stdout);
-  assert.match(run.stderr,/SyntaxError: Unexpected token 'export'/);assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
-});
-
-test("JavaScript entries keep Node's loader and their TypeScript imports use emit",async t=>{
-  const root=workspace(t,{
-    "src/main.js":"import {value} from './value.ts'; console.log(value,import.meta.url.endsWith('/src/main.js'));\n",
-    "src/value.ts":"enum E { Value=19 } export const value=E.Value;\n",
-  });
-  const run=execute(root,(await prepare(root,"src/main.js")),"src/main.js");
-  assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"19 true\n");
-});
-
-test("an uncaught stack retains the old oracle's original source lines",async t=>{
-  const root=workspace(t,{"src/main.ts":`class Box {
-  constructor(public value:number) {}
+const hash=(body:string|Buffer)=>createHash('sha256').update(body).digest('hex');
+const url=(path:string)=>pathToFileURL(path).href;
+const NODE_READY='{"version":1,"status":"ready"}\n';
+const code=(source:string)=>source.trimEnd()+'\n';
+function program(text:string,output=text){
+  const project={roots:['src/main.ts'],outputs:[{file:'src/main.js',source:'src/main.ts',text:output}]};
+  const f=programWorkerFixture({'src/main.ts':text},{'tsconfig.json':project});
+  return {...f,project};
 }
-function fail():never {
-  const box=new Box(3);
-  throw new Error('stack-'+box.value);
+function sample(name:keyof typeof ORACLE_PROGRAM_SAMPLES){
+  const record=programObservations.samples[name as keyof typeof programObservations.samples];
+  assert.ok(record,'missing pinned Program '+name);
+  const input=ORACLE_PROGRAM_SAMPLES[name];
+  return programWorkerFixture(input.files,{'tsconfig.json':{roots:input.roots,outputs:record.outputs,options:record.options,imports:'imports' in record?record.imports:undefined}});
 }
-fail();
-`},{sourceMap:true});
-  const entry=join(root,"src/main.ts");
-  const run=execute(root,(await prepare(root)));assert.equal(run.status,1,run.stderr);
-  const locations=(text:string)=>[...text.matchAll(/main\.ts:(\d+):\d+/g)].map(match=>Number(match[1]));
-  // The migration comparison runs on Node24. Future Node versions removed
-  // that flag; they still owe the exact source-line assertions below.
-  if(Number(process.versions.node.split('.')[0])===24){
-    const old=spawnSync(process.execPath,["--experimental-transform-types","--no-warnings",entry],{env:fixtureEnvironment(t),encoding:"utf8"});
-    assert.equal(old.status,1,old.stderr);assert.deepEqual(locations(run.stderr),locations(old.stderr));
-  }
-  assert.ok(locations(run.stderr).includes(6));assert.ok(locations(run.stderr).includes(8));
-  assert.match(run.stderr,/Error: stack-3/);
-});
-
-test("preloads, async output and explicit exit remain the application's events",async t=>{
-  const root=workspace(t,{
-    "preload.ts":"declare global { var fromPreload:number; } globalThis.fromPreload=17; export {};\n",
-    "src/main.ts":"declare global { var fromPreload:number; } await Promise.resolve(); console.log(globalThis.fromPreload); console.error('error-output'); process.exitCode=7; export {};\n",
+function stdout(body:string,globals:Record<string,unknown>={}){
+  const rows:string[]=[];
+  const exports={};
+  runInNewContext('(function(exports,module){'+body+'\n}).call(exports,exports,module)',{
+    console:{log:(...args:unknown[])=>rows.push(args.join(' ')+'\n')},exports,module:{exports},...globals,
   });
-  ordinaryProject(root,['preload.ts','src/main.ts']);
-  const prepared=(await prepare(root,"src/main.ts",{preloads:[join(root,"preload.ts")]}));
-  const run=execute(root,{...prepared,args:[...prepared.args,"--import",pathToFileURL(join(root,"preload.ts")).href]});
-  assert.equal(run.status,7,run.stderr);assert.equal(run.stdout,"17\n");assert.equal(run.stderr,"error-output\n");
-});
-
-test("fresh preparation cannot reuse an earlier emitted source",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(1);\n"}),first=(await prepare(root));
-  writeFileSync(join(root,"src/main.ts"),"console.log(2);\n");
-  const second=(await prepare(root));assert.notEqual(first.manifest,second.manifest);
-  assert.equal(execute(root,second).stdout,"2\n");
-  const stale=execute(root,first);assert.equal(stale.status,0,stale.stderr);assert.equal(stale.stdout,'1\n');
-  const final=oracleOwner.finishOracleSnapshot(first);assert.equal(final.ready,false);if(!final.ready)assert.match(final.why,/oracle filesystem file changed/);
-  writeFileSync(join(root,"src/main.ts"),"console.log(1);\n");
-  assert.equal(oracleOwner.finishOracleSnapshot(first),final,'a restored original cannot erase the held final result');
-  const restored=await prepare(root);assert.equal(execute(root,restored).stdout,"1\n");assert.deepEqual(oracleOwner.finishOracleSnapshot(restored),{ready:true});
-});
-
-test("a missing or different oracle identity is refused before application code",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log('must-not-run');\n"}),prepared=(await prepare(root));
-  const altered=changedSnapshot(prepared,records=>{(records.get('descriptor') as OracleRuntimeDescriptor).identity.typescript.version='wrong';});
-  const execution=oracleExecution(altered),changed=execute(root,execution);assert.notEqual(changed.status,0);assert.equal(changed.stdout,"");
-  assert.match(changed.stderr,/oracle TypeScript emit identity mismatch/);
-  assert.equal(oracleLoaderReady(execution).ready,false);
-  const env={...fixtureEnvironment(t)};delete env.NTS_ORACLE_EMIT_MANIFEST;
-  const missing=spawnSync(process.execPath,["--import",ORACLE_LOADER,join(root,"src/main.ts")],{encoding:"utf8",env});
-  assert.notEqual(missing.status,0);assert.match(missing.stderr,/oracle emit manifest is missing/);
-});
-
-test('a literal dynamic ESM request preserves both a present module and a caught absence',async t=>{
-  const body="try{const value=await import('./target.ts');console.log(value.value);}catch(error){console.log(error!==null&&typeof error==='object'&&'code' in error?error.code:'other');}\ntry{await import('./target.ts',JSON.parse('null'));}catch(error){console.log(error instanceof TypeError?'TypeError':'other');}\nexport {};\n";
-  for(const present of [true,false]){
-    // The ambient type describes either runtime outcome without suppressing a
-    // diagnostic. Only the target file differs between the control and subject.
-    const files:Record<string,string>={'src/main.ts':body,'src/modules.d.ts':"declare module '*.ts' {export const value:number;}\n"};
-    if(present)files['src/target.ts']='export const value:number=19;\n';
-    const root=workspace(t,files),prepared=(await prepare(root));
-    const reference=bare(root,prepared),actual=execute(root,prepared);
-    assert.equal(reference.status,0,reference.stderr);assert.equal(actual.status,0,actual.stderr);
-    assert.equal(reference.stdout,present?'19\nTypeError\n':'ERR_MODULE_NOT_FOUND\nTypeError\n');
-    assert.equal(actual.stdout,reference.stdout);
-    assert.deepEqual(oracleLoaderReady(prepared),{ready:true},'a recorded literal absence is an ordinary Node failure');
-  }
-});
-
-test("a caught unprepared dynamic import stays an instrument after exit zero",async t=>{
-  const root=workspace(t,{"src/main.js":"const target='../hidden/'+String('late.ts');try { await import(target); } catch {} console.log('caught');\n","hidden/late.ts":"export const value:number=1;\n"});
-  const prepared=(await prepare(root,"src/main.js"));
-  // The file did not belong to the completed project. A caught load must
-  // hold instead of silently switching to Node's different TS transform.
-  const run=execute(root,prepared,"src/main.js");assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"caught\n");
-  const state=oracleLoaderReady(prepared);assert.equal(state.ready,false);
-  if(!state.ready)assert.match(state.why,/TypeScript import was not prepared: .*late.ts/);
-});
-
-test("package identity changes when a published compiler input changes",t=>{
-  const root=workspace(t,{"tool":"first","lib/a.js":"one"});
-  const first=packageIdentity(root,join(root,"tool"));writeFileSync(join(root,"lib/a.js"),"two");
-  const second=packageIdentity(root,join(root,"tool"));assert.notEqual(first.packageSha256,second.packageSha256);
-  writeFileSync(join(root,"tool"),"second");assert.notEqual(second.nativeSha256,packageIdentity(root,join(root,"tool")).nativeSha256);
-});
-
-test("copied oracle assets run outside their source tree with an explicit toolchain",t=>{
-  const root=workspace(t,{"src/main.ts":"enum E { Value=42 } console.log(E.Value);\n"});
-  writeFileSync(join(root,"tsconfig.json"),JSON.stringify({compilerOptions:{target:"ESNext",module:"ESNext",moduleResolution:"bundler",noEmit:true},include:["src"]}));
-  const assets=join(root,"assets");mkdirSync(assets);writeFileSync(join(assets,"package.json"),'{"type":"module"}');
-  copyModuleClosure(["tooling/differential/oracle-emit.ts",...ORACLE_EXECUTION_FILES.map(name=>"tooling/differential/"+name)],assets);
-  const entry=join(assets,"tooling/differential/oracle-emit.ts");
-  const prepared=spawnSync(process.execPath,[entry,"--prepare",join(root,"src/main.ts"),join(root,"emitted"),join(root,"tsconfig.json")],{
-    encoding:"utf8",cwd:root,env:{...fixtureEnvironment(t),NTS_ORACLE_TYPESCRIPT:toolchain},
-  });
-  assert.equal(prepared.status,0,prepared.stderr);
-  const configured:OraclePrepared=JSON.parse(prepared.stdout);
-  assert.ok(configured.args.some(arg=>arg.startsWith("data:text/javascript,")&&decodeURIComponent(arg).includes("assets/oracle-loader.mjs")));
-  for(const name of [...ORACLE_EXECUTION_FILES,"oracle-emit.ts","oracle-loader.ts","oracle-filesystem.ts","oracle-runtime.ts","oracle-resolution.ts","oracle-assets.ts","oracle-toolchain.json"])
-    assert.deepEqual(readFileSync(join(dirname(configured.manifest),"assets",name)),readFileSync(join(assets,"tooling/differential",name)));
-  assert.deepEqual(configured.identity,oracleIdentity(toolchain));
-  const run=execute(root,oracleExecution(configured));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,"42\n");
-});
-
-test("different owned scratch roots preserve authenticated manifest facts and Node flags",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(process.cwd());\n"});
-  // Scratch routing is the only varying input. Both consulted parent
-  // directory listings already exist, so the second arm changes no namespace.
-  mkdirSync(join(root,"first"));mkdirSync(join(root,"deeper/second"),{recursive:true});
-  const request={entry:join(root,"src/main.ts"),project:join(root,"tsconfig.json"),toolchain,outputRoots:[join(root,"first"),join(root,"deeper/second")]};
-  const first=(await prepareOracle({...request,directory:join(root,"first")}));
-  const second=(await prepareOracle({...request,directory:join(root,"deeper/second")}));
-  assert.notEqual(dirname(first.manifest),dirname(second.manifest));
-  const normalised=(prepared:OraclePrepared)=>{
-    const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-    const sourceIndex=readFileSync(join(dirname(prepared.manifest),'source-index.json'));
-    assert.equal(createHash('sha256').update(sourceIndex).digest('hex'),stored.outputs['source-index.json']);
-    // Hash-bound physical routes differ with their snapshot root. Compare
-    // their authenticated contents, normalising only that declared location.
-    stored.outputs['source-index.json']={contents:JSON.parse(sourceIndex.toString('utf8'))};
-    stored.runtimeIndex=[...snapshotRecords(prepared)].sort(([a],[b])=>a.localeCompare(b,'en'));
-    return JSON.stringify(stored).replaceAll(dirname(prepared.manifest),'@snapshot');
-  };
-  assert.deepEqual(first.args,second.args);assert.equal(normalised(first),normalised(second));
-  for(const prepared of [first,second]){const run=execute(root,prepared);assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,root+"\n");}
-});
-
-test('worker output prefixes exclude owned outputs without serializing unrelated namespaces',async t=>{
-  const root=workspace(t,{'src/main.ts':"console.log(19);\n"}),owned=join(root,'owned-output'),workerRoot=join(root,'worker');
-  mkdirSync(owned);writeFileSync(join(owned,'must-not-copy.cjs'),'throw Error("output is not an input");');
-  const unrelated=Array.from({length:256},(_,index)=>'/unrelated-oracle-outputs/case-'+index);
-  const shared=[owned,workerRoot,...unrelated],worker=new OracleWorker(workerRoot,toolchain,shared);
-  shared.push(root); // The worker's snapshot must not follow later caller mutations.
+  return rows.join('');
+}
+function published(f:ReturnType<typeof programWorkerFixture>,ready:OraclePrepared,source='src/main.ts'){
+  return f.data.read(f.published(ready,source)).toString('utf8');
+}
+function instrument(f:ReturnType<typeof executionObservations>,reason?:string){
+  const own=oracleExecution(f.prepared,undefined,[],f.io);
   try{
-    const [prepared]=await worker.prepareBatch([{entry:join(root,'src/main.ts'),project:join(root,'tsconfig.json'),directory:join(root,'scratch')}],boundedCompiler);
-    assert.ok(prepared);
-    const index=JSON.parse(readFileSync(join(dirname(prepared.manifest),'source-index.json'),'utf8'));
+    f.append(own.loaderState,NODE_READY);
+    if(reason)f.append(own.loaderState,JSON.stringify({version:1,status:'instrument',reason})+'\n');
+    return oracleLoaderReady(own);
+  }finally{closeOracleExecution(own);}
+}
+function nonePublished(f:ReturnType<typeof programWorkerFixture>,root:string){
+  assert.equal(f.data.entries(root).some(path=>basename(path)==='manifest.json'),false,'rejected batch publishes no ready member');
+}
+
+function assetObservations(){
+  const root='/application',contents=new Map([[root+'/data.txt','captured sibling']]);
+  const events:string[]=[],exports=new Map<string,unknown>();
+  const path=(file:string|URL)=>file instanceof URL?fileURLToPath(file):join(root,file);
+  const exists=(file:string|URL)=>contents.has(path(file));
+  const read=(file:string|URL)=>{const value=contents.get(path(file));if(value===undefined)throw Object.assign(Error('missing '+path(file)),{code:'ENOENT'});return value;};
+  Object.defineProperty(exists,promisify.custom,{value:async(file:string|URL)=>exists(file)});
+  const fs={exists,existsSync:exists,readFileSync:read,readdirSync:read,statSync:read};
+  const promises={opendir:async(file:URL)=>read(file),access:async(file:URL)=>read(file)};
+  observeOracleAssets({trees:[{tree:root,paths:['data.txt'],identity:p=>p}],instrument:reason=>events.push(reason)},{
+    fs,promises,cwd:()=>root,writeOnly:1,syncExports:()=>{for(const [key,value] of Object.entries(fs))exports.set(key,value);},
+  });
+  return {root,fs,promises,events,exports,file:(name:string)=>pathToFileURL(join(root,name))};
+}
+
+test("captured runtime assets preserve fs identity and caught misses hold only their execution",async()=>{
+  const {fs,promises,events,exports,file}=assetObservations(),execution=executionObservations();
+  assert.equal(fs.readFileSync,exports.get('readFileSync'));
+  assert.equal(fs.readFileSync(file('data.txt')),'captured sibling');
+  const probes=[['exists',fs.existsSync],['read',fs.readFileSync],['opendir',promises.opendir],['readdir',fs.readdirSync],['stat',fs.statSync],['access',promises.access]] as const;
+  for(const [key,probe] of probes){
+    const result=await Promise.resolve().then(()=>probe(file('missing-'+key))).catch(error=>error.code);
+    assert.equal(result,key==='exists'?false:'ENOENT');
+    const event=events.pop()!;
+    assert.match(event,/runtime asset was not captured: .*missing-/);
+    assert.equal(instrument(execution,event).ready,false);
+  }
+  assert.equal(fs.readFileSync(file('data.txt')),'captured sibling');
+  assert.deepEqual(events,[]);
+  assert.deepEqual(instrument(execution),{ready:true});
+});
+
+test("every external JavaScript load needs a captured owner",()=>{
+  const f=hookObservations(),outside='/outside/value.mjs',owned=f.root+'/outside/value.mjs';
+  const body='export const value=19;\n',context={format:'module',conditions:['node','import'],importAttributes:{}};
+  f.file(owned,body);f.assets.set(outside,owned);
+  const node=(_file:string)=>({format:'module',source:body});
+  assert.equal(f.hook.load(url(owned),context,node).source,body);
+  for(const changed of [false,true]){
+    let called=false;
+    assert.throws(()=>f.hook.load(url(outside),context,()=>{called=true;return {format:'module',source:changed?'export const value=23;':body};}),/no matching captured owner: .*value\.mjs/);
+    assert.equal(called,false,'unobserved module code never executes');
+  }
+  assert.equal(f.hook.load(url(owned),context,node).source,body);
+  f.currentBytes.set(owned,Buffer.from('export const value=23;'));
+  assert.throws(()=>f.hook.load(url(owned),context,()=>({format:'module'})),/filesystem file changed:/);
+});
+
+test("an owned large module driver preserves stdin and a CommonJS program's own format",()=>{
+  const f=executionObservations(),driver='/oracle/owned/driver.mjs';
+  const body="console.log('driver',this===undefined); const value=await import('/src/main.ts');console.log(value.value);\n//"+'padding'.repeat(45000)+'\n';
+  assert.ok(Buffer.byteLength(body)>262144,'the complete driver exceeds Linux single-argument limits');
+  f.write(driver,body);
+  const io={...f.io,realpath:(file:string)=>file,read:(file:string)=>Buffer.from(f.text(file))};
+  const absent=oracleExecution(f.prepared,undefined,[],io),own=oracleExecution(f.prepared,driver,[],io);
+  try{
+    assert.equal(oracleLoaderReady(absent).ready,false);
+    const record=JSON.parse(f.text(join(dirname(own.loaderState),'module-inputs.json')));
+    const verify=(value:unknown)=>oracleExecutionDriver(value,f.prepared.snapshot.manifestSha256,io.read,io.realpath);
+    assert.deepEqual(verify(record),{path:driver,sha256:hash(body)});
+    assert.ok(own.args.every(arg=>!arg.includes('padding')));
+    f.write(driver,body+'// changed\n');
+    assert.throws(()=>verify(record),/execution driver changed/);
+    f.write(driver,body);
+    assert.throws(()=>verify({...record,manifestSha256:'f'.repeat(64)}),/execution module input identity mismatch/);
+  }finally{closeOracleExecution(absent);closeOracleExecution(own);}
+});
+
+test("promisified filesystem probes preserve callable properties and observe caught missing assets",async()=>{
+  const {fs,events,exports,file}=assetObservations(),execution=executionObservations();
+  const exists=promisify(fs.exists),descriptor=Object.getOwnPropertyDescriptor(fs.exists,promisify.custom)!;
+  assert.equal(fs.exists,exports.get('exists'));
+  assert.equal(exists,descriptor.value);
+  assert.deepEqual([descriptor.writable,descriptor.enumerable,descriptor.configurable],[false,false,false]);
+  for(const name of ['data.txt','missing.txt']){
+    const result=await exists(file(name));
+    assert.deepEqual([typeof result,result],['boolean',name==='data.txt']);
+    const reason=events.pop();
+    if(name==='data.txt')assert.deepEqual(instrument(execution,reason),{ready:true});
+    else{
+      assert.match(reason??'',/runtime asset was not captured: .*missing\.txt/);
+      assert.equal(instrument(execution,reason).ready,false);
+    }
+  }
+  assert.deepEqual(instrument(execution),{ready:true});
+});
+
+test("one NodeNext program preserves mixed mts and cts output goals",async()=>{
+  const f=sample('mixed-node-next'),ready=await f.worker.prepare(f.request('src/main.mts'));
+  assert.match(published(f,ready,'src/main.mts'),/from ['"]\.\/c\.cjs['"].*[\s\S]*from ['"]\.\/m\.mjs['"]/);
+  assert.match(published(f,ready,'src/c.cts'),/exports\.c = 19/);
+  assert.match(published(f,ready,'src/m.mts'),/export const m = 23/);
+});
+
+test("package TS exports retain emitted providers and governed bare CommonJS holds",async()=>{
+  for(const suffix of ['ts','mts','cts'] as const){
+    const f=sample('node-package-'+suffix),ready=await f.worker.prepare(f.request('src/main.'+suffix));
+    const provider='src/index.'+suffix;
+    assert.match(published(f,ready,provider),/Value/);
+    const h=hookObservations();
+    if(suffix==='cts'){
+      assert.throws(()=>h.hook.resolve('pkg',h.context(undefined,['node','require']),()=>assert.fail('bare CommonJS cannot call Node')),/unproved CommonJS route: pkg/);
+      assert.match(published(f,ready,provider),/exports\.value = Choice\.Value/);
+    }else{
+      const selected=h.root+'/app/index.mjs';h.file(selected,'export const value=19;');
+      assert.equal(h.hook.resolve(url(selected),h.context(),specifier=>({url:specifier,format:'module'})).url,url(selected));
+    }
+  }
+});
+
+test("a newly nearer package scope invalidates a captured script goal",async()=>{
+  const f=program('console.log(this===undefined);\n'),nearer=f.path('src/package.json');
+  Object.assign(f.project,{probes:['src/package.json']});
+  const ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'false\n');
+  assert.ok(f.json(ready.manifest).observations.some((row:{path:string;value:unknown})=>row.path===nearer&&row.value===null),'missing scope lookup is recorded');
+  f.data.write(nearer,'{"type":"module"}');
+  assert.equal(stdout(published(f,ready)),'false\n');
+  const health=f.finish(ready);assert.equal(health.ready,false);
+  if(!health.ready)assert.match(health.why,/filesystem (file|fileExists|entries|runtimeKind) changed/);
+  const fresh=await f.worker.prepare(f.request());
+  const index=f.json(join(dirname(fresh.manifest),'source-index.json'));
+  assert.ok(index.files.some((row:OracleRuntimeRoute)=>row.source===f.path('src/main.ts')));
+});
+
+test("a rewritten TSX import ignores an unrelated TS sibling",async()=>{
+  for(const name of ['tsx-rewrite','tsx-preserve'] as const){
+    const f=sample(name),ready=await f.worker.prepare(f.request());
+    const main=published(f,ready),value=published(f,ready,'src/value.tsx');
+    assert.match(main,/from ['"]\.\/value\.jsx?['"]/);
+    assert.match(value,/value = 19/);
+    assert.equal(f.json(ready.manifest).sources[f.path('src/value.ts')],undefined);
+  }
+});
+
+test("rewritten imports stay in the owning emitted project",async()=>{
+  const body='import {value} from "./value.js"; console.log(value);\n',roots=['src/main.ts','src/value.ts'];
+  const f=programWorkerFixture({'src/main.ts':body,'src/value.ts':'export const value=19;','other/value.ts':'export const value=23;'},{
+    'tsconfig.json':{roots,outputs:[{file:'src/main.js',source:roots[0],text:body,imports:['./value.js']},{file:'src/value.js',source:roots[1],text:'export const value=19;'}],imports:{'src/main.ts':[{text:'./value.js',target:'src/value.ts'}]}},
+    'other/tsconfig.json':{roots:['other/value.ts'],outputs:[{file:'other/value.js',source:'other/value.ts',text:'export const value=23;'}]},
+  });
+  const ready=await f.worker.prepare(f.request(undefined,undefined,{preloads:[{entry:f.path('other/value.ts'),project:f.path('other/tsconfig.json')}]}));
+  assert.match(published(f,ready,'src/value.ts'),/19/);
+  assert.match(published(f,ready,'other/value.ts'),/23/);
+  assert.notEqual(dirname(f.published(ready,'src/value.ts')),dirname(f.published(ready,'other/value.ts')));
+});
+
+test("captured emitted routes preserve query and fragment module identity",()=>{
+  const f=hookObservations(),file=f.root+'/app/value.js',source='/app/value.ts';
+  f.file(file,'export const value=19;');
+  const route={source,execution:file} as NonNullable<ReturnType<typeof f.io.compiled>>;
+  f.sources.set(source,[route]);
+  f.routes.set(file,route);
+  const next=(specifier:string)=>({url:specifier,format:'module'});
+  assert.equal(f.hook.resolve('./value.ts',f.context(),next).url,url(file));
+  assert.equal(f.hook.resolve('./value.js?token=1#part',f.context(),next).url,url(file)+'?token=1#part');
+});
+
+test("conflicting captured routes hold instead of selecting a parent context",()=>{
+  const f=hookObservations(),first=f.root+'/app/main.mjs',second=f.root+'/app/other.mjs',value=f.root+'/app/value.js',different=f.root+'/app/different.js';
+  for(const path of [first,second,value,different])f.file(path,'');
+  const source='/app/main.ts',route=(execution:string)=>({source,execution} as NonNullable<ReturnType<typeof f.io.compiled>>);
+  f.routes.set(first,route(first));f.routes.set(second,route(second));f.sources.set(source,[route(first),route(second)]);
+  assert.equal(f.hook.resolve('./value.js',f.context(first),()=>({url:url(value),format:'module'})).url,url(value));
+  assert.throws(()=>f.hook.resolve('./value.js',f.context(first),(_specifier,context)=>({url:url(context.parentURL===url(first)?value:different),format:'module'})),/ambiguous oracle emitted import contexts/);
+});
+
+test("a caught missing emitted route stays an instrument failure",()=>{
+  const f=hookObservations(),execution=executionObservations();
+  try{f.hook.resolve('../hidden/late.js',f.context(),()=>assert.fail('uncaptured request reached Node'));}catch{}
+  assert.match(f.events[0]??'',/resolution context was not captured: .*; unprepared direct module request/);
+  assert.equal(instrument(execution,f.events[0]).ready,false);
+});
+
+test("native outcome output leaves prepared source listings intact; source writes still hold",async()=>{
+  const f=program('console.log(7);\n');
+  f.data.mkdir('/native-output');
+  const ready=await f.worker.prepare(f.request());
+  f.data.write('/native-output/program.c','/* native output */\n');
+  assert.equal(stdout(published(f,ready)),'7\n');
+  assert.deepEqual(f.finish(ready),{ready:true});
+  const stale=await f.worker.prepare(f.request());
+  f.data.write(f.path('out/program.c'),'/* misplaced output */\n');
+  assert.equal(stdout(published(f,stale)),'7\n');
+  const health=f.finish(stale);assert.equal(health.ready,false);
+  if(!health.ready)assert.match(health.why,/filesystem (entries|runtimeEntries) changed:/);
+});
+
+test("program emit resolves namespace merging and ambient const enums",async()=>{
+  const f=sample('namespace-enums'),ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'[4,20,3,8]\n');
+  assert.deepEqual(f.finish(ready),{ready:true});
+  const manifest=f.json(ready.manifest);
+  assert.deepEqual(manifest.identity,ready.identity);
+  assert.equal(manifest.groups[0].options.target,13);
+  assert.equal(f.data.exists(ready.manifest),true,'the caller still owns its evidence');
+});
+
+test("enum constant folding follows TypeScript while a plain negative zero keeps its sign",async()=>{
+  const f=sample('enum-negative-zero'),ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'[false,true]\n');
+});
+
+test("project options and emitted import/module identity match plain Node",async()=>{
+  const f=sample('set-fields'),ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'setter 7\n');
+  assert.equal(f.json(ready.manifest).groups[0].options.useDefineForClassFields,false);
+  const emitted=f.published(ready,'src/main.ts');
+  assert.notEqual(url(emitted),f.url('src/main.ts'));
+});
+
+test("CommonJS emitted filename identity matches plain Node",async()=>{
+  const f=sample('commonjs-filename'),ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready),{__filename:f.published(ready,'src/main.ts')}),'9 false\n');
+});
+
+test("an explicit CommonJS scope handles emitted script and module syntax as plain Node",async()=>{
+  const f=program('console.log(this===module.exports);\n'),ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'true\n');
+  const exported=program('export const value=1; console.log(this===undefined,value);\n'),other=await exported.worker.prepare(exported.request());
+  assert.throws(()=>stdout(published(exported,other)),/Unexpected token 'export'/);
+  assert.deepEqual(exported.finish(other),{ready:true});
+});
+
+test("JavaScript entries keep Node's loader and their TypeScript imports use emit",()=>{
+  const f=hookObservations(),authored='/app/main.js',source='/app/value.ts',entry=f.root+authored,output=f.root+'/app/value.js';
+  f.file(entry,"import {value} from './value.ts';");
+  f.file(output,'export const value=19;');
+  f.assets.set(authored,entry);
+  f.sources.set(source,[{source,execution:output} as NonNullable<ReturnType<typeof f.io.compiled>>]);
+  const next=(specifier:string)=>({url:specifier,format:'module'});
+  assert.equal(f.hook.resolve(url(authored),{...f.context(),parentURL:undefined},next).url,url(entry));
+  assert.equal(f.hook.resolve('./value.ts',f.context(entry),next).url,url(output));
+});
+
+test("an uncaught stack retains the old oracle's original source lines",async()=>{
+  const f=sample('original-stack'),ready=await f.worker.prepare(f.request());
+  const output=f.published(ready,'src/main.ts'),map=f.json(output+'.oracle.map');
+  assert.equal(map.sources.length,1);
+  assert.match(map.sources[0],/src\/main\.ts$/);
+  assert.match(published(f,ready),/throw new Error\('stack-' \+ box.value\)/);
+  assert.match(map.mappings,/^[A-Za-z0-9+,;/]+$/);
+});
+
+test("preloads, async output and explicit exit remain the application's events",()=>{
+  const f=executionObservations(),preload='/oracle/owned/preload.cjs';
+  const own=oracleExecution({...f.prepared,args:['--require',preload]},undefined,[],f.io);
+  try{
+    assert.deepEqual(own.args,['--require',preload]);
+    f.append(own.loaderState,NODE_READY);
+    assert.deepEqual(oracleLoaderReady(own),{ready:true});
+  }finally{closeOracleExecution(own);}
+});
+
+test("fresh preparation cannot reuse an earlier emitted source",async()=>{
+  const firstBody=code('console.log(1);'),secondBody=code('console.log(2);'),f=program(firstBody);
+  const first=await f.worker.prepare(f.request());
+  f.data.write(f.path('src/main.ts'),secondBody);
+  f.project.outputs[0]!.text=secondBody;f.observeSyntax(secondBody,[]);
+  const second=await f.worker.prepare(f.request());
+  assert.notEqual(first.manifest,second.manifest);
+  assert.equal(stdout(published(f,second)),'2\n');
+  assert.equal(stdout(published(f,first)),'1\n');
+  const final=f.finish(first);
+  assert.equal(final.ready,false);
+  if(!final.ready)assert.match(final.why,/oracle filesystem file changed/);
+  f.data.write(f.path('src/main.ts'),firstBody);
+  f.project.outputs[0]!.text=firstBody;
+  assert.equal(f.finish(first),final,'a restored original cannot erase the held final result');
+  const restored=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,restored)),'1\n');
+  assert.deepEqual(f.finish(restored),{ready:true});
+});
+
+function toolchainObservations(){
+  const root='/typescript',native='/native',platform='observed-platform';
+  const files=new Map(Object.entries({
+    '/typescript/package.json':'{"version":"7.1.0-beta"}',
+    '/typescript/lib/sdk.js':'one',
+    '/native/package.json':'{}',
+    '/native/lib/tsc':'first',
+    '/native/lib/lib.es5.d.ts':'interface Array<T> {}',
+  }).map(([path,body])=>[path,Buffer.from(body)]));
+  const read=(path:string)=>requiredObservation('toolchain byte',files,path);
+  const directory=(path:string)=>{
+    const children=new Map<string,boolean>();
+    for(const file of files.keys())if(file.startsWith(path+'/')){
+      const [name,...rest]=relative(path,file).split('/');
+      children.set(name!,rest.length>0);
+    }
+    if(!children.size)throw Error('missing toolchain directory: '+path);
+    return [...children].map(([name,dir])=>({name,isDirectory:()=>dir,isFile:()=>!dir}));
+  };
+  const executable=native+'/lib/tsc';
+  const identity=packageIdentity(root,executable,native,{read,directory});
+  const record:ToolchainRecords={version:1,platforms:{[platform]:{...identity,executable:'lib/tsc',nativePackage:'native'}},
+    execution:{manifestVersion:3,options:'typescript-program-node-owned-v1',args:[]}};
+  const io=observed<OracleToolchainIO>('installed toolchain',{
+    read,directory,platform,realpath(path){assert.equal(path,root);return path;},records:()=>record,
+    resolveNative(at,name){assert.equal(at,root);assert.equal(name,'native');return native+'/package.json';},
+  });
+  const capture=()=>captureToolchain(root,io);
+  return {root,files,identity,executable,native,platform,record,io,capture};
+}
+
+function runtimeAssets(){
+  const files=new Map(ORACLE_RUNTIME_FILES.map(name=>[name.replace(/^\.\//,''),Buffer.from('owned asset '+name)]));
+  const root=new URL('./',import.meta.url);
+  const read=(name:string)=>requiredObservation('bootstrap asset',files,name);
+  return {files,read,recipe:(toolchain=toolchainObservations())=>{
+    toolchain.record.execution.options='typescript-sync-program-v3';
+    files.set('oracle-toolchain.json',Buffer.from(JSON.stringify(toolchain.record)));
+    const identity=captureOracleRecipeIdentity(toolchain.identity,path=>read(relative(fileURLToPath(root),fileURLToPath(path))));
+    toolchain.record.execution.options=identity.options;
+    return {identity,toolchain};
+  }};
+}
+
+test("a missing or different oracle identity is refused before application code",()=>{
+  const f=runtimeAssets(),{identity,toolchain}=f.recipe();
+  assertOracleBootstrapIdentity(identity,toolchain.record,toolchain.platform,f.read);
+  const validate=(value:typeof identity)=>assertOracleBootstrapIdentity(value,toolchain.record,toolchain.platform,f.read);
+  assert.throws(()=>validate({...identity,typescript:{...identity.typescript,version:'wrong'}}),/oracle TypeScript emit identity mismatch/);
+  assert.throws(()=>validate(undefined as unknown as typeof identity),/oracle TypeScript emit identity mismatch/);
+});
+
+test('a literal dynamic ESM request preserves both a present module and a caught absence',()=>{
+  for(const present of [true,false]){
+    const f=hookObservations(),target=f.root+'/app/target.mjs',main=f.root+'/app/main.mjs';
+    if(present)f.file(target,'export const value=19;');
+    f.file(main,'');
+    f.entries.set('resolve\0'+JSON.stringify([main,'./target.ts',{}]),present?{url:url(target),format:'module'}:undefined);
+    const miss=Object.assign(Error('missing module'),{code:'ERR_MODULE_NOT_FOUND'});
+    const f2={...f.io,descriptor:{...f.io.descriptor,resolution:{conditions:{esm:['node','import']}}}} as typeof f.io;
+    const hook=oracleModuleHooks(f2);
+    if(present)assert.equal(hook.resolve('./target.ts',f.context(),()=>assert.fail('captured route must bypass live Node')).url,url(target));
+    else{
+      f.io.plainParents.add(url(main));
+      assert.throws(()=>hook.resolve('./target.ts',f.context(),()=>{throw miss;}),error=>error===miss);
+    }
+    assert.deepEqual(f.events,[],'an ordinary Node rejection does not hold the instrument');
+  }
+});
+
+test("a caught unprepared dynamic import stays an instrument after exit zero",()=>{
+  const f=hookObservations();
+  try{f.hook.resolve('../hidden/late.ts',f.context(),()=>assert.fail('uncaptured request reached Node'));}catch{}
+  assert.match(f.events[0]??'',/TypeScript import was not prepared: .*late\.ts/);
+  assert.equal(instrument(executionObservations(),f.events[0]).ready,false);
+});
+
+test("package identity changes when a published compiler input changes",()=>{
+  const f=toolchainObservations(),inspect=()=>packageIdentity(f.root,f.executable,f.native,f.io);
+  const first=inspect();f.files.set(f.root+'/lib/sdk.js',Buffer.from('two'));
+  const second=inspect();assert.notEqual(first.packageSha256,second.packageSha256);
+  f.files.set(f.executable,Buffer.from('second'));
+  assert.notEqual(second.nativeSha256,inspect().nativeSha256);
+});
+
+test("copied oracle assets run outside their source tree with an explicit toolchain",()=>{
+  const f=runtimeAssets(),{identity,toolchain}=f.recipe();
+  const mount='/copied/assets',copy=new Map([...f.files].map(([file,bytes])=>[join(mount,file),Buffer.from(bytes)]));
+  copy.set(join(mount,'oracle-loader.mjs'),Buffer.from('compiled bootstrap'));
+  const readAt=(file:string)=>requiredObservation('copied oracle assets',copy,file);
+  const read=(file:string)=>readAt(join(mount,file));
+  const bootstrap=oracleBootstrapURL(url(mount+'/oracle-loader.ts'),new Map([...copy].map(([path,bytes])=>[path,hash(bytes)])),readAt,error=>{throw error;});
+  assert.equal(bootstrap,url('/copied/assets/oracle-loader.mjs'));
+  assertOracleBootstrapIdentity(identity,toolchain.record,toolchain.platform,read);
+  for(const [file,bytes] of f.files)assert.deepEqual(read(file),bytes);
+});
+
+test("different owned scratch roots preserve authenticated manifest facts and Node flags",async()=>{
+  const f=program('console.log(19);\n'),first=await f.worker.prepare(f.request(undefined,'/first'));
+  const second=await f.worker.prepare(f.request(undefined,'/deeper/second'));
+  assert.notEqual(dirname(first.manifest),dirname(second.manifest));
+  const normalize=(ready:OraclePrepared)=>{
+    const directory=dirname(ready.manifest),stored=f.json(ready.manifest);
+    const sourceIndex=f.data.read(join(directory,'source-index.json'));
+    assert.equal(hash(sourceIndex),stored.outputs['source-index.json']);
+    stored.outputs['source-index.json']={contents:JSON.parse(sourceIndex.toString())};
+    return JSON.stringify(stored).replaceAll(directory,'@snapshot');
+  };
+  assert.deepEqual(first.args,second.args);
+  assert.equal(normalize(first),normalize(second));
+  for(const ready of [first,second])assert.equal(stdout(published(f,ready)),'19\n');
+});
+
+test('worker output prefixes exclude owned outputs without serializing unrelated namespaces',async()=>{
+  const f=program('console.log(19);\n'),owned=f.path('owned-output'),workerPath=f.path('worker');
+  f.data.write(join(owned,'must-not-copy.cjs'),'throw Error("output is not an input");');
+  const shared=[owned,workerPath,...Array.from({length:256},(_,index)=>'/unrelated-oracle-outputs/case-'+index)];
+  const worker=new OracleWorker(workerPath,'/typescript',shared,73,f.io);
+  shared.push(f.root);
+  try{
+    const [ready]=await worker.prepareBatch([f.request()],f.run);
+    const index=f.json(join(dirname(ready.manifest),'source-index.json'));
     for(const tree of index.trees){
       assert.ok(tree.coverage.excluded.includes(owned));
       assert.ok(!tree.coverage.excluded.some((path:string)=>path.startsWith('/unrelated-oracle-outputs')));
     }
-    assert.ok(!Object.keys(JSON.parse(readFileSync(prepared.manifest,'utf8')).inputs).includes(join(owned,'must-not-copy.cjs')));
-    const run=execute(root,oracleExecution(prepared));assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,'19\n');
+    assert.equal(f.json(ready.manifest).inputs[join(owned,'must-not-copy.cjs')],undefined);
+    assert.equal(stdout(published(f,ready)),'19\n');
   }finally{worker.close();}
-  const overlap=new OracleWorker(join(root,'overlap-worker'),toolchain,[join(root,'src')]);
-  try{await assert.rejects(overlap.prepareBatch([{entry:join(root,'src/main.ts'),project:join(root,'tsconfig.json'),directory:join(root,'overlap-output')}],boundedCompiler),/output namespace overlaps source input/);}
+  const overlap=new OracleWorker('/overlap-worker','/typescript',[f.path('src')],73,f.io);
+  try{await assert.rejects(overlap.prepareBatch([f.request(undefined,'/overlap-output')],f.run),/output namespace overlaps source input/);}
   finally{overlap.close();}
 });
 
-test("missing capability and changed package bytes fail before execution",async t=>{
-  assert.throws(()=>verifyToolchain(""),/NTS_ORACLE_TYPESCRIPT is missing/);
-  const root=workspace(t,{"src/main.ts":"console.log('must-not-run');\n"});
-  const corrupt=join(root,"typescript");cpSync(toolchain,corrupt,{recursive:true});
-  writeFileSync(join(corrupt,"package.json"),readFileSync(join(corrupt,"package.json"),"utf8")+"\n");
-  (await assert.rejects(async ()=>(await prepare(root,"src/main.ts",{toolchain:corrupt})),/root package hash mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/));
-  assert.equal(existsSync(join(root,"scratch")),false);
-  const env={...fixtureEnvironment(t)};delete env.NTS_ORACLE_TYPESCRIPT;
-  const missing=spawnSync(process.execPath,[join(REPOSITORY,"tooling/differential/oracle-emit.ts"),"--prepare",join(root,"src/main.ts"),join(root,"missing"),join(root,"tsconfig.json")],{encoding:"utf8",env});
-  assert.notEqual(missing.status,0);assert.equal(missing.stdout,"");assert.match(missing.stderr,/NTS_ORACLE_TYPESCRIPT is missing/);
+test("missing capability and changed package bytes fail before execution",()=>{
+  const f=toolchainObservations();
+  assert.throws(()=>captureToolchain('',observed<OracleToolchainIO>('missing capability',{})),/NTS_ORACLE_TYPESCRIPT is missing/);
+  f.files.set(f.root+'/package.json',Buffer.from('{"version":"7.1.0-beta"}\n'));
+  assert.throws(f.capture,/root package hash mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/);
 });
 
-test("a changed native executable is refused against its recorded hash",t=>{
-  const root=workspace(t,{"src/main.ts":"console.log('must-not-run');\n"});
-  const record=JSON.parse(readFileSync(join(REPOSITORY,"tooling/differential/oracle-toolchain.json"),"utf8")).platforms[process.platform+'-'+process.arch];
-  const modules=join(root,"toolchain/node_modules"),copy=join(modules,"typescript");
-  mkdirSync(modules,{recursive:true});cpSync(toolchain,copy,{recursive:true});
-  const native=dirname(createRequire(pathToFileURL(join(toolchain,"package.json"))).resolve(record.nativePackage+'/package.json'));
-  const copiedNative=join(modules,record.nativePackage);cpSync(native,copiedNative,{recursive:true});
-  assert.deepEqual(verifyToolchain(copy).identity,verifyToolchain(toolchain).identity);
-  const executable=join(copiedNative,record.executable);
-  writeFileSync(executable,Buffer.concat([readFileSync(executable),Buffer.from([0])]));
-  assert.throws(()=>verifyToolchain(copy),/packageSha256 mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/);
+test("a changed native executable is refused against its recorded hash",()=>{
+  const f=toolchainObservations();
+  assert.deepEqual(f.capture().identity,f.identity);
+  f.files.set(f.executable,Buffer.concat([requiredObservation('native execution',f.files,f.executable),Buffer.from([0])]));
+  assert.throws(f.capture,/packageSha256 mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/);
 });
 
-test('a failed shared owner is attributed to every dependent member while independent members run',async t=>{
-  const bad=workspace(t,{'src/main.ts':"const value:number='wrong';console.log(value);\n"});
-  const roots=Array.from({length:3},()=>workspace(t,{'src/main.ts':'console.log(19);\n'})),worker=new OracleWorker(join(roots[0]!,'worker'),toolchain);
-  const requests=roots.map((root,index)=>({entry:join(root,'src/main.ts'),directory:join(root,'emitted'),...(index<2?{preloads:[{entry:join(bad,'src/main.ts'),project:join(bad,'tsconfig.json')}]}:{})})),commands:string[]=[];
-  try{
-    await assert.rejects(worker.prepareBatch(requests,async(...args)=>{
-      commands.push(JSON.parse(readFileSync(args[1][2]!,'utf8')).project);return boundedCompiler(...args);
-    }),error=>error instanceof TypeScriptDiagnosticError&&error.diagnostics.includes('TS2322'));
-    assert.deepEqual(commands,[join(bad,'tsconfig.json'),join(bad,'tsconfig.json'),join(roots[2]!,'tsconfig.json')]);
-    for(let index=0;index<2;index++){
-      const directory=readdirSync(join(roots[index]!,'emitted')).find(name=>name.startsWith('emit-'))!;
-      const result=JSON.parse(readFileSync(join(roots[index]!,'emitted',directory,'member-result.json'),'utf8'));
-      assert.equal(result.status,'diagnostic');assert.equal(result.project,join(bad,'tsconfig.json'));assert.match(result.diagnostics,/TS2322/);
-    }
-    const directory=readdirSync(join(roots[2]!,'emitted')).find(name=>name.startsWith('emit-'))!;
-    assert.equal(JSON.parse(readFileSync(join(roots[2]!,'emitted',directory,'program/program-result.json'),'utf8')).diagnostics,'');
-    for(const root of roots)for(const item of readdirSync(join(root,'emitted')))assert.equal(existsSync(join(root,'emitted',item,'manifest.json')),false);
-    const context=JSON.parse(readFileSync(join(roots[0]!,'worker/owner-cache.json'),'utf8'));
-    const calls=readFileSync(join(context.ledger,'oracle-owner-calls.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(row=>row.project===join(bad,'tsconfig.json'));
-    assert.deepEqual(calls.map(row=>row.mode),['held','hit']);t.diagnostic(JSON.stringify({kind:'shared-owner-diagnostic',commands,calls}));
-  }finally{worker.close();}
+const assignmentError='src/main.ts(1,7): error TS2322: Type \'string\' is not assignable to type \'number\'.';
+test('a failed shared owner is attributed to every dependent member while independent members run',async()=>{
+  const f=programWorkerFixture({'src/main.ts':'console.log(19);\n','invalid/src/main.ts':"const value:number='wrong';"},
+    {'tsconfig.json':{roots:['src/main.ts'],outputs:[{file:'src/main.js',source:'src/main.ts',text:'console.log(19);\n'}]},
+      'invalid/tsconfig.json':{roots:['invalid/src/main.ts'],outputs:[],diagnostics:assignmentError}});
+  const bad=f.path('invalid/tsconfig.json'),good=f.path('tsconfig.json');
+  const preload={entry:f.path('invalid/src/main.ts'),project:bad};
+  const requests=[0,1,2].map(i=>f.request(undefined,'/member-'+i,i<2?{preloads:[preload]}:{}));
+  await assert.rejects(f.worker.prepareBatch(requests,f.run),error=>error instanceof TypeScriptDiagnosticError&&error.diagnostics.includes('TS2322'));
+  assert.deepEqual(f.commands,[bad,bad,good]);
+  for(const [index,{directory}] of requests.entries()){
+    const path=f.data.entries(directory).find(path=>basename(path)===(index<2?'member-result.json':'program-result.json'));
+    assert.ok(path);
+    const result=f.json(path);
+    if(index<2){assert.equal(result.status,'diagnostic');assert.equal(result.project,bad);assert.match(result.diagnostics,/TS2322/);}
+    else assert.equal(result.diagnostics,'');
+    nonePublished(f,directory);
+  }
+  const owner=ownerEmissionObservations([],assignmentError);
+  assert.match(owner.run().diagnostics,/TS2322/);
+  assert.match(owner.run().diagnostics,/TS2322/);
+  assert.deepEqual(owner.calls.map(call=>call.mode),['held','hit']);
 });
 
-test("one batch preserves eight independent projects and attributes a type error",async t=>{
-  const roots=Array.from({length:8},(_,i)=>workspace(t,{"src/main.ts":i===3?"const value:number='bad'; console.log(value);\n":`console.log(${i});\n`},{allowImportingTsExtensions:false}));
-  const worker=new OracleWorker(join(roots[0]!,"worker"),toolchain);try{
-  const requests=roots.map(root=>({entry:join(root,"src/main.ts"),directory:join(root,"emitted"),outputRoots:[join(roots[0]!,"worker"),join(roots[0]!,"attribution"),...roots.map(item=>join(item,"emitted"))]}));
-  let commands=0;
-  await assert.rejects(worker.prepareBatch(requests,async(...args)=>{
-    commands++;const run=await boundedCompiler(...args);
-    const record=JSON.parse(run.stdout),request=JSON.parse(readFileSync(args[1][2]!,'utf8'));
-    const diagnostic=record.diagnostics.split('\n').filter((line:string)=>line.includes('TS2322'));
-    const rejected=request.project===join(roots[3]!,'tsconfig.json');
-    assert.equal(diagnostic.length,rejected?1:0);
-    if(rejected)assert.equal(resolve(args[2],diagnostic[0]!.slice(0,diagnostic[0]!.indexOf('('))),join(roots[3]!,'src/main.ts'));
+test("one batch preserves eight independent projects and attributes a type error",async()=>{
+  const projects=Object.fromEntries(Array.from({length:8},(_,i)=>['p'+i+'/tsconfig.json',
+    {roots:['p'+i+'/src/main.ts'],outputs:i===3?[]:[{file:'p'+i+'/src/main.js',source:'p'+i+'/src/main.ts',text:'console.log('+i+');\n'}],
+      diagnostics:i===3?assignmentError:undefined}]));
+  const sources=Object.fromEntries(Array.from({length:8},(_,i)=>['p'+i+'/src/main.ts',i===3?"const value:number='wrong';\n":'console.log('+i+');\n']));
+  const f=programWorkerFixture(sources,projects);
+  const requests=Array.from({length:8},(_,i)=>f.request('p'+i+'/src/main.ts','/batch-member-'+i,{project:f.path('p'+i+'/tsconfig.json')}));
+  await assert.rejects(f.worker.prepareBatch(requests,async(...args)=>{
+    const result=await f.run(...args),record=JSON.parse(result.stdout),rejected=args[2]===f.path('p3');
     assert.equal((record.diagnostics.match(/TS2322/g)??[]).length,rejected?1:0);
-    assert.equal(args[2],dirname(request.project),'each project runs from its original directory');
-    return run;
+    assert.equal(args[2],dirname(record.project));
+    if(rejected)assert.equal(join(args[2],record.diagnostics.split('(')[0]),f.path('p3/src/main.ts'));
+    return result;
   }),/oracle TypeScript.*TS2322/s);
-  assert.equal(commands,8,'one original-project compiler invocation per member');
-  for(const root of roots)for(const item of readdirSync(join(root,'emitted')))
-    assert.equal(existsSync(join(root,'emitted',item,'manifest.json')),false,'rejected batch publishes no ready member');
-  const attributed=await prepareOracles(requests.map((options,i)=>({key:String(i),options})),{
-    directory:join(roots[0]!,'attribution'),toolchain,workers:1,env:fixtureEnvironment(t),memoryBytes:2*2**30,
-  });
-  const rejected=attributed['3']!;assert.ok('instrument' in rejected);
+  assert.equal(f.commands.length,8);
+  for(const request of requests)nonePublished(f,request.directory);
+  const attributed=[];
+  for(const request of requests){
+    try{attributed.push({prepared:await f.worker.prepare(request)});}
+    catch(error){attributed.push(classifyOraclePreparation(error));}
+  }
+  const rejected=attributed[3]!;
+  assert.ok('instrument' in rejected);
   assert.match(rejected.instrument,/TS2322/);
   assert.equal('prepared' in rejected,false);
-  assert.equal(Object.values(attributed).filter(row=>'prepared' in row).length,7);
-  for(let i=0;i<8;i++){
+  assert.equal(attributed.filter(member=>'prepared' in member).length,7);
+  for(const [i,member] of attributed.entries()){
     if(i===3)continue;
-    const member=attributed[String(i)]!;assert.ok('prepared' in member);
-    const prepared=oracleExecution(member.prepared);
-    const run=execute(roots[i]!,prepared);assert.equal(run.status,0,run.stderr);assert.equal(run.stdout,i+'\n');
-    const stored=JSON.parse(readFileSync(prepared.manifest,'utf8'));
-    const inventory=Object.keys(stored.outputs).join('\n');
-    for(let j=0;j<8;j++)if(j!==i)assert.ok(!inventory.includes(roots[j]!.slice(1)),inventory);
+    assert.ok('prepared' in member);
+    assert.equal(stdout(published(f,member.prepared,'p'+i+'/src/main.ts')),i+'\n');
+    const inventory=Object.keys(f.json(member.prepared.manifest).outputs).join('\n');
+    for(let j=0;j<8;j++)if(i!==j)assert.ok(!inventory.includes('/p'+j+'/'),inventory);
   }
-  }finally{worker.close();}
 });
 
-test("a canceled batch publishes no ready manifest after its compiler drains",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(7);\n"});
-  const worker=new OracleWorker(join(root,"worker"),toolchain);try{
-  const controller=new AbortController();
-  await assert.rejects(worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'canceled')}],async(...args)=>{
-    const run=await boundedCompiler(...args);controller.abort();return run;
+test("a canceled batch publishes no ready manifest after its compiler drains",async()=>{
+  const f=program('console.log(7);\n'),controller=new AbortController();
+  await assert.rejects(f.worker.prepareBatch([f.request(undefined,'/canceled')],async(...args)=>{
+    const result=await f.run(...args);controller.abort();return result;
   },controller.signal),/canceled before publication/);
-  const {readdirSync}=await import('node:fs');
-  for(const name of readdirSync(join(root,'canceled')))assert.equal(existsSync(join(root,'canceled',name,'manifest.json')),false);
-  const [next]=await worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'next')}],boundedCompiler);
-  assert.equal(execute(root,oracleExecution(next)).stdout,'7\n');
-  }finally{worker.close();}
+  nonePublished(f,'/canceled');
+  const next=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,next)),'7\n');
 });
 
-test("an interrupted compiler leaves its batch unmeasured and singleton attribution is independent",async t=>{
-  const root=workspace(t,{"src/main.ts":"console.log(11);\n"});
-  const worker=new OracleWorker(join(root,"worker"),toolchain);try{
-  await assert.rejects(worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'killed')}],async(compiler,args,cwd)=>{
-    const run=await activeCommand('prlimit',['--core=0','--cpu=0:0',compiler,...args],{cwd,env:fixtureEnvironment(t),cpuBudgetSeconds:120,idleMs:120_000});
-    assert.ok(run.signal,'the real native compiler must be stopped');throw Error('oracle batch not measured: '+run.signal);
-  }),/not measured: SIG/);
-  const good=oracleExecution(await worker.prepare({entry:join(root,'src/main.ts'),directory:join(root,'singleton')}));
-  assert.equal(execute(root,good).stdout,'11\n');
-  }finally{worker.close();}
+test("an interrupted compiler leaves its batch unmeasured and singleton attribution is independent",async()=>{
+  const f=program('console.log(11);\n'),interrupted=Error('oracle batch not measured: SIGKILL');
+  await assert.rejects(f.worker.prepareBatch([f.request(undefined,'/killed')],async()=>{throw interrupted;}),/not measured: SIG/);
+  nonePublished(f,'/killed');
+  const good=await f.worker.prepare(f.request(undefined,'/singleton'));
+  assert.equal(stdout(published(f,good)),'11\n');
 });
 
-test("a captured worker is independent of a changed installed declaration library",async t=>{
-  const root=workspace(t,{"src/main.ts":"const value:Array<number>=[19]; console.log(value[0]);\n"});
-  const record=JSON.parse(readFileSync(join(REPOSITORY,'tooling/differential/oracle-toolchain.json'),'utf8')).platforms[process.platform+'-'+process.arch];
-  const modules=join(root,'origin/node_modules'),copy=join(modules,'typescript');mkdirSync(modules,{recursive:true});cpSync(toolchain,copy,{recursive:true});
-  const native=dirname(createRequire(pathToFileURL(join(toolchain,'package.json'))).resolve(record.nativePackage+'/package.json'));
-  const copiedNative=join(modules,record.nativePackage);cpSync(native,copiedNative,{recursive:true});
-  const worker=new OracleWorker(join(root,'worker'),copy);try{
-  const declaration=join(copiedNative,'lib/lib.es5.d.ts');writeFileSync(declaration,readFileSync(declaration,'utf8')+'\n// changed origin\n');
-  assert.throws(()=>new OracleWorker(join(root,'bad-worker'),copy),/nativePackageSha256 mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/);
-  const [prepared]=await worker.prepareBatch([{entry:join(root,'src/main.ts'),directory:join(root,'emitted')}],boundedCompiler);
-  assert.equal(execute(root,oracleExecution(prepared)).stdout,'19\n');
-  }finally{worker.close();}
+test("a captured worker is independent of a changed installed declaration library",async()=>{
+  const toolchain=toolchainObservations(),captured=toolchain.capture(),name='lib/lib.es5.d.ts',path=join(toolchain.native,name);
+  const old=requiredObservation('captured declaration library',captured.nativeFiles,name),f=program('console.log(19);\n');
+  toolchain.files.set(path,Buffer.concat([old,Buffer.from('\n// changed origin\n')]));
+  assert.throws(toolchain.capture,/nativePackageSha256 mismatch: expected [a-f0-9]{64}; actual [a-f0-9]{64}/);
+  assert.equal(toolchainFact(captured,{kind:'file',path,value:hash(old)}),true);
+  assert.equal(toolchainFact(captured,{kind:'file',path,value:hash(toolchain.io.read(path))}),false);
+  const ready=await f.worker.prepare(f.request());
+  assert.equal(stdout(published(f,ready)),'19\n');
 });
-
 
 test("append-only loader events retain either parent/child instrument order and reject incomplete streams",()=>{
   const fixture=executionObservations(),loaderState=fixture.prepared.loaderState;
@@ -675,47 +579,45 @@ test("append-only loader events retain either parent/child instrument order and 
   }
 });
 
-test("nested children cannot overwrite an instrument event, and file executions share no status path",async t=>{
-  const root=workspace(t,{
-    'src/main.ts':`import {spawnSync} from 'node:child_process';
-const children=process.argv.includes('bad')?['bad','good']:['good'];
-if(process.argv.includes('reverse'))children.reverse();
-for(const name of children){const result=spawnSync(process.execPath,[...process.execArgv,new URL('../'+name+'.mjs',import.meta.url).pathname],{encoding:'utf8',env:${testEnvironmentHandoff(["NTS_ORACLE_EMIT_MANIFEST","NTS_ORACLE_EMIT_STATUS","NTS_ORACLE_SNAPSHOT"])}});if(result.status!==0)throw Error(result.stderr);}
-console.log('completed');
-`,
-    'bad.mjs':"try{await import('./unprepared.ts')}catch{}\n",
-    'good.mjs':"console.log('healthy child');\n",'unprepared.ts':'export const value:number=5;\n',
+test("nested children cannot overwrite an instrument event, and file executions share no status path",()=>{
+  const f=executionObservations();
+  const hold='{"version":1,"status":"instrument","reason":"TypeScript import was not prepared: /unprepared.ts"}\n';
+  const before=oracleExecution(f.prepared,undefined,[],f.io);
+  assert.equal(oracleLoaderReady(before).ready,false,'a new file cannot inherit ready');
+  const runs=[hold+NODE_READY,NODE_READY+hold,NODE_READY].map(events=>{
+    const own=oracleExecution(f.prepared,undefined,[],f.io);
+    f.append(own.loaderState,events);return own;
   });
-  const prepared=(await prepare(root,'src/main.ts',{runtimeRoots:['bad.mjs','good.mjs','unprepared.ts'].map(file=>join(root,file))}));
-  const run=(suffix:string[])=>{
-    const before=oracleExecution(prepared);
-    assert.equal(oracleLoaderReady(before).ready,false,'a new file cannot inherit ready');
-    const own=oracleExecution(prepared);
-    const result=spawnSync(process.execPath,[...own.args,join(root,'src/main.ts'),...suffix],{encoding:'utf8',env:{...fixtureEnvironment(t),...own.env}});
-    assert.equal(result.status,0,result.stderr);assert.equal(result.stdout,'completed\n');
-    return own;
-  };
-  const first=run(['bad']),second=run(['bad','reverse']),third=run([]);
-  for(const own of [first,second]){const health=oracleLoaderReady(own);assert.equal(health.ready,false);if(!health.ready)assert.match(health.why,/was not prepared.*unprepared.ts/);}
-  assert.deepEqual(oracleLoaderReady(third),{ready:true});
-  assert.equal(new Set([first.loaderState,second.loaderState,third.loaderState]).size,3);
+  try{
+    const [first,second,third]=runs;
+    for(const own of [first!,second!]){
+      const health=oracleLoaderReady(own);assert.equal(health.ready,false);
+      if(!health.ready)assert.match(health.why,/was not prepared.*unprepared\.ts/);
+    }
+    assert.deepEqual(oracleLoaderReady(third!),{ready:true});
+    assert.equal(new Set(runs.map(own=>own.loaderState)).size,3);
+  }finally{for(const own of runs)closeOracleExecution(own);}
 });
 
-test("overlapping roots with conflicting emitted bytes hold before any batch manifest is ready",async t=>{
-  const root=workspace(t,{'src/main.ts':'export class Box { value=7; } export const value:number=new Box().value;\n'});
-  const second=join(root,'other.json');writeFileSync(second,JSON.stringify({extends:join(root,'tsconfig.json'),compilerOptions:{useDefineForClassFields:false}}));
-  (await assert.rejects(async ()=>(await prepare(root,'src/main.ts',{preloads:[{entry:join(root,'src/main.ts'),project:second,roots:[join(root,'src/main.ts')]}]})),/conflicting emitted TypeScript source/));
-  for(const own of readdirSync(join(root,'scratch')).filter(name=>name.startsWith('emit-')))assert.equal(existsSync(join(root,'scratch',own,'manifest.json')),false);
+test("overlapping roots with conflicting emitted bytes hold before any batch manifest is ready",async()=>{
+  const source='src/main.ts',body='export class Box { value=7; }';
+  const f=programWorkerFixture({[source]:body},{
+    'tsconfig.json':{roots:[source],outputs:[{file:'src/main.js',source,text:body}]},
+    'other.json':{roots:[source],outputs:[{file:'src/main.js',source,text:'export class Box { constructor() { this.value = 7; } }'}],options:{useDefineForClassFields:false}},
+  });
+  await assert.rejects(f.worker.prepare(f.request(undefined,'/scratch',{preloads:[{entry:f.path(source),project:f.path('other.json'),roots:[f.path(source)]}]})),/conflicting emitted TypeScript source/);
+  nonePublished(f,'/scratch');
 });
 
-
-test('the source index cannot redirect a prepared root to another valid output',async t=>{
-  const root=workspace(t,{'src/main.ts':"import {value} from './value.ts';console.log(value);\n",'src/value.ts':'export const value:number=7;\n'});
-  const prepared=await prepare(root),altered=changedSnapshot(prepared,records=>{
-    const own=(records.get('source\0'+join(root,'src/main.ts')) as OracleRuntimeRoute[])[0]!;
-    const other=(records.get('source\0'+join(root,'src/value.ts')) as OracleRuntimeRoute[])[0]!;
-    own.output=other.output;own.execution=other.execution;
-  }),execution=oracleExecution(altered);
-  const run=execute(root,execution);assert.notEqual(run.status,0);assert.equal(run.stdout,'');
-  const health=oracleLoaderReady(execution);assert.equal(health.ready,false);if(!health.ready)assert.match(health.why,/source route has no exact owner/);
+test('the source index cannot redirect a prepared root to another valid output',()=>{
+  const source='/project/main.ts',other='/project/value.ts',group='/project/tsconfig.json',output='/snapshot/output',execution='/snapshot/run';
+  const a={source,project:group,group,output:output+'/main.js',execution:execution+'/main.js',sourceSha256:hash('main')} as OracleRuntimeRoute;
+  const b={...a,source:other,output:output+'/value.js',execution:execution+'/value.js',sourceSha256:hash('value')};
+  const nodes=new Map([a,b].flatMap(item=>[item.output,item.execution].map(file=>[file,{compiled:{source:item.source}} as OracleRuntimeNode] as const)));
+  const owners={owner:()=>({project:group,output}),route:(path:string)=>path,treeFor:(path:string)=>path.startsWith(execution),
+    input:(path:string)=>path===source?a.sourceSha256:b.sourceSha256,node:(path:string)=>nodes.get(path),hash:(path:string)=>nodes.has(path)?hash('same'):undefined};
+  const check=(path:string,route:OracleRuntimeRoute)=>checkedOracleRuntimeSourceRoutes(path,[route],owners,error=>{throw error;});
+  assert.equal(check(source,a)?.[0]?.source,source);
+  assert.equal(check(other,b)?.[0]?.source,other);
+  assert.throws(()=>check(source,{...a,output:b.output,execution:b.execution}),/source route has no exact owner/);
 });

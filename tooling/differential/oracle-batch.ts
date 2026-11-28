@@ -25,6 +25,11 @@ export function preparedOracle(member:OraclePreparation|undefined,context:string
   if(member&&'memoryCap' in member)throw new OracleCompileBudgetError('memory-cap',context+': '+member.memoryCap,member.budget?{...member.budget,reason:context+': '+member.memoryCap}:undefined);
   throw new ToolingInstrumentError('tooling-setup',context+': '+(member&&'instrument' in member?member.instrument:'missing finite member'));
 }
+export function classifyOraclePreparation(error:unknown):Exclude<OraclePreparation,{prepared:OraclePrepared}>{
+  if(error instanceof OracleCompileBudgetError)
+    return error.outcome==='timeout'?{timeout:error.message,budget:error.budget}:{memoryCap:error.message,budget:error.budget};
+  return {instrument:String(error)};
+}
 export async function prepareOracles(requests:OracleRequest[],options:{
   directory:string;toolchain:string;workers:number;env:NodeJS.ProcessEnv;memoryBytes?:number;
   report?:(message:string)=>void;signal?:AbortSignal;resolutionOwnerPid?:number;
@@ -99,9 +104,7 @@ export async function prepareOracles(requests:OracleRequest[],options:{
             outcome={status:error instanceof OracleCompileBudgetError?error.outcome:'instrument',members:[request.key],reason:String(error),
               ...(error instanceof TypeScriptDiagnosticError?{compilerStatus:error.status,diagnostics:error.diagnostics}: {})};
             if(options.signal?.aborted||error instanceof PressureError)throw error;
-            result[request.key]=error instanceof OracleCompileBudgetError
-              ?error.outcome==='timeout'?{timeout:error.message,budget:error.budget}:{memoryCap:error.message,budget:error.budget}
-              :{instrument:String(error)};
+            result[request.key]=classifyOraclePreparation(error);
           }finally{
             writeFileSync(join(own,'finished.json'),JSON.stringify({...outcome,started,finished:new Date().toISOString()},null,2)+'\n');
           }
