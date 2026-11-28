@@ -7,7 +7,7 @@ export type {DependencySealIdentity,DependencyRunSeal,CheckerImportRelation,Orac
 
 import {mkdirSync,writeFileSync,readFileSync,readdirSync,readlinkSync,realpathSync,statSync,lstatSync,type Stats} from 'node:fs';
 import {dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';
-import {validateRuntimeObservations,sameOracleObservation,type ObservationKind,type DirectoryEntries,type HostObservation,type FileStat} from './oracle-runtime.ts';
+import {oracleRuntimeNow,validateRuntimeObservations,sameOracleObservation,type ObservationKind,type DirectoryEntries,type HostObservation,type FileStat} from './oracle-runtime.ts';
 export {OraclePathPrefixes,capturedModuleIdentity,OracleResolutionDomain,ORACLE_NODE_RESOLUTION_RECIPE,oracleLegacyMainQueries} from './oracle-runtime.ts';
 export type {ObservationKind,DirectoryEntries,HostObservation,CapturedModulePath,CapturedAlias,ResolutionPackageFact,ResolutionDomainRecord,SparseResolutionDomainRecord,ResolutionQuery,ResolutionProof} from './oracle-runtime.ts';
 
@@ -70,7 +70,7 @@ export type OracleFilesystemQueries={
   runtimeKind(path:string):string|null;
   now():number;
 };
-const liveQueries:OracleFilesystemQueries={bytes,metadata,directoryEntries,physicalPath,linkText,runtimeEntries,runtimeKind,now:()=>performance.now()};
+const liveQueries:OracleFilesystemQueries={bytes,metadata,directoryEntries,physicalPath,linkText,runtimeEntries,runtimeKind,now:oracleRuntimeNow};
 function query(queries:OracleFilesystemQueries,kind:ObservationKind,path:string):HostObservation['value']{
   switch(kind){
     case 'file':{const value=queries.bytes(path);return value===null?null:digest(value);}

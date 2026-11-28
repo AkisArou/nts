@@ -383,7 +383,9 @@ export function sameOracleObservation(a:HostObservation['value'],b:HostObservati
   }
   return a===b;
 }
-export function validateRuntimeObservations(observations:HostObservation[],read:(kind:ObservationKind,path:string)=>HostObservation['value'],now=()=>performance.now()):{count:number;wallMs:number}{
+/** The child runtime's monotonic clock for observation telemetry. */
+export function oracleRuntimeNow():number{return performance.now();}
+export function validateRuntimeObservations(observations:HostObservation[],read:(kind:ObservationKind,path:string)=>HostObservation['value'],now=oracleRuntimeNow):{count:number;wallMs:number}{
   const start=now();
   if(!Array.isArray(observations))throw Error('oracle filesystem observations are missing');
   for(const observation of observations){

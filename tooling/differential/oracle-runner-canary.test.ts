@@ -485,7 +485,7 @@ test('the owned oracle runner prepares, accounts for and hands off a real depend
   await checkPlacementOverlay(t);
   await checkCheckingOverlay(t);
   await checkCompilerOwners(t);
-  const current=observePinnedPrograms(),regenerate=' Regenerate with oracle-program-observations.ts --record.';
+  const current=observePinnedPrograms(fixtureEnvironment(t)),regenerate=' Regenerate with oracle-program-observations.ts --record.';
   assert.equal(current.version,programObservations.version,'oracle Program observation schema changed.'+regenerate);
   assert.equal(current.typescript,programObservations.typescript,'oracle Program TypeScript pin changed.'+regenerate);
   assert.equal(current.inputsSha256,programObservations.inputsSha256,'oracle Program observation inputs changed.'+regenerate);

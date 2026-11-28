@@ -4,7 +4,8 @@ import {writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {dirname,isAbsolute,join,relative,sep} from 'node:path';
 import type {Program,RawCompilerOptions} from 'typescript/sync';
-import {oracleToolchainLocation} from '../gate/host-environment.ts';
+import {withPreparedOracle} from '../gate/canonical-environment.ts';
+import {requireSealedOracleRun} from '../gate/host-environment.ts';
 import {emitOptions} from './oracle-emit.ts';
 import {runAsCommand} from './command-entry/main.ts';
 import {verifyToolchain} from './oracle-services.ts';
@@ -14,8 +15,11 @@ const recordFile=new URL('./oracle-program-observations.json',import.meta.url);
 
 /** Capture the native API's Program and emit answers under stable names.
  * Current toolchain libraries remain the SDK's own inputs. */
-export function observePinnedPrograms(){
-  const {root,compiler,identity}=verifyToolchain(oracleToolchainLocation());
+export function observePinnedPrograms(env:NodeJS.ProcessEnv){
+  requireSealedOracleRun(env);
+  const location=env.NTS_ORACLE_TYPESCRIPT;
+  if(!location)throw Error('oracle Program recorder has no owned TypeScript toolchain');
+  const {root,compiler,identity}=verifyToolchain(location);
   const require=createRequire(join(root,'package.json'));
   const ast=require('typescript/ast') as typeof import('typescript/ast');
   const {API}=require('typescript/sync') as typeof import('typescript/sync');
@@ -118,5 +122,7 @@ export function observePinnedPrograms(){
 
 runAsCommand(import.meta.url,()=>{
   if(process.argv.length!==3||process.argv[2]!=='--record')throw Error('usage: oracle-program-observations.ts --record');
-  writeFileSync(recordFile,JSON.stringify(observePinnedPrograms(),null,2)+'\n');
+  return withPreparedOracle(env=>{
+    writeFileSync(recordFile,JSON.stringify(observePinnedPrograms(env),null,2)+'\n');
+  },{entry:import.meta.url});
 });

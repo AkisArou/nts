@@ -7,7 +7,7 @@ import {appendFileSync,openSync,closeSync,readSync,fstatSync,constants,existsSyn
 import {basename,dirname,join,resolve,relative,isAbsolute,sep,parse} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {runtimeAssets} from './runtime-paths/main.ts';
-import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
+import {ORACLE_EXECUTION_FILES,oracleRuntimeNow} from './oracle-runtime.ts';
 export * as oracleNodeHarness from './oracle-node-harness.ts';
 import {observeOracleAssets} from './oracle-assets.ts';
 import {dependencySealReady,dependencySealError,validateRuntimeObservations as validateHostObservations,parseOracleLoaderEvents,checkNodeResolutionSession,nodeResolutionOptions,OracleResolutionDomain,OraclePathPrefixes,ORACLE_NODE_RESOLUTION_RECIPE,oracleModuleHooks,oracleRuntimeQueryFacts,oracleBootstrapURL,oraclePlainNodeInputs,qualifiesAuthoredCommonJS,oracleModuleProducerSource,verifiedOwnerImportRoutes,oracleCapturedRuntimeFile,oracleHarnessConsumer,assertOracleBootstrapIdentity,oracleExecutionDriver,checkedOracleRuntimeSourceRoutes,capturedModuleIdentity,readOracleSnapshotIndex,V8_HEAP_FLAG,type CapturedRuntimeRoute,type CheckerImportRelation,type HostObservation} from './oracle-runtime.ts';
@@ -283,7 +283,7 @@ registerHooks(oracleModuleHooks({
   bootstrapURL,bootstrap,plainParents,plainLoads,authoredInputs,governedOriginals,dependencyRoot,dependencySource,dependencyFiles,
   executionDriver,domainProofs,runtimeQueryFacts,replayRuntime,read:runtimeIO.read,
   pathPresent(file){try{lstatSync(file);return true;}catch(error){if(['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code??''))return false;throw error;}},
-  now:()=>performance.now(),
+  now:oracleRuntimeNow,
   extensionRegistry(cjs){
     const extensions=cjs?createRequire(import.meta.url).extensions:requireExtensions;
     const keys=Object.keys(extensions);
