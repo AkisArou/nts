@@ -22,7 +22,9 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { OWNER_MARK } from "../conformance/node-environment.ts";
 
-import {CgroupObservations,CgroupDeparted,HostObservationError,type CgroupFiles} from '../gate/host-observations.ts';
+import {CgroupObservations,CgroupDeparted,HostObservationError,diskMount,hostObservations,type CgroupFiles} from '../gate/host-observations.ts';
+import {DiskCapacity} from '../gate/disk-capacity.ts';
+import {ownMemory} from '../gate/test-memory.ts';
 import {DEBUG_PROFILE_REASON,DISK_TRASH} from '../gate/disk-reclamation.ts';
 import {workerPresenceFile,writeWorkerPresence} from '../landing/pool-presence.ts';
 import {completeBuild} from '../gate/build-completion.ts';
@@ -737,6 +739,39 @@ test("the retained service targets' incremental state is reported against its bo
   assert.match(under.notes[1]!,/no retention recorded$/);
   const over=lines(32*1024);
   assert.deepEqual(over.red.map(line=>line.split(':')[0]),['~/.cache/nts-landing/target/nts-dev/incremental'],'only the profile over its bound is red');
+});
+
+test('the disk count groups observed sizes and unmeasured storage by device',t=>{
+  const cache=cacheFixture(t),GiB=2**30;
+  const data=join(cache,'data'),pool=join(cache,'nts-pool'),target=join(cache,'nts-full-check/target');
+  const mixed=join(cache,'nts-full-check'),rootTrash=join(mixed,'root-trash'),dataTrash=join(target,'data-trash');
+  for(const path of [data,rootTrash,dataTrash])mkdirSync(path,{recursive:true});
+  const mounts=`1 0 8:1 / / rw - ext4 root rw\n2 1 8:2 / ${data} rw - ext4 data rw\n`+
+    `3 1 8:2 /pool ${pool} rw - ext4 data rw\n4 1 8:2 /target ${target} rw - ext4 data rw`;
+  const observe=(path:string)=>{
+    const onData=[data,pool,target].some(mount=>path===mount||path.startsWith(mount+'/'));
+    return {...diskMount(path,onData?'8:2':'8:1',mounts),freeBytes:(onData?16:64)*GiB,freeInodes:1000};
+  };
+  const env=ownMemory(join(cache,'disk-observations'));
+  const host={...hostObservations(env),disk:observe,allocatedBytes:()=>{throw Error('a new allocation walk');}};
+  const floors=['/',data].map(mount=>({mount,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const capacity=new DiskCapacity({host,floors,pool:null});
+  const result=count(input(t,{cache,disk:{observe:host.disk,filesystems:()=>capacity.filesystems(),trash:()=>[
+    {path:rootTrash,allocatedBytes:3*GiB,ageMs:0,kind:'obsolete-profile'},
+    {path:dataTrash,allocatedBytes:7*GiB,ageMs:0,kind:'obsolete-profile'},
+  ]}}),KEEP);
+  const lines=result.notices??[];
+  const rootAt=lines.findIndex(line=>line.startsWith('disk / (8:1)'));
+  const dataAt=lines.findIndex(line=>line.startsWith(`disk ${data} (8:2)`));
+  assert.ok(rootAt>=0&&dataAt>rootAt,lines.join('\n'));
+  assert.equal(lines.filter(line=>line.startsWith('disk ')).length,2,'bind aliases share the data row');
+  assert.match(lines[rootAt]!,/64\.00 GiB free, 40\.00 GiB floor, 52\.00\/64\.00 GiB low\/high watermarks, 0 promised/);
+  assert.match(lines[dataAt]!,/16\.00 GiB free/);
+  const rootLines=lines.slice(rootAt,dataAt),dataLines=lines.slice(dataAt);
+  assert.ok(rootLines.includes(`  3.00 GiB ${rootTrash}`)&&rootLines.includes(`  unmeasured ${mixed}`));
+  assert.ok(dataLines.includes(`  7.00 GiB ${dataTrash}`)&&dataLines.includes(`  unmeasured ${pool}`));
+  assert.ok(dataLines.includes(`  unmeasured ${target}`)&&!rootLines.some(line=>line.endsWith(dataTrash)));
+  assert.ok(!result.notes.some(line=>line.includes('disk')));
 });
 
 test('service and pin targets report their obsolete profiles in red',t=>{

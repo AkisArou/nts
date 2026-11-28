@@ -1,9 +1,10 @@
 import {readKeep,declaredTargets,readScratchRecordCitations,type Keep,type DeclaredTarget} from './keep.ts';
 export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from './keep.ts';
-import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
+import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile,type TrashEntry} from '../gate/disk-reclamation.ts';
+import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
-import {listedCgroupPopulated} from '../gate/host-observations.ts';
+import {diskDevice,listedCgroupPopulated,type HostObservations} from '../gate/host-observations.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The count step (docs/workflow.md, The machine: "the full check counts
 // them"). Red when a branch is named by no open issue nor docs/plan.md, a worktree is
@@ -76,6 +77,12 @@ export type Slice = {
 export type Unavailable = { error: string };
 const unavailable = (x: unknown): x is Unavailable => typeof x === "object" && x !== null && "error" in x;
 
+type CountDisk = {
+  filesystems: () => readonly DiskFilesystem[];
+  observe: HostObservations['disk'];
+  trash: () => readonly TrashEntry[];
+};
+
 export type CountInput = {
   plan: string;
   /** Local branch names, without refs/heads/. */
@@ -111,6 +118,8 @@ export type CountInput = {
   incrementalBounds?: Readonly<Record<RetainedProfile, number>>;
   /** Complete supplied pin owner observation for deterministic upkeep controls. */
   pinOwnerObservation?:PinOwnerObservation;
+  /** Read-only device observations and sizes already measured by disk owners. */
+  disk?: CountDisk;
 };
 
 /** A leftover of a kind the full check removes itself, and why it is one. */
@@ -433,9 +442,10 @@ export function targetInventory(cache: string, keep: Record<string, Keep>, stat?
  * branch is that task's: only its worker can act on it, and reclamation never
  * offers its profiles as obsolete, so its obsolete profile is a notice.
  */
-function targetLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[], notices: string[]): void {
+function targetLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[], notices: string[], holders?: Map<string, number | null>): void {
   const branches = new Map(input.worktrees.flatMap(tree => tree.branch ? [[real(tree.path), tree.branch.replace(/^refs\/heads\//, "")] as const] : []));
   for (const row of targetInventory(input.cache, keep, input.folderStat)) {
+    holders?.set(row.target, null);
     if ("error" in row) {
       notes.push(`${display(row.target, context)}: ${row.corrupt ? "corrupt completion marker; its profiles are protected" : "target profile inventory unavailable"}: ${row.error}`);
       continue;
@@ -463,7 +473,7 @@ function lastRetention(last: RetentionOutcome | undefined): string {
  * against its bound, with the last retention outcome. Over the bound is red,
  * since it means retention stopped working.
  */
-function incrementalLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[]): void {
+function incrementalLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[], holders?: Map<string, number | null>): void {
   const retained = new Set([landingLayout(join(input.cache, "nts-landing")).target, fullCheckLayout(input.cache).target]);
   for (const declared of declaredTargets(input.cache, keep, input.folderStat)) {
     if (!retained.has(declared.target) || !existsSync(declared.target)) continue;
@@ -471,6 +481,7 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
       if (!existsSync(join(profile, "incremental"))) continue;
       try {
         const usage = incrementalUsage(profile), bound = (input.incrementalBounds ?? INCREMENTAL_BOUNDS)[name];
+        holders?.set(join(profile, "incremental"), usage.bytes);
         const line = `${display(join(profile, "incremental"), context)}: ${name} incremental ${gib(usage.bytes)} GiB of its ${gib(bound)} GiB bound, ${usage.dirs} crate dirs; ${lastRetention(readRetentionState(profile).last)}`;
         (usage.bytes > bound ? red : notes).push(line);
       } catch (error) {
@@ -480,18 +491,19 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
   }
 }
 
-function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
+function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[], holders?: Map<string, number | null>): void {
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
     issues:input.issues,recordCitations:input.recordCitations };
   for (const entry of folders(input.cache, input.folderStat).filter(entry => /^nts(?:[-_.]|$)/.test(entry.name))) {
+    holders?.set(entry.path, null);
     const legacy=/^nts-([1-9][0-9]*)-scratch$/.exec(entry.name);
     if(legacy){issueScratch(entry,Number(legacy[1]),context,red,notes);continue;}
     const rule = keep[entry.name];
     if (!rule) red.push(`${display(entry.path, context)}: an nts folder no rule keeps`);
     else red.push(...judgeFolder(entry, rule, context, removable,notes,notices));
   }
-  targetLines(input, keep, context, red, notes, notices);
-  incrementalLines(input, keep, context, red, notes);
+  targetLines(input, keep, context, red, notes, notices, holders);
+  incrementalLines(input, keep, context, red, notes, holders);
   red.push(...nodeTestRoots(input, context));
   // Legacy writers have no leases. No age or absence of a new holder proves
   // that an old runner has ended, so upkeep reports these without sweeping.
@@ -500,6 +512,40 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
   }
   const pins=binaryPinDiagnostics(join(input.cache,"nts-gate","bin-v2"),input.pinOwnerObservation);
   red.push(...pins.warnings);notices.push(...pins.notices);
+}
+
+/** The count reuses measurements from their existing readers. Directory or
+ * target totals with no device-local measurement remain unknown. */
+function diskLines(disk: CountDisk, paths: Map<string, number | null>, notes: string[], notices: string[]): void {
+  const filesystems = disk.filesystems();
+  const holders = new Map(filesystems.map(row => [row.device, new Map<string, number | null>()]));
+  try { for (const row of disk.trash()) paths.set(row.path, row.allocatedBytes); }
+  catch (error) { notes.push(`disk trash inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
+  for (const [path, bytes] of paths) {
+    try {
+      if (!lstatSync(path).isDirectory()) continue;
+      const reading = disk.observe(path), device = diskDevice(reading);
+      let spansDevices = false;
+      for (const mount of reading.mountIdentity?.descendants ?? []) {
+        const nested = diskDevice(disk.observe(mount));
+        if (nested === device) continue;
+        spansDevices = true;
+        if (!paths.has(mount)) holders.get(nested)?.set(mount, null);
+      }
+      holders.get(device)?.set(path, spansDevices ? null : bytes);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') notes.push(`disk holder ${path} unmeasured: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  for (const row of filesystems) {
+    const entries = [...holders.get(row.device)!];
+    notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
+      `${gib(row.lowBytes)}/${gib(row.highBytes)} GiB low/high watermarks, 0 promised`);
+    const measured = entries.flatMap(([path, bytes]) => bytes === null ? [] : [{path, bytes}]);
+    measured.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
+    for (const {path, bytes} of measured.slice(0, 5)) notices.push(`  ${gib(bytes)} GiB ${path}`);
+    for (const [path, bytes] of entries) if (bytes === null) notices.push(`  unmeasured ${path}`);
+  }
 }
 
 /** The count's own interval: a slice younger than this may be a live run's, not a leftover. */
@@ -541,10 +587,15 @@ function sliceLines(input: CountInput, red: string[], notes: string[], stoppable
 
 export function count(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
   const red: string[] = [], notes: string[] = [], notices: string[] = [], removable: Removable[] = [], stoppable: Stoppable[] = [];
+  const holders = input.disk ? new Map<string, number | null>([[input.shared, null]]) : undefined;
   branchLines(input, red, notes);
   worktreeLines(input, red);
-  cacheLines(input, keep, red, removable,notes,notices);
+  cacheLines(input, keep, red, removable,notes,notices,holders);
   sliceLines(input, red, notes, stoppable);
+  if (input.disk && holders) {
+    try { diskLines(input.disk, holders, notes, notices); }
+    catch (error) { notes.push(`disk inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
+  }
   return { verdict: red.length ? "FAIL" : notes.length ? "INSTRUMENT" : "PASS", red, notes, ...(notices.length?{notices}:{}), removable, stoppable };
 }
 
@@ -690,6 +741,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
   if('error' in reader)throw Error('accepted main plan: '+reader.error);
   const main=reader.revision,plan=reader.show(PLAN);
   if(typeof plan!=='string')throw Error('accepted main plan: '+plan.error);
+  const capacity = new DiskCapacity({pool: {dir: join(cache, 'nts-pool'), git: {root: repo}}});
   return {
     plan,
     local: git(["for-each-ref", "--format=%(refname)", "refs/heads/"]).split("\n").filter(Boolean).map(ref => ref.slice("refs/heads/".length)),
@@ -706,6 +758,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     slices: unavailable(slices) ? slices : slices.slices,
     activeUnits: unavailable(slices) ? [] : slices.activeUnits,
     now,
+    disk: {filesystems: () => capacity.filesystems(), observe: path => capacity.host.disk(path), trash: () => capacity.trash()},
   };
 }
 

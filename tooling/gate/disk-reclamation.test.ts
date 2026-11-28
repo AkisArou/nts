@@ -6,7 +6,7 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {scratchRepo} from '../landing/scratch-repo.ts';
-import {hostObservations} from './host-observations.ts';
+import {diskMount,hostObservations} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {buildGeneration,completeBuild} from './build-completion.ts';
 import {DiskCapacity} from './disk-capacity.ts';
@@ -225,6 +225,44 @@ assert.ok(existsSync(freshDataDebug),'roomy data device keeps its recent service
   const result=spawnTest('unshare',['--user','--map-root-user','--mount','--propagation','private','sh','-eu','-c',shell,
     'bind-test',f.dir,volume,rootTarget,dataTarget,process.execPath,source],{env:{...f.s.env,...f.env},encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
+});
+
+test('upkeep discovers an isolated short device and recovers its mounted pool output there',t=>{
+  const f=fixture(t),rootTree=f.tree('1'),dataTree=f.tree('2');
+  const rootOutput=f.output(rootTree,'debug'),dataOutput=f.output(dataTree,'debug');
+  const data=join(f.s.dir,'data'),target=join(dataTree,'target');
+  const mixed=f.output(dataTree,'nts-dev'),nested=join(mixed,'root-mount');
+  mkdirSync(nested);writeFileSync(join(nested,'keeper'),'root data');
+  const mounts=`1 0 8:1 / / rw - ext4 root rw\n2 1 8:2 / ${data} rw - ext4 data rw\n`+
+    `3 1 8:2 /target ${target} rw - ext4 data rw\n4 3 8:1 /keeper ${nested} rw - ext4 root rw`;
+  const under=(path:string,root:string)=>path===root||path.startsWith(root+'/');
+  let rootFree=90*GiB,dataFree=45*GiB;
+  const disk=(path:string)=>{
+    const onData=(under(path,data)||under(path,target))&&!under(path,nested);
+    return {...diskMount(path,onData?'8:2':'8:1',mounts),freeBytes:onData?dataFree:rootFree,freeInodes:1000};
+  };
+  const host={...f.host,disk};
+  const floors=['/',data].map(mount=>({mount,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const capacity=new DiskCapacity({pool:f.options.pool,host,floors,reclamation:{services:[],ownership:()=>{}}});
+  assert.deepEqual(capacity.filesystems().map(row=>[row.mount,row.device,row.freeBytes]),[['/','8:1',rootFree],[data,'8:2',dataFree]]);
+  const upkeep=capacity.upkeep({before:0,keep:2});
+  assert.deepEqual(upkeep.removed.map(row=>row.root),[dataOutput],JSON.stringify(upkeep));
+  assert.ok(existsSync(rootOutput),'a short data device keeps the root output');
+  assert.ok(upkeep.kept.some(row=>row.root===mixed&&row.reason.includes('nested mount')),JSON.stringify(upkeep));
+  assert.equal(readFileSync(join(nested,'keeper'),'utf8'),'root data');
+
+  f.output(dataTree,'debug');
+  const interrupted=reclaimDisk({...f.options,host,disk:disk(data),freeBytes:()=>dataFree,removePayload:()=>{throw Error('interrupted drain');}});
+  assert.deepEqual(interrupted.removed,[],JSON.stringify(interrupted));
+  const [entry]=capacity.trash();
+  assert.ok(entry&&entry.path.startsWith(join(target,DISK_TRASH)+'/'));
+  assert.ok(existsSync(join(entry.path,'payload','built')));
+  rootFree=45*GiB;
+  assert.deepEqual(capacity.reclaim('/')!.removed.map(row=>row.root),[rootOutput,join(rootTree,'target')]);
+  assert.ok(existsSync(join(entry.path,'payload','built')),'root pressure leaves data trash alone');
+  dataFree=90*GiB;
+  assert.deepEqual(capacity.reclaim(data)!.removed.map(row=>row.root),[dataOutput]);
+  assert.deepEqual(capacity.trash(),[],'the original device recovers its own detached payload');
 });
 
 test('a second process completes admission before the reclaimer leaves its ownership barrier',t=>{

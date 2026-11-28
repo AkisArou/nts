@@ -52,12 +52,18 @@ const errorText=(error:unknown)=>error instanceof Error?error.message:String(err
 const mount=(disk:DiskSpace)=>disk.mountIdentity?.id??disk.mount;
 const sameMount=(a:DiskSpace,b:DiskSpace)=>diskDevice(a)===diskDevice(b)&&mount(a)===mount(b);
 
-function removableDisk(host:HostObservations,path:string):DiskSpace{
-  const disk=host.disk(path);
+function removableDisk(host:HostObservations,path:string,disk=host.disk(path)):DiskSpace{
   if(!sameMount(disk,host.disk(dirname(path))))throw Error('reclamation root is a mount point: '+path);
   const nested=disk.mountIdentity?.descendants[0];
   if(nested)throw Error('reclamation root contains a nested mount: '+nested);
   return disk;
+}
+
+function registeredPoolTrees(pool:ReclaimOptions['pool']){
+  return worktrees(pool.git).filter(tree=>dirname(resolve(tree.path))===resolve(pool.dir)&&/^[1-9][0-9]*$/.test(basename(tree.path)));
+}
+export function poolReclaimTargets(pool:ReclaimOptions['pool']):ReclaimTarget[]{
+  return registeredPoolTrees(pool).map(({path})=>({tree:resolve(path),target:join(path,'target'),service:false}));
 }
 
 function physical(path:string):Identity[]{
@@ -204,6 +210,9 @@ export const liveReclaimOwnership:ReclaimOwnership=(tree,target,ownPin)=>{
 };
 
 const scratchPolicy=()=>targetScratch();
+function scratchKind(policy:ReturnType<typeof scratchPolicy>,name:string):'test-scratch'|'legacy-scratch'|null{
+  return policy.names[name]?'test-scratch':policy.legacy.includes(name)||/^interop-[a-zA-Z0-9_-]+$/.test(name)?'legacy-scratch':null;
+}
 const cargoProfiles=['nts-dev','clippy','debug','release'] as const;
 const cargoMetadata=/^(?:tmp|CACHEDIR\.TAG|\.rustc_info(?:[^/]*)\.json|\.rustdoc_fingerprint\.json)$/;
 /** Inventory only. Writer attribution alone grants no deletion; the scratch
@@ -213,7 +222,8 @@ export function targetLeftovers(tree:string):{root:string;writer:string}[]{
   if(!isDirectory(target))return [];
   const policy=scratchPolicy();
   return readdirSync(target).filter(name=>!cargoProfiles.some(profile=>profile===name)&&!cargoMetadata.test(name)).sort().map(name=>({
-    root:join(target,name),writer:policy.names[name]??(policy.legacy.includes(name)?'legacy compiler test scratch via compiler/test-support/scratch.rs':
+    root:join(target,name),writer:policy.names[name]??(name===DISK_TRASH?'disk reclamation (pool.ts status)':
+      policy.legacy.includes(name)?'legacy compiler test scratch via compiler/test-support/scratch.rs':
       name.startsWith('interop-')?'legacy interop scratch via tooling/gate/all.sh':
       name.endsWith('-tests')?'compiler integration tests via compiler/test-support/scratch.rs':
       name==='gate-costs'?'tooling/gate/step-scheduling.ts':
@@ -291,11 +301,12 @@ const trashId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const reclaimKinds:readonly ReclaimKind[]=['obsolete-profile','unbuilt-checkout','free-build-output','detached-build-output','test-scratch','legacy-scratch'];
 type TrashManifest={version:1;id:string;at:number;state:'prepared'|'detached';identity:{dev:number;ino:number;uid:number};removal:ReclaimRemoval;checkout?:CheckoutMove};
 export type TrashEntry={path:string;allocatedBytes:number|null;ageMs:number;kind:ReclaimKind|null;diagnostic?:string};
-type TrashLocation={parent:string;service:boolean};
+type TrashLocation={parent:string;target?:ReclaimTarget};
 function trashRoot(parent:string):string{return join(parent,DISK_TRASH);}
-function trashLocations(pool:string,services:readonly ReclaimTarget[]):TrashLocation[]{
-  return [{parent:pool,service:false},...[...new Set(services.filter(row=>row.service).map(row=>row.target))]
-    .filter(parent=>parent!==pool).map(parent=>({parent,service:true}))];
+function trashLocations(pool:string,targets:readonly ReclaimTarget[]):TrashLocation[]{
+  const locations=new Map<string,TrashLocation>([[pool,{parent:pool}]]);
+  for(const target of targets)if(!locations.has(target.target))locations.set(target.target,{parent:target.target,target});
+  return [...locations.values()];
 }
 function readTrash(entry:string,name='manifest.json'):TrashManifest{
   physical(entry);
@@ -322,8 +333,8 @@ function observeTrash(path:string,now:number):TrashEntry|undefined{
   }
 }
 /** Read-only visibility. Unknown entries stay named and gain no deletion grant. */
-export function diskTrash(pool:string,now:number,services:readonly ReclaimTarget[]=[]):TrashEntry[]{
-  return trashLocations(pool,services).flatMap(location=>listTrash(location,now));
+export function diskTrash(pool:string,now:number,targets:readonly ReclaimTarget[]=[]):TrashEntry[]{
+  return trashLocations(pool,targets).flatMap(location=>listTrash(location,now));
 }
 function listTrash(location:TrashLocation,now:number):TrashEntry[]{
   const root=trashRoot(location.parent);if(!existsSync(root))return [];
@@ -344,19 +355,31 @@ function removeTrashCheckout(options:ReclaimOptions,payload:string,drainer:GateR
   if(removed.status!==0)throw Error('Git retained disk trash checkout '+payload+': '+removed.stderr.trim());
 }
 function present(path:string):boolean{try{lstatSync(path);return true;}catch(error){if(missing(error))return false;throw error;}}
+function assertTargetTrash(location:TrashLocation,row:TrashManifest,entry:string):void{
+  const target=location.target;
+  if(!target)return;
+  const {root,kind}=row.removal,name=basename(root);
+  const allowed=kind==='obsolete-profile'?['debug','nts-dev','clippy'].includes(name):!target.service&&(
+    kind==='free-build-output'||kind==='detached-build-output'?cargoProfiles.some(profile=>profile===name):
+      scratchKind(scratchPolicy(),name)===kind);
+  if(dirname(root)!==target.target||!allowed)throw Error('disk trash manifest does not name '+
+    (target.service?'an obsolete profile':'approved output')+' in its declared target: '+entry);
+}
 /** Each drainer acquires under the pool lock, but keeps only its entry owner
  * during deletion. A crash at any point leaves a manifest for the next pass. */
 function drainTrash(options:ReclaimOptions,location:TrashLocation,entry:string,locked:<T>(body:()=>T,operation?:string,root?:string)=>T,
-  owner:GateResource):ReclaimRemoval|null{
+  owner:GateResource,requested:string):ReclaimRemoval|null{
   let open=true;
   try{
+    const assertDevice=(path:string)=>{
+      if(diskDevice(removableDisk(options.host,path))!==requested)throw Error('disk trash moved to another filesystem: '+path);
+    };
+    assertDevice(entry);
     const row=readTrash(entry),payload=join(entry,'payload'),before=options.freeBytes();
-    if(location.service&&(row.removal.kind!=='obsolete-profile'||dirname(row.removal.root)!==location.parent
-      ||!['debug','nts-dev','clippy'].includes(basename(row.removal.root))))
-      throw Error('disk trash manifest does not name an obsolete profile in its declared target: '+entry);
+    assertTargetTrash(location,row,entry);
     if(present(payload)){
       payloadIdentity(payload,row);
-      removableDisk(options.host,payload);
+      assertDevice(payload);
       if(row.checkout){
         const common=gitRead(options.pool.git,['rev-parse','--path-format=absolute','--git-common-dir']);
         const repair=prepareCheckoutRepair(row.checkout,row.removal.root,payload,common);
@@ -365,6 +388,7 @@ function drainTrash(options:ReclaimOptions,location:TrashLocation,entry:string,l
       if(row.state==='prepared'){row.state='detached';durableRecord(join(entry,'manifest.json'),row);}
       rmSync(join(entry,'manifest.detached.json'),{force:true});
       const remove=()=>{
+        assertDevice(payload);
         if(row.removal.kind==='unbuilt-checkout')removeTrashCheckout(options,payload,owner);
         else{writable(payload);rmSync(payload,{recursive:true});}
       };
@@ -431,16 +455,19 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   const locked=<T>(body:()=>T,operation="reclaim-metadata",root=pool.dir):T=>take(()=>{
     const start=host.now();try{return body();}finally{const held=host.now()-start;lockHeldMs+=held;maxLockHeldMs=Math.max(maxLockHeldMs,held);}
   },operation,root);
+  const poolTargets=poolReclaimTargets(pool);
   const recovered:ReclaimRemoval[]=[],trashKept:ReclaimReport['kept']=[];
-  for(const location of trashLocations(pool.dir,options.services)){
+  for(const location of trashLocations(pool.dir,[...poolTargets,...options.services])){
     const trash=trashRoot(location.parent);
     if(!existsSync(trash))continue;
-    try{if(!inRequestedFilesystem(host.disk(location.parent)))continue;removableDisk(host,trash);}
+    try{if(!inRequestedFilesystem(removableDisk(host,trash)))continue;}
     catch(error){
       if(!missing(error))trashKept.push({root:trash,reason:errorText(error),routine:false});
       continue;
     }
     for(const listed of listTrash(location,host.wallNow())){
+    try{if(!inRequestedFilesystem(removableDisk(host,listed.path)))continue;}
+    catch(error){if(!missing(error))trashKept.push({root:listed.path,reason:errorText(error),routine:false});continue;}
     // Listing is only a discovery hint. The previous owner may publish or
     // retire this envelope before we acquire the pool lock. Classify afresh
     // and acquire its drainer in one transaction, so no stale diagnostic or
@@ -464,7 +491,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     const owner=GateResource.tryAcquire(join(entry.path,'.drain.lock'));if(!owner)continue;
     try{sameRoot(identity);}catch(error){owner.close();if(!missing(error))trashKept.push({root:entry.path,reason:errorText(error),routine:false});continue;}
 
-    try{const row=drainTrash(options,location,entry.path,locked,owner);if(row)recovered.push(row);}
+    try{const row=drainTrash(options,location,entry.path,locked,owner,requested);if(row)recovered.push(row);}
     catch(error){if(error instanceof ToolingInstrumentError)throw error;trashKept.push({root:entry.path,reason:'disk trash drain retained: '+errorText(error),routine:false});}
     }
   }
@@ -473,6 +500,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   const report:ReclaimReport={get lockHeldMs(){return (options.locked&&!options.state?lockHeldMs:0)+state.transactions.totalLockHeldMs-previousHeldMs;},get maxLockHeldMs(){return Math.max(maxLockHeldMs,state.transactions.maximumLockHeldMs);},triggered:first<trigger,before:first,after:first,
     triggerBytes:trigger,goalBytes:watermarks.highBytes,removed:recovered,kept:trashKept};
   if(!report.triggered&&!options.maintenance)return report;
+  const poolDisk=host.disk(pool.dir);
   const keep=(root:string,error:unknown,routine=error instanceof TaskBranch)=>report.kept.push({root,reason:errorText(error),routine});
   const revision=gitRead(pool.git,['rev-parse','refs/heads/main']);
   const policyFile=(path:string,required:boolean):string=>{
@@ -484,7 +512,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   };
   const manifest=policyFile('Cargo.toml',true),toolchain=policyFile('rust-toolchain.toml',false);
   const generations=Object.fromEntries((['nts-dev','clippy'] as const).map(name=>[name,buildGenerationFromInputs(manifest,toolchain,name)])) as Record<BuildOutputName,string>;
-  const registered=()=>worktrees(pool.git).filter(tree=>dirname(resolve(tree.path))===resolve(pool.dir)&&/^[1-9][0-9]*$/.test(basename(tree.path)));
+  const registered=()=>registeredPoolTrees(pool);
   const free=(tree:string):void=>{
     const current=registered().find(row=>resolve(row.path)===tree);
     if(!current)throw Error('worktree is no longer registered');
@@ -502,26 +530,28 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   };
   const marker=(path:string,name:BuildOutputName,tree?:string)=>profileMarker(path,tree?(existsSync(join(tree,'Cargo.toml'))?buildGeneration(tree,name):null):generations[name]);
   const scratch=scratchPolicy();
-  const scratchKind=(name:string):'test-scratch'|'legacy-scratch'|null=>scratch.names[name]?'test-scratch':scratch.legacy.includes(name)||/^interop-[a-zA-Z0-9_-]+$/.test(name)?'legacy-scratch':null;
   const assertUnclaimed=(root:string):void=>{
     const owner=options.protectedRoots().flatMap(owner=>[owner.root,owner.target]).find(path=>under(resolve(path),root)||under(root,resolve(path)));
     if(owner)throw Error('protected pool tree: '+owner);
   };
   const candidates:Candidate[]=[];
-  const poolTargets:ReclaimTarget[]=registered().map(tree=>({tree:resolve(tree.path),target:join(tree.path,'target'),service:false}));
   const add=(target:ReclaimTarget,root:string,kind:ReclaimKind,movedAt:number,branch?:string):void=>{
     try{
-      if(!inRequestedFilesystem(removableDisk(host,root)))return;
+      const disk=host.disk(root);
+      if(!inRequestedFilesystem(disk))return;
+      removableDisk(host,root,disk);
     }catch(error){if(!missing(error))keep(root,error);return;}
     candidates.push({tree:target.tree,root,kind,identity:physical(root),service:target.service,target:target.target,movedAt,...(branch?{branch}:{}),...(target.lock?{lock:target.lock}:{})});
   };
-  const offerBuildOutput=(target:ReclaimTarget,kind:'free-build-output'|'detached-build-output',movedAt:number,branch?:string):void=>{
+  const offerBuildOutput=(target:ReclaimTarget,disk:DiskSpace,kind:'free-build-output'|'detached-build-output',movedAt:number,branch?:string):void=>{
     const leftovers=targetLeftovers(target.tree),cache=cargoCache(target.target);
     for(const row of leftovers){
-      if(kind==='free-build-output'&&scratchKind(basename(row.root)))continue;
+      if(basename(row.root)===DISK_TRASH||kind==='free-build-output'&&scratchKind(scratch,basename(row.root)))continue;
       keep(row.root,'unrecognized target content; writer: '+row.writer,true);
     }
-    if(!leftovers.length&&cache)add(target,target.target,kind,movedAt,branch);
+    const whole=sameMount(disk,poolDisk)&&
+      sameMount(disk,host.disk(dirname(target.target)))&&!disk.mountIdentity?.descendants.length;
+    if(!leftovers.length&&cache&&whole)add(target,target.target,kind,movedAt,branch);
     else for(const name of cargoProfiles){
       if(name==='debug'&&kind==='free-build-output')continue; // The obsolete-profile owner already offered it.
       const output=join(target.target,name);
@@ -537,12 +567,13 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     const start=candidates.length;
     try{
       physical(target.tree);
-      if(!inRequestedFilesystem(host.disk(target.target)))continue;
+      const disk=host.disk(target.target);
+      if(!inRequestedFilesystem(disk)&&!disk.mountIdentity?.descendants.length)continue;
       const branch=target.service?null:registered().find(row=>resolve(row.path)===target.tree)?.branch;
       if(branch){
         // An explicit detached worker lease offers only Cargo output, never
         // the checkout, its branch, or any work left in it. No upkeep eviction.
-        if(report.triggered&&isDirectory(target.target))offerBuildOutput(target,'detached-build-output',detached(target.tree,branch),branch);
+        if(report.triggered&&isDirectory(target.target))offerBuildOutput(target,disk,'detached-build-output',detached(target.tree,branch),branch);
         else keep(target.tree,new TaskBranch('branch remains owned: '+branch));
         continue;
       }
@@ -555,11 +586,11 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
         continue;
       }
       if(!target.service)for(const name of readdirSync(target.target)){
-        const kind=scratchKind(name);
+        const kind=scratchKind(scratch,name);
         if(kind&&isDirectory(join(target.target,name)))add(target,join(target.target,name),kind,movedAt);
       }
       for(const row of targetProfiles(target.target,name=>target.service?(existsSync(join(target.tree,'Cargo.toml'))?buildGeneration(target.tree,name):null):generations[name]))if(row.state==='obsolete')add(target,row.root,'obsolete-profile',movedAt);
-      if(!target.service)offerBuildOutput(target,'free-build-output',movedAt);
+      if(!target.service)offerBuildOutput(target,disk,'free-build-output',movedAt);
     }catch(error){candidates.length=start;if(!missing(error))keep(target.tree,error);}
   }
   // Keep one useful free target under pressure, two during idle upkeep. Stale markers and mere empty folders cannot
@@ -587,6 +618,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       // Service output can live beside its checkout. Fence the actual removal
       // root so admissions to that external target see the same intent.
       held.intent=state.begin(root,'reclaim');
+      const disk=removableDisk(host,root);
+      if(!inRequestedFilesystem(disk))throw Error('reclamation root moved to another filesystem: '+root);
       const allocatedBytes=host.allocatedBytes(root);
       const certify=()=>{
         sameRoot(candidate.identity);
@@ -604,7 +637,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           }
           if(existsSync(join(tree,'target')))throw Error('checkout acquired build output');
         }else if(kind==='test-scratch'||kind==='legacy-scratch'){
-          if(candidate.service||candidate.branch||dirname(root)!==candidate.target||scratchKind(basename(root))!==kind)throw Error('scratch is not in a free tree or declared namespace');
+          if(candidate.service||candidate.branch||dirname(root)!==candidate.target||scratchKind(scratch,basename(root))!==kind)throw Error('scratch is not in a free tree or declared namespace');
           if(gitRead(pool.git,['ls-files','--','target/'+basename(root)],tree))throw Error('tracked target scratch');
         }else if((kind==='free-build-output'||kind==='detached-build-output')&&root!==candidate.target){
           const name=basename(root);
@@ -620,10 +653,9 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           if(!cargoCache(root))throw Error('target lacks Cargo cache identity');
         }else if(basename(root)!=='debug'&&marker(root,basename(root) as BuildOutputName,candidate.service?tree:undefined)!=='obsolete')throw Error('profile is no longer obsolete');
       };
-      const disk=removableDisk(host,root);
-      if(!inRequestedFilesystem(disk))throw Error('reclamation root moved to another filesystem: '+root);
-      const location:TrashLocation=candidate.service&&!sameMount(disk,host.disk(pool.dir))?
-        {parent:candidate.target,service:true}:{parent:pool.dir,service:false};
+      const location:TrashLocation=sameMount(disk,host.disk(pool.dir))?{parent:pool.dir}:
+        {parent:candidate.target,target:candidate};
+      if(root===location.parent||!sameMount(disk,host.disk(location.parent)))throw Error('no disk trash root on the candidate mount: '+root);
       const trash=trashRoot(location.parent);mkdirSync(trash,{recursive:true});physical(trash);
       const verifyMounts=()=>{
         const source=removableDisk(host,root),destination=removableDisk(host,trash);
@@ -675,7 +707,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       state.end(held.intent!);held.intent=undefined;
       held.lock?.close();held.lock=null;
       held.drainer=null; // drainTrash owns close, including on failure.
-      const removal=drainTrash(options,location,staged.entry,locked,staged.drainer);
+      const removal=drainTrash(options,location,staged.entry,locked,staged.drainer,requested);
       report.after=options.freeBytes();
       if(removal){removal.freeBytesChange=report.after-staged.before;report.removed.push(removal);}
     }catch(error){

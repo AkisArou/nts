@@ -22,7 +22,7 @@ import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {diskDevice,hostObservations,type DiskSpace,type HostObservations} from './host-observations.ts';
 import {assertStateVersion,assertWritableState} from './state-version.ts';
 import {durableRecord} from './durable-record.ts';
-import {describeReclamation,diskTrash,reclaimDisk,liveReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
+import {describeReclamation,diskTrash,poolReclaimTargets,reclaimDisk,liveReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
@@ -33,6 +33,7 @@ export {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
 /** One statfs reading of the filesystem holding `path`, against its floor. */
 export type DiskReading=DiskFloor&{path:string;freeBytes:number;admitted:boolean};
+export type DiskFilesystem=DiskFloor&{device:string;freeBytes:number};
 
 /** A request that waits for disk: its owner by birth identity and cgroup,
  * what it is, since when, and the reading it last saw. A record whose owner
@@ -118,7 +119,7 @@ export class DiskCapacity {
     return disk;
   }
   trash():TrashEntry[]{
-    return this.pool?diskTrash(this.pool.dir,this.host.wallNow(),this.reclamation.services):[];
+    return this.pool?diskTrash(this.pool.dir,this.host.wallNow(),[...poolReclaimTargets(this.pool),...this.reclamation.services]):[];
   }
   /** One owner's paced readings of the filesystem holding `path`: each read
    * is statfs alone, except that a reading below the floor reclaims (then
@@ -241,17 +242,28 @@ export class DiskCapacity {
   reclaim(path:string,protect:readonly ProtectedDiskRoot[]=[]):ReclaimReport|null {
     return this.pool?this.reclaimOn(this.pool,path,this.observeDisk(path),protect):null;
   }
-  /** Upkeep checks each filesystem once, even when the pool and service
-   * targets have different watermarks or share a device through binds. */
+  private configuredDisks():{path:string;disk:DiskSpace;floor:DiskFloor}[]{
+    const devices=new Set<string>();
+    const volumes:{path:string;disk:DiskSpace;floor:DiskFloor}[]=[];
+    for(const {mount:path} of this.floors){
+      const disk=this.observeDisk(path),device=diskDevice(disk);
+      // A configured mount may be absent before cutover. Its ancestor's
+      // statfs belongs to that ancestor, even if the directory exists.
+      if(devices.has(device)||!(disk.mountIdentity?.aliases??[disk.mount]).includes(path))continue;
+      devices.add(device);
+      volumes.push({path,disk,floor:diskFloor(disk,this.floors)});
+    }
+    return volumes;
+  }
+  /** One reading per configured, mounted filesystem. Bind aliases share a row. */
+  filesystems():DiskFilesystem[]{
+    return this.configuredDisks().map(({disk,floor})=>({...floor,device:diskDevice(disk),freeBytes:disk.freeBytes}));
+  }
+  /** Age-based upkeep and pressure reclamation each use the device's own readings. */
   upkeep(maintenance:DiskMaintenance):DiskUpkeep {
     const result:DiskUpkeep={removed:[],kept:[]};
     if(!this.pool)return result;
-    const devices=new Set<string>();
-    const paths=[this.pool.dir,...this.reclamation.services.map(row=>row.target).filter(path=>existsSync(path))];
-    for(const path of paths){
-      const disk=this.observeDisk(path),device=diskDevice(disk);
-      if(devices.has(device))continue;
-      devices.add(device);
+    for(const {path,disk} of this.configuredDisks()){
       const report=this.reclaimOn(this.pool,path,disk,[],maintenance);
       result.removed.push(...report.removed);
       result.kept.push(...report.kept);
