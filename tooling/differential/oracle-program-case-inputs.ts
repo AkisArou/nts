@@ -1,4 +1,4 @@
-type OracleProgramSample={
+export type OracleProgramSample={
   files:Record<string,string>;
   roots:string[];
   options:Record<string,unknown>;

@@ -17,7 +17,7 @@ import * as oracleOwner from "./oracle-emit.ts";
 import {OracleWorker,oracleLoaderReady,oracleRuntimeFile,type OraclePrepared,type OracleRuntimeDescriptor} from './oracle-emit.ts';
 import {bare,boundedCompiler,changedSnapshot,diagnostics,execute,oracleExecution,ordinaryProject,prepare,prepareOracle,toolchain,workspace} from './oracle-emit-fixture.ts';
 import {ORACLE_LOADER,oracleIdentity,REPOSITORY} from './oracle-services.ts';
-import {ORACLE_EXECUTION_FILES} from './oracle-runtime.ts';
+import {ORACLE_EXECUTION_FILES,type HostObservation} from './oracle-runtime.ts';
 import {removeOracleSnapshot} from './oracle-snapshot.ts';
 import {OUTCOME_ORACLE_PRELOADS,outcomeSourceAssets} from '../conformance/outcomes-project.ts';
 

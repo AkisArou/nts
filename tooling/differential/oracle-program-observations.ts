@@ -8,7 +8,7 @@ import {oracleToolchainLocation} from '../gate/host-environment.ts';
 import {emitOptions} from './oracle-emit.ts';
 import {runAsCommand} from './command-entry/main.ts';
 import {verifyToolchain} from './oracle-services.ts';
-import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
+import {ORACLE_PROGRAM_SAMPLES,type OracleProgramSample} from './oracle-program-case-inputs.ts';
 
 const ENTRY='main.ts';
 const SOURCE=`import data from './data.json' with {type:'json'};
@@ -25,6 +25,7 @@ const recordFile=new URL('./oracle-program-observations.json',import.meta.url);
 export function observePinnedPrograms(){
   const {root,compiler,identity}=verifyToolchain(oracleToolchainLocation());
   const require=createRequire(join(root,'package.json'));
+  const ast=require('typescript/ast') as typeof import('typescript/ast');
   const {API}=require('typescript/sync') as typeof import('typescript/sync');
   const {serverFS}=require('typescript/fs') as typeof import('typescript/fs');
   const area='/oracle-program-observations',entry=join(area,ENTRY),config=join(area,'tsconfig.json');
@@ -73,7 +74,7 @@ export function observePinnedPrograms(){
         }finally{explicit.dispose();}
       }finally{snapshot.dispose();api.clearSourceFileCache();}
     });
-    const samples=Object.fromEntries(Object.entries(ORACLE_PROGRAM_SAMPLES).map(([name,sample])=>{
+    const samples=Object.fromEntries(Object.entries<OracleProgramSample>(ORACLE_PROGRAM_SAMPLES).map(([name,sample])=>{
       files.clear();
       for(const [file,text] of Object.entries(sample.files))files.set(join(area,file),text);
       files.set(config,JSON.stringify({compilerOptions:{strict:true,target:'ES2026',types:[],rootDir:'.',rewriteRelativeImportExtensions:true,...sample.options},files:sample.roots}));
@@ -95,7 +96,7 @@ export function observePinnedPrograms(){
           const source=checking.getSourceFile(join(area,file));
           assert.ok(source,name+' missing Program source '+file);
           return [file,source.imports.flatMap(literal=>{
-            if(!('text' in literal)||typeof literal.text!=='string')return [];
+            if(!ast.isStringLiteralLikeNode(literal))throw Error('missing Program import text: '+file);
             const target=checking.getResolvedModuleFromModuleSpecifier(literal)?.resolvedFileName;
             return [{text:literal.text,...(target&&local(target)?{target:relative(area,target)}:{})}];
           })];

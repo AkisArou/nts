@@ -7,11 +7,11 @@ import {runInNewContext} from 'node:vm';
 import {promisify} from 'node:util';
 import {observeOracleAssets} from './oracle-assets.ts';
 import {classifyOraclePreparation} from './oracle-batch.ts';
-import {closeOracleExecution,OracleWorker,TypeScriptDiagnosticError,oracleExecution,oracleLoaderReady,type OraclePrepared} from './oracle-emit.ts';
+import {closeOracleExecution,OracleWorker,TypeScriptDiagnosticError,oracleExecution,oracleLoaderReady,type OraclePrepared,type OracleRuntimeNode,type OracleRuntimeRoute} from './oracle-emit.ts';
 import {programWorkerFixture} from './oracle-program-worker-fixture.ts';
 import programObservations from './oracle-program-observations.json' with {type:'json'};
 import {ORACLE_PROGRAM_SAMPLES} from './oracle-program-case-inputs.ts';
-import {assertOracleBootstrapIdentity,captureOracleRecipeIdentity,checkedOracleRuntimeSourceRoutes,oracleBootstrapURL,oracleExecutionDriver,oracleModuleHooks,ORACLE_RUNTIME_FILES,type OracleRuntimeNode,type OracleRuntimeRoute} from './oracle-runtime.ts';
+import {assertOracleBootstrapIdentity,captureOracleRecipeIdentity,checkedOracleRuntimeSourceRoutes,oracleBootstrapURL,oracleExecutionDriver,oracleModuleHooks,ORACLE_RUNTIME_FILES} from './oracle-runtime.ts';
 import {packageIdentity} from './oracle-services.ts';
 import {executionObservations,hookObservations,observed,ownerEmissionObservations,requiredObservation} from './oracle-test-observations.ts';
 import {captureToolchain,toolchainFact,type OracleToolchainIO,type ToolchainRecords} from './oracle-toolchain.ts';
@@ -112,7 +112,8 @@ test("an owned large module driver preserves stdin and a CommonJS program's own 
   try{
     assert.equal(oracleLoaderReady(absent).ready,false);
     const record=JSON.parse(f.text(join(dirname(own.loaderState),'module-inputs.json')));
-    const verify=(value:unknown)=>oracleExecutionDriver(value,f.prepared.snapshot.manifestSha256,io.read,io.realpath);
+    const identity=f.prepared.snapshot;assert.ok(identity);
+    const verify=(value:unknown)=>oracleExecutionDriver(value,identity.manifestSha256,io.read,io.realpath);
     assert.deepEqual(verify(record),{path:driver,sha256:hash(body)});
     assert.ok(own.args.every(arg=>!arg.includes('padding')));
     f.write(driver,body+'// changed\n');
@@ -150,7 +151,7 @@ test("one NodeNext program preserves mixed mts and cts output goals",async()=>{
 
 test("package TS exports retain emitted providers and governed bare CommonJS holds",async()=>{
   for(const suffix of ['ts','mts','cts'] as const){
-    const f=sample('node-package-'+suffix),ready=await f.worker.prepare(f.request('src/main.'+suffix));
+    const f=sample(({ts:"node-package-ts",mts:"node-package-mts",cts:"node-package-cts"} as const)[suffix]),ready=await f.worker.prepare(f.request('src/main.'+suffix));
     const provider='src/index.'+suffix;
     assert.match(published(f,ready,provider),/Value/);
     const h=hookObservations();
@@ -218,7 +219,7 @@ test("conflicting captured routes hold instead of selecting a parent context",()
   const source='/app/main.ts',route=(execution:string)=>({source,execution} as NonNullable<ReturnType<typeof f.io.compiled>>);
   f.routes.set(first,route(first));f.routes.set(second,route(second));f.sources.set(source,[route(first),route(second)]);
   assert.equal(f.hook.resolve('./value.js',f.context(first),()=>({url:url(value),format:'module'})).url,url(value));
-  assert.throws(()=>f.hook.resolve('./value.js',f.context(first),(_specifier,context)=>({url:url(context.parentURL===url(first)?value:different),format:'module'})),/ambiguous oracle emitted import contexts/);
+  assert.throws(()=>f.hook.resolve('./value.js',f.context(first),(_specifier,context)=>({url:url(context?.parentURL===url(first)?value:different),format:'module'})),/ambiguous oracle emitted import contexts/);
 });
 
 test("a caught missing emitted route stays an instrument failure",()=>{
@@ -387,11 +388,10 @@ test('a literal dynamic ESM request preserves both a present module and a caught
     f.file(main,'');
     f.entries.set('resolve\0'+JSON.stringify([main,'./target.ts',{}]),present?{url:url(target),format:'module'}:undefined);
     const miss=Object.assign(Error('missing module'),{code:'ERR_MODULE_NOT_FOUND'});
-    const f2={...f.io,descriptor:{...f.io.descriptor,resolution:{conditions:{esm:['node','import']}}}} as typeof f.io;
+    const f2={...f.io,plainParents:new Set(present?[]:[url(main)]),descriptor:{...f.io.descriptor,resolution:{conditions:{esm:['node','import']}}}} as typeof f.io;
     const hook=oracleModuleHooks(f2);
     if(present)assert.equal(hook.resolve('./target.ts',f.context(),()=>assert.fail('captured route must bypass live Node')).url,url(target));
     else{
-      f.io.plainParents.add(url(main));
       assert.throws(()=>hook.resolve('./target.ts',f.context(),()=>{throw miss;}),error=>error===miss);
     }
     assert.deepEqual(f.events,[],'an ordinary Node rejection does not hold the instrument');
