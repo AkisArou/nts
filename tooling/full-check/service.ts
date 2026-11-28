@@ -2070,10 +2070,13 @@ export function parseOptions(argv: readonly string[]): Options {
 
 /** The command owner clears a pending nap during shutdown. Leaving the body
  * unsettled then prevents another cycle from starting while it drains. */
-export function waitForControllerCycle(milliseconds:number):Promise<void>{
+export function waitForControllerCycle(milliseconds:number,fx={
+  wait:(callback:()=>void,ms:number)=>{const timer=setTimeout(callback,ms);return ()=>clearTimeout(timer);},
+  register:registerCommandCloser,
+}):Promise<void>{
   return new Promise(resolve=>{
-    const timer=setTimeout(()=>{unregister();resolve();},milliseconds);
-    const unregister=registerCommandCloser('full-check next-cycle wait',{close:()=>clearTimeout(timer)});
+    const cancel=fx.wait(()=>{unregister();resolve();},milliseconds);
+    const unregister=fx.register('full-check next-cycle wait',{close:cancel});
   });
 }
 

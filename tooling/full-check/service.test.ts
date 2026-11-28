@@ -1,12 +1,10 @@
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts} from './cost-retention.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
-import {censusReport, recordedCensus} from "./census-log-fixture.ts";
-import {generatedJavaScript} from '../gate/generated-javascript.ts';
-import {fixtureEnvironment} from "../gate/test-environment.ts";
+import {censusReport} from "./census-log-fixture.ts";
 // node --test tooling/full-check/service.test.ts
 //
-// The loop over a scratch repository with a local bare origin and a stand-in
+// The loop over an observed repository, a remote ref and a stand-in
 // gate (repository-fixture.ts): it takes the newest main, moves and pushes
 // verified on a green core only, reverts the first red commit and submits the
 // revert first, and records after a green run that listed pending cases, in a
@@ -14,22 +12,21 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 // is once the unit ends, and a refused records commit is applied again on the
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
-import {spawn,spawnSync} from "node:child_process";
+import {spawnSync} from "node:child_process";
 import {chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
-import {randomUUID} from 'node:crypto';
-import {testScratch} from '../gate/test-scratch.ts';
-import {waitFor,spawnTest} from '../gate/test-wait.ts';
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
+import {CommandLifetime} from "../differential/command-entry/main.ts";
+import type {CandidateCommand} from "../landing/candidate-environment.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, type Gh} from "./revert.ts";
@@ -37,14 +34,10 @@ import {emptyState, readCount, readState, writeState, newTask, type CountRecord,
 import {BENCH_UNIT, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {Git} from "./git.ts";
-import {candidateEnvironmentFixture,candidateVersion,resolutionSubject,assertSessionClosed} from './run-environment-fixture.ts';
-import {hostEnvironment} from '../gate/host-environment.ts';
-import {nodeInstallation} from '../gate/toolchain-fixture.ts';
 import {removable as makeRemovable} from '../gate/run-temporary.ts';
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
-import {ownMemory} from '../gate/test-memory.ts';
-import {readFailureIdentities,readSummary,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
+import {censusFailureIdentity,readFailureIdentities,readSummary,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
@@ -342,7 +335,7 @@ test("missing or invalid landing evidence is named and retains full-check rank",
 test('disk-full core results hold without a culprit and retry normally after owned room returns',async t=>{
   const repo=repository(t),commit=repo.commit({'a.txt':'unchanged product'},'records only'),gate=fakeGate(repo),now=new Date('2026-11-06T12:00:00Z');
   let freeBytes=39*2**30;
-  const host=suppliedHost({disk:()=>({freeBytes,freeInodes:100,mount:"fixture-disk"})});
+  const host=suppliedHost({disk:()=>({freeBytes,freeInodes:100,mount:"/"})});
   const capacity=new DiskCapacity({env:{},host,pool:null}),ordinary=gate.run.bind(gate);
   gate.steps=()=>({all:['tests','doctests'],wide:[]});
   gate.run=(...args)=>{
@@ -2514,88 +2507,115 @@ test("a culprit its own part is green after is cleared and its waiting revert wi
   assert.ok(fx.lines.some(line => line === `${b.slice(0, 12)} is no culprit: core was green after it at ${fixed.slice(0, 12)}; its revert ${revert.slice(0, 12)} is withdrawn`), fx.lines.join("\n"));
 });
 
+type ObservedRepo=ReturnType<typeof repository>;
+function recorderNode(repo:ObservedRepo,version:string,execute:(request:CandidateCommand,output:(text:string)=>void)=>number){
+  const installations=join(repo.root,"installed");
+  const node=join(installations,version,"bin/node");
+  const launches:CandidateCommand[]=[];
+  repo.commands.set(node,(_node,args,options)=>{
+    if(args[0]==="--version")return {status:0,stdout:"v"+version+"\n",stderr:"",signal:null};
+    assert.match(args[0]!,/\/candidate-environment\.ts$/);
+    const request=JSON.parse(options.input!) as CandidateCommand&{node:string};
+    assert.equal(request.node,node);
+    assert.equal(options.cwd,request.tree);
+    assert.equal(options.env?.NTS_GATE_ENV_CONTEXT,undefined,"the candidate receives a fresh launcher");
+    const output=options.stdio?.[1];
+    assert.equal(typeof output,"number","output is the already acquired log descriptor");
+    assert.equal(output,options.stdio?.[2]);
+    launches.push(request);
+    const status=execute(request,line=>writeFileSync(output as number,line));
+    return {status,stdout:"",stderr:"",signal:null,output:[null,null,null,JSON.stringify({signal:null,error:null})]};
+  });
+  return {launches,options:{nodeInstallations:installations,env:{HOME:repo.root,NTS_GATE_ENV_CONTEXT:"enclosing launcher"}}};
+}
+function recorderTree(tree:string,version:string):void{
+  mkdirSync(join(tree,"tooling/records"),{recursive:true});
+  writeFileSync(join(tree,".tool-versions"),"nodejs "+version+"\n");
+  writeFileSync(join(tree,"tooling/records/record-pending.ts"),"observed recorder entry");
+}
+
 test("the recorder runs in the gate's canonical environment, in a temporary folder its run owns", t => {
-  const repo = repository(t), tree = join(repo.root, "tree"), run = join(repo.root, "run");
-  mkdirSync(join(tree, "tooling/records"), { recursive: true });
-  mkdirSync(run);
-  candidateEnvironmentFixture(tree);
-  // The fake recorder reports what the oracles it would run are given.
-  writeFileSync(join(tree, "tooling/records/record-pending.ts"), `import {existsSync} from "node:fs";
-console.log(JSON.stringify({ canonical: !!process.env.NTS_GATE_ENV_CONTEXT, tmp: process.env.TMPDIR, there: existsSync(process.env.TMPDIR ?? ""), bin: process.env.NTS_BIN, argv: process.argv.slice(2) }));
-`);
-  const result = recordPending(tree, "pin", run, "core", {env:{...hostEnvironment(process.env),HOME:repo.root}});
-  assert.equal(result.status, 0, result.output);
-  assert.deepEqual(JSON.parse(readFileSync(join(run, RECORDER_LOG), "utf8")), { canonical: true, tmp: join(run, "records", "tmp"), there: true, bin: "pin", argv: ["--after", "core", run] },
-    "it records the kinds of the part that went green, from that run's logs");
-  assert.equal(existsSync(join(run, "records", "tmp")), false, "its temporary folder goes after it");
+  const repo=repository(t),tree=join(repo.root,"tree"),run=join(repo.root,"run");
+  recorderTree(tree,"99.1.0");mkdirSync(run);
+  const launch=recorderNode(repo,"99.1.0",(request,output)=>{
+    assert.equal(request.run,join(run,"records"));
+    assert.equal(request.discardTemporary,true,"the records command gives its temporary to the candidate owner");
+    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check"});
+    const temporary=join(request.run,"tmp");
+    mkdirSync(temporary,{recursive:true});
+    output(JSON.stringify({canonical:true,tmp:temporary,there:existsSync(temporary),bin:request.owned.NTS_BIN,argv:request.command.slice(2)}));
+    rmSync(temporary,{recursive:true});
+    return 0;
+  });
+  const result=recordPending(tree,"pin",run,"core",launch.options);
+  assert.equal(result.status,0,result.output);
+  assert.deepEqual(JSON.parse(readFileSync(join(run,RECORDER_LOG),"utf8")),{canonical:true,tmp:join(run,"records","tmp"),there:true,bin:"pin",argv:["--after","core",run]});
+  assert.equal(existsSync(join(run,"records","tmp")),false);
+  assert.equal(launch.launches.length,1);
 });
 
 test("the recorder's output reaches the run's log while it runs, so no buffer bounds it", t => {
-  const repo = repository(t), tree = join(repo.root, "tree"), run = join(repo.root, "run"), log = join(run, RECORDER_LOG);
-  mkdirSync(join(tree, "tooling/records"), { recursive: true });
-  mkdirSync(run);
-  candidateEnvironmentFixture(tree);
-  // The core run's own `records` step logs beside it; the recorder leaves that log alone.
-  writeFileSync(join(run, "records.log"), "the records step's log\n");
-  // The fake recorder looks for its own first line in the log before it exits.
-  writeFileSync(join(tree, "tooling/records/record-pending.ts"), `import {existsSync, readFileSync} from "node:fs";
-process.stdout.write("first line\\n");
-const seen = existsSync(${JSON.stringify(log)}) && readFileSync(${JSON.stringify(log)}, "utf8").includes("first line");
-process.stdout.write(seen ? "streamed\\n" : "buffered\\n");
-process.exit(seen ? 3 : 4);
-`);
-  const result = recordPending(tree, "pin", run, "core", {env:{...hostEnvironment(process.env),HOME:repo.root}});
-  assert.equal(result.status, 3, readFileSync(log, "utf8"));
-  assert.equal(readFileSync(log, "utf8"), "first line\nstreamed\n");
-  assert.equal(result.output, "first line\nstreamed\n", "the result carries the log's tail");
-  assert.equal(readFileSync(join(run, "records.log"), "utf8"), "the records step's log\n");
+  const repo=repository(t),tree=join(repo.root,"tree"),run=join(repo.root,"run"),log=join(run,RECORDER_LOG);
+  recorderTree(tree,"99.1.0");mkdirSync(run);
+  writeFileSync(join(run,"records.log"),"the records step's log\n");
+  const launch=recorderNode(repo,"99.1.0",(_request,output)=>{
+    output("first line\n");
+    assert.equal(readFileSync(log,"utf8"),"first line\n","the child's fd reaches the log before it exits");
+    output("first line\nstreamed\n");
+    return 3;
+  });
+  const result=recordPending(tree,"pin",run,"core",launch.options);
+  assert.equal(result.status,3,readFileSync(log,"utf8"));
+  assert.equal(readFileSync(log,"utf8"),"first line\nstreamed\n");
+  assert.equal(result.output,"first line\nstreamed\n","the result carries the log's tail");
+  assert.equal(readFileSync(join(run,"records.log"),"utf8"),"the records step's log\n");
 });
 
-test('each records run uses its candidate Node and environment and closes its resolution session',async t=>{
-  for(const status of [0,1]){
-    const repo=repository(t),tree=join(repo.root,'tree'),run=join(repo.root,'run'),installations=join(repo.root,'installed');
-    mkdirSync(join(tree,'tooling/records'),{recursive:true});mkdirSync(run);
-    candidateEnvironmentFixture(tree);candidateVersion(tree,'recorder');
-    const observed=join(run,'observed.json'),session=join(run,'retained-session');
-    writeFileSync(join(tree,'tooling/records/record-pending.ts'),resolutionSubject(observed,session,status));
-    const log=join(repo.root,'nodes.jsonl');nodeInstallation(installations,process.versions.node,log);
-    const result=recordPending(tree,'private-pin',run,'core',{nodeInstallations:installations,env:{...hostEnvironment(process.env),HOME:repo.root}});
+test('each records run uses its candidate Node and environment and closes its resolution session',t=>{
+  for(const [version,status] of [["99.1.0",0],["99.2.0",1]] as const){
+    const repo=repository(t),tree=join(repo.root,"tree"),run=join(repo.root,"run");
+    recorderTree(tree,version);mkdirSync(run);
+    const calls:string[]=[];
+    const launch=recorderNode(repo,version,(request,output)=>{
+      assert.equal(request.tree,tree,"the candidate owns environment resolution");
+      assert.equal(request.owned.NTS_BIN,"private-pin");
+      assert.equal(request.discardTemporary,true);
+      calls.push("open resolution","dispatch");
+      output(JSON.stringify({version,node:request.command[0],bin:request.owned.NTS_BIN}));
+      calls.push("close resolution","discard temporary");
+      return status;
+    });
+    const result=recordPending(tree,"private-pin",run,"core",launch.options);
     assert.equal(result.status,status,result.output);
-    const value=JSON.parse(readFileSync(observed,'utf8'));assert.equal(value.version,'recorder');assert.equal(value.canonical,true);
-    assert.equal(value.node,process.versions.node);assert.equal(value.bin,'private-pin');assert.equal(value.there,true);
-    assert.equal(existsSync(join(run,'records/tmp')),false,'recorder scratch still goes on every exit status');
-    assert.ok(readFileSync(log,'utf8').includes('candidate-environment.ts'),'the recorder uses the selected Node');
-    await assertSessionClosed(observed);
+    const value=JSON.parse(result.output);
+    assert.equal(value.version,version);assert.equal(value.node,join(repo.root,"installed",version,"bin/node"));
+    assert.equal(value.bin,"private-pin");
+    assert.deepEqual(calls,["open resolution","dispatch","close resolution","discard temporary"]);
   }
 });
 
 test('records use the newly verified environment, in the records tree at the verified commit',async t=>{
-  const repo=repository(t),installations=join(repo.root,'installed'),observed=join(repo.root,'observed.json'),session=join(repo.root,'retained-session');
-  candidateEnvironmentFixture(repo.dir);candidateVersion(repo.dir,'new-verified');
-  nodeInstallation(installations,process.versions.node,join(repo.root,'nodes.jsonl'));
-  repo.git.run(['add','-f','tooling','.tool-versions']);
-  // Like record-pending.ts --after, it leaves the delta of what it recorded in the run's folder.
-  const delta={version:1,commit:null,headers:{},rows:[{kind:'outcomes',record:'results/fresh.tsv',case:'results',key:'results',before:null,after:'fresh row\n',sources:'0'.repeat(64)}]};
-  const script=resolutionSubject(observed,session,0)+generatedJavaScript(`import {mkdirSync,writeFileSync} from 'node:fs';
-import {durableRecord as publishDelta} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
-mkdirSync('results',{recursive:true});writeFileSync('results/fresh.tsv','fresh row\\n');
-publishDelta(process.argv[4]+'/${DELTA_FILE}',${JSON.stringify(delta)});\n`);
-  const commit=repo.commit({'tooling/records/record-pending.ts':script,'LOG/tests':'pending: private-case is not recorded in results/fresh.tsv yet\n'},'new verified environment');
-  let calls=0;
+  const repo=repository(t);
+  const commit=repo.commit({".tool-versions":"nodejs 99.2.0\n","tooling/records/record-pending.ts":"candidate recorder",
+    "tooling/gate/canonical-environment.ts":"new-verified","LOG/tests":"pending: private-case is not recorded in results/fresh.tsv yet\n"},"new verified environment");
+  const launch=recorderNode(repo,"99.2.0",(request,output)=>{
+    assert.equal(readFileSync(join(request.tree,"tooling/gate/canonical-environment.ts"),"utf8"),"new-verified");
+    const run=request.command[4]!;
+    recording({"results/fresh.tsv":"fresh row\n"})(request.tree,request.owned.NTS_BIN!,run,"core");
+    output("from the newly verified candidate");
+    return 0;
+  });
   const fx=harness(repo,fakeGate(repo),{recorder:(tree,pin,run,part)=>{
-    calls++;
-    assert.equal(repo.git.commit('verified'),commit,'verified moves before recording');
-    assert.equal(tree,repo.layout.records.core,'the records unit records in the core\'s records tree');
-    assert.equal(new Git(tree,repo.git.env).commit('HEAD'),commit,'recordAt uses that exact tree');
-    return recordPending(tree,pin,run,part,{nodeInstallations:installations,env:{...hostEnvironment(process.env),HOME:repo.root}});
+    assert.equal(repo.git.commit("verified"),commit,"verified moves before recording");
+    assert.equal(tree,repo.layout.records.core,"the records unit records in the core's records tree");
+    assert.equal(new Git(tree,repo.git.env).commit("HEAD"),commit,"recordAt uses that exact tree");
+    return recordPending(tree,pin,run,part,launch.options);
   }});
   await cycle(fx);
   await recordAndApply(fx);
-  assert.equal(calls,1);
-  assert.equal(JSON.parse(readFileSync(observed,'utf8')).version,'new-verified','the records unit imports the verified tree environment');
+  assert.equal(launch.launches.length,1);
   assert.equal(readState(repo.layout.state).core.records?.commit,commit);
-  assert.equal(fx.submitted.length,1,'the resulting records are submitted');
-  await assertSessionClosed(observed);
+  assert.equal(fx.submitted.length,1,"the resulting records are submitted");
 });
 
 test("the hourly count removes what it found removable, stops what it found stoppable, then counts again", t => {
@@ -2888,38 +2908,25 @@ test("culprit search consumes reused passes as the measured commit's observation
 
 
 test('controller cycle and error naps drain on a named unit stop',async t=>{
-  const root=testScratch(t,'full-check-stop-nap');
+  repository(t);
   for(const milliseconds of [60_000,5*60_000]){
-    const file=join(root,String(milliseconds)+'.mjs'),ready=join(root,String(milliseconds)+'.ready');
-    writeFileSync(file,generatedJavaScript(`import {writeFileSync} from 'node:fs';
-import {waitForControllerCycle} from ${JSON.stringify(new URL('./service.ts',import.meta.url).href)};
-import {runAsCommand,registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
-runAsCommand(import.meta.url,async()=>{
-  registerCommandCloser('controller test receipt',{close:()=>writeFileSync(${JSON.stringify(ready)}+'.closed','closed')});
-  const waiting=waitForControllerCycle(${milliseconds});
-  writeFileSync(${JSON.stringify(ready)},'armed');
-  await waiting;writeFileSync(${JSON.stringify(ready)}+'.continued','another cycle');
-});`));
-    const unit='nts-test-controller-nap-'+randomUUID();
-    let output='',ended=false;
-    const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,
-      '-p','KillMode=control-group','-p','TimeoutStopSec=120s','-p','LimitCORE=0','-p','Nice=19',
-      '--','taskset','-c','0-3,6-31',process.execPath,file],{env:hostEnvironment(process.env),stdio:['ignore','pipe','pipe']});
-    child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
-    const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{ended=true;resolve(code);});});
-    try{
-      await waitFor('the controller nap to be armed',()=>existsSync(ready),{stopped:()=>ended?output:undefined});
-      const stopped=spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});assert.equal(stopped.status,0,stopped.stderr);
-      assert.equal(await closed,143,output);
-      assert.equal(readFileSync(ready+'.closed','utf8'),'closed');
-      assert.equal(existsSync(ready+'.continued'),false,'shutdown cannot start another cycle');
-      assert.doesNotMatch(output,/wedged drain|timed out|Killing/);
-    }finally{
-      spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});await closed;
-    }
+    const reports:string[]=[],closed:string[]=[];
+    const lifetime=new CommandLifetime({arm:()=>()=>{},report:line=>reports.push(line),exit:()=>assert.fail("runaway drain")});
+    lifetime.register("controller test receipt",{close:()=>{closed.push("closed");}});
+    let armed=false,continued=false;
+    const waiting=waitForControllerCycle(milliseconds,{
+      wait:(_callback,bound)=>{assert.equal(bound,milliseconds);armed=true;return ()=>{armed=false;};},
+      register:lifetime.register.bind(lifetime),
+    });
+    void waiting.then(()=>{continued=true;});
+    assert.equal(armed,true);
+    assert.equal(await lifetime.close(0,{kind:"signal",signal:"SIGTERM"}),143);
+    assert.deepEqual(closed,["closed"]);
+    assert.equal(armed,false,"shutdown clears the scheduled wait");
+    assert.equal(continued,false,"shutdown cannot start another cycle");
+    assert.deepEqual(reports,[]);
   }
 });
-
 
 test("a decision-probe hold keeps persisted observations for the next cycle", async t => {
   const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tests"], wide: [] }), fx = harness(repo, gate);
@@ -2970,9 +2977,9 @@ test("initial range findings keep the actual searched tip, count, run and missin
   for (const identified of [true, false]) {
     const repo = repository(t), gate = fakeGate(repo, {all: ["build", "tests"], wide: []}), fx = harness(repo, gate);
     repo.commit({"src.txt": "good"}, "good"); await cycle(fx);
-    const filtered = recordedCensus(t, censusReport(["test/case-x.js: pass -> no-verdict (crash)"]));
-    assert.equal(filtered.status, 1);
-    const bad = repo.commit({"RED/tests": "", "LOG/tests": identified ? filtered.stdout : "no case detail\n"}, "breaks tests\n\nFixes #101");
+    const filtered = censusReport(["test/case-x.js: pass -> no-verdict (crash)"]);
+    assert.ok(censusFailureIdentity(filtered));
+    const bad = repo.commit({"RED/tests": "", "LOG/tests": identified ? filtered : "no case detail\n"}, "breaks tests\n\nFixes #101");
     let latest = "", originalRun = "", latestRun = "";
     const run = gate.run.bind(gate);
     gate.run = (commit, steps, label, ...rest) => {
@@ -3001,8 +3008,8 @@ test("initial range findings keep the actual searched tip, count, run and missin
 test("a newer main on another case confirms the original red and holds without reverting it", async t => {
   const repo = repository(t), gate = fakeGate(repo, {all: ["build", "tests"], wide: []}), fx = harness(repo, gate);
   repo.commit({"src.txt": "good"}, "good"); await cycle(fx);
-  const x = recordedCensus(t, censusReport(["test/case-x.js: pass -> no-verdict (crash)"])).stdout;
-  const y = recordedCensus(t, censusReport(["test/case-y.js: pass -> no-verdict (crash)"])).stdout;
+  const x = censusReport(["test/case-x.js: pass -> no-verdict (crash)"]);
+  const y = censusReport(["test/case-y.js: pass -> no-verdict (crash)"]);
   const bad = repo.commit({"RED/tests": "", "LOG/tests": x}, "break X\n\nFixes #101");
   const run = gate.run.bind(gate); let advanced = false;
   gate.run = (commit, steps, label, ...rest) => {

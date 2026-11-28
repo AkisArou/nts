@@ -211,7 +211,7 @@ class History {
         return ok();
       }
       case 'commit-tree':{
-        const id=value(0),tree=this.trees.get(id);
+        const id=value(0),tree=id.endsWith('^{tree}')?this.tree(requireCommit(id.slice(0,-7))):this.trees.get(id);
         assert.ok(tree,'unknown fixture tree: '+id);
         const parent=argv.includes('-p')?requireCommit(value(argv.indexOf('-p')+1)):null;
         return ok(this.object(tree,parent,input??value(argv.indexOf('-m')+1),env));
@@ -234,13 +234,13 @@ class History {
   }
 }
 
-const fixtures=new WeakMap<TestContext,{root:string;histories:History[];count:number}>();
+const fixtures=new WeakMap<TestContext,{disk:ReturnType<typeof observeFilesystem>;histories:History[];count:number}>();
 
 /** Git command answers backed by a private commit graph, shared only by this test's worktrees. */
-export function repository(t:TestContext):Repository{
+export function repository(t:TestContext):Repository&{commands:ReturnType<typeof observeFilesystem>['commands']}{
   let fixture=fixtures.get(t);
   if(!fixture){
-    fixture={root:observeFilesystem(t),histories:[],count:0};
+    fixture={disk:observeFilesystem(t),histories:[],count:0};
     fixtures.set(t,fixture);
     const histories=fixture.histories;
     t.mock.method(Git.prototype,'try',function(this:Git,args:string[],input?:string){
@@ -249,13 +249,13 @@ export function repository(t:TestContext):Repository{
       return owner.command(this.cwd,args,this.env,input);
     });
   }
-  const root=join(fixture.root,String(++fixture.count)),dir=join(root,'repo'),origin=join(root,'origin.git');
+  const root=join(fixture.disk.root,String(++fixture.count)),dir=join(root,'repo'),origin=join(root,'origin.git');
   mkdirSync(dir,{recursive:true});
   writeFileSync(join(dir,'.git'),'observed repository\n');
   const history=new History(dir);
   fixture.histories.push(history);
   const git=new Git(dir,{});
-  return {root,dir,origin,git,layout:layout(join(root,'cache')),commit(files,subject){
+  return {root,dir,origin,git,commands:fixture.disk.commands,layout:layout(join(root,'cache')),commit(files,subject){
     for(const [path,text] of Object.entries(files)){
       history.write(dir,path,text??undefined);
       git.run(['add','--',path]);
