@@ -31,7 +31,7 @@ import { cpus } from "node:os";
 import { join, resolve } from "node:path";
 import { advanceMain, changedPaths, deleteBranch, hasCommit, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
-import { Pool, POOL_HOME, linkInputs } from "./pool.ts";
+import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
 import { Queue, type Checking, type Entry, type Result } from "./queue.ts";
 import {createWithdrawalWatch,type WithdrawalWatch} from './withdrawal-watch.ts';
 import {landingLayout} from './layout.ts';
@@ -317,6 +317,10 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
   let pool: ReturnType<Pool["release"]> | null = null;
   try { pool = entry.branch && config.pool ? config.pool.release(entry.branch, entry.sha) : null; }
   catch (error) { pool = { tree: null, state: "kept", reason: `the pool tree was not released: ${(error as Error).message}` }; }
+  if (config.pool) {
+    try { for (const line of presenceUpkeepLines(config.pool.migratePresence())) config.log(line); }
+    catch (error) { config.log(`pool: worker presence migration failed: ${String(error)}`); }
+  }
   let branch: BranchOutcome[] = [];
   try { branch = entry.branch ? deleteBranch(g, entry.branch, entry.sha, config.remote) : []; }
   catch (error) { branch = [{ where: "local", state: "kept", reason: (error as Error).message }]; }

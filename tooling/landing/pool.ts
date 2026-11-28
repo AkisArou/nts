@@ -112,17 +112,20 @@ export type PoolOptions = {
   targetBytes?: (tree: string) => number | null;
 };
 export type Given = { tree: PoolTree; branch: BranchOutcome[] };
+type PresenceUpkeep = {
+  /** Presence records rewritten in the version-1 shape (pool-presence.ts). */
+  migrated: PoolTree[];
+  detachWaiting: { tree: PoolTree; why: string }[];
+};
 /**
  * The upkeep's work: landed trees reset now that nothing uses them, with what
  * became of their branch here; landed trees still kept, and why; free trees
  * removed; and free trees that could not be.
  */
-export type Pruned = {
+export type Pruned = PresenceUpkeep & {
   released: { tree: PoolTree; branch: string; outcome: BranchOutcome[] }[]; waiting: { tree: PoolTree; why: string }[];
   removed: { tree: PoolTree; targetBytes: number | null }[]; kept: { tree: PoolTree; why: string }[]; free: number;
   reclamation:DiskUpkeep|null;
-  /** Presence records rewritten in the version-1 shape (pool-presence.ts). */
-  migrated:PoolTree[]; detachWaiting:{tree:PoolTree;why:string}[];
 };
 
 /** A refusal that changed nothing and can succeed when asked again later: exit 75 (EX_TEMPFAIL). */
@@ -511,6 +514,27 @@ export class Pool {
     }finally{resource.close();}
   }
 
+  /** Rewrite version-2 presence in the shape historical probes can read. */
+  migratePresence(): PresenceUpkeep {
+    const out: PresenceUpkeep = { migrated: [], detachWaiting: [] };
+    if (!existsSync(this.dir)) return out;
+    const pending = this.trees().filter(tree => tree.presence?.diagnostic || tree.branch && migrationPending(tree.path, tree.branch));
+    for (const { name } of pending) {
+      this.locked(() => {
+        const tree = this.trees().find(row => row.name === name);
+        if (!tree?.branch) return;
+        if (tree.presence?.diagnostic) {
+          out.detachWaiting.push({ tree, why: tree.presence.diagnostic });
+          return;
+        }
+        const migrated = this.pinned(tree.path, false, () => this.capacity.transactions.run(
+          'pool-presence-migrate', tree.path, () => migrateWorkerPresence(tree.path, tree.branch!)));
+        if (migrated) out.migrated.push(this.trees().find(row => row.name === name)!);
+      });
+    }
+    return out;
+  }
+
   /**
    * The upkeep: first each landed tree is reset once nothing uses it and
    * nothing is left in it (`settle`). Then free trees idle longer than
@@ -533,18 +557,7 @@ export class Pool {
         else if (settled) out.released.push({ tree: this.trees().find(t => t.name === name)!, branch: tree.branch!, outcome: settled.outcome });
       });
     }
-    // Version-2 presence records (a detach once pending on its worker's drain)
-    // are rewritten in the version-1 shape every reader parses, so a probe at
-    // an older commit reads who holds each tree correctly.
-    for(const name of this.trees().filter(tree=>tree.presence?.diagnostic||tree.branch&&migrationPending(tree.path,tree.branch)).map(tree=>tree.name)){
-      this.locked(()=>{
-        const tree=this.trees().find(row=>row.name===name);
-        if(!tree?.branch)return;
-        if(tree.presence?.diagnostic){out.detachWaiting.push({tree,why:tree.presence.diagnostic});return;}
-        const migrated=this.pinned(tree.path,false,()=>this.capacity.transactions.run('pool-presence-migrate',tree.path,()=>migrateWorkerPresence(tree.path,tree.branch!)));
-        if(migrated)out.migrated.push(this.trees().find(row=>row.name===name)!);
-      });
-    }
+    Object.assign(out, this.migratePresence());
     // A mark whose branch moved on is its task's again, and one whose branch no
     // tree holds was given back by hand or lost its tree: either marks nothing.
     this.locked(() => {
@@ -631,12 +644,18 @@ export function reportPoolStatus(pool:Pool,json=false):number{
   return 0;
 }
 
+export function presenceUpkeepLines(upkeep: PresenceUpkeep): string[] {
+  return [
+    ...upkeep.migrated.map(tree => `pool: rewrote tree ${tree.name}'s worker presence (task ${tree.branch}) in the version-1 shape: ${tree.presence?.state}`),
+    ...upkeep.detachWaiting.map(({ tree, why }) => `pool: worker presence unknown for tree ${tree.name}, task ${tree.branch}: ${why}`),
+  ];
+}
+
 /** The upkeep's lines, for the full check's log. */
 export function pruneLines(pruned: Pruned): string[] {
   const lines = pruned.released.map(({ tree, branch, outcome }) =>
     `pool: reset tree ${tree.name}, whose task ${branch} landed, now that nothing uses it${outcome.map(b => `; its branch here ${b.state}${b.reason ? ` (${b.reason})` : ""}`).join("")}`);
-  for(const tree of pruned.migrated)lines.push(`pool: rewrote tree ${tree.name}'s worker presence (task ${tree.branch}) in the version-1 shape: ${tree.presence?.state}`);
-  for(const {tree,why} of pruned.detachWaiting)lines.push(`pool: worker presence unknown for tree ${tree.name}, task ${tree.branch}: ${why}`);
+  lines.push(...presenceUpkeepLines(pruned));
   for (const { tree, why } of pruned.waiting) lines.push(`pool: kept tree ${tree.name} on its landed branch ${tree.branch}: ${why}`);
   for(const row of pruned.reclamation?.removed??[])lines.push(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`);
   for(const row of pruned.reclamation?.kept??[])if(!row.routine)lines.push(`disk: kept ${row.root}: ${row.reason}`);

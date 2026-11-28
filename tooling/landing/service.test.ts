@@ -20,6 +20,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync,w
 import { dirname,join } from "node:path";
 import {treeUsers,describeUsers} from "./tree-users.ts";
 import { Pool } from "./pool.ts";
+import { workerPresenceFile } from "./pool-presence.ts";
 import { Queue } from "./queue.ts";
 import {createWithdrawalWatch} from './withdrawal-watch.ts';
 import { recordLines, type Ran, type RunOptions } from "./run.ts";
@@ -165,6 +166,38 @@ test("queued changes land one at a time, each rebased onto the newest main, push
   assert.deepEqual(f.pool.trees().map(t => `${t.state} ${t.head.slice(0, 12)}`), [`free ${ra.tip!.slice(0, 12)}`, `free ${rb.tip!.slice(0, 12)}`]);
   assert.match(rb.message, /^LANDED [0-9a-f]{12} as [0-9a-f]{12}: main is [0-9a-f]{12}; pushed to origin$/);
   assert.equal(f.queue.status().state, "idle");
+});
+
+test("a successful landing migrates held trees' presence while the verified controller stays on its old checkout", async t => {
+  const f = service(t);
+  const verified = f.main(), controller = join(f.s.dir, "controller");
+  f.s.git(["branch", "verified", verified]);
+  f.s.git(["worktree", "add", "-q", "--detach", controller, "verified"]);
+  const held = f.task("worker", { "work.txt": "still held\n" }, { push: false });
+  const { dev, ino } = statSync(held.tree);
+  const file = workerPresenceFile(held.tree);
+  const old = { version: 2, branch: "worker", dev, ino, state: "detached", detachedAt: 1000 };
+  writeFileSync(file, JSON.stringify(old));
+  const readPresence = () => JSON.parse(readFileSync(file, "utf8"));
+
+  const red = f.task("red", { RED: "red\n" });
+  const refused = f.submit("red", red.sha);
+  await drain(f.config);
+  assert.equal(f.queue.result(refused.id)?.state, "refused");
+  assert.deepEqual(readPresence(), old);
+
+  const green = f.s.commit({ RED: null, "green.txt": "green\n" }, "green candidate", red.tree);
+  f.s.git(["push", "-q", "origin", "red"], red.tree);
+  const landed = f.submit("red", green);
+  await drain(f.config);
+  assert.equal(f.queue.result(landed.id)?.state, "landed");
+  assert.equal(f.main(), green);
+  assert.equal(f.s.git(["rev-parse", "HEAD"], controller), verified);
+  assert.equal(f.s.git(["rev-parse", "verified"]), verified);
+  assert.deepEqual(readPresence(), { ...old, version: 1 });
+  assert.equal(f.s.git(["rev-parse", "HEAD"], held.tree), held.sha);
+  assert.equal(readFileSync(join(held.tree, "work.txt"), "utf8"), "still held\n");
+  assert.ok(f.logs.some(line => line.includes("worker presence (task worker) in the version-1 shape: detached")), f.logs.join("\n"));
 });
 
 test("the service's selection reserves at the landing's rank and hands its reservation to the run it chose; a selection that stops a change releases it", async t => {

@@ -1364,10 +1364,14 @@ the tooling strict checker owns the source's type checking.
   The pool writes an atomic, branch- and worktree-bound `<slot>.worker.json`
   beside the tree in its version-1 shape (`attached` or `detached`), which
   every presence reader parses, including the code a culprit or wide probe
-  runs at an older commit. A version-2 record (with a pending detach) is read,
-  and the hourly upkeep rewrites it as version 1, the pending detach becoming
-  the detach it requested. Missing state is the normal attached default, with
-  no diagnostic. Corrupt, mismatched or unknown-version state protects it as
+  runs at an older commit. Version-2 records are also readable. After each
+  landing, including recovered landings and landings without a task branch,
+  the landing service running on `main` rewrites version-2 records under the
+  pool operation lock. The full check's hourly upkeep on `verified` also runs
+  the migration. Both turn a pending detach into the detach it requested.
+  The landing service logs a busy pool lock or a migration failure and
+  preserves the landing's result. Missing state is the normal attached default,
+  with no diagnostic. Corrupt, mismatched or unknown-version state protects it as
   attached with a named diagnostic. A branch changed by plain checkout without
   presence publication remains protected, with that cause named by the hourly
   count; no reader repairs it. `status --json` version 2 reports attached,
@@ -2313,8 +2317,9 @@ the first node task.
 - **Presence says only who holds a tree** (11-28). Detach is recorded at once;
   it decides no disk admission, and reclamation proves a tree unused before
   removing its output. Records are written in the version-1 shape every
-  reader parses, so a probe at an older commit reads them correctly; upkeep
-  rewrites version-2 records, a pending detach becoming the detach it asked.
+  reader parses, so a probe at an older commit reads them correctly. Both
+  the landing service and the hourly upkeep rewrite version-2 records,
+  turning a pending detach into the detach it requested.
   Plain branch switches remain named, protected mismatches
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
