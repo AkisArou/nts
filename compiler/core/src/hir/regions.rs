@@ -106,6 +106,13 @@ pub(super) enum Helper {
     /// Hands its argument to the runtime's raise slot or a surviving host's
     /// landing. A value made inside the call must escape the region reset.
     Raises,
+    /// Answers argument `from`, or a heap copy of it when the active region
+    /// made it: `nts_region_detach`, the stack-overflow error's way past the
+    /// reset its throw outlives. A shallow copy, so it is sound only for an
+    /// object whose references are all outside the region; the pass accepts
+    /// it only for the error [`super::stack_checks`] builds
+    /// ([`Uses::overflow_errors`]) and refuses any other.
+    Detaches { from: usize },
 }
 
 pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
@@ -148,7 +155,13 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         | "nts_raising"
         | "nts_refused"
         | "nts_assertion_failed"
-        | "nts_is_finite" => Helper::Reads,
+        | "nts_is_finite"
+        // A compare of the stack pointer against the thread's limit: no
+        // argument, nothing kept, nothing allocated.
+        | "nts_stack_exhausted"
+        // The same compare, ending the process past the limit as
+        // `nts_uncaught` does under `Terminal`.
+        | "nts_stack_check_or_exit" => Helper::Reads,
         "nts_concat"
         | "nts_str_slice"
         | "nts_str_substring"
@@ -191,6 +204,7 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
             Helper::Takes { from: 0 }
         }
         "nts_raise" => Helper::Raises,
+        "nts_region_detach" => Helper::Detaches { from: 0 },
         // Ownership transfer alone does not escape a region when the process
         // ends. Only a product that installs a surviving landing keeps it.
         // Raw HIR with no product contract refuses this helper by name.
@@ -220,6 +234,8 @@ enum Use {
 #[derive(Debug, Default)]
 struct Uses {
     of: FxHashMap<ValueId, Vec<Use>>,
+    /// The stack-overflow errors of [`Self::overflow_errors`].
+    overflow: FxHashSet<ValueId>,
     /// `(block, position)` for each block parameter's value.
     param_at: FxHashMap<ValueId, (BlockId, usize)>,
     /// Each block parameter's incoming values, by `(block, position)`.
@@ -270,7 +286,73 @@ impl Uses {
                 _ => {}
             }
         }
+        uses.overflow = uses.overflow_errors(func);
         uses
+    }
+
+    /// The objects made only to be detached and thrown: the error
+    /// `stack_checks` builds on a stack overflow, recognised by what the
+    /// region pass needs of it rather than by where it came from. Each is a
+    /// heap-or-region allocation whose only uses are stores of immortal
+    /// strings into it and one `nts_region_detach` of it, so a shallow copy of
+    /// it refers to nothing the region owns.
+    fn overflow_errors(&self, func: &Func) -> FxHashSet<ValueId> {
+        let mut errors = FxHashSet::default();
+        for (index, op) in func.values.iter().enumerate() {
+            let OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let (true, [object]) = (name == super::runtime::REGION_DETACH, args.as_slice()) else {
+                continue;
+            };
+            let detach = ValueId(u32::try_from(index).unwrap_or(u32::MAX));
+            let made = matches!(
+                func.values[object.0 as usize].kind,
+                OpKind::ObjectNew { frame: false }
+            );
+            let only_filled = self.of_value(*object).iter().all(|found| match *found {
+                Use::Op(reader) if reader == detach => true,
+                Use::Op(reader) => matches!(
+                    &func.values[reader.0 as usize].kind,
+                    OpKind::FieldSet { object: into, value, .. }
+                        if into == object
+                            && matches!(func.values[value.0 as usize].kind, OpKind::ConstString(_))
+                ),
+                _ => false,
+            });
+            if made && only_filled {
+                errors.insert(*object);
+            }
+        }
+        errors
+    }
+
+    /// Whether `value` is, through views that keep identity, only the heap
+    /// side of detached stack-overflow errors.
+    fn detached(&self, func: &Func, value: ValueId) -> bool {
+        super::carried_values(func, value).all(|carried| {
+            match &func.values[carried.0 as usize].kind {
+                OpKind::Call {
+                    callee: Callee::External(name),
+                    args,
+                    ..
+                } => {
+                    name == super::runtime::REGION_DETACH
+                        && args
+                            .first()
+                            .is_some_and(|object| self.overflow.contains(object))
+                }
+                // The views and joins the walk passed through.
+                kind => {
+                    super::carried_source(kind).is_some() || matches!(kind, OpKind::BlockParam(_))
+                }
+            }
+        })
     }
 
     fn of_value(&self, value: ValueId) -> &[Use] {
@@ -653,8 +735,10 @@ impl<'p, 's> Facts<'p, 's> {
         let program = self.program;
         let func = &program.funcs[at];
         let fresh = self.fresh(at);
+        let uses = &self.shared.uses[at];
         let mut judged = Judged {
             func,
+            uses,
             fresh: &fresh,
             allocates: false,
             raises: false,
@@ -669,6 +753,11 @@ impl<'p, 's> Facts<'p, 's> {
             let looped =
                 super::loops::in_a_cycle(func, BlockId(u32::try_from(index).unwrap_or(u32::MAX)));
             for op in &block.ops {
+                // Made only to be thrown past the reset, by a copy of its own:
+                // the region neither keeps nor pays for it.
+                if uses.overflow.contains(op) {
+                    continue;
+                }
                 let kind = &func.values[op.0 as usize].kind;
                 judged.op(self, kind);
                 let (makes, callee_repeats) = self.allocating(kind);
@@ -854,6 +943,7 @@ impl<'p, 's> Facts<'p, 's> {
                     | Helper::Takes { .. },
                 ) => Ok(false),
                 Some(Helper::Raises) => Err("raises part of the result".to_owned()),
+                Some(Helper::Detaches { .. }) => Err("detaches part of the result".to_owned()),
                 None => Err(format!("hands part of the result to `{name}`")),
             },
             OpKind::Call {
@@ -1009,6 +1099,7 @@ fn slot_of(func: &Func, container: ValueId, field: Option<u32>) -> Slot {
 /// What one round finds in one body: facts 1 and 2, operation by operation.
 struct Judged<'f> {
     func: &'f Func,
+    uses: &'f Uses,
     fresh: &'f FxHashSet<ValueId>,
     allocates: bool,
     raises: bool,
@@ -1189,7 +1280,24 @@ impl Judged<'_> {
                         self.contain(container);
                     }
                 }
-                Some(Helper::Raises) => self.raises = true,
+                // A raise of a detached overflow error leaves the region
+                // nothing to outlive.
+                Some(Helper::Raises) => {
+                    if !args
+                        .first()
+                        .is_some_and(|value| self.uses.detached(self.func, *value))
+                    {
+                        self.raises = true;
+                    }
+                }
+                Some(Helper::Detaches { from }) => {
+                    if !args
+                        .get(from)
+                        .is_some_and(|object| self.uses.overflow.contains(object))
+                    {
+                        self.refuse(format!("detaches through `{name}` what it cannot copy"));
+                    }
+                }
                 None => self.refuse(format!("calls `{name}`")),
             },
             Callee::Native(_) => self.refuse("calls native code"),
@@ -1793,6 +1901,122 @@ mod tests {
                     },
                     "{callee}/{entry_unwind:?}"
                 );
+            }
+        }
+    }
+
+    /// `root` with everything after its parameter in a loop, returning value 1:
+    /// what it makes repeats, so a region would pay for itself.
+    fn looped(mut values: Vec<Op>) -> Func {
+        let cond = ValueId(u32::try_from(values.len()).unwrap_or(u32::MAX));
+        values.push(op(OpKind::ConstBool(true), HirType::Bool));
+        let mut root = func("root", values, ValueId(1));
+        let body: Vec<ValueId> = root.blocks[0].ops.drain(1..).collect();
+        root.blocks[0].terminator = Terminator::Jump {
+            target: BlockId(1),
+            args: Vec::new(),
+        };
+        root.blocks.push(Block {
+            params: Vec::new(),
+            ops: body,
+            terminator: Terminator::Branch {
+                cond,
+                then_target: BlockId(1),
+                then_args: Vec::new(),
+                else_target: BlockId(2),
+                else_args: Vec::new(),
+            },
+        });
+        root.blocks.push(Block {
+            params: Vec::new(),
+            ops: Vec::new(),
+            terminator: Terminator::Return(Some(ValueId(1))),
+        });
+        root
+    }
+
+    /// The stack-overflow error is detached and raised without costing its
+    /// region, and only that error: a detach of an object holding something
+    /// the region made, or anything not made in the call, stays refused.
+    #[test]
+    fn only_the_stack_overflow_error_is_detached_past_a_region() {
+        for filling in ["immortal", "region", "argument"] {
+            let values = vec![
+                op(OpKind::Param(0), object()),
+                op(OpKind::ObjectNew { frame: false }, object()),
+                op(OpKind::ObjectNew { frame: false }, object()),
+                op(
+                    OpKind::ConstString("Maximum call stack size exceeded".into()),
+                    HirType::Managed(ManagedType::String),
+                ),
+                op(
+                    OpKind::FieldSet {
+                        object: ValueId(2),
+                        field: 0,
+                        value: match filling {
+                            "immortal" => ValueId(3),
+                            "region" => ValueId(1),
+                            _ => ValueId(0),
+                        },
+                    },
+                    HirType::Void,
+                ),
+                op(
+                    OpKind::Call {
+                        callee: Callee::External(super::super::runtime::REGION_DETACH.to_owned()),
+                        args: vec![ValueId(2)],
+                        frame: None,
+                    },
+                    object(),
+                ),
+                op(
+                    OpKind::Erase {
+                        value: ValueId(5),
+                        absent: super::super::Absent::Impossible,
+                        slots: super::super::Absent::Impossible,
+                    },
+                    HirType::Erased,
+                ),
+                op(
+                    OpKind::Call {
+                        callee: Callee::External("nts_raise".to_owned()),
+                        args: vec![ValueId(6)],
+                        frame: None,
+                    },
+                    HirType::Void,
+                ),
+            ];
+            let program = Program {
+                funcs: vec![looped(values)],
+                entry_unwind: Some(super::super::EntryUnwind::Terminal),
+                ..Program::default()
+            };
+            let shared = Shared::new(&program);
+            assert_eq!(
+                shared.uses[0].overflow.contains(&ValueId(2)),
+                filling == "immortal",
+                "{filling}"
+            );
+            let mut facts = Facts::new(
+                &shared,
+                Scope::Region {
+                    root: 0,
+                    members: &[0],
+                },
+            );
+            facts.settle();
+            let verdict = facts.body_verdict(0).map_err(|refusal| refusal.reason);
+            if filling == "immortal" {
+                assert!(!facts.raises[0], "{filling}");
+                assert_eq!(verdict, Ok(()), "{filling}");
+            } else {
+                assert!(facts.raises[0], "{filling}");
+                let refused = if filling == "region" {
+                    "detaches through `nts_region_detach` what it cannot copy"
+                } else {
+                    "stores a reference not made in the call"
+                };
+                assert_eq!(verdict, Err(refused.to_owned()), "{filling}");
             }
         }
     }

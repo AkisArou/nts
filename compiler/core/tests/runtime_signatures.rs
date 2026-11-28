@@ -333,6 +333,23 @@ fn a_diagnostic_stop_stores_nothing_without_becoming_pure() {
     assert!(!runtime::stores_nothing("nts_uncaught"));
 }
 
+#[test]
+fn the_stack_check_and_its_stop_keep_a_borrow_without_becoming_pure() {
+    let header = include_str!("../../../runtime/c/nts_runtime.h");
+    for name in runtime::READS_THE_STACK {
+        let declaration = header
+            .lines()
+            .find(|line| line.contains(&format!(" {name}(")))
+            .expect("the runtime must still declare the stack helpers");
+        assert!(!declaration.contains("NTS_READS_ONLY"), "{declaration}");
+        assert!(
+            !runtime::reads_only(name),
+            "{name} answers by where it runs"
+        );
+        assert!(runtime::stores_nothing(name), "{name} keeps every borrow");
+    }
+}
+
 /// Read a marked declaration through its parameter-list opener, including a
 /// return type and function name split across lines by clang-format.
 fn read_only_helpers(text: &str) -> Vec<String> {

@@ -5586,3 +5586,41 @@ guarded sweep. Count output is inventory and can outlive its observations.
 The sweep publishes a durable receipt before touching the folder and keeps
 it if publication fails. It checks the folder's identity, settled contents
 and live use again after publication, then records completion after deletion.
+## Stack exhaustion is checked before cycle-closing calls (11-28)
+
+For #885 (slice 1, under #486), the coordinator approved the native design in
+`docs/language/errors.md`'s Decisions: a check of the stack pointer against a
+per-thread limit before every call that can close a cycle, throwing
+`RangeError: Maximum call stack size exceeded` through the existing raise
+routes. The prototype checked at the entry of every recursive body. Its
+instruction counts showed the entry check pinning the prologue: LLVM's
+shrink-wrapping counts a read of the stack pointer as a use of the frame, so
+`fib`'s frameless base case gained a push, a pop and a frame adjustment. A
+check before the call needs nothing the call does not already need. The
+prototype also lost the call regions of `clbg-binary-trees`, `tree-teardown`
+and `awfy-list`: the region pass refused the unclassified check, and a raise
+of an error the region made. The check is now a region read, and the error is
+moved out of the region by `nts_region_detach`, which the pass accepts for
+that error alone. A guard page and fault handler cost nothing per call but
+cannot start a catchable raise, so the existing handler only names what is
+left: a frame or C runtime helper deeper than the margin.
+
+The first all-row count of the slice found four more costs, each fixed at its
+cause. A call through a value was checked wherever lowering called its body
+recursive, so non-recursive rows paid (`closure-merge` 15x, `uniform-callback`
+3.4x, `optional-chain` +42%): placement now reads the prepared program's
+cycles, with a slot's implementations, a bridge's callbacks and the runtime's
+printers as edges, and lowering only names the raisers. The same move closed a
+coverage hole: a recursion through an unnamed callback of `sort`, `map` or
+`forEach` reached the guard page, because lowering's symbol graph has no node
+for the callback. `tree-teardown` (+27%) retained `tree.left` across the
+check, which now stores nothing as far as ownership is concerned. And `fib`
+(+35%) had lost its frameless base case again: a check whose failure ends the
+process left shrink-wrapping no restore point, so that check is now one call
+that returns while there is room, and the slow halves keep their caller's
+registers. The second count found `module-closures` at 5.5x: placement runs
+before closure calls are made direct, so a call whose receiver can hold only
+one closure was read as its whole slot, and every closure of one signature
+shared a cycle. The cycle graph now resolves such a call the way
+devirtualization does (`fields::resolved_closure_calls`). The per-row costs
+and the elision work they leave are in `docs/records/0885-native-stack-checks.md`.

@@ -59,14 +59,18 @@ itself, with node's class and message:
 - `RangeError` for a `bigint` divided by zero or raised to a negative power,
   and for a 64-bit integer a native function hands over as a number
   (`AsNumber`, [numbers.md](numbers.md#scalar-types)) past 2<sup>53</sup>;
-- errors thrown by library code written in TypeScript.
+- errors thrown by library code written in TypeScript;
+- `RangeError: Maximum call stack size exceeded` for compiled recursion that
+  exhausts the stack, on C and LLVM ([Decisions](#decisions)). The JVM throws
+  its `StackOverflowError` instead (#1141), and a runtime helper written in C
+  that recurses (an array's text) is not checked and stops by name.
 
 Other errors JavaScript throws are not catchable today. The program stops by
 name instead, whether or not a `catch` surrounds the site:
 
 | What happens | node | nts |
 |---|---|---|
-| unbounded recursion | `RangeError: Maximum call stack size exceeded` | `nts: refused: the call stack is exhausted: unbounded recursion, ...`; no handler on Windows |
+| a frame or a C runtime helper deeper than the stack check's margin | `RangeError: Maximum call stack size exceeded` | `nts: refused: the call stack is exhausted: unbounded recursion, ...`; no handler on Windows |
 | a `bigint` result past 128 bits | (node's bigints are unbounded) | `nts: refused at run time: a bigint past 128 bits, which this runtime does not hold` |
 | `BigInt(1.5)` | `RangeError` | `nts: refused: 1.5 is not an integer, so it has no bigint` |
 | an index past the end, where the type says the element exists | `undefined` | `nts: refused: index 5 is outside [0, 3)` ([types.md](types.md#when-a-types-claim-is-false-at-run-time)) |
@@ -77,10 +81,8 @@ These stops end the process with `abort` (status 134), as do the run-time
 refusals the compiler emits where it cannot carry a construct further
 (`nts: refused at run time: ...`). A failed checked assertion that no handler
 can receive is the exception: it prints `nts: refused: ...` and exits with
-status 1. Everything JavaScript throws is decided to be catchable, stack
-exhaustion as a `RangeError` ([Decisions](#decisions)); what checking for
-stack exhaustion costs is register
-[L14](../open-questions.md#1-language-and-compiler).
+status 1. Everything JavaScript throws is decided to be catchable
+([Decisions](#decisions)).
 
 ## Throws that escape a `try`
 
@@ -182,7 +184,65 @@ from them on demand ([Decisions](#decisions)).
 - Everything JavaScript throws is catchable: a raising flag in the calling
   convention of every indirect call, as Swift has, and stack exhaustion as a
   `RangeError` once the cost of its check is measured (L14, L15; 10-28,
-  [log](../records/notebooks/decisions-log.md#language-10-28)). Not built.
+  [log](../records/notebooks/decisions-log.md#language-10-28)). Stack
+  exhaustion is built; the raising flag of every indirect call is not.
+- **Stack exhaustion is a check before each call that can close a cycle**, on
+  the native backends (`hir/stack_checks.rs`). The cycles are the prepared
+  program's: each call enters a set of bodies -- a direct call its callee, a
+  closure call whose receiver can hold one closure that closure's body (the
+  resolution that later makes the call direct), any other call through a
+  closure or virtual slot every implementation the class tables hold for it, a
+  C function the closures C can call back through a bridge, a
+  runtime call handed an object every `toString` the runtime can print it with
+  -- and a call is checked when one of those is in the caller's strongly
+  connected component. So a call through a value whose closures never come
+  back, or a body on no cycle, is not checked, and a recursion through an
+  unnamed callback a builtin calls (`sort`, `map`, `Map#forEach`) is. One
+  check on every path covers a frame, whose stack pointer does not move. The
+  throw is node's at the callee's entry, before the callee runs, and it takes
+  the call's own raise route: the `nts_raising` test's handler, or the body's
+  raise, rejection or uncaught exit. Lowering makes every named synchronous
+  body on a cycle of its own call graph a raiser, `async` bodies' calls
+  included; a cycle through a value or a builtin already passes a body that
+  raises for its unresolved callee, and a body that raises nothing is called
+  from no `try`, so its throw is uncaught. A guard page and a signal handler
+  were the alternative: they cost nothing on a call, but a fault is not a
+  point a raise can start from, so it cannot be caught.
+  - **Before the call, not at entry:** a read of the stack pointer counts as a
+    use of the frame to LLVM's shrink-wrapping, so an entry check moved every
+    recursion's prologue onto its frameless base case.
+  - **One compare and one branch** against a `_Thread_local` limit, which an
+    executable addresses as directly as a global. A limit per thread, because
+    an addon runs on node's main thread and its workers' own stacks; set on
+    each thread's first check from that thread's stack. The cold half keeps
+    every register its caller holds (`preserve_most`), so the frame saves
+    nothing more for it, and where nothing can catch the throw the check is
+    one call that returns while there is room (`nts_stack_check_or_exit`): a
+    block that ends the process leaves shrink-wrapping no restore point, and
+    the prologue would move onto the base case again.
+  - **The margin:** the limit is a fixed headroom above the end of the
+    thread's stack, so a program keeps the whole stack it had before any
+    check; depth is not node's contract, and a cap near node's own depth made
+    test262's tail-call cases, 100,000 frames deep, throw. The headroom
+    belongs to what runs below the last check -- one callee frame, the
+    acyclic bodies that never check, the C helpers they call, and the throw
+    -- all bounded by the program's text. Deeper than that still meets the
+    guard page, which the fault handler names.
+  - **The check keeps every borrow:** it and the uncaught stop store nothing
+    and run no program code (`runtime::READS_THE_STACK`), so a field passed
+    to the next call (`sum(tree.left)`) is not retained across the check.
+  - **The thrown error leaves any call region whole:** it is built from
+    immortal strings and moved to the heap by `nts_region_detach` when a
+    region made it, so a recursive allocator keeps its region. The region
+    pass accepts that helper for that error alone.
+  - **A call in tail position may stay a tail call.** The C and LLVM
+    optimisers turn self tail recursion into a loop, which grows no stack:
+    the proper tail calls of strict mode, which test262's `tco` cases test,
+    where node grows its stack and throws. A tail call a `try` can see is
+    followed by its raise test, so it is not in tail position, and throws.
+  - Checks are not elided yet where recursion is provably bounded; each
+    benchmark row's cost is in its record
+    ([log](../records/notebooks/decisions-log.md#stack-exhaustion-is-checked-before-cycle-closing-calls-11-28)).
 - `Error.stack` is symbolized from the line tables on demand, and an uncaught
   error is reported in node's format, with its source line and stack; the
   cost is measured first (X-2; 10-28,

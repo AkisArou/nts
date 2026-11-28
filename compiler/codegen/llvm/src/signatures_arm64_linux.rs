@@ -2121,6 +2121,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_region_detach",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_region_end_call",
         returns: "void",
         params: &["ptr"],
@@ -2214,6 +2220,18 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         name: "nts_slot_or_grow_fn",
         returns: "i32",
         params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_stack_check_or_exit",
+        returns: "void",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_stack_exhausted",
+        returns: "i1",
+        params: &[],
         attributes: &[],
     },
     Signature {

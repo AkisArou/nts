@@ -1082,6 +1082,21 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
     rewrites
 }
 
+/// The one body each closure call [`devirtualize`] can resolve will enter,
+/// keyed by the calling function's index and the call's value: a receiver
+/// whose static type is a closure class, or one read from a field that holds
+/// only one. Asked before the calls are rewritten by a pass that needs to know
+/// which bodies a call can enter (`stack_checks`), so that it sees the same
+/// calls the rewrite makes direct, and not the whole slot.
+#[must_use]
+pub fn resolved_closure_calls(program: &Program) -> FxHashMap<(usize, usize), String> {
+    let layouts = LayoutIndex::build(program);
+    rewrites_for(program, &closures(program), &layouts)
+        .into_iter()
+        .map(|(at, index, name, ..)| ((at, index), name))
+        .collect()
+}
+
 pub fn devirtualize(program: &mut Program, known: &FieldClosures) -> usize {
     let layouts = LayoutIndex::build(program);
     let rewrites = rewrites_for(program, known, &layouts);

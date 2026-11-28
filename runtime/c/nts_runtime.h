@@ -1659,6 +1659,9 @@ NtsHeader *nts_region_begin(void);
 void nts_region_end_call(NtsHeader *box);
 void nts_region_keep(NtsHeader *box, NtsHeader *value);
 void nts_region_hold(const NtsHeader *box);
+/* The stack-overflow error a call region bumped, moved to the heap the throw
+ * reaches (`nts_region_detach`, beside `nts_stack_exhausted`). */
+NtsHeader *nts_region_detach(NtsHeader *object);
 void nts_release(NtsHeader *object);
 /* # A release specialized by type
  *
@@ -4424,6 +4427,19 @@ void nts_leave(void);
  * Chromium's process, and retuning that process's allocator from inside it
  * would be one library changing the behaviour of every other. */
 void nts_process_start(void);
+
+/* Whether the current thread's stack pointer is past its limit: one compare
+ * and one branch, inlined by LTO; the first check on a thread sets the limit
+ * from that thread's stack. The compiled caller owns the language throw. */
+bool nts_stack_exhausted(void);
+/* The check of a body whose stack overflow nothing in the program catches, in
+ * a product whose uncaught throw ends the process: returns while the stack has
+ * room, and past the limit prints what `nts_uncaught` prints for the
+ * RangeError, without one being made, and exits 1. One call that returns,
+ * not a check and a stop: a block that ends the process leaves LLVM's
+ * shrink-wrapping no restore point every exit of the frame passes, so the
+ * recursion's prologue moved onto its frameless base case. */
+void nts_stack_check_or_exit(void);
 
 /* The process's command line, as node gives one to a single executable
  * application (docs/targets/native.md, Products).

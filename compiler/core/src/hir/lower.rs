@@ -2513,6 +2513,7 @@ mod returns;
 mod scopes;
 mod signature_entries;
 mod snapshot_queries;
+mod stack_checks;
 mod statement_branches;
 mod static_builtins;
 mod string_builtins;

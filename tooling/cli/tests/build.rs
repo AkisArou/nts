@@ -2442,6 +2442,90 @@ export default defineConfig({
     assert_eq!(String::from_utf8_lossy(&loaded.stdout), "9");
 }
 
+/// An addon's unbounded recursion throws node a catchable `RangeError`, on the
+/// main thread and on a worker's, instead of killing node with SIGSEGV. The
+/// worker proves the stack limit is per thread and set from that thread's own
+/// stack: a limit read from the main thread's stack would throw on the
+/// worker's first check or never. `depth(8)` is the bounded control.
+#[test]
+fn an_addon_overflowing_the_stack_throws_a_range_error_on_every_thread() {
+    if !available() {
+        eprintln!("skipping: needs node, clang and nm");
+        return;
+    }
+    let headers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/node/src");
+    if !headers.join("node_api.h").exists() {
+        eprintln!("skipping: no node_api.h to build an addon against");
+        return;
+    }
+    let project = fixture(
+        "build-addon-stack",
+        r#"
+import { defineConfig, library } from "@nts/config";
+export default defineConfig({
+  products: { thing: library.node({ entry: "./src/main.ts", apiVersion: 8 }) },
+});
+"#,
+    );
+    std::fs::write(
+        project.join("src/main.ts"),
+        "export function depth(n: number): number {\n  return n < 1 ? n : depth(n - 1) + 1;\n}\n",
+    )
+    .expect("entry");
+    let output = Command::new(env!("CARGO_BIN_EXE_nts"))
+        .arg("build")
+        .arg(project.join("tsconfig.json"))
+        .env("NTS_NAPI_INCLUDE", &headers)
+        .output()
+        .expect("running nts build");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let artifact = project.join(".nts/build/thing/node-api-8-x86_64/thing.node");
+    let script = project.join("run.cjs");
+    std::fs::write(
+        &script,
+        r#"const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+const addon = require(isMainThread ? process.argv[2] : workerData);
+const attempt = (n) => {
+  try {
+    return String(addon.depth(n));
+  } catch (error) {
+    return `${error instanceof RangeError} ${error.name}: ${error.message}`;
+  }
+};
+const report = () => `${attempt(8)} | ${attempt(NaN)} | ${attempt(NaN)}`;
+if (isMainThread) {
+  console.log(`main ${report()}`);
+  const worker = new Worker(__filename, { workerData: process.argv[2] });
+  worker.on("message", (line) => console.log(line));
+  worker.on("error", (error) => console.log(`worker error ${error}`));
+} else {
+  parentPort.postMessage(`worker ${report()}`);
+}
+"#,
+    )
+    .expect("driver");
+    let ran = Command::new("node")
+        .arg(&script)
+        .arg(&artifact)
+        .output()
+        .expect("running node");
+    assert!(
+        ran.status.success(),
+        "node did not survive the addon's overflow:\n{}",
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    let thrown = "true RangeError: Maximum call stack size exceeded";
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        format!("main 8 | {thrown} | {thrown}\nworker 8 | {thrown} | {thrown}\n"),
+    );
+}
+
 /// An exported function's written parameter is checked where JavaScript
 /// calls it: the body reads `n: c_int` as a whole number in `int`'s range, so
 /// a number outside it is refused at the addon's edge with node's

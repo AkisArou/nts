@@ -3838,9 +3838,16 @@ impl<'p> Builder<'p> {
             return;
         }
         match regions::helper(name, self.program.entry_unwind) {
-            Some(Helper::Makes | Helper::MakesOrRetains { .. } | Helper::Copies { .. }) => {
+            // A detach answers its argument or a heap copy of it, which is
+            // the argument as far as what it holds is concerned.
+            Some(
+                Helper::Makes
+                | Helper::MakesOrRetains { .. }
+                | Helper::Copies { .. }
+                | Helper::Detaches { .. },
+            ) => {
                 self.allocation(context, id, Storage::CallResult, repeated);
-                if let Some(Helper::MakesOrRetains { from }) =
+                if let Some(Helper::MakesOrRetains { from } | Helper::Detaches { from }) =
                     regions::helper(name, self.program.entry_unwind)
                     && let Some(arg) = argument(from)
                 {

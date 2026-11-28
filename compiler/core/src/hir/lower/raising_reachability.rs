@@ -598,16 +598,22 @@ fn reach_argument_members(
 /// What each symbol's declarations write: whether one throws, and which
 /// symbols they call. One walk, because both are the same descent; the
 /// override edges of [`overriding_methods`] join the calls after it.
-fn what_each_symbol_writes(
-    snapshot: &SemanticSnapshot,
-    probe: &FuncBuilder,
-) -> (
+/// What each symbol's body raises and calls, and separately what each
+/// `async` body calls: an `async` body raises nothing synchronously, but its
+/// calls still grow the stack, so a cycle through one is a recursion
+/// ([`super::stack_checks`]).
+type Writes = (
     rustc_hash::FxHashSet<u32>,
     rustc_hash::FxHashMap<u32, Vec<Reached>>,
-) {
+    rustc_hash::FxHashMap<u32, Vec<Reached>>,
+);
+
+fn what_each_symbol_writes(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Writes {
     let nested = |kind: Option<u16>| names_a_body(kind);
     let mut throws: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
     let mut calls: rustc_hash::FxHashMap<u32, Vec<Reached>> = rustc_hash::FxHashMap::default();
+    let mut asynchronous: rustc_hash::FxHashMap<u32, Vec<Reached>> =
+        rustc_hash::FxHashMap::default();
     for (index, record) in snapshot.symbols.iter().enumerate() {
         let symbol = u32::try_from(index).unwrap_or(u32::MAX);
         // Every symbol is walked and only the callable ones get an entry. The
@@ -664,6 +670,22 @@ fn what_each_symbol_writes(
                 {
                     throws.insert(symbol);
                 }
+                // Its calls, for the stack: what it would throw is a rejection,
+                // so the throws it finds are dropped.
+                let mut rejected = rustc_hash::FxHashSet::default();
+                let mut reached = Vec::new();
+                walk_one_declaration(
+                    snapshot,
+                    probe,
+                    *declaration,
+                    symbol,
+                    declared_base_class(snapshot, probe, *declaration),
+                    &mut rejected,
+                    &mut reached,
+                );
+                if !reached.is_empty() {
+                    asynchronous.entry(symbol).or_default().extend(reached);
+                }
                 continue;
             }
             let base = declared_base_class(snapshot, probe, *declaration);
@@ -684,11 +706,17 @@ fn what_each_symbol_writes(
     for (overridden, by) in overriding_methods(snapshot, probe) {
         calls.entry(overridden).or_default().push(Reached::Body(by));
     }
-    (throws, calls)
+    (throws, calls, asynchronous)
 }
 
 pub(super) fn throwing_symbols(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Throwing {
-    let (throws, calls) = what_each_symbol_writes(snapshot, probe);
+    let (mut throws, calls, asynchronous) = what_each_symbol_writes(snapshot, probe);
+    throws.extend(super::stack_checks::raisers(
+        snapshot,
+        probe,
+        &calls,
+        &asynchronous,
+    ));
     // **Twice, over one walk.** `any` counts every unresolved callee; `bodily`
     // counts only those the body did not receive as a parameter. One walk and two
     // closures rather than two walks, so the two sets cannot disagree about what

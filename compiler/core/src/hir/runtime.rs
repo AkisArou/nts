@@ -31,6 +31,16 @@
 
 use super::HirType;
 
+pub(super) const STACK_EXHAUSTED: &str = "nts_stack_exhausted";
+/// The stack-overflow error, moved out of the active call region its throw
+/// outlives. Only `stack_checks` emits it; see [`super::regions`].
+pub(super) const REGION_DETACH: &str = "nts_region_detach";
+/// The check of a body whose overflow nothing catches, where the process
+/// ends: it returns while the stack has room, and otherwise prints node's
+/// uncaught `RangeError`, without an error made, and exits. Only
+/// `stack_checks` emits it.
+pub(super) const STACK_CHECK_OR_EXIT: &str = "nts_stack_check_or_exit";
+
 /// One helper: name, optional scalar ABI normalization, result, and raising.
 /// Pointer/erased-only additions need no normalization record; this preserves
 /// the existing ABI conversion view while the effect catalog covers all helpers.
@@ -1817,6 +1827,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_raising", None, None, Raising::NoRaise),
     ("nts_refused", None, None, Raising::Diverges),
     ("nts_region_begin", None, None, Raising::NoRaise),
+    (REGION_DETACH, None, None, Raising::NoRaise),
     ("nts_region_end_call", None, None, Raising::NoRaise),
     ("nts_region_hold", None, None, Raising::NoRaise),
     ("nts_region_keep", None, None, Raising::NoRaise),
@@ -1902,6 +1913,13 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_slot_or_grow", None, None, Raising::NoRaise),
     ("nts_slot_or_grow_fn", None, None, Raising::NoRaise),
+    (STACK_CHECK_OR_EXIT, None, None, Raising::NoRaise),
+    (
+        STACK_EXHAUSTED,
+        Some(&[]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
     (
         "nts_stderr_is_tty",
         Some(&[]),
@@ -3392,8 +3410,19 @@ pub fn stores_nothing(name: &str) -> bool {
         || READS_A_SHAPE.contains(&name)
         || READS_A_SETTLEMENT.contains(&name)
         || REGION_CALLS.contains(&name)
+        || READS_THE_STACK.contains(&name)
         || name == "nts_refused"
 }
+
+/// The native stack checks. Each reads the stack pointer and its thread's
+/// limit, which it measures on its first call; the one for an uncaught
+/// overflow prints and ends the process past it, as `nts_refused` does.
+/// Neither stores into the program, releases, or runs its code, so a borrow
+/// survives them: a recursion's `tree.left` passed to its next call stays a
+/// borrow across the check before that call. Both stay off [`READS_ONLY`]:
+/// they take no argument and answer by where they are called, which is the
+/// hazard `NTS_READS_ONLY`'s note names.
+pub const READS_THE_STACK: &[&str] = &[STACK_CHECK_OR_EXIT, STACK_EXHAUSTED];
 
 /// Consumes only its left string, and cannot modify a field or element slot
 /// or run program code. This is the same family `keeps` uses for argument 0.

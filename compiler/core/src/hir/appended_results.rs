@@ -454,7 +454,8 @@ fn read_as_an_accumulation(func: &Func, members: &BTreeSet<ValueId>) -> bool {
 /// A `throw` is not a way out: it lowers to an edge to its handler within the
 /// function, which this checks like any other, and a call that can throw is
 /// refused inside a `try`, so a variant's callee that throws ends the program
-/// before anything reads the builder.
+/// before anything reads the builder. An edge into a block that ends the
+/// program keeps nothing.
 fn one_storage(func: &Func, members: &BTreeSet<ValueId>) -> bool {
     let Ok(liveness) =
         super::liveness::analyze(func).map_err(super::liveness::Failure::for_optional)
@@ -470,8 +471,15 @@ fn one_storage(func: &Func, members: &BTreeSet<ValueId>) -> bool {
             .copied()
             .filter(|value| members.contains(value))
             .collect();
+        // A block that ends the program, as a stack overflow nothing catches
+        // does, is not somewhere a member has to be kept: nothing after it
+        // reads the builder (`own` reasons the same way).
         let kept = edges(&block.terminator).iter().all(|(target, args)| {
-            live.iter()
+            matches!(
+                func.blocks[target.0 as usize].terminator,
+                Terminator::Unreachable
+            ) || live
+                .iter()
                 .all(|member| liveness.live_in(*target).contains(member) || args.contains(member))
         });
         if !kept {

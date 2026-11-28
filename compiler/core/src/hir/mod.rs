@@ -110,6 +110,7 @@ pub mod signatures;
 pub mod simplify;
 pub mod specialize;
 pub mod split;
+mod stack_checks;
 /// Backend-neutral eligibility for linear, unpublished string storage.
 pub mod string_accumulators;
 pub mod substring;
@@ -8603,6 +8604,7 @@ fn prepare_lowered(
     // Re-keyed by the foreign key as lowering finishes: same rows, indexed for
     // the reader that comes next. See `Program::foreign`.
     lowered.program.foreign = foreign;
+    stack_checks::prepare(&mut lowered.program, options.backend);
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
     let mut program = lowered.program;

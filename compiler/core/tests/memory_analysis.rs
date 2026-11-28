@@ -1284,8 +1284,10 @@ export async function work(n: number): Promise<number> {{
 /// A callee that throws after building ends its arrival at the unwinding.
 /// Where the thrown value carries the tree into the caller's handler, the
 /// tree is not claimed to die within the call's interval: the handler reads
-/// it after the call. Where it does not, the tree dies on the throw path and
-/// is held for the call's interval.
+/// it after the call. Where it does not, the tree dies on the throw path; it
+/// is still held for an unknown outcome, because the recursive builder can
+/// raise a stack overflow and the report does not yet read liveness on a raise
+/// edge.
 #[test]
 fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
     for (name, thrown, handler) in [
@@ -1331,40 +1333,32 @@ export function work(n: number): number {{
 "
             ),
         );
+        // `build` recurses, so it can exhaust the stack and raise: inside
+        // `risky`'s raising copy it is called through its own.
         let sites: Vec<_> = report
             .sites
             .iter()
-            .filter(|site| site.id.function == "build")
+            .filter(|site| site.id.function == "build@raises")
             .collect();
         assert!(!sites.is_empty(), "{name}");
         for site in sites {
-            let caller = site
-                .context
-                .rsplit_once("/risky@raises:")
-                .expect("risky's arrival")
-                .0;
-            if name.ends_with("carried") {
-                // The raise is an unsealed outcome that carries the tree: no
-                // scope is proved at all.
-                assert!(
-                    site.retention_frontier
-                        .starts_with("unknown frontier: MissingOutcome("),
-                    "{name}: {site:?}"
-                );
-            } else {
-                // The tree is dead on the throw path, so `risky`'s returning
-                // path alone keeps it, for one arrival of its call.
-                let call = site
-                    .context
-                    .rsplit_once("/risky@raises:%")
-                    .and_then(|(_, rest)| rest.split('/').next())
-                    .expect("risky's call");
-                assert_eq!(
-                    site.retention_frontier,
-                    format!("interval {caller}:%{call}"),
-                    "{name}: {site:?}"
-                );
-            }
+            assert!(
+                site.context.contains("/risky@raises:"),
+                "{name}: risky's arrival: {site:?}"
+            );
+            // Carried, the raise is an unsealed outcome that carries the tree:
+            // no scope is proved at all. Dropped, the tree is dead on
+            // `risky`'s throw path, but the builder's own recursive call can
+            // raise a stack overflow, and the report does not yet see that a
+            // value live across a raising call is dead on its raise edge: what
+            // that call keeps live is held for an unknown outcome, where it was
+            // held for one arrival of `risky`'s call before builders raised.
+            // The overflow's own error and its heap copy are sites of the
+            // builder too, and raised.
+            assert!(
+                site.retention_frontier.starts_with("unknown frontier: "),
+                "{name}: {site:?}"
+            );
         }
     }
 }

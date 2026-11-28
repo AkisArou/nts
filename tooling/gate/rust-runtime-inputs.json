@@ -8244,6 +8244,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/stack_checks.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/statement_branches.rs",
       "declarations": {
         "imports": [],
@@ -8869,6 +8876,13 @@
     },
     {
       "source": "compiler/core/src/hir/split.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/stack_checks.rs",
       "declarations": {
         "imports": [],
         "assets": []

@@ -42,6 +42,55 @@ fn synchronous_uncaught_text_comes_from_the_value() {
     }
 }
 
+/// Every route of `a-stack-overflow-is-a-catchable-range-error` -- direct,
+/// mutual, through a value, in tail position, through a callback, a getter,
+/// `toString` reached by `${}` and `+`, a generator -- throws node's `RangeError`
+/// on both native backends, as do overflows inside the handlers that caught
+/// one and an `async` body's, which rejects. The bounded runs are the
+/// controls, and node printed exactly this text.
+#[test]
+fn stack_exhaustion_uses_language_throw_edges_on_both_native_backends() {
+    let cases = include_str!(
+        "../../../../tests/programs/a-stack-overflow-is-a-catchable-range-error/src/cases.ts"
+    );
+    let source = format!(
+        "{cases}\nconsole.log(bounded());\nconsole.log(overflows());\n\
+         console.log(overflowsInHandlers());\nasynchronous(8);\nasynchronous(NaN);"
+    );
+    let uncaught = include_str!(
+        "../../../../tests/outcomes/unbounded-recursion-in-a-whole-program-is-killed-by-a-signal/src/main.ts"
+    );
+    // Module evaluation is a job: leaving it runs the promise reactions.
+    let driver = "void module__init(void); void nts_enter(void); void nts_leave(void);\n\
+                  int main(void) { module__init(); nts_enter(); nts_leave(); return 0; }";
+    let (llvm, c) =
+        both_backends_ran("caught-stack-overflow", &source, driver, &["-O2"]).expect("native run");
+    let bounded = [8, 8, 8, 0, 8, 8, 9, 9, 8, 8, 8, 8, 8]
+        .map(|value| format!("returned {value}|finally|continued"))
+        .join("/");
+    let overflow = "RangeError: Maximum call stack size exceeded";
+    let caught = vec![format!("|finally|{overflow}|continued"); 13].join("\n");
+    let expected = format!(
+        "{bounded}\n{caught}\n{overflow} true\n{overflow} true\n\
+         async returned 8\nasync Maximum call stack size exceeded\n"
+    );
+    for (backend, run) in [("LLVM", llvm), ("C", c)] {
+        assert!(run.status.success(), "{backend}: {run:?}");
+        assert!(run.stderr.is_empty(), "{backend}: {run:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{backend}");
+    }
+    let (llvm, c) = both_backends_ran("uncaught-stack-overflow", uncaught, driver, &["-O2"])
+        .expect("native run");
+    for (backend, run) in [("LLVM", llvm), ("C", c)] {
+        assert_eq!(run.status.code(), Some(1), "{backend}: {run:?}");
+        assert_eq!(run.stdout, b"8\n", "{backend}");
+        assert_eq!(
+            run.stderr, b"nts: uncaught RangeError: Maximum call stack size exceeded\n",
+            "{backend}"
+        );
+    }
+}
+
 /// Lower a fixture, render it both ways, build both, run both, compare.
 fn both_backends(case: &str, source: &str, driver: &str) -> Option<(String, String)> {
     both_backends_with(case, source, driver, &[])

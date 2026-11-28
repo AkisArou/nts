@@ -2032,6 +2032,7 @@ const ERASES_CLASS: &[(&str, usize)] = &[
     ("nts_promise_fulfill_reference", 1),
     ("nts_promise_fulfill_tagged", 1),
     ("nts_promise_reject", 1),
+    ("nts_region_detach", 0),
     ("nts_region_end_call", 0),
     ("nts_region_hold", 0),
     ("nts_region_keep", 0),
@@ -2071,7 +2072,7 @@ fn erases_class(callee: &Callee, at: usize) -> bool {
 /// payload is the first one C objects to, which is a warning about how narrow
 /// the accident of a passing test can be.
 fn erases_result(callee: &Callee) -> bool {
-    matches!(callee, Callee::External(name) if matches!(name.as_str(), "nts_promise_reference" | "nts_environment_platform"))
+    matches!(callee, Callee::External(name) if matches!(name.as_str(), "nts_promise_reference" | "nts_environment_platform" | "nts_region_detach"))
 }
 
 fn callee_name(callee: &Callee) -> &str {
@@ -7144,7 +7145,11 @@ mod tests {
                 assert!(!super::erases_class(&callee, at));
             }
         }
-        for name in ["nts_promise_reference", "nts_environment_platform"] {
+        for name in [
+            "nts_promise_reference",
+            "nts_environment_platform",
+            "nts_region_detach",
+        ] {
             assert!(super::erases_result(&Callee::External(name.into())));
             for callee in [Callee::Direct(name.into()), native(name)] {
                 assert!(!super::erases_result(&callee));
