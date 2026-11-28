@@ -517,6 +517,26 @@ function censusTime(at:string,now:number):string {
   return `as of ${date.toISOString().slice(0,16).replace('T',' ')} UTC (${age} old)`;
 }
 
+/** The hourly display is bounded. The census retains every entry for rotation and inspection. */
+function holderLines(holders:DiskCensus['filesystems'][number]['holders'],censusFile:string,now:number,attemptLabel:string):string[]{
+  const ranked=holders.flatMap(holder=>holder.size?[{...holder,size:holder.size}]:[]);
+  ranked.sort((a,b)=>b.size.bytes-a.size.bytes||a.path.localeCompare(b.path));
+  const largest=ranked.slice(0,5),shown=new Set(largest.map(holder=>holder.path));
+  const lines=largest.map(({path,size,state})=>{
+    const status=state==='incomplete'?` (${attemptLabel})`:state==='deferred'?' (deferred to next census)':'';
+    return `  ${gib(size.bytes)} GiB ${path} (${censusTime(size.at,now)})${status}`;
+  });
+  const rest=holders.filter(holder=>!shown.has(holder.path));
+  if(rest.length){
+    const measured=rest.filter(holder=>holder.size!==null).length;
+    const deferred=rest.filter(holder=>holder.state==='deferred').length;
+    const incomplete=rest.filter(holder=>holder.state==='incomplete').length;
+    lines.push(`  ${rest.length} other holder(s) (${measured} measured, ${rest.length-measured} unmeasured, `+
+      `${deferred} deferred, ${incomplete} incomplete). See ${censusFile}`);
+  }
+  return lines;
+}
+
 /** The hourly count reads live free space and the daily census's published
  * observation. Holder sizes are historical and the device must still match. */
 function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string[], notices: string[]): void {
@@ -528,18 +548,14 @@ function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string
   catch (error) { notes.push(`disk census unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   const observed=census&&censusTime(census.at,now);
   const attemptLabel=census?.at.slice(0,10)===new Date(now).toISOString().slice(0,10)?'incomplete today':'incomplete in latest census';
-  if(census)for(const note of census.notes)notes.push(`${note} (${observed})`);
+  if(census?.notes.length)notes.push(`disk census has ${census.notes.length} observation note(s) (${observed}). See ${censusFile}`);
   for (const row of disk.filesystems()) {
     const measured=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount);
     notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
       `${gib(row.lowBytes)}/${gib(row.highBytes)} GiB low/high watermarks, 0 promised`);
     if(measured&&measured.complete!==true)notices.push(`  holder census incomplete (${observed})`);
-    for (const {path, size, state} of measured?.holders??[]) {
-      const sizeLine=size?`${gib(size.bytes)} GiB ${path} (${censusTime(size.at,now)})`:`unmeasured ${path}`;
-      const status=state==='incomplete'?` (${attemptLabel})`:state==='deferred'?' (deferred to next census)':'';
-      notices.push(`  ${sizeLine}${status}`);
-    }
-    if(!measured?.holders.length){
+    if(measured?.holders.length)notices.push(...holderLines(measured.holders,censusFile,now,attemptLabel));
+    else{
       if(measured?.complete===true)notices.push(`  no declared holders (${observed})`);
       else if(census&&!measured)notices.push(`  largest holders unmeasured (device absent from census ${observed})`);
       else notices.push('  largest holders unmeasured');

@@ -25,7 +25,7 @@ import { OWNER_MARK } from "../conformance/node-environment.ts";
 import {CgroupObservations,CgroupDeparted,HostObservationError,diskMount,hostObservations,type CgroupFiles} from '../gate/host-observations.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {measureDiskCensus,readDiskCensus} from './disk-census.ts';
+import {measureDiskCensus,readDiskCensus,type DiskCensus} from './disk-census.ts';
 import {DEBUG_PROFILE_REASON,DISK_TRASH} from '../gate/disk-reclamation.ts';
 import {workerPresenceFile,writeWorkerPresence} from '../landing/pool-presence.ts';
 import {completeBuild} from '../gate/build-completion.ts';
@@ -793,9 +793,10 @@ test('the daily census ranks outer holders by each device share and the hourly c
   const time='as of 2026-11-04 03:10 UTC (2d 8h old)';
   assert.ok(lines.slice(rootAt,dataAt).includes(`  5.00 GiB ${mixed} (${time})`));
   assert.ok(lines.slice(rootAt,dataAt).includes(`  holder census incomplete (${time})`));
-  assert.ok(lines.slice(rootAt,dataAt).includes(`  unmeasured ${failed} (incomplete in latest census)`));
+  assert.ok(lines.slice(rootAt,dataAt).includes(`  1 other holder(s) (0 measured, 1 unmeasured, 0 deferred, 1 incomplete). See ${file}`));
   assert.ok(lines.slice(dataAt).includes(`  7.00 GiB ${mixed} (${time})`));
-  assert.ok(result.notes.includes(`disk holder ${failed} unmeasured: fixture could not read allocated blocks (${time})`));
+  assert.ok(result.notes.includes(`disk census has 1 observation note(s) (${time}). See ${file}`));
+  assert.ok(readDiskCensus(file)?.notes.includes(`disk holder ${failed} unmeasured: fixture could not read allocated blocks`));
   writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.map(row=>({...row,holders:[]}))}));
   const empty=run().notices??[];
   assert.ok(empty.includes(`  no declared holders (${time})`));
@@ -856,7 +857,7 @@ test('three daily census turns carry deferred holders forward and retain a timed
   const day1=turn(0);
   assert.deepEqual(day1.attempted,[giant,first]);
   assert.deepEqual(day1.record.pending,[second]);
-  assert.ok(day1.notices.includes(`  unmeasured ${second} (deferred to next census)`));
+  assert.ok(day1.notices.includes(`  1 other holder(s) (0 measured, 1 unmeasured, 1 deferred, 0 incomplete). See ${file}`));
   const day2=turn(1);
   assert.deepEqual(day2.attempted,[second,giant]);
   assert.deepEqual(day2.record.pending,[first]);
@@ -868,6 +869,34 @@ test('three daily census turns carry deferred holders forward and retain a timed
   assert.deepEqual(day3.record.pending,[]);
   assert.ok(day3.record.filesystems[0]?.complete);
   assert.ok(day3.notices.includes(`  90.00 GiB ${giant} (as of 2026-11-06 03:10 UTC (0h 0m old))`));
+});
+
+test('the hourly report shows five measured holders per device and summarizes the complete record',t=>{
+  const cache=cacheFixture(t),file=fullCheckLayout(cache).diskCensus,GiB=2**30;
+  const at='2026-11-06T03:10:00.000Z',older='2026-11-05T03:10:00.000Z';
+  const disks=['/','/mnt/nts-data'].map((mount,i)=>({mount,device:`8:${i+1}`,freeBytes:64*GiB,floorBytes:40*GiB,lowBytes:52*GiB,highBytes:64*GiB}));
+  const census:DiskCensus={version:2,at,pending:[],notes:['detailed timeout','detailed permission error'],filesystems:disks.map(({mount,device})=>{
+    const path=(n:number)=>join(cache,device,`holder-${n}`);
+    return {mount,device,complete:false,holders:[
+      ...[1,3,7,2,5,4,6].map((n):DiskCensus['filesystems'][number]['holders'][number]=>({path:path(n),
+        size:{bytes:n*GiB,at:n===7?older:at},state:n===7?'incomplete':n===6||n===1?'deferred':'measured'})),
+      {path:path(8),size:null,state:'deferred'},{path:path(9),size:null,state:'deferred'},{path:path(10),size:null,state:'incomplete'},
+    ]};
+  })};
+  writeFileSync(file,JSON.stringify(census));
+  const result=count(input(t,{cache,disk:{filesystems:()=>disks,census:()=>readDiskCensus(file)}}),KEEP);
+  const notices=result.notices??[];
+  for(const {device} of disks){
+    const rows=notices.filter(line=>line.includes(join(cache,device)));
+    assert.deepEqual(rows.map(line=>/holder-(\d+)/.exec(line)?.[1]),['7','6','5','4','3']);
+    assert.match(rows[0]!,/as of 2026-11-05 03:10 UTC \(1d 8h old\).*\(incomplete today\)$/);
+    assert.match(rows[1]!,/\(deferred to next census\)$/);
+  }
+  const summary=`  5 other holder(s) (2 measured, 3 unmeasured, 3 deferred, 1 incomplete). See ${file}`;
+  assert.equal(notices.filter(line=>line===summary).length,2);
+  assert.deepEqual(result.notes.filter(line=>line.startsWith('disk census has')),[`disk census has 2 observation note(s) (as of 2026-11-06 03:10 UTC (8h 50m old)). See ${file}`]);
+  assert.ok(!result.notes.some(line=>line.includes('detailed')));
+  assert.deepEqual(readDiskCensus(file),census,'the bounded display keeps the full record for rotation');
 });
 
 test('service and pin targets report their obsolete profiles in red',t=>{
