@@ -56,9 +56,9 @@ export function publishPressure(error: unknown, env: NodeJS.ProcessEnv = process
   if (!(error instanceof PressureError || error instanceof CaseBudgetError) || env.NTS_CENSUS_POOL_WORKER === "1") return;
   publish(error instanceof PressureError ? "memory-pressure" : "case-budget",error.message,env);
 }
-export function readStepInstrument(path: string, step: string, attempt: string): InstrumentResult | undefined {
+export function readStepInstrument(path: string, step: string, attempt: string,read=(file:string)=>readFileSync(file,"utf8")): InstrumentResult | undefined {
   let result;
-  try { result = JSON.parse(readFileSync(path, "utf8")); }
+  try { result = JSON.parse(read(path)); }
   catch (error) { if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return; throw error; }
   const policy=instrumentPolicy(result.kind,result.completedFailures);
   if (result.version !== 1 || !policy || policy.verdict!==result.verdict
@@ -85,6 +85,39 @@ export function diskFullFromOutput(output:string,failed:{verdict:"FAIL";reason:s
   if(!diskFull(tail))return null;
   return {kind:"disk-full",verdict:"INSTRUMENT",reason:`disk full (ENOSPC) by its own output; ${failed.reason}`,evidence:"output",failed:{...failed}};
 }
+export function nodeHeapOomReason(text: string): string | null {
+  return /JavaScript heap out of memory|Fatal process out of memory|v8::(?:internal::)?(?:V8::)?FatalProcessOutOfMemory|FATAL ERROR: (?:Reached heap limit|Ineffective mark-compacts)/i.test(text)
+    ? "Node/V8 heap out of memory diagnostic" : null;
+}
+
+type StepInstrument=Pick<InstrumentResult,'kind'|'reason'|'completedFailures'>|{kind:"invalid-instrument";reason:string};
+type StepCompletion={verdict:"PASS"|"SKIPPED"|"FAIL"|"NOT RUN"|"INSTRUMENT";reason:string;
+  instrument?:StepInstrument|OutputDiskFull|{kind:"tooling-setup";verdict:"INSTRUMENT"}};
+
+/** Classify an ordinary step exit and its own instrument after scope checks. */
+export function completedStep(code:number|null,signal:NodeJS.Signals|null,text:string,instrument?:StepInstrument):StepCompletion{
+  const status=signal?`killed by ${signal}`:`exit ${code}`;
+  if(instrument){
+    const disposition=instrumentPolicy(instrument.kind,'completedFailures' in instrument?instrument.completedFailures:undefined);
+    return {verdict:disposition?.verdict??"INSTRUMENT",reason:instrument.reason,instrument};
+  }
+  if(signal||code!==null&&code>=128)return {verdict:"INSTRUMENT",reason:`${status}; top-level termination is not a completed verdict`,
+    instrument:{kind:"tooling-setup",verdict:"INSTRUMENT"}};
+  if(code===0)return {verdict:"PASS",reason:""};
+  if(code===77)return {verdict:"SKIPPED",reason:text.split("\n").map(line=>line.trim()).filter(Boolean).at(-1)||"exited 77 without a reason"};
+  const heap=nodeHeapOomReason(text);
+  const failed={verdict:"FAIL" as const,reason:heap?`${heap}; ${status}`:status};
+  // ENOSPC is infrastructure only on evidence: its own output's tail.
+  const full=diskFullFromOutput(text,failed);
+  return full?{verdict:"INSTRUMENT",reason:full.reason,instrument:full}:failed;
+}
+
+export function failedParentCapture(error:unknown):StepCompletion{
+  const kind=error instanceof CaseBudgetError?"case-budget":error instanceof ToolingInstrumentError?error.kind:"tooling-setup";
+  const reason=String(error);
+  return {verdict:instrumentPolicy(kind)!.verdict,reason,instrument:{kind,reason}};
+}
+
 // Monitors do not consume the exception: the command still fails. Intermediate
 // pool workers cannot publish, since their parent may recover by replaying.
 process.on("uncaughtExceptionMonitor", error => {

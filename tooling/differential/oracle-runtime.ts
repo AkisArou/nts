@@ -217,17 +217,21 @@ export const nodeProcessAlive=(owner:{pid:number;birth:string})=>{try{return nod
 /** Mutable resolver state belongs to one run, independently of its reusable image. */
 export type NodeResolutionRun={pid:number;birth:string;root:{path:string;dev:number;ino:number;uid:number}};
 const resolutionRootStat=lstatSync;
+const resolutionHost={
+  alive:nodeProcessAlive,uid:()=>process.getuid!(),
+  stat:(path:string):Pick<import('node:fs').Stats,'isDirectory'|'isSymbolicLink'|'mode'|'uid'|'dev'|'ino'>=>resolutionRootStat(path),
+};
 /** The same locator serves preparation and emission; a new temporary in a sealed
  * child does not transfer ownership of its parent's pinned resolver. */
-export function nodeResolutionDirectory(owner:NodeResolutionRun|undefined,nodeVersion=process.versions.node):string{
-  if(!owner||!Number.isSafeInteger(owner.pid)||owner.pid<=0||typeof owner.birth!=='string'||!nodeProcessAlive(owner))
+export function nodeResolutionDirectory(owner:NodeResolutionRun|undefined,nodeVersion=process.versions.node,host=resolutionHost):string{
+  if(!owner||!Number.isSafeInteger(owner.pid)||owner.pid<=0||typeof owner.birth!=='string'||!host.alive(owner))
     throw Error('oracle resolution run owner is missing or changed');
   const root=owner.root;
   try{
     if(!root||typeof root.path!=='string'||!isAbsolute(root.path)||resolve(root.path)!==root.path||
        ![root.dev,root.ino,root.uid].every(Number.isSafeInteger))throw Error('invalid root');
-    const actual=resolutionRootStat(root.path);
-    if(!actual.isDirectory()||actual.isSymbolicLink()||(actual.mode&0o077)!==0||actual.uid!==process.getuid!()||
+    const actual=host.stat(root.path);
+    if(!actual.isDirectory()||actual.isSymbolicLink()||(actual.mode&0o077)!==0||actual.uid!==host.uid()||
        actual.dev!==root.dev||actual.ino!==root.ino||actual.uid!==root.uid)throw Error('replaced root');
   }catch(error){throw Error('oracle resolution run root changed: '+String(root?.path),{cause:error});}
   if(!/^26\.\d+\.\d+$/.test(nodeVersion))throw Error('oracle resolution Node version is invalid');

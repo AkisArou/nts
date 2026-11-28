@@ -36,13 +36,21 @@ function writeClosed(file:string,entry:ClosedTemporary):void {
   writeFileSync(next,JSON.stringify(entry)+"\n");renameSync(next,file);
 }
 
+const temporaryStorage={
+  exists:existsSync,read:(path:string)=>readFileSync(path,'utf8'),
+  mkdir:(path:string,recursive:boolean)=>{mkdirSync(path,{recursive});},
+  stat:(path:string):Pick<import('node:fs').Stats,'isDirectory'|'isSymbolicLink'|'dev'|'ino'|'uid'>=>lstatSync(path),
+  realpath:(path:string)=>realpathSync(path),
+  uid:()=>process.getuid?.(),home:()=>userInfo().homedir,token:():string=>randomUUID(),
+};
+
 /** A retained failure is evidence from one lifetime, never a new run's scratch. */
-export function assertRunTemporaryOpen(run:string,home:string):void {
+export function assertRunTemporaryOpen(run:string,home:string,io=temporaryStorage):void {
   for(let path=join(resolve(run),'tmp');;path=dirname(path)){
     if(basename(path)==='tmp'){
       const file=join(registry(home),pathKey(path)+'.json');
-      if(existsSync(file)){
-        const entry=JSON.parse(readFileSync(file,'utf8')) as ClosedTemporary;
+      if(io.exists(file)){
+        const entry=JSON.parse(io.read(file)) as ClosedTemporary;
         if(!entry||entry.owned?.path!==path||!Number.isFinite(entry.closed))throw Error('invalid closed run temporary registration: '+file);
         throw Error('run temporary is registered closed: '+path+'; choose a new run directory');
       }
@@ -51,16 +59,16 @@ export function assertRunTemporaryOpen(run:string,home:string):void {
   }
 }
 
-export function captureRunTemporary(run:string,previous?:RunTemporary,home=userInfo().homedir):RunTemporary {
-  assertRunTemporaryOpen(run,home);
-  mkdirSync(run,{recursive:true});
+export function captureRunTemporary(run:string,previous?:RunTemporary,home=userInfo().homedir,io=temporaryStorage):RunTemporary {
+  assertRunTemporaryOpen(run,home,io);
+  io.mkdir(run,true);
   const path=join(resolve(run),"tmp");
-  const created=!existsSync(path);
-  if (created) mkdirSync(path);
-  const stat=lstatSync(path),parent=realpathSync(run);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid!==process.getuid?.()) throw new Error(`run temporary root is not an owned real directory: ${path}`);
-  const parentStat=lstatSync(parent);
-  const creation=created?{token:randomUUID(),parentDev:parentStat.dev,parentIno:parentStat.ino}:previous?.path===path?previous.creation:undefined;
+  const created=!io.exists(path);
+  if (created) io.mkdir(path,false);
+  const stat=io.stat(path),parent=io.realpath(run);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid!==io.uid()) throw new Error(`run temporary root is not an owned real directory: ${path}`);
+  const parentStat=io.stat(parent);
+  const creation=created?{token:io.token(),parentDev:parentStat.dev,parentIno:parentStat.ino}:previous?.path===path?previous.creation:undefined;
   const owned={path,parent,dev:stat.dev,ino:stat.ino,uid:stat.uid,...(creation?{creation}:{})};
   if (previous?.path===path && (previous.dev!==owned.dev || previous.ino!==owned.ino || previous.parent!==parent)) throw new Error(`run temporary directory was replaced: ${path}`);
   // The canonical handoff already carries the enclosing run's exact identity.
@@ -70,10 +78,10 @@ export function captureRunTemporary(run:string,previous?:RunTemporary,home=userI
   return {...owned,...(enclosing?{enclosing}:{})};
 }
 
-export function assertRunTemporary(owned:RunTemporary,home:string):void {
-  if (!owned || !isAbsolute(owned.path) || ![join(home,".cache"),join(userInfo().homedir,".cache")].some(root=>under(root,owned.path)) || owned.path!==join(dirname(owned.path),"tmp")) throw new Error("invalid registered run temporary path");
-  const stat=lstatSync(owned.path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid!==process.getuid?.() || stat.uid!==owned.uid || stat.dev!==owned.dev || stat.ino!==owned.ino || realpathSync(dirname(owned.path))!==owned.parent) throw new Error(`run temporary directory was replaced: ${owned.path}`);
+export function assertRunTemporary(owned:RunTemporary,home:string,io=temporaryStorage):void {
+  if (!owned || !isAbsolute(owned.path) || ![join(home,".cache"),join(io.home(),".cache")].some(root=>under(root,owned.path)) || owned.path!==join(dirname(owned.path),"tmp")) throw new Error("invalid registered run temporary path");
+  const stat=io.stat(owned.path);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid!==io.uid() || stat.uid!==owned.uid || stat.dev!==owned.dev || stat.ino!==owned.ino || io.realpath(dirname(owned.path))!==owned.parent) throw new Error(`run temporary directory was replaced: ${owned.path}`);
 }
 
 export type PruneOptions={maxBytes?:number;minimumFreeBytes?:number;write?:(line:string)=>void;freeBytes?:()=>number;host?:HostObservations};

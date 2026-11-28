@@ -1,5 +1,5 @@
 // Host capabilities and owned child temporaries, independent of preparation.
-import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync} from 'node:fs';
+import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,type Stats} from 'node:fs';
 import {userInfo} from 'node:os';
 import {dirname,join,relative,resolve,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -44,11 +44,28 @@ export const UNSET_AMBIENT = [
   "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
 ] as const;
 
-export function nodeCompileCacheRoot(env:NodeJS.ProcessEnv=process.env):string{
-  return cacheLocation('NODE_COMPILE_CACHE',env[FIXTURE_ENVIRONMENT]!==undefined?env:{},()=>join(userInfo().homedir,'.cache/nts/node-compile-cache/v1'));
+type HostStorage={
+  home:()=>string;
+  uid:()=>number|undefined;
+  exists:(path:string)=>boolean;
+  realpath:(path:string)=>string;
+  stat:(path:string)=>Pick<Stats,'isDirectory'|'isSymbolicLink'|'uid'>;
+  mkdir:(path:string)=>void;
+  mkdtemp:(prefix:string)=>string;
+  capture:typeof captureRunTemporary;
+  assert:typeof assertRunTemporary;
+};
+const liveStorage:HostStorage={
+  home:()=>userInfo().homedir,uid:()=>process.getuid?.(),
+  exists:existsSync,realpath:realpathSync,stat:path=>lstatSync(path),
+  mkdir:path=>{mkdirSync(path,{recursive:true});},mkdtemp:mkdtempSync,
+  capture:captureRunTemporary,assert:assertRunTemporary,
+};
+
+export function nodeCompileCacheRoot(env:NodeJS.ProcessEnv=process.env,home=liveStorage.home):string{
+  return cacheLocation('NODE_COMPILE_CACHE',env[FIXTURE_ENVIRONMENT]!==undefined?env:{},()=>join(home(),'.cache/nts/node-compile-cache/v1'));
 }
 
-/** Storage is owned by the caller's lifetime; shell cache overrides choose neither path. */
 export function assertCacheTemporaryHandoff(launcher:NodeJS.ProcessEnv,home:string,assertTemporary=assertRunTemporary):void{
   if(!launcher[ENVIRONMENT_CONTEXT])return;
   try{
@@ -59,22 +76,23 @@ export function assertCacheTemporaryHandoff(launcher:NodeJS.ProcessEnv,home:stri
   }catch(error){throw Error(`owned Node cache temporary: ${(error as Error).message}`);}
 }
 
-export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{temporary:string}):{TMPDIR:string;NODE_COMPILE_CACHE:string} {
+/** Storage is owned by the caller's lifetime; shell cache overrides choose neither path. */
+export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{temporary:string},storage=liveStorage):{TMPDIR:string;NODE_COMPILE_CACHE:string} {
   let result:{TMPDIR:string;NODE_COMPILE_CACHE:string};
   let home:string;
   try {
-    const cache=nodeCompileCacheRoot(launcher);
-    const temporary=options.temporary;home=hostEnvironment(launcher).HOME!;
+    const cache=nodeCompileCacheRoot(launcher,storage.home);
+    const temporary=options.temporary;home=hostEnvironment(launcher,storage.home).HOME!;
     const under=(root:string,path:string)=>{const part=relative(root,path);return part!==""&&part!==".."&&!part.startsWith("../")&&!isAbsolute(part);};
-    const roots=[join(userInfo().homedir,".cache"),join(home,".cache")];
+    const roots=[join(storage.home(),".cache"),join(home,".cache")];
     if(typeof temporary!=="string"||!isAbsolute(temporary)||roots.some(root=>resolve(root)===resolve(temporary))||!roots.some(root=>under(root,temporary)))throw new Error(`not an absolute home-cache path: ${String(temporary)}`);
-    const stat=lstatSync(temporary);
-    if(!stat.isDirectory()||stat.isSymbolicLink()||stat.uid!==process.getuid?.())throw new Error(`not an owned real directory: ${temporary}`);
-    const actual=realpathSync(temporary);
-    if(roots.some(root=>existsSync(root)&&realpathSync(root)===actual)||!roots.some(root=>existsSync(root)&&under(realpathSync(root),actual)))throw new Error(`directory escapes the home cache: ${temporary}`);
+    const stat=storage.stat(temporary);
+    if(!stat.isDirectory()||stat.isSymbolicLink()||stat.uid!==storage.uid())throw new Error(`not an owned real directory: ${temporary}`);
+    const actual=storage.realpath(temporary);
+    if(roots.some(root=>storage.exists(root)&&storage.realpath(root)===actual)||!roots.some(root=>storage.exists(root)&&under(storage.realpath(root),actual)))throw new Error(`directory escapes the home cache: ${temporary}`);
     result={TMPDIR:temporary,NODE_COMPILE_CACHE:cache};
   }catch(error){throw new Error(`owned Node cache temporary: ${(error as Error).message}`);}
-  assertCacheTemporaryHandoff(launcher,home);
+  assertCacheTemporaryHandoff(launcher,home,storage.assert);
   return result;
 }
 
@@ -87,25 +105,25 @@ export function ownedCacheEnvironment(launcher:NodeJS.ProcessEnv,options:{tempor
  * A temporary outside the context's is refused. Outside a canonical context
  * only TMPDIR changes.
  */
-export function ownTemporary(run:string,env:NodeJS.ProcessEnv=process.env):string {
+export function ownTemporary(run:string,env:NodeJS.ProcessEnv=process.env,storage=liveStorage):string {
   const raw=env[ENVIRONMENT_CONTEXT];
   if(!raw){
     const path=join(resolve(run),"tmp");
-    mkdirSync(path,{recursive:true});
+    storage.mkdir(path);
     env.TMPDIR=path;
     return path;
   }
   // The context's TMPDIR is its registered temporary before this one nests in it.
-  ownedCacheEnvironment(env,{temporary:env.TMPDIR!});
+  ownedCacheEnvironment(env,{temporary:env.TMPDIR!},storage);
   const context=JSON.parse(raw) as Context;
-  const temporary=captureRunTemporary(run,context.temporary,env.HOME!);
+  const temporary=storage.capture(run,context.temporary,env.HOME!);
   if(temporary.path!==context.temporary.path&&!temporary.enclosing)
     throw new Error(`a temporary of its own: ${temporary.path} is outside its run's registered temporary ${context.temporary.path}`);
-  const storage=ownedCacheEnvironment(env,{temporary:temporary.path});
-  const report={...context.report,ambient:{...context.report.ambient,TMPDIR:storage.TMPDIR}};
-  Object.assign(env,storage);
+  const paths=ownedCacheEnvironment(env,{temporary:temporary.path},storage);
+  const report={...context.report,ambient:{...context.report.ambient,TMPDIR:paths.TMPDIR}};
+  Object.assign(env,paths);
   env[ENVIRONMENT_CONTEXT]=JSON.stringify({...context,report,temporary} satisfies Context);
-  return storage.TMPDIR;
+  return paths.TMPDIR;
 }
 
 /**
@@ -117,19 +135,19 @@ export function ownTemporary(run:string,env:NodeJS.ProcessEnv=process.env):strin
  * child writes in `dir/tmp`. This is the one way a tool gives a child a
  * TMPDIR of its own.
  */
-export function childTemporary(env:NodeJS.ProcessEnv,outside:string,prefix:string):{env:NodeJS.ProcessEnv;dir:string} {
+export function childTemporary(env:NodeJS.ProcessEnv,outside:string,prefix:string,storage=liveStorage):{env:NodeJS.ProcessEnv;dir:string} {
   const base=env[ENVIRONMENT_CONTEXT]?env.TMPDIR:outside;
   if(!base)throw new Error("a canonical context names no TMPDIR to make a child's temporary in");
-  mkdirSync(base,{recursive:true});
-  const dir=mkdtempSync(join(base,prefix)),child={...env};
-  ownTemporary(dir,child);
+  storage.mkdir(base);
+  const dir=storage.mkdtemp(join(base,prefix)),child={...env};
+  ownTemporary(dir,child,storage);
   return {env:child,dir};
 }
 
-export function hostEnvironment(launcher: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function hostEnvironment(launcher: NodeJS.ProcessEnv, home=liveStorage.home): NodeJS.ProcessEnv {
   const host: NodeJS.ProcessEnv = {};
   for (const name of HOST_CAPABILITIES) if (launcher[name] !== undefined) host[name] = launcher[name];
-  host.HOME ||= userInfo().homedir;
+  host.HOME ||= home();
   // This is the complete content cache, not configuration authority. cargo.ts
   // refuses both configuration spellings before and after every invocation.
   if(launcher[FIXTURE_ENVIRONMENT]===undefined)host.CARGO_HOME ||= join(host.HOME, ".cargo");
@@ -143,12 +161,12 @@ export function oracleToolchainLocation():string {
 }
 
 /** A synthetic tooling tree may omit this capability; declaring it is binding. */
-export function declaredOracleToolchain(root=resolve(dirname(fileURLToPath(import.meta.url)),"../..")):string|undefined {
+export function declaredOracleToolchain(root=resolve(dirname(fileURLToPath(import.meta.url)),"../.."),io={exists:existsSync,read:(path:string)=>readFileSync(path,"utf8"),realpath:(path:string)=>realpathSync(path)}):string|undefined {
   const manifest=join(root,"package.json");
-  if(!existsSync(manifest))return undefined;
-  const pkg=JSON.parse(readFileSync(manifest,"utf8"));
+  if(!io.exists(manifest))return undefined;
+  const pkg=JSON.parse(io.read(manifest));
   if(![pkg.dependencies,pkg.devDependencies,pkg.optionalDependencies].some(dependencies=>dependencies?.typescript!==undefined))return undefined;
-  try{return dirname(realpathSync(join(root,"node_modules/typescript/package.json")));}
+  try{return dirname(io.realpath(join(root,"node_modules/typescript/package.json")));}
   catch(error){throw new Error(`declared oracle TypeScript capability is missing from ${root}: ${String(error)}`);}
 }
 

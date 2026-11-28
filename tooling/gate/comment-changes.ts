@@ -75,10 +75,11 @@ function withoutComments(text: string, ranges: Range[]): string {
   return output + text.slice(cursor);
 }
 
+let typescriptLexer:typeof import('typescript/ast')|undefined;
 function typescript(text: string): string | null {
   // A new/unprepared worktree may lack this tool. That is unknown, never a
   // reason to omit the ordinary gate, and must not break owed for other files.
-  const { createScanner, LanguageVariant, SyntaxKind } = createRequire(import.meta.url)("typescript/ast");
+  const { createScanner, LanguageVariant, SyntaxKind } = typescriptLexer??=createRequire(import.meta.url)("typescript/ast") as typeof import('typescript/ast');
   const scanner = createScanner(false, LanguageVariant.Standard, text);
   const ranges: Range[] = [];
   let end = 0;

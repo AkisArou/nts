@@ -332,10 +332,10 @@ export function pendingFixtures(root: string): string[] {
  * consumer holds it to that: an answer of pending for a recorded fixture would
  * skip a recorded case at landing.
  */
-export function pendingContradiction(root: string, fixture: string | undefined): string | null {
+export function pendingContradiction(root: string, fixture: string | undefined, exists=existsSync): string | null {
   if (fixture === undefined) return "reported pending, but it is no oracle fixture";
   const record = recordPath(fixture);
-  return existsSync(join(root, record)) ? `reported pending, but ${record} exists` : null;
+  return exists(join(root, record)) ? `reported pending, but ${record} exists` : null;
 }
 
 function atomic(root: string, path: string, value: unknown): void {

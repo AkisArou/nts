@@ -91,21 +91,22 @@ for backend in c jvm; do
   sort "$work/$backend.out" > "$work/$backend.answers"
 done
 
-c_lines=$(wc -l < "$work/c.answers" | tr -d ' ')
-j_lines=$(wc -l < "$work/jvm.answers" | tr -d ' ')
-printf 'C answered %s case(s) node called wrong, the JVM %s\n' "$c_lines" "$j_lines"
+comparison=0
+node "$root/tooling/differential/check-report/main.ts" compare "$work/c.answers" "$work/jvm.answers" || comparison=$?
 
 # **Zero on both sides is not a pass.** It means node agreed with everything, so
 # the two backends were never compared here and this run measured nothing --
 # which is the failure mode the rest of this lane has a record about.
-if [ "$c_lines" -eq 0 ] && [ "$j_lines" -eq 0 ]; then
+if [ "$comparison" -eq 2 ]; then
   echo "no case reached the uncovered space -- this run compared nothing" >&2
   exit 1
 fi
 
-if diff -u "$work/c.answers" "$work/jvm.answers" > "$work/diff" 2>&1; then
+if [ "$comparison" -eq 0 ]; then
   echo "the two backends answer identically where node does not"
 else
+  [ "$comparison" -eq 1 ] || exit "$comparison"
+  diff -u "$work/c.answers" "$work/jvm.answers" > "$work/diff" 2>&1 || [ "$?" -eq 1 ]
   # **Bounded, and it says so.** `head -20` alone would print twenty lines of a
   # two-hundred-line disagreement and give a reader no way to know which it was.
   # The failure mode is not a wrong number -- it is a *ranking* that is right

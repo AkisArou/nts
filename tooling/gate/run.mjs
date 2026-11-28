@@ -102,7 +102,7 @@ import {pinBinaries as leaseBinaries} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
-import {CaseBudgetError, ToolingInstrumentError, diskFullFromOutput, instrumentPolicy, readStepInstrument} from "./step-result.ts";
+import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
 import {wholeSteps} from "./narrowed-steps.ts";
@@ -136,7 +136,7 @@ import {STEPS, stepTableProblem} from "./step-table.mjs";
 import {programOracleConsumers} from "./program-oracle-consumers.ts";
 import {adoptPreparedRunTemporary,ownRunTemporary} from "./run-temporary-lifetime.ts";
 import {closeNodeResolutionSession} from "../differential/oracle-resolution.ts";
-import {gateEnvironment,sealOracleRun,oracleStepEnvironment,reportEnvironment,nodeHeapOomReason} from './canonical-environment.ts';
+import {gateEnvironment,sealOracleRun,oracleStepEnvironment,reportEnvironment} from './canonical-environment.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {typeScriptOracleDirectory} from '../census/typescript-oracle-capture.ts';
@@ -529,11 +529,6 @@ let lifecycle;
 let diagnosticsFailure;
 function finish(name, verdict, reason, extra = {}) {
   results.set(name, { verdict, reason, ...extra });
-}
-
-function lastLine(text) {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  return lines.length ? lines[lines.length - 1] : "";
 }
 
 function report(name) {
@@ -1788,19 +1783,8 @@ function start(step, slots, rider = false) {
       const reason = `memory: the kernel killed ${events?.oom_kill ?? 0} process(es) of the step with no cgroup limit reached: the machine ran out of memory; ${signal ? `killed by ${signal}` : `exit ${code}`}`;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "memory-pressure", verdict: "INSTRUMENT", reason } });
     } else {
-      const status = signal ? `killed by ${signal}` : `exit ${code}`;
-      const heap = nodeHeapOomReason(text);
-      const disposition=instrument&&instrumentPolicy(instrument.kind,instrument.completedFailures);
-      if(instrument)finish(step.name,disposition?.verdict??"INSTRUMENT",instrument.reason,{...extra,instrument});
-      else if(signal || code >= 128)finish(step.name,"INSTRUMENT",`${status}; top-level termination is not a completed verdict`,{...extra,instrument:{kind:"tooling-setup",verdict:"INSTRUMENT"}});
-      else if(code===0)finish(step.name,"PASS","",extra);
-      else if(code===77)finish(step.name,"SKIPPED",lastLine(text)||"exited 77 without a reason",extra);
-      else {
-        // ENOSPC is infrastructure only on evidence: its own output's tail.
-        const failed = { verdict: /** @type {const} */ ("FAIL"), reason: heap ? `${heap}; ${status}` : status }, full = diskFullFromOutput(text, failed);
-        if (full) finish(step.name, "INSTRUMENT", full.reason, { ...extra, instrument: full });
-        else finish(step.name, failed.verdict, failed.reason, extra);
-      }
+      const {verdict,reason,instrument:outcome}=completedStep(code,signal,text,instrument);
+      finish(step.name,verdict,reason,outcome?{...extra,instrument:outcome}:extra);
     }
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
@@ -2286,10 +2270,8 @@ if (stopping) {
   for (const name of plan) finish(name, "INSTRUMENT", setupFailure, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason: setupFailure } });
   done();
 } else if (dependencySealFailure) {
-  const kind = dependencySealFailure instanceof CaseBudgetError ? "case-budget"
-    : dependencySealFailure instanceof ToolingInstrumentError ? dependencySealFailure.kind : "tooling-setup";
-  const reason = String(dependencySealFailure), disposition = instrumentPolicy(kind);
-  for (const name of plan) finish(name,disposition.verdict,reason,{instrument:{kind,reason}});
+  const {verdict,reason,instrument}=failedParentCapture(dependencySealFailure);
+  for (const name of plan) finish(name,verdict,reason,{instrument});
   done();
 } else {
   schedule();

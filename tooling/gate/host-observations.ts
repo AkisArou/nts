@@ -430,14 +430,14 @@ function paging(file:string){
 
 /** No fixture method falls back to a live observation. Reloading its owned
  * file lets the fixture move one resource without replacing its capability. */
-export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservations {
+export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(path:string)=>readFileSync(path,'utf8')):HostObservations {
   const cgroups=new CgroupObservations();
   const file=env[HOST_OBSERVATIONS];
   if(file!==undefined){
     if(!file)throw new HostObservationError('host observation capability path is missing or invalid');
     const read=():HostObservationFixture=>{
       let value:HostObservationFixture;
-      try{value=JSON.parse(readFileSync(file,'utf8')) as HostObservationFixture;}catch(error){throw new HostObservationError(`cannot read host observation capability ${file}: ${String(error)}`);}
+      try{value=JSON.parse(readPacket(file)) as HostObservationFixture;}catch(error){throw new HostObservationError(`cannot read host observation capability ${file}: ${String(error)}`);}
       if(value?.version!==1)throw new HostObservationError('host observation fixture has no supported version');
       for(const [name,path] of [['memory.file',value.memory?.file],['paging.file',value.paging?.file]]) {
         if(typeof path!=='string'||!path)throw new HostObservationError(`host observation ${name} is missing or invalid`);

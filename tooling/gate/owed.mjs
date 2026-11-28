@@ -160,7 +160,11 @@ if (IS_COMMAND) {
  * answered, confidently, about the shared checkout's uncommitted files. The
  * `--commit` mode reads history and could not show it.
  */
-const TREE = execFileSync("git",gitArguments( ["rev-parse", "--show-toplevel"]), { encoding: "utf8" }).trim();
+const invocationDirectory = process.cwd();
+function selectorTree() {
+  return once("tree-root", () => execFileSync("git", gitArguments(["rev-parse", "--show-toplevel"]),
+    {cwd: invocationDirectory, encoding: "utf8"}).trim());
+}
 
 // Policy data and lexer/tool versions, as distinct from the derived project
 // and reader graph. The range selector fingerprints these plus every loaded
@@ -1444,11 +1448,11 @@ function changeBase(argv) {
   return commit ? `${commit}^` : at("--since") ?? "HEAD";
 }
 export function changedPaths(argv) {
-  const git = (...args) => execFileSync("git",gitArguments( args), { cwd: TREE, encoding: "utf8" });
+  const git = (...args) => execFileSync("git",gitArguments( args), { cwd: selectorTree(), encoding: "utf8" });
   const at = (flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null);
   const commit = at("--commit");
   const base=changeBase(argv);
-  if (commit) return contentChanges(TREE, parseNameStatus(git("diff", "--name-status", "-z", "-M", base, commit)), base, commit);
+  if (commit) return contentChanges(selectorTree(), parseNameStatus(git("diff", "--name-status", "-z", "-M", base, commit)), base, commit);
   // Two commits and nothing else: no working tree and no untracked files. What
   // a landing gates is a commit, and a tree's uncommitted or linked files (a
   // symlinked submodule, a node_modules link) are not part of it -- read from
@@ -1457,26 +1461,26 @@ export function changedPaths(argv) {
   if (range) {
     const [from, to] = range.split("..");
     if (!from || !to) throw new Error(`--range wants A..B, got ${range}`);
-    return contentChanges(TREE, parseNameStatus(git("diff", "--name-status", "-z", "-M", from, to)), from, to);
+    return contentChanges(selectorTree(), parseNameStatus(git("diff", "--name-status", "-z", "-M", from, to)), from, to);
   }
   const tracked = parseNameStatus(git("diff", "--name-status", "-z", "-M", base));
   const untracked = git("ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean).map((path) => ({ path, added: true, deleted: false }));
-  return [...contentChanges(TREE, tracked, base, null), ...untracked];
+  return [...contentChanges(selectorTree(), tracked, base, null), ...untracked];
 }
 
 // ---------------------------------------------------------------------------
-// The maps derived from the tree. Each is read once per process, from TREE.
+// The maps derived from the tree. Each is read once per process, from the invocation tree.
 // ---------------------------------------------------------------------------
 const memo = new Map();
 const once = (key, f) => (memo.has(key) ? memo.get(key) : (memo.set(key, f()), memo.get(key)));
-const rel = (abs) => relative(TREE, abs).split("\\").join("/");
+const rel = (abs) => relative(selectorTree(), abs).split("\\").join("/");
 /** @returns {string[]} */
-function trackedFiles() {return once("tracked-files", () => execFileSync("git",gitArguments( ["ls-files", "-z", "--cached"]), {cwd:TREE,encoding:"utf8",maxBuffer:64<<20}).split("\0").filter(Boolean));}
+function trackedFiles() {return once("tracked-files", () => execFileSync("git",gitArguments( ["ls-files", "-z", "--cached"]), {cwd:selectorTree(),encoding:"utf8",maxBuffer:64<<20}).split("\0").filter(Boolean));}
 
 /** Every step all.sh defines, in its order: what "the full gate" means. */
 export function allSteps() {
   return once("steps", () => {
-    const r = spawnSync("sh", [join(TREE, "tooling/gate/all.sh"), "--list"], { cwd: TREE, encoding: "utf8" });
+    const r = spawnSync("sh", [join(selectorTree(), "tooling/gate/all.sh"), "--list"], { cwd: selectorTree(), encoding: "utf8" });
     if (r.status !== 0) throw new Error(`all.sh --list exited ${r.status}`);
     return r.stdout.split("\n").filter(Boolean);
   });
@@ -1489,9 +1493,9 @@ export { STEP_SUCCESSORS };
 /** Production/build dependency reach; workspace tests cover dev dependencies. */
 function cargoCrates(execute) {
   try {
-    const meta = cargoMetadata(TREE,execute);
-    const runtimeTargets=cargoRustRuntimeTargets(meta,TREE);
-    const graph=cargoRuntimeLinkageFromMetadata(meta,TREE);
+    const meta = cargoMetadata(selectorTree(),execute);
+    const runtimeTargets=cargoRustRuntimeTargets(meta,selectorTree());
+    const graph=cargoRuntimeLinkageFromMetadata(meta,selectorTree());
     const out = new Map();
     for (const p of graph.packages) {
       const dir = p.directory;
@@ -1534,7 +1538,7 @@ export function crateOf(path) {
  */
 export function cargoDirOf(path) {
   for (let d = dirname(path); d !== "." && d !== "" && d !== "/"; d = dirname(d)) {
-    if (existsSync(join(TREE, d, "Cargo.toml"))) return d;
+    if (existsSync(join(selectorTree(), d, "Cargo.toml"))) return d;
   }
   return null;
 }
@@ -1593,12 +1597,12 @@ function rustReachOf(graph) {
   if (known) return known;
   const reach = (() => {
     const base = rustTargetGraph(), binaryRuns = new Map(base.binaryRuns);
-    const marked = spawnSync("git", gitArguments(["grep", "-lE", "CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/"]), { cwd: TREE, encoding: "utf8", maxBuffer: 1 << 26 });
+    const marked = spawnSync("git", gitArguments(["grep", "-lE", "CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/"]), { cwd: selectorTree(), encoding: "utf8", maxBuffer: 1 << 26 });
     if (marked.status !== 0 && marked.status !== 1) throw new SelectionInfrastructureError(`git grep for binary runs exited ${marked.status}: ${marked.stderr}`);
     for (const file of marked.stdout.split("\n").filter(Boolean)) {
       const sources = graph.rustModules.covering(file);
       if (!sources.size) continue;
-      const runs = binariesRun(readFileSync(join(TREE, file), "utf8"));
+      const runs = binariesRun(readFileSync(join(selectorTree(), file), "utf8"));
       for (const source of sources) if (runs.length) binaryRuns.set(source, [...new Set([...(binaryRuns.get(source) ?? []), ...runs])].sort());
     }
     return rustTargetReach({ ...base, binaryRuns });
@@ -1616,9 +1620,9 @@ export function rustTargetGraph() {
       targets: crate.runtimeTargets.filter((/** @type {{unitTests:boolean}} */ target) => target.unitTests)
         .map((/** @type {{name:string,kind:string[],source:string}} */ target) => ({ package: crate.name, kind: target.kind[0] ?? "", name: target.name, source: target.source })),
       dependencies: crate.linked.map((/** @type {string} */ dependency) => ({ directory: dependency, kind: "linked" })) }));
-    const metadata = cargoMetadata(TREE), workspace = new Set(metadata.workspace_members);
+    const metadata = cargoMetadata(selectorTree()), workspace = new Set(metadata.workspace_members);
     const members = metadata.packages.filter(row => workspace.has(row.id));
-    const layout = checkTestLayout(TREE, /** @type {import('./test-layout.ts').CargoPackage[]} */ (/** @type {unknown} */ (members)));
+    const layout = checkTestLayout(selectorTree(), /** @type {import('./test-layout.ts').CargoPackage[]} */ (/** @type {unknown} */ (members)));
     // A layout defect is the tests step's own red (tests.mjs checks the
     // layout first); here it only means no file can be attributed.
     const problem = layout.problems.length ? `the Rust test layout: ${layout.problems.join("; ")}` : undefined;
@@ -1628,10 +1632,10 @@ export function rustTargetGraph() {
       harnessFiles.set(file, [...new Set([...(harnessFiles.get(file) ?? []), harness.file])]);
     /** @type {Map<string,string[]>} */
     const includers = new Map(), binaryRuns = new Map();
-    const marked = spawnSync("git", gitArguments(["grep", "-lE", "#\\[path|CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/", "--", "*.rs"]), { cwd: TREE, encoding: "utf8", maxBuffer: 1 << 26 });
+    const marked = spawnSync("git", gitArguments(["grep", "-lE", "#\\[path|CARGO_BIN_EXE_|NTS_BIN|NTS_SUITE_BIN|target/(release|debug|nts-dev)/", "--", "*.rs"]), { cwd: selectorTree(), encoding: "utf8", maxBuffer: 1 << 26 });
     if (marked.status !== 0 && marked.status !== 1) throw new SelectionInfrastructureError(`git grep for Rust includes and binary runs exited ${marked.status}: ${marked.stderr}`);
     for (const file of marked.stdout.split("\n").filter(Boolean)) {
-      const source = readFileSync(join(TREE, file), "utf8");
+      const source = readFileSync(join(selectorTree(), file), "utf8");
       for (const included of pathAttributes(file, source)) includers.set(included, [...(includers.get(included) ?? []), file]);
       const runs = binariesRun(source);
       if (runs.length) binaryRuns.set(file, runs);
@@ -1680,7 +1684,7 @@ const CORPORA = [
 ];
 function kids(dir) {
   try {
-    return readdirSync(join(TREE, dir), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => `${dir}/${e.name}`);
+    return readdirSync(join(selectorTree(), dir), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => `${dir}/${e.name}`);
   } catch {
     return [];
   }
@@ -1715,7 +1719,7 @@ export function targetFiles() {
   return once("targetFiles", () => {
     const map = new Map();
     let name = null;
-    for (const line of readFileSync(join(TREE, "tooling/config/src/target.ts"), "utf8").split("\n")) {
+    for (const line of readFileSync(join(selectorTree(), "tooling/config/src/target.ts"), "utf8").split("\n")) {
       // The constructors are the members of `export const target = {`.
       const head = /^  (\w+): \(/.exec(line);
       if (head) map.set((name = head[1]), []);
@@ -1728,7 +1732,7 @@ export function targetFiles() {
 
 /** What the targets a program's nts.config.ts builds for bring into it (`targetFiles`). */
 function configTargetInputs(dir) {
-  const config = join(TREE, dir, "nts.config.ts");
+  const config = join(selectorTree(), dir, "nts.config.ts");
   if (!existsSync(config)) return [];
   const files = targetFiles();
   return [...readFileSync(config, "utf8").matchAll(/\btarget\.(\w+)\(/g)].flatMap(([, name]) => files.get(name) ?? []);
@@ -1736,7 +1740,7 @@ function configTargetInputs(dir) {
 
 /** The files and directories a tsconfig takes its program from, repo-relative. */
 export function tsconfigInputs(config, seen = new Set()) {
-  const abs = resolve(TREE, config);
+  const abs = resolve(selectorTree(), config);
   if (seen.has(abs) || !existsSync(abs)) return [];
   seen.add(abs);
   const at = dirname(abs);
@@ -1767,10 +1771,10 @@ export function interopInputs() {
     const map = new InputMap();
     const add = (input, project) => { map.add(input, project); };
     for (const dir of kids("tests/interop")) {
-      if (!existsSync(join(TREE, dir, "build.sh"))) continue;
+      if (!existsSync(join(selectorTree(), dir, "build.sh"))) continue;
       const project = dir.split("/")[2];
       add(dir, project);
-      const config = existsSync(join(TREE, dir, "tsconfig.json")) ? `${dir}/tsconfig.json` : null;
+      const config = existsSync(join(selectorTree(), dir, "tsconfig.json")) ? `${dir}/tsconfig.json` : null;
       for (const input of config ? tsconfigInputs(config) : []) if (input !== "" && input !== ".") add(input, project);
       for (const input of configTargetInputs(dir)) add(input, project);
     }
@@ -1784,7 +1788,7 @@ export function corpusInputs() {
     const add = (input, corpus) => { map.add(input, corpus); };
     for (const c of CORPORA) {
       for (const dir of c.dirs()) {
-        const config = existsSync(join(TREE, dir, "tsconfig.json")) ? `${dir}/tsconfig.json` : null;
+        const config = existsSync(join(selectorTree(), dir, "tsconfig.json")) ? `${dir}/tsconfig.json` : null;
         add(dir, c.name);
         for (const input of config ? tsconfigInputs(config) : tsconfigInputs("tsconfig.fixtures.json")) {
           // A config's `include` of its own directory, or of the whole tree for
@@ -1811,10 +1815,10 @@ function readsRustInputs(steps) {
 }
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
 function stepInputGraph(options) {
-  const trust=rustSelectorTrust(TREE,options);
+  const trust=rustSelectorTrust(selectorTree(),options);
   return once("stepInputs:"+JSON.stringify(trust), () => {
-    const toolingTests=discoverToolingTests(TREE);
-    const text = readFileSync(join(TREE, "tooling/gate/all.sh"), "utf8");
+    const toolingTests=discoverToolingTests(selectorTree());
+    const text = readFileSync(join(selectorTree(), "tooling/gate/all.sh"), "utf8");
     const bodies = new Map();
     // A function's body runs to the next definition or step line: some are
     // one-liners (`llvm() { ( ...; backend_examples ... ); }`), and the
@@ -1843,7 +1847,7 @@ function stepInputGraph(options) {
     // change to one owed the full gate.
     const expand = (p) => {
       if (!/[*?]/.test(p)) return [p];
-      const files = globSync(p, { cwd: TREE });
+      const files = globSync(p, { cwd: selectorTree() });
       return files.length > 0 ? files : [p.replace(/\/[^/]*[*?].*$/, "")];
     };
     const named = (body) => [
@@ -1863,10 +1867,10 @@ function stepInputGraph(options) {
         const tail = text[(match.index ?? 0) + token.length];
         // A prefix cut off before a brace/class glob is not an exact token.
         return path && !/[*?]/.test(path) && (!tail || /[\s"'`;),|&<>]/.test(tail))
-          && existsSync(join(TREE, path)) ? [path] : [];
+          && existsSync(join(selectorTree(), path)) ? [path] : [];
       });
     };
-    const imports = (file, body) => [...body.matchAll(/(?:from\s+|import\s*\(\s*|require\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => rel(resolve(TREE, dirname(file), m[1])));
+    const imports = (file, body) => [...body.matchAll(/(?:from\s+|import\s*\(\s*|require\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => rel(resolve(selectorTree(), dirname(file), m[1])));
     // `tooling` keyed by test entry rather than by step: what each collected
     // test file (and the selector self-test) reaches, so a change owes the
     // test files that reach it and not the whole suite.
@@ -1894,7 +1898,7 @@ function stepInputGraph(options) {
     const projectedDependencies=new Map();
     /** @type {Map<string,import('./module-closure.ts').UnavailableInput&{steps:Set<string>}>} */
     const unavailableInputs=new Map();
-    const modules = moduleGraph({sourceRoot:TREE,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
+    const modules = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
     /** The tooling test files each structural fact was read for, beside its
      * steps (`entries` is a membership row's own field).
      * @param {{steps:Set<string>,testFiles?:Set<string>,rustSources?:Set<string>}} fact @param {string|undefined} entry @param {string} step */
@@ -1942,7 +1946,7 @@ function stepInputGraph(options) {
           const causes=new Map(fact.causes.map(value=>[JSON.stringify(value),value]));
           for(const value of row.causes)causes.set(JSON.stringify(value),value);fact.causes=[...causes.values()];
         }
-        const dependency=readerObservationDependency(TREE,row);
+        const dependency=readerObservationDependency(selectorTree(),row);
         if(!row.observationOnly&&dependency?.bytes)bytes(dependency.path);
       }
     };
@@ -1985,7 +1989,7 @@ function stepInputGraph(options) {
         reach(input);
         let references=inferred.get(input);
         if(!references){
-        const abs = join(TREE, input);
+        const abs = join(selectorTree(), input);
         let st;
         try { st = statSync(abs); } catch { inferred.set(input,{named:[],other:[]});continue; }
         // The runner names every step's tools; reading it would make each step
@@ -2006,12 +2010,12 @@ function stepInputGraph(options) {
         } else {
           const body = readFileSync(abs, "utf8");
           const beside = [...code(body).matchAll(/["']([A-Za-z0-9_.-]+\.(?:tsv|json|known|txt|csv|ts|mjs|js|sh|py))["']/g)]
-            .map((m) => `${dirname(input)}/${m[1]}`).filter((f) => existsSync(join(TREE, f)));
+            .map((m) => `${dirname(input)}/${m[1]}`).filter((f) => existsSync(join(selectorTree(), f)));
           references={named:named(body),other:[...imports(input,body),...beside]};
           // Shell/Python remain source-format adapters. A named JS launch
           // continues through the same parsed graph without authorizing new
           // fallback placement from conservative shell text.
-          const launched=[...references.named,...references.other].filter(path=>/\.[cm]?[jt]sx?$/.test(path)&&existsSync(join(TREE,path))&&statSync(join(TREE,path)).isFile());
+          const launched=[...references.named,...references.other].filter(path=>/\.[cm]?[jt]sx?$/.test(path)&&existsSync(join(selectorTree(),path))&&statSync(join(selectorTree(),path)).isFile());
           /** @type {import('./module-closure.ts').ByteInputDeclaration[]} */
           const bytes=[];
           const launchedInputs=describe(launched,undefined,row=>bytes.push(row));
@@ -2040,7 +2044,7 @@ function stepInputGraph(options) {
       // Each collected tooling test is walked as its own entry, so its reach
       // is kept per file; the step's other entries (the runner all.sh names)
       // reach the step without any test file of their own.
-      const attributed = step === "tooling" ? [...toolingTests.files, ...(existsSync(join(TREE, TOOLING_SELF_TEST)) ? [TOOLING_SELF_TEST] : [])] : [];
+      const attributed = step === "tooling" ? [...toolingTests.files, ...(existsSync(join(selectorTree(), TOOLING_SELF_TEST)) ? [TOOLING_SELF_TEST] : [])] : [];
       const queue = step === "tooling" ? []
         : toolingTests.exclusions.filter(row=>row.step===step).map(row=>row.path);
       const entries = [...queue];
@@ -2063,7 +2067,7 @@ function stepInputGraph(options) {
       // members are not host tooling modules whose new URL expressions run.
       const moduleEntries=[];
       for(const input of new Set(entries)){
-        if(statSync(join(TREE,input)).isDirectory()){
+        if(statSync(join(selectorTree(),input)).isDirectory()){
           const files=trackedFiles().filter(path=>path.startsWith(input+"/"));
           directory({reader:"<entry>",directory:input,files,kind:"data"},step);
           membership.add(input);add(input,step);
@@ -2082,8 +2086,8 @@ function stepInputGraph(options) {
     // stored record is consulted, so a change no Rust test reads owes none.
     const catalogue=new Set(allSteps());
     if(catalogue.has('tests')){
-      const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(TREE,RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
-      const rust=moduleGraph({sourceRoot:TREE,declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
+      const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(selectorTree(),RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
+      const rust=moduleGraph({sourceRoot:selectorTree(),declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
       try{
         // One description per declaring source, so each reached path keeps
         // the sources whose test targets read it.
@@ -2104,7 +2108,7 @@ function stepInputGraph(options) {
     // runtime")) e.NTS_DEFINITIONS_FROM = ...`): definitions and compile-time
     // read what integrity --runtime kept, and addons what profile emitted. So
     // whatever the giving step runs, the taking step runs too.
-    const runner = readFileSync(join(TREE, "tooling/gate/run.mjs"), "utf8");
+    const runner = readFileSync(join(selectorTree(), "tooling/gate/run.mjs"), "utf8");
     for (const m of runner.matchAll(/step\.name === "([a-z0-9-]+)" && plan\.includes\("([a-z0-9-]+)"\)\)\s*e\.NTS_[A-Z_]+\s*=/g)) {
       const [, taker, giver] = m;
       if(!taker||!giver)throw new Error("gate input handover has no step name");
@@ -2112,7 +2116,7 @@ function stepInputGraph(options) {
       for(const facts of [directories,optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs])for(const row of facts.values())if(row.steps.has(giver))row.steps.add(taker);
     }
     return { reach: map, byteReaders, toolingReach, toolingHarness, rustReach, rustModules, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
-      observationIndex:observations.size?readerObservationIndex(TREE,observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
+      observationIndex:observations.size?readerObservationIndex(selectorTree(),observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
       projectedIndex:projectedDependencies.size?readerDependencyIndex(projectedDependencies.values(),row=>row.dependency,trackedFiles(),modules.membershipIndex()):undefined,
       membershipIndex:memberships.size?modules.membershipIndex():undefined,tracked:new Set(trackedFiles()) };
     });} finally {modules.close();}
@@ -2230,7 +2234,7 @@ export function embedded() {
     const map = new InputMap();
     let text = "";
     try {
-      text = execFileSync("git",gitArguments( ["grep", "-nE", "include(_str|_bytes)?!|CARGO_MANIFEST_DIR\"\\),", "--", "*.rs"]), { cwd: TREE, encoding: "utf8", maxBuffer: 1 << 26 });
+      text = execFileSync("git",gitArguments( ["grep", "-nE", "include(_str|_bytes)?!|CARGO_MANIFEST_DIR\"\\),", "--", "*.rs"]), { cwd: selectorTree(), encoding: "utf8", maxBuffer: 1 << 26 });
     } catch {
       return map;
     }
@@ -2243,8 +2247,8 @@ export function embedded() {
       const crate = crateOf(file) ?? cargoDirOf(file);
       if (!crate) continue;
       const targets = [
-        ...[...src.matchAll(/include(?:_str|_bytes)?!\(\s*"([^"]+)"/g)].map((x) => resolve(TREE, dirname(file), x[1])),
-        ...[...src.matchAll(/env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"/g)].map((x) => resolve(TREE, crate, x[1].replace(/^\//, ""))),
+        ...[...src.matchAll(/include(?:_str|_bytes)?!\(\s*"([^"]+)"/g)].map((x) => resolve(selectorTree(), dirname(file), x[1])),
+        ...[...src.matchAll(/env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"/g)].map((x) => resolve(selectorTree(), crate, x[1].replace(/^\//, ""))),
       ];
       for (const t of targets) {
         const dir = dirname(rel(t));
@@ -2275,12 +2279,12 @@ export function embedded() {
  * A path owes the full gate when a rule says so, when none of these gave it a
  * step, or when it is an instrument the step map cannot place.
  */
-function rulesFor(/** @type {string} */ path,/** @type {boolean} */ added) {
+export function rulesFor(/** @type {string} */ path,/** @type {boolean} */ added) {
   const cache=once("matched-rules",()=>[new Map(),new Map()]),matches=cache[added?1:0];
   if(!matches.has(path)){
     const rules=RULES.filter(rule=>(/** @type {(path:string,added:boolean)=>boolean} */(rule.when))(path,added));
     if(isToolingTest(path)){
-      const exclusions=once("tooling-test-exclusions",()=>readToolingTestExclusions(TREE,allSteps()));
+      const exclusions=once("tooling-test-exclusions",()=>readToolingTestExclusions(selectorTree(),allSteps()));
       const step=toolingTestStep(path,exclusions);
       if(step===undefined)throw new Error("tooling test has no execution step: "+path);
       rules.push({name:"a tooling test entry",steps:[step],settled:true,wide:step!=="tooling",arms:[]});
@@ -2290,11 +2294,36 @@ function rulesFor(/** @type {string} */ path,/** @type {boolean} */ added) {
   return matches.get(path);
 }
 
-/** @param {StepSelectorOptions} [options] */
-export function owed(changes,options) {
-  const trust=rustSelectorTrust(TREE,options);
+/**
+ * Resolve the live inputs at the same boundary as selection. A caller with
+ * already observed graph facts can supply them to the same policy.
+ * @param {StepSelectorOptions} [options]
+ */
+export function selectorObservations(options) {
+  const trust=rustSelectorTrust(selectorTree(),options);
+  const graph=stepInputGraph(trust);
+  return {
+    graph,
+    rustReach:()=>rustReachOf(graph),
+    declared: (/** @type {string} */ path) => declaredInput(path,trust),
+    rules:rulesFor, rustInput, crates, crateOf, embedded, dependents, testDependents, interopInputs, corpusInputs,
+    toolingTestStep: (/** @type {string} */ path) => toolingTestStep(path,once("tooling-test-exclusions",()=>readToolingTestExclusions(selectorTree(),allSteps()))),
+    removedProjects: (/** @type {Iterable<StepProjectMatch>} */ matches,/** @type {readonly import('./reader-metadata.ts').MetadataChange[]} */ changes) => {
+      const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source) =>
+        removedProjectMatches(source.tree,matches,changes,source.revision);
+      const base=options?.projectBase??trust.committedSource;
+      return base?compare(base):withCommittedSelectorSource(selectorTree(),compare);
+    },
+  };
+}
+
+/** @typedef {ReturnType<typeof selectorObservations>} LiveSelectorObservations */
+/** @typedef {Omit<LiveSelectorObservations,'graph'>&{graph:Pick<LiveSelectorObservations['graph'],'projectMatches'|'unavailableInputs'|'observationIndex'|'projectedIndex'|'membershipIndex'|'memberships'>&{reach:Map<string,Set<string>>,byteReaders:Map<string,Set<string>>,toolingReach:Pick<InputMap,'covering'>,toolingHarness:Pick<InputMap,'covering'>,rustReach:Pick<InputMap,'covering'>}}} SelectorObservations */
+
+/** @param {StepSelectorOptions} [options] @param {SelectorObservations} [observations] */
+export function owed(changes,options,observations=selectorObservations(options)) {
   const out = [];
-  const metadataGraph=stepInputGraph(trust);
+  const metadataGraph=observations.graph;
   /** The tooling test files a path's change owes: those whose entry reaches
    * it, and the path itself when it is a collected test. A path the step's
    * own runner reaches, or that no entry reaches, owes the whole suite
@@ -2304,13 +2333,13 @@ export function owed(changes,options) {
     // What the step's own runner runs on changes how every file runs.
     if (metadataGraph.toolingHarness.covering(path).size) return "all";
     const files = new Set(metadataGraph.toolingReach.covering(path));
-    if (isToolingTest(path) && toolingTestStep(path, once("tooling-test-exclusions",()=>readToolingTestExclusions(TREE,allSteps()))) === "tooling") files.add(path);
+    if (isToolingTest(path) && observations.toolingTestStep(path) === "tooling") files.add(path);
     return files.size ? [...files].sort() : "all";
   };
   /** The test targets the Rust sources in `sources` run in, or every target
    * when one of them has no known owner. @param {Iterable<string>} sources */
   const sourceTargets = (sources) => {
-    const reach = rustReachOf(metadataGraph), out = new Set();
+    const reach = observations.rustReach(), out = new Set();
     for (const source of sources) {
       const targets = reach.ofSource(source);
       if (!targets) return "all";
@@ -2324,13 +2353,13 @@ export function owed(changes,options) {
    * owes every target, under a rule that names it (`ALL_RUST_TARGETS`).
    * @param {string} path @returns {string[]|"all"} */
   const rustOf = (path) => {
-    const reach = rustReachOf(metadataGraph), out = new Set();
+    const reach = observations.rustReach(), out = new Set();
     if (WORKSPACE_CARGO_INPUT.test(path) || reach.problem) return "all";
     const merge = (/** @type {Set<string>|"all"|null} */ targets) => { if (!targets || targets === "all") return false; for (const target of targets) out.add(target); return true; };
     if (path.endsWith(".rs") && !merge(reach.ofSource(path))) return "all";
-    const own = crateOf(path);
+    const own = observations.crateOf(path);
     if (own && path === `${own}/Cargo.toml`) merge(reach.ofPackage(own));
-    for (const crate of covering(embedded(), path)) merge(reach.ofPackage(crate));
+    for (const crate of covering(observations.embedded(), path)) merge(reach.ofPackage(crate));
     if (!merge(sourceTargets(metadataGraph.rustReach.covering(path)))) return "all";
     return out.size ? [...out].sort() : "all";
   };
@@ -2381,19 +2410,15 @@ export function owed(changes,options) {
   /** A structural fact's test entries, or the whole suite when no test read it. */
   const entriesOf = (/** @type {{steps:Set<string>,testFiles?:Set<string>}} */ row) => row.testFiles?.size ? [...row.testFiles].sort() : "all";
   const full = [];
-  const all = crates();
+  const all = observations.crates();
 
   // Structural reads precede prose and record precision: a new Markdown child
   // can change an enumeration even though editing its prose cannot.
   if(metadataGraph.projectMatches.size&&changes.some((/** @type {import('./reader-metadata.ts').MetadataChange} */ change)=>change.deleted)){
     /** @type {Iterable<StepProjectMatch>} */
     const matches=metadataGraph.projectMatches.values();
-    const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source)=>{
-      for(const [row,paths]of removedProjectMatches(source.tree,matches,changes,source.revision))
-        for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
-    };
-    const base=options?.projectBase??trust.committedSource;
-    if(base)compare(base);else withCommittedSelectorSource(TREE,compare);
+    for(const [row,paths]of observations.removedProjects(matches,changes))
+      for(const path of paths)add('project matches read by '+row.reader,path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
   }
   if(changes.length)for(const row of metadataGraph.unavailableInputs.values())
     add('installation inputs unknown: '+row.reason+' (read by '+row.reader+')',changes[0].path,[...row.steps],{precise:false,wide:true},null,entriesOf(row),rustOfRow(row));
@@ -2410,21 +2435,21 @@ export function owed(changes,options) {
   for (const change of changes) {
     const { path, added = false } = change;
     if (path.startsWith("results/") && all) {
-      const readers = new Set([...covering(stepInputs(trust), path)]);
-      for (const name of covering(corpusInputs(), path)) for (const step of CORPORA.find(c => c.name === name).steps) readers.add(step);
-      for (const rule of rulesFor(path, added)) for (const step of rule.steps) readers.add(step);
-      const fullReader = rulesFor(path, added).some(rule => rule.full);
+      const readers = new Set([...covering(metadataGraph.reach, path)]);
+      for (const name of covering(observations.corpusInputs(), path)) for (const step of CORPORA.find(c => c.name === name).steps) readers.add(step);
+      for (const rule of observations.rules(path, added)) for (const step of rule.steps) readers.add(step);
+      const fullReader = observations.rules(path, added).some(rule => rule.full);
       // A future compiled include or corpus input keeps its full ordinary
       // reach. Only an output with no execution reader owes just the tree checks.
-      if (!fullReader && !crateOf(path) && !covering(embedded(), path).size && [...readers].every(step => TREE_CHECKS.includes(step))) {
+      if (!fullReader && !observations.crateOf(path) && !covering(observations.embedded(), path).size && [...readers].every(step => TREE_CHECKS.includes(step))) {
         add(benchmarkRecord(path) ? "benchmark run records" : "tool-written results", path, [...readers], {precise:true});
         continue;
       }
     }
     let precise = preciseChange(change);
-    const ownCrate = crateOf(path);
+    const ownCrate = observations.crateOf(path);
     // include_str!/build inputs observe prose bytes too, not just tokens.
-    if (precise === "comments" && (covering(embedded(), path).size || (path.endsWith(".rs") && !ownCrate))) precise = null;
+    if (precise === "comments" && (covering(observations.embedded(), path).size || (path.endsWith(".rs") && !ownCrate))) precise = null;
     if (precise) {
       const records = ["test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"];
       // A changed/removed feature also owes the full metadata selection: it
@@ -2432,7 +2457,7 @@ export function owed(changes,options) {
       const steps = precise === "classification meaning" ? ["audit", "test262", ...records] : [...TREE_CHECKS];
       // Declared byte reads survive token/prose precision. An ordinary module
       // import alone does not turn every comment into an execution change.
-      steps.push(...covering(stepInputGraph(trust).byteReaders,path));
+      steps.push(...covering(metadataGraph.byteReaders,path));
       const row = add(precise, path, steps, { precise: true });
       if (precise === "comments" && path.endsWith(".rs") && all?.get(ownCrate)?.doctests) {
         const name = all?.get(ownCrate)?.name;
@@ -2448,7 +2473,7 @@ export function owed(changes,options) {
     let settled = false;
     let unplaced = null; // why the path owes the full gate, when it does
     let unrun = false; // an instrument no step's scripts were found to run
-    const matchedRules=rulesFor(path,added);
+    const matchedRules=observations.rules(path,added);
     for (const rule of matchedRules) {
       // A hand-written rule owes every Rust test target unless it says its
       // targets are its path's reach: when unsure, owe more.
@@ -2456,7 +2481,7 @@ export function owed(changes,options) {
       gave += rule.steps.length;
       if (rule.full) gave += 1;
       if (rule.settled) settled = true;
-      if (rule.placedBy === "stepInputs" && !declaredInput(path,trust)) unrun = true;
+      if (rule.placedBy === "stepInputs" && !observations.declared(path)) unrun = true;
     }
     // A settled rule is the claim that no gate step reaches the path, which is
     // the question an unplaced instrument leaves open.
@@ -2464,7 +2489,7 @@ export function owed(changes,options) {
     // What Cargo compiles or configures owes clippy, rustfmt and the Rust
     // tests. It places nothing: a Rust input no rule reads still owes the
     // full gate below.
-    if (rustInput(path)) add(RUST_INPUT, path, RUST_STEPS, { wide: false });
+    if (observations.rustInput(path)) add(RUST_INPUT, path, RUST_STEPS, { wide: false });
     // The test timing lint reads every test file and shared fixture module as
     // data, by its own predicate: exactly those owe its test. Like the Rust
     // input, this reader places nothing.
@@ -2472,16 +2497,16 @@ export function owed(changes,options) {
 
     // The crate graph.
     const roots = new Set();
-    const own = crateOf(path);
+    const own = observations.crateOf(path);
     if (own) roots.add(own);
-    for (const c of covering(embedded(), path)) roots.add(c);
+    for (const c of covering(observations.embedded(), path)) roots.add(c);
     // The tests and doc tests of every crate that links the root by any Cargo
     // kind, a dev-dependency included; the rules of the crates whose
     // production code depends on it.
     const compiledTargets = roots.size ? rustOf(path) : undefined;
     for (const root of roots) {
-      const production = new Set(dependents(root));
-      for (const dir of testDependents(root)) {
+      const production = new Set(observations.dependents(root));
+      for (const dir of observations.testDependents(root)) {
         const via = dir === root ? path : `${path} (through ${all.get(dir).name})`;
         // Compilation is independent of a harness's runtime byte readers.
         // Embedded source bytes and production dependencies retain the same
@@ -2491,13 +2516,13 @@ export function owed(changes,options) {
         if(crate.doctests)compiledRow.doctests=[...new Set([...(compiledRow.doctests??[]),crate.name])];
         gave+=compiled.length;
         if (!production.has(dir)) continue;
-        const rules = rulesFor(`${dir}/src/lib.rs`, false).filter((r) => r.steps.length || r.full);
+        const rules = observations.rules(`${dir}/src/lib.rs`, false).filter((r) => r.steps.length || r.full);
         if (rules.length === 0) {
           full.push(`${path} (${all.get(dir).name} has no rule in owed.mjs)`);
           continue;
         }
         for (const rule of rules) {
-          add(dir === root && rulesFor(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path), rule.rustTargets === "reach" ? compiledTargets : "all");
+          add(dir === root && observations.rules(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path), rule.rustTargets === "reach" ? compiledTargets : "all");
           gave += rule.steps.length + (rule.full ? 1 : 0);
         }
       }
@@ -2506,10 +2531,10 @@ export function owed(changes,options) {
     // The corpora, by membership and by their tsconfigs.
     // The interop projects whose build reads this path, when any does: what
     // it owes of `interop` (a change in one project builds that project).
-    const readers = [...covering(interopInputs(), path)];
+    const readers = [...covering(observations.interopInputs(), path)];
     const projects = readers.length > 0 ? readers : null;
     const corpora = new Set(CORPORA.filter((c) => c.member.test(path)).map((c) => c.name));
-    for (const c of covering(corpusInputs(), path)) corpora.add(c);
+    for (const c of covering(observations.corpusInputs(), path)) corpora.add(c);
     for (const name of corpora) {
       const c = CORPORA.find((x) => x.name === name);
       add(`an input to ${name}`, path, c.steps, { wide: c.wide }, projects);
@@ -2517,10 +2542,10 @@ export function owed(changes,options) {
     }
 
     // What the steps run.
-    const declaredReaders = rulesFor(path, added).map(rule => rule.stepReaders?.(path)).filter(readers => readers !== undefined);
+    const declaredReaders = observations.rules(path, added).map(rule => rule.stepReaders?.(path)).filter(readers => readers !== undefined);
     const steps = declaredReaders.length
-      ? [...new Set([...declaredReaders.flat(),...covering(stepInputGraph(trust).byteReaders,path)])]
-      : [...covering(stepInputs(trust), path)];
+      ? [...new Set([...declaredReaders.flat(),...covering(metadataGraph.byteReaders,path)])]
+      : [...covering(metadataGraph.reach, path)];
     if (steps.length) {
       // A step's own scripts owe that step, wide or not; the corpora it reads
       // are owed by their own rules, and a fixture's wide steps run in the
@@ -2529,7 +2554,7 @@ export function owed(changes,options) {
     }
 
     if (unplaced) full.push(`${path} (${unplaced})`);
-    else if (gave === 0 && !settled && !declaredInput(path,trust)) full.push(path);
+    else if (gave === 0 && !settled && !observations.declared(path)) full.push(path);
   }
 
   if (full.length) {
@@ -2590,7 +2615,7 @@ export function interopBuiltWith(backend) {
   const words = { jvm: /jvm|android|\bdex\b|\bd8\b/i }[backend];
   if (!words) throw new Error(`interopBuiltWith: no match written for ${backend}`);
   return once(`interop-${backend}`, () => {
-    const dir = join(TREE, "tests/interop");
+    const dir = join(selectorTree(), "tests/interop");
     return readdirSync(dir).filter((name) => {
       const read = (f) => (existsSync(join(dir, name, f)) ? readFileSync(join(dir, name, f), "utf8") : "");
       return existsSync(join(dir, name, "build.sh")) && words.test(read("build.sh") + read("nts.config.ts"));
@@ -2681,7 +2706,7 @@ export function gateSteps(rules) {
 // **Seen to select before it is trusted**, on the three changes that motivated it.
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
 export function selfTest(options) {
-  const trust=rustSelectorTrust(TREE,options);
+  const trust=rustSelectorTrust(selectorTree(),options);
   const checkedOwed=changes=>owed(changes,trust);
   const successorProblem = stepSuccessorProblem(STEP_SUCCESSORS, allSteps());
   if (successorProblem) return successorProblem;
@@ -2720,7 +2745,7 @@ export function selfTest(options) {
   const expectedOrdinaryPrefix="build clippy tests rustfmt old-paths test-host tooling-types program-oracles llvm llvm-rc assembles";
   const ordinaryPrefixLength=expectedOrdinaryPrefix.split(" ").length;
   if (ordinaryOrder.slice(0, ordinaryPrefixLength).join(" ") !== expectedOrdinaryPrefix || !order.includes("corpus") || order.includes("bench-agree")) return `the LLVM backend's steps: ${order.join(" ")}`;
-  if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??TREE).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')
+  if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??selectorTree()).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')
     return `the LLVM backend does not owe benches immediately after its ordinary prefix with a current catalog: ${order.join(" ")}`;
   // #546 adds production reach for benches and benchmark-identities.
   // tooling is reached through the tests' imports of the shared recorder.
@@ -2744,13 +2769,13 @@ export function selfTest(options) {
 }
 
 /** Accepted-source trust is acquired through one owner for preflight and selection. */
-function acceptedSourceTrust() { return rustSelectorTrust(TREE); }
+function acceptedSourceTrust() { return rustSelectorTrust(selectorTree()); }
 
 /** @template T @param {(trust:import('./rust-selector-selection.ts').RustSelectorOptions)=>T} operation */
 function withAcceptedSource(operation) {
   const accepted=acceptedSourceTrust();
   return readsRustInputs(allSteps())
-    ?withRustSelectorSource(TREE,source=>operation({...accepted,committedSource:source}))
+    ?withRustSelectorSource(selectorTree(),source=>operation({...accepted,committedSource:source}))
     :operation(accepted);
 }
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} trust */
@@ -2766,9 +2791,9 @@ export function acceptedSourceSelfTest() {
 function main() {
   const argv = process.argv.slice(2);
   if (argv.includes("--full-census")) {
-    const accepted=rustSelectorTrust(TREE);
+    const accepted=rustSelectorTrust(selectorTree());
     /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} trust */
-    const collect=trust=>runFullGateCensus(TREE,()=>{
+    const collect=trust=>runFullGateCensus(selectorTree(),()=>{
       const paths=trackedFiles();
       const census=collectFullGateCensus(paths,path=>{
         const rules=owed([{path,added:false}],trust);
@@ -2779,7 +2804,7 @@ function main() {
       return census;
     },{record:argv.includes("--record"),initialize:argv.includes("--initialize")});
     const {census,problems}=readsRustInputs(allSteps())
-      ?withRustSelectorSource(TREE,source=>collect(rustSelectorTrust(TREE,{...accepted,committedSource:source})))
+      ?withRustSelectorSource(selectorTree(),source=>collect(rustSelectorTrust(selectorTree(),{...accepted,committedSource:source})))
       :collect(accepted);
     if(argv.includes("--json"))console.log(JSON.stringify({census,problems},null,2));
     else console.log(`gate input placement: ${census.full.length} of ${census.tracked} tracked files owe the full gate; ${census.unplaced.length} unplaced fallback, ${census.policy.length} full by policy; ${census.directories.length} directory declarations, ${census.conservative.length} paths under conservative dependencies`);
@@ -2801,15 +2826,15 @@ function main() {
 
     const changes = changedPaths(argv);
     if (changes.length === 0) {
-      console.log(`  no change in ${TREE}: nothing owed`);
+      console.log(`  no change in ${selectorTree()}: nothing owed`);
       return;
     }
     const rangeAt = argv.indexOf("--range");
-    const selection = rangeAt < 0 ? null : selectRange(TREE, argv[rangeAt + 1]);
+    const selection = rangeAt < 0 ? null : selectRange(selectorTree(), argv[rangeAt + 1]);
     const currentRules=()=>{
       if(!changes.some(change=>change.deleted))return owed(changes,trust);
-      const revision=execFileSync('git',gitArguments(['rev-parse','--verify','--end-of-options',`${changeBase(argv)}^{commit}`]),{cwd:TREE,encoding:'utf8'}).trim();
-      return withSelectorSources(TREE,[revision],sources=>owed(changes,{...trust,projectBase:{tree:sources.prepare(0),revision}}));
+      const revision=execFileSync('git',gitArguments(['rev-parse','--verify','--end-of-options',`${changeBase(argv)}^{commit}`]),{cwd:selectorTree(),encoding:'utf8'}).trim();
+      return withSelectorSources(selectorTree(),[revision],sources=>owed(changes,{...trust,projectBase:{tree:sources.prepare(0),revision}}));
     };
     const rules = selection ? [...new Map(selection.views.flatMap(v => v.rules).map(r => [JSON.stringify(r), r])).values()] : currentRules();
     const steps = selection ? selection.checks.steps === "all" ? selection.views[1].catalogue : selection.checks.steps : gateSteps(rules);
@@ -2826,7 +2851,7 @@ function main() {
         ? "sh tooling/gate/all.sh   # the full gate"
         : `NTS_GATE_STEPS="${steps.join(" ")}"${narrowed}${docEnv} sh tooling/gate/all.sh${rules.some((r) => r.full) ? "   # every core step" : ""}`;
       const arm = (a) => `${a.if ? `if ${a.if}: ` : ""}${a.asks}\n        ${a.run}`;
-      console.log(`  ${changes.length} path(s) changed in ${TREE}`);
+      console.log(`  ${changes.length} path(s) changed in ${selectorTree()}`);
       if (selection) console.log(`  rules: union of base ${selection.base.slice(0,12)} and candidate ${selection.tip.slice(0,12)}`);
       if(selection?.candidateNewPaths?.paths.length)console.log(`  new paths: candidate reach with unchanged selector ${selection.candidateNewPaths.identity.slice(0,12)} (${selection.candidateNewPaths.paths.length} path(s))`);
       for (const r of rules) {
@@ -2847,13 +2872,13 @@ function main() {
         console.log("  NOTE: nothing owed here compares what programs answer across the change; counts rise with unsoundness too");
       }
       if (argv.includes("--run")) {
-        console.log(`\n  running them in ${TREE}\n`);
+        console.log(`\n  running them in ${selectorTree()}\n`);
         const env = { ...process.env, NTS_GATE_STEPS: steps.join(" ") };
         delete env.NTS_INTEROP_PROJECTS;
         delete env.NTS_DOCTEST_CRATES;
         if (Array.isArray(projects)) env.NTS_INTEROP_PROJECTS = projects.join(" ");
         if (docCrates.length) env.NTS_DOCTEST_CRATES = docCrates.join(" ");
-        const run = spawnSync("sh", ["tooling/gate/all.sh"], { cwd: TREE, stdio: "inherit", env });
+        const run = spawnSync("sh", ["tooling/gate/all.sh"], { cwd: selectorTree(), stdio: "inherit", env });
         const left = rules.flatMap((r) => r.arms).length;
         console.log(`\n  gate steps: ${run.status === 0 ? "green" : `FAILED (exit ${run.status ?? run.signal})`}; ${left} arm(s) above are still yours`);
         process.exit(run.status === 0 ? 0 : 1);

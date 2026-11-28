@@ -23,6 +23,17 @@ type RecordingOptions = {
   write?:(rows:ReadonlyMap<string,BenchmarkRun>)=>Promise<void>;
 };
 
+type RecordingPin=Pick<import('../conformance/pin-provenance.ts').PinProvenance,'sha'|'clean'|'applied'|'binary_sha256'>;
+
+/** The record is written only from a clean pin and the observed record bytes. */
+export function updatedRunRecord(plan:RunPlan,updates:ReadonlyMap<string,BenchmarkRun>,pin:RecordingPin|null|undefined,
+  compiler:string,read:()=>string):string{
+  assert.ok(pin?.clean && !pin.applied && /^[0-9a-f]{40}$/.test(pin.sha) && pin.binary_sha256 === compiler,
+    "--record-pending requires a clean, unpatched pin of main as NTS_BIN; build it with tooling/conformance/pin.ts");
+  return plan.record ? mergeRunRecord(read(),updates)
+    : serializeRunRecord({metadata:{version:1,backend:plan.backend,commit:pin.sha,compiler:compiler.slice(0,16),under:"benchmarks/cases"},rows:new Map(updates)});
+}
+
 /**
  * bench-agree against its record: each recorded benchmark's run held to its
  * row by the shared ratchet. Reproducing passes, a loud defect included; a
@@ -71,10 +82,7 @@ async function writeRunRecord(plan: RunPlan, updates: ReadonlyMap<string, Benchm
   const {provenanceOf} = await import("../conformance/pin-provenance.ts");
   const pin = provenanceOf(binary);
   const compiler = createHash("sha256").update(readFileSync(binary)).digest("hex");
-  assert.ok(pin?.clean && !pin.applied && /^[0-9a-f]{40}$/.test(pin.sha) && pin.binary_sha256 === compiler,
-    "--record-pending requires a clean, unpatched pin of main as NTS_BIN; build it with tooling/conformance/pin.ts");
-  const contents = plan.record ? mergeRunRecord(readFileSync(plan.file, "utf8"), updates)
-    : serializeRunRecord({metadata: {version: 1, backend: plan.backend, commit: pin.sha, compiler: compiler.slice(0, 16), under: "benchmarks/cases"}, rows: new Map(updates)});
+  const contents = updatedRunRecord(plan,updates,pin,compiler,()=>readFileSync(plan.file,"utf8"));
   mkdirSync(dirname(plan.file), {recursive: true});
   const temporary = `${plan.file}.partial-${process.pid}`;
   writeFileSync(temporary, contents); renameSync(temporary, plan.file);

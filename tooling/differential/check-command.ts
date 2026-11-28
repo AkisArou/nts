@@ -8,12 +8,17 @@ import {OracleBudgetError} from './oracle-budget.ts';
 import {formatFromHelp,checkArguments,decodeCheck,Outcome,checkFailure,completedCompilationRefusal,consumerExit} from './check-report.ts';
 import type {CheckFormat,CheckRunOptions,CaseTimeout,DecodedCheck,CheckConsumer,CheckCommandResult} from './check-report-types.ts';
 const capabilities=new Map<string,CheckFormat>();
-export async function checkFormat(binary: string, options: CheckRunOptions = {}): Promise<CheckFormat> {
-  let identity;
+function compilerIdentity(binary:string):string|undefined{
   try {
     const stat = statSync(binary, { bigint: true });
-    identity = `${binary}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}`;
-  } catch { /* A command found through PATH is probed without caching. */ }
+    return `${binary}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}`;
+  } catch {
+    // A command found through PATH is probed without caching.
+    return undefined;
+  }
+}
+export async function checkFormat(binary: string, options: CheckRunOptions = {}): Promise<CheckFormat> {
+  const identity=(options.compilerIdentity??compilerIdentity)(binary);
   if (identity !== undefined && capabilities.has(identity)) return capabilities.get(identity)!;
   const result = await checkedCommand(binary, ['--help'], {...options, maxBuffer: 1024 * 1024});
   let format: CheckFormat;
@@ -80,7 +85,7 @@ export async function runConsumer(binary: string, project: string, consumer: Che
 }
 
 async function checkedCommand(binary: string, args: string[], options: CheckRunOptions) {
-  const {run = activeCommand, cwd = process.cwd(), env = process.env, ...bounds} = options;
+  const {run = activeCommand, cwd = process.cwd(), env = process.env, compilerIdentity: _compilerIdentity, ...bounds} = options;
   const environment={...env,NTS_ORACLE_TYPESCRIPT:env.NTS_ORACLE_TYPESCRIPT??oracleToolchainLocation()};
   try {
     const result: CheckCommandResult = await run(binary, args, {cwd, env:environment, ...bounds});

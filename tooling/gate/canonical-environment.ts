@@ -125,10 +125,24 @@ export function standalonePolicy(launcher:NodeJS.ProcessEnv,owned:Record<string,
   return overrides;
 }
 
+const livePreparation={
+  home:()=>userInfo().homedir,node:()=>process.execPath,linux:()=>process.platform==='linux',
+  realpath:(path:string)=>realpathSync(path),exists:existsSync,
+  chooseJdk,toolchainDirectories,declaredOracleToolchain,
+  hostObservations,assertRunTemporaryOpen,pruneRunTemporaries,captureRunTemporary,ownedCacheEnvironment,
+  assertSealedOracleRun,dependencyCapability,nodeResolutionDirectory,
+  resolutionOwner(path:string):NonNullable<Context['resolutionOwner']>{
+    mkdirSync(path,{recursive:true,mode:0o700});
+    const info=lstatSync(path);
+    return {pid:process.pid,birth:nodeProcessBirth(process.pid),root:{path,dev:info.dev,ino:info.ino,uid:info.uid}};
+  },
+};
+
 /** `owned` is supplied by the runner's code, never copied wholesale from a launcher. */
 export function gateEnvironment(
   launcher: NodeJS.ProcessEnv,
   options: { run: string; owned?: NodeJS.ProcessEnv; standalone?: boolean; experiment?: string; oracleAdmissionContext?: "gate" | "standalone"; oracleRoot?: string; node?: string; jdkInstallations?: string[] },
+  io=livePreparation,
 ): GateEnvironment {
   const inherited = launcher[ENVIRONMENT_CONTEXT];
   let prior: Context | undefined;
@@ -150,16 +164,16 @@ export function gateEnvironment(
   if (selected && selected !== "today") throw new Error(`unknown environment experiment: ${selected}`);
   const overrides=!prior&&options.standalone?standalonePolicy(launcher,owned,options.owned):[];
   const legacy = selected === "today" || prior?.report.experiments.some(e => e.name === ENVIRONMENT_EXPERIMENT && e.value === "today");
-  const host = hostEnvironment(launcher);
-  const toolingRoot=realpathSync(options.oracleRoot??resolve(dirname(fileURLToPath(import.meta.url)),"../.."));
+  const host = hostEnvironment(launcher,io.home);
+  const toolingRoot=io.realpath(options.oracleRoot??resolve(dirname(fileURLToPath(import.meta.url)),"../.."));
   // The tree's declared JDK, not the launcher's JAVA_HOME (jdk.ts): the
   // runtime jar's bytes depend on which javac builds it.
-  const jdk = legacy ? prior?.report.jdk : chooseJdk(host, launcher, toolingRoot, options.jdkInstallations) ?? prior?.report.jdk;
+  const jdk = legacy ? prior?.report.jdk : io.chooseJdk(host, launcher, toolingRoot, options.jdkInstallations) ?? prior?.report.jdk;
   // The enclosing context retains its resolved tools and source-owned fixture
   // overrides. A fresh canonical run resolves its selected Node and declared
   // toolchains ahead of the fixed system directories.
   if (!legacy && owned.PATH === undefined) {
-    owned.PATH = [...new Set([...toolchainDirectories(options.node ?? process.execPath, host), ...SYSTEM_TOOL_DIRECTORIES])].join(delimiter);
+    owned.PATH = [...new Set([...io.toolchainDirectories(options.node ?? io.node(), host), ...SYSTEM_TOOL_DIRECTORIES])].join(delimiter);
   }
   delete host.NTS_ORACLE_DEPENDENCIES;delete owned.NTS_ORACLE_DEPENDENCIES;
   const inheritedDependencies=prior?.owned.NTS_ORACLE_DEPENDENCIES;
@@ -174,11 +188,11 @@ export function gateEnvironment(
   // manifest or an already owned canonical handoff supplies this capability.
   const inheritedOracle=prior?.owned.NTS_ORACLE_TYPESCRIPT;
   if(inheritedOracle&&prior!.report.host.NTS_ORACLE_TYPESCRIPT!==inheritedOracle)throw new Error("invalid owned oracle TypeScript handoff");
-  const oracle=inheritedOracle&&options.oracleRoot===undefined?dirname(realpathSync(join(inheritedOracle,"package.json"))):declaredOracleToolchain(toolingRoot);
+  const oracle=inheritedOracle&&options.oracleRoot===undefined?dirname(io.realpath(join(inheritedOracle,"package.json"))):io.declaredOracleToolchain(toolingRoot);
   delete host.NTS_ORACLE_TYPESCRIPT;delete owned.NTS_ORACLE_TYPESCRIPT;
   if(oracle){host.NTS_ORACLE_TYPESCRIPT=oracle;owned.NTS_ORACLE_TYPESCRIPT=oracle;}
   const under = (root: string) => { const path = relative(root, resolve(options.run)); return path !== ".." && !path.startsWith("../") && !isAbsolute(path); };
-  if (![join(userInfo().homedir,".cache"),join(host.HOME!,".cache")].some(under)) throw new Error("gate run directory must be under ~/.cache; /tmp is not a gate scratch directory");
+  if (![join(io.home(),".cache"),join(host.HOME!,".cache")].some(under)) throw new Error("gate run directory must be under ~/.cache; /tmp is not a gate scratch directory");
   const ambient: Record<string, string | null> = {};
   for (const name of [...Object.keys(FIXED_AMBIENT), ...UNSET_AMBIENT]) {
     ambient[name] = legacy ? launcher[name] ?? null : FIXED_AMBIENT[name] ?? null;
@@ -192,12 +206,12 @@ export function gateEnvironment(
   if(oracle)env.NTS_ORACLE_TYPESCRIPT=oracle;else delete env.NTS_ORACLE_TYPESCRIPT;
   // Construction validates the complete named view without sampling it.
   // Keep this object through drain; cleanup must not first acquire authority.
-  const observations=hostObservations(env);
-  assertRunTemporaryOpen(options.run,host.HOME!);
-  if (!prior) pruneRunTemporaries(host.HOME!,{host:observations});
-  const temporary=captureRunTemporary(options.run,prior?.temporary,host.HOME!);
+  const observations=io.hostObservations(env);
+  io.assertRunTemporaryOpen(options.run,host.HOME!);
+  if (!prior) io.pruneRunTemporaries(host.HOME!,{host:observations});
+  const temporary=io.captureRunTemporary(options.run,prior?.temporary,host.HOME!);
   // /tmp is a small tmpfs. Neither a launcher nor an experiment owns these paths.
-  const storage=ownedCacheEnvironment(launcher,{temporary:temporary.path});
+  const storage=io.ownedCacheEnvironment(launcher,{temporary:temporary.path});
   Object.assign(env,storage);
   owned.NODE_COMPILE_CACHE=storage.NODE_COMPILE_CACHE;
   env.XDG_CACHE_HOME = join(host.HOME!, ".cache");
@@ -222,9 +236,9 @@ export function gateEnvironment(
   // Carry the candidate inside the owned handoff so an unsealed child can
   // prepare too. It grants no source authority until ordinary validation.
   const parentImage=foreignRoot&&inheritedCapability?.seal?inheritedCapability:undefined;
-  if(parentImage)assertSealedOracleRun(launcher);
-  const dependencies=inheritedCapability&&!foreignRoot?JSON.stringify({...inheritedCapability,admission}):(oracle&&existsSync(join(toolingRoot,"pnpm-lock.yaml"))?
-    JSON.stringify({...dependencyCapability(toolingRoot,capture,admission,null,env,{owned:runTemporaryIdentity(temporary),home:host.HOME!}),...(parentImage?{parentImage}:{})}):undefined);
+  if(parentImage)io.assertSealedOracleRun(launcher);
+  const dependencies=inheritedCapability&&!foreignRoot?JSON.stringify({...inheritedCapability,admission}):(oracle&&io.exists(join(toolingRoot,"pnpm-lock.yaml"))?
+    JSON.stringify({...io.dependencyCapability(toolingRoot,capture,admission,null,env,{owned:runTemporaryIdentity(temporary),home:host.HOME!}),...(parentImage?{parentImage}:{})}):undefined);
   if(dependencies){env.NTS_ORACLE_DEPENDENCIES=dependencies;owned.NTS_ORACLE_DEPENDENCIES=dependencies;}
   const report: EnvironmentReport = {
     version: 1, canonical: (prior?.report.canonical ?? true) && experiments.length === 0,
@@ -234,15 +248,13 @@ export function gateEnvironment(
   // A sealed child borrows the exact live parent session. An unsealed command
   // owns fresh mutable state even when it reuses the parent's dependency image.
   let resolutionOwner:Context['resolutionOwner'];
-  if(process.platform==='linux'){
+  if(io.linux()){
     if(inheritedCapability?.seal&&!foreignRoot){
-      assertSealedOracleRun(launcher);resolutionOwner=prior!.resolutionOwner!;
+      io.assertSealedOracleRun(launcher);resolutionOwner=prior!.resolutionOwner!;
     }else{
-      const path=join(temporary.path,'oracle-resolution');mkdirSync(path,{recursive:true,mode:0o700});
-      const info=lstatSync(path);
-      resolutionOwner={pid:process.pid,birth:nodeProcessBirth(process.pid),root:{path,dev:info.dev,ino:info.ino,uid:info.uid}};
+      resolutionOwner=io.resolutionOwner(join(temporary.path,'oracle-resolution'));
     }
-    nodeResolutionDirectory(resolutionOwner);
+    io.nodeResolutionDirectory(resolutionOwner);
   }
   env[ENVIRONMENT_CONTEXT] = JSON.stringify({ report, owned, temporary,...(resolutionOwner?{resolutionOwner}:{}) } satisfies Context);
   return { env, report, temporary, observations };
@@ -384,41 +396,54 @@ export function reportEnvironment(report: EnvironmentReport, write: (text: strin
   if (!report.canonical) write(`gate: NON-CANONICAL experiment; not landing evidence (${report.experiments.map(e => e.name).join(", ")})\n`);
 }
 
-export function nodeHeapOomReason(text: string): string | null {
-  return /JavaScript heap out of memory|Fatal process out of memory|v8::(?:internal::)?(?:V8::)?FatalProcessOutOfMemory|FATAL ERROR: (?:Reached heap limit|Ineffective mark-compacts)/i.test(text)
-    ? "Node/V8 heap out of memory diagnostic" : null;
+// The shell re-enters only after this helper normalizes the environment.
+type PinnedOperations={
+  prepare:typeof gateEnvironment;
+  lifetime:(...args:Parameters<typeof ownRunTemporary>)=>{close:(green:boolean)=>void};
+  report:typeof reportEnvironment;
+  home:()=>string;
+  runName:()=>string;
+  invoke:(script:string,args:string[],env:NodeJS.ProcessEnv,hasLock:boolean)=>{status:number|null;signal:NodeJS.Signals|null;error?:Error};
+};
+const pinnedOperations:PinnedOperations={
+  prepare:gateEnvironment,
+  lifetime:ownRunTemporary,
+  report:reportEnvironment,
+  home:()=>userInfo().homedir,
+  runName:()=>`${Date.now()}-${process.pid}`,
+  invoke:(script:string,args:string[],env:NodeJS.ProcessEnv,hasLock:boolean)=>
+    spawnSync("sh",[script,"--environment-ready",...args],{
+      env,
+      // Preserve only the documented gate-tree lock handoff.
+      stdio:hasLock?["inherit","inherit","inherit","ignore","ignore","ignore","ignore","ignore",8]:"inherit",
+    }),
+};
+
+export function runPinnedEnvironment(argv:string[],base:NodeJS.ProcessEnv,io=pinnedOperations):number{
+  const [mode, script, ...args] = argv;
+  if (mode !== "--pinned" || !script) throw new Error("usage: canonical-environment.ts --pinned <script> [commit] [steps...]");
+  if (base.NTS_GATE_STEP && base[ENVIRONMENT_CONTEXT]) throw new Error("nested pinned gate entry must use its own run directory and environment");
+  const home = base.HOME || io.home();
+  const run = base.NTS_GATE_RUN_DIR ?? join(home, ".cache/nts-gate/runs", io.runName());
+  const target = base.NTS_GATE_TARGET ?? join(home, ".cache/nts-gate/target");
+  const owned: NodeJS.ProcessEnv = {
+    NTS_GATE_TREE: base.NTS_GATE_TREE ?? join(home, ".cache/nts-gate/tree"), NTS_GATE_TARGET: target,
+    CARGO_TARGET_DIR: target, NTS_BIN: join(target, "release/nts"), NTS_SUITE_BIN: join(target, "release/nts-suite"), NTS_CHECKERS: "1",
+  };
+  for (const name of INFRASTRUCTURE) if (base[name] !== undefined) owned[name] = base[name];
+  const planned = io.prepare(base, { run, owned, standalone: !base[ENVIRONMENT_CONTEXT], oracleAdmissionContext: "gate" });
+  io.report(planned.report);
+  const lifetime=io.lifetime(planned.temporary,planned.env,planned.observations);
+  let green=false;
+  try{
+    const result=io.invoke(script,args,planned.env,base.NTS_GATE_LOCK_FD==="8");
+    green=result.status===0&&!result.signal&&!result.error;
+    if(result.error)throw result.error;
+    return result.status??1;
+  }finally{lifetime.close(green);}
 }
 
-// The shell re-enters only after this helper has normalized its initial build
-// environment, so pinned.sh's Cargo invocation has the same contract as steps.
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  try {
-    const [mode, script, ...args] = process.argv.slice(2);
-    if (mode !== "--pinned" || !script) throw new Error("usage: canonical-environment.ts --pinned <script> [commit] [steps...]");
-    const base = process.env;
-    if (base.NTS_GATE_STEP && base[ENVIRONMENT_CONTEXT]) throw new Error("nested pinned gate entry must use its own run directory and environment");
-    const home = base.HOME || userInfo().homedir;
-    const run = base.NTS_GATE_RUN_DIR ?? join(home, ".cache/nts-gate/runs", `${Date.now()}-${process.pid}`);
-    const target = base.NTS_GATE_TARGET ?? join(home, ".cache/nts-gate/target");
-    const owned: NodeJS.ProcessEnv = {
-      NTS_GATE_TREE: base.NTS_GATE_TREE ?? join(home, ".cache/nts-gate/tree"), NTS_GATE_TARGET: target,
-      CARGO_TARGET_DIR: target, NTS_BIN: join(target, "release/nts"), NTS_SUITE_BIN: join(target, "release/nts-suite"), NTS_CHECKERS: "1",
-    };
-    for (const name of INFRASTRUCTURE) if (base[name] !== undefined) owned[name] = base[name];
-    const planned = gateEnvironment(base, { run, owned, standalone: !base[ENVIRONMENT_CONTEXT], oracleAdmissionContext: "gate" });
-    reportEnvironment(planned.report);
-    const lifetime=ownRunTemporary(planned.temporary,planned.env,planned.observations);
-    let green=false;
-    try{
-    const result = spawnSync("sh", [script, "--environment-ready", ...args], {
-      env: planned.env,
-      // Preserve only the documented gate-tree lock handoff, not arbitrary
-      // inherited descriptors. Its inode/ownership is checked by pinned.sh.
-      stdio: base.NTS_GATE_LOCK_FD === "8" ? ["inherit", "inherit", "inherit", "ignore", "ignore", "ignore", "ignore", "ignore", 8] : "inherit",
-    });
-    green=result.status===0&&!result.signal&&!result.error;
-    if (result.error) throw result.error;
-    process.exitCode = result.status ?? 1;
-    }finally{lifetime.close(green);}
-  } catch (error) { if(isCommandExit(error))throw error;console.error(`gate environment: ${(error as Error).message}`); process.exitCode = 2; }
+  try {process.exitCode=runPinnedEnvironment(process.argv.slice(2),process.env);}
+  catch(error){if(isCommandExit(error))throw error;console.error(`gate environment: ${(error as Error).message}`);process.exitCode=2;}
 }

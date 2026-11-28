@@ -1,13 +1,21 @@
 import {oracleCommandOptions} from '../../gate/oracle-entry-options.ts';
 import {isCommandExit,runAsCommand} from '../command-entry/main.ts';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {withPreparedOracle} from '../../gate/canonical-environment.ts';
 import {runCheck,runConsumer} from '../check-command.ts';
-import {finishCheckStep,projectCheck,reportCheckFailure} from '../check-report.ts';
+import {compareCompiledAnswers,finishCheckStep,projectCheck,reportCheckFailure} from '../check-report.ts';
 runAsCommand(import.meta.url,async()=>{
   const [command,requested,binary,project]=process.argv.slice(2);
   try{
     if(command==='finish'){process.exitCode=finishCheckStep(Number(requested));return;}
+    if(command==='compare'){
+      assert.ok(requested&&binary,'usage: check-report/main.ts compare <c-answers> <jvm-answers>');
+      const comparison=compareCompiledAnswers(readFileSync(requested,'utf8'),readFileSync(binary,'utf8'));
+      console.log(comparison.summary);
+      process.exitCode=comparison.status;
+      return;
+    }
     assert.ok(binary&&project,'usage: check-report/main.ts consume|project <consumer> <nts> <project>');
     assert.ok(command==='project'||command==='consume','unknown check command');
     if(command==='project')assert.ok(requested==='compiled-answers'||requested==='backend-refusals','unknown check projection');

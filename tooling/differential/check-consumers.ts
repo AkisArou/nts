@@ -74,7 +74,7 @@ function namedDisagreement(row: Completed, mode: Mode): string | undefined {
     ? PROGRAM_DISAGREEMENTS[row.entry.name] : undefined;
 }
 
-function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[]): number {
+function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[],log:(line:string)=>void): number {
   const agreed = completed.filter(row => row.disposition === 0 && row.entry.consumer !== "refusal").length;
   const bare = completed.filter(row => row.disposition === 2).length;
   const declined = completed.filter(row => row.disposition === 3).length;
@@ -83,52 +83,76 @@ function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[]): 
   const failed = completed.filter(row => completedFailure(row, mode));
   for (const row of failed) {
     const timeout = row.record.timeout;
-    if (timeout) { console.log(`TIMEOUT  ${row.entry.name} (${timeout.stage}): ${timeout.reason}`); continue; }
-    if (mode === "launches") { console.log(`DIS  ${row.entry.name} [${row.entry.backend}]: ${launchFailure(row)}`); for (const answer of row.record.answers) console.log(answer); continue; }
-    console.log(`DIS  ${row.entry.name}: ${row.record.first}`);
-    for (const answer of row.record.answers) console.log(answer);
+    if (timeout) { log(`TIMEOUT  ${row.entry.name} (${timeout.stage}): ${timeout.reason}`); continue; }
+    if (mode === "launches") { log(`DIS  ${row.entry.name} [${row.entry.backend}]: ${launchFailure(row)}`); for (const answer of row.record.answers) log(answer); continue; }
+    log(`DIS  ${row.entry.name}: ${row.record.first}`);
+    for (const answer of row.record.answers) log(answer);
     const reason = namedDisagreement(row, mode);
-    if (reason) console.log(`  allowed disagreement ${row.entry.name}: ${reason}`);
+    if (reason) log(`  allowed disagreement ${row.entry.name}: ${reason}`);
   }
-  for(const row of completed.filter(row=>row.disposition===5))console.log(`ORACLE BUDGET ${row.entry.name}: ${row.record.first}`);
-  for (const row of incomplete) console.log(`${row.error instanceof CaseBudgetError?"ORACLE BUDGET":"NOT MEASURED"} ${row.entry.name}: ${row.error instanceof Error ? row.error.message : String(row.error)}`);
+  for(const row of completed.filter(row=>row.disposition===5))log(`ORACLE BUDGET ${row.entry.name}: ${row.record.first}`);
+  for (const row of incomplete) log(`${row.error instanceof CaseBudgetError?"ORACLE BUDGET":"NOT MEASURED"} ${row.entry.name}: ${row.error instanceof Error ? row.error.message : String(row.error)}`);
   if (mode === "compiled-web") {
-    console.log(`  ${agreed} of ${completed.length} compiled Web-platform columns compared and agreed`);
+    log(`  ${agreed} of ${completed.length} compiled Web-platform columns compared and agreed`);
   } else if (mode === "launches") {
-    console.log(`  ${agreed} of ${completed.length} launch-row columns compared whole and agreed with node`);
+    log(`  ${agreed} of ${completed.length} launch-row columns compared whole and agreed with node`);
     for (const row of completed.filter(row => LAUNCH_DECLINES[row.entry.name] !== undefined && !completedFailure(row, mode) && row.disposition !== 4))
-      console.log(`  refused by name, as listed: ${row.entry.name} [${row.entry.backend}]: ${declineText(LAUNCH_DECLINES[row.entry.name]!)}`);
+      log(`  refused by name, as listed: ${row.entry.name} [${row.entry.backend}]: ${declineText(LAUNCH_DECLINES[row.entry.name]!)}`);
   } else {
-    console.log(mode === "rc" ? `${agreed} of ${agreed + failed.length} pass under reference counting`
+    log(mode === "rc" ? `${agreed} of ${agreed + failed.length} pass under reference counting`
       : `${agreed} of ${agreed + failed.length} agree with node`);
   }
-  if (bare) console.log(`  ${bare} compared nothing (no drivable source exports)`);
-  for (const row of pending) console.log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}`);
-  if (declined) console.log(`  ${declined} source populations measured, but no compiled bindings were available`);
+  if (bare) log(`  ${bare} compared nothing (no drivable source exports)`);
+  for (const row of pending) log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}`);
+  if (declined) log(`  ${declined} source populations measured, but no compiled bindings were available`);
   return failed.filter(row => !namedDisagreement(row, mode)).length;
 }
 
 /** bench-agree's record for one backend (tooling/bench/run-outcomes.ts): which benchmarks it holds, and which it has no row for. */
-function runPlan(all: Entry[], recordPending: boolean): RunPlan {
-  const backend = (process.env.NTS_BACKEND ?? "jvm") as RunBackend, file = join(ROOT, runsRecord(backend));
+function runPlan(all: Entry[], recordPending: boolean, env:NodeJS.ProcessEnv,read:(path:string)=>string|undefined): RunPlan {
+  const backend = (env.NTS_BACKEND ?? "jvm") as RunBackend, file = join(ROOT, runsRecord(backend));
   assert.ok(["c", "llvm", "jvm"].includes(backend), `unknown benchmark backend ${backend}`);
-  const record = existsSync(file) ? parseRunRecord(readFileSync(file, "utf8")) : null;
+  const bytes=read(file), record=bytes===undefined?null:parseRunRecord(bytes);
   if (record) assert.equal(record.metadata.backend, backend, `${runsRecord(backend)} records another backend`);
   return {backend, file, record, pending: new Set(pendingRuns(record, all.map(entry => entry.fixture!))), recordPending};
 }
 
-async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: string, recordPending = false): Promise<number> {
-  const all = entries(mode, only, scratch), completed: Completed[] = [], incomplete: Incomplete[] = [];
-  const plan = mode === "benchmarks" ? runPlan(all, recordPending) : null;
+type BatchOperations={
+  env:NodeJS.ProcessEnv;
+  entries:typeof entries;
+  read:(path:string)=>string|undefined;
+  exists:typeof existsSync;
+  width:()=>number;
+  observe:(binary:string,entry:Entry,env:NodeJS.ProcessEnv)=>ReturnType<typeof runConsumer>;
+  createScratch:()=>string;
+  removeScratch:(scratch:string)=>void;
+  log:(line:string)=>void;
+  error:(line:string)=>void;
+  write?: (plan:RunPlan,rows:Parameters<NonNullable<Parameters<typeof finishBenchmarks>[4]['write']>>[0])=>Promise<void>;
+};
+const localBatch:BatchOperations={
+  env:process.env,entries,read:path=>existsSync(path)?readFileSync(path,'utf8'):undefined,exists:existsSync,width:availableParallelism,
+  observe:(binary,entry,env)=>withToken(()=>runConsumer(binary,entry.project,entry.consumer,{cwd:ROOT,timeoutOutcome:true,env}),
+    {project:entry.fixture??entry.project,backend:entry.backend??env.NTS_BACKEND??'c'}),
+  createScratch(){
+    const cache=join(homedir(),'.cache/nts-check-consumers');mkdirSync(cache,{recursive:true});
+    return mkdtempSync(join(cache,'run-'));
+  },
+  removeScratch:scratch=>rmSync(scratch,{recursive:true,force:true}),log:console.log,error:console.error,
+};
+
+async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: string, recordPending: boolean, io:BatchOperations): Promise<number> {
+  const all = io.entries(mode, only, scratch), completed: Completed[] = [], incomplete: Incomplete[] = [];
+  const plan = mode === "benchmarks" ? runPlan(all, recordPending,io.env,io.read) : null;
   // A benchmark with no row yet is not run at landing: the full check records it.
   const work = plan && !plan.recordPending ? all.filter(entry => !plan.pending.has(entry.fixture!)) : all;
-  const binary = process.env.NTS_BIN ?? join(ROOT, "target/release/nts");
+  const binary = io.env.NTS_BIN ?? join(ROOT, "target/release/nts");
   // Only the owning batch publishes the final frame. Its children cannot
   // overwrite another child's evidence or hide a completed failure.
-  const env = {...process.env}; delete env.NTS_GATE_STEP_RESULT;
+  const env = {...io.env}; delete env.NTS_GATE_STEP_RESULT;
   if (mode === "rc") env.NTS_RC = "1";
   if (mode === "benchmarks" && !env.NTS_BACKEND) env.NTS_BACKEND = "jvm";
-  const jobs = mode === "compiled-web" ? 1 : Number(env.NTS_GATE_JOBS ?? Math.min(8, availableParallelism()));
+  const jobs = mode === "compiled-web" ? 1 : Number(env.NTS_GATE_JOBS ?? Math.min(8, io.width()));
   assert.ok(Number.isSafeInteger(jobs) && jobs > 0, "check worker count must be a positive integer");
   let next = 0;
   await Promise.all(Array.from({length: Math.min(jobs, work.length)}, async () => {
@@ -136,46 +160,44 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
       const entry = work[next++]; if (!entry) return;
       try {
         // A case past its bound is a recorded timeout, and the next case runs.
-        const {record, exitCode} = await withToken(() => runConsumer(binary, entry.project, entry.consumer, {cwd: ROOT, timeoutOutcome: true,
-          env: entry.backend ? {...env, NTS_BACKEND: entry.backend} : env}), {project: entry.fixture??entry.project,backend:entry.backend??env.NTS_BACKEND??'c'});
-        const contradiction = exitCode === 4 ? pendingContradiction(ROOT, entry.fixture) : null;
+        const {record, exitCode} = await io.observe(binary,entry,entry.backend?{...env,NTS_BACKEND:entry.backend}:env);
+        const contradiction = exitCode === 4 ? pendingContradiction(ROOT, entry.fixture,io.exists) : null;
         completed.push(contradiction ? {entry, record: {...record, first: contradiction}, disposition: 1} : {entry, record, disposition: exitCode});
       } catch (error) { incomplete.push({entry, error}); }
     }
   }));
   completed.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
   incomplete.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
-  if (plan) return finishBenchmarks(plan, all, completed, incomplete, {binary,parentEnv:process.env});
-  const failures = summary(mode, completed, incomplete);
+  if (plan) return finishBenchmarks(plan, all, completed, incomplete, {binary,parentEnv:io.env,log:io.log,...(io.write?{write:rows=>io.write!(plan,rows)}:{})});
+  const failures = summary(mode, completed, incomplete,io.log);
   if (incomplete.length) {
     // Setup/pressure evidence retains its shared hold policy. With only
     // liveness failures, completed definite failures make the batch red.
     const chosen = incomplete.find(row => checkFailurePolicy(row.error, failures).disposition !== "verdict") ?? incomplete[0]!;
-    return reportCheckFailure(chosen.error, process.env, failures);
+    return reportCheckFailure(chosen.error, io.env, failures);
   }
   if (failures > 0) return 1;
   const compared = completed.filter(row => (row.disposition === 0 && row.entry.consumer !== "refusal") || namedDisagreement(row, mode)).length;
   // A launch row with no record yet is compared once the full check records
   // it; a listed one is refused by name. Neither is a run that compared nothing.
   const accounted = mode === "launches" && launchesAccounted(completed);
-  if (compared === 0 && !accounted) { console.log("  no example was compared, which is not agreement"); return 1; }
+  if (compared === 0 && !accounted) { io.log("  no example was compared, which is not agreement"); return 1; }
   return 0;
 }
 
-export async function runBatch(mode: Mode, only?: string, recordPending = false): Promise<number> {
+export async function runBatch(mode: Mode, only?: string, recordPending = false,io=localBatch): Promise<number> {
   let scratch: string | undefined, outcome = 124;
   try {
-    const cache = join(homedir(), ".cache/nts-check-consumers"); mkdirSync(cache, {recursive: true});
-    scratch = mkdtempSync(join(cache, "run-"));
-    outcome = await runPreparedBatch(mode, only, scratch, recordPending);
+    scratch=io.createScratch();
+    outcome = await runPreparedBatch(mode, only, scratch, recordPending,io);
   } catch (error) {
-    console.error(`check NOT MEASURED: ${error instanceof Error ? error.message : String(error)}`);
-    outcome = reportCheckFailure(error);
+    io.error(`check NOT MEASURED: ${error instanceof Error ? error.message : String(error)}`);
+    outcome = reportCheckFailure(error,io.env);
   } finally {
     if (scratch) {
-      try { rmSync(scratch, {recursive: true, force: true}); }
+      try { io.removeScratch(scratch); }
       catch (error) {
-        outcome = reportCheckFailure(new ToolingInstrumentError("tooling-cleanup", `cannot remove check scratch ${scratch}: ${error instanceof Error ? error.message : String(error)}`, {cause: error}));
+        outcome = reportCheckFailure(new ToolingInstrumentError("tooling-cleanup", `cannot remove check scratch ${scratch}: ${error instanceof Error ? error.message : String(error)}`, {cause: error}),io.env);
       }
     }
   }
