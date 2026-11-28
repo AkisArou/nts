@@ -27,7 +27,7 @@ export class ToolingEntryEvidence {
       this.ready=true;
     }else if(row.event==='instrument'){
       const value=row.instrument;
-      if(!this.ready||!value||!['tooling-setup','tooling-cleanup','disk-capacity','memory-pressure'].includes(value.kind)
+      if(!this.ready||!value||!['tooling-setup','tooling-cleanup','disk-full','memory-pressure'].includes(value.kind)
           ||typeof value.reason!=='string'||!value.reason)invalid('malformed observation failure');
       this.instrument=value;this.sealed=true;
     }else{

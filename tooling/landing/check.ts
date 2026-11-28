@@ -127,7 +127,7 @@ async function wait(root: string, id: string): Promise<number> {
   let said = "";
   for (;;) {
     const result = queue.result(id);
-    if (result&&!(result.state==='held'&&result.retryDisk?.length)) {
+    if (result&&!(result.state==='held'&&result.diskHold)) {
       say(`${result.state.toUpperCase()}: ${result.message}`);
       if (result.deferred?.length) say(`after landing, the full check runs: ${result.deferred.join(" ")}`);
       for (const line of [...result.pending ?? [], ...result.refresh ?? []]) say(line);
@@ -137,9 +137,9 @@ async function wait(root: string, id: string): Promise<number> {
     const position = found?.where === "waiting" ? queue.waiting().findIndex(e => e.id === id) + 1 : 0;
     const s = queue.status();
     const now = found?.where === "checking" ? `${s.state}: ${s.message ?? ""}` : position ? `waiting, ${position} in the queue`
-      :result?.retryDisk?.length?`held on disk: ${result.message}; automatically queued when capacity returns`:"waiting for the service";
+      :result?.diskHold?`held on disk: ${result.message}; automatically queued when capacity returns`:"waiting for the service";
     if (now !== said) { say(now); said = now; }
-    if ((found?.where === "waiting"||found?.where==='held'&&result?.retryDisk?.length) && !holder(join(LANDING_HOME, "serve.lock"))) ensureService(root);
+    if ((found?.where === "waiting"||found?.where==='held'&&result?.diskHold) && !holder(join(LANDING_HOME, "serve.lock"))) ensureService(root);
     await new Promise(done => setTimeout(done, 2000));
   }
 }

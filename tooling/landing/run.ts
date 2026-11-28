@@ -28,7 +28,10 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // completed. **A full disk is a wait too**: a step whose own error was ENOSPC
 // (instrument kind disk-full) runs again once, after its filesystem admits
 // again by statfs; a second disk-full holds the change by name, never
-// retried again. Any other unfinished measurement holds the change for a
+// retried again. One known only from the text of its own output, with no
+// errno behind it, takes the verdict it failed with the second time, so a
+// step that prints the text and fails for another reason is red after one
+// retry. Any other unfinished measurement holds the change for a
 // person; only a step that ran and failed refuses it.
 //
 // **A landing stops at its first red step.** The runner runs with
@@ -53,7 +56,7 @@ import { gateCommand } from "../gate/affinity.ts";
 import {ENVIRONMENT_EXPERIMENT} from '../gate/canonical-environment.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { gateEnvironmentError } from "../gate/environment.ts";
-import { instrumentPolicy,readStepInstrument,type DiskBuildRefusal } from "../gate/step-result.ts";
+import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {hostObservations} from '../gate/host-observations.ts';
@@ -88,7 +91,9 @@ export type StepResult = {
   /** The runner's mark on a NOT RUN row its own stop ended (tooling/gate/fail-fast.ts). */
   stopped?: boolean;
   cpu?: number;cpu_measure?:string;gnu_time?:GnuTime;wall?: number; log?: string; accepted?: boolean; attempt?: number;
-  instrument?: { kind?: string; verdict?: string; completedFailures?: number;disk?:DiskBuildRefusal };
+  instrument?: { kind?: string; verdict?: string; completedFailures?: number;
+    /** A disk-full known only from the step's own output, and the verdict it failed with (step-result.ts's diskFullFromOutput). */
+    evidence?: "output"; failed?: { verdict: "FAIL"; reason: string } };
   binaries?: BinaryIdentities;
   diagnostics?:StepDiagnostics;
   preparation?:Pick<StepResult,'verdict'|'cpu'|'cpu_measure'|'wall'|'log'|'attempt'>;
@@ -365,7 +370,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
           options.signal?.throwIfAborted();
           const built = await buildCompiler(options, selected.node, launcher, { ...owned, ...hold.env }, attempt);
           if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "disk-full") {
-            if (diskFullRetried) built.reason = `disk full twice: ${built.reason}`;
+            if (diskFullRetried) Object.assign(built, secondDiskFull(built));
             else { diskFullRetried = true; await readmitDisk(options, launcher, owned, [preparationName]); continue; }
           } else if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
           if(built.verdict==='PASS'&&preparationName==='doctests'){
@@ -430,8 +435,8 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
     if (attempt === 1) await closeBuildHold();
     if ("held" in measured) { for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held }); results.push(...rest.map(step => rows.get(step)!)); return finish("held", measured.held); }
     for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
-    // A second disk-full is held by name; the first runs again once.
-    for (const row of measured.rows) if (row.instrument?.kind === "disk-full" && diskFull.has(row.name)) rows.set(row.name, { ...rows.get(row.name)!, reason: `disk full twice: ${row.reason ?? "ENOSPC"}` });
+    // The first disk-full runs again once; a second is held by name, or takes its real verdict.
+    for (const row of measured.rows) if (row.instrument?.kind === "disk-full" && diskFull.has(row.name)) rows.set(row.name, { ...rows.get(row.name)!, ...secondDiskFull(row) });
     const retry = measured.rows.filter(row => row.verdict === "INSTRUMENT" && instrumentPolicy(row.instrument?.kind, row.instrument?.completedFailures)?.disposition === "retry"
       && !(row.instrument?.kind === "disk-full" && diskFull.has(row.name)));
     if (retry.length && attempt >= (options.attempts ?? 3)) break;
@@ -474,6 +479,13 @@ async function buildCompiler(options: RunOptions, node: string, launcher: NodeJS
     return await buildCompilerAdmitted(options,node,launcher,owned,attempt);
   }catch(error){options.signal?.throwIfAborted();return {name:options.steps.includes('build')?'build':'doctests',verdict:'INSTRUMENT',reason:String(error),log:preparationLog(options,attempt)};}
 }
+/** A step disk-full again after its one retry: held by name when an errno
+ * said so; when only its output did, the verdict it failed with. */
+function secondDiskFull(row: StepResult): Pick<StepResult, "verdict" | "reason"> {
+  const failed = textOnlyDiskFull(row.instrument);
+  if (failed) return { verdict: failed.verdict, reason: `${failed.reason}; disk full again after one retry` };
+  return { verdict: row.verdict, reason: `disk full twice: ${row.reason ?? "ENOSPC"}` };
+}
 /** Before a disk-full step runs again: its filesystem admits by statfs,
  * reclaiming and waiting while it is below its floor. */
 async function readmitDisk(options: RunOptions, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, steps: readonly string[]): Promise<void> {
@@ -515,10 +527,13 @@ async function buildCompilerAdmitted(options: RunOptions, node: string, launcher
   try{instrument=readStepInstrument(instrumentFile,step.NTS_GATE_STEP,step.NTS_GATE_STEP_ATTEMPT);}
   catch(error){return {name,verdict:'INSTRUMENT',reason:`the build's instrument result was unreadable: ${String(error)}`,...measured};}
   if(instrument)return {name,verdict:instrument.verdict,reason:instrument.reason,...measured,
-    instrument:{kind:instrument.kind,verdict:instrument.verdict,...(instrument.disk?{disk:instrument.disk}:{})}};
+    instrument:{kind:instrument.kind,verdict:instrument.verdict}};
   // Killed rather than failed: the machine's doing (an OOM kill), not the change's.
   if (r.error || r.signal) return { name, verdict: "INSTRUMENT", reason: `the build was ${r.signal ? `killed by ${r.signal}` : `not started: ${r.error?.message}`}`, ...measured };
-  if (r.status !== 0) return { name, verdict: "FAIL", reason: `exit ${r.status}`, ...measured };
+  if (r.status !== 0) {
+    const failed = { verdict: "FAIL" as const, reason: `exit ${r.status}` }, full = diskFullFromOutput(`${r.stdout ?? ""}${r.stderr ?? ""}`, failed);
+    return full ? { name, verdict: full.verdict, reason: full.reason, ...measured, instrument: full } : { name, ...failed, ...measured };
+  }
   const binaries = compilerSelected?Object.fromEntries(["nts", "nts-suite"].map(name => {
     let hash: string | null = null;
     try { hash = createHash("sha256").update(readFileSync(join(options.target, PROFILE, name))).digest("hex"); }

@@ -5,14 +5,13 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join,resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaseBudgetError, DiskFullError, INSTRUMENT_DISPOSITIONS, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument } from "./step-result.ts";
+import { CaseBudgetError, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument } from "./step-result.ts";
 import { memoryDisposition, caseBudgetMessage } from "../census/worker-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 test("one exhaustive disposition table validates every kind and decides operator holds",t=>{
   const dir=testScratch(t,"step-result-policies"),path=join(dir,"result.json");
   for(const [kind,policy] of Object.entries(INSTRUMENT_DISPOSITIONS)){
-    const instrument={version:1,kind,verdict:policy.verdict,step:"control",attempt:"one",reason:"observed result",
-      ...(kind==='disk-capacity'?{disk:{kind:'shortfall',root:dir,target:join(dir,'target'),outputs:['nts-dev'],shortBytes:1,freeBytes:40*2**30,floorBytes:40*2**30,buildReservedBytes:1,temporaryReservedBytes:0}}:{})};
+    const instrument={version:1,kind,verdict:policy.verdict,step:"control",attempt:"one",reason:"observed result"};
     writeFileSync(path,JSON.stringify(instrument));assert.equal(readStepInstrument(path,"control","one")?.kind,kind);
     assert.deepEqual(instrumentPolicy(kind),policy);
     for(const verdict of ["PASS","FAIL","NOT RUN","INSTRUMENT"].filter(value=>value!==policy.verdict)){
@@ -28,7 +27,7 @@ test("the native checker rejects adding an instrument kind without its dispositi
   const dir=testScratch(t, "step-result-typed");
   const source=readFileSync(new URL("./step-result.ts",import.meta.url),"utf8");
   const protocol=readFileSync(new URL('../differential/command-entry/instrument.ts',import.meta.url),'utf8');
-  const result=protocol.slice(protocol.indexOf('export type DiskBuildRefusal'),protocol.indexOf('/** A refusal'))+protocol.slice(protocol.indexOf('export type InstrumentResult'),protocol.indexOf('export class ToolingInstrumentError'));
+  const result=protocol.slice(protocol.indexOf('export type InstrumentResult'),protocol.indexOf('export class ToolingInstrumentError'));
   const policy=result+source.slice(source.indexOf('type Disposition'),source.indexOf("export function instrumentPolicy"));
   writeFileSync(join(dir,"tsconfig.json"),JSON.stringify({compilerOptions:{strict:true,target:"ES2022",module:"ESNext",moduleResolution:"bundler",types:[]},files:["main.ts"]}));
   const check=text=>{writeFileSync(join(dir,"main.ts"),text);return spawnTest(binary,["frontend",dir,"--checkers","1","--no-acquire"],{cwd:root,encoding:"utf8",env:fixtureEnvironment(t)});};
@@ -37,44 +36,31 @@ test("the native checker rejects adding an instrument kind without its dispositi
   const bad=check(changed);assert.equal(bad.status,2,bad.stdout+bad.stderr);assert.match(bad.stdout+bad.stderr,/unclassified-control/);
 });
 
-test('a disk-full failure publishes an instrument its owner retries, with no disk refusal',t=>{
+test('a disk-full failure publishes an instrument its owner retries, and a disk-capacity receipt is no instrument',t=>{
   const directory=testScratch(t,'disk-full-result'),path=join(directory,'result.json');
   const env={NTS_GATE_STEP_RESULT:path,NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'one'};
   const error=new DiskFullError(Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'}));
   assert.equal(error.kind,'disk-full');assert.ok(error instanceof ToolingInstrumentError);
   publishToolingFailure(error,env);
   const row=readStepInstrument(path,'tests','one')!;
-  assert.equal(row.kind,'disk-full');assert.equal(row.disk,undefined);assert.match(row.reason,/ENOSPC/);
+  assert.equal(row.kind,'disk-full');assert.match(row.reason,/ENOSPC/);
   assert.deepEqual(instrumentPolicy(row.kind),{verdict:'INSTRUMENT',disposition:'retry'});
-  writeFileSync(path,JSON.stringify({...row,disk:{kind:'shortfall'}}));assert.throws(()=>readStepInstrument(path,'tests','one'),/unexpected disk refusal/);
+  // A receipt from before statfs admission names a kind nothing reads now.
+  writeFileSync(path,JSON.stringify({...row,kind:'disk-capacity'}));assert.throws(()=>readStepInstrument(path,'tests','one'),/invalid instrument/);
 });
-test('main version-1 kind-less disk receipts normalize to an exact positive shortfall',t=>{
-  const root=testScratch(t,'legacy-disk-result'),path=join(root,'result.json');
-  const disk={root,target:join(root,'target'),outputs:['nts-dev'],shortBytes:2**30,freeBytes:45*2**30,floorBytes:40*2**30,buildReservedBytes:6*2**30,temporaryReservedBytes:0};
-  const receipt={version:1,verdict:'INSTRUMENT',kind:'disk-capacity',step:'build',attempt:'main',reason:'main disk refusal',disk};
-  writeFileSync(path,JSON.stringify(receipt));
-  assert.deepEqual(readStepInstrument(path,'build','main')?.disk,{...disk,kind:'shortfall'});
-  for(const bad of [{...disk,shortBytes:0,buildReservedBytes:5*2**30},{...disk,intent:{}},{...disk,bytes:0}]){
-    writeFileSync(path,JSON.stringify({...receipt,disk:bad}));
-    assert.throws(()=>readStepInstrument(path,'build','main'),/disk build refusal/);
+test("a failure is disk-full by its output only when the tail of its own output says ENOSPC, keeping the verdict it failed with",()=>{
+  const failed={verdict:"FAIL" as const,reason:"exit 101"};
+  for(const said of ["error: failed to write `target/x`: No space left on device (os error 28)","cp: error writing 'a': No space left on device","Error: (os error 28)"]){
+    assert.deepEqual(diskFullFromOutput(`compiling\n${said}\nerror: could not compile`,failed),
+      {kind:"disk-full",verdict:"INSTRUMENT",reason:"disk full (ENOSPC) by its own output; exit 101",evidence:"output",failed});
   }
-});
-test('target fences have an identity, no byte figures, and cannot be mixed with shortfalls',t=>{
-  const root=testScratch(t,'disk-fenced-result'),path=join(root,'result.json');
-  const disk={kind:'target-fenced' as const,root,target:join(root,'target'),outputs:['clippy' as const],
-    intent:{token:'control-intent',root,pid:42,identity:'00000000-0000-0000-0000-000000000000 42 123'}};
-  // A receipt held before statfs admission, read for that history.
-  writeFileSync(path,JSON.stringify({version:1,verdict:'INSTRUMENT',kind:'disk-capacity',step:'build',attempt:'fenced',reason:'disk build admission: target-fenced',disk}));
-  const receipt=readStepInstrument(path,'build','fenced')!;
-  assert.deepEqual(receipt.disk,disk);
-  assert.equal('shortBytes' in receipt.disk!,false);
-  const shortfall={kind:'shortfall',root,target:disk.target,outputs:disk.outputs,shortBytes:1,freeBytes:0,floorBytes:0,buildReservedBytes:1,temporaryReservedBytes:0};
-  for(const mixed of [{...disk,bytes:0},{...disk,shortBytes:0},{...disk,freeBytes:0},{...disk,intent:{...disk.intent,token:''}},
-    {...shortfall,shortBytes:0,buildReservedBytes:0},{...shortfall,intent:disk.intent}]){
-    writeFileSync(path,JSON.stringify({...receipt,disk:mixed}));assert.throws(()=>readStepInstrument(path,'build','fenced'),/invalid disk build refusal/);
-  }
-  writeFileSync(path,JSON.stringify({...receipt,disk:{...disk,kind:'unknown-fence'}}));
-  assert.throws(()=>readStepInstrument(path,'build','fenced'),/unsupported disk build refusal variant.*unknown-fence/);
+  assert.equal(diskFullFromOutput("test result: FAILED. 1 passed; 1 failed",failed),null,"no strerror text: its own verdict");
+  for(const quoted of ["✖ ENOSPC is classified by an error's structure or a process's own error output (0.4ms)","  AssertionError: expected 'disk full (ENOSPC) by its own output; exit 1'","write /x: ENOSPC"])
+    assert.equal(diskFullFromOutput(quoted,failed),null,`the bare token is no evidence: ${quoted}`);
+  assert.ok(diskFullFromOutput("Error: ENOSPC: no space left on device, write",failed),"libuv's lower-case strerror is");
+  const early=["No space left on device",...Array.from({length:DISK_FULL_TAIL_LINES},(_,i)=>`line ${i}`)].join("\n");
+  assert.equal(diskFullFromOutput(early,failed),null,"text above the tail, long before the failure, is not its evidence");
+  assert.ok(diskFullFromOutput(early.split("\n").slice(1-DISK_FULL_TAIL_LINES).join("\n")+"\nNo space left on device",failed));
 });
 test("an aggregate kill is a budget verdict only when the case is exclusive", () => {
   assert.equal(memoryDisposition("aggregate-pressure", "exclusive"), "budget");

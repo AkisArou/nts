@@ -393,22 +393,23 @@ stops a step whose threads outrun its width. The log and summary name the
 waits, the lost CPU and the CPU it ran. A landing's ceiling always bounds wall
 time, including waits.
 
-**A step's own temporary is claimed before its slots and memory.** A step
-whose row names `unmeasuredDisk` has a temporary of its own,
+**A step's own temporary is admitted before its slots and memory.** A step
+whose row names `ownTemporary` has a temporary of its own,
 `<run temporary>/<step>`. Once the step would be admitted, the runner tries
-its claim through the same owner (`TemporaryAdmission.attempt`): refused, the
-step stays pending, its wait recorded in the runner's name, and until its look
-time a few seconds on it is skipped before admission, so it withholds no slot
-or memory and only that timer asks again, every try being a full disk
-snapshot; admitted, it starts at once with the claim handed to it
-(`NTS_GATE_STEP_DISK`). A step that is then short of slots or memory ends its
-wait, so the recorded wait counts disk alone. The claim is 1.25
-times the largest of the temporary's last few measured peaks in the
-scheduling history, or `unmeasuredDisk` before any is measured. The runner
-samples the temporary while the step runs: one that outgrows its claim is
-stopped and held by name, overrunning its claim by at most what it writes
-between two samples. Its peak is recorded whatever the verdict, and the claim
-released once the step's scope has drained.
+it through the same owner (`TemporaryAdmission.attempt`): statfs on the
+filesystem it writes, against that filesystem's floor, paced so a refusal
+reclaims at most every `RECLAIM_AGAIN_MS`. Refused, the step stays pending,
+holding no slot or memory, its wait recorded in the runner's name, and the
+run reads statfs again each second and on every scheduling pass, before the
+step is weighed for slots or memory, so it is never the step the run
+withholds returned tokens or grows its reservation for. That early reading
+takes nothing: only a step whose slots and memory are granted takes its
+temporary, on a statfs reading made as it starts; admitted, it starts at once with its
+temporary named to it (`NTS_GATE_STEP_DISK`). A step that is then short of
+slots or memory ends its wait, so the recorded wait counts disk alone.
+Nothing sizes, samples or stops the temporary: a write that fills the
+filesystem is ENOSPC, retried as infrastructure. The temporary is removed
+once the step's scope has drained.
 
 **A full-check run is held when it stops progressing, never because higher
 ranks slowed it.** Its bound
@@ -1034,7 +1035,7 @@ lifetime. Direct selections use that same admitted build owner before taking
 step scopes; retries retain the receipt. The scheduled build and doctests
 reuse the prepared artifacts. A selection without doctests performs no
 doctest preparation. The
-build's disk claim includes `nts-dev`, shared with existing claims for that target.
+build is admitted by statfs on its target's filesystem.
 The complete seal verifier is a node-only leaf, `differential/oracle-seal/main.ts`,
 so checking preparation adds no launcher dependencies to the Rust test steps.
 Rust and TypeScript oracle consumers require that inherited sealed image;
@@ -1149,9 +1150,9 @@ until a wide run makes it, and is red at that first run. A
 stale installation catalog owes every Rust target whatever changed, so it
 answers nothing about reach and is refused by name. The step is wide, never a
 landing's: its capture lives in its own temporary, in the run's registered
-temporary under ~/.cache, which the runner claims on disk before the step's
-slots and memory (the step table's `unmeasuredDisk`, below). The step proves
-the handed claim is held, and the capture is removed when the step ends
+temporary under ~/.cache, which the runner admits by statfs before the step's
+slots and memory (the step table's `ownTemporary`, above). The step proves
+its runner admitted exactly that temporary, and the capture is removed when the step ends
 whatever its verdict; `rust-inputs.coverage.json` in the run keeps the
 decision. A local capture from `check.ts rerun ... --trace-rust-inputs`
 is checked with `node tooling/gate/rust-input-coverage.ts <trace> <reports>`,
@@ -1412,9 +1413,19 @@ the tooling strict checker owns the source's type checking.
 - **A full disk is infrastructure, never a verdict.** A command whose own error
   is ENOSPC (an error's code or errno, never a message that quotes another
   process) publishes a `disk-full` instrument through its command entry
-  (`diskFull`, `DiskFullError`). Its disposition is retry: the landing reruns
-  the step once, after its filesystem admits again by statfs, and a second
-  `disk-full` holds the change by name, never retried again.
+  (`diskFull`, `DiskFullError`). A step or landing build that fails with no
+  instrument is `disk-full` only on evidence: the strerror text ("No space left
+  on device" in either case, "(os error 28)"; never the bare token `ENOSPC`,
+  which test names and assertions carry) in the tail of its own output
+  (`diskFullFromOutput`), which keeps the verdict it failed with. Its
+  disposition is retry: the landing reruns the step once, after its
+  filesystem admits again by statfs. A second `disk-full` holds the change by
+  name, never retried again, unless only its output said so: then it takes
+  the verdict it failed with, so a step that prints the text and fails for
+  another reason is red after one retry. The full check reads such a step as
+  the verdict it failed with: a red is measured again at the tip and the last
+  green before any culprit is named, which is its retry once the disk is
+  back. A `disk-full` an errno reported holds the full check's run.
 - **Pool transactions publish state, never scan trees.** The shared
   `nts-pool/.lock` protects only bounded authoritative metadata reads,
   generation comparisons, intent and presence publication, disk wait records
@@ -2332,23 +2343,14 @@ the first node task.
   own profile locks, and report the size against a bound in the hourly count
   ([log](records/notebooks/decisions-log.md#service-incremental-state-is-retained-by-builds-11-25)).
 
-- **Pool preparation validates every registered lease.** Selected-tree
-  intents leave unrelated admissions eligible. Partial Git registrations are
-  observed without turning incomplete non-pool state into a capacity refusal;
-  other trees' receipts cover lease identity without ordinary index/input churn.
-  Shallow registration and per-tree Git/presence receipts catch legacy takes
-  without claim publication;
-  preparation rows expose retries, while metadata-only pins leave the
-  generation unchanged. Legacy disk-held v1 rows normalize before consumption.
-  ([log](records/notebooks/decisions-log.md#stable-broken-heads-are-capacity-observations-11-25)).
+- **Pool preparation validates every registered lease.** Retired:
+  superseded by **Disk admission is statfs against a floor**, which takes no
+  leases or claims ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
-- **Disk-held refusals distinguish bytes from target ownership.** Exact,
-  positive shortfalls and identity-bearing target fences have separate variants
-  and invariants. Both use the disk-held retry route, with current ownership
-  checked before retry; mixed or unknown variants refuse by name. The exact
-  v1 shortfall row without a kind is normalized by readers before storage or
-  retry, preserving queued entries across a service restart.
-  ([log](records/notebooks/decisions-log.md#disk-held-refusals-distinguish-bytes-from-target-ownership-11-24)).
+- **Disk-held refusals distinguish bytes from target ownership.** Retired:
+  superseded by **Disk admission is statfs against a floor**; a disk-held
+  answer names only the statfs reading it was set aside by (`diskHold`)
+  ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
 - **Pool transactions publish state, never scan trees.** Capacity observations
   prepare outside the shared pool lock and validate a monotonic generation
@@ -2851,7 +2853,9 @@ death; an absent timestamp remains explicit after forced termination.
   while the filesystem it writes is at or above its floor; there are no
   promises, claims or forecasts. Below it, reclamation runs by watermark and
   the job waits on statfs. ENOSPC is retried once as infrastructure, then held
-  by name. Clippy has one declared cache on every route
+  by name; one known only from a step's own output takes the verdict it
+  failed with after that retry, and at once in the full check, which measures
+  a red again before acting. Nothing sizes a step's temporary. Clippy has one declared cache on every route
   ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
 - **Compiled cleanup follows observed ownership.** Inactivity and CPU decisions
@@ -3297,8 +3301,8 @@ death; an absent timestamp remains explicit after forced termination.
   before requesting the next phase and waiting for acknowledgement. The runner
   admits any growth and reads both sibling MemoryMax values back before
   acknowledging or returning the old
-  phase's surplus to the ledger. Slots, the step clock and any disk claim keep
-  their original lifetime. The step summary records the phase forecasts,
+  phase's surplus to the ledger. Slots, the step clock and the step's own
+  temporary keep their original lifetime. The step summary records the phase forecasts,
   sampled charge and memory-pressure events
   ([log](records/notebooks/decisions-log.md#fixed-steps-reserve-memory-by-phase-11-27)).
 - **CPU ranks follow the memory ranks** (11-17): the CPU scheduler shares a

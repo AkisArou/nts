@@ -8,9 +8,7 @@ import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
 // **One history of what each step costs, per target**: `steps-v7.json` in
 // <target>/gate-costs (NTS_GATE_COSTS_DIR, where a test's code names its own).
 // For each step, the CPU seconds its checks took when they last passed, and
-// the memory its last few runs held at most, and for a step with a temporary
-// of its own (the step table's `unmeasuredDisk`) the most its temporary held on disk;
-// beside the steps, by key, the
+// the memory its last few runs held at most; beside the steps, by key, the
 // jobs that reserve memory outside any step (memory-ledger.ts's `reserveJob`,
 // `admit.ts --key`): an agent's build, a census run by hand. Every canonical
 // gate run writes it, every job writes its own, and every run reads it. It is
@@ -45,13 +43,10 @@ import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
 // with a desktop running, never has it free. There is no declared number
 // anywhere: the step table names none.
 //
-// **A step's temporary is claimed by what it held.** The runner admits a
-// step's own temporary before its slots and memory (run.mjs), claiming 1.25
-// times the largest of its last few measured peaks of allocated bytes; a
-// step never measured claims the step table's `unmeasuredDisk`.
-// The runner samples the temporary while the step runs and records its peak
-// whatever the verdict, so a capture that outgrew its claim, and was held for
-// it, claims more next time.
+// **Disk is not sized here.** A step's own temporary is admitted by statfs
+// against its filesystem's floor (run.mjs, admission.ts). The disk peaks v6
+// and v7 rows once carried are read and ignored, so no old row reaches
+// scheduling and the next write drops them.
 //
 // **A case can be its own unit.** An elastic step whose cases differ by
 // orders of magnitude keeps a history of its own beside steps-v7.json,
@@ -88,7 +83,7 @@ export type StepSuccessors = Readonly<Record<string, { readonly steps: readonly 
 export type MemoryUnit = "step" | "token";
 /** A key's last few measured peaks, oldest first, in bytes per unit. */
 export type Peaks = { readonly unit: MemoryUnit; readonly peaks: readonly number[] };
-export type StepCosts = { readonly cpu?: number; readonly memory?: Peaks; readonly disk?: Peaks;
+export type StepCosts = { readonly cpu?: number; readonly memory?: Peaks;
   readonly phases?: Readonly<Record<string, readonly number[]>> };
 export type JobBasis = "job" | "worker";
 /** Whole-job bytes, with the actual width that produced the sample. */
@@ -149,12 +144,12 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
     if (!KEY.test(name) || !record(row) || !keys(row, fields)) return empty();
     if (row.cpu !== undefined && !measured(row.cpu)) return empty();
     const memory = row.memory === undefined ? undefined : parsePeaks(row.memory, ["step", "token"]);
-    const disk = row.disk === undefined ? undefined : parsePeaks(row.disk, ["step"]);
     const phases = parsePhases(row.phases);
-    if (memory === null || disk === null || (row.phases !== undefined && !phases) ||
-      (row.cpu === undefined && memory === undefined && disk === undefined && !phases)) return empty();
+    // An old row's disk peaks are read past: disk is admitted by statfs.
+    if (memory === null || (row.phases !== undefined && !phases) ||
+      (row.cpu === undefined && memory === undefined && row.disk === undefined && !phases)) return empty();
     const cpu=value.version!==3&&value.cpu_measure===STEP_CPU_MEASURE?row.cpu:undefined;
-    if(cpu!==undefined||memory||disk||phases)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{}),...(disk?{disk}:{}),...(phases?{phases}:{})});
+    if(cpu!==undefined||memory||phases)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{}),...(phases?{phases}:{})});
   }
   // v6 added step disk peaks to v5's rows; their jobs share one meaning.
   if(value.version!==5&&value.version!==6&&value.version!==COST_HISTORY_VERSION){
@@ -330,14 +325,6 @@ export function peakReservation(peaks: readonly number[]): number {
   return Math.max(LEAST_RESERVATION_BYTES, Math.ceil(RESERVATION_PER_PEAK * Math.max(...peaks) / MIB) * MIB);
 }
 
-/** A step's temporary claim: RESERVATION_PER_PEAK times the largest of its
- * measured disk peaks, in whole MiB, or its step table's unmeasured basis. */
-export function diskClaim(history: CostHistory, step: { readonly name: string; readonly unmeasuredDisk: number }): { bytes: number; basis: "measured" | "unmeasured" } {
-  const peaks = history.steps.get(step.name)?.disk?.peaks;
-  if (!peaks?.length) return { bytes: step.unmeasuredDisk, basis: "unmeasured" };
-  return { bytes: Math.ceil(RESERVATION_PER_PEAK * Math.max(...peaks) / MIB) * MIB, basis: "measured" };
-}
-
 /**
  * What an elastic step's held tokens are counted for: each sized one at its
  * size, the rest at the step's unit. Held tokens of its unit alone are
@@ -430,8 +417,6 @@ export type StepObservation = {
   memory?: { unit: "step" | "token"; peak: number };
   /** Sampled ledger charge by ordered phase, independent of the whole-step peak. */
   phases?: readonly { name: string; peak: number }[];
-  /** The most its own temporary held on disk, in allocated bytes, whatever its verdict. */
-  disk?: { peak: number };
 };
 export type JobObservation = {key:string;basis:JobBasis;peak:number;width:number};
 
@@ -464,13 +449,12 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
       const was = steps.get(row.name) ?? {};
       const cpu = row.verdict === "PASS" && measured(currentStepCpu(row)) ? row.cpu : was.cpu;
       const memory = row.memory && bytes(row.memory.peak) ? appended(was.memory, row.memory.unit, row.memory.peak) : was.memory;
-      const disk = row.disk && bytes(row.disk.peak) ? appended(was.disk, "step", row.disk.peak) : was.disk;
       const phases = new Map(Object.entries(was.phases ?? {}));
       for (const phase of row.phases ?? []) {
         if (!KEY.test(phase.name) || !bytes(phase.peak)) continue;
         phases.set(phase.name, [...(phases.get(phase.name) ?? []), phase.peak].slice(-KEPT_PEAKS));
       }
-      if (cpu !== undefined || memory !== undefined || disk !== undefined || phases.size) steps.set(row.name, { ...(cpu !== undefined ? { cpu } : {}), ...(memory ? { memory } : {}), ...(disk ? { disk } : {}),
+      if (cpu !== undefined || memory !== undefined || phases.size) steps.set(row.name, { ...(cpu !== undefined ? { cpu } : {}), ...(memory ? { memory } : {}),
         ...(phases.size ? {phases:Object.fromEntries(phases)} : {}) });
     }
     for (const row of observed.jobs ?? []) {

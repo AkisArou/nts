@@ -131,11 +131,12 @@ const first = spawnSync(fileObserver?.executable??process.execPath, cargoTrace?(
 let cargoImageFailure;
 try{await cargoImageSession?.finish();}catch(error){if(isCommandExit(error))throw error;cargoImageFailure=error;}
 const firstOut = `${first.stdout ?? ""}${first.stderr ?? ""}`;
-// A denied build emitted no Cargo artifact. Preserve its primary receipt
-// before a missing artifact or observer stream can replace that cause.
+// A build its disk stopped (ENOSPC, published by its owner as disk-full)
+// emitted no Cargo artifact. Preserve that receipt before a missing artifact
+// or observer stream can replace its cause.
 const buildInstrument=process.env.NTS_GATE_STEP_RESULT&&process.env.NTS_GATE_STEP&&process.env.NTS_GATE_STEP_ATTEMPT
   ?readStepInstrument(process.env.NTS_GATE_STEP_RESULT,process.env.NTS_GATE_STEP,process.env.NTS_GATE_STEP_ATTEMPT):undefined;
-if(buildInstrument?.kind==='disk-capacity'){
+if(buildInstrument?.kind==='disk-full'){
   console.error(firstOut);exitCommand(2);
 }
 /** @type {ToolingInstrumentError|undefined} */

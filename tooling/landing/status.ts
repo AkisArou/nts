@@ -60,7 +60,7 @@ export function landingStatus(root: string, home:string, now:number): LandingSta
     checking: checking && { ...change(checking), phase: checking.phase ?? null, base: checking.base ?? null, tip: checking.tip ?? null, run: checking.run ?? null,
       started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000) },
     waiting: queue.waiting().map(change),
-    held: queue.held().map(e => {const answer=queue.result(e.id);return { ...change(e), message: answer?.message ?? "",...(answer?.retryDisk?.length?{retryWhen:'disk-capacity' as const}:{}) };}),
+    held: queue.held().map(e => {const answer=queue.result(e.id);return { ...change(e), message: answer?.message ?? "",...(answer?.diskHold?{retryWhen:'disk-capacity' as const}:{}) };}),
     day: { landed: count("landed"), refused: count("refused"), held: count("held"), withdrawn: count("withdrawn"),
       median_wall_s: walls.length ? walls[Math.floor((walls.length - 1) / 2)]! : null, max_wall_s: walls.at(-1) ?? null },
     recent: results.slice(-RECENT).map(r => ({

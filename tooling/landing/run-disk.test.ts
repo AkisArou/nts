@@ -107,6 +107,25 @@ test('a disk-full step runs again once after readmission; a second disk-full hol
   }
 });
 
+test('a step whose own output says ENOSPC runs again once; printing it and failing for another reason is red after that one retry',t=>{
+  // output-disk-full: the text, then a pass once the disk admits again.
+  // prints-disk-full: the text every time, and a failure of its own.
+  for(const control of ['output-disk-full','prints-disk-full']){
+    const f=fixture(t);f.control('tests',control);
+    const result=inUnit(t,f,['tests']);
+    const [tests]=result.steps;
+    assert.equal(f.calls().filter(call=>call.startsWith('tests ')).length,2,`${control}: exactly one retry`);
+    assert.equal(tests?.attempt,2,`${control}: its second attempt is its verdict`);
+    if(control==='output-disk-full'){
+      assert.equal(result.state,'green',result.message);assert.equal(tests?.verdict,'PASS');
+    }else{
+      assert.equal(result.state,'red',result.message);assert.equal(tests?.verdict,'FAIL');
+      assert.equal(tests?.reason,'exit 1; disk full again after one retry');
+      assert.match(result.message,/^tests FAIL; log /);
+    }
+  }
+});
+
 test('a compile error in the real build owner publishes no instrument and refuses the change',t=>{
   // The landing's build now carries the step-result protocol: a compile error must stay the change's own failure.
   const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:60*2**30,freeInodes:100}});

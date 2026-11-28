@@ -18,7 +18,7 @@ import { instrumentPolicy, publishToolingFailure, readStepInstrument } from "./s
 import { HostStateError } from "./host-state.ts";
 import { completedHostFault } from "./tooling-test-runner.ts";
 import { readRunLifecycle } from "./run-lifecycle.ts";
-import { COST_HISTORY_NAME, COST_HISTORY_VERSION, readCostHistory, usableWidth } from "./step-scheduling.ts";
+import { COST_HISTORY_NAME, COST_HISTORY_VERSION, usableWidth } from "./step-scheduling.ts";
 import { STEPS } from "./step-table.mjs";
 import { spawnTest, waitFor } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
@@ -237,6 +237,8 @@ type FixtureRun = { owned?: Record<string, string>; format?: string[]; advance?:
   /** Step table fields beside the bounds; observations beside the counters; a scheduling history the run starts from; `records` waiting for `format`'s disk wait. */
   rows?: Record<string, Record<string, unknown>>; observations?: NonNullable<Parameters<typeof gateFixtureMemory>[2]>;
   history?: unknown; recordsFreesDisk?: boolean;
+  /** records frees format's disk until format's wait ends, then takes it below the floor again and ends; licenses, after records, says whether format started, then frees the disk. */
+  diskFlips?: boolean;
   /** While format waits for disk, records (elastic) takes this many pairs of tokens at once and returns them, before it frees the disk. */
   recordsTokenPairs?: number; phaseFixture?: "empty" | "measured" | "runaway" };
 
@@ -245,7 +247,7 @@ type FixtureRun = { owned?: Record<string, string>; format?: string[]; advance?:
  * stopped by name: `format` runs its command or never finishes, `records`
  * finishes at once.
  */
-function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, recordsTokenPairs = 0, phaseFixture }: FixtureRun = {}) {
+function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, diskFlips = false, recordsTokenPairs = 0, phaseFixture }: FixtureRun = {}) {
   // The run's own TMPDIR inside a gate; the runner's directory sits under the fixture's HOME/.cache.
   const own = newTestScratch("step-bound");
   t.after(() => { writeFileSync(join(own, "release"), "the test is over"); removable(own); rmSync(own, { recursive: true, force: true }); });
@@ -279,7 +281,7 @@ import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node
 import { dirname } from "node:path";
 import { spawnSync } from "node:child_process";
 import { durableRecord } from ${JSON.stringify(pathToFileURL(join(source, "durable-record.ts")).href)};
-const own = ${JSON.stringify(own)}, format = ${JSON.stringify(format ?? null)}, advance = ${JSON.stringify(advance ?? null)}, recordsFreesDisk = ${JSON.stringify(recordsFreesDisk)}, recordsTokenPairs = ${JSON.stringify(recordsTokenPairs)};
+const own = ${JSON.stringify(own)}, format = ${JSON.stringify(format ?? null)}, advance = ${JSON.stringify(advance ?? null)}, recordsFreesDisk = ${JSON.stringify(recordsFreesDisk)}, diskFlips = ${JSON.stringify(diskFlips)}, recordsTokenPairs = ${JSON.stringify(recordsTokenPairs)};
 const observations = ${JSON.stringify(memory.NTS_HOST_OBSERVATIONS)};
 const phaseFixture = ${JSON.stringify(phaseFixture ?? null)};
 const step = process.env.NTS_GATE_STEP;
@@ -316,9 +318,33 @@ if (phaseFixture) {
   console.log(step + " phase fixture complete");
 } else {
 const release = () => new Promise(resolve => { const watcher = watch(own, () => { if (existsSync(own + "/release")) { watcher.close(); resolve(); } }); });
-// A step handed its temporary's claim says what it was handed, and that it ran.
+// A step handed its temporary says what it was handed, and that it ran.
 if (process.env.NTS_GATE_STEP === "format") durableRecord(own + "/format-started.json", { disk: process.env.NTS_GATE_STEP_DISK ? JSON.parse(process.env.NTS_GATE_STEP_DISK) : null });
-if (process.env.NTS_GATE_STEP === "records" && recordsFreesDisk) {
+if (diskFlips && (process.env.NTS_GATE_STEP === "records" || process.env.NTS_GATE_STEP === "licenses")) {
+  const { DiskCapacity } = await import(${JSON.stringify(pathToFileURL(join(source, "disk-capacity.ts")).href)});
+  const capacity = new DiskCapacity({});
+  const formatWaits = () => capacity.diskWaits().some(wait => wait.path.endsWith("/format"));
+  // Each wait is published whole into the capacity's own file: watch it.
+  const until = condition => new Promise(resolve => {
+    const watcher = watch(dirname(capacity.waitStateFile), () => { if (condition()) { watcher.close(); resolve(); } });
+    if (condition()) { watcher.close(); resolve(); }
+  });
+  const disk = freeBytes => { const value = JSON.parse(readFileSync(observations, "utf8")); value.disk = { freeBytes, freeInodes: 2 ** 30 }; durableRecord(observations, value, { compact: true }); };
+  await until(formatWaits);
+  if (process.env.NTS_GATE_STEP === "records") {
+    // Disk enough while records still holds a slot format needs: statfs
+    // admits format, which is then short of slots and ends its wait.
+    disk(2 ** 52);
+    await until(() => !formatWaits());
+    // Below the floor again before format's slots free.
+    disk(39 * 2 ** 30);
+    durableRecord(own + "/flipped.json", { formatStarted: existsSync(own + "/format-started.json") });
+  } else {
+    // format's slots are free and its disk is below the floor: it must wait.
+    durableRecord(own + "/while-refused.json", { formatStarted: existsSync(own + "/format-started.json") });
+    disk(2 ** 52);
+  }
+} else if (process.env.NTS_GATE_STEP === "records" && recordsFreesDisk) {
   // While format waits for disk: what the runner holds for it, then disk enough.
   const { DiskCapacity } = await import(${JSON.stringify(pathToFileURL(join(source, "disk-capacity.ts")).href)});
   const { readRunLifecycle } = await import(${JSON.stringify(pathToFileURL(join(source, "run-lifecycle.ts")).href)});
@@ -411,7 +437,7 @@ fi
     ...Object.entries(planned.env).filter(([, value]) => value !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")], { encoding: "utf8" });
   type Row = { name: string; verdict: string; reason: string; log: string; bound_s: number; bound_basis: string; wall: number; bound_cpu_s: number;
-    disk?: { bytes: number; basis: string; peak_bytes: number; attempts: number; waited_s: number };
+    disk?: { attempts: number; waited_s: number };
     memory: { phases?: {name:string;phase_sized:boolean;reserved_bytes:number;grant_bytes:number;killed:number;over:boolean}[] };
     bound_clock: { execution_s: number; admission_wait_s: Partial<Record<string, number>>; cpu_s: number; cpu_lost_s: number; stalled_s: number };
     instrument?: { kind: string; verdict: string; reason: string }; scope?: { populated: number } };
@@ -538,72 +564,87 @@ test("a step that spins while its disk wait is recorded is still stopped at its 
 });
 
 const GiB = 2 ** 30;
-/** The claim `format` was handed, and its history's disk peaks after the run. */
-const handed = (own: string) => (JSON.parse(readFileSync(join(own, "format-started.json"), "utf8")) as { disk: { path: string; bytes: number; id: string } | null }).disk;
-const diskPeaks = (run: { costs: string }) => readCostHistory(join(run.costs, COST_HISTORY_NAME), () => {}).steps.get("format")?.disk?.peaks;
+/** The temporary `format` was handed, and its history's row after the run. */
+const handed = (own: string) => (JSON.parse(readFileSync(join(own, "format-started.json"), "utf8")) as { disk: { path: string; id: string } | null }).disk;
+const formatHistory = (run: { costs: string }) => JSON.parse(readFileSync(join(run.costs, COST_HISTORY_NAME), "utf8")).steps.format as Record<string, unknown> | undefined;
 
-test("a step waiting for its temporary's disk holds neither slots nor memory, and starts with the claim once the disk frees", t => {
-  // The fixture's disk is 1 GiB below the floor; format's temporary
-  // asks 2 GiB, never measured. records, running beside it, sees format's
-  // wait recorded while format has not started and only records runs, then
-  // frees the disk.
+test("a step waiting for its temporary's disk holds neither slots nor memory, and starts with its temporary once statfs admits it", t => {
+  // The fixture's disk is 1 GiB below the floor. records, running beside
+  // format, sees format's wait recorded while format has not started and
+  // only records runs, then frees the disk.
   const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
-  const ran = runFixture(t, "format records", { format: 30, records: 30 }, { rows: { format: { unmeasuredDisk: 2 * GiB } }, observations: { disk: tight }, recordsFreesDisk: true, format: ["true"] });
+  const ran = runFixture(t, "format records", { format: 30, records: 30 }, { rows: { format: { ownTemporary: true } }, observations: { disk: tight }, recordsFreesDisk: true, format: ["true"] });
   assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
   assert.equal(ran.format.verdict, "PASS", ran.format.reason);
   const own = ran.own;
-  const seen = JSON.parse(readFileSync(join(own, "while-waiting.json"), "utf8")) as { waits: { path: string; bytes: number }[]; formatStarted: boolean; lifecycle: { running: string[] } };
+  const seen = JSON.parse(readFileSync(join(own, "while-waiting.json"), "utf8")) as { waits: { path: string; bytes: number; freeBytes: number; floorBytes: number }[]; formatStarted: boolean; lifecycle: { running: string[] } };
   assert.equal(seen.formatStarted, false, "format did not start while it waited");
   assert.deepEqual(seen.lifecycle.running, ["records"], "only records ran: format held no slot and no memory of the run");
-  assert.deepEqual(seen.waits.map(wait => [wait.path.split("/").at(-1), wait.bytes]), [["format", 2 * GiB]], "its wait was recorded, in its runner's name");
-  const claim = handed(own);
-  assert.ok(claim && claim.path.endsWith("/format") && claim.bytes === 2 * GiB, JSON.stringify(claim));
-  assert.match(ran.result.stdout, /disk: format's temporary \(2\.0 GiB, unmeasured\) waits for /);
+  assert.deepEqual(seen.waits.map(wait => [wait.path.split("/").at(-1), wait.bytes, wait.freeBytes < wait.floorBytes]), [["format", 0, true]],
+    "its wait was recorded in its runner's name, statfs below the floor, with no bytes claimed");
+  const temporary = handed(own);
+  assert.ok(temporary && temporary.path.endsWith("/format") && !("bytes" in temporary), JSON.stringify(temporary));
+  assert.match(ran.result.stdout, /disk: format's temporary waits for disk: 39\.0 GiB free, below the 40\.0 GiB floor/);
   assert.ok(ran.format.disk!.waited_s > 0 && ran.format.disk!.attempts >= 2, `its summary names the wait: ${JSON.stringify(ran.format.disk)}`);
 });
 
-test("a step waiting for disk is asked again only at its look time, and keeps back no slot from an elastic neighbour returning tokens", t => {
+test("a step waiting for disk keeps back no slot from an elastic neighbour returning tokens, and starts once the disk frees", t => {
   // format needs both slots and its disk is below the floor; records, elastic,
   // takes both slots and returns them 300 times while format waits, each
-  // return a scheduling pass. A step that withheld returned tokens for itself
-  // would hold records' second token back; one asked again on every pass
-  // would try its disk hundreds of times.
+  // return a scheduling pass. A refused step that were weighed for slots
+  // would be the step the run withholds returned tokens for, and records'
+  // second token would never come back while format cannot start.
   const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
   const ran = runFixture(t, "format records", { format: 60, records: 60 }, {
-    rows: { format: { unmeasuredDisk: 2 * GiB, slots: 2, min: 2 }, records: { elastic: true, slots: 2 } },
+    rows: { format: { ownTemporary: true, slots: 2, min: 2 }, records: { elastic: true, slots: 2 } },
     observations: { disk: tight }, recordsFreesDisk: true, recordsTokenPairs: 300, format: ["true"] });
   assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
   assert.equal(ran.format.verdict, "PASS", ran.format.reason);
   const neighbour = JSON.parse(readFileSync(join(ran.own, "neighbour.json"), "utf8")) as { pairs: number; formatStarted: boolean };
   assert.deepEqual(neighbour, { pairs: 300, formatStarted: false }, "records held both slots on every pass while format waited");
-  // format was pending at most while records ran, and one look later.
-  const disk = ran.format.disk!, pendingAtMost = ran.records.wall + 5;
-  t.diagnostic(`format: ${JSON.stringify(disk)}; records ran ${ran.records.wall} s`);
-  assert.ok(disk.attempts <= 2 + Math.ceil(pendingAtMost / 5), `about one try per 5 s look: ${disk.attempts} tries in at most ${pendingAtMost} s pending`);
-  assert.ok(disk.waited_s > 0 && disk.waited_s <= pendingAtMost, `its disk wait alone: ${disk.waited_s} s`);
-  assert.equal(disk.bytes, 2 * GiB);
+  assert.ok(ran.format.disk!.waited_s > 0, `format waited for disk, then started: ${JSON.stringify(ran.format.disk)}`);
 });
 
-test("a step's temporary claims what it was measured to hold, with the margin, and records what it held this time", t => {
-  // A history with one measured peak of 3 GiB: the claim is 1.25 times it,
-  // not the table's unmeasured 1 GiB; this run's temporary holds 2 GiB,
-  // which joins the peaks.
-  const history = { version: 6, cpu_measure: STEP_CPU_MEASURE, steps: { format: { disk: { unit: "step", peaks: [3 * GiB] } } }, jobs: {} };
-  const ran = runFixture(t, "format", { format: 30 }, { rows: { format: { unmeasuredDisk: GiB } }, observations: { allocated: { kind: "fixed", defaultBytes: 2 * GiB } }, history, format: ["true"] });
+test("a step statfs admitted while short of slots starts only on a fresh reading: below the floor again by then, it waits", t => {
+  // format needs both slots; records holds one while it frees the disk, so
+  // format is admitted by statfs but short of slots, then takes the disk
+  // below the floor again and ends. licenses, after records, takes the other
+  // slot only because format, its slots free, is refused disk once more.
+  const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
+  const ran = runFixture(t, "format records licenses", { format: 60, records: 60, licenses: 60 }, {
+    rows: { format: { ownTemporary: true, slots: 2, min: 2 }, licenses: { after: ["records"], needs: [] } },
+    observations: { disk: tight }, diskFlips: true, format: ["true"] });
   assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
   assert.equal(ran.format.verdict, "PASS", ran.format.reason);
-  assert.equal(handed(ran.own)?.bytes, Math.ceil(1.25 * 3 * 1024) * 2 ** 20);
-  assert.deepEqual(diskPeaks(ran), [3 * GiB, 2 * GiB]);
+  const flipped = JSON.parse(readFileSync(join(ran.own, "flipped.json"), "utf8")) as { formatStarted: boolean };
+  assert.equal(flipped.formatStarted, false, "short of slots, format had not started when the disk fell below the floor again");
+  const refused = JSON.parse(readFileSync(join(ran.own, "while-refused.json"), "utf8")) as { formatStarted: boolean };
+  assert.equal(refused.formatStarted, false, "its slots free, format read statfs again and waited instead of starting below the floor");
+  assert.ok(ran.format.disk!.waited_s > 0 && ran.format.disk!.attempts >= 3, `its summary names the wait: ${JSON.stringify(ran.format.disk)}`);
+  assert.match(ran.result.stdout, /disk: format's temporary waits for disk: 39\.0 GiB free/);
 });
 
-test("a step whose temporary outgrows its claim is stopped and held by name, and its next claim covers what it held", t => {
-  // Unmeasured, format claims 1 GiB; its temporary holds 2 GiB.
-  const ran = runFixture(t, "format", { format: 30 }, { rows: { format: { unmeasuredDisk: GiB } }, observations: { allocated: { kind: "fixed", defaultBytes: 2 * GiB } } });
-  assert.equal(ran.result.status, 1, ran.result.stdout + ran.result.stderr);
-  assert.equal(ran.format.verdict, "INSTRUMENT", ran.result.stdout);
-  assert.equal(ran.format.reason, "its temporary outgrew its disk claim of 1.0 GiB (unmeasured): it holds 2.0 GiB");
+test("a step's temporary is admitted by statfs alone above the floor, whatever an old history's disk peaks say, and leaves no disk peak", t => {
+  // A v7 history from before statfs admission says format's temporary held
+  // 3 PiB, far beyond the fixture's free disk; the disk itself is above the
+  // floor. The old claim would have waited forever.
+  const history = { version: 7, cpu_measure: STEP_CPU_MEASURE, steps: { format: { disk: { unit: "step", peaks: [3 * 2 ** 50] } } }, jobs: {} };
+  const ran = runFixture(t, "format", { format: 30 }, { rows: { format: { ownTemporary: true } }, history, format: ["true"] });
+  assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
+  assert.equal(ran.format.verdict, "PASS", ran.format.reason);
+  assert.ok(handed(ran.own)?.path.endsWith("/format"));
+  assert.deepEqual(ran.format.disk, { attempts: 1, waited_s: 0 }, "admitted on its first statfs reading, with no wait");
+  assert.doesNotMatch(ran.result.stdout, /disk: format's temporary/);
+  assert.equal(formatHistory(ran)?.disk, undefined, "the run's history keeps no disk peak");
+});
+
+test("a step whose temporary grows past what an old claim allowed runs to its own verdict", t => {
+  // The host says format's temporary holds 2 GiB, past the 1 GiB an
+  // unmeasured claim once allowed; nothing samples or stops it for that.
+  const ran = runFixture(t, "format", { format: 30 }, { rows: { format: { ownTemporary: true } }, observations: { allocated: { kind: "fixed", defaultBytes: 2 * GiB } }, format: ["true"] });
+  assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
+  assert.equal(ran.format.verdict, "PASS", ran.format.reason);
   assert.equal(ran.format.scope?.populated, 0, "its scope was drained");
-  assert.deepEqual(diskPeaks(ran), [2 * GiB]);
 });
 
 // One gate CPU, outside the measurement CPUs, for a control and its competitor alike.

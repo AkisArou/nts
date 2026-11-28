@@ -104,7 +104,7 @@ export async function drain(config: Config): Promise<Drained> {
     const disk=(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target);
     for (;;) {
       if(withdrawals.error){watcherFailed(withdrawals.error);return {state:'held',answered};}
-      for(const held of queue.held())if(queue.result(held.id)?.retryDisk?.length&&queue.withdrawRequested(held.id)){
+      for(const held of queue.held())if(queue.result(held.id)?.diskHold&&queue.withdrawRequested(held.id)){
         if(queue.withdraw(held.id)==='withdrawn'){const result=queue.result(held.id)!;answered.push(result);config.log(`WITHDRAWN ${held.id}: ${result.message}`);}
       }
       // A change whose selection builds is set aside while the target's
@@ -112,7 +112,7 @@ export async function drain(config: Config): Promise<Drained> {
       // passes it. The set-aside ones return at their original arrival once
       // statfs admits again, read at most every diskRecheckMs, reclaiming at
       // most every RECLAIM_AGAIN_MS (DiskCapacity.paced).
-      const diskHeld=queue.held().filter(held=>queue.result(held.id)?.retryDisk?.length&&!queue.withdrawRequested(held.id));
+      const diskHeld=queue.held().filter(held=>queue.result(held.id)?.diskHold&&!queue.withdrawRequested(held.id));
       const reading=diskHeld.length?disk.read().reading:undefined;
       if(reading?.admitted)for(const held of diskHeld){
         const answer=queue.result(held.id)!;
@@ -291,8 +291,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       if(steps.includes('build')||steps.includes('doctests')){
         const {reading}=(disk??(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target)).read();
         if(!reading.admitted)return { answer: queue.answer(entry,{state:'held',base,tip,run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
-          retryDisk:[{kind:'shortfall',root:resolve(config.tree),target:resolve(config.target),outputs:['nts-dev'],shortBytes:reading.floorBytes-reading.freeBytes,
-            freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,buildReservedBytes:0,temporaryReservedBytes:0}]}) };
+          diskHold:{target:resolve(config.target),freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount}}) };
       }
       try { config.prepare(tip); }
       catch (error) { return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` }) }; }

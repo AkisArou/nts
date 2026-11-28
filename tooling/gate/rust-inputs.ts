@@ -43,10 +43,10 @@ runAsCommand(import.meta.url,async()=>{
   const context=JSON.parse(raw) as Context,capture=join(context.temporary.path,'rust-inputs');
   // The runner's admission, for exactly this temporary: never one of the step's own.
   const handed=process.env.NTS_GATE_STEP_DISK;
-  if(!handed)throw new ToolingInstrumentError('tooling-setup','rust-inputs runs with the disk claim its runner hands it (NTS_GATE_STEP_DISK)');
-  const claim=JSON.parse(handed) as {path:string;bytes:number;id:string};
-  if(claim.path!==capture)throw new ToolingInstrumentError('tooling-setup',`rust-inputs: its runner admitted ${claim.path}, not ${capture}`);
-  console.log(`  capture: ${capture}, admitted by its runner (${(claim.bytes/2**30).toFixed(1)} GiB expected)`);
+  if(!handed)throw new ToolingInstrumentError('tooling-setup','rust-inputs runs with the temporary its runner admits for it (NTS_GATE_STEP_DISK)');
+  const admitted=JSON.parse(handed) as {path:string;id:string};
+  if(admitted.path!==capture)throw new ToolingInstrumentError('tooling-setup',`rust-inputs: its runner admitted ${admitted.path}, not ${capture}`);
+  console.log(`  capture: ${capture}, admitted by its runner`);
   registerCommandCloser('rust-inputs capture',{close:()=>{rmSync(capture,{recursive:true,force:true});}});
   const trace=join(capture,'trace'),reports=join(capture,'reports');mkdirSync(trace,{recursive:true});
   // The traced run is this step's own tests.mjs, in this step's environment.

@@ -210,7 +210,8 @@ test('ENOSPC is classified by an error\'s structure or a process\'s own error ou
   assert.equal(diskFull({errno:-28}),true);
   assert.equal(diskFull(new AggregateError([Error('other'),enospc])),true);
   assert.equal(diskFull(Error('capture failed',{cause:enospc})),true);
-  for(const text of ['error: failed to write: No space left on device (os error 28)','write /x: ENOSPC','could not compile: No space left on device'])assert.equal(diskFull(text),true,text);
+  for(const text of ['error: failed to write: No space left on device (os error 28)','Error: ENOSPC: no space left on device, write','could not compile: No space left on device'])assert.equal(diskFull(text),true,text);
+  assert.equal(diskFull('write /x: ENOSPC'),false,'the bare token is no evidence: test names and assertions carry it');
   // A message is another process's words: the classifier's own test output, say.
   assert.equal(diskFull(Error('expected output: No space left on device')),false);
   for(const text of ['os error 280','Permission denied (os error 13)','space left on device: plenty'])assert.equal(diskFull(text),false,text);

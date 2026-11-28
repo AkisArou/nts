@@ -102,10 +102,10 @@ import {pinBinaries as leaseBinaries} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
-import {CaseBudgetError, ToolingInstrumentError, instrumentPolicy, readStepInstrument} from "./step-result.ts";
+import {CaseBudgetError, ToolingInstrumentError, diskFullFromOutput, instrumentPolicy, readStepInstrument} from "./step-result.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
-import {RESERVATION_PER_PEAK, diskClaim, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {RESERVATION_PER_PEAK, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
 import {RunLifecycleFeed} from "./run-lifecycle.ts";
@@ -480,8 +480,8 @@ function stepEnv(step, slots, scope, phaseHandoff) {
   if (phaseHandoff) e[STEP_PHASE_CHANNEL] = phaseHandoff;
   else delete e[STEP_PHASE_CHANNEL];
   delete e.NTS_GATE_STEP_DISK;
-  const claim = diskClaims.get(step.name);
-  if (claim?.lease) e.NTS_GATE_STEP_DISK = JSON.stringify({ path: claim.path, bytes: claim.bytes, id: claim.lease.id });
+  const temporary = diskAdmissions.get(step.name);
+  if (temporary?.lease) e.NTS_GATE_STEP_DISK = JSON.stringify({ path: temporary.path, id: temporary.lease.id });
   e.NTS_GATE_STEP_ATTEMPT = RUN_DIR;
   e.NTS_GATE_STEP_RESULT = join(RUN_DIR, `${step.name}.instrument.json`);
   // What its tools size their workers by. Separately capped supervisor and
@@ -958,115 +958,93 @@ const MEMORY = new Map();
 const observations = new Map();
 const phaseObservations = new Map();
 // ---------------------------------------------------------------------------
-// A step's own temporary (the step table's `unmeasuredDisk`).
+// A step's own temporary (the step table's `ownTemporary`).
 //
-// **The runner claims a step's temporary before its slots and memory**, so
+// **The runner admits a step's temporary before its slots and memory**, so
 // neither is held while the step waits for the other. Once the step would be
-// admitted, the runner tries its claim (TemporaryAdmission.attempt, the one
-// owner of a disk wait) at <run temporary>/<step>: refused, the step stays
-// pending, holding nothing, its wait recorded in the runner's own name for
-// the full check's run bound to name, and asked again every DISK_LOOK_MS;
-// admitted, it starts at once with the claim handed to it as
-// NTS_GATE_STEP_DISK. Until its look time a step refused disk is skipped
-// before admission, like a step waiting for another: it withholds no slot or
-// memory, and only the timer asks again, since every try is a full disk
-// snapshot. A step that is then short of slots or memory ends its wait, so
-// the recorded wait and its "admitted after" count disk alone. The claim is what the step's temporary was measured to
-// hold (step-scheduling.ts's diskClaim). While the step runs the runner
-// samples the temporary every DISK_SAMPLE_MS: one that outgrows its claim is
-// stopped through its scope and held by name, so it overruns its claim by at
-// most what it writes between two samples, never the floor beneath every
-// claim. Its peak is recorded whatever the verdict; the claim is released,
-// and the temporary removed, once the step's scope has drained.
+// admitted, the runner tries its temporary (TemporaryAdmission.attempt, the
+// one owner of a disk wait) at <run temporary>/<step>: statfs on the
+// filesystem it writes, against that filesystem's floor (disk-floors.ts),
+// paced so a refusal reclaims at most every RECLAIM_AGAIN_MS. Refused, the
+// step stays pending, holding nothing, its wait recorded in the runner's own
+// name for the full check's run bound to name, and the run reads statfs
+// again every DISK_READ_MS. On every pass a refused step reads statfs again
+// before slots and memory are weighed, so it never becomes the step the run
+// withholds returned tokens or grows its reservation for; admitted, it starts at once with its temporary
+// named to it as NTS_GATE_STEP_DISK. A step that is then short of slots or
+// memory ends its wait, so the recorded wait and its "admitted after" count
+// disk alone. Nothing is sized or claimed: a write that runs the
+// filesystem out is ENOSPC, retried as infrastructure (disk-full). The
+// temporary is removed once the step's scope has drained.
 // ---------------------------------------------------------------------------
-const DISK_LOOK_MS = 5000, DISK_SAMPLE_MS = 2000;
-/** @typedef {{ bytes: number, basis: "measured" | "unmeasured", path: string, lease: import("./disk-capacity.ts").TemporaryDiskLease | null, peak: number, attempts: number, lookAt: number, waitedMs: number, waitingSince: number | null, admission: TemporaryAdmission }} DiskClaim */
-/** @type {Map<string, DiskClaim>} */
-const diskClaims = new Map();
-/** @type {Map<string, { peak: number }>} */
-const diskObservations = new Map();
-/** What each step's claim was, for its summary row. @type {Map<string, { bytes: number, basis: string, peak_bytes: number, attempts: number, waited_s: number }>} */
+const DISK_READ_MS = 1000;
+/** @typedef {{ path: string, lease: import("./disk-capacity.ts").TemporaryDiskLease | null, attempts: number, waitedMs: number, waitingSince: number | null, admission: TemporaryAdmission }} DiskAdmission */
+/** @type {Map<string, DiskAdmission>} */
+const diskAdmissions = new Map();
+/** How each step's temporary was admitted, for its summary row. @type {Map<string, { attempts: number, waited_s: number }>} */
 const diskSummaries = new Map();
 /** @type {ReturnType<typeof setTimeout> | null} */
-let diskLook = null;
+let diskRead = null;
 /** @param {unknown} error */
 const errorText = error => error instanceof Error ? error.message : String(error);
 /**
- * True once the step's claim is held, null while it waits for disk, false when it cannot be claimed (the step is finished).
- * @param {{ name: string, unmeasuredDisk: number }} step
+ * True once the step's temporary is admitted, null while it waits for disk, false when it cannot be admitted (the step is finished).
+ * Only a step about to start, its slots and memory granted, takes the
+ * temporary (`take`); a step asked before them learns only whether statfs
+ * still refuses it, so every start rests on a reading taken as it starts.
+ * @param {string} name
+ * @param {boolean} [take]
  * @returns {boolean | null}
  */
-function claimDisk(step) {
-  let claim = diskClaims.get(step.name);
+function admitDisk(name, take = true) {
+  let admission = diskAdmissions.get(name);
   /** @param {unknown} error */
   const refuse = error => {
     if (isCommandExit(error)) throw error;
-    const reason = `its temporary cannot be claimed: ${errorText(error)}`;
-    pending = pending.filter(name => name !== step.name);
-    finish(step.name, "INSTRUMENT", reason, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
-    report(step.name);
+    const reason = `its temporary cannot be admitted: ${errorText(error)}`;
+    pending = pending.filter(pendingName => pendingName !== name);
+    finish(name, "INSTRUMENT", reason, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
+    report(name);
     return false;
   };
   try {
-    if (!claim) {
-      const sized = diskClaim(HISTORY, step), temporary = JSON.parse(env[ENVIRONMENT_CONTEXT]).temporary, path = join(temporary.path, step.name);
-      claim = { ...sized, path, lease: null, peak: 0, attempts: 0, lookAt: 0, waitedMs: 0, waitingSince: null,
-        admission: new TemporaryAdmission({ path, context: { kind: "gate", temporary }, reservedBytes: sized.bytes, host, env }) };
-      diskClaims.set(step.name, claim);
+    if (!admission) {
+      const temporary = JSON.parse(env[ENVIRONMENT_CONTEXT]).temporary, path = join(temporary.path, name);
+      admission = { path, lease: null, attempts: 0, waitedMs: 0, waitingSince: null,
+        admission: new TemporaryAdmission({ path, context: { kind: "gate", temporary }, host, env }) };
+      diskAdmissions.set(name, admission);
     }
-    if (claim.lease) return true;
-    claim.attempts++;
-    const admitted = claim.admission.attempt({ what: `${step.name}'s temporary (${gib(claim.bytes)}, ${claim.basis})`, report: line => process.stdout.write(`  ${line}\n`) });
-    if (admitted) { endDiskWait(claim); claim.lease = admitted.lease; return true; }
+    if (admission.lease) return true;
+    admission.attempts++;
+    const admitted = admission.admission.attempt({ what: `${name}'s temporary`, report: line => process.stdout.write(`  ${line}\n`) });
+    if (admitted) {
+      endDiskWait(admission);
+      if (take) admission.lease = admitted.lease; else admitted.lease.release();
+      return true;
+    }
   } catch (error) { if (isCommandExit(error)) throw error; return refuse(error); }
-  claim.waitingSince ??= host.now();
-  claim.lookAt = host.now() + DISK_LOOK_MS;
-  diskLook ??= setTimeout(() => { diskLook = null; schedule(); }, DISK_LOOK_MS);
+  admission.waitingSince ??= host.now();
+  diskRead ??= setTimeout(() => { diskRead = null; schedule(); }, DISK_READ_MS);
   return null;
 }
-/** @param {string} name a step refused disk, before its look time */
-const diskBlocked = name => { const claim = diskClaims.get(name); return Boolean(claim && !claim.lease && host.now() < claim.lookAt); };
-/** Something asks again at the step's look time, whatever ended the last timer early. @param {string} name */
-function lookAgainForDisk(name) {
-  const claim = diskClaims.get(name);
-  if (claim) diskLook ??= setTimeout(() => { diskLook = null; schedule(); }, Math.max(1, claim.lookAt - host.now()));
-}
-/** A step's disk wait ends: admitted, short of slots or memory instead, or finished. @param {DiskClaim} claim */
-function endDiskWait(claim) {
-  claim.admission.endWait();
-  if (claim.waitingSince !== null) { claim.waitedMs += host.now() - claim.waitingSince; claim.waitingSince = null; }
+/** A step's disk wait ends: admitted, short of slots or memory instead, or finished. @param {DiskAdmission} admission */
+function endDiskWait(admission) {
+  admission.admission.endWait();
+  if (admission.waitingSince !== null) { admission.waitedMs += host.now() - admission.waitingSince; admission.waitingSince = null; }
 }
 /**
- * The step's temporary now, and its peak; past its claim, the reason to stop it.
- * @param {string} name
- * @returns {string | null}
- */
-function sampleDisk(name) {
-  const claim = diskClaims.get(name);
-  if (!claim?.lease) return null;
-  const held = host.allocatedBytes(claim.path);
-  claim.peak = Math.max(claim.peak, held);
-  return held > claim.bytes ? `its temporary outgrew its disk claim of ${gib(claim.bytes)} (${claim.basis}): it holds ${gib(held)}` : null;
-}
-/**
- * After the step's scope drained: its peak recorded, its temporary removed, its claim released.
+ * After the step's scope drained: its temporary removed, its wait ended.
  * @param {string} name
  */
 function releaseDisk(name) {
-  const claim = diskClaims.get(name);
-  if (!claim) return;
-  endDiskWait(claim);
-  diskSummaries.set(name, { bytes: claim.bytes, basis: claim.basis, peak_bytes: claim.peak, attempts: claim.attempts, waited_s: claim.waitedMs / 1000 });
-  // Its last sample, while the claim is still the step's: a step shorter than
-  // the sampling interval is measured by it.
-  if (claim.lease) {
-    try { sampleDisk(name); } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`${name}: its temporary's last sample failed: ${errorText(error)}\n`); }
-  }
-  diskClaims.delete(name);
-  if (!claim.lease) return;
-  if (claim.peak > 0) diskObservations.set(name, { peak: claim.peak });
-  try { rmSync(claim.path, { recursive: true, force: true }); }
-  finally { claim.lease.release(); }
+  const admission = diskAdmissions.get(name);
+  if (!admission) return;
+  endDiskWait(admission);
+  diskSummaries.set(name, { attempts: admission.attempts, waited_s: admission.waitedMs / 1000 });
+  diskAdmissions.delete(name);
+  if (!admission.lease) return;
+  try { rmSync(admission.path, { recursive: true, force: true }); }
+  finally { admission.lease.release(); }
 }
 // A step's share of what the ledger can ever give the run: a run whose every
 // slot is busy with unmeasured steps fits in it.
@@ -1522,7 +1500,16 @@ function schedule() {
         break;
       }
       if (b?.wait) continue;
-      if (diskBlocked(name)) { lookAgainForDisk(name); continue; }
+      // A step whose temporary statfs refused reads statfs again before
+      // anything else: while it waits for disk it withholds no slot, keeps
+      // back no returned token and asks the ledger for no memory. Admitted
+      // here, it takes nothing: its start below reads statfs once more.
+      const waitingDisk = diskAdmissions.get(name);
+      if (waitingDisk && !waitingDisk.lease) {
+        const admitted = admitDisk(name, false);
+        if (admitted === null) continue;
+        if (admitted === false) { progressed = true; break; }
+      }
       const pre = preflight(step);
       if (pre) {
         finish(name, "NOT RUN", pre);
@@ -1536,7 +1523,7 @@ function schedule() {
       const granted = admit(step, u);
       if (granted.slots === 0) {
         // Short of slots or memory, it no longer waits for disk.
-        const refused = diskClaims.get(name);
+        const refused = diskAdmissions.get(name);
         if (refused && !refused.lease) endDiskWait(refused);
         const short = granted.short ?? 0;
         if (short > 0 && !memoryWanted) memoryWanted = reserved() + short;
@@ -1556,10 +1543,10 @@ function schedule() {
         continue;
       }
       // Its temporary first: waiting for disk, it holds no slot and no memory.
-      if (step && step.unmeasuredDisk !== undefined) {
-        const claimed = claimDisk({ name: step.name, unmeasuredDisk: step.unmeasuredDisk });
-        if (claimed === null) continue;
-        if (claimed === false) { progressed = true; break; }
+      if (step?.ownTemporary) {
+        const admitted = admitDisk(step.name);
+        if (admitted === null) continue;
+        if (admitted === false) { progressed = true; break; }
       }
       pending = pending.filter((n) => n !== name);
       start(step, granted.slots, granted.rider);
@@ -1636,7 +1623,7 @@ function start(step, slots, rider = false) {
   let boundTimer;
   const cpuBound = stepCpuBound(bound, width(step.name));
   const boundStarted = firstCpu.atMs, boundClock = new ProgressBound({ execution_s: bound.seconds, cpu_s: cpuBound, ...(STEP_CEILING === undefined ? {} : { wall_s: STEP_CEILING }) }, boundStarted);
-  let boundState = boundClock.observe(boundStarted, undefined, firstCpu.cpu), diskSampled = -Infinity;
+  let boundState = boundClock.observe(boundStarted, undefined, firstCpu.cpu);
   /** @type {string | undefined} */
   let boundFailure;
   owned.observeBound = (now, u, /** @type {import("./step-bound.ts").CpuSample | undefined} */ cpu) => {
@@ -1660,14 +1647,7 @@ function start(step, slots, rider = false) {
     try { sample = sampleCpu(); }
     catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
     owned.observeBound(sample.atMs, used(), sample.cpu);
-    let outgrown = null;
-    if (diskClaims.has(step.name) && sample.atMs - diskSampled >= DISK_SAMPLE_MS) {
-      diskSampled = sample.atMs;
-      try { outgrown = sampleDisk(step.name); }
-      catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s temporary: ${error}`); return; }
-    }
-    if (outgrown) { boundFailure = outgrown; stopAtBound(); }
-    else if (boundState.expired) {
+    if (boundState.expired) {
       boundFailure = boundState.expired === "wall_s" ? `step exceeded the landing wall ceiling of ${STEP_CEILING} s`
         : boundState.expired === "cpu_s" ? stepCpuBoundReason(cpuBound) : stepBoundReason(bound.seconds);
       stopAtBound();
@@ -1814,7 +1794,12 @@ function start(step, slots, rider = false) {
       else if(signal || code >= 128)finish(step.name,"INSTRUMENT",`${status}; top-level termination is not a completed verdict`,{...extra,instrument:{kind:"tooling-setup",verdict:"INSTRUMENT"}});
       else if(code===0)finish(step.name,"PASS","",extra);
       else if(code===77)finish(step.name,"SKIPPED",lastLine(text)||"exited 77 without a reason",extra);
-      else finish(step.name,"FAIL",heap?`${heap}; ${status}`:status,extra);
+      else {
+        // ENOSPC is infrastructure only on evidence: its own output's tail.
+        const failed = { verdict: /** @type {const} */ ("FAIL"), reason: heap ? `${heap}; ${status}` : status }, full = diskFullFromOutput(text, failed);
+        if (full) finish(step.name, "INSTRUMENT", full.reason, { ...extra, instrument: full });
+        else finish(step.name, failed.verdict, failed.reason, extra);
+      }
     }
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
@@ -1913,11 +1898,11 @@ function slower() {
 function done(){
   if (summaryWritten) return;
   summaryWritten=true;
-  // Nothing runs: a step still waiting for disk stops waiting, and a claim no
-  // drained step released (one whose start failed) is released.
-  if (diskLook) clearTimeout(diskLook);
-  for (const name of [...diskClaims.keys()]) {
-    try { releaseDisk(name); } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`${name}: its temporary's claim was not released: ${errorText(error)}\n`); }
+  // Nothing runs: a step still waiting for disk stops waiting, and a
+  // temporary no drained step removed (one whose start failed) is removed.
+  if (diskRead) clearTimeout(diskRead);
+  for (const name of [...diskAdmissions.keys()]) {
+    try { releaseDisk(name); } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`${name}: its temporary was not removed: ${errorText(error)}\n`); }
   }
   finishRun();
 }
@@ -2045,7 +2030,7 @@ async function writeSummary() {
   if (normalized.report.canonical) {
     const warning = writeCostHistory(HISTORY_FILE, { steps: plan.map(name => {
       const r = results.get(name);
-      return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name), disk: diskObservations.get(name), phases: phaseObservations.get(name) };
+      return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name), phases: phaseObservations.get(name) };
     }) }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }

@@ -5274,6 +5274,29 @@ process's own error output, and is retried once after readmission, then held
 by name; a test that prints the strerror text cannot loop. The run.mjs step
 disk sizing and its log classification follow card C's run.mjs change.
 
+### 2026-11-28 — Step disk sizing deleted; ENOSPC by output takes its verdict (#1137 slice 2)
+
+After card C's run.mjs change landed, the coordinator approved deleting the
+gate runner's per-step disk sizing: the claim bytes, measured and unmeasured
+peaks, the 1.25 margin, the per-step look time (#1155's flaky test went with
+it) and the stop for a temporary that outgrew its claim. A step's temporary
+is admitted by paced statfs alone; old scheduling histories' disk peaks are
+read past and dropped on the next write. A failure with no instrument is
+disk-full only when the tail of its own output carries the strerror text. It
+runs again once after readmission; a second disk-full known only from text
+takes the verdict it failed with, and a second known from an errno is held by
+name. The full check reads a text-only disk-full as the verdict it failed with
+at once: it measures a red again at the tip and the last green before acting,
+and holding it would hold a deterministic failure that prints the text for
+ever (review of 366524af83). The bare token `ENOSPC` is no evidence; test
+names and assertions carry it. A refused step reads statfs again before it is
+weighed for slots or memory, so it withholds nothing (deab31e322's property,
+kept without the look time). The landing's disk-held answer names the statfs reading (`diskHold`)
+in place of the shortfall row, and the `disk-capacity` instrument kind and its
+readers are gone. "Disk-held refusals distinguish bytes from target ownership"
+and "Pool preparation validates every registered lease" are retired, pointing
+at the statfs entry above.
+
 ### 2026-11-28 — Leaf decrements do not poll collection (#1049 review)
 
 The earlier #1049 consuming-string audit missed a collector poll in

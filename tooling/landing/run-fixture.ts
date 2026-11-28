@@ -78,6 +78,8 @@ if [ "$1" = --call ]; then
     always-pressure) instrument INSTRUMENT memory-pressure "memory: 9.0 GB available" ;;
     disk-full) [ -e "$controls/$step.full" ] && exit 0; : > "$controls/$step.full"; instrument INSTRUMENT disk-full "disk full (ENOSPC): write" ;;
     always-disk-full) instrument INSTRUMENT disk-full "disk full (ENOSPC): write" ;;
+    prints-disk-full) echo "  $step: a recorded case prints: write: No space left on device"; echo "  $step: a recorded case went wrong"; exit 1 ;;
+    output-disk-full) [ -e "$controls/$step.full" ] && exit 0; : > "$controls/$step.full"; echo "  $step: error: failed to write: No space left on device (os error 28)"; exit 1 ;;
     hung) instrument "NOT RUN" hung "no progress for 600 s" ;;
     stuck) echo "  $step: waits for ever"; : > "$controls/$step.started"; exec tail -f /dev/null ;;
     setup-instrument) instrument INSTRUMENT tooling-setup "fixture: the step's setup failed" ;;

@@ -14,7 +14,8 @@ import {DiskCapacity,describeDiskWait,temporaryLease,type DiskReading,type Paced
 /** The source-owned caller chooses the policy; launcher variables never do. */
 export type TemporaryAdmissionContext = { kind: "gate"; temporary: RunTemporary } | { kind: "standalone" };
 /** The statfs reading a temporary was admitted or refused by. `reservedBytes`
- * is the request's size, reported, never held or counted. */
+ * is the request's expected size where its owner states one (0 when none),
+ * reported, never held or counted. */
 export type TemporaryAdmissionSnapshot = {
   context: TemporaryAdmissionContext["kind"]; freeBytes: number; diskFloorBytes: number; mount: string; reservedBytes: number; admitted: boolean;
 };
@@ -22,7 +23,7 @@ export type TemporaryAdmissionSnapshot = {
  * reports go (first refusal and admission; by default stderr). */
 export type TemporaryWait = { what: string; signal?: AbortSignal; report?: (line: string, snapshot: TemporaryAdmissionSnapshot) => void; everyMs?: number };
 type TemporaryAdmissionOptions = {
-  path: string; context: TemporaryAdmissionContext; reservedBytes: number; host?:HostObservations;capacity?:DiskCapacity;env?:NodeJS.ProcessEnv;
+  path: string; context: TemporaryAdmissionContext; reservedBytes?: number; host?:HostObservations;capacity?:DiskCapacity;env?:NodeJS.ProcessEnv;
 };
 
 /** One policy for an allocation into a run's registered temporary space:
@@ -32,10 +33,12 @@ type TemporaryAdmissionOptions = {
  * lease through publication and drain, and release it in finally. */
 export class TemporaryAdmission {
   #options: TemporaryAdmissionOptions;
+  #reservedBytes: number;
   #capacity:DiskCapacity;
   constructor(options: TemporaryAdmissionOptions) {
     this.#options = options;
-    if (!Number.isSafeInteger(options.reservedBytes) || options.reservedBytes <= 0) throw new Error("invalid temporary space reservation");
+    this.#reservedBytes = options.reservedBytes ?? 0;
+    if (!Number.isSafeInteger(this.#reservedBytes) || this.#reservedBytes < 0) throw new Error("invalid temporary space reservation");
     if (options.context?.kind !== "gate" && options.context?.kind !== "standalone") throw new Error("invalid temporary admission context");
     this.#validate();
     this.#capacity=options.capacity??new DiskCapacity({host:options.host,env:options.env});
@@ -97,7 +100,7 @@ export class TemporaryAdmission {
     }
     const line = describeDiskWait({ what, freeBytes: capacity.freeBytes, floorBytes: capacity.floorBytes });
     if (!this.#wait) {
-      this.#wait = { record: this.#capacity.beginWait(what, this.#options.path, this.#options.reservedBytes, capacity, new Date(host.wallNow()).toISOString()), began: host.now(), described: line };
+      this.#wait = { record: this.#capacity.beginWait(what, this.#options.path, this.#reservedBytes, capacity, new Date(host.wallNow()).toISOString()), began: host.now(), described: line };
       report(`disk: ${line}`, snapshot);
     } else if (line !== this.#wait.described) { this.#wait.record.update(capacity); this.#wait.described = line; }
     return null;
@@ -111,7 +114,7 @@ export class TemporaryAdmission {
   #disk: PacedDisk | undefined;
   #attempt():{snapshot:TemporaryAdmissionSnapshot;lease:TemporaryDiskLease|null;capacity:DiskReading} {
     this.#validate();
-    const { path, context, reservedBytes } = this.#options;
+    const { path, context } = this.#options, reservedBytes = this.#reservedBytes;
     const { reading } = (this.#disk ??= this.#capacity.paced(path)).read();
     const lease = reading.admitted ? temporaryLease(path, reservedBytes) : null;
     return {lease,capacity:reading,snapshot:{context:context.kind,freeBytes:reading.freeBytes,diskFloorBytes:reading.floorBytes,mount:reading.mount,reservedBytes,admitted:lease!==null}};

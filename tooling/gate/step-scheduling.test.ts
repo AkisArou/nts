@@ -18,7 +18,7 @@ import {spawn, spawnSync} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
 import {once} from "node:events";
-import {COST_HISTORY_NAME,COST_HISTORY_VERSION,diskClaim,historyFile as schedulingHistoryFile,RESERVATION_PER_PEAK, caseMemoryKey, caseHistoryFile, caseReservation, elasticHeldBytes, readCaseHistory, writeCaseHistory, inheritedStepWork, KEPT_PEAKS, LEAST_RESERVATION_BYTES, machineShare, orderStepStarts, peakReservation, readCostHistory, readPreviousStepCpu, stepCpu,
+import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile,RESERVATION_PER_PEAK, caseMemoryKey, caseHistoryFile, caseReservation, elasticHeldBytes, readCaseHistory, writeCaseHistory, inheritedStepWork, KEPT_PEAKS, LEAST_RESERVATION_BYTES, machineShare, orderStepStarts, peakReservation, readCostHistory, readPreviousStepCpu, stepCpu,
   snapshotCostHistory,unitReservation,phaseReservation, jobReservation, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {type OwnMemory} from "./test-memory.ts";
@@ -88,16 +88,23 @@ test("a key's last few peaks are kept, per unit, and one small run does not shri
   assert.equal(readCostHistory(file).steps.size, 0, "a key with no peaks is not a history");
 });
 
-test("a step's temporary keeps its last few disk peaks whatever its verdict, and claims 1.25 times the largest, else its unmeasured basis", t => {
-  const file = join(testScratch(t, "step-scheduling-disk"), "costs", COST_HISTORY_NAME), MiB = 2 ** 20, GiB = 2 ** 30;
-  const step = { name: "rust-inputs", unmeasuredDisk: 12 * GiB };
-  assert.deepEqual(diskClaim(readCostHistory(file), step), { bytes: 12 * GiB, basis: "unmeasured" }, "never measured: the table's basis");
-  for (const [peak, verdict] of [[5 * GiB, "PASS"], [6 * GiB, "FAIL"], [4 * GiB, "INSTRUMENT"]] as const)
-    assert.equal(writeCostHistory(file, { steps: [{ name: "rust-inputs", verdict, disk: { peak } }] }), undefined);
-  const history = readCostHistory(file);
-  assert.deepEqual(history.steps.get("rust-inputs"), { disk: { unit: "step", peaks: [5 * GiB, 6 * GiB, 4 * GiB] } });
-  assert.deepEqual(diskClaim(history, step), { bytes: Math.ceil(1.25 * 6 * 1024) * MiB, basis: "measured" }, "the largest, with the margin, not the last");
-  assert.equal(JSON.parse(readFileSync(file, "utf8")).version, COST_HISTORY_VERSION);
+test("an old row's disk peaks load and never reach scheduling, and the next write drops them", t => {
+  const dir = join(testScratch(t, "step-scheduling-disk"), "costs"), file = join(dir, COST_HISTORY_NAME), MiB = 2 ** 20, GiB = 2 ** 30;
+  mkdirSync(dir, { recursive: true });
+  // As a v7 runner from before statfs admission wrote it.
+  writeFileSync(file, JSON.stringify({ version: COST_HISTORY_VERSION, cpu_measure: STEP_CPU_MEASURE, jobs: {}, steps: {
+    "rust-inputs": { cpu: 30, memory: { unit: "step", peaks: [800 * MiB] }, disk: { unit: "step", peaks: [5 * GiB, 6 * GiB] } },
+    "disk-only": { disk: { unit: "step", peaks: [GiB] } },
+    tests: { cpu: 10 } } }));
+  const history = readCostHistory(file, line => assert.fail(line));
+  assert.deepEqual(history.steps.get("rust-inputs"), { cpu: 30, memory: { unit: "step", peaks: [800 * MiB] } }, "its other costs load; its disk peaks do not");
+  assert.equal(history.steps.has("disk-only"), false, "a row with only disk peaks has nothing to schedule by");
+  assert.deepEqual(history.steps.get("tests"), { cpu: 10 }, "the rest of the history stays");
+  assert.equal(unitReservation(history, { step: "rust-inputs" }, "step", GiB).bytes, peakReservation([800 * MiB]), "memory is sized as before");
+  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", verdict: "PASS", cpu: 11 }] }), undefined);
+  const written = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(written.version, COST_HISTORY_VERSION);
+  assert.equal(JSON.stringify(written).includes('"disk"'), false, "the next write drops every disk peak");
 });
 
 test("current history imports v5's rows and jobs while it is absent, and never after its first publication", t => {
@@ -109,9 +116,9 @@ test("current history imports v5's rows and jobs while it is absent, and never a
   const imported = readCostHistory(file, line => assert.fail(line));
   assert.deepEqual(imported.steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [MiB] } });
   assert.deepEqual(imported.jobs.get("agree"), { basis: "worker", observations: [{ peak: MiB, width: 2 }] }, "v5 jobs keep their basis and width");
-  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", disk: { peak: MiB } }] }), undefined);
+  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", phases: [{ name: "only", peak: MiB }] }] }), undefined);
   writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: {} }));
-  assert.deepEqual(readCostHistory(file).steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [MiB] }, disk: { unit: "step", peaks: [MiB] } }, "published, v6 is read alone");
+  assert.deepEqual(readCostHistory(file).steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [MiB] }, phases: { only: [MiB] } }, "published, the current history is read alone");
   writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { tests: { disk: { unit: "step", peaks: [MiB] } } }, jobs: {} }));
   rmSync(file);
   assert.equal(readCostHistory(file, () => {}).steps.size, 0, "a v5 row never had disk peaks: one that does is no history");

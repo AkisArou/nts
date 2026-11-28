@@ -27,7 +27,6 @@ import { systemdEnvironment } from "../gate/environment.ts";
 import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder } from "./lock.ts";
-import type {DiskBuildRefusal} from '../differential/command-entry/instrument.ts';
 
 export type Entry = {
   version: 1; id: string; sha: string;
@@ -65,9 +64,12 @@ export type Result = {
   deferred_tests?: string[];
   /** Rows written after landing, and native refresh requests the full check answers: recordLines in run.ts. */
   pending?: string[]; refresh?: string[]; pushed?: boolean; branch?: unknown; pool?: string | null;
-  /** Drained work that automatically returns at its original arrival once disk admits. */
-  retryDisk?:DiskBuildRefusal[];
+  /** Drained work that automatically returns at its original arrival once
+   * its target's filesystem is back at or above its floor (statfs). */
+  diskHold?:DiskHold;
 };
+/** The statfs reading a build was set aside by: its target, below its filesystem's floor. */
+export type DiskHold = { target: string; freeBytes: number; floorBytes: number; mount: string };
 export type Status = { version: 1; state: "idle" | "checking" | "landing" | "held"; at: string; id?: string; sha?: string; message?: string; run?: string; since?: string };
 
 const now = () => new Date().toISOString();
@@ -189,7 +191,7 @@ export class Queue {
   retryDiskReady(id:string,answerNonce:string):Entry|null{
     return this.mutate(()=>{
       const held=readJson<Entry>(this.path('held',`${id}.json`)),answer=this.result(id);
-      if(!held||answer?.state!=='held'||!answer.answerNonce||answer.answerNonce!==answerNonce||!answer.retryDisk?.length||this.withdrawRequested(id))return null;
+      if(!held||answer?.state!=='held'||!answer.answerNonce||answer.answerNonce!==answerNonce||!answer.diskHold||this.withdrawRequested(id))return null;
       const entry=entryOf(held);
       this.record(this.path('queue',`${this.key(entry)}.json`),entry);
       this.remove(this.path('held',`${id}.json`));
@@ -217,7 +219,7 @@ export class Queue {
       const found = this.find(asked);
       if (!found) return this.results().some(e=>e.state==='landed'&&(e.id===asked||(asked.length>=7&&e.sha.startsWith(asked))))?'too-late':"unknown";
       if(found.where==='checking'&&this.checking()?.phase==='landing')return 'too-late';
-      if(found.where==='held'&&this.result(found.entry.id)?.retryDisk?.length){
+      if(found.where==='held'&&this.result(found.entry.id)?.diskHold){
         this.answer(found.entry,{state:'withdrawn',message:'withdrawn while waiting for disk: its run already drained'});return 'withdrawn';
       }
       if(found.where==='checking'||found.where==='held'&&this.withdrawRequested(found.entry.id)){

@@ -7,6 +7,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
+import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
 import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
@@ -63,7 +64,7 @@ type Summary = {
   identities?: { commit?: string };
   environment?: { canonical?: boolean };
   executed?: string[];
-  steps?: { name: string; verdict: string; reason?: string; accepted?: boolean }[];
+  steps?: { name: string; verdict: string; reason?: string; accepted?: boolean; instrument?: unknown }[];
 };
 
 const PLATFORM_STEPS = new Set(Object.values(PLATFORM_PROGRAMS).map(programs => programs.step));
@@ -167,8 +168,13 @@ export function readSummary(run: string, commit: string, requested: readonly str
   for (const name of requested) {
     const step = by.get(name);
     if (!step) { steps[name] = "HELD"; reasons[name] = "not in the summary"; continue; }
-    steps[name] = step.verdict === "PASS" || (step.verdict === "SKIPPED" && step.accepted) ? "PASS" : step.verdict === "FAIL" ? "FAIL" : "HELD";
-    if (steps[name] !== "PASS") reasons[name] = `${step.verdict}${step.reason ? `: ${step.reason}` : ""}`;
+    // A disk-full that only its output's text claimed is the verdict it failed
+    // with: a red is measured again at the tip and the last green before
+    // anything acts on it, which is its retry once the disk is back. Holding
+    // it would hold a deterministic failure that prints the text forever.
+    const verdict = textOnlyDiskFull(step.instrument)?.verdict ?? step.verdict;
+    steps[name] = verdict === "PASS" || (verdict === "SKIPPED" && step.accepted) ? "PASS" : verdict === "FAIL" ? "FAIL" : "HELD";
+    if (steps[name] !== "PASS") reasons[name] = `${verdict}${step.reason ? `: ${step.reason}` : ""}`;
     else if (PLATFORM_STEPS.has(name)) {
       const refused = unrunPlatforms(name, logOf(run, name), unrun).filter(platform => !platform.accepted);
       if (refused.length) {

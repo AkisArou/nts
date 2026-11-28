@@ -25,12 +25,10 @@
 //   bound  seconds the step may run before it is stopped and held, for a step
 //          whose recorded cost cannot derive one (step-bound.ts): no committed
 //          baseline, or a cost that is what its build cache lacks
-//   unmeasuredDisk  the step has a temporary of its own in the run's
-//          registered temporary, which the runner claims (admission.ts)
-//          before its slots and memory and hands to the step
-//          (NTS_GATE_STEP_DISK): these bytes are the claim of a step never
-//          measured; once measured, it claims 1.25 times the largest of its
-//          temporary's last few peaks (step-scheduling.ts's diskClaim). Only
+//   ownTemporary  the step has a temporary of its own in the run's
+//          registered temporary, which the runner admits by statfs against
+//          its filesystem's floor (admission.ts) before its slots and memory
+//          and names to the step (NTS_GATE_STEP_DISK). Nothing sizes it. Only
 //          a fixed step may declare one (stepTableProblem)
 //   memoryPhases  ordered phases of a fixed step. After joining the previous
 //          phase's work, the step waits for the runner to admit the next phase.
@@ -126,7 +124,7 @@ export const STEPS = [
   // The same tests under the file observer: wide, so its bound is its own.
   // Its capture's first claim, before any run of it is measured: it held
   // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).
-  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 5400, memoryPhases: ["traced-tests", "coverage"], unmeasuredDisk: 12 * 2 ** 30, doc: "a change to every tracked file a Rust test opens owes the tests",
+  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 5400, memoryPhases: ["traced-tests", "coverage"], ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
     capabilities: ["jvm"],
   },
   { name: "corpus", slots: 8, min: 4, nts: true, fe: true, doc: "invalid HIR 0, uncompilable C 0, unverifiable class 0",
@@ -197,15 +195,15 @@ export const STEPS = [
 export function stepTableProblem(steps = STEPS) {
   for (const s of steps) { const problem = statedBoundProblem(s); if (problem) return problem; }
   for (const row of steps) {
-    const s = /** @type {{ name: string, unmeasuredDisk?: number, elastic?: boolean, memoryPhases?: string[] }} */ (row);
+    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean, memoryPhases?: string[] }} */ (row);
     const phases = s.memoryPhases;
     if (phases !== undefined && (s.elastic || !Array.isArray(phases) || phases.length < 2 ||
         new Set(phases).size !== phases.length || !phases.every(phase => typeof phase === "string" && KEY.test(phase)))) {
       return `${s.name}: memory phases require a fixed step and at least two distinct phase names`;
     }
-    if (s.unmeasuredDisk === undefined) continue;
-    if (!Number.isSafeInteger(s.unmeasuredDisk) || s.unmeasuredDisk <= 0) return `${s.name} declares an unmeasured disk of ${String(s.unmeasuredDisk)}, which is not a positive number of bytes`;
-    if (s.elastic) return `${s.name} declares a disk, which only a fixed step's runner can claim before its start`;
+    if (s.ownTemporary === undefined) continue;
+    if (s.ownTemporary !== true) return `${s.name} declares ownTemporary as ${String(s.ownTemporary)}; it is true or absent`;
+    if (s.elastic) return `${s.name} declares a temporary of its own, which only a fixed step's runner can admit before its start`;
   }
   const names = new Set(steps.map((s) => s.name));
   const deps = new Map(steps.map((s) => [s.name, [...(s.needs ?? []), ...(s.after ?? [])]]));

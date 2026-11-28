@@ -1,15 +1,16 @@
 // A failed instrument is evidence to wait, never evidence against a landing.
 import { readFileSync } from "node:fs";
-import {ToolingInstrumentError,publishToolingFailure,publishInstrumentResult,readDiskBuildRefusal,type InstrumentResult} from '../differential/command-entry/instrument.ts';
-export {ToolingInstrumentError,DiskFullError,diskFull,readDiskBuildRefusal,publishToolingFailure,type DiskBuildRefusal,type InstrumentResult} from '../differential/command-entry/instrument.ts';
+import {ToolingInstrumentError,diskFull,publishToolingFailure,publishInstrumentResult,type InstrumentResult} from '../differential/command-entry/instrument.ts';
+export {ToolingInstrumentError,DiskFullError,diskFull,textOnlyDiskFull,publishToolingFailure,type InstrumentResult} from '../differential/command-entry/instrument.ts';
 export type {StepDiagnostics,DiagnosticsSummary} from './run-diagnostics.ts';
 type Disposition={verdict:InstrumentResult["verdict"];disposition:"retry"|"operator-hold"|"verdict"};
 export const INSTRUMENT_DISPOSITIONS={
   "memory-pressure":{verdict:"INSTRUMENT",disposition:"retry"},
-  // A refusal held before statfs admission; read for that history only.
-  "disk-capacity":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   // ENOSPC: infrastructure. Its owner retries it once, after its filesystem
-  // admits again; a second is held by name (landing/run.ts).
+  // admits again; a second is held by name, or, when only its output said
+  // so (diskFullFromOutput), takes the verdict it failed with (landing/run.ts).
+  // The full check reads a text-only one as that verdict at once
+  // (full-check/measure.ts), since it measures a red again before acting.
   "disk-full":{verdict:"INSTRUMENT",disposition:"retry"},
   "hung":{verdict:"NOT RUN",disposition:"operator-hold"},
   "runaway":{verdict:"NOT RUN",disposition:"operator-hold"},
@@ -64,9 +65,25 @@ export function readStepInstrument(path: string, step: string, attempt: string):
       || result.step !== step || result.attempt !== attempt || typeof result.reason !== "string" || !result.reason) {
     throw new Error(`invalid instrument result for ${step}`);
   }
-  if(result.kind==='disk-capacity')result.disk=readDiskBuildRefusal(result.disk);
-  else if(result.disk!==undefined)throw new Error(`unexpected disk refusal for ${step}`);
   return result;
+}
+/** The lines of a failed step's own output read for ENOSPC: the end, where
+ * the error that stopped it is printed. */
+export const DISK_FULL_TAIL_LINES=64;
+/** A failure that published no instrument but whose own output says ENOSPC. */
+export type OutputDiskFull={kind:"disk-full";verdict:"INSTRUMENT";reason:string;evidence:"output";failed:{verdict:"FAIL";reason:string}};
+/**
+ * A step that failed with no instrument of its own is disk-full only on
+ * evidence: the strerror text of ENOSPC ("No space left on device", "(os
+ * error 28)"; never the bare token) in the tail of its own output. It keeps the verdict it would
+ * otherwise have, `failed`, because text is weaker evidence than an errno:
+ * a step that prints it and fails for another reason runs again once, then
+ * takes that verdict (landing/run.ts).
+ */
+export function diskFullFromOutput(output:string,failed:{verdict:"FAIL";reason:string}):OutputDiskFull|null{
+  const tail=output.split("\n").slice(-DISK_FULL_TAIL_LINES).join("\n");
+  if(!diskFull(tail))return null;
+  return {kind:"disk-full",verdict:"INSTRUMENT",reason:`disk full (ENOSPC) by its own output; ${failed.reason}`,evidence:"output",failed:{...failed}};
 }
 // Monitors do not consume the exception: the command still fails. Intermediate
 // pool workers cannot publish, since their parent may recover by replaying.

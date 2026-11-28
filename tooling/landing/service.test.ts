@@ -314,18 +314,6 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
   assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')),f.logs.join('\n'));
 });
 
-test('restart reads main version-1 disk-held results without a kind and returns them to the queue',async t=>{
-  const f=service(t),task=f.task('fix/legacy-disk',{'src/legacy.txt':'build\n'}),entry=f.submit('fix/legacy-disk',task.sha);
-  const disk={root:f.config.tree,target:f.config.target,outputs:['nts-dev' as const],shortBytes:2**30,freeBytes:45*2**30,floorBytes:40*2**30,buildReservedBytes:6*2**30,temporaryReservedBytes:0};
-  const answer=f.queue.answer(entry,{state:'held',message:'main disk refusal',retryDisk:[{...disk,kind:'shortfall'}]});
-  // Main's exact persisted version-1 shape, before this reader acquired the
-  // discriminant. Preserve its durable answer nonce and held entry.
-  writeFileSync(join(f.queue.home,'results',entry.id+'.json'),JSON.stringify({...answer,retryDisk:[disk]})+'\n');
-  assert.equal((await drain(f.config)).state,'drained');
-  assert.equal(f.queue.result(entry.id)?.state,'landed');
-  assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')));
-});
-
 test('withdrawing a disk-held entry answers it immediately and the idle service exits',async t=>{
   const f=service(t,{diskRecheckMs:20}),a=f.task('fix/disk-withdraw',{'src/withdraw-disk.txt':'build\n'});
   const observations=dirname(f.s.env.NTS_HOST_OBSERVATIONS!);

@@ -16,7 +16,7 @@ export type StepRow = {
   treeOnly?: boolean;
   capabilities?: readonly string[];
   bound?: number;
-  unmeasuredDisk?: number;
+  ownTemporary?: true;
   doc: string;
 };
 export const STEPS: readonly StepRow[];

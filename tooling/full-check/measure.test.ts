@@ -555,6 +555,21 @@ test("each step's verdict, as the full check reads it", t => {
   assert.equal(verdictOf({ build: "PASS", "on-device": "PASS" }), "green");
 });
 
+test("a disk-full only a step's own output claimed is red in the full check, while one an errno reported holds", t => {
+  // As run.mjs writes them: tests failed and printed the strerror text
+  // (diskFullFromOutput); records' command entry published an ENOSPC errno.
+  const run = summary(t, { identities: { commit: COMMIT }, environment: { canonical: true }, steps: [
+    { name: "tests", verdict: "INSTRUMENT", reason: "disk full (ENOSPC) by its own output; exit 1",
+      instrument: { kind: "disk-full", verdict: "INSTRUMENT", reason: "disk full (ENOSPC) by its own output; exit 1", evidence: "output", failed: { verdict: "FAIL", reason: "exit 1" } } },
+    { name: "records", verdict: "INSTRUMENT", reason: "disk full (ENOSPC): write", instrument: { kind: "disk-full", verdict: "INSTRUMENT", reason: "disk full (ENOSPC): write" } },
+  ] });
+  const read = readSummary(run, COMMIT, ["tests", "records"]);
+  assert.deepEqual(read.steps, { tests: "FAIL", records: "HELD" });
+  assert.equal(read.reasons.tests, "FAIL: disk full (ENOSPC) by its own output; exit 1");
+  assert.equal(read.reasons.records, "INSTRUMENT: disk full (ENOSPC): write");
+  assert.equal(verdictOf(read.steps), "red", "measured again before any culprit is named, never held for ever");
+});
+
 test("a summary that cannot vouch for the commit holds every step", t => {
   const other = summary(t, { identities: { commit: "ffffffffffff" }, environment: { canonical: true }, steps });
   assert.deepEqual(new Set(Object.values(readSummary(other, COMMIT, ["build"]).steps)), new Set(["HELD"]));
