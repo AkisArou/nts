@@ -141,9 +141,12 @@ export function reportMemoryFailure(error:unknown,report:(line:string)=>void,sto
   stop(`memory: ${error instanceof Error?error.message:String(error)}`);
 }
 export type MachineMemory = {availableBytes:number;totalBytes:number};
-/** One filesystem's statfs reading, with the mount point it was read on.
- * A fixture's one disk is the root's unless it names another `mount`. */
-export type DiskSpace = {freeBytes:number;freeInodes:number;mount:string};
+/** A statfs reading on a mount. The mount ID distinguishes bind aliases of
+ * the same device, which share free space but cannot be joined by rename. */
+export type DiskMount = {id:string;device:string;aliases:readonly string[];descendants:readonly string[]};
+export type DiskSpace = {freeBytes:number;freeInodes:number;mount:string;mountIdentity?:DiskMount};
+/** A fixed single-disk fixture identifies its device by its declared mount. */
+export const diskDevice=(disk:DiskSpace):string=>disk.mountIdentity?.device??disk.mount;
 type FixtureDiskSpace = Omit<DiskSpace,'mount'>&{mount?:string};
 export type CgroupCpu = {usageUsec:number;userUsec:number;systemUsec:number};
 export type OwnCpu = {userUsec:number;systemUsec:number};
@@ -299,18 +302,49 @@ export function parseCgroupCpu(text:string):CgroupCpu {
 }
 function liveCgroupCpu(path:string,cgroups:CgroupObservations):CgroupCpu { cgroups.inode(path);return parseCgroupCpu(cgroups.text(path,'cpu.stat')); }
 
-/** The mount point holding `path` (a real path): the longest mount point in
- * this process's mountinfo that contains it. Octal escapes are decoded. */
-export function mountOf(path:string,mountinfo:string):string{
-  let best='/';
+type MountEntry={id:string;device:string;path:string};
+const atOrBelow=(path:string,base:string)=>path===base||path.startsWith(base==='/'?'/':base+'/');
+function mountEntries(mountinfo:string):MountEntry[]{
+  const entries:MountEntry[]=[];
   for(const line of mountinfo.split('\n')){
-    const field=line.split(' ')[4];if(!field)continue;
-    const mount=field.replace(/\\([0-7]{3})/g,(_,octal:string)=>String.fromCharCode(parseInt(octal,8)));
-    if((path===mount||path.startsWith(mount==='/'?'/':mount+'/'))&&mount.length>best.length)best=mount;
+    const [id,,device,,field]=line.split(' ');if(!id||!device||!field)continue;
+    const path=field.replace(/\\([0-7]{3})/g,(_,octal:string)=>String.fromCharCode(parseInt(octal,8)));
+    entries.push({id,device,path});
   }
+  return entries;
+}
+function containingMount(path:string,entries:readonly MountEntry[]):MountEntry|undefined{
+  let best:MountEntry|undefined;
+  for(const entry of entries)if(atOrBelow(path,entry.path)&&(!best||entry.path.length>=best.path.length))best=entry;
   return best;
 }
-function liveMount(path:string):string{return mountOf(path,readFileSync('/proc/self/mountinfo','utf8'));}
+/** Linux mountinfo reports the major and minor components of st_dev. */
+function linuxDevice(dev:bigint):string{
+  const major=((dev>>8n)&0xfffn)|((dev>>32n)&0xfffff000n);
+  const minor=(dev&0xffn)|((dev>>12n)&0xffffff00n);
+  return major+':'+minor;
+}
+export function diskMount(path:string,device:string,mountinfo:string):Pick<DiskSpace,'mount'|'mountIdentity'>{
+  const entries=mountEntries(mountinfo),mount=containingMount(path,entries);
+  if(!mount||mount.device!==device)throw new HostObservationError('host observation disk mount does not match st_dev for '+path);
+  const visible=[...new Map(entries.map(entry=>[entry.path,entry])).values()];
+  return {mount:mount.path,mountIdentity:{id:mount.id,device,
+    aliases:visible.filter(entry=>entry.device===device).map(entry=>entry.path),
+    descendants:visible.filter(entry=>entry.path!==path&&atOrBelow(entry.path,path)).map(entry=>entry.path)}};
+}
+function liveDisk(path:string):DiskSpace{
+  let existing=resolve(path);
+  for(;;){
+    try{
+      const physical=realpathSync(existing),device=linuxDevice(statSync(physical,{bigint:true}).dev);
+      const value=statfsSync(physical);
+      return {freeBytes:value.bavail*value.bsize,freeInodes:value.ffree,...diskMount(physical,device,readFileSync('/proc/self/mountinfo','utf8'))};
+    }catch(error){
+      if((error as NodeJS.ErrnoException).code!=='ENOENT'||existing==='/')throw error;
+      existing=dirname(existing);
+    }
+  }
+}
 
 function liveAllocatedBytes(path:string,env:NodeJS.ProcessEnv):number {
   if(!existsSync(path))return 0;
@@ -550,7 +584,12 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
       unitUsers:()=>read().unitUsers,
       disk:()=>{const value=read().disk;
         if(value?.mount!==undefined&&(typeof value.mount!=='string'||!value.mount.startsWith('/')))throw new HostObservationError('host observation disk.mount is invalid');
-        return {freeBytes:number(value?.freeBytes,'disk.freeBytes'),freeInodes:number(value?.freeInodes,'disk.freeInodes'),mount:value.mount??'/'};},
+        const mount=value?.mount??'/',identity=value?.mountIdentity;
+        if(identity!==undefined&&(!identity||typeof identity.id!=='string'||!identity.id||typeof identity.device!=='string'||!identity.device
+          ||!Array.isArray(identity.aliases)||!identity.aliases.includes(mount)||!Array.isArray(identity.descendants)
+          ||[...identity.aliases,...identity.descendants].some(path=>typeof path!=='string'||!path.startsWith('/'))))
+          throw new HostObservationError('host observation disk.mountIdentity is invalid');
+        return {freeBytes:number(value?.freeBytes,'disk.freeBytes'),freeInodes:number(value?.freeInodes,'disk.freeInodes'),mount,...(identity?{mountIdentity:identity}:{})};},
       allocatedBytes:path=>{const value=read().allocated;return value.kind==='live'?liveAllocatedBytes(path,env):number(value.paths?.[path]??value.defaultBytes,'allocated.paths.'+path);},
       processCharge:pid=>charge('processes',String(pid)),
       acquireCgroup,
@@ -594,8 +633,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
     unitUsers:()=>({kind:'live'}),
     swap:()=>swap('/proc/meminfo'),
     load:()=>loadavg() as [number,number,number],
-    disk:path=>{let existing=resolve(path);while(!existsSync(existing))existing=dirname(existing);const value=statfsSync(existing);
-      return {freeBytes:value.bavail*value.bsize,freeInodes:value.ffree,mount:liveMount(realpathSync(existing))};},
+    disk:liveDisk,
     allocatedBytes:path=>liveAllocatedBytes(path,env),
     processCharge:liveProcessCharge,
     acquireCgroup:path=>({path,inode:cgroups.inode(path)}),

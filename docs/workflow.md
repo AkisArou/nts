@@ -1352,12 +1352,15 @@ the tooling strict checker owns the source's type checking.
   owns it: a job is admitted while the free space statfs reports on the
   filesystem it writes is at or above that filesystem's floor. Nothing is
   promised, claimed or forecast, and a request's own size never enters the
-  decision; the floor is the headroom concurrent writers share. Each mounted
-  filesystem jobs write has one row in `DISK_FLOORS` (its floor, and the low
-  and high watermarks reclamation uses); a path's filesystem is the mount
-  holding its nearest existing ancestor, and an undeclared filesystem is
-  refused by name. Below the floor, the admission reclaims toward the high
-  watermark, then waits, re-reading statfs every few seconds with no `du`, and
+  decision; the floor is the headroom concurrent writers share. Each
+  filesystem jobs write has one row in `DISK_FLOORS` with its floor and the
+  low and high watermarks reclamation uses. The nearest existing ancestor
+  supplies the device identity (`st_dev`). The declared mount for that
+  device supplies the floor, and the reading reports the actual mount used,
+  including a bind mount. A filesystem with no declared floor or an
+  inconsistent identity is refused by name. Below the floor, admission
+  reclaims toward the high watermark, then waits, re-reading statfs every few
+  seconds with no `du`, and
   reclaims again at most every `RECLAIM_AGAIN_MS`. Builds (the landing build,
   `build.ts`, Clippy, test profiles, the inner loop) and run temporaries
   (`TemporaryAdmission`) admit the same way. A waiting request publishes one
@@ -1434,10 +1437,16 @@ the tooling strict checker owns the source's type checking.
   completes and unlocks before a failed timing observation is raised; it never
   substitutes a clock or invents a held duration.
 - **Pressure reclaims rebuildable disk state.** DiskCapacity reclaims when an
-  admission finds its filesystem below the floor, and during upkeep; status
-  reads do not delete. An intent
-  and tree resource fence cover preflight, durable manifest publication and
-  same-filesystem detachment into `nts-pool/.disk-trash/<uuid>/payload`.
+  admission finds its filesystem below the floor. Hourly upkeep checks the
+  pool and declared service targets once per device, using each device's
+  own low and high watermarks and ordinary idle policy. Pressure selects
+  candidates only on the requested filesystem. Status reads do not delete.
+  An intent and tree resource fence cover preflight, durable manifest
+  publication and detachment within one kernel mount ID. Pool removals
+  detach into `nts-pool/.disk-trash/<uuid>/payload`. An obsolete service
+  profile on another mount detaches into `<target>/.disk-trash/<uuid>/payload`.
+  A candidate that is a mount point or contains a nested mount is retained
+  by name.
   Permission traversal and recursive deletion retain only that entry's kernel
   drainer lock. Git's removal child inherits its descriptor, so an exited
   parent cannot expire the lock while that child still removes bytes.
@@ -1445,9 +1454,11 @@ the tooling strict checker owns the source's type checking.
   Listed entries are reclassified before adoption; a retired entry is skipped.
   Interrupted entries, including partial deletion, resume before new candidates.
   A rename credits no capacity: only observed free disk bytes enter admission.
-  Pool status and its JSON show trash bytes and age; reclamation names drains
-  older than an hour as stuck. The count recognizes only the owner's trash
-  directory and manifest-backed UUID/payload worktrees, and never deletes them. Below the
+  Pool status and its JSON show bytes and age for pool and declared
+  service-target trash. Reclamation names drains older than an hour as stuck.
+  The count recognizes the pool's trash directory and its manifest-backed
+  UUID/payload worktrees. Service-target trash is outside its profile inventory.
+  The count leaves both trash layouts to the reclamation owner. Below the
   filesystem's low watermark, it removes in cost order until free reaches its
   high watermark: obsolete
   whole profile generations, clean unbuilt pool checkouts, then free pool build

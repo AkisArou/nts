@@ -142,6 +142,91 @@ function fixture(t:TestContext){
   return {s,dir,env,host,tree,output,options,outputs,setFree:(bytes:number)=>{initialFree=bytes;}};
 }
 
+test('pressure and trash recovery use the requested device and the actual bind mount', {skip:process.platform!=='linux'},t=>{
+  const f=fixture(t),volume=join(f.s.dir,'volume'),rootTarget=join(f.s.dir,'landing-target'),dataTarget=join(f.s.dir,'full-target');
+  for(const path of [volume,rootTarget,dataTarget])mkdirSync(path);
+  const source=generatedJavaScript(`
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {existsSync,mkdirSync,renameSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {hostObservations} from ${JSON.stringify(new URL('./host-observations.ts',import.meta.url).href)};
+import {DiskCapacity} from ${JSON.stringify(new URL('./disk-capacity.ts',import.meta.url).href)};
+import {diskTrash,reclaimDisk} from ${JSON.stringify(new URL('./disk-reclamation.ts',import.meta.url).href)};
+const [poolPath,volume,rootTarget,dataTarget]=process.argv.slice(1);
+const pool=${JSON.stringify(f.options.pool)},disk=hostObservations({}).disk,host={...hostObservations(),disk};
+const blockedTarget=join(dataTarget,'blocked');
+const services=[rootTarget,dataTarget,blockedTarget].map(target=>({tree:pool.git.root,target,service:true}));
+const freeTree=join(poolPath,'1'),poolTarget=join(freeTree,'target');
+execFileSync('git',['--no-optional-locks','worktree','add','-q','--detach',freeTree,'main'],{cwd:pool.git.root,env:pool.git.env});
+const obsolete=target=>{
+  const debug=join(target,'debug');
+  mkdirSync(debug,{recursive:true});
+  writeFileSync(join(debug,'built'),'obsolete output');
+  return debug;
+};
+for(const {target} of services)obsolete(target);
+const poolDebug=obsolete(poolTarget);
+assert.equal(disk(poolPath).mountIdentity.device,disk(dataTarget).mountIdentity.device);
+assert.notEqual(disk(poolPath).mountIdentity.id,disk(dataTarget).mountIdentity.id);
+assert.throws(()=>renameSync(join(dataTarget,'debug'),join(poolPath,'debug')),{code:'EXDEV'});
+const capacityOptions={pool,host,reclamation:{services,ownership:()=>{}},floors:[
+  {mount:'/',floorBytes:40,lowBytes:52,highBytes:64},
+  {mount:volume,floorBytes:80,lowBytes:90,highBytes:100},
+]};
+const capacity=new DiskCapacity(capacityOptions);
+const alias=capacity.reading(join(dataTarget,'missing'));
+assert.equal(alias.mount,dataTarget);
+assert.equal(alias.floorBytes,80);
+assert.equal(capacity.reading(rootTarget).floorBytes,40);
+const options={pool,services,host,watermarks:{lowBytes:52,highBytes:64},freeBytes:()=>1,protectedRoots:()=>[],ownership:()=>{}};
+const root=reclaimDisk({...options,disk:disk(rootTarget)});
+assert.deepEqual(root.removed.map(row=>row.root),[join(rootTarget,'debug')],JSON.stringify(root));
+assert.ok(existsSync(join(dataTarget,'debug')));
+assert.ok(existsSync(join(poolDebug,'built')),'root pressure preserves pool output on the data device');
+const rootDebug=obsolete(rootTarget);
+const interrupted=reclaimDisk({...options,disk:disk(dataTarget),removePayload:(payload,_kind,remove)=>{
+  if(payload.startsWith(join(dataTarget,'.disk-trash')+'/'))throw Error('drain interrupted');
+  remove();
+}});
+assert.deepEqual(interrupted.removed.map(row=>row.root),[poolDebug],JSON.stringify(interrupted));
+assert.ok(existsSync(join(rootDebug,'built')),'data pressure preserves root service output');
+assert.ok(interrupted.kept.some(row=>row.root===join(blockedTarget,'debug')&&row.reason.includes('nested mount')),JSON.stringify(interrupted));
+assert.ok(existsSync(join(blockedTarget,'debug','built')));
+assert.equal(diskTrash(poolPath,0).length,0);
+const [entry]=diskTrash(poolPath,0,services);
+assert.ok(entry.path.startsWith(join(dataTarget,'.disk-trash')+'/'));
+assert.ok(existsSync(join(entry.path,'payload','built')));
+assert.equal(existsSync(join(dataTarget,'debug')),false);
+const resumed=reclaimDisk({...options,disk:disk(dataTarget),freeBytes:()=>100});
+assert.deepEqual(resumed.removed.map(row=>row.root),[join(dataTarget,'debug')],JSON.stringify(resumed));
+assert.deepEqual(diskTrash(poolPath,0,services),[]);
+assert.ok(existsSync(rootDebug),'data recovery leaves the root candidate alone too');
+
+const freshPoolDebug=obsolete(poolTarget),freshDataDebug=obsolete(dataTarget);
+const rootDevice=disk(rootTarget).mountIdentity.device;
+const upkeepHost={...host,disk:path=>{
+  const observed=disk(path);
+  return {...observed,freeBytes:observed.mountIdentity.device===rootDevice?45:300};
+}};
+const upkeep=new DiskCapacity({...capacityOptions,host:upkeepHost}).upkeep({before:0,keep:2});
+assert.deepEqual(upkeep.removed.map(row=>row.root),[rootDebug],JSON.stringify(upkeep));
+assert.ok(existsSync(freshPoolDebug),'roomy pool keeps its recent output');
+assert.ok(existsSync(freshDataDebug),'roomy data device keeps its recent service output');
+`);
+  const shell=[
+    'mount -t tmpfs tmpfs "$2"',
+    'mkdir -p "$2/pool" "$2/target/blocked/debug/keepers" "$2/unused"',
+    'mount --bind "$2/pool" "$1"',
+    'mount --bind "$2/target" "$4"',
+    'mount --bind "$2/unused" "$4/blocked/debug/keepers"',
+    'exec "$5" --input-type=module -e "$6" "$1" "$2" "$3" "$4"',
+  ].join('\n');
+  const result=spawnTest('unshare',['--user','--map-root-user','--mount','--propagation','private','sh','-eu','-c',shell,
+    'bind-test',f.dir,volume,rootTarget,dataTarget,process.execPath,source],{env:{...f.s.env,...f.env},encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+});
+
 test('a second process completes admission before the reclaimer leaves its ownership barrier',t=>{
   const f=fixture(t),tree=f.tree('1');f.output(tree,'debug',16*GiB);
   let now=0,entered=0;const rows:DiskTransaction[]=[],events:string[]=[];

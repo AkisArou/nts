@@ -19,10 +19,10 @@ import {TreePin} from '../landing/tree-pin.ts';
 import {GateResource} from './gate-resource.ts';
 import {DiskTransactions,DiskState,DiskIntentBusy,overlaps,type DiskIntent,type DiskTransaction} from './disk-transaction.ts';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
-import {hostObservations,type HostObservations} from './host-observations.ts';
+import {diskDevice,hostObservations,type DiskSpace,type HostObservations} from './host-observations.ts';
 import {assertStateVersion,assertWritableState} from './state-version.ts';
 import {durableRecord} from './durable-record.ts';
-import {describeReclamation,reclaimDisk,liveReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership} from './disk-reclamation.ts';
+import {describeReclamation,diskTrash,reclaimDisk,liveReclaimOwnership,type ReclaimReport,type ReclaimTarget,type ReclaimOwnership,type TrashEntry} from './disk-reclamation.ts';
 import {declaredTargets,readKeep} from '../full-check/keep.ts';
 import {DISK_FLOORS,diskFloor,type DiskFloor} from './disk-floors.ts';
 
@@ -46,6 +46,9 @@ export type DiskWaitRecord={readonly id:string;update(reading:DiskReading):void;
 /** An admitted temporary: its owner and request. It holds no bytes. */
 export type TemporaryDiskLease=Readonly<{id:string;pid:number;identity:string;path:string;bytes:number}>&{release():void};
 export type PoolCapacitySource={dir:string;git:Git};
+export type DiskUpkeep=Pick<ReclaimReport,'removed'|'kept'>;
+type DiskMaintenance={before:number;keep:number};
+type ProtectedDiskRoot={root:string;target:string};
 /** A paced reading (DiskCapacity.paced), and the reclamation it ran, if any. */
 export type PacedDisk={read():{reading:DiskReading;reclamation:ReclaimReport|null}};
 /** How a waiting admission reports and paces itself. */
@@ -105,10 +108,17 @@ export class DiskCapacity {
   /** One statfs reading of the filesystem that holds `path`. */
   reading(path:string):DiskReading{
     path=resolve(path);
-    const disk=this.host.disk(path);
+    const disk=this.observeDisk(path);
+    const floor=diskFloor(disk,this.floors);
+    return {...floor,path,mount:disk.mount,freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
+  }
+  private observeDisk(path:string):DiskSpace{
+    const disk=this.host.disk(resolve(path));
     if(!Number.isSafeInteger(disk.freeBytes)||disk.freeBytes<0)throw Error('disk free bytes were not measured: '+path);
-    const floor=diskFloor(disk.mount,this.floors);
-    return {...floor,path,freeBytes:disk.freeBytes,admitted:disk.freeBytes>=floor.floorBytes};
+    return disk;
+  }
+  trash():TrashEntry[]{
+    return this.pool?diskTrash(this.pool.dir,this.host.wallNow(),this.reclamation.services):[];
   }
   /** One owner's paced readings of the filesystem holding `path`: each read
    * is statfs alone, except that a reading below the floor reclaims (then
@@ -227,18 +237,39 @@ export class DiskCapacity {
           console.error('disk wait record removal deferred until owner exit: '+error.message);
         }}};
   }
-  /** Reclaim toward the high watermark of the filesystem holding `path`:
-   * triggered below its low watermark, or by upkeep's `maintenance`. Every
-   * removal still proves its owner absent first. */
-  reclaim(path:string,maintenance?:{before:number;keep:number},protect:readonly {root:string;target:string}[]=[]):ReclaimReport|null {
-    if(!this.pool)return null;
-    const floor=diskFloor(this.host.disk(resolve(path)).mount,this.floors);
-    return reclaimDisk({pool:this.pool,host:this.host,watermarks:floor,...this.reclamation,maintenance,
+  /** Reclaim toward the high watermark of the filesystem holding `path`. */
+  reclaim(path:string,protect:readonly ProtectedDiskRoot[]=[]):ReclaimReport|null {
+    return this.pool?this.reclaimOn(this.pool,path,this.observeDisk(path),protect):null;
+  }
+  /** Upkeep checks each filesystem once, even when the pool and service
+   * targets have different watermarks or share a device through binds. */
+  upkeep(maintenance:DiskMaintenance):DiskUpkeep {
+    const result:DiskUpkeep={removed:[],kept:[]};
+    if(!this.pool)return result;
+    const devices=new Set<string>();
+    const paths=[this.pool.dir,...this.reclamation.services.map(row=>row.target).filter(path=>existsSync(path))];
+    for(const path of paths){
+      const disk=this.observeDisk(path),device=diskDevice(disk);
+      if(devices.has(device))continue;
+      devices.add(device);
+      const report=this.reclaimOn(this.pool,path,disk,[],maintenance);
+      result.removed.push(...report.removed);
+      result.kept.push(...report.kept);
+    }
+    return result;
+  }
+  private reclaimOn(pool:PoolCapacitySource,path:string,disk:DiskSpace,protect:readonly ProtectedDiskRoot[],maintenance?:DiskMaintenance):ReclaimReport {
+    const floor=diskFloor(disk,this.floors);
+    return reclaimDisk({pool,host:this.host,disk,watermarks:floor,...this.reclamation,maintenance,
       // Trash discovery/finalization observes or retires owner metadata. It
       // must not invalidate a preparation merely by inspecting that owner's
       // trash; reclamation advances the generation at its actual detach.
-      locked:(body,operation='reclaim-metadata',root=this.pool!.dir)=>this.transactions.run(operation,root,body,this.lockWaitMs),state:this.state,
-      freeBytes:()=>this.reading(path).freeBytes,protectedRoots:()=>protect});
+      locked:(body,operation='reclaim-metadata',root=pool.dir)=>this.transactions.run(operation,root,body,this.lockWaitMs),state:this.state,
+      freeBytes:()=>{
+        const current=this.observeDisk(path);
+        if(diskDevice(current)!==diskDevice(disk))throw Error('disk reclamation device changed for '+path);
+        return current.freeBytes;
+      },protectedRoots:()=>protect});
   }
 }
 

@@ -216,7 +216,7 @@ export function pruneRunTemporaries(home:string,options:PruneOptions={}) {
   const directory=registry(home),removed:string[]=[],protectedPaths:string[]=[];
   // Closed failures yield to their filesystem's disk floor (disk-floors.ts).
   let minimumFreeBytes:number|null=options.minimumFreeBytes??null;
-  const maxBytes=options.maxBytes??FAILED_TEMP_MAX_BYTES,floor=()=>minimumFreeBytes??=diskFloor((options.host??hostObservations()).disk(directory).mount).floorBytes;
+  const maxBytes=options.maxBytes??FAILED_TEMP_MAX_BYTES,floor=()=>minimumFreeBytes??=diskFloor((options.host??hostObservations()).disk(directory)).floorBytes;
   let freeBytes:number|null=null;
   const bounds=()=>({free_bytes:freeBytes,minimum_free_bytes:minimumFreeBytes,max_bytes:maxBytes});
   if (!existsSync(directory)) return {removed,protected:protectedPaths,retained_bytes:0,...bounds()};

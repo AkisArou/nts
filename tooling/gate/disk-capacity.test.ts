@@ -4,7 +4,7 @@ import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {join,relative} from 'node:path';
 import {DiskCapacity,DISK_CAPACITY,DISK_FLOORS,RECLAIM_AGAIN_MS,DiskFullError,diskFloor,diskFull} from './disk-capacity.ts';
-import {mountOf} from './host-observations.ts';
+import {diskMount} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
 import {TemporaryAdmission} from './admission.ts';
@@ -181,17 +181,27 @@ test('a waiting temporary is recorded, admitted once free returns, and its lease
 test('a filesystem without a declared floor is refused by name',t=>{
   const root=testScratch(t,'disk-undeclared'),env=ownMemory(join(root,'observations'),{disk:{freeBytes:100*GiB,freeInodes:100,mount:'/srv/elsewhere'}});
   assert.throws(()=>new DiskCapacity({env,pool:null}).reading(root),/no disk floor is declared for the filesystem mounted at \/srv\/elsewhere/);
-  assert.equal(diskFloor('/mnt/nts-data').floorBytes,40*GiB);
+  assert.equal(diskFloor({mount:'/mnt/nts-data'}).floorBytes,40*GiB);
   for(const row of DISK_FLOORS)assert.ok(row.floorBytes<row.lowBytes&&row.lowBytes<row.highBytes,row.mount);
 });
 
-test('a path maps to the longest mount point that contains it',()=>{
-  const info=['22 1 259:2 / / rw - ext4 /dev/root rw','30 22 259:3 / /mnt/nts-data rw - ext4 /dev/data rw','31 22 0:5 / /mnt/nts\\040data2 rw - ext4 /dev/x rw'].join('\n');
-  assert.equal(mountOf('/home/u/.cache/nts-pool/3',info),'/');
-  assert.equal(mountOf('/mnt/nts-data',info),'/mnt/nts-data');
-  assert.equal(mountOf('/mnt/nts-data/pool/3/target',info),'/mnt/nts-data');
-  assert.equal(mountOf('/mnt/nts-database',info),'/');
-  assert.equal(mountOf('/mnt/nts data2/x',info),'/mnt/nts data2');
+test('bind aliases share their observed device floor but retain distinct mount identities',()=>{
+  const info=[
+    '22 1 259:2 / / rw - ext4 /dev/root rw',
+    '30 22 259:3 / /mnt/nts-data rw - ext4 /dev/data rw',
+    '31 22 0:5 / /mnt/data\\040elsewhere rw - tmpfs tmpfs rw',
+    '32 22 259:3 /pool /home/u/.cache/nts-pool rw - ext4 /dev/data rw',
+  ].join('\n');
+  const data=diskMount('/mnt/nts-data/pool', '259:3', info);
+  const alias=diskMount('/home/u/.cache/nts-pool/3', '259:3', info);
+  assert.equal(data.mount,'/mnt/nts-data');
+  assert.equal(alias.mount,'/home/u/.cache/nts-pool');
+  assert.equal(data.mountIdentity?.device,alias.mountIdentity?.device);
+  assert.notEqual(data.mountIdentity?.id,alias.mountIdentity?.id);
+  assert.equal(diskFloor(alias),diskFloor(data));
+  assert.equal(diskMount('/mnt/nts-database','259:2',info).mount,'/');
+  assert.throws(()=>diskFloor(diskMount('/mnt/data elsewhere/x','0:5',info)),/no disk floor .* \/mnt\/data elsewhere/);
+  assert.throws(()=>diskMount('/home/u/.cache/nts-pool/3','259:2',info),/disk mount does not match st_dev/);
 });
 
 test('ENOSPC is classified by an error\'s structure or a process\'s own error output, never a message that quotes it',()=>{

@@ -56,10 +56,10 @@ import { deleteBranch, revParse, sharedCheckout, worktrees, type BranchOutcome, 
 import { linkTree } from "../inputs/linker.ts";
 import { issueBranch } from "../tasks/branch.ts";
 import { describeUsers, treeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
-import {DiskCapacity,type DiskReading} from '../gate/disk-capacity.ts';
+import {DiskCapacity,type DiskReading,type DiskUpkeep} from '../gate/disk-capacity.ts';
 import {completedBuild} from '../gate/build-completion.ts';
 import type {HostObservations} from '../gate/host-observations.ts';
-import {describeReclamation,diskTrash,type TrashEntry,type ReclaimReport} from '../gate/disk-reclamation.ts';
+import {describeReclamation,type TrashEntry,type ReclaimReport} from '../gate/disk-reclamation.ts';
 import {workerPresence,writeWorkerPresence,assertWorkerPresenceWritable,removeWorkerPresence,migrateWorkerPresence,migrationPending,type WorkerPresence} from './pool-presence.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 
@@ -120,7 +120,7 @@ export type Given = { tree: PoolTree; branch: BranchOutcome[] };
 export type Pruned = {
   released: { tree: PoolTree; branch: string; outcome: BranchOutcome[] }[]; waiting: { tree: PoolTree; why: string }[];
   removed: { tree: PoolTree; targetBytes: number | null }[]; kept: { tree: PoolTree; why: string }[]; free: number;
-  reclamation:ReclaimReport|null;
+  reclamation:DiskUpkeep|null;
   /** Presence records rewritten in the version-1 shape (pool-presence.ts). */
   migrated:PoolTree[]; detachWaiting:{tree:PoolTree;why:string}[];
 };
@@ -346,10 +346,10 @@ export class Pool {
   private prepareAdmission(branch:string):ReclaimReport|null{
     const tree=this.trees().find(tree=>tree.branch===branch);
     if(this.capacity.reading(this.dir).admitted)return null;
-    return this.capacity.reclaim(this.dir,undefined,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
+    return this.capacity.reclaim(this.dir,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
   }
   /** Trash retains disk bytes until reclamation drains it. Status never deletes. */
-  trash():TrashEntry[]{return diskTrash(this.dir,this.capacity.host.wallNow());}
+  trash():TrashEntry[]{return this.capacity.trash();}
 
   private find(asked: string): PoolTree {
     const trees = this.trees();
@@ -552,7 +552,7 @@ export class Pool {
       for (const [branch, landed] of this.landed()) if (heads.get(branch) !== landed) this.forget(branch);
     });
     const trees=this.trees();
-    out.reclamation=this.capacity.reclaim(this.dir,{before:now-idleMs,keep});
+    out.reclamation=this.capacity.upkeep({before:now-idleMs,keep});
     this.locked(()=>{
       for(const removal of out.reclamation?.removed??[]){
         const tree=trees.find(row=>row.path===removal.root);
