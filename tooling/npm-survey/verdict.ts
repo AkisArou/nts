@@ -7,8 +7,7 @@ import {withPreparedOracle} from '../gate/canonical-environment.ts';
 // reaches and never walks it. A zero here is not a pass.
 import { readFile, writeFile, readdir } from "node:fs/promises";
 import {gateEnvironment} from "../gate/canonical-environment.ts";
-import {resolve} from "node:path";
-import {pathToFileURL} from "node:url";
+import {runAsCommand} from "../differential/command-entry/main.ts";
 import type {DecodedCheck} from "../differential/check-report-types.ts";
 import type { Vendored } from "./vendor.ts";
 import {runCheck} from "../differential/check-command.ts";
@@ -128,4 +127,4 @@ async function survey():Promise<void>{
   }
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href)await survey();
+runAsCommand(import.meta.url,survey);

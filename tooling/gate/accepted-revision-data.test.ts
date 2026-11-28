@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {beforeEach,test} from 'node:test';
-import {acceptedRevisionData,acceptedRevision} from './accepted-revision-data.ts';
+import {acceptedRevisionData,acceptedRevision,type AcceptedRevision} from './accepted-revision-data.ts';
 import {gateSteps,owed,TREE_CHECKS} from './owed.mjs';
 import {selectorFixture} from './selector-observations-fixture.ts';
 import {forbidLiveCalls} from './pure-test-fixture.ts';
@@ -53,39 +53,47 @@ function revisionFixture(blobs:Record<string,string>){
     }};
 }
 
+function withReader(reader:ReturnType<typeof acceptedRevision>,observe:(reader:AcceptedRevision)=>void){
+  assert.ok(!('error' in reader));
+  observe(reader);
+}
+
 test('accepted revision show and grep retain main blobs across dirty and committed candidate edits',()=>{
   const s=revisionFixture({'docs/plan.md':'main plan\n','docs/records/receipt.md':'main receipt\n'});
-  const reader=s.open();
-  assert.ok(!('error' in reader));assert.equal(reader.revision,main);
-  assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'absent'),'');
-  s.dirty.set('docs/plan.md','dirty plan\n');
-  s.dirty.set('docs/records/receipt.md','dirty receipt\n');
-  assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
-  s.commit({'docs/plan.md':'candidate plan\n','docs/records/receipt.md':'candidate receipt\n'});
-  assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
-  const fresh=s.open();assert.ok(!('error' in fresh));
-  assert.notEqual(s.refs.head,fresh.revision);
-  assert.equal(fresh.grep(records,'receipt'),'main receipt\n');
-  s.refs.main='';
-  assert.equal(reader.show(plan),'main plan\n');
+  withReader(s.open(),(reader:AcceptedRevision)=>{
+    assert.equal(reader.revision,main);
+    assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'absent'),'');
+    s.dirty.set('docs/plan.md','dirty plan\n');
+    s.dirty.set('docs/records/receipt.md','dirty receipt\n');
+    assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
+    s.commit({'docs/plan.md':'candidate plan\n','docs/records/receipt.md':'candidate receipt\n'});
+    assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
+    withReader(s.open(),(fresh:AcceptedRevision)=>{
+      assert.notEqual(s.refs.head,fresh.revision);
+      assert.equal(fresh.grep(records,'receipt'),'main receipt\n');
+    });
+    s.refs.main='';
+    assert.equal(reader.show(plan),'main plan\n');
+  });
   assert.deepEqual(s.open(),{error:'accepted ref is gone'});
 });
 
 test('accepted revision files returns whole matching main blobs by path, never candidate edits',()=>{
   const s=revisionFixture({'docs/records/a.md':'one\nneedle here\nthree\n','docs/records/sub/b.md':'needle\n','docs/records/c.md':'nothing\n'});
-  const reader=s.open();assert.ok(!('error' in reader));
-  const whole=[{path:'docs/records/a.md',text:'one\nneedle here\nthree\n'},{path:'docs/records/sub/b.md',text:'needle\n'}];
-  assert.deepEqual(reader.files(records,'needle'),whole);
-  assert.deepEqual(reader.files(records,'absent'),[],'no match is a measured empty set');
-  s.dirty.set('docs/records/c.md','needle in a working edit\n');
-  assert.deepEqual(reader.files(records,'needle'),whole);
-  s.commit({'docs/records/c.md':'needle on a candidate\n'});
-  assert.deepEqual(reader.files(records,'needle'),whole);
-  assert.ok('error' in reader.files(records,'('),'an invalid pattern is an error, not an empty set');
-  assert.equal(reader.within(records,'sub/b.md'),'needle\n');
-  for(const escape of ['../plan.md','sub/../../plan.md','/etc/passwd',''])assert.ok(typeof reader.within(records,escape)!=='string',escape);
-  assert.deepEqual(reader.matches(records,'needle'),[{path:'docs/records/a.md',line:2,match:'needle'},{path:'docs/records/sub/b.md',line:1,match:'needle'}]);
-  assert.deepEqual(reader.matches(records,'absent'),[]);
+  withReader(s.open(),(reader:AcceptedRevision)=>{
+    const whole=[{path:'docs/records/a.md',text:'one\nneedle here\nthree\n'},{path:'docs/records/sub/b.md',text:'needle\n'}];
+    assert.deepEqual(reader.files(records,'needle'),whole);
+    assert.deepEqual(reader.files(records,'absent'),[],'no match is a measured empty set');
+    s.dirty.set('docs/records/c.md','needle in a working edit\n');
+    assert.deepEqual(reader.files(records,'needle'),whole);
+    s.commit({'docs/records/c.md':'needle on a candidate\n'});
+    assert.deepEqual(reader.files(records,'needle'),whole);
+    assert.ok('error' in reader.files(records,'('),'an invalid pattern is an error, not an empty set');
+    assert.equal(reader.within(records,'sub/b.md'),'needle\n');
+    for(const escape of ['../plan.md','sub/../../plan.md','/etc/passwd',''])assert.ok(typeof reader.within(records,escape)!=='string',escape);
+    assert.deepEqual(reader.matches(records,'needle'),[{path:'docs/records/a.md',line:2,match:'needle'},{path:'docs/records/sub/b.md',line:1,match:'needle'}]);
+    assert.deepEqual(reader.matches(records,'absent'),[]);
+  });
 });
 
 test('accepted main plan and record edits owe only their declared tree checks',()=>{

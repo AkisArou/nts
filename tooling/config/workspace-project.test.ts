@@ -1,31 +1,19 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {createRequire} from 'node:module';
 import {dirname,join,relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {beforeEach,test} from 'node:test';
-import {API,type BuildOrchestrator,type BuildOrchestratorOptions} from 'typescript/sync';
 import {fileInput,moduleMembers,projectConfig,type InputEntry} from '../gate/reader-inputs/main.ts';
 import {covering,owed} from '../gate/owed.mjs';
 import {selectorFixture} from '../gate/selector-observations-fixture.ts';
 import {withWorkspaceProject} from './workspace-project.ts';
 import {forbidLiveCalls} from '../gate/pure-test-fixture.ts';
 import {commentsOnly} from '../gate/comment-changes.ts';
+import {buildVirtualProject,spawnVirtualCompiler} from '../gate/typescript-build-fixture.ts';
 
 // Load the pinned scanner before the tests prohibit observation and command I/O.
 assert.ok(commentsOnly('fixture.ts','// first\nlet x;','// second\nlet x;'));
-const typescript=requirePinnedTypeScript();
-function requirePinnedTypeScript():string{
-  const require=createRequire(import.meta.resolve('typescript/package.json'));
-  const platform=require.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`);
-  return join(dirname(platform),'lib',process.platform==='win32'?'tsc.exe':'tsc');
-}
-const startCompiler=spawn;
 beforeEach(t=>forbidLiveCalls(t,{
-  spawn:new Proxy(startCompiler,{apply(start,receiver,args){
-    assert.equal(args[0],typescript,'only the pinned in-memory build API may start a process');
-    return Reflect.apply(start,receiver,args);
-  }}),
+  spawn:spawnVirtualCompiler,
 }));
 
 const source='/virtual/config/repo',home='/virtual/config/home';
@@ -76,40 +64,6 @@ function fixture(broken=false){
   return {files,storage,sourceFiles:()=>[...files].filter(([path])=>path.startsWith(source+'/'))};
 }
 
-/** Use the pinned native builder. All project reads and emitted writes go to
- * this map, including config traversal and project-reference incremental state. */
-function build(files:Map<string,string>,workspace:{root:string;project:string}){
-  const root=workspace.root;
-  const entries=(directory:string)=>{
-    const filesHere=new Set<string>(),directories=new Set<string>(),prefix=directory+'/';
-    for(const path of files.keys()){
-      if(!path.startsWith(prefix))continue;
-      const [first,...rest]=path.slice(prefix.length).split('/');
-      (rest.length?directories:filesHere).add(first!);
-    }
-    return {files:[...filesHere],directories:[...directories],symlinks:undefined};
-  };
-  using api=new API({tsserverPath:typescript,useCaseSensitiveFileNames:true,fs:{
-    directoryExists:path=>entries(path).files.length+entries(path).directories.length>0,
-    getAccessibleEntries:entries,fileExists:path=>files.has(path),readFile:path=>files.get(path),
-    realpath:path=>path,
-    stat:path=>{
-      const file=files.get(path);
-      if(file!==undefined)return {mode:0o100644,size:Buffer.byteLength(file),mtime:new Date(1)};
-      const children=entries(path);
-      return children.files.length||children.directories.length?{mode:0o40755,size:0,mtime:new Date(1)}:undefined;
-    },
-    writeFile(path,bytes){assert.ok(path.startsWith(root+'/'),path);files.set(path,bytes);},
-    removeFile(path){assert.ok(path.startsWith(root+'/'),path);files.delete(path);},
-  }});
-  // The pinned SDK ships this method but omits it from the API class's
-  // declaration. Its exported build orchestrator types still describe it.
-  const builds=api as API&{createBuildOrchestrator(projects:readonly string[],options:BuildOrchestratorOptions):BuildOrchestrator};
-  using builder=builds.createBuildOrchestrator([workspace.project],{cwd:dirname(workspace.project),force:true});
-  const result=builder.build();
-  return {status:result.status,diagnostics:(result.diagnostics??[]).map(diagnostic=>JSON.stringify(diagnostic).replaceAll(root,'<root>'))};
-}
-
 test('a real referenced build writes only in the private project tree',async()=>{
   const {files,storage,sourceFiles}=fixture();
   files.set(join(namespace,'lib/src/index.ts'),'/// <reference path="../../../../support/external.d.ts" />\nexport const answer=43;\n');
@@ -122,7 +76,7 @@ test('a real referenced build writes only in the private project tree',async()=>
     assert.equal(files.has(join(workspace.root,'tests/workspace/app/tsconfig.tsbuildinfo')),false,'ignored source cache is not staged');
     assert.equal(files.get(join(workspace.root,external)),files.get(join(source,external)),'declared external bytes retain repository-relative layout');
     await Promise.resolve();
-    const result=build(files,workspace);
+    const result=buildVirtualProject(files,workspace);
     assert.equal(result.status,0,result.diagnostics.join('\n'));
     assert.match(files.get(join(workspace.root,'tests/workspace/lib/.types/index.d.ts'))??'',/answer = 43/,'the compiler sees dirty tracked bytes');
     assert.ok(files.has(join(workspace.root,'tests/workspace/app/tsconfig.tsbuildinfo')),'the real build emitted incremental state');
@@ -133,7 +87,7 @@ test('a real referenced build writes only in the private project tree',async()=>
   assert.ok(![...files.keys()].some(path=>path.startsWith(temporary+'/')),'the build tree is drained before cleanup');
   assert.deepEqual(sourceFiles(),before);
   await withWorkspaceProject(project,inputs.slice(0,1),source,workspace=>{
-    const result=build(files,workspace);
+    const result=buildVirtualProject(files,workspace);
     assert.notEqual(result.status,0,'an undeclared external reference cannot silently read the source tree');
     assert.match(result.diagnostics.join('\n'),/6053.*external\.d\.ts.*not found/);
   },storage);
@@ -142,8 +96,8 @@ test('a real referenced build writes only in the private project tree',async()=>
 
 test('the scratch build preserves actual compiler diagnostics and binding refusals',async()=>{
   const baseline=fixture(true),{files,storage,sourceFiles}=fixture(true),before=sourceFiles();
-  const expected=build(baseline.files,{root:source,project:resolve(namespace,'tsconfig.solution.json')});
-  const actual=await withWorkspaceProject(project,inputs,source,workspace=>build(files,workspace),storage);
+  const expected=buildVirtualProject(baseline.files,{root:source,project:resolve(namespace,'tsconfig.solution.json')});
+  const actual=await withWorkspaceProject(project,inputs,source,workspace=>buildVirtualProject(files,workspace),storage);
   assert.notEqual(expected.status,0);
   assert.match(expected.diagnostics.join('\n'),/2322/);
   assert.match(expected.diagnostics.join('\n'),/Cannot find module 'c:binding'/);

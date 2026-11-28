@@ -1,12 +1,13 @@
 import {oracleCommandOptions} from '../gate/oracle-entry-options.ts';
 import {CaseBudgetError} from '../gate/step-result.ts';
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
+import {runAsCommand} from './command-entry/main.ts';
 // Batch owners count completed comparisons before publishing incomplete work.
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {availableParallelism, homedir} from "node:os";
 import {dirname, join, relative, resolve} from "node:path";
 import {dataDirectory} from "../gate/reader-inputs/main.ts";
-import {fileURLToPath, pathToFileURL} from "node:url";
+import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
 import {openProgramOracleResults} from './oracle-results.ts';
 import {oracleRecipeIdentity} from './oracle-runtime.ts';
@@ -204,16 +205,16 @@ export async function runBatch(mode: Mode, only?: string, recordPending = false,
   return outcome;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+runAsCommand(import.meta.url,async()=>{
   const [mode, ...rest] = process.argv.slice(2);
   const recordPending = mode === "benchmarks" && rest[0] === "--record-pending";
   if (recordPending) rest.shift();
   const [only, ...extra] = rest;
   const selected = (["programs", "rc", "benchmarks", "launches", "compiled-web"] as const).find(candidate => candidate === mode);
   if (!selected || extra.length || (recordPending && only)) {
-    process.exitCode = reportCheckFailure(new Error("usage: check-consumers.ts programs|rc|launches|compiled-web [fixture] | benchmarks [--record-pending | fixture]"));
+    return reportCheckFailure(new Error("usage: check-consumers.ts programs|rc|launches|compiled-web [fixture] | benchmarks [--record-pending | fixture]"));
   } else {
     await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{NTS_BACKEND:'backend',NTS_BIN:'text',NTS_PROGRAM_ORACLE:'text'})});
-    process.exitCode = await runBatch(selected, only, recordPending);
+    return runBatch(selected, only, recordPending);
   }
-}
+});

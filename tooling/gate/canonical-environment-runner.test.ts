@@ -28,16 +28,17 @@ export async function sealOracleRun(planned) { return planned; }`));
   assert.equal(listed.status,0,listed.stderr);
   const script=join(gate,'fixture-step.mjs');
   writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
+import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
 const env=process.env,cap=JSON.parse(env.NTS_ORACLE_DEPENDENCIES);
 if(env.NTS_GATE_STEP==='rustfmt'){
-  fs.writeFileSync(env.NTS_GATE_RUN_DIR+'/observed.json',JSON.stringify(env));
+  durableRecord(env.NTS_GATE_RUN_DIR+'/observed.json',env);
   for(const [nodeVersion,wallMs,peakBytes] of [['26.0.0',1234.5,1048576],['26.1.0',2345.5,2097152]]){
     const directory=cap.directory+'/node-'+nodeVersion;
     const owner={version:1,step:'rustfmt',nodeVersion,project:process.cwd(),directory,mode:'emit',inputsSha256:'a'.repeat(64)};
     fs.appendFileSync(cap.directory+'/oracle-owner-calls.jsonl',JSON.stringify(owner)+'\\n');
     fs.mkdirSync(directory,{recursive:true});
-    fs.writeFileSync(directory+'/ready.json',JSON.stringify({version:1,inputSet:{identity:{node:nodeVersion}},sourceRevision:cap.sourceRevision,
-      lockfileSha256:cap.lockfileSha256,ownerStep:'rustfmt',cost:{wallMs,peakBytes}}));
+    durableRecord(directory+'/ready.json',{version:1,inputSet:{identity:{node:nodeVersion}},sourceRevision:cap.sourceRevision,
+      lockfileSha256:cap.lockfileSha256,ownerStep:'rustfmt',cost:{wallMs,peakBytes}});
     for(const mode of ['cold','hit','hit'])
       fs.appendFileSync(env.NTS_GATE_RUN_DIR+'/oracle-dependency-calls.jsonl',JSON.stringify({version:1,step:'rustfmt',nodeVersion,
         directory,mode,pnpmSelectionCommands:0,wallMs:mode==='cold'?wallMs:1})+'\\n');

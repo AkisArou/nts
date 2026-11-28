@@ -9,17 +9,12 @@
   "files": [
     {"path":"tooling/landing/pool.test.ts","seconds":326.3},
     {"path":"tooling/gate/owed.test.mjs","seconds":321.6},
-    {"path":"tooling/gate/check-report-consumers.test.ts","seconds":257.9},
     {"path":"tooling/gate/owed-range.test.ts","seconds":183},
     {"path":"tooling/gate/owed.mjs","seconds":150.9},
-    {"path":"tooling/gate/canonical-environment.test.ts","seconds":133},
-    {"path":"tooling/config/workspace-project.test.ts","seconds":129.9},
-    {"path":"tooling/jvm/member-name.test.ts","seconds":125.9},
     {"path":"tooling/gate/change-paths.test.ts","seconds":125.1},
     {"path":"tooling/gate/oracle-record-owed.test.ts","seconds":124.1},
     {"path":"tooling/landing/selection.test.ts","seconds":122},
     {"path":"tooling/landing/run-steps.test.ts","seconds":120.8},
-    {"path":"tooling/gate/accepted-revision-data.test.ts","seconds":119},
     {"path":"tooling/gate/precise-changes.test.ts","seconds":118.8},
     {"path":"tooling/landing/service.test.ts","seconds":117},
     {"path":"tooling/landing/run-holds.test.ts","seconds":113.6},
@@ -31,6 +26,15 @@
         "commit": "59d4aa740db0850bd98426f86f6f7804447a00ce",
         "log": "~/.cache/nts-pool/14/target/1148-review-canary.log",
         "sha256": "d9be7823a3a3681164f20bd2d85962be2d586c6dc12a68a2d94174feb364c62f"
+      }
+    },
+    {
+      "path": "tooling/gate/canonical-environment-ledger.test.ts",
+      "seconds": 28.0,
+      "measured": {
+        "commit": "feb63ffc0d7fa2ad43f2c02693d0ab449fc79aa9",
+        "log": "~/.cache/nts-pool/21/target/1152-proof/controls.log",
+        "sha256": "543afd85f19770fa2bc5ded298d4e1717edc2b0312e0651e71833627af98067e"
       }
     },
     {
