@@ -14,6 +14,7 @@
     {"path":"tooling/full-check/service.test.ts","seconds":265.5},
     {"path":"tooling/gate/check-report-consumers.test.ts","seconds":257.9},
     {"path":"tooling/differential/oracle-emit-execution.test.ts","seconds":243.6},
+    {"path":"tooling/gate/step-bound-admission.test.ts","seconds":199},
     {"path":"tooling/gate/owed-range.test.ts","seconds":183},
     {"path":"tooling/census/typescript-record-cli.test.ts","seconds":178.1},
     {"path":"tooling/gate/owed.mjs","seconds":150.9},
