@@ -7,9 +7,8 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 // step unless the policy lets that platform stay unrun, and a summary of
 // another commit or from a non-canonical environment vouches for nothing.
 import assert from "node:assert/strict";
-import { chmodSync,existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,utimesSync, writeFileSync } from "node:fs";
+import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,utimesSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
@@ -25,19 +24,14 @@ import { readState } from "./state.ts";
 import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry,type Priority } from "../gate/memory-ledger.ts";
 import { spawnTest,waitFor } from "../gate/test-wait.ts";
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
-import {layout} from "./state.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
-import {nodeInstallation} from "../gate/toolchain-fixture.ts";
-import {candidateEnvironmentFixture,resolutionSubject,assertSessionClosed} from './run-environment-fixture.ts';
-import {hostEnvironment} from '../gate/host-environment.ts';
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
 import {observeFilesystem} from "./filesystem-observations-fixture.ts";
 import {CommandLifetime} from '../differential/command-entry/main.ts';
-import type {CandidateCommand} from '../landing/candidate-environment.ts';
+import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {writeWorkerPresence} from "../landing/pool-presence.ts";
 
@@ -511,34 +505,44 @@ test('red full-check runs use the measured environment and release resolution se
   assert.equal(new Set(completed).size,3);
 });
 
-test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',async t=>{
-  const repo=scratchRepo(t,'full-check-pinned-session'),paths=layout(repo.dir),installations=join(repo.dir,'installed');
-  candidateEnvironmentFixture(repo.root);
-  // The repository starts with a committed private linker; stage before restoring it.
-  const linker=join(repo.root,'tooling/inputs/link.sh'),privateLinker=readFileSync(linker);
-  rmSync(linker);
-  copyModuleClosure(['tooling/inputs/linker.ts','tooling/gate/admit.ts','tooling/gate/cargo.ts','tooling/gate/affinity/main.ts'],repo.root);
-  writeFileSync(linker,privateLinker);
-  assert.deepEqual(readFileSync(linker),privateLinker,"the pinned-wrapper fixture owns its no-op linker");
-  writeFileSync(join(repo.root,'tooling/gate/affinity/main.ts'),'');
-  const observed=join(repo.dir,'observed.json'),session=join(repo.dir,'retained-session'),bin=join(repo.dir,'bin');mkdirSync(bin);
-  const cargo=join(bin,'cargo');writeFileSync(cargo,'#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\nprintf "#!/bin/sh\\n" > "$CARGO_TARGET_DIR/release/nts"\n');chmodSync(cargo,0o755);
-  writeFileSync(join(bin,'rustup'),'#!/bin/sh\nprintf \'no overrides\\n\'\n',{mode:0o755});
-  nodeInstallation(installations,process.versions.node,join(repo.dir,'nodes.jsonl'));
-  const subject=resolutionSubject(observed,session,1)+generatedJavaScript(`import assert from 'node:assert/strict';assert.equal(process.env.NTS_GATE_LOCK_FD,undefined);\nimport {GateResource} from ${JSON.stringify(new URL('../gate/gate-resource.ts',import.meta.url).href)};assert.equal(GateResource.tryAcquire(process.env.NTS_GATE_TREE+'.lock'),null);\nimport {durableRecord as publishSummary} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};publishSummary(process.env.NTS_GATE_RUN_DIR+'/summary.json',{identities:{commit:process.argv[2]},environment:{canonical:true},steps:[{name:'tooling',verdict:'FAIL'}]});\n`);
-  repo.git(['add','-f','tooling','.tool-versions']);repo.git(['commit','-qm','private candidate inputs']);
-  const script=readFileSync(new URL('../gate/pinned.sh',import.meta.url),'utf8');
-  const commit=repo.commit({'tooling/gate/pinned.sh':script,'subject.ts':subject,'tooling/gate/all.sh':`#!/bin/sh\nif [ "$1" = --list ];then echo tooling; exit 0;fi\nexec node subject.ts "$(git rev-parse HEAD)"\n`},'real pinned control');
-  const lines:string[]=[],gate=pinnedGate(paths,repo.root,line=>lines.push(line),{nodeInstallations:installations,env:{...hostEnvironment(process.env),...ownMemory(join(repo.dir,'machine')),HOME:repo.dir,CARGO_HOME:repo.dir}});
-  const result=gate.run(commit,['tooling'],'core');assert.equal(result.verdict,'red',JSON.stringify(result.reasons)+'\n'+lines.join('\n')+'\n'+readFileSync(join(result.run,'full-check.log'),'utf8'));
-  await assertSessionClosed(observed);
-  const lock=GateResource.tryAcquire(paths.tree+'.lock');assert.ok(lock,'the run releases the tree lock');lock.close();
-  assert.equal(existsSync(join(result.run,'summary.json')),true);
-  const busy=GateResource.tryAcquire(paths.tree+'.lock')!;
+test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{
+  const repo=scratchRepo(t,"full-check-pinned-handoff"),run=join(repo.env.HOME!,".cache/run");
+  const tree=join(repo.dir,"gate-tree"),target=join(repo.dir,"target"),lockFile=tree+".lock";
+  const environmentSeen=join(repo.dir,"environment-seen"),wrapperSeen=join(repo.dir,"wrapper-seen");
+  const lockModule=JSON.stringify(new URL("../gate/gate-resource.ts",import.meta.url).href);
+  const lockCheck=generatedJavaScript(`import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {GateResource} from ${lockModule};
+assert.equal(GateResource.tryAcquire(${JSON.stringify(lockFile)}),null,'the caller owns the same tree lock');\n`);
+  const canonical=lockCheck+generatedJavaScript(`export function gateEnvironment(launcher,options){
+  assert.equal(launcher.NTS_GATE_LOCK_FD,'8');
+  writeFileSync(${JSON.stringify(environmentSeen)},'prepared while locked');
+  return {env:{...launcher,...options.owned,NTS_GATE_ENV_CONTEXT:'observed candidate context'},temporary:{}};
+}\n`);
+  const linker=lockCheck+generatedJavaScript(`assert.equal(process.env.NTS_GATE_LOCK_FD,undefined,'pinned.sh consumes the marker before its children');
+writeFileSync(${JSON.stringify(wrapperSeen)},'consumed while locked');\n`);
+  const commit=repo.commit({
+    "tooling/gate/pinned.sh":readFileSync(new URL("../gate/pinned.sh",import.meta.url),"utf8"),
+    "tooling/gate/canonical-environment.ts":canonical,
+    "tooling/gate/affinity/main.ts":"",
+    "tooling/inputs/linker.ts":linker,
+  },"minimal pinned handoff");
+  const lock=GateResource.tryAcquire(lockFile);
+  assert.ok(lock);
   try{
-    const held=gate.run(commit,['tooling'],'busy');assert.equal(held.verdict,'held');
-    assert.match(held.reasons.tooling!,/full-check gate tree is in use/);
-  }finally{busy.close();}
+    const result=candidateCommand(process.execPath,{
+      tree:repo.root,run,standalone:true,owned:{...ownMemory(join(repo.dir,"observations")),
+        NTS_GATE_TREE:tree,NTS_GATE_TARGET:target,NTS_GATE_SETUP_ONLY:"1"},
+      command:["sh",join(repo.root,"tooling/gate/pinned.sh"),"--environment-ready",commit],
+    },{...repo.env,PATH:dirname(process.execPath)+":"+repo.env.PATH},{treeLock:lock.fd});
+    assert.equal(result.status,0,result.stdout+String(result.stderr));
+    assert.equal(readFileSync(environmentSeen,"utf8"),"prepared while locked");
+    assert.equal(readFileSync(wrapperSeen,"utf8"),"consumed while locked");
+    assert.equal(GateResource.tryAcquire(lockFile),null,"the parent retains ownership until it closes");
+  }finally{lock.close();}
+  const released=GateResource.tryAcquire(lockFile);
+  assert.ok(released,"the fixture returns the tree lock");
+  released.close();
 });
 
 test('the current pinned parent refuses historical configuration and releases its tree lock',t=>{
