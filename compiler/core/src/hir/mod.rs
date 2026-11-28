@@ -7337,7 +7337,7 @@ fn settle(lowered: &mut lower::Lowered) {
     fold::decided_branches(&mut lowered.program);
     // First of all: everything below reads the block graph, and a block nothing
     // can reach is not part of it. See `dce::prune_unreachable`.
-    dce::prune_unreachable_blocks(&mut lowered.program);
+    lower::catch_calls::prune_unreachable(lowered);
     // Two rules with the same shape and nothing else in common: what may be
     // stored on the stack, and what may be called from a foreign frame.
     let problems = native_storage::check(&lowered.program)
@@ -7410,6 +7410,18 @@ fn settle(lowered: &mut lower::Lowered) {
     drop_classes_without_layouts(&mut lowered.program);
     lower::settle_printer_checks(lowered);
     fold::decided_branches(&mut lowered.program);
+    if lower::catch_calls::has_raising_checks(lowered) {
+        lower::catch_calls::prune_unreachable(lowered);
+        drop_callers_of_refused(lowered);
+        // Each wave samples the same stable set of ordinary callees. A wave
+        // consumes at least one guarded statement or body (including replacement
+        // by a closure's terminal fallback, which has no checks). Those sets only
+        // shrink. Cutting a statement can expose another one at its continuation.
+        while lower::catch_calls::refuse_uncarried(lowered) {
+            drop_callers_of_refused(lowered);
+        }
+    }
+    lowered.arrivals.module_statements.clear();
     dce::prune_unreachable_blocks(&mut lowered.program);
     // Before anything looks at the shape of a function: a suspension rewrites
     // one function into two and moves its locals into a frame, and every
@@ -8079,56 +8091,57 @@ fn drop_callers_of_refused(lowered: &mut lower::Lowered) {
             // scanning it makes an excised call look present forever, and the
             // loop below re-excises nothing and never terminates. A call that
             // is in no block cannot run.
-            let missing = func
-                .blocks
-                .iter()
-                .flat_map(|block| block.ops.iter())
-                .find_map(|value| {
-                    let op = &func.values[value.0 as usize];
-                    match &op.kind {
-                        OpKind::Call { callee, .. }
-                            if refused::missing_callee(callee, &owned).is_some() =>
-                        {
-                            refused::missing_callee(callee, &owned)
-                                .map(|name| (name.to_owned(), op.origin.clone()))
-                        }
-                        // Holding a closure whose method was refused is as
-                        // fatal as calling the function directly, and quieter:
-                        // the call would not link, and this compiles.
-                        //
-                        // **`ObjectNew` and not only `ClosureStatic`, and the
-                        // gap between them was a segfault.** A closure with no
-                        // captures is a singleton and arrives as
-                        // `ClosureStatic`; one the lowering gives a frame
-                        // arrives as `object.new frame : managed<closure#0>`,
-                        // and that is most of them. So a refused arrow body left
-                        // the *signature's* declaration shell in the dispatch
-                        // table -- a function whose one block is `unreachable`,
-                        // which is `__builtin_unreachable()` in C -- and the
-                        // indirect call jumped into it.
-                        //
-                        // Reported by the React lane: `k in c` written as a plain
-                        // function refuses and cascades correctly, and the same
-                        // expression written in an arrow compiled and died with
-                        // signal 11. A guard that runs on one path only, and the
-                        // path it missed is the common one.
-                        //
-                        // `uncallable` is keyed by closure type, so an ordinary
-                        // object's allocation finds nothing here and this is not
-                        // a test of every `ObjectNew` in the program.
-                        OpKind::ClosureStatic | OpKind::ObjectNew { .. } => match &op.ty {
-                            HirType::Managed(ManagedType::Object(ty)) => uncallable
-                                .get(ty)
-                                .map(|lost| (lost.clone(), op.origin.clone())),
-                            _ => None,
-                        },
-                        _ => lowered
-                            .program
-                            .interface_access
-                            .missing_dependency(func, &op.kind, &unavailable_fields)
-                            .map(|name| (name.to_owned(), op.origin.clone())),
+            let missing = lower::catch_calls::placed_blocks(
+                func,
+                lowered.arrivals.module_statements.contains_key(&func.name),
+            )
+            .flat_map(|(_, block)| block.ops.iter())
+            .find_map(|value| {
+                let op = &func.values[value.0 as usize];
+                match &op.kind {
+                    OpKind::Call { callee, .. }
+                        if refused::missing_callee(callee, &owned).is_some() =>
+                    {
+                        refused::missing_callee(callee, &owned)
+                            .map(|name| (name.to_owned(), op.origin.clone()))
                     }
-                });
+                    // Holding a closure whose method was refused is as
+                    // fatal as calling the function directly, and quieter:
+                    // the call would not link, and this compiles.
+                    //
+                    // **`ObjectNew` and not only `ClosureStatic`, and the
+                    // gap between them was a segfault.** A closure with no
+                    // captures is a singleton and arrives as
+                    // `ClosureStatic`; one the lowering gives a frame
+                    // arrives as `object.new frame : managed<closure#0>`,
+                    // and that is most of them. So a refused arrow body left
+                    // the *signature's* declaration shell in the dispatch
+                    // table -- a function whose one block is `unreachable`,
+                    // which is `__builtin_unreachable()` in C -- and the
+                    // indirect call jumped into it.
+                    //
+                    // Reported by the React lane: `k in c` written as a plain
+                    // function refuses and cascades correctly, and the same
+                    // expression written in an arrow compiled and died with
+                    // signal 11. A guard that runs on one path only, and the
+                    // path it missed is the common one.
+                    //
+                    // `uncallable` is keyed by closure type, so an ordinary
+                    // object's allocation finds nothing here and this is not
+                    // a test of every `ObjectNew` in the program.
+                    OpKind::ClosureStatic | OpKind::ObjectNew { .. } => match &op.ty {
+                        HirType::Managed(ManagedType::Object(ty)) => uncallable
+                            .get(ty)
+                            .map(|lost| (lost.clone(), op.origin.clone())),
+                        _ => None,
+                    },
+                    _ => lowered
+                        .program
+                        .interface_access
+                        .missing_dependency(func, &op.kind, &unavailable_fields)
+                        .map(|name| (name.to_owned(), op.origin.clone())),
+                }
+            });
             if let Some((name, origin)) = missing {
                 refused.push((func.name.clone(), name, origin));
             }
@@ -8639,9 +8652,6 @@ fn prepare_lowered(
     lowered.program.foreign = foreign;
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
-    if lower::catch_calls::refuse_uncarried(&mut lowered) {
-        drop_readers_of_unwritten_globals(&mut lowered);
-    }
     let mut program = lowered.program;
 
     // Before prune clears absent method names: a refused override is not an

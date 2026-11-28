@@ -104,9 +104,7 @@ impl FuncBuilder<'_> {
             handled.push(node);
         }
         if !self.printers.at(node).is_empty() {
-            return children_that_run(self, node)
-                .into_iter()
-                .find_map(|child| self.check_call_within(child, handled, deferred));
+            return self.check_child_calls(node, handled, deferred);
         }
         if matches!(
             self.kind_of(node),
@@ -117,6 +115,16 @@ impl FuncBuilder<'_> {
             )
         ) && self.calls_compiled_code(node)
         {
+            // The statement probe already assigned this check to an inner
+            // source handler. The lazy module's rejection edge is outside it.
+            if !self.catch.module_raising_sites.is_empty()
+                && self
+                    .catch
+                    .module_raising_sites
+                    .contains(&self.location(node))
+            {
+                return self.check_child_calls(node, handled, deferred);
+            }
             // **Unless a raising copy of the callee exists**, in which case
             // this call names it and is followed by a test -- which is the
             // handler edge the refusal below exists for the absence of. The
@@ -130,9 +138,7 @@ impl FuncBuilder<'_> {
             // its `throw` ended the program where node catches.
             if self.has_a_raising_copy(node) {
                 handled.push(node);
-                return children_that_run(self, node)
-                    .into_iter()
-                    .find_map(|child| self.check_call_within(child, handled, deferred));
+                return self.check_child_calls(node, handled, deferred);
             }
             // **Or the raising uniform entry**, which is the same handler edge
             // through a slot instead of through a name. A raising copy is made of
@@ -153,9 +159,7 @@ impl FuncBuilder<'_> {
             if self.calls_a_closure(node) {
                 if self.hierarchy.raising_call_slot.is_some() && self.hierarchy.closures_carry {
                     handled.push(node);
-                    return children_that_run(self, node)
-                        .into_iter()
-                        .find_map(|child| self.check_call_within(child, handled, deferred));
+                    return self.check_child_calls(node, handled, deferred);
                 }
                 // **A fifth answer, and it names a fifth piece of work.** The entry
                 // exists and this program may not dispatch at it, because some body
@@ -178,9 +182,7 @@ impl FuncBuilder<'_> {
                 && let Some(sites) = deferred.as_mut()
             {
                 sites.push((node, why));
-                return children_that_run(self, node)
-                    .into_iter()
-                    .find_map(|child| self.check_call_within(child, handled, deferred));
+                return self.check_child_calls(node, handled, deferred);
             }
             return Some((node, why));
         }
@@ -206,9 +208,7 @@ impl FuncBuilder<'_> {
             // it `return box.plain` was refused beside the throwing getter, because a
             // quiet accessor is in no `copyable` set and so has no copy to find.
             if !self.an_accessor_that_can_raise(&symbols) {
-                return children_that_run(self, node)
-                    .into_iter()
-                    .find_map(|child| self.check_call_within(child, handled, deferred));
+                return self.check_child_calls(node, handled, deferred);
             }
             // **Handled where the accessor has a copy**, which it can now:
             // `lower_class` builds one for a `get` or a `set` as it does for a method,
@@ -218,9 +218,7 @@ impl FuncBuilder<'_> {
             // inside a `try` this walk refused.
             if self.has_a_raising_copy(node) {
                 handled.push(node);
-                return children_that_run(self, node)
-                    .into_iter()
-                    .find_map(|child| self.check_call_within(child, handled, deferred));
+                return self.check_child_calls(node, handled, deferred);
             }
             return Some((node, "an accessor, which is a call".to_owned()));
         }
@@ -237,9 +235,7 @@ impl FuncBuilder<'_> {
             // and the site reads `raising_calls`.
             if self.hierarchy.raising_call_slot.is_some() && self.hierarchy.closures_carry {
                 handled.push(node);
-                return children_that_run(self, node)
-                    .into_iter()
-                    .find_map(|child| self.check_call_within(child, handled, deferred));
+                return self.check_child_calls(node, handled, deferred);
             }
             return Some((node, "a `sort` comparator, which is called".to_owned()));
         }
@@ -262,6 +258,15 @@ impl FuncBuilder<'_> {
         // `ReactFiberCommitEffects.ts` write `try { … if (isDevelopment) { destroy =
         // runWithFiberInDEV(…) } … }` **inline**, which is the shape my fixture did
         // not have, and every one stayed refused.
+        self.check_child_calls(node, handled, deferred)
+    }
+
+    fn check_child_calls(
+        &self,
+        node: NodeId,
+        handled: &mut Vec<NodeId>,
+        deferred: &mut Option<&mut Vec<(NodeId, String)>>,
+    ) -> Option<(NodeId, String)> {
         children_that_run(self, node)
             .into_iter()
             .find_map(|child| self.check_call_within(child, handled, deferred))

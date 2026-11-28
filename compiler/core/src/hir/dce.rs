@@ -293,9 +293,19 @@ pub fn prune_unreachable_blocks(program: &mut super::Program) -> usize {
 /// it. Values are left alone: a dropped block's parameters stay in the arena
 /// with no readers, which is exactly what [`eliminate`] above is for.
 pub fn prune_unreachable(func: &mut Func) -> usize {
-    let reachable = super::verify::reachable_blocks(func);
+    let before = func.blocks.len();
+    let _ = prune_unreachable_from(func, vec![BlockId(0)]);
+    before - func.blocks.len()
+}
+
+/// Retain the supplied roots and return the block remapping if any moved.
+pub(super) fn prune_unreachable_from(
+    func: &mut Func,
+    roots: Vec<BlockId>,
+) -> Option<Vec<Option<BlockId>>> {
+    let reachable = super::verify::reachable_blocks_from(func, roots);
     if reachable.len() == func.blocks.len() {
-        return 0;
+        return None;
     }
     // Old index to new, for the ones that survive.
     let mut next = 0u32;
@@ -309,7 +319,6 @@ pub fn prune_unreachable(func: &mut Func) -> usize {
             })
         })
         .collect();
-    let removed = func.blocks.len() - reachable.len();
     let mut index = 0;
     func.blocks.retain(|_| {
         let id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -354,7 +363,7 @@ pub fn prune_unreachable(func: &mut Func) -> usize {
             rejection.handler = to(rejection.handler);
         }
     }
-    removed
+    Some(moved)
 }
 
 #[cfg(test)]

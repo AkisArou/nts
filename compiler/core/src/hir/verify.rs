@@ -2539,8 +2539,11 @@ fn check_arguments(func: &Func, id: BlockId, block: &Block, problems: &mut Vec<I
 }
 
 pub(super) fn reachable_blocks(func: &Func) -> FxHashSet<BlockId> {
+    reachable_blocks_from(func, vec![BlockId(0)])
+}
+
+pub(super) fn reachable_blocks_from(func: &Func, mut worklist: Vec<BlockId>) -> FxHashSet<BlockId> {
     let mut seen = FxHashSet::default();
-    let mut worklist = vec![BlockId(0)];
     while let Some(block) = worklist.pop() {
         if !seen.insert(block) {
             continue;

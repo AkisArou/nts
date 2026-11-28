@@ -1,12 +1,16 @@
 //! Source catch ownership of a placed call, through dependency settlement.
 
-use super::super::{Callee, Func, Uncompiled, dce, refused, why_a_callee_is_missing};
+use super::super::{
+    Block, BlockId, Callee, Func, Uncompiled, dce, refused, verify, why_a_callee_is_missing,
+};
+use super::module_evaluation::StatementCut;
 use super::{
     Diagnostic, FuncBuilder, HirType, Lowered, ManagedType, NodeId, OpKind, Terminator, ValueId,
 };
 use nts_diagnostics::Location;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A value is present only if the builder placed the direct call inside a
@@ -19,6 +23,8 @@ pub(super) struct Context {
     pub(super) sites: Sites,
     pub(super) raising_check: Option<Diagnostic>,
     pub(super) guarded_calls: Vec<FxHashMap<NodeId, Diagnostic>>,
+    pub(super) module_statements: Vec<ModuleStatement>,
+    pub(super) module_raising_sites: FxHashSet<Location>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +44,66 @@ impl RaisingCheck {
     }
 }
 
+/// A source statement can be skipped without changing the initializer's
+/// surrounding control flow. Its continuation stays available until the check
+/// either approves the statement or takes that bypass.
+#[derive(Debug, Clone)]
+pub(in crate::hir) struct ModuleStatement {
+    pub(super) entry: BlockId,
+    pub(super) continuation: BlockId,
+    pub(super) values: Range<usize>,
+    pub(super) cut: StatementCut,
+}
+
+pub(in crate::hir) fn placed_blocks(
+    func: &Func,
+    protect_continuations: bool,
+) -> impl Iterator<Item = (usize, &Block)> {
+    let reachable = protect_continuations.then(|| verify::reachable_blocks(func));
+    func.blocks.iter().enumerate().filter(move |(index, _)| {
+        reachable.as_ref().is_none_or(|blocks| {
+            blocks.contains(&BlockId(u32::try_from(*index).unwrap_or(u32::MAX)))
+        })
+    })
+}
+
+fn prune_function(func: &mut Func, statements: Option<&mut Vec<ModuleStatement>>) {
+    let Some(statements) = statements.filter(|statements| !statements.is_empty()) else {
+        dce::prune_unreachable(func);
+        return;
+    };
+    let mut roots = vec![BlockId(0)];
+    roots.extend(statements.iter().map(|statement| statement.continuation));
+    if let Some(moved) = dce::prune_unreachable_from(func, roots) {
+        statements.retain_mut(|statement| {
+            let Some(entry) = moved[statement.entry.0 as usize] else {
+                return false;
+            };
+            let Some(continuation) = moved[statement.continuation.0 as usize] else {
+                unreachable!("a statement's continuation is a protected root");
+            };
+            statement.entry = entry;
+            statement.continuation = continuation;
+            true
+        });
+    }
+}
+
+pub(in crate::hir) fn prune_unreachable(lowered: &mut Lowered) {
+    for func in &mut lowered.program.funcs {
+        let statements = lowered.arrivals.module_statements.get_mut(&func.name);
+        prune_function(func, statements);
+    }
+}
+
+pub(in crate::hir) fn has_raising_checks(lowered: &Lowered) -> bool {
+    lowered
+        .arrivals
+        .catch_calls
+        .values()
+        .any(|sites| sites.values().any(Option::is_some))
+}
+
 /// A missing direct dependency in a catch is a terminal call-site refusal.
 /// Process the first one in each block and remove newly unreachable tails
 /// before the ordinary cascade inspects them.
@@ -51,7 +117,10 @@ pub(in crate::hir) fn stop_missing(lowered: &mut Lowered, present: &FxHashSet<St
             continue;
         };
         let mut function_cuts = Vec::new();
-        for (block, body) in func.blocks.iter().enumerate() {
+        for (block, body) in placed_blocks(
+            func,
+            lowered.arrivals.module_statements.contains_key(&func.name),
+        ) {
             if let Some((at, name)) = body.ops.iter().enumerate().find_map(|(at, value)| {
                 if sites.contains_key(value)
                     && let OpKind::Call { callee, .. } = &func.value(*value).kind
@@ -73,67 +142,173 @@ pub(in crate::hir) fn stop_missing(lowered: &mut Lowered, present: &FxHashSet<St
         for (block, at, reason) in cuts {
             refused::stop_at_call(func, block, at, reason);
         }
-        dce::prune_unreachable(func);
+        prune_function(func, lowered.arrivals.module_statements.get_mut(&func.name));
     }
 }
 
-/// Check the deferred raising obligations after availability has settled.
-/// A placed call is still here only when its named target really exists.
+/// Apply one wave of surviving checks from the same availability snapshot.
+/// Module evaluation refuses the source statement. Each other body is still
+/// whole here, so removing it also removes the promise of a resumption.
 pub(in crate::hir) fn refuse_uncarried(lowered: &mut Lowered) -> bool {
-    let mut refused = false;
-    let mut fallback = BTreeMap::new();
-    lowered.program.funcs.retain(|func| {
+    let mut refused = Vec::new();
+    let mut cuts = Vec::new();
+    for (index, func) in lowered.program.funcs.iter().enumerate() {
         let Some(sites) = lowered.arrivals.catch_calls.get(&func.name) else {
-            return true;
+            continue;
         };
-        let check = func
-            .blocks
-            .iter()
-            .flat_map(|block| &block.ops)
-            .filter(|&&value| {
-                matches!(
-                    func.value(value).kind,
-                    OpKind::Call {
-                        callee: Callee::Direct(_),
-                        ..
-                    }
-                )
-            })
-            .find_map(|value| sites.get(value).and_then(Option::as_ref));
-        let Some(check) = check else {
-            return true;
-        };
-        if let Some(entries) = &check.closure_entry {
+        let statements = lowered.arrivals.module_statements.get(&func.name);
+        let checks = placed_raising_checks(func, sites, statements.is_some());
+        if let Some(statements) = statements {
+            let checks: Vec<_> = checks.collect();
+            for (at, statement) in statements.iter().enumerate() {
+                if let Some((_, check)) = checks
+                    .iter()
+                    .find(|(value, _)| statement.values.contains(&(value.0 as usize)))
+                {
+                    cuts.push((index, at, check.diagnostic.clone()));
+                }
+            }
+        } else if let Some((_, check)) = checks.into_iter().next() {
+            debug_assert!(!super::evaluates_module_scope(&func.name));
+            refused.push((func.name.clone(), check.clone()));
+        }
+    }
+    if refused.is_empty() && cuts.is_empty() {
+        return false;
+    }
+    let spans = cut_module_statements(lowered, cuts);
+    let is_cut_declaration = |func: &Func| {
+        !super::evaluates_module_scope(&func.name)
+            && spans
+                .iter()
+                .any(|span| contains(*span, func.origin.location))
+    };
+    let mut fallback = BTreeMap::new();
+    let mut removed = FxHashSet::default();
+    for (name, check) in refused {
+        removed.insert(name.clone());
+        if let Some(entries) = check.closure_entry {
             for entry in entries.iter() {
                 fallback.insert(entry.name.clone(), entry.clone());
             }
         } else {
-            lowered.program.uncompiled.push(Uncompiled::refused(
-                func.name.clone(),
-                check.diagnostic.message.clone(),
-            ));
-            lowered.diagnostics.push(check.diagnostic.clone());
-        }
-        refused = true;
-        false
-    });
-    for func in &mut lowered.program.funcs {
-        if let Some(entry) = fallback.remove(&func.name) {
-            *func = entry;
+            lowered
+                .program
+                .uncompiled
+                .push(Uncompiled::refused(name, check.diagnostic.message.clone()));
+            lowered.diagnostics.push(check.diagnostic);
         }
     }
-    lowered.program.funcs.extend(fallback.into_values());
-    refused
+    lowered.program.funcs.retain_mut(|func| {
+        if removed.contains(&func.name) {
+            return false;
+        }
+        // A directly named declaration inside a cut statement has no
+        // GlobalGet for the stale binding check to see.
+        if is_cut_declaration(func) {
+            lowered.program.uncompiled.push(Uncompiled::refused(
+                func.name.clone(),
+                "its declaration belongs to a statement module evaluation skips".to_owned(),
+            ));
+            removed.insert(func.name.clone());
+            return false;
+        }
+        if let Some(entry) = fallback.remove(&func.name) {
+            *func = entry;
+            removed.insert(func.name.clone());
+        }
+        true
+    });
+    for entry in fallback
+        .into_values()
+        .filter(|func| !is_cut_declaration(func))
+    {
+        removed.insert(entry.name.clone());
+        lowered.program.funcs.push(entry);
+    }
+    for name in removed {
+        lowered.arrivals.catch_calls.remove(&name);
+    }
+    prune_unreachable(lowered);
+    true
+}
+
+fn placed_raising_checks<'a>(
+    func: &'a Func,
+    sites: &'a Sites,
+    protect_continuations: bool,
+) -> impl Iterator<Item = (ValueId, &'a RaisingCheck)> {
+    placed_blocks(func, protect_continuations)
+        .flat_map(|(_, block)| &block.ops)
+        .filter_map(|&value| {
+            let check = sites.get(&value)?.as_ref()?;
+            matches!(
+                func.value(value).kind,
+                OpKind::Call {
+                    callee: Callee::Direct(_),
+                    ..
+                }
+            )
+            .then_some((value, check))
+        })
+}
+
+fn cut_module_statements(
+    lowered: &mut Lowered,
+    cuts: Vec<(usize, usize, Diagnostic)>,
+) -> Vec<Location> {
+    let mut reports = Vec::new();
+    for (index, at, diagnostic) in cuts.into_iter().rev() {
+        let func = &mut lowered.program.funcs[index];
+        let Some(statements) = lowered.arrivals.module_statements.get_mut(&func.name) else {
+            unreachable!("only a module evaluation statement can be cut");
+        };
+        let statement = statements.remove(at);
+        let calls: std::collections::BTreeSet<_> = func.values[statement.values]
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let entry = &mut func.blocks[statement.entry.0 as usize];
+        entry.ops.clear();
+        entry.terminator = Terminator::Jump {
+            target: statement.continuation,
+            args: Vec::new(),
+        };
+        reports.push((
+            statement.cut,
+            diagnostic,
+            calls.into_iter().collect::<Vec<_>>(),
+        ));
+    }
+    reports
+        .into_iter()
+        .rev()
+        .map(|(cut, diagnostic, calls)| {
+            cut.report(lowered, diagnostic, &calls);
+            cut.location
+        })
+        .collect()
+}
+
+fn contains(body: Location, location: Location) -> bool {
+    body.file == location.file
+        && body.span.start <= location.span.start
+        && location.span.end <= body.span.end
 }
 
 impl FuncBuilder<'_> {
     pub(super) fn is_in_catch(&self, location: Location) -> bool {
-        self.catch.bodies.iter().rev().any(|body| {
-            let body = self.location(*body);
-            body.file == location.file
-                && body.span.start <= location.span.start
-                && location.span.end <= body.span.end
-        })
+        self.catch
+            .bodies
+            .iter()
+            .rev()
+            .any(|body| contains(self.location(*body), location))
     }
 
     pub(super) fn take_catch_raising_check(&mut self, location: Location) -> Option<Diagnostic> {

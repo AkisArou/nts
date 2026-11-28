@@ -1107,7 +1107,13 @@ impl FuncBuilder<'_> {
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
             .or(declared_result)
             .or_else(|| self.type_of(id))
-            .ok_or_else(|| self.unrepresentable(id, "a call result"))?;
+            .ok_or_else(|| {
+                if callee.is_some() {
+                    self.unrepresentable(id, "a call result")
+                } else {
+                    self.missing_method(id, &member_key)
+                }
+            })?;
         let Some(callee) = callee else {
             return Ok(self.stop_at_missing_method(id, self.missing_method(id, &member_key), ty));
         };

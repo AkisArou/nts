@@ -817,7 +817,8 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   for (const { read } of cascades.statementReads) {
     cut(`a module-scope statement reading \`${read}\` was dropped`, `a statement reading ${read}`, read);
   }
-  for (const d of readStatementCuts(prepared)) {
+  const statementCuts = readStatementCuts(prepared);
+  for (const d of statementCuts) {
     // Outcome fixtures are materialised in a fresh scratch directory each run.
     // The project-local source path, rather than that directory, names the cut.
     const file = d.file.startsWith(`${sourceRoot}/`) ? relative(sourceRoot, d.file)
@@ -839,6 +840,10 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   // A refused `module#init` is itself the report for every call it held:
   // `runtime/node/console`'s reads an uncompiled `stdout`, and all of it goes.
   const reported = new Set([...cascades.initializers, ...cascades.statements].map((c) => c.cause));
+  for (const { text } of statementCuts) {
+    const calls = text.match(/\. The cut includes calls to (.+)\.$/)?.[1] ?? "";
+    for (const [, callee] of calls.matchAll(/`([^`]+)`/g)) reported.add(callee);
+  }
   if (!refused.has("module#init")) for (const callee of readHir(plain).initCalls) {
     if (!hir.initCalls.has(callee) && isRefused(callee) && !reported.has(callee)) {
       say("top-level-kept", `module#init lost its call to refused \`${callee}\`, and no line reports the cut`);
@@ -989,6 +994,13 @@ function selfTest() {
     const generic = judge({ ...clean, sourceRoot, prepared: `${clean.prepared}\n${diagnostic}${diagnostic}` });
     if (generic.violations?.length !== 1 || generic.violations[0].rule !== "top-level-cut" || generic.violations[0].subject !== "a statement at src/main.ts:12:1") return `a generic declaration cut was lost, duplicated, or named by its scratch path: ${JSON.stringify(generic)}`;
   }
+  const reportedCut = (callee: string) => judge({
+    ...clean,
+    prepared: `${gone(cut)}\n  -- /project/main.ts:11:23 ${declarationCut}. The cut includes calls to \`${callee}\`.\n`,
+    refusals: "total\tsomething\n",
+  }).violations ?? [];
+  if (reportedCut("total").some((v) => v.rule === "top-level-kept")) return "a call named by the whole-statement cut read as silent";
+  if (!reportedCut("other").some((v) => v.rule === "top-level-kept")) return "a whole-statement cut hid an unrelated silent cut";
   const namedCut = "  -- /project/main.ts:11:23 NTS1003 this module-scope statement was dropped because it calls `total`, which was refused above\n";
   const genericNamed = judge({ ...clean, prepared: `${gone(cut)}\n${namedCut}  -- /project/main.ts:11:23 ${declarationCut}\n`, refusals: "total\tsomething\n" });
   if (genericNamed.violations?.length !== 1 || genericNamed.violations[0].subject !== "a statement calling total") return `a named statement cut was counted twice: ${JSON.stringify(genericNamed)}`;

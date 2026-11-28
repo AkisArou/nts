@@ -280,6 +280,9 @@ impl FuncBuilder<'_> {
         arrivals
             .catch_calls
             .extend(self.arrivals.catch_calls.drain());
+        arrivals
+            .module_statements
+            .extend(self.arrivals.module_statements.drain());
     }
 
     /// The records this builder keeps by its function's name, moved to `to`:
@@ -311,6 +314,7 @@ impl FuncBuilder<'_> {
 pub struct Arrivals {
     /// Placed direct calls owned by a source catch. See `catch_calls`.
     pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
+    pub(super) module_statements: rustc_hash::FxHashMap<String, Vec<catch_calls::ModuleStatement>>,
     /// Parameter prefixes to hand to one body after all source bodies exist.
     parameter_entries: Vec<parameter_entries::Split>,
     /// Every closure admitted into a signature slot. See [`Arrival`].
@@ -2121,6 +2125,12 @@ impl<'a> FuncBuilder<'a> {
             self.arrivals
                 .catch_calls
                 .insert(name.clone(), std::mem::take(&mut self.catch.sites));
+        }
+        if !self.catch.module_statements.is_empty() {
+            self.arrivals.module_statements.insert(
+                name.clone(),
+                std::mem::take(&mut self.catch.module_statements),
+            );
         }
         let blocks = std::mem::take(&mut self.blocks)
             .into_iter()

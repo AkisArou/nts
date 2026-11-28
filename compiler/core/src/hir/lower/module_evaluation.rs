@@ -6,6 +6,7 @@ use super::{
     SemanticSnapshot, Shared, Terminator, TypeId, ValueId, dead_zone_reads, declares_a_class,
     dynamic_import_target, initialization, is_a_dynamic_import, is_declaration_file, spell, syntax,
 };
+use rustc_hash::FxHashMap;
 
 /// Whether a class declaration has a `static` field to initialize at evaluation.
 ///
@@ -697,14 +698,14 @@ pub(super) fn lower_module_initializer(
         // statement reads and writes *globals*, never a local of the
         // initializer, because a module-scope binding is a global. A block
         // that declares its own local also consumes it.
-        drop_the_unlowerable(snapshot, shared, &mut statements, refused, lowered);
+        let pending = drop_the_unlowerable(snapshot, shared, &mut statements, refused, lowered);
 
         let mut builder = shared.builder(
             snapshot,
             NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default),
             Copy::default(),
         );
-        match builder.lower_module_init(file, &statements, refused) {
+        match builder.lower_module_init(file, &statements, refused, &pending) {
             Ok(func) => lowered.program.funcs.push(func),
             Err(diagnostic) => {
                 // The consequence, said out loud. One refused statement loses
@@ -740,13 +741,13 @@ pub(super) fn lower_module_initializer(
     // it is recorded under the module's name and a call to it is refused by the
     // usual cascade rather than calling a function that is not there.
     for (at, mut statements) in deferred {
-        drop_the_unlowerable(snapshot, shared, &mut statements, refused, lowered);
+        let pending = drop_the_unlowerable(snapshot, shared, &mut statements, refused, lowered);
         let mut builder = shared.builder(
             snapshot,
             NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default),
             Copy::default(),
         );
-        match builder.lower_module_evaluate(at, &statements, refused) {
+        match builder.lower_module_evaluate(at, &statements, refused, &pending) {
             Ok(func) => lowered.program.funcs.push(func),
             Err(diagnostic) => {
                 lowered
@@ -777,143 +778,83 @@ fn drop_the_unlowerable(
     statements: &mut Vec<NodeId>,
     refused: &rustc_hash::FxHashSet<u32>,
     lowered: &mut Lowered,
-) {
-    let mut lost = Vec::new();
-    let mut stale = Vec::new();
+) -> FxHashMap<NodeId, StatementCut> {
+    let mut pending = FxHashMap::default();
     statements.retain(|statement| {
         let mut probe = shared.builder(
             snapshot,
             NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default),
             Copy::default(),
         );
-        let attempt = if probe.kind_of(*statement) == Some(syntax::VARIABLE_STATEMENT) {
-            probe.lower_module_binding(*statement, refused)
-        } else if probe.kind_of(*statement) == Some(syntax::CLASS_DECLARATION) {
-            // A class declaration evaluates its `static` initializers and
-            // nothing else. `lower_statement` does nothing for one -- the
-            // methods are lowered by their own walk -- so a static field
-            // whose initializer is not a constant was never written, and
-            // reading it reported "whose initializer was not compiled --
-            // see the refusal above that says which" with no refusal above.
-            probe.lower_static_fields(*statement)
-        } else {
-            probe.lower_statement(*statement)
-        };
+        let attempt = probe.lower_module_statement(*statement, refused);
         match attempt {
-            Ok(()) => true,
-            Err(diagnostic) => {
-                // The *statement's* span, not the cause's. The message
-                // below says "this statement" and pointed at the
-                // expression inside it, which is a different claim -- and
-                // it also left every function declared in the statement
-                // looking unaccounted for, because `super::unaccounted`
-                // asks whether a refusal covers one. Fifty-one object
-                // literal methods in the node profile were reported as
-                // functions outside every walk for exactly that reason.
-                // **And which names it leaves unwritten.** A reader of one
-                // is told "whose initializer was not compiled -- see the
-                // refusal above that says which", and nothing above named
-                // it: the line below says "this statement" and the reader
-                // has a *global* in hand. `console`'s `stdout` and six
-                // `stderr` reads are that, pointing at one of thirty-seven
-                // statement lines in the module with no way to tell which.
-                //
-                // Syntax answers it here and nothing else has to: a
-                // variable statement's declarations are its children, and
-                // the global a later pass finds unwritten is one of them.
-                //
-                // **Every binding a pattern declares**, not the declaration's
-                // name: `const { a, b: { c } } = ...` has none, and leaves
-                // `a` and `c` unwritten all the same. Property names and
-                // defaults are not bindings; `pattern_names` is the walk that
-                // knows. (Re-derived from Codex 84711414b.)
-                let mut bindings = Vec::new();
-                for declaration in probe
-                    .children(*statement)
-                    .into_iter()
-                    .flat_map(|child| probe.children(child))
-                    .filter(|at| probe.kind_of(*at) == Some(syntax::VARIABLE_DECLARATION))
-                {
-                    let Some(name) = probe.children(declaration).first().copied() else {
-                        continue;
-                    };
-                    match probe.kind_of(name) {
-                        Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN) => {
-                            probe.pattern_names(name, &mut bindings);
-                        }
-                        Some(syntax::IDENTIFIER) => bindings.push(name),
-                        _ => {}
-                    }
-                }
-                let names: Vec<String> = bindings
-                    .into_iter()
-                    .filter_map(|name| {
-                        probe
-                            .node(name)
-                            .text
-                            .as_ref()
-                            .and_then(|text| text.as_utf8())
-                    })
-                    .map(|name| format!("`{name}`"))
-                    .collect();
-                // And every global the statement assigns, in any form
-                // (`assigned_symbols`), which keeps its old value now.
-                let mut assigned = Vec::new();
-                probe.assigned_symbols(*statement, &mut assigned);
-                let assigned: Vec<u32> = assigned
+            Ok(()) => {
+                let sites: Vec<_> = probe
+                    .catch
+                    .sites
                     .iter()
-                    .filter_map(|symbol| probe.module.variables.get(symbol).copied())
+                    .filter(|(_, check)| check.is_some())
+                    .map(|(value, _)| probe.values[value.0 as usize].origin.location)
                     .collect();
-                stale.extend(assigned.iter().copied());
-                lost.push((
-                    probe.origin(*statement).location,
-                    diagnostic,
-                    names,
-                    assigned,
-                ));
+                if !sites.is_empty() {
+                    pending.insert(*statement, probe.module_statement_cut(*statement, sites));
+                }
+                true
+            }
+            Err(diagnostic) => {
+                probe
+                    .module_statement_cut(*statement, Vec::new())
+                    .report(lowered, diagnostic, &[]);
                 false
             }
         }
     });
-    lowered.stale_globals.extend(stale);
-    for (statement, diagnostic, names, assigned) in lost {
+    pending
+}
+
+/// A source statement and the module bindings that depend on its evaluation.
+#[derive(Debug, Clone)]
+pub(super) struct StatementCut {
+    pub(super) location: nts_diagnostics::Location,
+    names: Vec<String>,
+    assigned: Vec<u32>,
+    raising_sites: Vec<nts_diagnostics::Location>,
+}
+
+impl StatementCut {
+    pub(super) fn report(&self, lowered: &mut Lowered, diagnostic: Diagnostic, calls: &[String]) {
+        lowered.stale_globals.extend(self.assigned.iter().copied());
         lowered.diagnostics.push(diagnostic);
-        // A *consequence*, and coded as one. The cause is the diagnostic
-        // pushed just above; this says what losing the statement costs.
-        // Sharing `NTS1001` with the causes made it the largest row in the
-        // corpus histogram -- 37 of 184 files -- which read as a feature
-        // thirty-seven programs were waiting on and was a tally of how
-        // often anything at all went wrong at module scope.
-        //
-        // **And what it would have reassigned**, which keeps its old value: a
-        // reader of one is refused or cut as reading a stale binding, and
-        // without its name here nothing on the page said which line made it
-        // stale -- `if (b instanceof Leaf) { viaNarrowedConst = ... }` names
-        // no declaration.
-        let reassigned: Vec<String> = assigned
+        let reassigned: Vec<String> = self
+            .assigned
             .iter()
             .filter_map(|global| lowered.program.globals.get(*global as usize))
             .map(|global| format!("`{}`", global.name))
-            .filter(|name| !names.contains(name))
+            .filter(|name| !self.names.contains(name))
             .collect();
-        let leaving = match (names.is_empty(), reassigned.is_empty()) {
+        let leaving = match (self.names.is_empty(), reassigned.is_empty()) {
             (true, true) => String::new(),
-            (false, true) => format!(", leaving {} unwritten", names.join(", ")),
+            (false, true) => format!(", leaving {} unwritten", self.names.join(", ")),
             (true, false) => format!(", leaving {} as it was", reassigned.join(", ")),
             (false, false) => format!(
                 ", leaving {} unwritten and {} as it was",
-                names.join(", "),
+                self.names.join(", "),
                 reassigned.join(", ")
             ),
+        };
+        let calls = if calls.is_empty() {
+            String::new()
+        } else {
+            format!(". The cut includes calls to `{}`.", calls.join("`, `"))
         };
         lowered.cut_module_evaluation(Diagnostic::error(
             "NTS1005",
             format!(
                 "this statement, which module evaluation therefore skips{leaving}; the \
                  rest of the module's evaluation still runs, and every value this line \
-                 would have computed keeps whatever it held before it"
+                 would have computed keeps whatever it held before it{calls}"
             ),
-            statement,
+            self.location,
         ));
     }
 }
@@ -1018,6 +959,114 @@ impl FuncBuilder<'_> {
     /// embedder calls, and not something the runtime runs implicitly.
     /// One module-scope statement, as module evaluation runs it -- `module#init`'s
     /// and a lazy module's `#evaluate` alike.
+    fn module_statement_cut(
+        &self,
+        statement: NodeId,
+        raising_sites: Vec<nts_diagnostics::Location>,
+    ) -> StatementCut {
+        let deferred = !raising_sites.is_empty();
+        // A pending check has lowered the whole statement, including any
+        // declarations hoisted out of its nested blocks. An immediate error
+        // uses the written destinations and the top-level declaration names,
+        // even when the compiler could not allocate storage for them.
+        let mut declarations = if deferred {
+            vec![statement]
+        } else {
+            self.children(statement)
+                .into_iter()
+                .flat_map(|child| self.children(child))
+                .rev()
+                .collect()
+        };
+        let mut bindings = Vec::new();
+        while let Some(at) = declarations.pop() {
+            if self.kind_of(at) == Some(syntax::VARIABLE_DECLARATION)
+                && let Some(name) = self.children(at).first().copied()
+            {
+                match self.kind_of(name) {
+                    Some(syntax::OBJECT_BINDING_PATTERN | syntax::ARRAY_BINDING_PATTERN) => {
+                        self.pattern_names(name, &mut bindings);
+                    }
+                    Some(syntax::IDENTIFIER) => bindings.push(name),
+                    _ => {}
+                }
+            }
+            if deferred {
+                declarations.extend(self.children(at).into_iter().rev());
+            }
+        }
+        let mut writes = Vec::new();
+        self.assigned_symbols(statement, &mut writes);
+        let mut names = Vec::new();
+        for name in bindings {
+            if deferred {
+                let Some(symbol) = self.node(name).symbol else {
+                    continue;
+                };
+                if !self.module.variables.contains_key(&symbol.0) {
+                    continue;
+                }
+                writes.push(symbol.0);
+            }
+            if let Some(text) = self
+                .node(name)
+                .text
+                .as_ref()
+                .and_then(|text| text.as_utf8())
+            {
+                names.push(format!("`{text}`"));
+            }
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        let assigned: Vec<u32> = writes
+            .iter()
+            .filter_map(|symbol| self.module.variables.get(symbol).copied())
+            .filter(|global| seen.insert(*global))
+            .collect();
+        StatementCut {
+            location: self.location(statement),
+            names,
+            assigned,
+            raising_sites,
+        }
+    }
+
+    /// Keep the bypass of a guarded source statement until its raising checks
+    /// settle. The incoming block still belongs to the previous statement.
+    fn lower_owned_module_statement(
+        &mut self,
+        statement: NodeId,
+        refused: &rustc_hash::FxHashSet<u32>,
+        pending: &FxHashMap<NodeId, StatementCut>,
+    ) -> Result<(), Diagnostic> {
+        let Some(cut) = pending.get(&statement) else {
+            return self.lower_module_statement(statement, refused);
+        };
+        let entry = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: entry,
+            args: Vec::new(),
+        });
+        self.switch_to(entry);
+        let first = self.values.len();
+        self.lower_module_statement(statement, refused)?;
+        let continuation = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: continuation,
+            args: Vec::new(),
+        });
+        self.switch_to(continuation);
+        self.catch
+            .module_statements
+            .push(super::catch_calls::ModuleStatement {
+                entry,
+                continuation,
+                values: first..self.values.len(),
+                cut: cut.clone(),
+            });
+        Ok(())
+    }
+
     fn lower_module_statement(
         &mut self,
         statement: NodeId,
@@ -1075,6 +1124,7 @@ impl FuncBuilder<'_> {
         at: usize,
         statements: &[NodeId],
         refused: &rustc_hash::FxHashSet<u32>,
+        pending: &FxHashMap<NodeId, StatementCut>,
     ) -> Result<Func, Diagnostic> {
         let root = self.snapshot.modules[at].root;
         let origin = self.origin(root);
@@ -1175,6 +1225,11 @@ impl FuncBuilder<'_> {
 
         // The statements, with a handler: a `throw` in one -- or in a call that
         // can carry it -- ends the evaluation with that error, not the program.
+        self.catch.module_raising_sites.extend(
+            pending
+                .values()
+                .flat_map(|cut| cut.raising_sites.iter().copied()),
+        );
         let mut handled = Vec::new();
         for statement in statements {
             if let Some((call, why)) = self.call_within(*statement, &mut handled) {
@@ -1187,6 +1242,7 @@ impl FuncBuilder<'_> {
                 ));
             }
         }
+        self.catch.module_raising_sites.clear();
         self.raising_calls.extend(handled);
         let entry = self.bindings.clone();
         self.exits.push(Exit::Handler(Handler {
@@ -1199,7 +1255,7 @@ impl FuncBuilder<'_> {
             if self.is_terminated() {
                 break;
             }
-            lowered = self.lower_module_statement(*statement, refused);
+            lowered = self.lower_owned_module_statement(*statement, refused, pending);
             if lowered.is_err() {
                 break;
             }
@@ -1271,10 +1327,11 @@ impl FuncBuilder<'_> {
         file: NodeId,
         statements: &[NodeId],
         refused: &rustc_hash::FxHashSet<u32>,
+        pending: &FxHashMap<NodeId, StatementCut>,
     ) -> Result<Func, Diagnostic> {
         let origin = self.origin(file);
         for statement in statements {
-            self.lower_module_statement(*statement, refused)?;
+            self.lower_owned_module_statement(*statement, refused, pending)?;
         }
         self.terminate(Terminator::Return(None));
         Ok(self.finish(

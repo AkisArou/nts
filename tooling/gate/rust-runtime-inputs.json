@@ -10519,6 +10519,11 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../tests/programs/module-evaluation/tsconfig.json"
           },
           {

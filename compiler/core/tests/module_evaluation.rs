@@ -40,10 +40,15 @@ fn prepared_at(relative: &str) -> hir::Prepared {
         .join("tsconfig.json")
         .canonicalize_utf8()
         .unwrap_or_else(|_| panic!("{relative} is checked in"));
+    prepare_config(&tsconfig)
+}
+
+fn prepare_config(tsconfig: &Utf8Path) -> hir::Prepared {
     let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
-        .snapshot(&tsconfig)
+        .snapshot(tsconfig)
         .expect("snapshot should succeed");
+    assert!(!snapshot.has_errors(), "the fixture typechecks");
     hir::prepare(
         &snapshot,
         nts_core::hir::backend::Backend::C,
@@ -54,6 +59,129 @@ fn prepared_at(relative: &str) -> hir::Prepared {
 
 fn has(prepared: &hir::Prepared, name: &str) -> bool {
     prepared.program.funcs.iter().any(|func| func.name == name)
+}
+
+#[test]
+fn a_catch_raising_check_refuses_its_source_statement_or_body() {
+    let prepared = prepared_program("a-raising-check-in-a-catch-keeps-its-source-owner");
+    for name in ["module#init", "probe", "live", "probeLazy"] {
+        assert!(has(&prepared, name), "`{name}` survives");
+    }
+    let cut_messages: Vec<_> = prepared
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "NTS1005")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(cut_messages.len(), 3, "{cut_messages:?}");
+    assert!(cut_messages.iter().any(|cut| {
+        cut.contains("`hoisted`") && cut.contains("`changed`") && cut.contains("`assigned`")
+    }));
+    assert!(
+        !has(&prepared, "prefix"),
+        "the cut takes the statement's preceding effects with it",
+    );
+    let init = prepared
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == "module#init")
+        .unwrap();
+    assert!(
+        init.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .all(|&value| {
+                !matches!(init.value(value).kind, hir::OpKind::GlobalSet { global, .. }
+            if prepared.program.globals[global as usize].name == "changed")
+            })
+    );
+
+    let reason = |name: &str| {
+        prepared
+            .program
+            .uncompiled
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("`{name}` must refuse under its source name"))
+            .reason
+            .as_str()
+    };
+    for name in ["readChanged", "readAssigned", "readHoisted"] {
+        assert!(reason(name).contains("which a module statement evaluation skips"));
+    }
+    assert!(reason("readHoistedCallback").contains("a statement module evaluation skips"));
+    for name in ["ordinary", "generator", "suspended"] {
+        assert!(reason(name).contains("whose `throw` would not reach this handler"));
+        assert!(!has(&prepared, &format!("{name}__resume")));
+    }
+    assert!(reason("readGenerator").contains("it calls `generator`"));
+    assert!(reason("readSuspended").contains("it calls `suspended`"));
+}
+
+#[test]
+fn catch_raising_checks_do_not_depend_on_declaration_order() {
+    const LIVE: &str = r"
+class Picker<V> {
+  constructor(readonly stored: V) {}
+  pick<T>(n: number, throws: boolean): number { if (throws) throw 22; return n; }
+}
+function g(n: number): number { return new Picker(n).pick<number>(n, n > 20); }
+export function live(n: number): number { return g(n); }
+";
+    const FIRST: &str = r"
+function first(n: number): number {
+  try { if (n > 20) throw n; }
+  catch { try { return second(n - 1); } catch { return 98; } }
+  return g(n);
+}
+";
+    const SECOND: &str = r"
+function second(n: number): number {
+  try { if (n > 20) throw n; }
+  catch { try { return first(n - 1); } catch { return 98; } }
+  return g(n);
+}
+";
+    let signature = |first, second| {
+        let dir = crate::scratch::ScratchDir::in_target("catch-raising-declaration-order");
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.ts"),
+            format!(
+                "{LIVE}{first}{second}export function probe(n: number): number {{ return first(n); }}"
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_config(&dir.join("tsconfig.json"));
+        let refusals: std::collections::BTreeMap<_, _> = prepared
+            .program
+            .uncompiled
+            .into_iter()
+            .map(|entry| (entry.name, entry.reason))
+            .collect();
+        for name in ["first", "second", "probe"] {
+            assert!(
+                refusals[name].contains("whose `throw` would not reach this handler"),
+                "`{name}` retains its raising refusal",
+            );
+        }
+        let bodies: Vec<_> = prepared
+            .program
+            .funcs
+            .iter()
+            .map(|func| {
+                let ops: Vec<_> = func.values.iter().map(|op| (&op.kind, &op.ty)).collect();
+                format!("{} {:?} {ops:?}", func.name, func.blocks)
+            })
+            .collect();
+        (bodies, refusals)
+    };
+    assert_eq!(signature(FIRST, SECOND), signature(SECOND, FIRST));
 }
 
 /// The statements that do not depend on the refused call still run, and the
