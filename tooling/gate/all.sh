@@ -2570,20 +2570,21 @@ tooling_tests() {
 }
 step "tooling" tooling_tests
 # The landing check and the full check start from their own commands: a
-# change to either loads both services' module graphs and runs a landing dry
-# run of HEAD from the candidate tree, so it cannot land a service that fails
-# to load or a selection that fails to select. Neither reads the machine's
-# queue or state, which other versions write: the dry run takes the costs of
-# an empty record, and inside this step it holds the step's own memory
-# reservation (memory-ledger.ts `reserveJob`), so it never waits behind the
-# landing that runs it.
+# change to either loads both services' module graphs from the candidate
+# tree and reads the live landing queue and full-check state with the
+# candidate's status readers, so it cannot land a service that fails to load
+# or a reader that cannot read the state the running services write. Reading
+# that state is the point: the candidate is rebased on main, so its readers
+# are the next ones to read it. Selection is not run here: the landing
+# itself selects the candidate's steps with the candidate's own selector
+# before any step starts, so a change whose selector cannot select is held
+# there. The dry run this step ran before asked a selector endpoint at main
+# and took minutes; on 2026-11-28 it wedged past its 300 s bound and held
+# four landings that passed every real step.
 services_smoke() {
-  smoke_costs=$(mktemp -d "${TMPDIR:-$HOME/.cache}/services-smoke.XXXXXX") || return 2
   node --input-type=module -e "await import('./tooling/full-check/service.ts');await import('./tooling/landing/service.ts')" &&
-    node tooling/landing/check.ts HEAD --dry-run --costs "$smoke_costs/costs.json"
-  smoke_status=$?
-  rm -rf "$smoke_costs"
-  return $smoke_status
+    node tooling/landing/check.ts status --json > /dev/null &&
+    node tooling/full-check/service.ts --status --json > /dev/null
 }
 step "services-smoke" services_smoke
 step "test-host" node tooling/gate/test-host-audit.ts

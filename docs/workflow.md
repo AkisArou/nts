@@ -136,7 +136,7 @@ already maps them. Examples:
 | `runtime/node` | the node module tests and their conformance cases |
 | the compiler (`compiler/`, `runtime/c`) | build, lint, the unit tests of the crates it touches and of the backends, and a smoke sample of the conformance suites on C |
 | tooling TypeScript (`tooling/`, outside a Cargo package) | the tree checks and the tooling test files the change reaches |
-| the landing tools (`tooling/landing`, `tooling/full-check`) | those, and `services-smoke`: both services load and a landing dry run of HEAD selects, from the candidate tree |
+| the landing tools (`tooling/landing`, `tooling/full-check`) | those, and `services-smoke`: both services load and read the live landing and full-check state, from the candidate tree |
 | tests only | the new or changed tests, on every backend |
 | docs only | the tree checks, which take seconds |
 

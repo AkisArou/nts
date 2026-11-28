@@ -434,7 +434,7 @@ export const ASKS = {
   tooling: ["valid", "do the gate's own tools pass their tests (tokens, owed)"],
   "test-host": ["hygiene", "do tooling tests and their dependencies obey host observation ownership"],
   "tooling-types": ["hygiene", "does every registered TypeScript project keep or lower its diagnostic counts"],
-  "services-smoke": ["hygiene", "do both services still load from this tree, and does its landing selection still select"],
+  "services-smoke": ["hygiene", "do both services still load from this tree and read the state the running services write"],
   "gate-inputs": ["hygiene", "does every newly placed gate input keep the full-fallback inventory from growing"],
 };
 
