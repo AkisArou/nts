@@ -50,6 +50,18 @@ test('a forged child frame cannot authorize a result',async t=>{
   const f=fixture(t),file=f.write('forged',`import{writeSync}from'node:fs';writeSync(3,JSON.stringify({version:1,nonce:'forged',file:import.meta.filename,pid:process.pid,sequence:2,event:'complete',id:1,name:'forged pass',failed:false})+'\\n');`);
   await assert.rejects(runScopedTooling([file],{fixture:true,memoryMax:512*2**20,output:f.output}),/foreign identity or sequence/);
 });
+test('mocked filesystem effects leave nested assertions visible to the entry controller',async t=>{
+  const f=fixture(t),guard=new URL('./reject-live-test-effects.ts',import.meta.url);
+  const file=f.write('mocked-filesystem',`import {test} from 'node:test';
+import {rejectLiveTestEffects} from ${JSON.stringify(guard.href)};
+test('guarded test',async t=>{
+  rejectLiveTestEffects(t);
+  await t.test('nested assertion',()=>{});
+});`);
+  const result=await runScopedTooling([file],{fixture:true,memoryMax:512*2**20,output:f.output});
+  assert.equal(result.status,0,f.text());
+  assert.match(f.text(),/✔ nested assertion/);
+});
 test('a nonzero entry exit code cannot be replaced by passing assertions',async t=>{
   const f=fixture(t),file=f.write('exit-code',"import{test}from'node:test';test('passing assertion',()=>{process.exitCode=7;});");
   const result=await runScopedTooling([file],{fixture:true,memoryMax:512*2**20,output:f.output});

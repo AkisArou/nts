@@ -41,8 +41,10 @@ export async function runToolingWorker(request:ToolingRequest):Promise<void>{
     const bootstrap=fileURLToPath(new URL('./test-host-bootstrap.ts',import.meta.url));
     let result:ToolingResult;
     if(request.singleProcess){
+      // The worker owns the report descriptor even while the test mocks node:fs.
+      const writeEntry=writeSync;
       let sequence=0;
-      send=row=>{writeSync(3,JSON.stringify({version:1,nonce:request.nonce,
+      send=row=>{writeEntry(3,JSON.stringify({version:1,nonce:request.nonce,
         file:request.files[0],pid:process.pid,sequence:++sequence,...row})+'\n');};
       send({event:'ready'});installTestHost(request.files[0]!);
       const report=send;
