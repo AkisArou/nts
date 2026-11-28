@@ -32,19 +32,22 @@ const referenceInputs=[
 ] as const;
 
 /** A raw checkpoint measures this source oracle, not only the nts binary. */
-export function typescriptOracleIdentity() {
+export function typescriptOracleIdentity(observed = {
+  oracle: () => oracleIdentity(oracleToolchainLocation()),
+  hash: sourceHash,
+}) {
   return {
-    oracle: oracleIdentity(oracleToolchainLocation()),
+    oracle: observed.oracle(),
     materializer: {
       roots: [ORACLE_FILE],
       producer: "pinned transpileModule",
       harness: harnessHashOf("ts"),
-      suiteSha256: sourceHash(new URL(import.meta.url)),
-      oracleSha256: sourceHash(identityInputs.oracle),
-      preparationSha256: sourceHash(identityInputs.preparation),
-      referenceSources: referenceInputs.map(([path,input])=>[path,sourceHash(input)]),
-      workspaceSha256: sourceHash(identityInputs.workspace),
-      fixtureOptionsSha256: sourceHash(identityInputs.fixtureOptions),
+      suiteSha256: observed.hash(new URL(import.meta.url)),
+      oracleSha256: observed.hash(identityInputs.oracle),
+      preparationSha256: observed.hash(identityInputs.preparation),
+      referenceSources: referenceInputs.map(([path,input])=>[path,observed.hash(input)]),
+      workspaceSha256: observed.hash(identityInputs.workspace),
+      fixtureOptionsSha256: observed.hash(identityInputs.fixtureOptions),
     },
   };
 }

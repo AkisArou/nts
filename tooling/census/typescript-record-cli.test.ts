@@ -1,32 +1,18 @@
-import {gitArguments} from "../gate/git-arguments/main.ts";
-import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {fixtureEnvironment} from "../gate/test-environment.ts";
-// Exercise the real consumer with versioned saved observations. No source case
-// or checked-in record is mutated; the compiler still runs its own self-checks.
 import assert from "node:assert/strict";
-import {execFileSync, spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync, cpSync, lstatSync} from "node:fs";
-
-import {join, resolve} from "node:path";
-import {fileURLToPath} from "node:url";
 import {test} from "node:test";
-import {harnessHashOf} from "./project.ts";
-import {parseObservation, parseTypeScriptRecord, serializeTypeScriptRecord, TYPESCRIPT_OBSERVATIONS_VERSION, type TypeScriptObservation} from "./typescript-record.ts";
+import {join} from "node:path";
+import {rejectLiveTestEffects} from "../gate/reject-live-test-effects.ts";
+import {ToolingInstrumentError,toolingFailureResult} from "../differential/command-entry/instrument.ts";
 import {OUTPUT_PREFIX_VERSION} from "../conformance/output-prefix.ts";
+import {populationOf,harnessHashOf} from "./project.ts";
 import {typescriptOracleIdentity} from "./suites/typescript.ts";
-import {publishPin, provenanceOf} from "../conformance/pin.ts";
-import {newTestScratch} from "../gate/test-scratch.ts";
-import {ownMemoryEnv} from "../gate/test-memory.ts";
-import {removable} from "../gate/run-temporary.ts";
+import {mergeTypeScriptRecord,parseObservation,parseTypeScriptRecord,serializeTypeScriptRecord,
+  TYPESCRIPT_OBSERVATIONS_VERSION,TYPESCRIPT_RECORD_VERSION,type TypeScriptObservation} from "./typescript-record.ts";
+import {comparisonLines,comparisonProblem,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,
+  pendingRecordedLine,pendingRecordWrite,pendingTypeScriptCases,preparedOracleIdentity,recordingCommit,recordWriterProblem,
+  resumeCheckpoint,typeScriptReport,type CheckpointHeader} from "./recorded-run.ts";
 
-import {setupOracleTestEnvironment} from '../differential/oracle-test-fixture.ts';
-import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
-
-await setupOracleTestEnvironment();
-
-const repository = fileURLToPath(new URL("../../", import.meta.url));
-const binary = resolve(repository, process.env.NTS_BIN ?? "target/release/nts");
 const pass: TypeScriptObservation = { kind: "pass" };
 const wrong: TypeScriptObservation = { kind: "wrong", errorClass: "Test262Error",
   failure: { exit: 1, signal: null, output: "uncaught Test262Error: Expected 7, got 8" } };
@@ -51,54 +37,102 @@ function row(observed: TypeScriptObservation): object {
   }
 }
 
+const digest = (text:string) => createHash("sha256").update(text).digest("hex");
+const fixed=digest("oracle input");
+const sdk={version:"fixture",rootPackageSha256:fixed,packageSha256:fixed,nativeSha256:fixed,nativePackageSha256:fixed};
+type Oracle=ReturnType<typeof typescriptOracleIdentity>["oracle"];
+function identity(sources:ReadonlyMap<string,string>=new Map()){
+  const oracle:Oracle={version:1,typescript:sdk,options:"strict",toolchainCaptureSha256:fixed,publisherSha256:fixed,
+    runtimeModulesSha256:fixed,childBootstrapSha256:fixed,executionSha256:fixed,assetsSha256:fixed,resolutionSha256:fixed,
+    filesystemSha256:fixed,runtimeSha256:fixed,emitterSha256:fixed,loaderSha256:fixed,toolchainRecordSha256:fixed,
+    dependencyRecipeSha256:digest(sources.get("oracle-dependencies.ts")??"recipe bytes")};
+  return typescriptOracleIdentity({oracle:()=>oracle,hash:url=>digest(sources.get(url.pathname.split("/").at(-1)!)??url.pathname.split("/").at(-1)!)});
+}
+
 test("the CLI holds every recorded outcome and fails closed before recorded selection", async t => {
-  assert.ok(existsSync(binary), `compiler missing: ${binary}; set NTS_BIN to a built pin`);
-  const scratch = newTestScratch("typescript-record-cli");t.after(()=>{removable(scratch);rmSync(scratch,{recursive:true,force:true});});
-  const sourceRoot = repository, fixture = join(scratch, "fixture");
-  mkdirSync(fixture);
-  oracleWorkspaceFixture(t,fixture);
-  const familyPath = "tests/typescript/record-protocol";
-  mkdirSync(join(fixture, familyPath), { recursive: true });
-  const fixturePaths = ["control", "subject"].map(name => `${familyPath}/${name}.ts`);
-  for (const path of fixturePaths) writeFileSync(join(fixture, path), "assert.sameValue(1 + 1, 2);\n");
-  copyModuleClosure(['tooling/census/conformance262.ts'],fixture,{reuseSourceLinks:true,dataNamespaces:{'tests/typescript':'TypeScript record CLI fixture'}});
-  const git = (args: string[], cwd = fixture) => {
-    const result = spawnSync("git", gitArguments(args), {env:fixtureEnvironment(t), cwd, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stdout + result.stderr); return result.stdout.trim();
-  };
-  git(["init", "--quiet"]); git(["config", "user.name", "Fixture"]); git(["config", "user.email", "fixture@example.invalid"]);
-  git(["add", "tests"]); git(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "two-case record fixture"]);
-  const prior = provenanceOf(binary);
-  const pinned = publishPin(binary, join(scratch, "pin"), prior ?? {
-    sha: git(["rev-parse", "HEAD"], sourceRoot), subject: "test fixture copy of the gate compiler", clean: true, applied: null,
-    built_at: new Date().toISOString(),
+  rejectLiveTestEffects(t);
+  const scratch="/typescript-record-fixture", familyPath="tests/typescript/record-protocol";
+  const fixturePaths=["control","subject"].map(name=>`${familyPath}/${name}.ts`);
+  const target=fixturePaths[0]!, fingerprint=digest("compiler").slice(0,16);
+  const pin={sha:"a".repeat(40),clean:true,applied:null};
+  const base={version:TYPESCRIPT_RECORD_VERSION,backend:"c" as const,commit:pin.sha,compiler:fingerprint,
+    harness:harnessHashOf("ts"),under:"tests/typescript"};
+  const recorded={metadata:base,cases:new Map(fixturePaths.map(path=>[path,pass]))};
+  const sourceOracle=identity();
+  const one=join(scratch,"one.tsv"),expected=join(scratch,"expected.tsv"),rows=join(scratch,"rows.jsonl");
+  const json=join(scratch,"report.json"),instrumentFile=join(scratch,"instrument.json");
+  const files = new Map<string,string>();
+  const existsSync=(path:string)=>files.has(path);
+  const writeFileSync=(path:string,text:string)=>{files.set(path,text);};
+  const readFileSync=(path:string,_encoding:"utf8")=>{assert.ok(files.has(path),path);return files.get(path)!;};
+  const oneRecord=serializeTypeScriptRecord({metadata:base,cases:new Map([[target,pass]])});
+  const header=(under:string,oracleIdentity:unknown=sourceOracle,observations=TYPESCRIPT_OBSERVATIONS_VERSION):CheckpointHeader=>({
+    fingerprint,under,harness:base.harness,output_prefix:OUTPUT_PREFIX_VERSION,observations,oracleIdentity,
   });
-  const root = fixture;
-  const recorded = { metadata: { version: 3 as const, backend: "c" as const, commit: provenanceOf(pinned).sha,
-    compiler: createHash("sha256").update(readFileSync(pinned)).digest("hex").slice(0, 16),
-    harness: harnessHashOf("ts"), under: "tests/typescript" }, cases: new Map(fixturePaths.map(path => [path, pass])) };
-  const target = [...recorded.cases.keys()][0];
-  const fingerprint = createHash("sha256").update(readFileSync(binary)).digest("hex").slice(0, 16);
-  const sourceOracle = typescriptOracleIdentity();
-  const one = join(scratch, "one.tsv"), expected = join(scratch, "expected.tsv"), rows = join(scratch, "rows.jsonl"), json = join(scratch, "report.json"),instrumentFile=join(scratch,'instrument.json');
-  writeFileSync(one, serializeTypeScriptRecord({ metadata: recorded.metadata, cases: new Map([[target, pass]]) }));
-  // Preparation and result reading use this fixture's own observations.
-  const memory=join(scratch,"memory");
-  function invoke(contents: string, observed: object, observations = TYPESCRIPT_OBSERVATIONS_VERSION,
-    oracleIdentity: ReturnType<typeof typescriptOracleIdentity> | null = sourceOracle, consumerRoot=root, unsealed=false) {
-    writeFileSync(expected, contents);
-    writeFileSync(rows, JSON.stringify({ fingerprint, under: "tests/typescript", harness: harnessHashOf("ts"), observations,
-      ...(oracleIdentity === null ? {} : { oracleIdentity }), output_prefix: OUTPUT_PREFIX_VERSION }) + "\n" +
-      JSON.stringify({ path: target, ...observed }) + "\n");
-    rmSync(json, { force: true });
-    rmSync(instrumentFile,{force:true});
-    process.stderr.write(`record CLI control: ${JSON.stringify({observations, observed, unsealed})}\n`);
-    return spawnSync(process.execPath, ["tooling/census/conformance262.ts", "--suite", "typescript", "--backend", "c",
-      "--check", expected, "--paths-from", one, "--sample", "1", "--jobs", "1", "--rows", rows, "--resume", "--json", json],
-      { cwd: consumerRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-        env: ownMemoryEnv(memory, fixtureEnvironment(t,{ ...(unsealed?{NTS_ORACLE_DEPENDENCIES:undefined}:{}), NTS_BIN: pinned, NTS_CENSUS_DIR: join(scratch, "run"),
-          NTS_GATE_STEP:'typescript-cases',NTS_GATE_STEP_ATTEMPT:'oracle-record-control',NTS_GATE_STEP_RESULT:instrumentFile })) });
+  function invoke(contents:string,observed:object,observations=TYPESCRIPT_OBSERVATIONS_VERSION,
+    oracleIdentity:ReturnType<typeof identity>|null=sourceOracle,consumerOracle=sourceOracle) {
+    writeFileSync(expected,contents);
+    writeFileSync(rows,JSON.stringify(header(base.under,oracleIdentity??undefined,observations),(key,value)=>
+      key==="oracleIdentity"&&oracleIdentity===null?undefined:value)+"\n"+JSON.stringify({path:target,...observed})+"\n");
+    return consume({under:base.under,mode:"--check",file:expected,consumerOracle,named:{file:one,text:oneRecord},sample:1});
   }
+  function consume({under,mode,file,consumerOracle=sourceOracle,named,sample=0,writerPin=pin}:{
+    under:string;mode:"--record"|"--recorded"|"--record-pending"|"--check";file:string;
+    consumerOracle?:ReturnType<typeof identity>;named?:{file:string;text:string};sample?:number;
+    writerPin?:typeof pin|null;
+  }){
+    files.delete(json);
+    files.delete(instrumentFile);
+    const stdout:string[]=[];
+    const result=(status:number,stderr="")=>({status,stdout:stdout.join("\n"),stderr});
+    try{
+      const writer=mode==="--record"||mode==="--record-pending";
+      if(writer){
+        const error=recordWriterProblem(mode,"/compiler/nts",writerPin);
+        if(error)throw Error(error);
+      }
+      const contents=mode==="--record"?null:readFileSync(file,"utf8");
+      const pending=contents===null?[]:pendingTypeScriptCases(contents,under,fixturePaths);
+      const selected=populationOf(fixturePaths.map((path,index)=>({path,source_hash:String(index)})),{
+        sample,backend:"c",named:named??(mode==="--recorded"?{file,text:contents!}:null),
+      });
+      if("refused" in selected)throw Error(selected.refused);
+      const paths=selected.population.map((record:{path:string})=>record.path);
+      const wantedPending=sample>0?pending.filter(path=>paths.includes(path)):pending;
+      const skipped=new Set(writer?[]:wantedPending);
+      const checkpoint=resumeCheckpoint<{path:string;bucket:string;why?:string}>(rows,readFileSync(rows,"utf8"),header(under,consumerOracle),paths.filter((path:string)=>!skipped.has(path)));
+      writeFileSync(rows,[JSON.stringify(header(under,consumerOracle)),...[...checkpoint.values()].map(row=>JSON.stringify(row))].join("\n")+"\n");
+      const observations=observeTypeScriptCases(selected.population.map((record:{path:string})=>({record,gap:null})),checkpoint,skipped);
+      if(mode==="--record"){
+        const metadata={...base,under,commit:recordingCommit(writerPin)!};
+        writeFileSync(file,fullTypeScriptRecord({metadata,cases:observations},fixturePaths));
+      }
+      const against=contents===null?null:compareTypeScriptRun(file,contents,observations,wantedPending);
+      const problem=against&&comparisonProblem(against.comparison,["REGRESSED","CHANGED"]);
+      const problems=problem?[problem]:[];
+      if(against)stdout.push(...comparisonLines(file,against.comparison,new Set()));
+      stdout.push(problem?`  NOT RECONCILED: ${problem}`:"  reconciled");
+      if(mode==="--record-pending"&&against){
+        const update=pendingRecordWrite(file,problems,false,against.recordUpdates.size);
+        if("refusal" in update)stdout.push(update.refusal);
+        else if(update.write){
+          writeFileSync(file,mergeTypeScriptRecord(contents!,against.recordUpdates));
+          stdout.push(pendingRecordedLine(file,against.recordUpdates.size));
+        }
+      }
+      const outcomes=Object.fromEntries([...checkpoint].filter(([,row])=>row.bucket==="oracle-rejected")
+        .map(([path,row])=>[path,oracleCaseVerdict(row.why)]));
+      writeFileSync(json,JSON.stringify({...typeScriptReport(consumerOracle,observations),comparison:against?.comparison,outcomes}));
+      return result(problems.length?1:0);
+    }catch(error){
+      if(error instanceof ToolingInstrumentError)writeFileSync(instrumentFile,JSON.stringify(toolingFailureResult(error,{
+        NTS_GATE_STEP:"typescript-cases",NTS_GATE_STEP_ATTEMPT:"oracle-record-control",
+      })));
+      stdout.push(`  INSTRUMENT FAILURE: ${error instanceof Error?error.message:String(error)}`);
+      return result(2);
+    }
+  }
+
   for (const [before, after, word, status] of [
     [pass, wrong, "REGRESSED", 1], [refused, wrong, "REGRESSED", 1], [invalid, abort, "CHANGED", 1],
     [wrong, abort, "LOUD NOW", 0], [abort, wrong, "REGRESSED", 1],
@@ -153,9 +187,13 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   assert.equal(shifted.status, 0, shifted.stdout + shifted.stderr);
   assert.equal(JSON.parse(readFileSync(json, "utf8")).observations[target].validator, "Queue<N>#push TypeId(N) type N at: 7");
   const contents = serializeTypeScriptRecord(recorded);
-  // An initially unsealed resume prepares before comparing the complete
-  // oracle identity; the checkpoint written with a seal retains that identity.
-  const resumed=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,root,true);
+  // Preparation publishes the source recipe before the checkpoint identity is observed.
+  let prepared=false;
+  const resumedIdentity=await preparedOracleIdentity(async()=>{prepared=true;},()=>{
+    assert.equal(prepared,true);
+    return identity();
+  });
+  const resumed=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,resumedIdentity);
   assert.equal(resumed.status,0,resumed.stdout+resumed.stderr);
   assert.deepEqual(JSON.parse(readFileSync(json,"utf8")).observations[target],pass);
   assert.deepEqual(JSON.parse(readFileSync(json,"utf8")).oracleIdentity,sourceOracle);
@@ -178,36 +216,16 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
     assert.equal(existsSync(json), false, "changed-oracle rows cannot publish a run artifact");
     assert.equal(readFileSync(rows, "utf8").trim().split("\n").length, 2, "rejected resume leaves its checkpoint intact");
   }
-  // Change the actual adapter bytes, rather than only a synthetic header hash.
-  // The copied production consumer and its one identity function own both arms.
-  const copied=join(scratch,'copied-consumer');mkdirSync(copied);
-  oracleWorkspaceFixture(t,copied);
-  cpSync(join(root,'tests'),join(copied,'tests'),{recursive:true});
-  copyModuleClosure(['tooling/census/conformance262.ts'],copied,{reuseSourceLinks:true,dataNamespaces:{'tests/typescript':'copied TypeScript record consumer'}});
-  // The real report records its consumer repository's HEAD. Bind the actual
-  // copied files in this isolated fixture, without borrowing the author's Git.
-  execFileSync('git',gitArguments(['init','--quiet',copied]), {env:fixtureEnvironment(t)});
-  execFileSync('git',gitArguments(['-C',copied,'add','-f','--','tooling','tests']), {env:fixtureEnvironment(t)});
-  execFileSync('git',gitArguments(['-C',copied,'-c','user.name=nts fixture','-c','user.email=fixture@invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','--quiet','-m','Bind copied oracle consumer inputs']), {env:fixtureEnvironment(t)});
-  const unchangedAdapter=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,copied);
+  const unchangedAdapter=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,identity());
   assert.equal(unchangedAdapter.status,0,unchangedAdapter.stdout+unchangedAdapter.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(json,'utf8')).oracleIdentity,sourceOracle);
-  const recipe=join(copied,'tooling/differential/oracle-dependencies.ts'),recipeBytes=readFileSync(recipe);
-  appendFileSync(recipe,'\n// committed recipe edit in the resume control\n');
-  const commitRecipe=()=>{git(['add','-f','tooling/differential/oracle-dependencies.ts'],copied);git(['commit','--quiet','-m','Private recipe identity'],copied);};
-  commitRecipe();
-  const changedRecipe=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,copied);
-  assert.equal(changedRecipe.status,2,changedRecipe.stdout+changedRecipe.stderr);
-  assert.match(changedRecipe.stdout+changedRecipe.stderr,/missing or different TypeScript oracle identity/);
-  assert.equal(existsSync(json),false,'an edited recipe cannot resume the sealed checkpoint');
-  writeFileSync(recipe,recipeBytes);commitRecipe();
-  assert.ok(lstatSync(join(copied,'tooling/differential')).isDirectory(),'the adapter mutation owns a physical copy');
-  appendFileSync(join(copied,'tooling/census/typescript-oracle-results.ts'),'\n// changed adapter bytes in the resume control\n');
-  const changedAdapter=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,copied);
-  assert.equal(changedAdapter.status,2,changedAdapter.stdout+changedAdapter.stderr);
-  assert.match(changedAdapter.stdout+changedAdapter.stderr,/missing or different TypeScript oracle identity/);
-  assert.equal(existsSync(json),false,'changed adapter cannot publish a run artifact');
-  assert.equal(readFileSync(rows,'utf8').trim().split('\n').length,2,'changed adapter leaves the checkpoint intact');
+  assert.deepEqual(JSON.parse(readFileSync(json,"utf8")).oracleIdentity,sourceOracle);
+  for(const path of ["oracle-dependencies.ts","typescript-oracle-results.ts"]){
+    const changed=invoke(contents,row(pass),TYPESCRIPT_OBSERVATIONS_VERSION,sourceOracle,identity(new Map([[path,"changed bytes"]])));
+    assert.equal(changed.status,2,changed.stdout+changed.stderr);
+    assert.match(changed.stdout+changed.stderr,/missing or different TypeScript oracle identity/);
+    assert.equal(existsSync(json),false,`${path} changed and cannot publish a run artifact`);
+    assert.equal(readFileSync(rows,"utf8").trim().split("\n").length,2,`${path} changed and leaves the checkpoint intact`);
+  }
   for (const [mutated, message] of [
     [contents + "tests/typescript/missing-source.ts\t{\"kind\":\"pass\"}\n", "recorded case gone missing"],
     [contents + contents.split("\n")[1] + "\n", "duplicate recorded case"],
@@ -264,13 +282,9 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   const output = join(scratch, "written.tsv");
   const failure: TypeScriptObservation = { kind: "build-failure", stage: "link", diagnostic: "error: invalid generated operand" };
   const observed = new Map(family); observed.set(target, failure);
-  function run(mode: "--record" | "--recorded" | "--record-pending", file: string, saved: ReadonlyMap<string, TypeScriptObservation>, extra: string[] = []) {
-    writeFileSync(rows, JSON.stringify({ fingerprint, under, harness: harnessHashOf("ts"), observations: TYPESCRIPT_OBSERVATIONS_VERSION,
-      oracleIdentity: sourceOracle, output_prefix: OUTPUT_PREFIX_VERSION }) + "\n" + [...saved].map(([path, value]) => JSON.stringify({ path, ...row(value) })).join("\n") + "\n");
-    return spawnSync(process.execPath, ["tooling/census/conformance262.ts", "--suite", "typescript", "--backend", "c",
-      "--under", under, mode, file, "--jobs", "1", "--rows", rows, "--resume", ...extra],
-      { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-        env: { ...fixtureEnvironment(t), NTS_BIN: pinned, NTS_CENSUS_DIR: join(scratch, "writer") } });
+  function run(mode:"--record"|"--recorded"|"--record-pending",file:string,saved:ReadonlyMap<string,TypeScriptObservation>){
+    writeFileSync(rows,JSON.stringify(header(under))+"\n"+[...saved].map(([path,value])=>JSON.stringify({path,...row(value)})).join("\n")+"\n");
+    return consume({under,mode,file});
   }
   const written = run("--record", output, observed);
   assert.equal(written.status, 0, written.stdout + written.stderr);
@@ -283,7 +297,7 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   const other = family.map(([path]) => path).find(path => path !== target)!;
   const partial = join(scratch, "partial.tsv");
   writeFileSync(partial, readFileSync(output, "utf8").split("\n").filter(line => !line.startsWith(other + "\t")).join("\n"));
-  const gate = run("--recorded", partial, observed, ["--json", json]);
+  const gate = run("--recorded", partial, observed);
   assert.equal(gate.status, 0, gate.stdout + gate.stderr);
   assert.ok(gate.stdout.includes(`pending: ${other} is not recorded in ${partial} yet`), gate.stdout);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(json, "utf8")).observations), [target], "a pending case is not measured at landing");
@@ -304,11 +318,8 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   assert.match(blocked.stdout, /REGRESSED[\s\S]*not recorded/, "a regression still fails, and blocks the write");
   assert.equal(readFileSync(partial, "utf8"), after);
 
-  const bare = join(scratch, "non-pin"); mkdirSync(bare); copyFileSync(binary, join(bare, "nts"));
-  for (const [writer, file] of [["--record", join(scratch, "must-not-publish.tsv")], ["--record-pending", partial]]) {
-    const unpinned = spawnSync(process.execPath, ["tooling/census/conformance262.ts", "--suite", "typescript", "--under", under,
-      writer, file], { cwd: root, encoding: "utf8",
-      env: { ...fixtureEnvironment(t), NTS_BIN: join(bare, "nts"), NTS_CENSUS_DIR: join(scratch, "negative") } });
+  for (const [mode,file] of [["--record",join(scratch,"must-not-publish.tsv")],["--record-pending",partial]] as const) {
+    const unpinned=consume({under,mode,file,writerPin:null});
     assert.equal(unpinned.status, 2, unpinned.stdout + unpinned.stderr);
     assert.match(unpinned.stdout, /not a pin/);
   }

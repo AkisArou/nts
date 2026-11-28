@@ -146,16 +146,15 @@ import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 
 import { BACKENDS, selfChecks } from "./attempt262.ts";
 import { bodyOf, collectCaseRoots, harnessHashOf, pinCompiler, populationOf } from "./project.ts";
-import { compareTypeScriptObservation, mergeTypeScriptRecord, observationFromRow, parseTypeScriptRecord, pendingCases,
-  serializeTypeScriptRecord, TYPESCRIPT_OBSERVATIONS_VERSION, TYPESCRIPT_RECORD_VERSION } from "./typescript-record.ts";
+import { mergeTypeScriptRecord, parseTypeScriptRecord, TYPESCRIPT_OBSERVATIONS_VERSION, TYPESCRIPT_RECORD_VERSION } from "./typescript-record.ts";
+import {comparisonLines,comparisonProblem,compareTypeScriptRun,fullTypeScriptRecord,observeTypeScriptCases,oracleCaseVerdict,pendingRecordedLine,pendingRecordWrite,preparedOracleIdentity,
+  pendingTypeScriptCases,recordingCommit,recordWriterProblem,resumeCheckpoint,typeScriptReport} from "./recorded-run.ts";
 import { mergeTest262Record, parseTest262Record, serializeTest262Record } from "./test262-record.ts";
 import { CENSUS_OUTCOMES, CENSUS_REPORT_VERSION, writeCensusReport } from "./census-report.ts";
-import { acceptedChange } from "../conformance/outcome-transition.ts";
-import { acceptedLine, improvedLine, pendingLine } from "../records/pending.ts";
+import { improvedLine, pendingLine } from "../records/pending.ts";
 import { selectTypescript, typescriptOracleIdentity } from "./suites/typescript.ts";
 import { ownCensusScratch } from "./census-scratch.ts";
 import { provenanceOf } from "../conformance/pin.ts";
@@ -237,12 +236,9 @@ if (!existsSync(SUITE)) cannotMeasure("no test262 checkout; tooling/bootstrap/bo
 // before records named their commit", undoing the age line by the shape of
 // an invocation. So --record refuses anything else, before the run, not after it.
 for (const [writer, file] of [["--record", recordFile], ["--record-pending", recordPendingFile]]) {
-  if (!file || recordCommit()) continue;
-  const record = provenanceOf(NTS);
-  cannotMeasure(
-    `${writer} writes a claim about a commit, and ${NTS} is ${record ? (record.applied ? "a pin with a patch applied" : "a pin of a tree that was not clean") : "not a pin"}; ` +
-      "pin a commit of main (node tooling/conformance/pin.ts <rev>) and pass NTS_BIN=<that pin>",
-  );
+  if (!file) continue;
+  const problem=recordWriterProblem(writer,NTS,provenanceOf(NTS));
+  if(problem)cannotMeasure(problem);
 }
 // The TypeScript writer measures the whole selection, and test262's the cases
 // its census listed: either way against its own record, with no other
@@ -328,8 +324,10 @@ const TOOLS = { nts: PINNED, cc: CC, memoryCapKb: MEMORY_CAP_KB, objectCache: OB
 // Bind both its verified toolchain and the single-case roots/options contract.
 // Resume and report compare this identity too, so they need the same prepared
 // recipe as the run that wrote the checkpoint, even when no cases remain.
-if(TYPESCRIPT)await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CC:'text',NTS_BIN:'text',NTS_CHECKERS:'positive',NTS_CENSUS_MEMORY_CAP_KB:'nonnegative',NTS_TEST262_PROTOCOL:'text',NTS_CENSUS_DIR:'text'})});
-const SOURCE_ORACLE = TYPESCRIPT ? typescriptOracleIdentity() : undefined;
+const SOURCE_ORACLE = TYPESCRIPT ? await preparedOracleIdentity(
+  () => withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CC:'text',NTS_BIN:'text',NTS_CHECKERS:'positive',NTS_CENSUS_MEMORY_CAP_KB:'nonnegative',NTS_TEST262_PROTOCOL:'text',NTS_CENSUS_DIR:'text'})}),
+  typescriptOracleIdentity,
+) : undefined;
 
 // --- the population --------------------------------------------------------
 
@@ -368,9 +366,7 @@ if (records.length === 0) cannotMeasure(`${under} selected no test`);
 let pendingPaths = [];
 if (TYPESCRIPT && checkFile) {
   try {
-    const expected = parseTypeScriptRecord(readFileSync(checkFile, "utf8"));
-    if (expected.metadata.under !== under) throw new Error(`record selection ${expected.metadata.under} differs from ${under}`);
-    pendingPaths = pendingCases(expected, records.map(record => record.path));
+    pendingPaths=pendingTypeScriptCases(readFileSync(checkFile,"utf8"),under,records.map(record=>record.path));
   } catch (error) { cannotMeasure(`${checkFile}: ${error.message}`); }
 }
 
@@ -508,7 +504,7 @@ const namesHarness = (diagnostic) =>
 // --- attempts, in parallel workers -----------------------------------------
 
 async function runAll(all) {
-  const results = new Map();
+  let results = new Map();
   let paths = all;
   if (paths.length === 0) return results;
   // The harness is part of what a row measured: a stand-in that gains an
@@ -517,28 +513,8 @@ async function runAll(all) {
   const header = { fingerprint: FINGERPRINT, under, harness: HARNESS_HASH, output_prefix: OUTPUT_PREFIX_VERSION,
     ...(TYPESCRIPT ? { observations: TYPESCRIPT_OBSERVATIONS_VERSION, oracleIdentity: SOURCE_ORACLE } : {}) };
   if (rowsFile && resume && existsSync(rowsFile)) {
-    const [first, ...rest] = readFileSync(rowsFile, "utf8").split("\n");
-    let was = null;
-    try { was = JSON.parse(first); } catch {}
-    if (TYPESCRIPT && !isDeepStrictEqual(was?.oracleIdentity, SOURCE_ORACLE)) {
-      cannotMeasure(`${rowsFile} has a missing or different TypeScript oracle identity; ` +
-        "resume requires the same emitter, loader, toolchain and materializer roots/options contract");
-    }
-    if (was?.fingerprint !== FINGERPRINT || was?.under !== under || was?.harness !== HARNESS_HASH ||
-      was?.output_prefix !== OUTPUT_PREFIX_VERSION ||
-      TYPESCRIPT && was?.observations !== header.observations) {
-      cannotMeasure(`${rowsFile} was written by ${was?.fingerprint ?? "no named compiler"} over ${was?.under} ` +
-        `with harness ${was?.harness ?? "unnamed"}; this run is ${FINGERPRINT} over ${under} with harness ${HARNESS_HASH}; ` +
-        "rows must retain this output-prefix version; TypeScript rows must also retain versioned raw observations");
-    }
-    const wanted = new Set(paths);
-    for (const line of rest) {
-      if (line === "") continue;
-      let row;
-      // A run killed mid-write leaves a partial last line; it is re-attempted.
-      try { row = JSON.parse(line); } catch { continue; }
-      if (wanted.has(row.path)) results.set(row.path, row);
-    }
+    try{results=resumeCheckpoint(rowsFile,readFileSync(rowsFile,"utf8"),header,paths);}
+    catch(error){cannotMeasure(error.message);}
     writeFileSync(rowsFile, [JSON.stringify(header), ...[...results.values()].map((row) => JSON.stringify(row))].join("\n") + "\n");
     process.stderr.write(`  resumed: ${results.size} row(s) kept from ${rowsFile}\n`);
     paths = paths.filter((path) => !results.has(path));
@@ -638,7 +614,7 @@ function classify(row) {
     // A TypeScript case node itself fails: the case is wrong, not the compiler.
     case "oracle-rejected":
     case "oracle":
-      return { outcome: "no-verdict", cause: `oracle: node fails the case: ${row.why}` };
+      return oracleCaseVerdict(row.why);
     case "crash":
       return { outcome: "no-verdict", cause: `crash (${row.why})${row.first ? `: ${row.first}` : ""}`, ...(row.stopped ? { stopped: row.stopped } : {}) };
     case "memory-cap":
@@ -953,8 +929,7 @@ if (recordFile && derivesEvidence) {
  * this is that commit, or null when the compiler is not one.
  */
 function recordCommit() {
-  const record = provenanceOf(NTS);
-  return record?.sha && record.clean && !record.applied ? record.sha : null;
+  return recordingCommit(provenanceOf(NTS));
 }
 
 /**
@@ -976,19 +951,10 @@ function recordedCommitOf(file) {
 
 let typeScriptObserved = null;
 if (TYPESCRIPT) {
-  typeScriptObserved = new Map();
-  for (const one of cases) {
-    if(unmeasuredPending.has(one.record.path))continue;
-    const raw=rows.get(one.record.path);
-    if(raw?.bucket==='oracle'||raw?.bucket==='infrastructure-error'){
-      const error=new ToolingInstrumentError('tooling-setup',`${one.record.path}: oracle not measured: ${raw.why??'no completed oracle observation'}`);
-      publishToolingFailure(error);
-      cannotMeasure(error.message);
-    }
-    try {
-      if (one.gap !== null) throw new Error(`harness cannot judge: ${one.gap}`);
-      typeScriptObserved.set(one.record.path, observationFromRow(rows.get(one.record.path)));
-    } catch (error) { cannotMeasure(`${one.record.path}: ${error.message}`); }
+  try{typeScriptObserved=observeTypeScriptCases(cases,rows,unmeasuredPending);}
+  catch(error){
+    if(error instanceof ToolingInstrumentError)publishToolingFailure(error);
+    cannotMeasure(error.message);
   }
 }
 
@@ -999,12 +965,7 @@ if (recordFile && TYPESCRIPT) {
     cases: typeScriptObserved,
   };
   try {
-    // A full record names every case: one that left some unmeasured would
-    // turn them pending rather than recording them.
-    const unmeasured = pendingCases(record, records.map(one => one.path));
-    if (unmeasured.length > 0) throw new Error(`a full record names every case; ${unmeasured.length} were not measured, first ${unmeasured[0]}`);
-    const contents = serializeTypeScriptRecord(record);
-    writeFileSync(recordFile, contents);
+    writeFileSync(recordFile,fullTypeScriptRecord(record,records.map(one=>one.path)));
   } catch (error) { cannotMeasure(`${recordFile}: not recorded: ${error.message}`); }
 } else if (recordFile) {
   writeFileSync(recordFile, serializeTest262Record(
@@ -1025,22 +986,9 @@ const COMPARISON_FAILURES = TYPESCRIPT ? ["REGRESSED", "CHANGED"] : ["REGRESSED"
 // records exactly the cases they name.
 const LISTED_WHOLE = TYPESCRIPT ? new Set() : new Set(["NEW PASS", "NEW FAIL", "FIXED"]);
 // The rows --record-pending writes: the pending cases' and the accepted changes'.
-const recordUpdates = new Map();
+let recordUpdates = new Map();
 if (checkFile && TYPESCRIPT) {
-  const expected = parseTypeScriptRecord(readFileSync(checkFile, "utf8"));
-  comparison = { REGRESSED: [], CHANGED: [], FIXED: [], "REFUSES NOW": [], "LOUD NOW": [], "REFUSES DIFFERENTLY": [],
-    pending: pendingPaths.map(path => pendingLine(path, checkFile)) };
-  for (const [path, now] of typeScriptObserved) {
-    const was = expected.cases.get(path);
-    // Pending, and listed above: measured only by the full check's writer.
-    if (was === undefined) { recordUpdates.set(path, now); continue; }
-    const verdict = compareTypeScriptObservation(was, now);
-    if (verdict.word === "holds" || verdict.word === "reproduces") continue;
-    if (acceptedChange(verdict)) recordUpdates.set(path, now);
-    comparison[verdict.word].push(acceptedChange(verdict)
-      ? acceptedLine(verdict, path, checkFile, JSON.stringify(was), JSON.stringify(now))
-      : `${path}: ${JSON.stringify(was)} -> ${JSON.stringify(now)}`);
-  }
+  ({comparison,recordUpdates}=compareTypeScriptRun(checkFile,readFileSync(checkFile,"utf8"),typeScriptObserved,pendingPaths));
 } else if (checkFile) {
   const before = new Map(parseTest262Record(readFileSync(checkFile, "utf8")).rows.map(({ path, outcome, detail }) => [path, { outcome, detail }]));
   const now = new Map(cases.map((c) => [c.record.path, c]));
@@ -1232,13 +1180,7 @@ for (const e of exclusionReport) {
 for (const id of [...audit.withoutReason, ...audit.naming_nothing, ...audit.unknownKind]) say(`    AUDIT FAILURE: ${id}`);
 if (comparison) {
   say();
-  say(`  against ${checkFile}:`);
-  for (const [kind, list] of Object.entries(comparison)) {
-    say(`    ${String(list.length).padStart(6)}  ${kind}`);
-    const shown = LISTED_WHOLE.has(kind) ? list.length : 20;
-    for (const line of list.slice(0, shown)) say(`              ${line}`);
-    if (list.length > shown) say(`              ... ${list.length - shown} more`);
-  }
+  for(const line of comparisonLines(checkFile,comparison,LISTED_WHOLE))say(line);
 }
 
 // The run fails -- exit 1 -- on anything that means it did not measure.
@@ -1247,30 +1189,27 @@ if (summed !== population.length) problems.push(`outcomes sum to ${summed}, not 
 if (rows.size !== toAttempt.length) problems.push(`${toAttempt.length - rows.size} attempted case(s) came back with no row`);
 if (audit.withoutReason.length + audit.naming_nothing.length + audit.unknownKind.length > 0) problems.push("the exclusion audit failed");
 if (overrideAudit.some((a) => a.faults.length > 0)) problems.push("the evidence-override audit failed");
-const comparisonFailures=comparison ? COMPARISON_FAILURES.reduce((sum, kind) => sum + comparison[kind].length, 0) : 0;
-if (comparisonFailures > 0) {
-  problems.push("the recorded outcomes changed; see above, then re-record with --record if intended");
-}
+const recordedProblem=comparison&&comparisonProblem(comparison,COMPARISON_FAILURES);
+if(recordedProblem)problems.push(recordedProblem);
 say();
 say(problems.length === 0 ? "  reconciled" : problems.map((p) => `  NOT RECONCILED: ${p}`).join("\n"));
 // The full check's writer: only from a reconciled run, so an improvement a
 // red commit caused is never recorded ahead of that commit's revert.
-if (recordPendingFile && problems.length > 0) say(`  not recorded: ${recordPendingFile} is written only from a reconciled run`);
-else if (recordPendingFile && !TYPESCRIPT && degraded) say(`  not recorded: ${recordPendingFile} is written only from a run on a machine that was not degraded`);
-else if (recordPendingFile && recordUpdates.size > 0) {
+const pendingWrite=recordPendingFile&&pendingRecordWrite(recordPendingFile,problems,!TYPESCRIPT&&degraded,recordUpdates.size);
+if(pendingWrite&&"refusal" in pendingWrite)say(pendingWrite.refusal);
+else if(pendingWrite?.write) {
   try {
     const text = readFileSync(recordPendingFile, "utf8");
     writeFileSync(recordPendingFile, TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
   } catch (error) { cannotMeasure(`${recordPendingFile}: not recorded: ${error.message}`); }
   if (!TYPESCRIPT) for (const [path, row] of recordUpdates) say(`  recorded ${recordPendingFile}: ${path} ${row.outcome}${row.outcome === "fail" ? `: ${row.detail}` : ""}`);
-  say(`  recorded ${recordUpdates.size} pending or improved row(s) into ${recordPendingFile}`);
+  say(pendingRecordedLine(recordPendingFile,recordUpdates.size));
 }
 console.log(out.join("\n"));
 
 if (jsonFile) {
   writeFileSync(jsonFile, JSON.stringify({
-    ...(TYPESCRIPT ? { record_version: TYPESCRIPT_OBSERVATIONS_VERSION, oracleIdentity: SOURCE_ORACLE,
-      observations: Object.fromEntries(typeScriptObserved) } : {}),
+    ...(TYPESCRIPT ? typeScriptReport(SOURCE_ORACLE,typeScriptObserved) : {}),
     pin, compiler: NTS, fingerprint: FINGERPRINT, under, machine: { start: machineAtStart, end: machineAtEnd, jobs }, selected: records.length, population: population.length,
     attempted: toAttempt.length, checks, tally, inScope: inScope.length, inScopePass, excluded: excludedCases.length,
     rankSole, rankFirst, rankAny, rankNamed, exclusions: exclusionReport, comparison, problems,
