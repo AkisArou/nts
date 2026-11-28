@@ -516,7 +516,7 @@ esac\n`,
   }
 });
 
-test('between steps, an agent run withdraws its stale queued growth and grows at its admitted place',t=>{
+test('between steps, an agent run withdraws its stale queued growth and grows at once when nothing waits',t=>{
   const {result,summary,output}=memoryRun(t,{
     steps:'format records',availableKiB:22.5*2**20,
     rows:{format:{slots:1,reserve:10,bound:60},records:{slots:1,reserve:11,bound:60}},
@@ -596,15 +596,16 @@ if (!existsSync(join(own, "records-ran"))) throw new Error("later neighbour ran 
 held.release();
 `;
 
-for(const arm of ['before','after','agent'] as const)test(`an admitted run grows before a later neighbour at the forced handoff (${arm})`, async t => {
+for(const arm of ['before','after','agent'] as const)test(`at the forced handoff, a run's next step and an equal-rank neighbour go in arrival order (${arm})`, async t => {
   // 10 GiB available, 2 kept for the system. The run holds 3 for format,
   // which blocks the later neighbour's 6. Records then needs 8: growth keeps
   // the run's admission place and takes exactly what is available. The
   // neighbour receives its 6 once the admitted work releases its promise.
   // A landing run retains through the handoff ('before' removes that
-  // retention); an agent run holds nothing between steps, but its gap fits
-  // at once, so it asks at its admitted place and keeps the same order. The
-  // neighbour shares the run's rank, so only admission order decides.
+  // retention). An agent run holds nothing for a step it has not started:
+  // the neighbour asked while format ran, before records arrived, so the
+  // run's one ask is refused, it gives back to one block, and the neighbour
+  // goes first. The neighbour shares the run's rank, so only order decides.
   const rank=arm==='agent'?'agent' as const:'landing' as const;
   let neighbour: ReturnType<typeof spawn> | undefined;
   let neighbourClosed:Promise<unknown[]>|undefined,neighbourOutput='';
@@ -632,10 +633,15 @@ esac
   assert.equal(summary.verdict, "green");
   assert.equal(summary.memory.priority,rank);
   assert.equal(summary.memory.peak_bytes,8*GiB);
-  assert.deepEqual(await neighbourClosed,[arm==='before'?1:0,null],neighbourOutput);
+  const first=arm!=='after';
+  assert.deepEqual(await neighbourClosed,[first?1:0,null],neighbourOutput);
+  // The neighbour reports being admitted before records ran by failing.
   if(arm==='before')assert.match(neighbourOutput,/later neighbour ran before the admitted run's next step/,'the retained before control fails for the handoff ordering');
-  else assert.doesNotMatch(neighbourOutput,/later neighbour ran before/);
-  t.diagnostic(JSON.stringify({arm,neighbour:arm==='before'?'admitted inside the unprotected handoff':'blocked until records completed'}));
+  else if(arm==='agent'){
+    assert.match(neighbourOutput,/ran before the admitted run's next step/,'the request that arrived before the next step goes first');
+    assert.match(output,/no step runs and the next waits for 8\.0 GiB: the run gives back 2\.0 GiB and asks at its own arrival/);
+  }else assert.doesNotMatch(neighbourOutput,/later neighbour ran before/);
+  t.diagnostic(JSON.stringify({arm,neighbour:{before:'admitted inside the unprotected handoff',after:'blocked until records completed',agent:'admitted first: it arrived before the next step'}[arm]}));
 });
 
 // The landing check in the run's ledger: once the run's reservation has grown

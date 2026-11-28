@@ -5242,10 +5242,16 @@ step running. It asked to grow by the last 1 GiB of its next step's 13 GiB
 forecast at its admitted place. A 5.9 GiB build, a landing build and hir-compare
 cases waited behind it for up to 1,005 s. Releasing alone would not have
 helped: a growth for unstarted work at the admitted place stays a
-non-fitting head. So a growth may now arrive (`arrives`, ledger version 5)
-at its own place within its owner's priority, and an agent's or the full
-check's run uses it between steps. The run first probes once at its admitted
-place (`tryGrow`), so back-to-back steps that fit do not churn. Refused, it
-gives back all but one block. Landing and culprit-search runs keep the
-previous path unchanged.
+non-fitting head. So a growth may now arrive (`arrives`) at its own place
+within its owner's priority, and an agent's or the full check's run uses it
+between steps. The run first asks once, as a request arriving now
+(`tryGrow`), so back-to-back steps that fit do not churn, and a gap that fits
+the room never jumps equal-rank work that came first. Refused, it gives back
+all but one block. Landing and culprit-search runs keep the previous path
+unchanged. Review moved two parts before landing: the ask was first made at
+the admitted place, which on the 04:31 numbers admitted the 1 GiB and kept
+the queue blocked; and arrival growths were first written at ledger version
+5, which would have made every older reader in the full check's runs fail
+while one waited. They stay at version 2, since an older reader that ignores
+`arrives` orders them earlier and decides only more cautiously.
 

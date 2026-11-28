@@ -81,7 +81,7 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 // before later requests of its priority. A growth for work the job has not
 // started (`arrives`: a gate run's next step) waits at its own arrival instead,
 // behind the equal-rank requests that arrived before it; `tryGrow` asks one
-// decision at the admitted order and queues nothing if it is refused. Once
+// such decision at a fresh arrival and queues nothing if it is refused. Once
 // admitted, the bytes join the reservation's own entry, so a job is one entry
 // and one measure however its size moves. `shrink` gives bytes back at once.
 // A growth whose reservation has ended is dropped by the next decision.
@@ -438,7 +438,7 @@ export type CgroupRef = { path: string; inode: string };
 /** What counts as the job's memory: its owner's process tree, a cgroup, or both (the cgroup, and the tree's processes outside it). */
 export type Measure = { tree: boolean; cgroup: CgroupRef | null };
 export type LedgerEntry = {
-  version: 2 | 3 | 4 | 5; id: string; seq: number; bytes: number; what: string; priority: Priority;
+  version: 2 | 3 | 4; id: string; seq: number; bytes: number; what: string; priority: Priority;
   owner: ProcessIdentity; waiter: ProcessIdentity; measure: Measure; since: string;
   /** For a waiting request to grow an admitted reservation, that reservation's id; null for one of its own. */
   grows: string | null;
@@ -447,7 +447,9 @@ export type LedgerEntry = {
   /**
    * Growth only, never draining: asks for work its owner has not started, so
    * it waits at its own arrival within the owner's priority rather than at
-   * the owner's admitted place.
+   * the owner's admitted place. An older reader ignores it and orders the
+   * growth at that admitted place, earlier in its queue: its own decision is
+   * only more cautious, and room still comes from admitted entries alone.
    */
   arrives?: boolean;
   /** Admitted only: grant bytes still protected for that cohort; shrink returns them first. */
@@ -474,21 +476,20 @@ export type LedgerEntry = {
   fits?: boolean;
 };
 type State = "waiting" | "admitted";
-const LEDGER_READER_VERSION=5;
+const LEDGER_READER_VERSION=4;
 /** What an older reader's operator does on meeting a newer entry. */
 const LEDGER_REMEDY="this tree's ledger reader predates the protocol that wrote it; rebase onto main";
 /**
  * The version an entry is written at: the oldest whose readers understand it.
  * A version tells an older reader that an entry's meaning is beyond it, so it
- * fails closed by name rather than deciding wrongly. Version 5 (#1118) is a
- * growth that waits at its own arrival, which an older reader would order at
- * its owner's admitted place; version 4 (#924) carries the culprit-search
- * rank, which a version-3 reader cannot order; version 3 carries protected
- * drained bytes; version 2 everything else. Only a waiting arrival growth is
- * written at version 5: admitted, its bytes join its owner's entry.
+ * fails closed by name rather than deciding wrongly. Version 4 (#924)
+ * carries the culprit-search rank, which a version-3 reader cannot order;
+ * version 3 carries protected drained bytes; version 2 everything else. An
+ * arrival growth (`arrives`) needs no version: an older reader that ignores
+ * it decides only more cautiously.
  */
-const wireVersion = (entry: Pick<LedgerEntry, "priority" | "drained" | "arrives">): 2 | 3 | 4 | 5 =>
-  entry.arrives === true ? 5 : entry.priority === "culprit-search" ? 4 : (entry.drained ?? 0) > 0 ? 3 : 2;
+const wireVersion = (entry: Pick<LedgerEntry, "priority" | "drained">): 2 | 3 | 4 =>
+  entry.priority === "culprit-search" ? 4 : (entry.drained ?? 0) > 0 ? 3 : 2;
 
 const entryPath = (dir: string, state: State, id: string) => join(dir, state, `${id}.json`);
 
@@ -500,14 +501,14 @@ function identity(value: unknown): value is ProcessIdentity {
 const keyList = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(key => typeof key === "string" && KEY.test(key)));
 
 function parseEntry(text: string, file: string): LedgerEntry {
-  const parsed = JSON.parse(text) as Omit<LedgerEntry, "version" | "grows"> & { version: 1 | 2 | 3 | 4 | 5; grows?: string | null };
+  const parsed = JSON.parse(text) as Omit<LedgerEntry, "version" | "grows"> & { version: 1 | 2 | 3 | 4; grows?: string | null };
   assertStateVersion(parsed,LEDGER_READER_VERSION,file,LEDGER_REMEDY);
   // Version 1 has the same fields and no growth: an admit.ts from before
   // reservations could grow may still write one, so it reads as a request of
   // its own rather than one that stops every decision.
   const entry = (parsed?.version === 1 && !("grows" in parsed) ? { ...parsed, version: 2, grows: null } : parsed) as LedgerEntry;
   const measure = entry?.measure, cgroup = measure?.cgroup;
-  if ((entry?.version !== 2 && entry?.version !== 3 && entry?.version !== 4 && entry?.version !== 5)
+  if ((entry?.version !== 2 && entry?.version !== 3 && entry?.version !== 4)
       || typeof entry.id !== "string" || !ID.test(entry.id) || !Number.isSafeInteger(entry.seq)
       || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || typeof entry.what !== "string" || !PRIORITIES.includes(entry.priority)
       || entry.version !== wireVersion(entry)
@@ -762,10 +763,12 @@ export type Reservation = {
    */
   grow(bytes: number, options?: { signal?: AbortSignal; draining?: boolean; arrives?: boolean }): Promise<void>;
   /**
-   * Grows by `bytes` only if one decision, at this reservation's priority and
-   * admission order, admits it now; otherwise it leaves nothing in the queue.
-   * True once the bytes are held. Inside a parent's reservation, and for a
-   * live job, it asks for nothing, as `grow` does there.
+   * Grows by `bytes`, for work not yet started, only if one decision admits
+   * it now at a fresh arrival within this reservation's priority, as an
+   * `arrives` growth asked at this moment would be: behind every equal-rank
+   * request already waiting. Otherwise it leaves nothing in the queue. True
+   * once the bytes are held. Inside a parent's reservation, and for a live
+   * job, it asks for nothing, as `grow` does there.
    */
   tryGrow(bytes: number): Promise<boolean>;
   /**
@@ -1431,7 +1434,8 @@ function holding(self: LedgerEntry, context: Context): Reservation {
       if (released) throw new Error(`memory: ${self.what}'s reservation has been released, so it cannot grow`);
       if (self.liveUse) return true;
       if (growing !== null) throw new Error(`memory: ${self.what} already waits to grow; it grows by one request at a time`);
-      const request = growthRequest(more, false, false);
+      // Never written: a fresh arrival seq for this decision alone.
+      const request = growthRequest(more, false, true);
       // One decision under the lock; a busy lock is tried again, as a wait's is.
       for (let retry = LOCK_RETRY_MS; ; retry = Math.min(2 * retry, Math.max(context.every, LOCK_RETRY_MS))) {
         if (released) throw new Error(`memory: ${self.what}'s reservation was released while it asked to grow`);

@@ -917,11 +917,14 @@ let pending = [];
 // **Between steps, below culprit-search rank, it holds nothing for a step it
 // has not started** (`adjustBetweenSteps`). With no step running, an agent's or
 // the full check's run whose next step does not fit first asks the ledger
-// once, at its admitted place, for the shortfall (`tryGrow`): admitted now,
-// the step starts as it always did. Refused, the run gives back all but one
-// block -- the runner's own processes -- and asks for the step's whole demand
-// at its own arrival (`arrives`), behind the equal-rank jobs that came first,
-// so an idle reservation never holds a queue that fits. A landing's or a
+// once for the shortfall, as a request arriving now (`tryGrow`): admitted when
+// nothing that came first waits for the room, the step starts as it always
+// did. Refused, the run gives back all but one block -- the runner's own
+// processes -- and asks for the step's whole demand at its own arrival
+// (`arrives`), behind the equal-rank jobs that came first, so an idle
+// reservation never holds a queue that fits. Once that growth is admitted, a
+// shortfall left over (a forecast that moved meanwhile) starts again from the
+// one ask, rather than giving back what was just granted. A landing's or a
 // culprit search's run keeps its promise for its next step and its admitted
 // place: its bound is the machine's promise, and it heads the queue already.
 //
@@ -1495,8 +1498,9 @@ function adjustMemory() {
 
 // No step runs, and the next one waits for memory the run does not hold
 // (see "Memory"): at agent or full-check rank the run keeps nothing for it.
-// It asks once, at its admitted place, for the shortfall; refused, it gives
-// back all but one block and asks for the step's demand at its own arrival.
+// It asks once, as a request arriving now, for the shortfall; refused, it
+// gives back all but one block and asks for the step's demand at its own
+// arrival. An admitted arrival growth starts that cycle again.
 // Each ledger step completes before the next pass decides again.
 function adjustBetweenSteps() {
   const short = Math.ceil((memoryWanted - reserved()) / BLOCK) * BLOCK;
@@ -1538,6 +1542,9 @@ function requestGrowth(bytes, draining, arrives) {
   const controller = new AbortController(), asked = Date.now();
   growth = { bytes, draining, arrives, controller, withdrawn: false };
   reservation.grow(bytes, { signal: controller.signal, draining, arrives }).then(() => {
+    // What is still short after it, a forecast that moved meanwhile, starts
+    // again from the one ask rather than giving back these bytes.
+    if (arrives) arrival = false;
     memoryRecord.growths++;
     noteSize();
   }, error => {

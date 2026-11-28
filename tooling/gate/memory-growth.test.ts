@@ -39,9 +39,9 @@ function adjustment(state:object):()=>void{
 
 // `retains`: a landing's or culprit search's run, which keeps its next step's
 // demand between steps; false is an agent's or the full check's.
-// `tryAdmits`: whether one decision at the admitted place admits a probe now.
+// `tryAdmits`: whether one decision at a fresh arrival admits a probe now.
 function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,deferAll=false,backfill=false,retains=true,tryAdmits=false}={}){
-  let allocated=initial,drained=0,active=0,maximumActive=0,reschedules=0;
+  let allocated=initial,drained=0,active=0,maximumActive=0,reschedules=0,admits=tryAdmits;
   const calls:number[]=[],kinds:boolean[]=[],arrivals:boolean[]=[],cancelled:number[]=[],reports:string[]=[],tries:number[]=[],shrinks:number[]=[];
   const closed=Promise.withResolvers<void>();
   const pending:{bytes:number;draining:boolean;answer:ReturnType<typeof Promise.withResolvers<void>>;done:boolean}[]=[];
@@ -62,7 +62,7 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
       shrink:async(bytes:number)=>{shrinks.push(bytes);allocated-=bytes;drained=Math.max(0,drained-bytes);},
       tryGrow:async(bytes:number)=>{
         assert.equal(active,0,'a probe never runs beside a growth');tries.push(bytes);
-        if(tryAdmits)allocated+=bytes;return tryAdmits;
+        if(admits)allocated+=bytes;return admits;
       },
       grow:(bytes:number,{signal,draining,arrives}:{signal:AbortSignal;draining:boolean;arrives:boolean}):Promise<void>=>{
         if(calls.length>=8)return Promise.reject(Error('controlled ledger operation loop'));
@@ -85,6 +85,7 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
   state.schedule=()=>{if(state.stopping)return;adjust();if(!state.growth&&!state.betweenSteps)closed.resolve();};
   return {state,adjust,closed:closed.promise,calls,kinds,arrivals,cancelled,reports,tries,shrinks,
     allocated:()=>allocated,maximumActive:()=>maximumActive,reschedules:()=>reschedules,
+    probesAdmit(value:boolean){admits=value;},
     rejectFirst(error:Error){const first=pending.find(flight=>!flight.done);assert.ok(first);first.done=true;active--;first.answer.reject(error);},
     grantFirst(){const first=pending.find(flight=>!flight.done);assert.ok(first);first.done=true;allocated+=first.bytes;if(first.draining&&(backfill||state.yielding))drained+=first.bytes;active--;first.answer.resolve();}};
 }
@@ -366,7 +367,7 @@ const between=(options:Parameters<typeof controlledGrowth>[0]={})=>{
 test('an agent-rank run between steps that cannot grow now gives back all but a block and asks at its own arrival',async()=>{
   const run=between({retains:false});
   run.adjust();
-  assert.deepEqual(run.tries,[GiB],'one decision at its admitted place first');assert.deepEqual(run.calls,[]);
+  assert.deepEqual(run.tries,[GiB],'one decision, as a request arriving now, first');assert.deepEqual(run.calls,[]);
   await until(()=>run.calls.length===1,'the arrival growth is asked once the give-back is written');
   assert.deepEqual(run.shrinks,[11*GiB]);assert.equal(run.allocated(),GiB);
   assert.deepEqual(run.calls,[12*GiB]);assert.deepEqual(run.arrivals,[true]);assert.deepEqual(run.kinds,[false]);
@@ -375,6 +376,19 @@ test('an agent-rank run between steps that cannot grow now gives back all but a 
   run.grantFirst();await run.closed;
   assert.equal(run.allocated(),13*GiB);assert.equal(run.state.arrival,false,'the next step fits: ordinary adjustment resumes');
   assert.equal(run.maximumActive(),1);assert.deepEqual(run.reports.filter(line=>!line.startsWith('-- memory: no step runs')),[]);
+});
+
+test('a shortfall left after an admitted arrival growth is asked again, never paid for with the granted bytes',async()=>{
+  // Block-aligned: the 12 GiB arrival leaves no slack, and the forecast rises
+  // 10 MiB while it waits, so 13 GiB + 10 MiB is wanted once it is granted.
+  const run=between({retains:false});
+  run.adjust();await until(()=>run.calls.length===1,'the arrival growth is asked');
+  assert.deepEqual([run.tries,run.shrinks,run.calls],[[GiB],[11*GiB],[12*GiB]]);
+  run.state.memoryWanted=13*GiB+10*2**20;run.probesAdmit(true);
+  run.grantFirst();await run.closed;
+  assert.deepEqual(run.shrinks,[11*GiB],'the granted 12 GiB is never given back for the residual');
+  assert.deepEqual(run.tries,[GiB,GiB],'the residual goes through the one ask');
+  assert.equal(run.allocated(),14*GiB);assert.equal(run.state.arrival,false);
 });
 
 test('a landing-rank run between steps keeps its promise and grows at its admitted place, as before',async()=>{
@@ -424,7 +438,7 @@ test('started work that wants memory withdraws an arrival ticket rather than wai
 // The ledger's own decision on the 11-28 04:31:39 census (the landing build's
 // wait record in ~/.cache/nts-gate/admission/history/2026-11-28.jsonl): the
 // queue, the room it saw, and what the run held, before and after this rule.
-test('replay of the 11-28 04:31 census: the run gives back its idle promise and the queue behind it is admitted',()=>{
+test('replay of the 11-28 04:31 census: the run\'s one ask arrives behind the queue, so it gives back its idle promise and the queue is admitted',()=>{
   const available=18329718784,pending=13822036640,floor=2147483648,run={bytes:12884901888,used:259556704};
   const room=available-pending-floor;assert.equal(room,2360198496,'the recorded room');
   const behind:Queued[]=[
@@ -435,7 +449,13 @@ test('replay of the 11-28 04:31 census: the run gives back its idle promise and 
   // Today: the run's growth for tests holds its admitted place (order 1).
   const today=admissible(room,[{id:'run',bytes:GiB,priority:'agent',seq:30,order:1,grows:'run-entry'},...behind]);
   assert.deepEqual([...today],['run'],'nothing behind the run is admitted');
-  // After: the run holds one block, and asks for 12 GiB at its own arrival (04:28, after these).
+  // After: its one ask for the gap arrives now, behind the jobs that came
+  // first; the compiler heads them and does not fit, so the ask is refused,
+  // where at the admitted place (today) the same 1 GiB was admitted.
+  const probe:Queued={id:'probe',bytes:GiB,priority:'agent',seq:31,grows:'run-entry'};
+  assert.ok(probe.bytes<=room,'the gap alone fits the room');
+  assert.ok(!admissible(room,[...behind,probe]).has('probe'),'the probe is refused at its arrival');
+  // Refused, the run holds one block, and asks for 12 GiB at its own arrival.
   const promise=(bytes:number)=>Math.max(0,bytes-run.used);
   const after=room+promise(run.bytes)-promise(GiB);
   const admitted=admissible(after,[{id:'run',bytes:12*GiB,priority:'agent',seq:30,grows:'run-entry'},...behind]);
