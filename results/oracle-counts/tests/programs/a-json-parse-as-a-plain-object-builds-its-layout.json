@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-json-parse-as-a-plain-object-builds-its-layout",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-json-parse-as-a-plain-object-builds-its-layout/src/main.ts",
+      "signature": "04412f092ea777e5ac4e37c8b330eae706c8efdca9bf5adfc8d2ef25b14b114b",
+      "keys": {
+        "c": "f0bc9ececb6bb3dec9da1052abb695a0",
+        "jvm": "ed75ead97d2927e950ba8e56fcea0168",
+        "llvm": "38618005548d1faf58fee91e62a756ab"
+      },
+      "cases_sha256": "b07990b386bdaf644ff13f911a7dadc3ed2bcc7bafacb3badb15d3203f31d9ed",
+      "driver_sha256": "9583639492c668ef051d7c45ce76706350f86d8c17394060ef6f12fc0c49d327",
+      "populations": {
+        "deep": {
+          "count": 29,
+          "cases_sha256": "ae3c6168c6a774e041d50fcd8916aa10c079a8bb14865ba192ab7b2455d4915e"
+        },
+        "erasedCast": {
+          "count": 29,
+          "cases_sha256": "90579800a24609bbe2de9d6aba75975865430b07c83b5055552705f156e387c5"
+        },
+        "malformed": {
+          "count": 29,
+          "cases_sha256": "0408fbd74dff24c007b154d3f3d681def526f61fc27492d4e40a3588baaccf25"
+        },
+        "mismatched": {
+          "count": 29,
+          "cases_sha256": "b7022b4e83581a4db899f936e1c21cba08ab8ff26c180e0764e5ddbc1a5929e6"
+        },
+        "numbers": {
+          "count": 29,
+          "cases_sha256": "865864f84ba17a5f583479c88f5a990ce65aea34a0a3e9f0c84a6c30b0260da9"
+        },
+        "roundTrip": {
+          "count": 29,
+          "cases_sha256": "f486be98125dcd8bedd58648e4ade2f0de80cc043ad224a48398dc75c96c65c0"
+        },
+        "rows": {
+          "count": 29,
+          "cases_sha256": "012a35570f10419b43d07c024a884130c4979142a9c7841b11603eedf7a68c70"
+        },
+        "shadowed": {
+          "count": 29,
+          "cases_sha256": "0acaccfe9a90cf2eb72b7960009a76886250d5a1f7e332027f73d2be53479cf3"
+        },
+        "syntax": {
+          "count": 29,
+          "cases_sha256": "5f4d01ba9bc3f558680a3e0bf39922adec671c6bbad1888cf4791085127ff67a"
+        }
+      },
+      "complete": true,
+      "count": 261
+    }
+  ]
+}

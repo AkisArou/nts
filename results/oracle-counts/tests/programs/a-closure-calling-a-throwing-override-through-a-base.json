@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-closure-calling-a-throwing-override-through-a-base",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-closure-calling-a-throwing-override-through-a-base/src/main.ts",
+      "signature": "ed03d87e3ac35d0950cc43224a95781a1b02890b0860ffaf51be3065b7d57c22",
+      "keys": {
+        "c": "8ade8632befdee8d3d6c296068d544f1",
+        "jvm": "4457bf3ee7f41452725581dd4e0f38c3",
+        "llvm": "fa519b6e25eea59ffa85a35214938d4c"
+      },
+      "cases_sha256": "59fb2f7984a71632c24695c9e02015e7ee8889cb5bfb2b9a5463421808a54c16",
+      "driver_sha256": "2cc6661f6c80cbaa40a31f0eaf56b185f6f6cce04f9bec5101b7a2eb98edd70b",
+      "populations": {
+        "base": {
+          "count": 29,
+          "cases_sha256": "59fb2f7984a71632c24695c9e02015e7ee8889cb5bfb2b9a5463421808a54c16"
+        }
+      },
+      "complete": true,
+      "count": 29
+    }
+  ]
+}

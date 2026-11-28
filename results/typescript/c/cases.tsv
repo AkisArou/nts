@@ -1964,6 +1964,7 @@ tests/typescript/conversions/value-of-returning-an-object.ts	{"kind":"refused","
 tests/typescript/dataview-routes-controls/bigints-int64-captured-fractional-offsets-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/bigints-int64-generic-seeded-endian-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/bigints-int64-generic-wide-modulo-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/dataview-routes-controls/bigints-int64-interface-failed-write-atomic-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/bigints-int64-interface-seeded-signedness-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/bigints-int64-map-nonfitting-offsets-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/bigints-int64-public-default-limits-control.ts	{"kind":"pass"}
@@ -2060,6 +2061,7 @@ tests/typescript/dataview-routes-controls/views-access-captured-window-replaceme
 tests/typescript/dataview-routes-controls/views-access-float32-generic-final-fit-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/views-access-float64-public-window-bounds-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/views-access-int16-private-window-bounds-control.ts	{"kind":"pass"}
+tests/typescript/dataview-routes-controls/views-access-interface-width-final-fit-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/views-access-uint32-static-window-bounds-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/views-access-uint8-map-window-bounds-control.ts	{"kind":"pass"}
 tests/typescript/dataview-routes-controls/views-access-union-negative-offsets-control.ts	{"kind":"pass"}
@@ -2082,7 +2084,7 @@ tests/typescript/dataview-routes-controls/views-window-tail-captured-offset-cont
 tests/typescript/dataview-routes/bigints-int64-captured-fractional-offsets.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/bigints-int64-generic-seeded-endian.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/bigints-int64-generic-wide-modulo.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/dataview-routes/bigints-int64-interface-failed-write-atomic.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused at run time: calling `Closure0#call` from inside a `try`, whose raising copy this compiler could not build"}}
+tests/typescript/dataview-routes/bigints-int64-interface-failed-write-atomic.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/bigints-int64-interface-seeded-signedness.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/bigints-int64-map-nonfitting-offsets.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/bigints-int64-public-default-limits.ts	{"kind":"pass"}
@@ -2179,7 +2181,7 @@ tests/typescript/dataview-routes/views-access-captured-window-replacement.ts	{"k
 tests/typescript/dataview-routes/views-access-float32-generic-final-fit.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/views-access-float64-public-window-bounds.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/views-access-int16-private-window-bounds.ts	{"kind":"pass"}
-tests/typescript/dataview-routes/views-access-interface-width-final-fit.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused at run time: calling `Closure0#call` from inside a `try`, whose raising copy this compiler could not build"}}
+tests/typescript/dataview-routes/views-access-interface-width-final-fit.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/views-access-uint32-static-window-bounds.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/views-access-uint8-map-window-bounds.ts	{"kind":"pass"}
 tests/typescript/dataview-routes/views-access-union-negative-offsets.ts	{"kind":"pass"}
@@ -2251,7 +2253,7 @@ tests/typescript/date-routes/setters-closure-live-replacement.ts	{"kind":"refuse
 tests/typescript/date-routes/setters-day-array-overflow.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-field-alias-chain.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-full-year-parameter-preserve.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/date-routes/setters-getters-interface-readback.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/date-routes/setters-getters-interface-readback.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/date-routes/setters-hours-field-optional.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/date-routes/setters-invalid-full-year-recovery.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-milliseconds-parameter-normalize.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -2716,7 +2718,7 @@ tests/typescript/encoding-routes-controls/uri-decoding-component-three-byte-stat
 tests/typescript/encoding-routes-controls/uri-decoding-component-two-byte-private-field-control.ts	{"kind":"pass"}
 tests/typescript/encoding-routes-controls/uri-decoding-uri-continuation-errors-map-value-control.ts	{"kind":"pass"}
 tests/typescript/encoding-routes-controls/uri-decoding-uri-decode-once-narrowed-union-control.ts	{"kind":"pass"}
-tests/typescript/encoding-routes-controls/uri-decoding-uri-forbidden-leads-interface-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused at run time: calling `Closure1#call` from inside a `try`, whose raising copy this compiler could not build"}}
+tests/typescript/encoding-routes-controls/uri-decoding-uri-forbidden-leads-interface-control.ts	{"kind":"pass"}
 tests/typescript/encoding-routes-controls/uri-decoding-uri-mixed-interface-control.ts	{"kind":"pass"}
 tests/typescript/encoding-routes-controls/uri-decoding-uri-overlong-tuple-control.ts	{"kind":"pass"}
 tests/typescript/encoding-routes-controls/uri-decoding-uri-percent-errors-private-field-control.ts	{"kind":"pass"}
@@ -2838,7 +2840,7 @@ tests/typescript/encoding-routes/uri-decoding-component-three-byte-static-field.
 tests/typescript/encoding-routes/uri-decoding-component-two-byte-private-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/encoding-routes/uri-decoding-uri-continuation-errors-map-value.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/encoding-routes/uri-decoding-uri-decode-once-narrowed-union.ts	{"kind":"pass"}
-tests/typescript/encoding-routes/uri-decoding-uri-forbidden-leads-interface.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused at run time: calling `Closure0#call` from inside a `try`, whose raising copy this compiler could not build"}}
+tests/typescript/encoding-routes/uri-decoding-uri-forbidden-leads-interface.ts	{"kind":"pass"}
 tests/typescript/encoding-routes/uri-decoding-uri-mixed-interface.ts	{"kind":"pass"}
 tests/typescript/encoding-routes/uri-decoding-uri-overlong-tuple.ts	{"kind":"pass"}
 tests/typescript/encoding-routes/uri-decoding-uri-percent-errors-private-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -6743,7 +6745,7 @@ tests/typescript/objects/class-to-literal-type.ts	{"kind":"refused","diagnostics
 tests/typescript/objects/combination-object-registry.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/objects/computed-keys.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/objects/delete-optional-property.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/objects/json-round-trip.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}
+tests/typescript/objects/json-round-trip.ts	{"kind":"pass"}
 tests/typescript/objects/key-order.ts	{"kind":"pass"}
 tests/typescript/objects/literal-accessors.ts	{"kind":"pass"}
 tests/typescript/objects/literal-method-this.ts	{"kind":"pass"}
@@ -10593,6 +10595,7 @@ tests/typescript/typed-array-routes-controls/construction-layout-length-public-i
 tests/typescript/typed-array-routes-controls/construction-layout-length-static-bigint64-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/construction-layout-window-end-captured-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/construction-layout-window-misaligned-generic-control.ts	{"kind":"pass"}
+tests/typescript/typed-array-routes-controls/construction-layout-window-overlong-interface-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/construction-layout-window-private-float64-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/construction-layout-window-public-int32-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/construction-layout-window-ragged-map-control.ts	{"kind":"pass"}

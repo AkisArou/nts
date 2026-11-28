@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-raising-interface-method-calls-named-helpers",
+  "rows": [
+    {
+      "kind": "program",
+      "source": "tests/programs/a-raising-interface-method-calls-named-helpers/src/main.ts",
+      "signature": "643d5437104296e21d906ecb15b2c96ad278f20cfc4af53b12bb6069bd853726",
+      "keys": {
+        "c": "5d1408ba34c03f447edce2d0023e51ce",
+        "jvm": "7ed434541369ac06a151465c66551527",
+        "llvm": "508788283aa4851bf70ab22d15acdb77"
+      },
+      "cases_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "driver_sha256": "d481c7507c8fc7caa9096c92cea4a77172ddeace650c5dc036e535fa6f402b15",
+      "source_digest": "9813621f58e8f1015c503472a64d19a1",
+      "stdout_sha256": "d6e1774ca7c036e04bdaa38b8cdef62e00bee26e81e713a84ddec679cb770e95",
+      "stdout_bytes": 5,
+      "exit_code": 0
+    }
+  ]
+}

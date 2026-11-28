@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-closure-calling-a-throwing-override-through-a-structural-interface-with-unlisted-fillers",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-closure-calling-a-throwing-override-through-a-structural-interface-with-unlisted-fillers/src/main.ts",
+      "signature": "9c704f3429baa8a2f878410ca11ff19467798ca10f4828b2f6b240fc067b8692",
+      "keys": {
+        "c": "74d66e759f3713b3e23c3cf272de9610",
+        "jvm": "6ba8109a08f79f945dee582e23997d9b",
+        "llvm": "28329e4a7fe064cd2d6911b2c06aa8be"
+      },
+      "cases_sha256": "1f7d37846e314fb19abb30e68904730ddf0f3d6736c4803e44450529d87a1c48",
+      "driver_sha256": "94742726ac46a898900ee1efcee73b3727ee6a473ea5e13b3d20f0ae5d678d5c",
+      "populations": {
+        "face": {
+          "count": 29,
+          "cases_sha256": "1f7d37846e314fb19abb30e68904730ddf0f3d6736c4803e44450529d87a1c48"
+        }
+      },
+      "complete": true,
+      "count": 29
+    }
+  ]
+}

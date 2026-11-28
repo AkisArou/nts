@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-refused-raising-copy-cuts-an-ordinary-closure-store-control",
+  "rows": [
+    {
+      "kind": "program",
+      "source": "tests/programs/a-refused-raising-copy-cuts-an-ordinary-closure-store-control/src/main.ts",
+      "signature": "643d5437104296e21d906ecb15b2c96ad278f20cfc4af53b12bb6069bd853726",
+      "keys": {
+        "c": "5d1408ba34c03f447edce2d0023e51ce",
+        "jvm": "7ed434541369ac06a151465c66551527",
+        "llvm": "508788283aa4851bf70ab22d15acdb77"
+      },
+      "cases_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "driver_sha256": "ee3e6e2b4b9b7f7544631267c00e4afd055b24f83cbf68270cb4b6fd1cd1a665",
+      "source_digest": "d14f0ea88de0ebf49c744c7de30f4438",
+      "stdout_sha256": "24157cfef73c9cd288402b2731ee9421769a217e8735f8c844f5e6e450c51c8a",
+      "stdout_bytes": 4,
+      "exit_code": 0
+    }
+  ]
+}
