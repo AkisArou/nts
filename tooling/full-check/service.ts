@@ -468,8 +468,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   // A red file's own history: each probe runs it under its name on the
   // probed line, and a commit owes it under any name it had since good.
-  const chains = toolingFiles?.map(file => toolingChain(fx.git, red.commit, file));
-  const moved = [...new Set(chains?.flatMap(chain => toolingNamesSince(fx.git, chain, good).filter(name => name !== chain.file)) ?? [])].sort();
+  const newest = fx.git.commit("refs/heads/main") ?? red.commit;
+  const chains = toolingFiles && toolingChains(fx.git, good, red.commit, fx.git.isAncestor(red.commit, newest) ? newest : red.commit, toolingFiles);
+  const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
   const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}) },
@@ -647,53 +648,102 @@ function fixedForward(fx: Effects, state: State, tip: string): void {
 export const CULPRIT_SEARCH_RANK: Priority = "culprit-search";
 
 /**
- * A red tooling file's own history from the red run's tip, newest first: each
- * commit that renamed it (`from` -> `name`) or added it (`name`), each judged
- * against its own parent, as `git log --follow` finds them. A move followed
- * by edits is still a rename at the commit that made it, where one diff
- * across the whole range would see a deletion and an unrelated addition.
+ * A red tooling test file's names along main's first-parent line from the
+ * last green commit to newest main, the red run's tip in between.
+ * `events`, newest first, are the commits that renamed it (`name`), deleted
+ * it (`name` null) or added it (`added`), each judged against its own first
+ * parent; `before` is its name at the last green commit, null when the range
+ * added it. A move followed by edits in later commits is still a rename.
+ *
+ * Limit: a commit that moves a red test and rewrites most of it at once is a
+ * deletion and an unrelated addition to any rename detection, so the lines
+ * before it see the file added after them, green, and the proof names the
+ * move. Renamed census cases are not followed either.
  */
-export type ToolingChain = { file: string; events: { commit: string; name: string; from?: string }[] };
+export type ToolingChain = { file: string; before: string | null; events: { commit: string; name: string | null; added?: true }[] };
 
-export function toolingChain(git: Git, tip: string, file: string): ToolingChain {
-  const out = git.output(["log", "--follow", "-M", "--diff-filter=AR", "--name-status", "-z", "--format=%x01%H", tip, "--", file]);
-  const events: ToolingChain["events"] = [];
+type PathChange = { status: string; path: string; from?: string };
+
+/**
+ * Every red file's chain from one path-limited walk of the line from `good`
+ * to `newest` (`git log --first-parent -M --diff-filter=ADR -- tooling`):
+ * back from its red name at `red` to the last green commit, and on past the
+ * red run to newest main.
+ */
+export function toolingChains(git: Git, good: string, red: string, newest: string, files: readonly string[]): ToolingChain[] {
+  const out = git.output(["log", "--first-parent", "-M", "--diff-filter=ADR", "--name-status", "-z", "--format=%x01%H", `${good}..${newest}`, "--", "tooling"]);
+  const walked: { commit: string; changes: PathChange[] }[] = [];
   for (const record of out.split("\x01").filter(Boolean)) {
-    const [commit, status, ...paths] = record.split("\0").map(field => field.replace(/^\n/, ""));
-    if (!commit) continue;
-    if (status?.startsWith("R") && paths[0] && paths[1]) events.push({ commit, from: paths[0], name: paths[1] });
-    else if (status === "A" && paths[0]) events.push({ commit, name: paths[0] });
+    const fields = record.split("\0").map(field => field.replace(/^\n/, ""));
+    const changes: PathChange[] = [];
+    for (let k = 1; k < fields.length && fields[k];) {
+      const status = fields[k]!;
+      if (status.startsWith("R")) { changes.push({ status: "R", from: fields[k + 1]!, path: fields[k + 2]! }); k += 3; }
+      else { changes.push({ status: status[0]!, path: fields[k + 1]! }); k += 2; }
+    }
+    if (fields[0]) walked.push({ commit: fields[0], changes });
   }
-  return { file, events };
+  const upToRed = new Set(firstParents(git, good, red));
+  const before = walked.filter(one => upToRed.has(one.commit)), after = walked.filter(one => !upToRed.has(one.commit)).reverse();
+  return files.map(file => {
+    const events: ToolingChain["events"] = [];
+    let name = file, added = false;
+    back: for (const { commit, changes } of before) {
+      for (const change of changes) {
+        if (change.status === "R" && change.path === name) { events.push({ commit, name }); name = change.from!; break; }
+        if (change.status === "A" && change.path === name) { events.push({ commit, name, added: true }); added = true; break back; }
+      }
+    }
+    const later: ToolingChain["events"] = [];
+    let current: string | null = file;
+    for (const { commit, changes } of after) {
+      const change = changes.find(one => (one.status === "R" ? one.from : one.path) === current && one.status !== "A");
+      if (!change) continue;
+      current = change.status === "R" ? change.path : null;
+      later.push({ commit, name: current });
+      if (current === null) break;
+    }
+    return { file, before: added ? null : name, events: [...later.reverse(), ...events] };
+  });
 }
 
 /**
- * A red file's name on `line` (a commit, or one with reverts composed on
- * top): the name its newest rename or addition at or before the line gave
- * it. None when the file was added after the line: it is not red there. A
- * line whose reverts undid a rename has the older name, so a name the line
- * lacks gives way to another of the chain's names the line has.
+ * Each red file's name on `line` (a commit, or one with reverts composed on
+ * top): the name its newest event at or before the line gave it, else its
+ * name at the last green commit. A file the range added after the line has
+ * none there and is not red there (`added`). A line whose reverts undid a
+ * rename has another of the chain's names. A file that existed on the line
+ * but has none of its names there (moved or deleted where the walk did not
+ * see) cannot be measured: `unmeasured`, never green.
  */
-export function toolingNameOn(git: Git, chain: ToolingChain, line: string): string | undefined {
-  const event = chain.events.find(one => git.isAncestor(one.commit, line));
-  if (chain.events.length && !event) return undefined;
-  const preferred = event?.name ?? chain.file;
-  const names = [...new Set([preferred, chain.file, ...chain.events.map(one => one.name)])];
-  const present = new Set(git.output(["ls-tree", "-r", "-z", "--name-only", line, "--", ...names]).split("\0").filter(Boolean));
-  return names.find(name => present.has(name));
+export function toolingNamesOn(git: Git, chains: readonly ToolingChain[], line: string): { named: Map<string, string>; added: string[]; unmeasured: string[] } {
+  const ancestry = new Map<string, boolean>();
+  const reaches = (commit: string) => { let known = ancestry.get(commit); if (known === undefined) ancestry.set(commit, known = git.isAncestor(commit, line)); return known; };
+  const all = (chain: ToolingChain) => [...new Set([chain.file, ...chain.before ? [chain.before] : [], ...chain.events.flatMap(one => one.name ? [one.name] : [])])];
+  const asked = [...new Set(chains.flatMap(all))];
+  const present = new Set(asked.length ? git.output(["ls-tree", "-r", "-z", "--name-only", line, "--", ...asked]).split("\0").filter(Boolean) : []);
+  const named = new Map<string, string>(), added: string[] = [], unmeasured: string[] = [];
+  for (const chain of chains) {
+    const event = chain.events.find(one => reaches(one.commit));
+    if (!event && chain.before === null) { added.push(chain.file); continue; }
+    const name = event ? event.name : chain.before;
+    const there = name && present.has(name) ? name : all(chain).find(other => present.has(other));
+    if (there) named.set(chain.file, there);
+    else unmeasured.push(`${chain.file} has none of its names (${all(chain).join(", ")}) at ${short(line)}`);
+  }
+  return { named, added, unmeasured };
 }
 
-/** Every name a red file had on the first-parent line after `good`: its name there and each rename since. */
-export function toolingNamesSince(git: Git, chain: ToolingChain, good: string): string[] {
-  const atGood = toolingNameOn(git, chain, good);
-  return [...new Set([...atGood ? [atGood] : [], ...chain.events.filter(one => one.from && !git.isAncestor(one.commit, good)).map(one => one.name)])].sort();
+/** Every other name a red file had on the line since the last green commit. */
+export function toolingNamesSince(chain: ToolingChain): string[] {
+  return [...new Set([...chain.before ? [chain.before] : [], ...chain.events.flatMap(one => one.name ? [one.name] : [])])].filter(name => name !== chain.file).sort();
 }
 
 /**
  * The probe the search measures with: a composition, its steps, cached per
  * step. `tooling`, the chains of the red run's failed tooling test files,
  * narrows the tooling step to those files as named on the probed line
- * (toolingNameOn); its failures are read back under the red run's names, and
+ * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
 function probe(fx: Effects, state: State, part: Part, tooling?: readonly ToolingChain[]): Measure {
@@ -711,9 +761,9 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
       if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
       commit = composed.commit;
     }
-    const named = tooling?.length && steps.includes("tooling")
-      ? new Map(tooling.flatMap(chain => { const there = toolingNameOn(fx.git, chain, commit); return there ? [[chain.file, there] as const] : []; }))
-      : undefined;
+    const on = tooling?.length && steps.includes("tooling") ? toolingNamesOn(fx.git, tooling, commit) : undefined;
+    if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
+    const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
     // The line's own names of the red files: a renamed file's failures read
     // back under the red run's name, so an aimed search still sees them.

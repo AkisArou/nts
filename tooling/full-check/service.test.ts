@@ -23,7 +23,7 @@ import {testScratch} from '../gate/test-scratch.ts';
 import {waitFor,spawnTest} from '../gate/test-wait.ts';
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun, recording, repository, stubBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, type CountEffects, type Effects} from "./service.ts";
 import {reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
@@ -984,9 +984,10 @@ test("every probe runs only the red run's failed tooling files, and narrowed ver
  * is listed) it runs those the commit has, and one fails when it says BROKEN.
  * A listed file the commit lacks is not run.
  */
-function toolingFilesGate(repo: Repository, base: FakeGate): FakeGate {
+function toolingFilesGate(repo: Repository, base: FakeGate, afterCore?: () => void): FakeGate {
   return { ...base, run(commit, steps, label, lastGreen, options) {
     const m = base.run(commit, steps, label, lastGreen, options);
+    if (label === "core" && afterCore) afterCore();
     if (!steps.includes("tooling")) return m;
     const present = repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", "tooling/"]).split("\n").filter(Boolean);
     const ran = (options?.tooling ?? present).filter(file => present.includes(file));
@@ -1007,9 +1008,10 @@ function toolingFilesGate(repo: Repository, base: FakeGate): FakeGate {
  * or moved again), searched with each commit owing the test files its own
  * change reaches under the names it had then.
  */
-async function movedRedFile(t: TestContext, history: "moved" | "moved and rewritten" | "moved twice") {
+async function movedRedFile(t: TestContext, history: "moved" | "moved and rewritten" | "moved twice" | "moved on main after the red run") {
   const repo = repository(t);
-  const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
+  let landing: (() => void) | undefined;
+  const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }), () => { const land = landing; landing = undefined; land?.(); });
   const reachOf: Record<string, string[]> = {};
   const fx = harness(repo, gate, { reachEach: (_base, _tip, commits) => commits.map(commit => reachOf[commit]
     ? { reached: ["tooling"], catalogue: ["build", "tests", "tooling"], tooling: reachOf[commit]! } : { reached: ["build"], catalogue: ["build", "tests", "tooling"] }) });
@@ -1027,6 +1029,12 @@ async function movedRedFile(t: TestContext, history: "moved" | "moved and rewrit
     const r2 = repo.commit({ [second]: null, [last]: body("BROKEN") }, "r2: moves b again");
     reachOf[r2] = [last];
     moves = [r1, r2];
+  } else if (history === "moved on main after the red run") {
+    p = repo.commit({ [first]: body("BROKEN") }, "p: breaks b");
+    reachOf[p] = [first];
+    moves = [];
+    // The move lands on main after the core run at p went red, before its search.
+    landing = () => { reachOf[repo.commit({ [first]: null, "tooling/w/b.test.ts": body("BROKEN") }, "w: moves b on main")] = ["tooling/w/b.test.ts"]; };
   } else {
     p = repo.commit({ [first]: body("BROKEN") }, "p: breaks b");
     reachOf[p] = [first];
@@ -1040,9 +1048,9 @@ async function movedRedFile(t: TestContext, history: "moved" | "moved and rewrit
       reachOf[e] = [second];
     }
   }
-  repo.commit({ "c6.txt": "6\n" }, "c6: harmless");
+  if (history !== "moved on main after the red run") repo.commit({ "c6.txt": "6\n" }, "c6: harmless");
   await cycle(fx);
-  const red = history === "moved twice" ? last : second;
+  const red = history === "moved twice" ? last : history === "moved on main after the red run" ? first : second;
   const state = readState(repo.layout.state);
   assert.deepEqual(state.culprits.map(c => c.commit), [p], `${history}: the commit that broke b, not ${moves.length > 1 ? "one" : "the one"} that moved it`);
   assert.deepEqual(state.culprits[0]!.failures, { tooling: [red] }, "the failure under the red run's name");
@@ -1051,13 +1059,33 @@ async function movedRedFile(t: TestContext, history: "moved" | "moved and rewrit
   assert.ok(probes.some(m => m.commit === p && JSON.stringify(m.tooling) === JSON.stringify([atP])), JSON.stringify(probes.map(m => [m.commit.slice(0, 7), m.tooling])));
   assert.ok(probes.every(m => !m.steps.includes("tooling") || m.tooling), "every tooling probe is narrowed");
   assert.ok(!fx.lines.some(line => line.includes("Selection missed a reach")), "p is kept by the name its owed file had, so no selection defect is reported");
-  const names = [first, ...history === "moved twice" ? [second] : []];
+  const names = history === "moved on main after the red run" ? ["tooling/w/b.test.ts"] : [first, ...history === "moved twice" ? [second] : []];
   assert.ok(fx.lines.includes(`tooling: the red files had other names since ${state.core.last_green!.commit.slice(0, 12)}: ${names.join(" ")}`), fx.lines.join("\n"));
+  if (history === "moved on main after the red run") {
+    const main = repo.git.run(["rev-parse", "refs/heads/main"]);
+    assert.ok(probes.some(m => m.commit === main && JSON.stringify(m.tooling) === JSON.stringify(["tooling/w/b.test.ts"])), "newest main runs b under the name main gave it");
+    assert.ok(!fx.lines.some(line => line.includes("fixed forward at")), "the move on main is no fix forward");
+  }
 }
 
 test("a red tooling file moved since it broke is followed to its older name: the commit that broke it is found, not the move", t => movedRedFile(t, "moved"));
 test("a red tooling file moved and then rewritten is followed through the commit that moved it", t => movedRedFile(t, "moved and rewritten"));
 test("a red tooling file moved twice, broken between the moves, is followed through both", t => movedRedFile(t, "moved twice"));
+test("a red tooling file moved on main after the red run is followed to newest main, which is not taken for a fix forward", t => movedRedFile(t, "moved on main after the red run"));
+
+test("a red tooling file that existed on a line but has none of its names there is unmeasured, never green", t => {
+  const repo = repository(t);
+  const good = repo.commit({ "tooling/b.test.ts": "b\n" }, "good");
+  const red = repo.commit({ "tooling/b.test.ts": "BROKEN\n" }, "red");
+  const chains = toolingChains(repo.git, good, red, red, ["tooling/b.test.ts"]);
+  // A line off the walk's line, where b is gone: the walk never saw that.
+  const elsewhere = repo.git.run(["commit-tree", "-p", red, "-m", "elsewhere", repo.git.run(["mktree"], "")]);
+  const on = toolingNamesOn(repo.git, chains, elsewhere);
+  assert.deepEqual([on.named.size, on.added, on.unmeasured.length], [0, [], 1]);
+  assert.match(on.unmeasured[0]!, /tooling\/b\.test\.ts has none of its names/);
+  const added = toolingChains(repo.git, good, repo.commit({ "tooling/n.test.ts": "BROKEN\n" }, "adds n"), repo.git.run(["rev-parse", "HEAD"]), ["tooling/n.test.ts"]);
+  assert.deepEqual(toolingNamesOn(repo.git, added, red).added, ["tooling/n.test.ts"], "a file the range added after the line is not red there");
+});
 
 test("a red tooling file a later commit added is not red before it, and is found at the commit that added it", async t => {
   const repo = repository(t);
