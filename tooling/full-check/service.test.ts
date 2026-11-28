@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import {spawn,spawnSync} from "node:child_process";
 import {chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
-import {test} from "node:test";
+import {test, type TestContext} from "node:test";
 import {randomUUID} from 'node:crypto';
 import {testScratch} from '../gate/test-scratch.ts';
 import {waitFor,spawnTest} from '../gate/test-wait.ts';
@@ -1002,33 +1002,62 @@ function toolingFilesGate(repo: Repository, base: FakeGate): FakeGate {
   } };
 }
 
-test("a red tooling file moved since it broke is followed to its older name: the commit that broke it is found, not the move", async t => {
+/**
+ * A red tooling test b, broken by p and then moved (and, in `after`, edited
+ * or moved again), searched with each commit owing the test files its own
+ * change reaches under the names it had then.
+ */
+async function movedRedFile(t: TestContext, history: "moved" | "moved and rewritten" | "moved twice") {
   const repo = repository(t);
   const gate = toolingFilesGate(repo, fakeGate(repo, { all: ["build", "tests", "tooling"] }));
   const reachOf: Record<string, string[]> = {};
   const fx = harness(repo, gate, { reachEach: (_base, _tip, commits) => commits.map(commit => reachOf[commit]
     ? { reached: ["tooling"], catalogue: ["build", "tests", "tooling"], tooling: reachOf[commit]! } : { reached: ["build"], catalogue: ["build", "tests", "tooling"] }) });
-  const body = (state: string) => `import test from "node:test";\n// the b tests\n${Array.from({ length: 12 }, (_, k) => `test("b ${k}", () => {});`).join("\n")}\n// ${state}\n`;
-  repo.commit({ "src.txt": "base\n", "tooling/x/b.test.ts": body("works"), "tooling/a.test.ts": "a\n" }, "good");
+  const body = (state: string, tests = 12) => `import test from "node:test";\n// the b tests\n${Array.from({ length: tests }, (_, k) => `test("b ${state} ${k}", () => {});`).join("\n")}\n// ${state}\n`;
+  const [first, second, last] = ["tooling/x/b.test.ts", "tooling/y/b.test.ts", "tooling/z/b.test.ts"];
+  repo.commit({ "src.txt": "base\n", [first]: body("works"), "tooling/a.test.ts": "a\n" }, "good");
   await cycle(fx);
   repo.commit({ "c1.txt": "1\n" }, "c1: harmless");
-  const p = repo.commit({ "tooling/x/b.test.ts": body("BROKEN") }, "p: breaks b");
-  reachOf[p] = ["tooling/x/b.test.ts"];
-  repo.commit({ "c3.txt": "3\n" }, "c3: harmless");
-  repo.commit({ "c4.txt": "4\n" }, "c4: harmless");
-  const r = repo.commit({ "tooling/x/b.test.ts": null, "tooling/y/b.test.ts": body("BROKEN") }, "r: moves b");
-  reachOf[r] = ["tooling/y/b.test.ts"];
+  let p: string, moves: string[];
+  if (history === "moved twice") {
+    const r1 = repo.commit({ [first]: null, [second]: body("works") }, "r1: moves b");
+    reachOf[r1] = [second];
+    p = repo.commit({ [second]: body("BROKEN") }, "p: breaks b");
+    reachOf[p] = [second];
+    const r2 = repo.commit({ [second]: null, [last]: body("BROKEN") }, "r2: moves b again");
+    reachOf[r2] = [last];
+    moves = [r1, r2];
+  } else {
+    p = repo.commit({ [first]: body("BROKEN") }, "p: breaks b");
+    reachOf[p] = [first];
+    repo.commit({ "c3.txt": "3\n" }, "c3: harmless");
+    const r = repo.commit({ [first]: null, [second]: body("BROKEN") }, "r: moves b");
+    reachOf[r] = [second];
+    moves = [r];
+    if (history === "moved and rewritten") {
+      // Most of b rewritten: no longer a rename across the whole range.
+      const e = repo.commit({ [second]: body("BROKEN, partly fixed", 30) }, "e: rewrites b");
+      reachOf[e] = [second];
+    }
+  }
   repo.commit({ "c6.txt": "6\n" }, "c6: harmless");
   await cycle(fx);
+  const red = history === "moved twice" ? last : second;
   const state = readState(repo.layout.state);
-  assert.deepEqual(state.culprits.map(c => c.commit), [p], "the commit that broke b, not the one that moved it");
-  assert.deepEqual(state.culprits[0]!.failures, { tooling: ["tooling/y/b.test.ts"] }, "the failure under the red run's name");
+  assert.deepEqual(state.culprits.map(c => c.commit), [p], `${history}: the commit that broke b, not ${moves.length > 1 ? "one" : "the one"} that moved it`);
+  assert.deepEqual(state.culprits[0]!.failures, { tooling: [red] }, "the failure under the red run's name");
   const probes = gate.measured.filter(m => m.label === "core-probe");
-  assert.ok(probes.some(m => m.commit === p && JSON.stringify(m.tooling) === JSON.stringify(["tooling/x/b.test.ts"])), JSON.stringify(probes.map(m => [m.commit.slice(0, 7), m.tooling])));
+  const atP = history === "moved twice" ? second : first;
+  assert.ok(probes.some(m => m.commit === p && JSON.stringify(m.tooling) === JSON.stringify([atP])), JSON.stringify(probes.map(m => [m.commit.slice(0, 7), m.tooling])));
   assert.ok(probes.every(m => !m.steps.includes("tooling") || m.tooling), "every tooling probe is narrowed");
-  assert.ok(!fx.lines.some(line => line.includes("Selection missed a reach")), "p is kept by its owed file's older name, so no selection defect is reported");
-  assert.ok(fx.lines.some(line => line === "tooling: 1 red file(s) had another name at " + state.core.last_green!.commit.slice(0, 12) + ": tooling/x/b.test.ts"), fx.lines.join("\n"));
-});
+  assert.ok(!fx.lines.some(line => line.includes("Selection missed a reach")), "p is kept by the name its owed file had, so no selection defect is reported");
+  const names = [first, ...history === "moved twice" ? [second] : []];
+  assert.ok(fx.lines.includes(`tooling: the red files had other names since ${state.core.last_green!.commit.slice(0, 12)}: ${names.join(" ")}`), fx.lines.join("\n"));
+}
+
+test("a red tooling file moved since it broke is followed to its older name: the commit that broke it is found, not the move", t => movedRedFile(t, "moved"));
+test("a red tooling file moved and then rewritten is followed through the commit that moved it", t => movedRedFile(t, "moved and rewritten"));
+test("a red tooling file moved twice, broken between the moves, is followed through both", t => movedRedFile(t, "moved twice"));
 
 test("a red tooling file a later commit added is not red before it, and is found at the commit that added it", async t => {
   const repo = repository(t);

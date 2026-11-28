@@ -75,9 +75,9 @@ export type SearchInput = {
    */
   targets?: Record<string, string[]>;
   /**
-   * The red tooling files' names at the last green commit where they were
-   * moved since: a commit's owed files, judged by those rules too, may name
-   * a red file by its older name.
+   * The other names the red tooling files had since the last green commit,
+   * each followed through its own renames: a commit's owed files may name a
+   * red file by the name it had then.
    */
   toolingNames?: string[];
 };
