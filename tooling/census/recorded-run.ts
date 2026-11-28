@@ -3,7 +3,7 @@ import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {acceptedChange} from '../conformance/outcome-transition.ts';
 import {acceptedLine,pendingLine} from '../records/pending.ts';
 import {
-  observationFromRow,parseTypeScriptRecord,pendingCases,serializeTypeScriptRecord,
+  compareTypeScriptObservation,observationFromRow,parseTypeScriptRecord,pendingCases,serializeTypeScriptRecord,
   TYPESCRIPT_OBSERVATIONS_VERSION,type TypeScriptObservation,type TypeScriptRecord,
 } from './typescript-record.ts';
 

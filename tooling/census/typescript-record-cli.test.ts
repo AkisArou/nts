@@ -302,13 +302,13 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   assert.ok(gate.stdout.includes(`pending: ${other} is not recorded in ${partial} yet`), gate.stdout);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(json, "utf8")).observations), [target], "a pending case is not measured at landing");
   // The full check's writer: the pending row and the improved one, every other line byte for byte.
-  const header = readFileSync(partial, "utf8").split("\n")[0];
+  const recordHeader = readFileSync(partial, "utf8").split("\n")[0];
   const better = new Map(observed); better.set(target, pass);
   const recordedPending = run("--record-pending", partial, better);
   assert.equal(recordedPending.status, 0, recordedPending.stdout + recordedPending.stderr);
   assert.match(recordedPending.stdout, /recorded 2 pending or improved row\(s\)/);
   const after = readFileSync(partial, "utf8");
-  assert.equal(after.split("\n")[0], header, "the header is kept");
+  assert.equal(after.split("\n")[0], recordHeader, "the header is kept");
   assert.deepEqual(parseTypeScriptRecord(after).cases, new Map([[target, pass], [other, observed.get(other)!]]));
   assert.equal(run("--record-pending", partial, better).status, 0);
   assert.equal(readFileSync(partial, "utf8"), after, "nothing pending or improved changes nothing");
