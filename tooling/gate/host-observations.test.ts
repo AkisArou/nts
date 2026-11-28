@@ -83,7 +83,7 @@ test('one complete owned view supplies every resource, including child observati
   assert.deepEqual(host.paging(),{inputPages:0,outputPages:0});
   assert.deepEqual(host.swap(),{totalBytes:0,freeBytes:0});
   assert.deepEqual(host.load(),[2,3,4]);
-  assert.deepEqual(host.disk('/a/path/that/does/not/exist'),{freeBytes:789,freeInodes:12});
+  assert.deepEqual(host.disk('/a/path/that/does/not/exist'),{freeBytes:789,freeInodes:12,mount:'/'});
   assert.equal(host.allocatedBytes('/owned/build'),456);
   assert.equal(host.allocatedBytes('/missing'),11);
   assert.deepEqual([host.processCharge(71),host.processCharge(-1),host.cgroupCharge('/owned'),host.cgroupCharge('/missing')],[56,34,78,34]);
@@ -96,7 +96,7 @@ test('one complete owned view supplies every resource, including child observati
   const run=spawnSync(process.execPath,['--input-type=module','-e',`import {hostObservations} from ${JSON.stringify(new URL('./host-observations.ts',import.meta.url).href)};const host=hostObservations();console.log(JSON.stringify([host.disk('/missing'),host.processCharge(71),host.now()]));`],
     {env:{[HOST_OBSERVATIONS]:env.NTS_HOST_OBSERVATIONS},encoding:'utf8'});
   assert.equal(run.status,0,run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout),[{freeBytes:789,freeInodes:12},56,250]);
+  assert.deepEqual(JSON.parse(run.stdout),[{freeBytes:789,freeInodes:12,mount:'/'},56,250]);
 });
 
 test('own CPU is supplied, advances with the capability, and refuses an omitted counter',t=>{

@@ -1,6 +1,6 @@
 // Resource observations are a capability of a run. Tests provide a complete
 // owned view, including observations made by dependencies and child processes.
-import {closeSync,existsSync,openSync,readFileSync,readSync,readdirSync,statSync,statfsSync,writeSync} from 'node:fs';
+import {closeSync,existsSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync,statfsSync,writeSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {durableRecord} from './durable-record.ts';
 import {monitorEventLoopDelay} from 'node:perf_hooks';
@@ -141,7 +141,10 @@ export function reportMemoryFailure(error:unknown,report:(line:string)=>void,sto
   stop(`memory: ${error instanceof Error?error.message:String(error)}`);
 }
 export type MachineMemory = {availableBytes:number;totalBytes:number};
-export type DiskSpace = {freeBytes:number;freeInodes:number};
+/** One filesystem's statfs reading, with the mount point it was read on.
+ * A fixture's one disk is the root's unless it names another `mount`. */
+export type DiskSpace = {freeBytes:number;freeInodes:number;mount:string};
+type FixtureDiskSpace = Omit<DiskSpace,'mount'>&{mount?:string};
 export type CgroupCpu = {usageUsec:number;userUsec:number;systemUsec:number};
 export type OwnCpu = {userUsec:number;systemUsec:number};
 /** One sample of a cgroup's CPU: its cpu.stat and cpu.pressure, and the
@@ -161,7 +164,7 @@ export type HostObservationFixture = {
   memberDeclarations?:{directory:string;scopeReceipts:string[]};
   memory:{file:string};
   paging:{file:string};
-  disk:DiskSpace;
+  disk:FixtureDiskSpace;
   allocated:{kind:'fixed';defaultBytes:number;paths?:Record<string,number>}|{kind:'live'};
   cpu:{kind:'fixed';default:CgroupCpu;cgroups?:Record<string,CgroupCpu>}|{kind:'live'};
   selfCpu:{kind:'fixed';value:OwnCpu}|{kind:'live'};
@@ -295,6 +298,19 @@ export function parseCgroupCpu(text:string):CgroupCpu {
   return {usageUsec:counter('usage_usec'),userUsec:counter('user_usec'),systemUsec:counter('system_usec')};
 }
 function liveCgroupCpu(path:string,cgroups:CgroupObservations):CgroupCpu { cgroups.inode(path);return parseCgroupCpu(cgroups.text(path,'cpu.stat')); }
+
+/** The mount point holding `path` (a real path): the longest mount point in
+ * this process's mountinfo that contains it. Octal escapes are decoded. */
+export function mountOf(path:string,mountinfo:string):string{
+  let best='/';
+  for(const line of mountinfo.split('\n')){
+    const field=line.split(' ')[4];if(!field)continue;
+    const mount=field.replace(/\\([0-7]{3})/g,(_,octal:string)=>String.fromCharCode(parseInt(octal,8)));
+    if((path===mount||path.startsWith(mount==='/'?'/':mount+'/'))&&mount.length>best.length)best=mount;
+  }
+  return best;
+}
+function liveMount(path:string):string{return mountOf(path,readFileSync('/proc/self/mountinfo','utf8'));}
 
 function liveAllocatedBytes(path:string,env:NodeJS.ProcessEnv):number {
   if(!existsSync(path))return 0;
@@ -532,7 +548,9 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
         catch(error){throw new HostObservationError('host observation processUsers failed: '+String(error));}
       },
       unitUsers:()=>read().unitUsers,
-      disk:()=>{const value=read().disk;return {freeBytes:number(value?.freeBytes,'disk.freeBytes'),freeInodes:number(value?.freeInodes,'disk.freeInodes')};},
+      disk:()=>{const value=read().disk;
+        if(value?.mount!==undefined&&(typeof value.mount!=='string'||!value.mount.startsWith('/')))throw new HostObservationError('host observation disk.mount is invalid');
+        return {freeBytes:number(value?.freeBytes,'disk.freeBytes'),freeInodes:number(value?.freeInodes,'disk.freeInodes'),mount:value.mount??'/'};},
       allocatedBytes:path=>{const value=read().allocated;return value.kind==='live'?liveAllocatedBytes(path,env):number(value.paths?.[path]??value.defaultBytes,'allocated.paths.'+path);},
       processCharge:pid=>charge('processes',String(pid)),
       acquireCgroup,
@@ -576,7 +594,8 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
     unitUsers:()=>({kind:'live'}),
     swap:()=>swap('/proc/meminfo'),
     load:()=>loadavg() as [number,number,number],
-    disk:path=>{let existing=resolve(path);while(!existsSync(existing))existing=dirname(existing);const value=statfsSync(existing);return {freeBytes:value.bavail*value.bsize,freeInodes:value.ffree};},
+    disk:path=>{let existing=resolve(path);while(!existsSync(existing))existing=dirname(existing);const value=statfsSync(existing);
+      return {freeBytes:value.bavail*value.bsize,freeInodes:value.ffree,mount:liveMount(realpathSync(existing))};},
     allocatedBytes:path=>liveAllocatedBytes(path,env),
     processCharge:liveProcessCharge,
     acquireCgroup:path=>({path,inode:cgroups.inode(path)}),

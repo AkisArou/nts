@@ -160,17 +160,17 @@ const admission=new TemporaryAdmission({path:${JSON.stringify(join(run,"capture"
 const {lease}=await admission.acquire({what:"fixture capture"});lease.release();`],{freeDiskBytes:freeGiB*GiB,ownedClock:true});
 }
 
-test("a run whose temporary waits for disk is held at its stall bound, and its reason names the wait and what holds the disk",async t=>{
-  const m=diskWaiter(t,"disk-wait",40.5);
+test("a run whose temporary waits for disk is held at its stall bound, and its reason names the wait",async t=>{
+  const m=diskWaiter(t,"disk-wait",39.5);
   m.start();
   // The admission records its wait before it reports it (admission.ts).
-  await waitFor("the waiter to report its disk wait",()=>/disk: fixture capture waits for 1\.0 GiB of disk above the 40\.0 GiB floor: 40\.5 GiB free/.test(m.output()),{stopped:m.stopped});
+  await waitFor("the waiter to report its disk wait",()=>/disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor/.test(m.output()),{stopped:m.stopped});
   assert.equal(m.progress()?.wall_s??0,0,"no tick lands before the wait is reported");
   // Only now does the run's clock move: each tick is time it waits for disk.
   for(let ticks=0;!m.progress()?.held;ticks++){assert.ok(ticks<6,`held within six ticks: ${JSON.stringify(m.progress())}`);await tick(m);}
   assert.equal(await m.status(),124,m.output());
   const held=readFileSync(join(m.run,MEASUREMENT_HOLD),"utf8").trim();
-  assert.match(held,/^full check run made no progress outside waits for its stall bound of 8 s: in \d+ s it ran [\d.]+ cpu-s, lost \d+ s to higher-ranked CPU work and stalled \d+ s; \d+ s of its stall waiting for disk: fixture capture waits for 1\.0 GiB of disk above the 40\.0 GiB floor: 40\.5 GiB free, 0\.0 GiB promised to builds, 0\.0 GiB to temporaries$/,"a disk wait is named, never excused");
+  assert.match(held,/^full check run made no progress outside waits for its stall bound of 8 s: in \d+ s it ran [\d.]+ cpu-s, lost \d+ s to higher-ranked CPU work and stalled \d+ s; \d+ s of its stall waiting for disk: fixture capture waits for disk: 39\.5 GiB free, below the 40\.0 GiB floor$/,"a disk wait is named, never excused");
   const progress=m.progress()!;
   assert.equal(progress.held,held);
   assert.ok((progress.disk_stalled_s??0)>0,JSON.stringify(progress));

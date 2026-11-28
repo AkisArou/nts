@@ -95,12 +95,10 @@ async function worker(requestPath:string,env:NodeJS.ProcessEnv):Promise<number>{
 
 /** The experiment's real build owner, also callable with an owned fixture root. */
 export function buildToolingLoadCompiler(root:string,env:NodeJS.ProcessEnv,log:string):void{
-  const release=new DiskCapacity({env}).beginBuild({root,target:join(root,'target'),outputs:['nts-dev']});
-  try{
-    const fd=openSync(log,'wx');
-    try{const build=spawnSync(process.execPath,[CARGO_OWNER,'build','--profile','nts-dev','-p','nts-cli'],{cwd:root,env,stdio:['ignore',fd,fd]});if(build.error||build.signal||build.status!==0)fail('fresh compiler build failed; see build.log');}
-    finally{closeSync(fd);}
-  }finally{release();}
+  new DiskCapacity({env}).admitSync(join(root,'target'),'the tooling-load compiler build');
+  const fd=openSync(log,'wx');
+  try{const build=spawnSync(process.execPath,[CARGO_OWNER,'build','--profile','nts-dev','-p','nts-cli'],{cwd:root,env,stdio:['ignore',fd,fd]});if(build.error||build.signal||build.status!==0)fail('fresh compiler build failed; see build.log');}
+  finally{closeSync(fd);}
 }
 
 async function round(directory:string):Promise<number>{
@@ -110,6 +108,8 @@ async function round(directory:string):Promise<number>{
   const pin=git(['rev-parse','--verify','HEAD^{commit}'],process.env);
   if(git(['status','--porcelain'],process.env))fail('commit source changes before the experiment');
   const planned=gateEnvironment(process.env,{run:join(directory,'environment'),oracleRoot:ROOT,owned:{NTS_MEMORY_PRIORITY:'agent'}});
+  // Disk first: a wait for disk never holds the experiment's memory reservation.
+  await new DiskCapacity({env:planned.env}).admit(join(ROOT,'target'),'the tooling-load experiment');
   const job=await reserveJob({key:'tooling-load',what:'tooling suite under synthetic CPU load'},{env:planned.env});
   let good=false,acquired=false,childClosed:Promise<{status:number|null;signal:NodeJS.Signals|null}>|undefined;
   let status=2,primary:unknown,outcome:Record<string,unknown>|undefined;

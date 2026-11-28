@@ -5255,6 +5255,25 @@ phase can proceed after any growth is admitted and the runner verifies the
 kernel bounds. The smaller grant returns obsolete bytes through the existing
 locked ledger shrink. The step keeps its disk lease and overall execution
 budget. A kernel kill at a phase's runaway bound is memory pressure.
+## Disk admission is statfs against a floor (11-28)
+
+For #1137 (tooling sprint card D), the coordinator approved replacing the disk
+capacity equation (statfs free less a 40 GiB floor, every attached unlanded
+tree's measured cold-build promise and every temporary claim) with statfs free
+against a per-filesystem floor alone. The equation held 28 runs for 231 min in
+5.4 days while statfs showed room, and a culprit probe at 0cd07c4baf18 waited
+with 59.9 GiB free under 35.5 GiB of phantom promises: its older presence
+reader took version-2 records for attached cold builds. The floors and
+watermarks are per filesystem (root: floor 40 GiB, reclaim below 52 GiB up to
+64 GiB; the low watermark is one real cold target, 12.8 GB, above the floor).
+Builds and temporaries wait below the floor instead of refusing, and the
+landing service starts no run there. Presence keeps only who holds a tree, in
+the version-1 shape every reader since 11-20 parses; probes from before 11-20
+read the pool path #1139 moves. ENOSPC counts only an error's structure or a
+process's own error output, and is retried once after readmission, then held
+by name; a test that prints the strerror text cannot loop. The run.mjs step
+disk sizing and its log classification follow card C's run.mjs change.
+
 ### 2026-11-28 — Leaf decrements do not poll collection (#1049 review)
 
 The earlier #1049 consuming-string audit missed a collector poll in

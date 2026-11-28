@@ -1,13 +1,8 @@
-import {DiskBuildAdmissionError} from '../gate/step-result.ts';
 import {TreePin} from './tree-pin.ts';
-import {randomUUID} from 'node:crypto';
-import {processIdentity} from './lock.ts';
-import {GitReceipt} from '../gate/disk-preparation.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The worktree pool, elastic (docs/workflow.md, "The machine"). A task takes a
 // free tree, warm with the cargo target the task before it built; when every
-// tree is held, the pool grows by one, as long as the disk can hold another
-// tree's target. The full check's hourly upkeep removes free trees idle for
+// tree is held, the pool grows by one, while the disk is above its floor. The full check's hourly upkeep removes free trees idle for
 // days and keeps a few warm, so the pool is as large as the work, not a number
 // chosen in advance.
 //
@@ -24,16 +19,16 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //
 // A refusal that changed nothing and can succeed when asked again exits 75
 // (EX_TEMPFAIL, `PoolRetry`), naming why; a scheduler waits and asks again:
-//   - `take`, `attach` and `init`: the machine cannot host another tree
-//     (`PoolFull`): wait for a tree to be given back, or for disk;
+//   - `take`, `attach` and `init`: the disk is below its floor even after
+//     reclamation (`PoolFull`): wait for a tree to be given back, or for disk;
 //   - `take` and `attach`: a gate run or disk reclamation holds the tree's
 //     resource lock (`TreeInUse`);
 //   - `give`: a live process's use of the tree could not be
 //     observed completely (`PoolOwnershipUnavailable`, tree-users.ts), so
 //     nothing certifies the tree idle.
-// `detach` records a durable pending request while owners still use the tree;
-// upkeep completes it once those owners drain. Pending releases only its unused
-// pool promise and grants no reclamation. Both accepted states exit 0.
+// `detach` records that the task's worker has gone, and exits 0. It changes no
+// disk admission: reclamation may then offer the tree's Cargo output, and
+// proves the tree unused before it removes anything.
 // Every other error exits 1, a defect or an unreadable pool or Git path among
 // them. `give` refuses, exit 1, a tree any live process uses -- the asking
 // agent's own shell or session with its working directory there included:
@@ -57,16 +52,15 @@ import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { TEMP_DISK_FLOOR_BYTES } from "../gate/run-temporary.ts";
 import { deleteBranch, revParse, sharedCheckout, worktrees, type BranchOutcome, type Git } from "./git.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { issueBranch } from "../tasks/branch.ts";
 import { describeUsers, treeUsers, TreeOwnershipUnavailable, type TreeProcessOptions, type TreeUser } from "./tree-users.ts";
-import {DiskCapacity,coldBuildForecast,type BuildLease,type BuildForecast} from '../gate/disk-capacity.ts';
+import {DiskCapacity,type DiskReading} from '../gate/disk-capacity.ts';
 import {completedBuild} from '../gate/build-completion.ts';
 import type {HostObservations} from '../gate/host-observations.ts';
 import {describeReclamation,diskTrash,type TrashEntry,type ReclaimReport} from '../gate/disk-reclamation.ts';
-import {workerPresence,writeWorkerPresence,assertWorkerPresenceWritable,removeWorkerPresence,type WorkerPresence,type DetachRequest} from './pool-presence.ts';
+import {workerPresence,writeWorkerPresence,assertWorkerPresenceWritable,removeWorkerPresence,migrateWorkerPresence,migrationPending,type WorkerPresence} from './pool-presence.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 
 const GB = 2 ** 30, HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -76,10 +70,6 @@ export const LANDED_REFS = "refs/nts/landed/";
 export const IDLE_LIMIT_MS = 3 * DAY;
 /** The free trees the upkeep always keeps, warm for the next tasks. */
 export const WARM_MINIMUM = 2;
-/** The measured declared build outputs, rounded once, never a target-folder guess. */
-export const COLD_TARGET_BYTES = coldBuildForecast().bytes;
-/** What must stay free beside a new tree's target: the gate's floor for its temporaries. */
-export const DISK_MARGIN_BYTES = TEMP_DISK_FLOOR_BYTES;
 
 /** "landed": held by a task that landed while its tree was in use or had work left in it, and reset once neither holds. */
 export type TreeState = "free" | "held" | "landed" | "dirty" | "missing";
@@ -99,13 +89,10 @@ export type StatusTree = PoolTree & {
 };
 /** A tree with its cargo target measured; null when it has none yet. */
 export type MeasuredTree<T extends PoolTree = PoolTree> = T & { targetBytes: number | null };
-/**
- * Whether the disk can host another measured cold build above the hard floor
- * and the unconsumed promises of active leases. Display-only target sizes do
- * not enter admission; free checkouts promise nothing.
- */
+/** Whether the pool's filesystem is at or above its floor, by statfs: the one
+ * condition for another tree, as for every other job's disk. */
 export type Room = {
-  ok: boolean; freeBytes: number; treeBytes: number; unbuilt: number; reservedBytes: number; floorBytes: number;
+  ok: boolean; freeBytes: number; floorBytes: number; mount: string;
   /** Why not, when not: the line a scheduler shows while it waits. */
   why: string | null;
 };
@@ -115,7 +102,6 @@ export type PoolOptions = {
   remote?: string | null;
   /** A fixture owns the complete disk and allocated-byte observations. */
   host?:HostObservations;
-  forecast?:BuildForecast;
   /** A fixture's owned process observation (tree-users.ts), read by the
    * production users rule; the pool supplies its registered run trees. */
   processes?:Omit<TreeProcessOptions,'runTrees'>;
@@ -135,7 +121,8 @@ export type Pruned = {
   released: { tree: PoolTree; branch: string; outcome: BranchOutcome[] }[]; waiting: { tree: PoolTree; why: string }[];
   removed: { tree: PoolTree; targetBytes: number | null }[]; kept: { tree: PoolTree; why: string }[]; free: number;
   reclamation:ReclaimReport|null;
-  detached:PoolTree[]; detachWaiting:{tree:PoolTree;why:string}[];
+  /** Presence records rewritten in the version-1 shape (pool-presence.ts). */
+  migrated:PoolTree[]; detachWaiting:{tree:PoolTree;why:string}[];
 };
 
 /** A refusal that changed nothing and can succeed when asked again later: exit 75 (EX_TEMPFAIL). */
@@ -195,7 +182,7 @@ export class Pool {
   readonly capacity:DiskCapacity;private readonly users:(tree:string,ownPin?:TreePin)=>TreeUser[];private readonly target: (tree: string) => number | null;
   constructor(dir: string, git: Git, inputs: Inputs = () => {}, options: PoolOptions = {}) {
     this.dir = resolve(dir); this.git = git; this.inputs = inputs; this.remote = options.remote === undefined ? "origin" : options.remote;
-    this.capacity=new DiskCapacity({env:git.env,host:options.host,forecast:options.forecast,pool:{dir:this.dir,git},reclamation:options.reclamation});
+    this.capacity=new DiskCapacity({env:git.env,host:options.host,pool:{dir:this.dir,git},reclamation:options.reclamation});
     this.target = options.targetBytes ?? duTarget;
     const users:(tree:string,ownPin?:TreePin)=>TreeUser[]=options.users??((tree,ownPin)=>treeUsers(tree,{...options.processes,self:undefined,ownPin,runTrees:registeredRunTrees(this.dir,worktrees(this.git))}));
     this.users=(tree,ownPin)=>{
@@ -255,38 +242,13 @@ export class Pool {
   /** Each tree, with its target measured. */
   measured<T extends PoolTree>(trees: readonly T[]): MeasuredTree<T>[] { return trees.map(t => ({ ...t, targetBytes: this.target(t.path) })); }
 
-  /** Whether the disk can host one more tree (`Room`). */
-  room(trees: readonly MeasuredTree[] = this.measured(this.trees())): Room {
-    const snapshot=this.capacity.poolSnapshot(this.dir,this.leases(trees));
-    return this.roomFor(snapshot.freeBytes,snapshot.reservedBytes,snapshot.leases.filter(lease=>lease.remainingBytes>0).length,this.capacity.forecast.bytes);
-  }
-  private leases(trees:readonly PoolTree[]):BuildLease[]{return trees.filter(tree=>tree.state==='held'&&workerPresence(tree.path,tree.branch!).state==='attached').map(tree=>({root:tree.path,target:join(tree.path,'target')}));}
-  /** Admission for a fresh hold or a newly restored cold/partial promise.
-   * Existing counted leases are handled idempotently by setPresence. */
-  private admitLease(path:string,resuming=false,previous?:ReclaimReport|null):void{
-    const pending={root:path,target:join(path,'target')};
-    this.capacity.protectPoolLease(pending);
-    const measure=()=>{
-      // Decide from one complete hypothetical snapshot. Another builder may
-      // consume its promise while snapshots are read; a difference of whole
-      // totals would mistake that progress for capacity belonging to this take.
-      const snapshot=this.capacity.poolSnapshot(this.dir,[...this.leases(this.trees()),pending]);
-      const bytes=snapshot.leases.find(lease=>lease.root===path)!.remainingBytes;
-      return this.roomFor(snapshot.freeBytes,snapshot.reservedBytes-bytes,
-        snapshot.leases.filter(lease=>lease.root!==path&&lease.remainingBytes>0).length,bytes);
-    };
-    if(resuming&&measure().treeBytes===0)return;
-    const room=measure();
-    if(!room.ok)throw new PoolFull({...room,why:room.why+describeReclamation(previous)});
-    try{this.capacity.admitPoolLease(pending);}catch(error){if(error instanceof DiskBuildAdmissionError){const seen=measure();throw new PoolFull({...seen,ok:false,why:error.message});}throw error;}
-  }
-  private roomFor(freeBytes:number,reservedBytes:number,unbuilt:number,treeBytes:number):Room {
-    const floorBytes = treeBytes + DISK_MARGIN_BYTES;
-    const ok = freeBytes - reservedBytes >= floorBytes;
-    const why = ok ? null : `${gb(freeBytes)} free${unbuilt ? `, ${gb(reservedBytes)} of it promised to ${unbuilt} active cold lease${unbuilt === 1 ? "" : "s"}` : ""}; `
-      + `another tree needs ${gb(treeBytes)} for its target and ${gb(DISK_MARGIN_BYTES)} must stay free beside it (the gate's floor), ${gb(floorBytes)} in all. `
-      + `Wait for a tree to be given back, or free disk.`;
-    return { ok, freeBytes, treeBytes, unbuilt, reservedBytes, floorBytes, why };
+  /** Whether the disk can host one more tree (`Room`): statfs only. */
+  room(): Room { return roomOf(this.capacity.reading(this.dir)); }
+  /** A take's disk admission: below the floor, reclamation runs once to the
+   * high watermark; still below it, `PoolFull` refuses before anything changed. */
+  private admit(previous?:ReclaimReport|null):void{
+    const {reading,reclamation}=previous===undefined?this.capacity.paced(this.dir).read():{reading:this.capacity.reading(this.dir),reclamation:previous};
+    if(!reading.admitted){const room=roomOf(reading);throw new PoolFull({...room,why:room.why+describeReclamation(reclamation)});}
   }
 
   private locked<T>(body: () => T): T {
@@ -312,8 +274,7 @@ export class Pool {
   private grow(name: string,ownPin?:TreePin): void {
     const path=join(this.dir,name);
     if(!ownPin)return this.pinned(path,true,pin=>this.grow(name,pin));
-    const snapshot=this.capacity.poolSnapshot(this.dir,this.leases(this.trees()));
-    const room=this.roomFor(snapshot.freeBytes,snapshot.reservedBytes,snapshot.leases.filter(lease=>lease.remainingBytes>0).length,0);
+    const room=this.room();
     if (!room.ok) throw new PoolFull(room);
     checked(this.git, ["worktree", "add", "-q", "--detach", path, "refs/heads/main"], this.git.root);
     this.inputs(path);
@@ -327,7 +288,7 @@ export class Pool {
   /** Prewarm: create the trees 1..n that are missing, as the disk allows. Never a cap: `take` grows past it. */
   init(n: number): PoolTree[] {
     if (!Number.isSafeInteger(n) || n < 1) throw new Error(`a pool of ${n} trees`);
-    this.capacity.reclaim(this.dir);
+    if(!this.room().ok)this.capacity.reclaim(this.dir);
     return this.locked(() => {
       for (let i = 1; i <= n; i++) if (!existsSync(join(this.dir, String(i)))) this.grow(String(i));
       return this.trees();
@@ -353,7 +314,7 @@ export class Pool {
             // the pin publishes. Select again from the result it left behind.
             const current=this.trees().find(tree=>tree.name===mine.name&&tree.branch===branch);
             if(!current)return null;
-            this.setPresence(current,'attached',pin);this.inputs(current.path);
+            this.setPresence(current,'attached',pin,previous);this.inputs(current.path);
             return this.trees().find(tree=>tree.name===current.name)!;
           });
           if(result)return result;continue;
@@ -367,11 +328,11 @@ export class Pool {
             const current=this.trees().find(tree=>tree.name===name);
             if(current&&current.state!=='free'&&current.state!=='missing')return null;
             const registered=worktrees(this.git).some(tree=>resolve(tree.path)===path);
-            this.admitLease(path,false,previous);
+            this.admit(previous);
             if(!registered)this.grow(name,pin);
             const exists=run(this.git,['rev-parse','--verify','--quiet',`refs/heads/${branch}`],this.git.root).status===0;
             checked(this.git,exists?['switch','-q',branch]:['switch','-q','-c',branch,'refs/heads/main'],path);
-            this.publishPresence(this.trees().find(tree=>tree.name===name)!,'fresh');
+            this.publishPresence(this.trees().find(tree=>tree.name===name)!);
             this.inputs(path);return this.trees().find(tree=>tree.name===name)!;
           });
           if(result)return result;
@@ -380,13 +341,12 @@ export class Pool {
     });
   }
 
+  /** Reclaim, before the operation owner is taken, when the disk is below its
+   * floor; the task's own tree is protected. */
   private prepareAdmission(branch:string):ReclaimReport|null{
-    const existing=(()=>{
-      const tree=this.trees().find(tree=>tree.branch===branch);
-      return tree?{pending:{root:tree.path,target:join(tree.path,'target')},counted:this.leases([tree]).length>0}:null;
-    })();
-    if(existing?.counted)return null;
-    return this.capacity.reclaim(this.dir,0,undefined,existing?[existing.pending]:[]);
+    const tree=this.trees().find(tree=>tree.branch===branch);
+    if(this.capacity.reading(this.dir).admitted)return null;
+    return this.capacity.reclaim(this.dir,undefined,tree?[{root:tree.path,target:join(tree.path,'target')}]:[]);
   }
   /** Trash retains disk bytes until reclamation drains it. Status never deletes. */
   trash():TrashEntry[]{return diskTrash(this.dir,this.capacity.host.wallNow());}
@@ -410,110 +370,45 @@ export class Pool {
     assertWorkerPresenceWritable(tree.path);
     return tree.branch;
   }
-  private setPresence(tree:PoolTree,state:'attached'|'detached',ownPin?:TreePin):void{
+  /** Publish presence under the pool operation owner and the tree pin. An
+   * attach of a detached tree is admitted like a take, since its output may
+   * have been reclaimed; a detach is recorded at once. */
+  private setPresence(tree:PoolTree,state:'attached'|'detached',ownPin?:TreePin,previous?:ReclaimReport|null):void{
     if(!ownPin)return this.pinned(tree.path,false,pin=>{
       const current=this.trees().find(row=>row.path===tree.path&&row.branch===tree.branch);
       if(!current)throw new TreeInUse(tree.path);
-      return this.setPresence(current,state,pin);
+      return this.setPresence(current,state,pin,previous);
     });
-    this.presenceBranch(tree);
-    if(state==='detached'){this.requestDetach(tree,ownPin);return;}
-    // Use the lease owner's predicate, including its fail-closed default.
-    // No new promise or publication is needed, even while a builder owns the
-    // tree resource.
-    if(this.leases([tree]).length>0)return;
-    // Pending grants no reclamation. The pin and pool operation owner protect
-    // publication against upkeep, so a builder need not finish before resume.
-    if(tree.presence?.state==='detach-pending'){this.publishPresence(tree,'existing');return;}
-    // Completed detaches and landed holds still wait for the resource.
-    const lock=this.treeLock(tree.path);
-    try{this.publishPresence(tree,'existing');}finally{lock.close();}
-  }
-  /** Publish presence under the pool operation owner and tree pin. A
-   * fresh Git hold publishes its initial presence with no resume admission. */
-  private publishPresence(tree:PoolTree,transition:'existing'|'fresh'):void{
     const branch=this.presenceBranch(tree);
-    if(transition!=='fresh')this.admitLease(tree.path,true);
+    if(tree.presence?.diagnostic&&state==='detached')throw Error(tree.presence.diagnostic);
+    if(state==='attached'&&tree.presence?.state==='attached'&&!tree.presence.diagnostic&&tree.state!=='landed')return;
+    const publish=()=>this.capacity.transactions.run('pool-presence',tree.path,()=>{
+      writeWorkerPresence(tree.path,branch,state,this.capacity.host.wallNow());
+      this.capacity.state.advance();
+    });
+    if(state==='detached'){publish();return;}
+    // A detached or landed hold resumes only once no gate run or reclamation
+    // holds its resource: either may be using or removing its output.
+    const lock=this.treeLock(tree.path);
+    try{this.admit(previous);publish();}finally{lock.close();}
+    if(tree.state==='landed')this.forget(branch);
+  }
+  /** A fresh Git hold publishes its initial presence. */
+  private publishPresence(tree:PoolTree):void{
+    const branch=this.presenceBranch(tree);
     this.capacity.transactions.run('pool-presence',tree.path,()=>{
       writeWorkerPresence(tree.path,branch,'attached',this.capacity.host.wallNow());
       this.capacity.state.advance();
     });
-    // Both resume verbs publish the admitted lease before releasing the
-    // operation owner: a landed mark would keep the attached promise uncounted.
-    if(tree.state==='landed')this.forget(branch);
-  }
-  /** A successful detach records its intent before asking whether the old worker
-   * has drained. Its identity is provenance, never an expiry condition. */
-  private requestDetach(tree:PoolTree,pin:TreePin):void{
-    const receipt=new GitReceipt(tree.path,[],'lease');
-    if(this.trees().find(row=>row.path===tree.path)?.branch!==tree.branch)throw Error('branch changed without presence publication: '+tree.path);
-    const presence=workerPresence(tree.path,tree.branch!);
-    if(presence.diagnostic)throw Error(presence.diagnostic);
-    if(presence.state==='detached')return;
-    let request=presence.detachRequest;
-    if(!request){
-      const identity=processIdentity(process.pid);
-      if(!identity)throw Error('detach requester has no process birth identity');
-      request={id:randomUUID(),at:this.capacity.host.wallNow(),pid:process.pid,identity};
-      this.capacity.transactions.run('pool-detach-request',tree.path,()=>{
-        if(!receipt.valid())throw Error('tree or worker presence changed before detach request: '+tree.path);
-        writeWorkerPresence(tree.path,tree.branch!,'detach-pending',request!.at,{request:request!,reason:'awaiting complete ownership observation'});
-        this.capacity.state.advance();
-      });
-    }
-    try{this.finishDetach(tree,request,pin);}catch(error){
-      // Completion is deferred once the request is durable. A failure to
-      // observe or update that result cannot turn acceptance into a refusal.
-      const saved=workerPresence(tree.path,tree.branch!);
-      if(saved.diagnostic||saved.state!=='detach-pending'||saved.detachRequest?.id!==request.id)throw error;
-      console.warn('pool: detach pending for '+tree.branch+'; completion deferred: '+(error instanceof Error?error.message:String(error)));
-    }
-  }
-  /** The operation owner serializes resume and upkeep. Receipts also refuse
-   * legacy/manual branch or presence changes during the ownership observation. */
-  private finishDetach(tree:PoolTree,request:DetachRequest,pin:TreePin):string|undefined{
-    const receipt=new GitReceipt(tree.path,[],'lease');
-    const current=this.trees().find(row=>row.path===tree.path),presence=current?.presence;
-    if(!current||current.branch!==tree.branch)return 'branch changed without presence publication: '+tree.path;
-    if(presence?.diagnostic)return presence.diagnostic;
-    if(presence?.state!=='detach-pending'||presence.detachRequest?.id!==request.id)return 'detach request was replaced or cancelled: '+tree.path;
-    const lock=GateResource.tryAcquire(tree.path+'.lock');
-    let why:string|undefined;
-    try{
-      if(!lock)why='tree resource lock is held: '+tree.path;
-      else{
-        try{
-          const users=this.users(tree.path,pin);
-          if(users.length)why=using(users);
-          else this.capacity.assertWorkerAbsent(tree.path,pin);
-        }catch(error){why=error instanceof Error?error.message:String(error);}
-      }
-      return this.capacity.transactions.run('pool-detach-complete',tree.path,()=>{
-        if(!receipt.valid())return 'tree or worker presence changed during detach observation: '+tree.path;
-        const latest=workerPresence(tree.path,tree.branch!);
-        if(latest.diagnostic)return latest.diagnostic;
-        if(latest.state!=='detach-pending'||latest.detachRequest?.id!==request.id)return 'detach request was replaced or cancelled: '+tree.path;
-        if(why){
-          if(latest.pendingReason!==why){
-            writeWorkerPresence(tree.path,tree.branch!,'detach-pending',request.at,{request,reason:why});
-            this.capacity.state.advance();
-          }
-        }else{
-          writeWorkerPresence(tree.path,tree.branch!,'detached',this.capacity.host.wallNow());
-          this.capacity.state.advance();
-        }
-        return why;
-      });
-    }finally{lock?.close();}
   }
   attach(branch:string):PoolTree{return this.presence(branch,'attached');}
   detach(branch:string):PoolTree{return this.presence(branch,'detached');}
   private presence(branch:string,state:'attached'|'detached'):PoolTree{
-    if(state==='attached')this.prepareAdmission(branch);
+    const previous=state==='attached'?this.prepareAdmission(branch):undefined;
     return this.locked(()=>{
       const tree=this.trees().find(tree=>tree.branch===branch);
       if(!tree)throw Error('no pool tree holds branch '+branch);
-      this.setPresence(tree,state);
+      this.setPresence(tree,state,undefined,previous);
       const current=this.trees().find(row=>row.name===tree.name);
       if(state==='detached'&&(!current||current.branch!==branch||current.presence?.diagnostic))
         throw Error(current?.presence?.diagnostic??'branch changed without presence publication: '+tree.path);
@@ -627,7 +522,7 @@ export class Pool {
    */
   prune({ idleMs = IDLE_LIMIT_MS, keep = WARM_MINIMUM, now = Date.now() }: { idleMs?: number; keep?: number; now?: number } = {}): Pruned {
     if(keep<WARM_MINIMUM)throw Error('pool upkeep must keep at least two warm targets');
-    const out: Pruned = { released: [], waiting: [], removed: [], kept: [], free: 0,reclamation:null,detached:[],detachWaiting:[] };
+    const out: Pruned = { released: [], waiting: [], removed: [], kept: [], free: 0,reclamation:null,migrated:[],detachWaiting:[] };
     if (!existsSync(this.dir)) return out;
     for (const name of this.locked(() => this.trees().filter(t => t.state === "landed").map(t => t.name))) {
       this.locked(() => {
@@ -638,18 +533,16 @@ export class Pool {
         else if (settled) out.released.push({ tree: this.trees().find(t => t.name === name)!, branch: tree.branch!, outcome: settled.outcome });
       });
     }
-    // A resumed worker cancels its old request. Re-read it under the operation
-    // owner rather than carrying a pending decision across the upkeep scan.
-    for(const name of this.trees().filter(tree=>tree.presence?.state==='detach-pending'||tree.presence?.diagnostic).map(tree=>tree.name)){
+    // Version-2 presence records (a detach once pending on its worker's drain)
+    // are rewritten in the version-1 shape every reader parses, so a probe at
+    // an older commit reads who holds each tree correctly.
+    for(const name of this.trees().filter(tree=>tree.presence?.diagnostic||tree.branch&&migrationPending(tree.path,tree.branch)).map(tree=>tree.name)){
       this.locked(()=>{
         const tree=this.trees().find(row=>row.name===name);
         if(!tree?.branch)return;
         if(tree.presence?.diagnostic){out.detachWaiting.push({tree,why:tree.presence.diagnostic});return;}
-        const request=tree.presence?.detachRequest;
-        if(tree.presence?.state!=='detach-pending'||!request)return;
-        const why=this.pinned(tree.path,false,pin=>this.finishDetach(tree,request,pin));
-        if(why)out.detachWaiting.push({tree,why});
-        else out.detached.push(this.trees().find(row=>row.name===name)!);
+        const migrated=this.pinned(tree.path,false,()=>this.capacity.transactions.run('pool-presence-migrate',tree.path,()=>migrateWorkerPresence(tree.path,tree.branch!)));
+        if(migrated)out.migrated.push(this.trees().find(row=>row.name===name)!);
       });
     }
     // A mark whose branch moved on is its task's again, and one whose branch no
@@ -659,7 +552,7 @@ export class Pool {
       for (const [branch, landed] of this.landed()) if (heads.get(branch) !== landed) this.forget(branch);
     });
     const trees=this.trees();
-    out.reclamation=this.capacity.reclaim(this.dir,0,{before:now-idleMs,keep});
+    out.reclamation=this.capacity.reclaim(this.dir,{before:now-idleMs,keep});
     this.locked(()=>{
       for(const removal of out.reclamation?.removed??[]){
         const tree=trees.find(row=>row.path===removal.root);
@@ -698,13 +591,18 @@ export function describePool(trees: readonly (PoolTree | StatusTree | MeasuredTr
       : t.users.length ? `, kept while ${using(t.users)}` : t.changes.length ? "" : ", reset at the next upkeep";
     const idle = t.movedAt === null ? "" : `, idle ${idleFor(now - t.movedAt)}`;
     const target = "targetBytes" in t ? `, ${t.targetBytes === null ? "no target" : `target ${gb(t.targetBytes)}`}` : "";
-    const presence=t.presence?.diagnostic?`, worker presence unknown: ${t.presence.diagnostic}`:t.presence?.state==='detach-pending'?`, detach pending: ${t.presence.pendingReason}`:'';
+    const presence=t.presence?.diagnostic?`, worker presence unknown: ${t.presence.diagnostic}`:t.presence?.state==='detached'?', worker detached':'';
     return `  ${t.name.padStart(2)}  ${t.path}  ${task}${where ? ` (${where})` : ""}${changes}${landed}${idle}${target}${presence}`;
   }).join("\n");
 }
 
+/** A statfs reading as the pool's room. */
+export function roomOf(reading:DiskReading):Room{
+  return {ok:reading.admitted,freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount,
+    why:reading.admitted?null:`${gb(reading.freeBytes)} free on ${reading.mount}, below its ${gb(reading.floorBytes)} floor. Wait for a tree to be given back, or free disk.`};
+}
 export function describeRoom(room: Room): string {
-  return room.ok ? `room for another tree (${gb(room.freeBytes)} free, ${gb(room.reservedBytes)} promised to ${room.unbuilt} active cold leases; ${gb(room.treeBytes)} for its declared build outputs, ${gb(DISK_MARGIN_BYTES)} floor)`
+  return room.ok ? `room for another tree (${gb(room.freeBytes)} free on ${room.mount}, ${gb(room.floorBytes)} floor)`
     : `no room for another tree: ${room.why}`;
 }
 
@@ -712,21 +610,21 @@ export function describeRoom(room: Room): string {
 export function statusJson(dir: string, trees: readonly MeasuredTree<StatusTree>[], room: Room, now = Date.now(),trash:readonly TrashEntry[]=[]) {
   return {
     version: 2, pool: dir, trash, idle_limit_ms: IDLE_LIMIT_MS, warm_minimum: WARM_MINIMUM,
-    room: { ok: room.ok, free_bytes: room.freeBytes, tree_bytes: room.treeBytes, unbuilt: room.unbuilt, reserved_bytes: room.reservedBytes, floor_bytes: room.floorBytes, why: room.why },
+    room: { ok: room.ok, free_bytes: room.freeBytes, floor_bytes: room.floorBytes, mount: room.mount, why: room.why },
     trees: trees.map(t => ({
       name: t.name, path: t.path, state: t.state, task: t.branch, head: t.head, ahead: t.ahead, behind: t.behind, uncommitted: t.changes.length,
       moved_at: t.movedAt === null ? null : new Date(t.movedAt).toISOString(), idle_ms: t.movedAt === null ? null : Math.max(0, now - t.movedAt), target_bytes: t.targetBytes,
       users: t.users.map(user => ({ pid: user.pid, command: user.command, where: user.where })),
       ...(t.ownershipError?{ownership_error:t.ownershipError}:{}),
       ...(t.presence?{worker_presence:t.presence.diagnostic?'unknown':t.presence.state,detached_at:t.presence.detachedAt,
-        presence_diagnostic:t.presence.diagnostic??null,...(t.presence.detachRequest?{detach_request:t.presence.detachRequest,pending_reason:t.presence.pendingReason}:{})}:{}),
+        presence_diagnostic:t.presence.diagnostic??null}:{}),
     })),
   };
 }
 
 /** Read-only reporting never turns an unknown owner into a reset decision. */
 export function reportPoolStatus(pool:Pool,json=false):number{
-  const trees=pool.measured(pool.statusTrees()),room=pool.room(trees),trash=pool.trash();
+  const trees=pool.measured(pool.statusTrees()),room=pool.room(),trash=pool.trash();
   if(json)console.log(JSON.stringify(statusJson(pool.dir,trees,room,undefined,trash),null,2));
   else console.log(`pool ${pool.dir}: ${trees.length} tree${trees.length===1?"":"s"}, ${describeRoom(room)}\n${describePool(trees)}`);
   if(!json)for(const entry of trash)console.log(`disk trash: ${entry.path}; ${entry.allocatedBytes??'unknown'} allocated bytes; age ${Math.floor(entry.ageMs/1000)}s${entry.ageMs>3_600_000?'; stuck drain':''}${entry.diagnostic?'; '+entry.diagnostic:''}`);
@@ -737,8 +635,8 @@ export function reportPoolStatus(pool:Pool,json=false):number{
 export function pruneLines(pruned: Pruned): string[] {
   const lines = pruned.released.map(({ tree, branch, outcome }) =>
     `pool: reset tree ${tree.name}, whose task ${branch} landed, now that nothing uses it${outcome.map(b => `; its branch here ${b.state}${b.reason ? ` (${b.reason})` : ""}`).join("")}`);
-  for(const tree of pruned.detached)lines.push(`pool: detached tree ${tree.name}, task ${tree.branch}, now that nothing uses it`);
-  for(const {tree,why} of pruned.detachWaiting)lines.push(`pool: detach pending or protected for tree ${tree.name}, task ${tree.branch}: ${why}`);
+  for(const tree of pruned.migrated)lines.push(`pool: rewrote tree ${tree.name}'s worker presence (task ${tree.branch}) in the version-1 shape: ${tree.presence?.state}`);
+  for(const {tree,why} of pruned.detachWaiting)lines.push(`pool: worker presence unknown for tree ${tree.name}, task ${tree.branch}: ${why}`);
   for (const { tree, why } of pruned.waiting) lines.push(`pool: kept tree ${tree.name} on its landed branch ${tree.branch}: ${why}`);
   for(const row of pruned.reclamation?.removed??[])lines.push(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`);
   for(const row of pruned.reclamation?.kept??[])if(!row.routine)lines.push(`disk: kept ${row.root}: ${row.reason}`);

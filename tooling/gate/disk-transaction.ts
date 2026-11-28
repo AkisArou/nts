@@ -101,8 +101,7 @@ export class DiskTransactions {
   }
 }
 
-export type IntentLease={root:string;target:string;outputs?:readonly ('nts-dev'|'clippy')[]};
-export type DiskIntent={id:string;root:string;pid:number;identity:string;operation:string;leases?:readonly IntentLease[]};
+export type DiskIntent={id:string;root:string;pid:number;identity:string;operation:string};
 export class DiskIntentBusy extends Error {
   constructor(intent:DiskIntent){super('disk target fenced by '+intent.operation+': '+intent.root);}
 }
@@ -114,18 +113,15 @@ export const overlaps=(a:string,b:string):boolean=>{
  * bump one monotonic generation even if their changes restore previous bytes. */
 export class DiskState {
   readonly transactions:DiskTransactions;
-  readonly file:string;private readonly changed:(()=>void)|undefined;
-  constructor(transactions:DiskTransactions,changed?:()=>void){this.transactions=transactions;this.file=transactions.path+'.state.json';this.changed=changed;}
+  readonly file:string;
+  constructor(transactions:DiskTransactions){this.transactions=transactions;this.file=transactions.path+'.state.json';}
   read():State{
     if(!existsSync(this.file))return {version:1,generation:0,intents:[]};
     const row=JSON.parse(readFileSync(this.file,'utf8')) as State;
     assertStateVersion(row,1,this.file);
     if(row.version!==1||!Number.isSafeInteger(row.generation)||row.generation<0||!Array.isArray(row.intents)||row.intents.some(intent=>
       !intent||typeof intent.id!=='string'||!intent.id||typeof intent.root!=='string'||resolve(intent.root)!==intent.root||
-      !Number.isSafeInteger(intent.pid)||intent.pid<=0||typeof intent.identity!=='string'||!intent.identity||typeof intent.operation!=='string'||
-      intent.leases!==undefined&&(!Array.isArray(intent.leases)||intent.leases.some(lease=>!lease||
-        typeof lease.root!=='string'||resolve(lease.root)!==lease.root||typeof lease.target!=='string'||resolve(lease.target)!==lease.target||
-        lease.outputs!==undefined&&(!Array.isArray(lease.outputs)||lease.outputs.some((name:unknown)=>name!=='nts-dev'&&name!=='clippy'))))))
+      !Number.isSafeInteger(intent.pid)||intent.pid<=0||typeof intent.identity!=='string'||!intent.identity||typeof intent.operation!=='string'))
       throw Error('invalid disk transaction state: '+this.file);
     return row;
   }
@@ -160,34 +156,23 @@ export class DiskState {
     }
   }
   liveIntents():DiskIntent[]{return this.read().intents.filter(intent=>processIdentity(intent.pid)===intent.identity);}
-  begin(root:string,operation:string,waitMs=30_000,leases:readonly IntentLease[]=[]):DiskIntent{
+  begin(root:string,operation:string,waitMs=30_000):DiskIntent{
     root=resolve(root);
     return this.transactions.run(operation+'-intent-publish',root,()=>{
       const state=this.read(),intents=this.liveIntents();
       const held=intents.find(intent=>overlaps(intent.root,root));
       if(held)throw new DiskIntentBusy(held);
-      const intent={id:randomUUID(),root,pid:process.pid,identity:processIdentity(process.pid)!,operation,leases};
+      const intent={id:randomUUID(),root,pid:process.pid,identity:processIdentity(process.pid)!,operation};
       this.write({...state,intents:[...intents,intent]});return intent;
     },waitMs);
-  }
-  protect(intent:DiskIntent,lease:IntentLease):void{
-    const changed=this.transactions.run(intent.operation+'-intent-protect',lease.root,()=>{
-      const state=this.read();this.assertIntent(intent);
-      const current=state.intents.find(row=>row.id===intent.id)!;
-      if(current.leases?.some(row=>row.root===lease.root&&row.target===lease.target&&(lease.outputs??['nts-dev','clippy']).every(name=>(row.outputs??['nts-dev','clippy']).includes(name))))return false;
-      this.write({...state,intents:state.intents.map(row=>row.id===intent.id?{...row,leases:[...(row.leases??[]),lease]}:row)});
-      return true;
-    });
-    if(changed)this.changed?.();
   }
   assertIntent(intent:DiskIntent):void{
     if(!this.liveIntents().some(row=>row.id===intent.id&&row.identity===intent.identity&&row.root===intent.root))throw Error('disk intent changed: '+intent.root);
   }
   end(intent:DiskIntent,waitMs=30_000):void{
-    const changed=this.transactions.run(intent.operation+'-intent-retire',intent.root,()=>{
-      const state=this.read(),intents=state.intents.filter(row=>row.id!==intent.id);if(intents.length===state.intents.length)return false;
-      this.write({...state,intents});return true;
+    this.transactions.run(intent.operation+'-intent-retire',intent.root,()=>{
+      const state=this.read(),intents=state.intents.filter(row=>row.id!==intent.id);if(intents.length===state.intents.length)return;
+      this.write({...state,intents});
     },waitMs);
-    if(changed)this.changed?.();
   }
 }

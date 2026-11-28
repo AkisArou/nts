@@ -76,6 +76,8 @@ if [ "$1" = --call ]; then
     pending) echo "  pending: tests/x/a.ts is not recorded in results/x.tsv yet"; echo "  improved, record pending: tests/x/b.ts refused -> pass"; echo "  refresh requested: memory-census: x in results/memory-census/x.json"; exit 0 ;;
     pressure) [ -e "$controls/$step.pressured" ] && exit 0; : > "$controls/$step.pressured"; instrument INSTRUMENT memory-pressure "memory: 9.0 GB available" ;;
     always-pressure) instrument INSTRUMENT memory-pressure "memory: 9.0 GB available" ;;
+    disk-full) [ -e "$controls/$step.full" ] && exit 0; : > "$controls/$step.full"; instrument INSTRUMENT disk-full "disk full (ENOSPC): write" ;;
+    always-disk-full) instrument INSTRUMENT disk-full "disk full (ENOSPC): write" ;;
     hung) instrument "NOT RUN" hung "no progress for 600 s" ;;
     stuck) echo "  $step: waits for ever"; : > "$controls/$step.started"; exec tail -f /dev/null ;;
     setup-instrument) instrument INSTRUMENT tooling-setup "fixture: the step's setup failed" ;;

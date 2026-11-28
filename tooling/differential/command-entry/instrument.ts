@@ -2,6 +2,8 @@
 import {renameSync,writeFileSync} from 'node:fs';
 import {isAbsolute,resolve} from 'node:path';
 
+/** A disk build refusal, as answers held before statfs admission recorded it:
+ * read for that history only; nothing writes one now. */
 export type DiskBuildRefusal={root:string;target:string;outputs:('nts-dev'|'clippy')[]} & (
   {kind:'shortfall';shortBytes:number;freeBytes:number;floorBytes:number;buildReservedBytes:number;temporaryReservedBytes:number;intent?:never}
   |{kind:'target-fenced';intent:{token:string;root:string;pid:number;identity:string};
@@ -40,25 +42,35 @@ export function describeDiskBuildRefusal(value:DiskBuildRefusal):string{
   if(disk.kind==='target-fenced')return `target-fenced: ${disk.target}; intent ${disk.intent.token} on ${disk.intent.root}; holder pid ${disk.intent.pid}, birth ${disk.intent.identity}`;
   return `shortfall: ${disk.target} needs ${disk.shortBytes} more bytes above the ${disk.floorBytes/2**30} GiB floor and active build promises (${disk.buildReservedBytes} build bytes, ${disk.temporaryReservedBytes} temporary bytes; ${disk.freeBytes} free bytes)`;
 }
-export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-capacity';step:string;attempt:string;reason:string;completedFailures?:number;disk?:DiskBuildRefusal};
+export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-capacity'|'disk-full';step:string;attempt:string;reason:string;completedFailures?:number;disk?:DiskBuildRefusal};
 export class ToolingInstrumentError extends Error{
-  readonly kind:'tooling-setup'|'tooling-cleanup'|'disk-capacity';
+  readonly kind:'tooling-setup'|'tooling-cleanup'|'disk-full';
   constructor(kind:ToolingInstrumentError['kind'],reason:string,options?:ErrorOptions){super(reason,options);this.kind=kind;this.name='ToolingInstrumentError';}
 }
-export class DiskBuildAdmissionError extends ToolingInstrumentError{
-  readonly disk:DiskBuildRefusal;
-  constructor(value:DiskBuildRefusal,reclamation=''){
-    const disk=readDiskBuildRefusal(value);
-    super('disk-capacity','disk build admission: '+describeDiskBuildRefusal(disk)+reclamation);
-    this.name='DiskBuildAdmissionError';this.disk=disk;
-  }
+
+/** ENOSPC as its owner reports it: the errno of a failed call (an error and
+ * its causes), or, given the failing process's own error output as a string,
+ * the strerror text it prints ("No space left on device", Rust's "os error
+ * 28"). */
+export function diskFull(evidence:unknown):boolean{
+  if(typeof evidence==='string')return /\bENOSPC\b|No space left on device|\(os error 28\)/.test(evidence);
+  if(!evidence||typeof evidence!=='object')return false;
+  // An error is classified by its structure, never by its message: a
+  // message can quote another process's output.
+  const error=evidence as {code?:unknown;errno?:unknown;cause?:unknown;errors?:unknown};
+  if(error.code==='ENOSPC'||error.errno===-28)return true;
+  return typeof error.cause==='object'&&diskFull(error.cause)||Array.isArray(error.errors)&&error.errors.some(row=>typeof row==='object'&&diskFull(row));
+}
+/** A command that failed because its disk was full: infrastructure, retried
+ * once its filesystem admits again (step-result.ts). */
+export class DiskFullError extends ToolingInstrumentError{
+  constructor(cause:unknown){super('disk-full','disk full (ENOSPC): '+(cause instanceof Error?cause.message:String(cause)),{cause});this.name='DiskFullError';}
 }
 export function publishInstrumentResult(result:InstrumentResult,env:NodeJS.ProcessEnv):void{
   const path=env.NTS_GATE_STEP_RESULT;if(!path||!result.step||!result.attempt)return;
   const temporary=`${path}.${process.pid}`;writeFileSync(temporary,JSON.stringify(result)+'\n');renameSync(temporary,path);
 }
 export function publishToolingFailure(error:ToolingInstrumentError,env:NodeJS.ProcessEnv=process.env):void{
-  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-capacity')throw Error('invalid tooling instrument kind');
-  const disk=error.kind==='disk-capacity'?readDiskBuildRefusal((error as DiskBuildAdmissionError).disk):undefined;
-  publishInstrumentResult({version:1,verdict:'INSTRUMENT',kind:error.kind,step:env.NTS_GATE_STEP??'',attempt:env.NTS_GATE_STEP_ATTEMPT??'',reason:error.message,...(disk?{disk}:{})},env);
+  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-full')throw Error('invalid tooling instrument kind');
+  publishInstrumentResult({version:1,verdict:'INSTRUMENT',kind:error.kind,step:env.NTS_GATE_STEP??'',attempt:env.NTS_GATE_STEP_ATTEMPT??'',reason:error.message},env);
 }

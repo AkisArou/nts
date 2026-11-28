@@ -164,17 +164,11 @@ test('lock and gate-root owners cannot reclaim a persistently malformed live pid
     assert.equal(readFileSync(candidate,'utf8'),'unpublished owner');assert.equal(existsSync(unpublished),false);
 
     const env=ownMemory(join(stage,'capacity-'+pid),{disk:{freeBytes:60*2**30,freeInodes:100}}),capacity=new DiskCapacity({env,pool:null});
-    const target=join(stage,'claimed-'+pid),identity=`${boot} ${pid} 190`;
-    const build={version:1,claims:[{id:'held',pid,identity,root:stage,target,outputs:['nts-dev']}]};
-    const buildBytes=JSON.stringify(build);writeFileSync(capacity.stateFile,buildBytes);
-    for(const action of [()=>capacity.buildSnapshot({root:stage,target}),()=>capacity.beginBuild({root:stage,target})]){
-      assert.throws(action,failure);assert.equal(readFileSync(capacity.stateFile,'utf8'),buildBytes);
-    }
-    writeFileSync(capacity.stateFile,JSON.stringify({version:1,claims:[]}));
-    const temporaryBytes=JSON.stringify({version:1,claims:[{id:'held',pid,identity,path:target,bytes:1}]});
-    writeFileSync(capacity.temporaryStateFile,temporaryBytes);
-    assert.throws(()=>capacity.tryTemporary(stage,1),failure);
-    assert.equal(readFileSync(capacity.temporaryStateFile,'utf8'),temporaryBytes);
+    const target=join(stage,'waiting-'+pid),identity=`${boot} ${pid} 190`;
+    const waits=JSON.stringify({version:1,waits:[{id:'held',pid,identity,cgroup:'/fixture',path:target,bytes:1,what:'a wait',since:new Date(0).toISOString(),freeBytes:0,floorBytes:40*2**30,holders:[]}]});
+    writeFileSync(capacity.waitStateFile,waits);
+    assert.throws(()=>capacity.diskWaits(),failure);
+    assert.equal(readFileSync(capacity.waitStateFile,'utf8'),waits);
 
     const root=join(stage,'pins-'+pid),retained=join(root,'a'.repeat(64)),holder=join(retained,'holders',boot+'.json');
     mkdirSync(join(retained,'holders'),{recursive:true});writeFileSync(join(retained,'nts'),'held compiler');

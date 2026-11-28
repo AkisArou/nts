@@ -1,57 +1,86 @@
-// Git owns the task's checkout; this separate record owns worker presence.
-// Readers never repair state. Unknown state protects the tree as attached.
+// Git owns the task's checkout; this separate record owns who holds it: the
+// task's worker is attached, or has detached. Presence decides no disk
+// admission. Reclamation may offer a detached tree's Cargo output, and still
+// proves the tree unused before removing it.
+//
+// The record is written in its version-1 shape, which every presence reader
+// since its introduction parses: a culprit or wide probe at an older commit
+// runs its own reader over these records. Version 2 (a detach still waiting
+// for its worker to drain) is read, and rewritten as version 1 by
+// `migrateWorkerPresence`. Readers never repair state. Unknown state
+// protects the tree as attached.
 import {lstatSync,readFileSync,rmSync} from 'node:fs';
 import {durableRecord} from '../gate/durable-record.ts';
-import {assertStateVersion,assertWritableState} from '../gate/state-version.ts';
+import {assertStateVersion} from '../gate/state-version.ts';
 
-export type DetachRequest={id:string;at:number;pid:number;identity:string};
-export type WorkerPresence={state:'attached'|'detach-pending'|'detached';detachedAt:number|null;detachRequest?:DetachRequest;pendingReason?:string;diagnostic?:string};
-type PresenceRecord={version:1|2;branch:string;dev:number;ino:number}&WorkerPresence;
-const VERSION=2;
-const IDENTITY=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ([1-9][0-9]*) [0-9]+$/;
+export type WorkerPresence={state:'attached'|'detached';detachedAt:number|null;diagnostic?:string};
+type PresenceRecord={version:1;branch:string;dev:number;ino:number;state:'attached'|'detached';detachedAt:number|null};
+/** The version-2 record, read only to be migrated. */
+type PendingRecord={version:2;branch:string;dev:number;ino:number;state:'attached'|'detached'|'detach-pending';detachedAt:number|null;
+  detachRequest?:{at?:unknown};pendingReason?:string};
+/** The newest version a reader here understands; the writer writes version 1. */
+const READ_VERSION=2;
 export const workerPresenceFile=(tree:string):string=>tree+'.worker.json';
-export const assertWorkerPresenceWritable=(tree:string):void=>assertWritableState(workerPresenceFile(tree),VERSION);
 const time=(value:unknown)=>Number.isSafeInteger(value)&&Number(value)>=0;
-function validRequest(value:DetachRequest|undefined):value is DetachRequest{
-  return !!value&&typeof value.id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.id)&&time(value.at)
-    &&value.at<=8_640_000_000_000_000&&Number.isSafeInteger(value.pid)&&value.pid>0&&typeof value.identity==='string'&&Number(IDENTITY.exec(value.identity)?.[1])===value.pid;
-}
 
-/** One fail-closed reader for status, disk promises and deletion eligibility.
- * A requester's exit never cancels its durable request. Only attachment does. */
-export function workerPresence(tree:string,branch:string):WorkerPresence{
+type Read={presence:WorkerPresence;migrate?:{branch:string;state:'attached'|'detached';at:number}};
+function read(tree:string,branch:string):Read{
   const file=workerPresenceFile(tree);
   try{
     let stat;
     try{stat=lstatSync(file);}catch(error){
-      if((error as NodeJS.ErrnoException).code==='ENOENT')return {state:'attached',detachedAt:null};
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return {presence:{state:'attached',detachedAt:null}};
       throw error;
     }
     if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid?.())throw Error('not an owned regular record');
-    const row=JSON.parse(readFileSync(file,'utf8')) as PresenceRecord;
-    assertStateVersion(row,VERSION,file);
-    if(![1,VERSION].includes(row?.version)||typeof row.branch!=='string'||!row.branch||!Number.isSafeInteger(row.dev)||!Number.isSafeInteger(row.ino)
-      ||!['attached','detached','detach-pending'].includes(row.state)||!(row.state==='detached'?time(row.detachedAt):row.detachedAt===null)
-      ||(row.state==='detach-pending'?row.version!==VERSION||!validRequest(row.detachRequest)||typeof row.pendingReason!=='string'||!row.pendingReason:
-        row.detachRequest!==undefined||row.pendingReason!==undefined))throw Error('invalid worker presence');
+    const row=JSON.parse(readFileSync(file,'utf8')) as PresenceRecord|PendingRecord;
+    assertStateVersion(row,READ_VERSION,file);
+    if(![1,2].includes(row?.version)||typeof row.branch!=='string'||!row.branch||!Number.isSafeInteger(row.dev)||!Number.isSafeInteger(row.ino))throw Error('invalid worker presence');
     const root=lstatSync(tree);
     if(!root.isDirectory()||root.isSymbolicLink()||root.dev!==row.dev||root.ino!==row.ino)throw Error('worker presence belongs to another worktree');
     if(row.branch!==branch)throw Error('branch changed without presence publication: record names '+row.branch+', tree holds '+branch);
-    return {state:row.state,detachedAt:row.detachedAt,...(row.state==='detach-pending'?{detachRequest:row.detachRequest!,pendingReason:row.pendingReason!}:{})};
-  }catch(error){return {state:'attached',detachedAt:null,diagnostic:file+': '+(error instanceof Error?error.message:String(error))};}
+    if(row.state==='detach-pending'){
+      // A detach its requester asked for: it no longer waits on anything.
+      const at=row.version===2&&time(row.detachRequest?.at)?Number(row.detachRequest!.at):null;
+      if(at===null)throw Error('invalid worker presence');
+      return {presence:{state:'detached',detachedAt:at},migrate:{branch,state:'detached',at}};
+    }
+    if(!['attached','detached'].includes(row.state)||!(row.state==='detached'?time(row.detachedAt):row.detachedAt===null))throw Error('invalid worker presence');
+    return {presence:{state:row.state,detachedAt:row.detachedAt},...(row.version===2?{migrate:{branch,state:row.state,at:row.detachedAt??0}}:{})};
+  }catch(error){return {presence:{state:'attached',detachedAt:null,diagnostic:file+': '+(error instanceof Error?error.message:String(error))}};}
 }
 
-/** Caller holds the pool operation owner and its short publication transaction.
- * A future writer is never downgraded. Pending never grants reclamation. */
-export function writeWorkerPresence(tree:string,branch:string,state:WorkerPresence['state'],now:number,
-  pending?:{request:DetachRequest;reason:string}):void{
+/** One fail-closed reader for status and reclamation eligibility. */
+export function workerPresence(tree:string,branch:string):WorkerPresence{return read(tree,branch).presence;}
+
+/** Caller holds the pool operation owner. `now` is when a detach happened. */
+export function writeWorkerPresence(tree:string,branch:string,state:WorkerPresence['state'],now:number):void{
   const file=workerPresenceFile(tree),root=lstatSync(tree);
   if(!root.isDirectory()||root.isSymbolicLink())throw Error('invalid worker tree: '+tree);
-  if(state==='detach-pending'&&(!pending||!validRequest(pending.request)||!pending.reason))throw Error('invalid detach request');
   assertWorkerPresenceWritable(tree);
-  durableRecord(file,{version:VERSION,branch,dev:root.dev,ino:root.ino,state,detachedAt:state==='detached'?now:null,
-    ...(state==='detach-pending'?{detachRequest:pending!.request,pendingReason:pending!.reason}:{})} satisfies PresenceRecord);
+  durableRecord(file,{version:1,branch,dev:root.dev,ino:root.ino,state,detachedAt:state==='detached'?now:null} satisfies PresenceRecord);
 }
+
+/** Refuses a record from a writer newer than this reader. */
+export function assertWorkerPresenceWritable(tree:string):void{
+  let text:string;
+  try{text=readFileSync(workerPresenceFile(tree),'utf8');}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  let value:unknown;try{value=JSON.parse(text);}catch(error){if(error instanceof SyntaxError)return;throw error;}
+  assertStateVersion(value,READ_VERSION,workerPresenceFile(tree));
+}
+
+/** Rewrites a version-2 record in the version-1 shape every reader parses; a
+ * pending detach becomes the detach it requested. Caller holds the pool
+ * operation owner. Returns whether it rewrote the record. */
+export function migrateWorkerPresence(tree:string,branch:string):boolean{
+  const {migrate}=read(tree,branch);
+  if(!migrate)return false;
+  writeWorkerPresence(tree,migrate.branch,migrate.state,migrate.at);
+  return true;
+}
+
+/** Whether the tree's record is version 2, for `migrateWorkerPresence`. */
+export function migrationPending(tree:string,branch:string):boolean{return read(tree,branch).migrate!==undefined;}
 
 /** Ending the Git hold ends its presence too, under the same pool lock. */
 export function removeWorkerPresence(tree:string):void{

@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:ce8c50881fd8ecaff3022fe452a530954054980656fb31d135db19217b3ba757"
+      "source": "sha256:85bbb8c248966012d5a4a250ed971f14650654defdaa17823fe3d89deef95d70"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:a9568429d535b7a2344fb4d6f024966982372d207f2606e55ec1210c99f95fb7"
+      "source": "sha256:df7679262f8a0c365e19ec2da48120ce0213d8b74e54694f9855e22732f15013"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -241,11 +241,15 @@
         "tooling/bench/layouts.ts",
         "tooling/bench/legacy-record.test.ts",
         "tooling/bench/legacy-record.ts",
+        "tooling/bench/migrate-workload-identities.test.ts",
+        "tooling/bench/migrate-workload-identities.ts",
         "tooling/bench/outcomes.test.ts",
         "tooling/bench/outcomes.ts",
+        "tooling/bench/own-best-coverage.ts",
         "tooling/bench/own-best-marker.ts",
         "tooling/bench/peak-rss-cell.test.ts",
         "tooling/bench/peak-rss-cell.ts",
+        "tooling/bench/record-migrations.ts",
         "tooling/bench/run-journal.ts",
         "tooling/bench/run-outcomes.test.ts",
         "tooling/bench/run-outcomes.ts",
@@ -261,6 +265,7 @@
         "tooling/bench/source-identity.test.ts",
         "tooling/bench/source-identity.ts",
         "tooling/bench/typed-timer.ts",
+        "tooling/bench/workload-identity.ts",
         "tooling/bootstrap/awfy.test.ts",
         "tooling/bootstrap/awfy.ts",
         "tooling/bootstrap/corpora-test-fixture.ts",
@@ -730,6 +735,8 @@
         "tooling/full-check/run-environment-fixture.ts",
         "tooling/full-check/schedule.test.ts",
         "tooling/full-check/schedule.ts",
+        "tooling/full-check/scratch-prune.test.ts",
+        "tooling/full-check/scratch-prune.ts",
         "tooling/full-check/service.test.ts",
         "tooling/full-check/service.ts",
         "tooling/full-check/state.test.ts",
@@ -765,8 +772,6 @@
         "tooling/gate/bounded-entry.test.ts",
         "tooling/gate/budget.ts",
         "tooling/gate/build-completion.ts",
-        "tooling/gate/build-footprint.test.ts",
-        "tooling/gate/build-footprint.ts",
         "tooling/gate/build-targets.test.ts",
         "tooling/gate/build-targets.ts",
         "tooling/gate/build-usage.ts",
@@ -810,6 +815,8 @@
         "tooling/gate/check-report-consumers.test.ts",
         "tooling/gate/check-report-outcomes.test.ts",
         "tooling/gate/check-report.test.ts",
+        "tooling/gate/check-stream.test.ts",
+        "tooling/gate/check-stream.ts",
         "tooling/gate/check-supervision.test.ts",
         "tooling/gate/checks.ts",
         "tooling/gate/child-rusage.test.ts",
@@ -849,10 +856,12 @@
         "tooling/gate/directory-candidates.test.ts",
         "tooling/gate/disk-capacity.test.ts",
         "tooling/gate/disk-capacity.ts",
+        "tooling/gate/disk-floors.ts",
         "tooling/gate/disk-preparation.ts",
         "tooling/gate/disk-reclamation.test.ts",
         "tooling/gate/disk-reclamation.ts",
         "tooling/gate/disk-transaction.ts",
+        "tooling/gate/disk-wait-fixture.ts",
         "tooling/gate/doctest-build.test.ts",
         "tooling/gate/doctest-preparation.ts",
         "tooling/gate/doctests.test.ts",
@@ -913,6 +922,9 @@
         "tooling/gate/json-lines.ts",
         "tooling/gate/jvm-flags.test.ts",
         "tooling/gate/jvm-launcher-audit.test.ts",
+        "tooling/gate/ledger-history-record.ts",
+        "tooling/gate/ledger-history.test.ts",
+        "tooling/gate/ledger-history.ts",
         "tooling/gate/legacy-oracle-root.test.ts",
         "tooling/gate/measurement-admission.ts",
         "tooling/gate/measurement-cpus.test.ts",
@@ -1009,6 +1021,8 @@
         "tooling/gate/rust-input-authentication.ts",
         "tooling/gate/rust-input-claims.test.ts",
         "tooling/gate/rust-input-claims.ts",
+        "tooling/gate/rust-input-coverage.test.ts",
+        "tooling/gate/rust-input-coverage.ts",
         "tooling/gate/rust-input-operations.test.ts",
         "tooling/gate/rust-input-operations.ts",
         "tooling/gate/rust-input-provenance.test.ts",
@@ -1016,6 +1030,7 @@
         "tooling/gate/rust-input-report.ts",
         "tooling/gate/rust-input-validation.test.ts",
         "tooling/gate/rust-input-validation.ts",
+        "tooling/gate/rust-inputs.ts",
         "tooling/gate/rust-loader.ts",
         "tooling/gate/rust-modules.test.ts",
         "tooling/gate/rust-modules.ts",
@@ -1081,6 +1096,7 @@
         "tooling/gate/step-bound-admission.test.ts",
         "tooling/gate/step-bound.test.ts",
         "tooling/gate/step-bound.ts",
+        "tooling/gate/step-phase.ts",
         "tooling/gate/step-result.test.ts",
         "tooling/gate/step-result.ts",
         "tooling/gate/step-scheduling.test.ts",
@@ -1154,6 +1170,7 @@
         "tooling/gate/tooling-type-records.ts",
         "tooling/gate/tooling-types.test.ts",
         "tooling/gate/tooling-types.ts",
+        "tooling/gate/tree-run-lock.ts",
         "tooling/gate/type-checks-record-family.ts",
         "tooling/gate/unicode-census.test.ts",
         "tooling/gate/unicode-freshness.test.ts",
@@ -1204,14 +1221,17 @@
         "tooling/landing/candidate-environment.ts",
         "tooling/landing/check.test.ts",
         "tooling/landing/check.ts",
-        "tooling/landing/disk-readiness.ts",
         "tooling/landing/gate-drain.ts",
         "tooling/landing/git.test.ts",
         "tooling/landing/git.ts",
+        "tooling/landing/here-replay.ts",
+        "tooling/landing/here-restore-record.ts",
         "tooling/landing/layout.ts",
         "tooling/landing/lock-fixture.ts",
         "tooling/landing/lock.test.ts",
         "tooling/landing/lock.ts",
+        "tooling/landing/pool-presence-0cd07c4-fixture.ts",
+        "tooling/landing/pool-presence.test.ts",
         "tooling/landing/pool-presence.ts",
         "tooling/landing/pool.test.ts",
         "tooling/landing/pool.ts",
@@ -1319,7 +1339,7 @@
         "tooling/bench/run-producers.test.ts": 18,
         "tooling/bench/run-producers.ts": 1,
         "tooling/bench/run-record.test.ts": 31,
-        "tooling/bench/run-record.ts": 12,
+        "tooling/bench/run-record.ts": 11,
         "tooling/bench/run-session.ts": 5,
         "tooling/bench/typed-timer.ts": 2,
         "tooling/bootstrap/node.test.ts": 6,
@@ -1535,7 +1555,7 @@
         "tooling/gate/owed.test.mjs": 83,
         "tooling/gate/precise-changes.test.ts": 1,
         "tooling/gate/registry-inputs.test.ts": 1,
-        "tooling/gate/run.mjs": 208,
+        "tooling/gate/run.mjs": 201,
         "tooling/gate/step-bound.ts": 1,
         "tooling/gate/step-result.test.ts": 1,
         "tooling/gate/step-scheduling.test.ts": 1,
@@ -1567,7 +1587,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:2b70d182f2e3e9ea230ac0e9908078fcbd8b33becf2e573c401b4e60d4a77232"
+      "source": "sha256:525161fa7717c3c552d756d48845d3e7630c00f1bd8484228d9d6ecc21e21af0"
     }
   }
 }

@@ -7,15 +7,16 @@ import type {HostObservations} from "./host-observations.ts";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { assertRunTemporary, TEMP_DISK_FLOOR_BYTES, type RunTemporary } from "./run-temporary.ts";
+import { assertRunTemporary, type RunTemporary } from "./run-temporary.ts";
 import {releaseToken,type TokenRelease} from './case-context.ts';
-import {DiskCapacity,describeDiskWait,diskHolders,type CapacitySnapshot,type DiskWaitRecord,type TemporaryDiskLease} from './disk-capacity.ts';
+import {DiskCapacity,describeDiskWait,temporaryLease,type DiskReading,type PacedDisk,type DiskWaitRecord,type TemporaryDiskLease} from './disk-capacity.ts';
 
 /** The source-owned caller chooses the policy; launcher variables never do. */
 export type TemporaryAdmissionContext = { kind: "gate"; temporary: RunTemporary } | { kind: "standalone" };
+/** The statfs reading a temporary was admitted or refused by. `reservedBytes`
+ * is the request's size, reported, never held or counted. */
 export type TemporaryAdmissionSnapshot = {
-  context: TemporaryAdmissionContext["kind"]; freeBytes: number;
-  diskFloorBytes: number; reservedBytes: number; buildPromisesBytes:number; temporaryPromisesBytes:number; requiredFreeBytes: number; admitted: boolean;
+  context: TemporaryAdmissionContext["kind"]; freeBytes: number; diskFloorBytes: number; mount: string; reservedBytes: number; admitted: boolean;
 };
 /** How an admission waits: the request in words, its abort, and where its two
  * reports go (first refusal and admission; by default stderr). */
@@ -25,7 +26,7 @@ type TemporaryAdmissionOptions = {
 };
 
 /** One policy for an allocation into a run's registered temporary space:
- * every capture reserves its measured size above the temporary disk floor.
+ * it is admitted while its filesystem is at or above its floor (statfs).
  * Its memory is its job's reservation in the memory ledger, never this.
  * Acquire before allocation, outside its execution budget; retain the returned
  * lease through publication and drain, and release it in finally. */
@@ -61,8 +62,8 @@ export class TemporaryAdmission {
   /**
    * **The one owner of a temporary's disk wait.** Tries until the bytes are
    * admitted, or `signal` aborts. A refused request is recorded in the
-   * capacity's waits (DiskCapacity.beginWait) for as long as it waits, with the
-   * holders of the disk it needs, so an observer outside the process (the full
+   * capacity's waits (DiskCapacity.beginWait) for as long as it waits, so an
+   * observer outside the process (the full
    * check's run bound) names the wait; the record ends in every exit path. It
    * reports once when first refused and once when admitted. Free disk admits
    * at once, with no record and no report. A disk wait is never excused as
@@ -94,7 +95,7 @@ export class TemporaryAdmission {
       if (waited) { this.endWait(); report(`disk: ${what} admitted after ${Math.round((host.now() - waited.began) / 1000)} s`, snapshot); }
       return { snapshot, lease };
     }
-    const line = describeDiskWait({ what, bytes: this.#options.reservedBytes, freeBytes: capacity.freeBytes, floorBytes: capacity.floorBytes, holders: diskHolders(capacity) });
+    const line = describeDiskWait({ what, freeBytes: capacity.freeBytes, floorBytes: capacity.floorBytes });
     if (!this.#wait) {
       this.#wait = { record: this.#capacity.beginWait(what, this.#options.path, this.#options.reservedBytes, capacity, new Date(host.wallNow()).toISOString()), began: host.now(), described: line };
       report(`disk: ${line}`, snapshot);
@@ -105,14 +106,15 @@ export class TemporaryAdmission {
   /** Ends this request's recorded wait, if it has one. */
   endWait(): void { const waited = this.#wait; this.#wait = undefined; waited?.record.end(); }
 
-  #attempt():{snapshot:TemporaryAdmissionSnapshot;lease:TemporaryDiskLease|null;capacity:CapacitySnapshot} {
+  // A refusal reclaims on its first try and again at most every
+  // RECLAIM_AGAIN_MS (DiskCapacity.paced), re-reading statfs alone in between.
+  #disk: PacedDisk | undefined;
+  #attempt():{snapshot:TemporaryAdmissionSnapshot;lease:TemporaryDiskLease|null;capacity:DiskReading} {
     this.#validate();
     const { path, context, reservedBytes } = this.#options;
-    const {snapshot,lease}=this.#capacity.tryTemporary(path,reservedBytes),freeBytes=snapshot.freeBytes;
-    const diskFloorBytes = TEMP_DISK_FLOOR_BYTES;
-    const buildPromisesBytes=snapshot.buildReservedBytes,temporaryPromisesBytes=snapshot.temporaryReservedBytes;
-    const requiredFreeBytes = diskFloorBytes + reservedBytes + buildPromisesBytes+temporaryPromisesBytes;
-    return {lease,capacity:snapshot,snapshot:{context:context.kind,freeBytes,diskFloorBytes,reservedBytes,buildPromisesBytes,temporaryPromisesBytes,requiredFreeBytes,admitted:lease!==null}};
+    const { reading } = (this.#disk ??= this.#capacity.paced(path)).read();
+    const lease = reading.admitted ? temporaryLease(path, reservedBytes) : null;
+    return {lease,capacity:reading,snapshot:{context:context.kind,freeBytes:reading.freeBytes,diskFloorBytes:reading.floorBytes,mount:reading.mount,reservedBytes,admitted:lease!==null}};
   }
 }
 

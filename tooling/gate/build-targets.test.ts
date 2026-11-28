@@ -9,7 +9,7 @@ import {copyModuleClosure} from './module-closure-fixture.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {newTestScratch} from './test-scratch.ts';
 import {ownMemory} from './test-memory.ts';
-import {readStepInstrument} from './step-result.ts';
+import {whileWaitingForDisk} from './disk-wait-fixture.ts';
 
 test('target roots and selected Clippy caches cannot be confused',()=>{
   const root='/fixture/target',cache=clippyTarget(root);
@@ -21,7 +21,7 @@ test('target roots and selected Clippy caches cannot be confused',()=>{
   assert.throws(()=>assertClippyTarget('/fixture/target/debug'),/selected cache/);
 });
 
-for(const route of ['contributor','shell'] as const)test(route+' Clippy entry builds only in the declared cache',t=>{
+for(const route of ['contributor','shell'] as const)test(route+' Clippy entry builds only in the declared cache',async t=>{
   const root=newTestScratch('clippy-target-route');t.after(()=>rmSync(root,{recursive:true,force:true}));
   const tree=join(root,'tree'),bin=join(root,'bin'),target=join(root,'target'),capture=join(root,'called.json');
   copyModuleClosure(['tooling/gate/clippy.ts'],tree);
@@ -45,10 +45,10 @@ durableRecord(${JSON.stringify(capture)},{args:process.argv.slice(2),target:proc
     assert.equal(existsSync(capture),false,'a root passed as a cache never invokes Cargo');
   }
   rmSync(capture,{force:true});
-  const receipt=join(root,'disk.json'),memory=ownMemory(join(root,'owned'),{disk:{freeBytes:41*2**30,freeInodes:100}});
-  const denied=run(route==='shell'?clippyTarget(target):target,{...memory,NTS_GATE_STEP:'clippy',NTS_GATE_STEP_ATTEMPT:'disk',NTS_GATE_STEP_RESULT:receipt});
-  assert.notEqual(denied.status,0);
-  assert.equal(existsSync(capture),false,'a disk refusal never starts Cargo');
-  const instrument=readStepInstrument(receipt,'clippy','disk');
-  assert.equal(instrument?.kind,'disk-capacity');assert.match(instrument!.reason,/disk build admission/);
+  const memory=ownMemory(join(root,'owned'),{disk:{freeBytes:39*2**30,freeInodes:100}});
+  await whileWaitingForDisk(route==='shell'?'sh':process.execPath,route==='shell'?[join(tree,'tooling/gate/all.sh'),'--call','clippy']:[join(tree,'tooling/gate/clippy.ts')],
+    {cwd:tree,env:{...fixtureEnvironment(t),PATH:[bin,dirname(process.execPath),'/usr/bin'].join(':'),CARGO_TARGET_DIR:route==='shell'?clippyTarget(target):target,NTS_JOBS:undefined,...memory}},wait=>{
+      assert.equal(wait.what,'Clippy');assert.equal(wait.freeBytes,39*2**30);
+      assert.equal(existsSync(capture),false,'below the floor Clippy waits before Cargo starts');
+    });
 });

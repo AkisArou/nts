@@ -13,7 +13,8 @@ import {removable, captureRunTemporary, finishRunTemporary, pruneRunTemporaries,
 import {newTestScratch} from "./test-scratch.ts";
 // The free-disk reading is injected: what these tests decide must not depend
 // on the machine's own free disk.
-const roomy={freeBytes:()=>Number.MAX_SAFE_INTEGER};
+// Room the disk observation and its floor are both supplied for.
+const roomy={freeBytes:()=>Number.MAX_SAFE_INTEGER,minimumFreeBytes:0};
 function fixture(t:{after(fn:()=>void):void}) {
  const home=newTestScratch("run-temporary-home");t.after(()=>{removable(home);rmSync(home,{recursive:true,force:true});});
  const run=(name:string)=>join(home,".cache/runs",name);

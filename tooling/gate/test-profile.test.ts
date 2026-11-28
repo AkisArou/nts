@@ -9,27 +9,28 @@ import {dirname,join} from 'node:path';
 import {createRequire} from 'node:module';
 import {assertTestArtifact,assertTestInvocation,assertTestProfileManifest,assertPreparedInnerTests,testInvocation,TEST_PROFILE_MANIFEST,TEST_ROUTES} from './test-profile.ts';
 import {inspectCargoTestCalls,inspectShellCargoTests} from './test-profile-audit.ts';
-import {fixtureEnvironment,assignTestValues} from './test-environment.ts';
+import {fixtureEnvironment} from './test-environment.ts';
 import {newTestScratch} from './test-scratch.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {moduleClosure} from './module-closure.ts';
 import {inspectRecordPublications} from './test-readiness.ts';
 import {ownMemory} from './test-memory.ts';
 import {readStepInstrument} from './step-result.ts';
+import {whileWaitingForDisk} from './disk-wait-fixture.ts';
 
 const manifest=readFileSync(TEST_PROFILE_MANIFEST,'utf8');
-for(const route of TEST_ROUTES)test(route+' reports owned disk shortage before Cargo, through its actual command',t=>{
+for(const route of TEST_ROUTES)test(route+' waits for its disk floor before Cargo, through its actual command',async t=>{
   const root=newTestScratch('test-profile-disk');t.after(()=>rmSync(root,{recursive:true,force:true}));
   const capture=join(root,'cargo-started'),bin=join(root,'bin'),receipt=join(root,'result.json');mkdirSync(bin);
   writeFileSync(join(root,'Cargo.toml'),'[workspace]\n'+manifest.split(/(?=^\[)/m).find(part=>part.startsWith('[profile.nts-dev]')));
   writeFileSync(join(bin,'cargo'),`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(capture)},'started');process.exit(7);\n`,{mode:0o755});
-  const memory=ownMemory(join(root,'owned'),{disk:{freeBytes:45*2**30,freeInodes:100}});
+  const memory=ownMemory(join(root,'owned'),{disk:{freeBytes:39*2**30,freeInodes:100}});
   const command=['test-profile.ts',route,...(route==='inner'?['--no-run']:[])];
-  const result=spawnSync(process.execPath,[new URL(command[0]!,import.meta.url).pathname,...command.slice(1)],{cwd:root,encoding:'utf8',env:{...fixtureEnvironment(t),...memory,PATH:bin,CARGO_TARGET_DIR:join(root,'target'),CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,NTS_GATE_STEP:'control',NTS_GATE_STEP_ATTEMPT:'disk',NTS_GATE_STEP_RESULT:receipt}});
-  assert.equal(result.status,2,result.stdout+result.stderr);assert.match(result.stderr,/DiskBuildAdmissionError: disk build admission/);
-  assert.equal(existsSync(capture),false,'the actual Cargo owner was never invoked');
-  const row=readStepInstrument(receipt,'control','disk')!;
-  assert.equal(row.verdict,'INSTRUMENT');assert.equal(row.kind,'disk-capacity');assert.equal(row.disk?.shortBytes,2**30);
+  await whileWaitingForDisk(process.execPath,[new URL(command[0]!,import.meta.url).pathname,...command.slice(1)],{cwd:root,env:{...fixtureEnvironment(t),...memory,PATH:bin,CARGO_TARGET_DIR:join(root,'target'),CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,NTS_GATE_STEP:'control',NTS_GATE_STEP_ATTEMPT:'disk',NTS_GATE_STEP_RESULT:receipt}},wait=>{
+    assert.equal(wait.what,'the '+route+' Rust test build');assert.equal(wait.freeBytes,39*2**30);
+    assert.equal(existsSync(capture),false,'the actual Cargo owner is not invoked before admission');
+    assert.equal(existsSync(receipt),false,'a wait publishes no instrument');
+  });
 });
 
 test('a real Rust compile error with ample owned disk stays a product failure',t=>{
@@ -43,18 +44,6 @@ test('a real Rust compile error with ample owned disk stays a product failure',t
   assert.equal(readStepInstrument(receipt,'tests','compile'),undefined,'a compiler error emits no instrument authority');
 });
 
-test('the actual workspace replay keeps its primary disk receipt when no traced Cargo artifact exists',async t=>{
-  await setupOracleTestEnvironment();
-  const root=newTestScratch('tests-replay-disk');t.after(()=>rmSync(root,{recursive:true,force:true}));
-  const env=oracleTestEnvironment(t),receipt=join(root,'disk.json');
-  ownMemory(dirname(env.NTS_HOST_OBSERVATIONS!),{disk:{freeBytes:45*2**30,freeInodes:100}});
-  assignTestValues(env,{CARGO_TARGET_DIR:join(root,'target'),CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,
-    NTS_RUST_INPUT_TRACE:join(root,'trace'),NTS_GATE_STEP:'tests',NTS_GATE_STEP_ATTEMPT:'disk',NTS_GATE_STEP_RESULT:receipt});
-  const ran=spawnSync(process.execPath,[new URL('./tests.mjs',import.meta.url).pathname],{cwd:fileURLToPath(new URL('../..',import.meta.url)),env,encoding:'utf8',maxBuffer:16*2**20});
-  assert.equal(ran.status,2,ran.stdout+ran.stderr);
-  const row=readStepInstrument(receipt,'tests','disk');assert.equal(row?.kind,'disk-capacity',ran.stdout+ran.stderr);
-  assert.equal(row?.disk?.shortBytes,2**30);assert.equal(existsSync(join(root,'trace/artifacts.json')),false);
-});
 test('the run seal verifier is a node-only leaf, so test entries cannot inherit launcher selection',()=>{
   assert.deepEqual(moduleClosure(['tooling/differential/oracle-seal/main.ts']),['tooling/differential/oracle-seal/main.ts']);
   const config=new OracleFilesystem().projectFor(fileURLToPath(new URL('../differential/oracle-seal/main.ts',import.meta.url)));

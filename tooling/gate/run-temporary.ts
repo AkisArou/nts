@@ -1,6 +1,7 @@
 // Only registered, closed run/tmp roots are an evictable cache. Logs, published
 // artifacts and other scratch roots are outside this policy.
 import {hostObservations,type HostObservations} from "./host-observations.ts";
+import {diskFloor} from "./disk-floors.ts";
 import {createHash,randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {chmodSync,existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from "node:fs";
@@ -9,7 +10,6 @@ import {basename,dirname,join,resolve,relative,isAbsolute} from "node:path";
 import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 
 export const FAILED_TEMP_MAX_BYTES=8*2**30;
-export const TEMP_DISK_FLOOR_BYTES=40*2**30;
 export type RunTemporary={path:string;parent:string;dev:number;ino:number;uid:number;enclosing?:RunTemporary;creation?:{token:string;parentDev:number;parentIno:number}};
 /** Acquisition authority belongs to the launcher context, not the observable
  * dependency capability or its canonical identity. */
@@ -214,7 +214,9 @@ function dropOracleImages(owned:RunTemporary,home:string,host?:HostObservations)
  * eviction by the disk floor from one by the size bound. */
 export function pruneRunTemporaries(home:string,options:PruneOptions={}) {
   const directory=registry(home),removed:string[]=[],protectedPaths:string[]=[];
-  const maxBytes=options.maxBytes??FAILED_TEMP_MAX_BYTES,minimumFreeBytes=options.minimumFreeBytes??TEMP_DISK_FLOOR_BYTES;
+  // Closed failures yield to their filesystem's disk floor (disk-floors.ts).
+  let minimumFreeBytes:number|null=options.minimumFreeBytes??null;
+  const maxBytes=options.maxBytes??FAILED_TEMP_MAX_BYTES,floor=()=>minimumFreeBytes??=diskFloor((options.host??hostObservations()).disk(directory).mount).floorBytes;
   let freeBytes:number|null=null;
   const bounds=()=>({free_bytes:freeBytes,minimum_free_bytes:minimumFreeBytes,max_bytes:maxBytes});
   if (!existsSync(directory)) return {removed,protected:protectedPaths,retained_bytes:0,...bounds()};
@@ -247,7 +249,7 @@ export function pruneRunTemporaries(home:string,options:PruneOptions={}) {
   const free=options.freeBytes ?? (()=>(options.host??hostObservations()).disk(directory).freeBytes);
   for (const entry of entries) {
     freeBytes=free();
-    if (total<=maxBytes && freeBytes>=minimumFreeBytes) break;
+    if (total<=maxBytes && freeBytes>=floor()) break;
     try {
       assertRunTemporary(entry.owned,home);
       removable(entry.owned.path);rmSync(entry.owned.path,{recursive:true});rmSync(entry.file);

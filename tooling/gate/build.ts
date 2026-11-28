@@ -25,18 +25,14 @@ export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process
   if(env.NTS_BUILD_DOCTESTS==='1'&&(!preparation||resolve(preparation)!==preparation))
     throw new ToolingInstrumentError('tooling-setup','build: doctests needs an absolute preparation receipt');
   if(preparation)rmSync(preparation,{force:true});
-  // One admission for the whole build: the caller's when it handed one
-  // (DISK_BUILD_ADMISSION), and the doctest preparation's Cargo runs inside it.
-  const release=(profile==='nts-dev'||preparation)?new DiskCapacity({env}).beginBuild({root:cwd,target:resolve(cwd,env.CARGO_TARGET_DIR??'target'),outputs:['nts-dev']}):undefined;
-  if(release)env={...env,...release.env};
-  try{
-    if(!rest.includes('--no-compiler')){
-      const ran=cargoSync(['build','--profile',profile!],{cwd,env,stdio:'inherit'});
-      if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
-      if(ran.status!==0)return ran.status??2;
-    }
-    return preparation?await runTestProfile('doctests-build',[],env,cwd,{artifacts:preparation}):0;
-  }finally{release?.();}
+  // The build's target filesystem must be above its floor (statfs).
+  if(profile==='nts-dev'||preparation)await new DiskCapacity({env}).admit(resolve(cwd,env.CARGO_TARGET_DIR??'target'),'the '+profile+' build');
+  if(!rest.includes('--no-compiler')){
+    const ran=cargoSync(['build','--profile',profile!],{cwd,env,stdio:'inherit'});
+    if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
+    if(ran.status!==0)return ran.status??2;
+  }
+  return preparation?await runTestProfile('doctests-build',[],env,cwd,{artifacts:preparation}):0;
 }
 
 runAsCommand(import.meta.url,async()=>{

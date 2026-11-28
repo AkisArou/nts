@@ -95,8 +95,7 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   assertTestProfileManifest(readFileSync(resolve(cwd,'Cargo.toml'),'utf8'));
   // Validate the exact values handed to spawn, not a separate policy projection.
   assertTestInvocation(invocation);
-  const release=new DiskCapacity({env:invocation.env}).beginBuild({root:cwd,target:resolve(invocation.profileDirectory,'..'),outputs:['nts-dev']});
-  try{
+  await new DiskCapacity({env:invocation.env}).admit(resolve(invocation.profileDirectory,'..'),'the '+route+' Rust test build');
   const child=spawn(process.execPath,[CARGO_OWNER,...invocation.args],{cwd,env:invocation.env,detached:true,stdio:['inherit','pipe','inherit']});
   let group:ReturnType<typeof ownedProcessGroup>;
   let pending='',artifacts=0,buildFinished=false,problem:unknown;
@@ -147,7 +146,6 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   if(evidence?.requireFresh)console.log('doctests: reused '+artifacts+' fresh Cargo artifacts; compiled 0');
   return status;
   }finally{unregister();}
-  }finally{release();}
 }
 
 /** inner.ts owns preparation; this module owns only the Cargo invocation.

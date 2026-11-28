@@ -2,9 +2,11 @@
 import {realpathSync,writeSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {ToolingInstrumentError,publishToolingFailure} from './instrument.ts';
+import {DiskFullError,ToolingInstrumentError,diskFull,publishToolingFailure} from './instrument.ts';
 
 function reportFailure(error:unknown):unknown{
+  // An ENOSPC that reaches the entry is the disk's, not the command's verdict.
+  if(!(error instanceof ToolingInstrumentError)&&diskFull(error))error=new DiskFullError(error);
   if(error instanceof ToolingInstrumentError)try{publishToolingFailure(error);}
   catch(publication){return new AggregateError([error,publication],'command instrumentation publication failed');}
   return error;

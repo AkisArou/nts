@@ -25,8 +25,11 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // **Memory pressure is a wait, never a verdict.** A step the runner reports as
 // an instrument failure of kind memory-pressure runs again, alone, in a run
 // whose reservation waits until memory allows, keeping every result that
-// completed. Any other unfinished measurement holds the change for a person;
-// only a step that ran and failed refuses it.
+// completed. **A full disk is a wait too**: a step whose own error was ENOSPC
+// (instrument kind disk-full) runs again once, after its filesystem admits
+// again by statfs; a second disk-full holds the change by name, never
+// retried again. Any other unfinished measurement holds the change for a
+// person; only a step that ran and failed refuses it.
 //
 // **A landing stops at its first red step.** The runner runs with
 // NTS_GATE_FAIL_FAST, so the first step that runs and FAILs stops the run:
@@ -50,9 +53,9 @@ import { gateCommand } from "../gate/affinity.ts";
 import {ENVIRONMENT_EXPERIMENT} from '../gate/canonical-environment.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { gateEnvironmentError } from "../gate/environment.ts";
-import { instrumentPolicy,readStepInstrument,DiskBuildAdmissionError,type DiskBuildRefusal } from "../gate/step-result.ts";
+import { instrumentPolicy,readStepInstrument,type DiskBuildRefusal } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
-import {DiskCapacity,DISK_BUILD_ADMISSION,type BuildAdmission} from '../gate/disk-capacity.ts';
+import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import { STANDING_GATE_POLICY } from "../gate/verdict-policy.ts";
 import { cpus } from "node:os";
@@ -239,8 +242,6 @@ export function launcherEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJ
   const own = { ...env };
   delete own[ENVIRONMENT_CONTEXT];
   delete own[ENVIRONMENT_EXPERIMENT];
-  // A build admission is handed only by the owner that admitted it.
-  delete own[DISK_BUILD_ADMISSION];
   return own;
 }
 
@@ -353,10 +354,14 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
         }
         // Taken over: the selection's peak goes to its history before the build starts.
         await closeSelection(handover);
+        let diskFullRetried = false;
         for (let attempt = 1; ; attempt++) {
           options.signal?.throwIfAborted();
           const built = await buildCompiler(options, selected.node, launcher, { ...owned, ...hold.env }, attempt);
-          if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
+          if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "disk-full") {
+            if (diskFullRetried) built.reason = `disk full twice: ${built.reason}`;
+            else { diskFullRetried = true; await readmitDisk(options, launcher, owned, [preparationName]); continue; }
+          } else if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
           if(built.verdict==='PASS'&&preparationName==='doctests'){
             const {name:_name,binaries:_binaries,...evidence}=built;doctestPreparation=evidence;
           }else results.push(built);
@@ -409,6 +414,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime):Promise<
 async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, rest: readonly string[],
   results: StepResult[], finish: (state: Ran["state"], message: string) => Ran, hold: Reservation | undefined,closeBuildHold:()=>Promise<void>): Promise<Ran> {
   const rows = new Map<string, StepResult>();
+  const diskFull = new Set<string>();
   let pending = [...rest];
   for (let attempt = 1; pending.length; attempt++) {
     options.signal?.throwIfAborted();
@@ -418,9 +424,16 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
     if (attempt === 1) await closeBuildHold();
     if ("held" in measured) { for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held }); results.push(...rest.map(step => rows.get(step)!)); return finish("held", measured.held); }
     for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
-    const retry = measured.rows.filter(row => row.verdict === "INSTRUMENT" && instrumentPolicy(row.instrument?.kind, row.instrument?.completedFailures)?.disposition === "retry");
+    // A second disk-full is held by name; the first runs again once.
+    for (const row of measured.rows) if (row.instrument?.kind === "disk-full" && diskFull.has(row.name)) rows.set(row.name, { ...rows.get(row.name)!, reason: `disk full twice: ${row.reason ?? "ENOSPC"}` });
+    const retry = measured.rows.filter(row => row.verdict === "INSTRUMENT" && instrumentPolicy(row.instrument?.kind, row.instrument?.completedFailures)?.disposition === "retry"
+      && !(row.instrument?.kind === "disk-full" && diskFull.has(row.name)));
     if (retry.length && attempt >= (options.attempts ?? 3)) break;
-    if (retry.length) options.hold?.(`memory pressure kept ${retry.map(r => r.name).join(" ")} from measuring: they run again once memory allows`);
+    const full = retry.filter(row => row.instrument?.kind === "disk-full").map(row => row.name);
+    for (const name of full) diskFull.add(name);
+    const pressured = retry.filter(row => row.instrument?.kind !== "disk-full").map(row => row.name);
+    if (pressured.length) options.hold?.(`memory pressure kept ${pressured.join(" ")} from measuring: they run again once memory allows`);
+    if (full.length) await readmitDisk(options, launcher, owned, full);
     pending = retry.map(row => row.name);
   }
   results.push(...rest.map(step => rows.get(step) ?? { name: step, verdict: "NOT RUN" as const, reason: "the runner did not report it" }));
@@ -449,14 +462,18 @@ async function finishSteps(options: RunOptions, node: string, launcher: NodeJS.P
  * waited.
  */
 async function buildCompiler(options: RunOptions, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, attempt: number): Promise<StepResult> {
-  let admission:BuildAdmission|undefined;
   try{
-    // The build's one admission: the build owner it starts runs inside it, never admitting the same build again (#951).
-    admission=new DiskCapacity({env:{...launcher,...owned}}).beginBuild({root:options.tree,target:options.target,outputs:['nts-dev']});
-    return await buildCompilerAdmitted(options,node,launcher,{...owned,...admission.env},attempt);
-  }catch(error){options.signal?.throwIfAborted();return {name:options.steps.includes('build')?'build':'doctests',verdict:'INSTRUMENT',reason:String(error),log:preparationLog(options,attempt),
-    ...(error instanceof DiskBuildAdmissionError?{instrument:{kind:error.kind,verdict:'INSTRUMENT',disk:error.disk}}:{})};}
-  finally{admission?.();}
+    await new DiskCapacity({env:{...launcher,...owned}}).admit(options.target,`landing build of ${options.commit.slice(0,12)}`,
+      {signal:options.signal,report:line=>appendFileSync(preparationLog(options,attempt),line+'\n')});
+    return await buildCompilerAdmitted(options,node,launcher,owned,attempt);
+  }catch(error){options.signal?.throwIfAborted();return {name:options.steps.includes('build')?'build':'doctests',verdict:'INSTRUMENT',reason:String(error),log:preparationLog(options,attempt)};}
+}
+/** Before a disk-full step runs again: its filesystem admits by statfs,
+ * reclaiming and waiting while it is below its floor. */
+async function readmitDisk(options: RunOptions, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, steps: readonly string[]): Promise<void> {
+  options.hold?.(`disk full (ENOSPC) in ${steps.join(" ")}: they run again once, when the disk admits again`);
+  await new DiskCapacity({env:{...launcher,...owned}}).admit(options.target,`landing rerun of ${steps.join(" ")} after a full disk`,
+    {signal:options.signal,report:line=>appendFileSync(join(options.run,'disk.log'),line+'\n')});
 }
 function preparationLog(options:RunOptions,attempt:number):string{
   const name=options.steps.includes('build')?'build':'doctest-preparation';

@@ -11,10 +11,19 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import type {Ran} from './run.ts';
-import {readSummary,verdictOf} from '../full-check/measure.ts';
-import {diskRetry} from './service.ts';
 
-function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:{build?:string[]}={}):Ran{
+/** A waiter in the run's unit: once a disk wait is recorded, the disk returns to `freeBytes`. */
+const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
+    import {DiskCapacity} from ${JSON.stringify(new URL('../gate/disk-capacity.ts',import.meta.url).href)};
+    import {ownMemory} from ${JSON.stringify(new URL('../gate/test-memory.ts',import.meta.url).href)};
+    import {waitFor} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+    const capacity=new DiskCapacity({env:${JSON.stringify(f.memory)},pool:null});
+    let ended=false;
+    const readmitted=waitFor('a recorded disk wait',()=>capacity.diskWaits().length>0,{stopped:()=>ended?'the run ended without one':undefined})
+      .then(()=>ownMemory(${JSON.stringify(join(f.own,'memory'))},{disk:{freeBytes:${freeBytes},freeInodes:100}}));
+  `;
+
+function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:{build?:string[]}={},prelude=''):Ran{
   const unit='nts-test-disk-run-'+randomUUID(),output=join(f.own,'drained.json');
   t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{env:fixtureEnvironment(t),stdio:'ignore',encoding:'utf8'});});
   const code=generatedJavaScript(`
@@ -24,9 +33,11 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
     import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
     import {declareOwnMembers} from ${JSON.stringify(new URL('../gate/test-cgroup-members.ts',import.meta.url).href)};
     declareOwnMembers(${JSON.stringify(f.memory)},[process.pid]);
+    ${prelude}
     let result;
     registerCommandCloser('disk run fixture',{close:context=>durableRecord(${JSON.stringify(output)},{result,context,ledger:readLedger(${JSON.stringify(f.memory.NTS_MEMORY_LEDGER)})})});
     result=await runLanding(${JSON.stringify(f.options(steps,{...(commit?{commit}:{}),...extra}))});
+    ${prelude?'ended=true;await readmitted;':''}
   `);
   const env=fixtureEnvironment(t),setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
   const ran=spawnTest('systemd-run',['--user','--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code],{env,encoding:'utf8'});
@@ -35,26 +46,23 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
   return terminal.result;
 }
 
-test('compiler and doctest-only preparation disk refusals drain without an immediate retry',t=>{
+test('a compiler or doctest preparation below the floor waits for statfs, then runs',t=>{
   for(const steps of [['build','tests'],['doctests']]){
-  const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:45*2**30,freeInodes:100}});
-  const result=inUnit(t,f,steps);
-  assert.equal(result.state,'held',result.message);assert.equal(result.steps[0]?.verdict,'INSTRUMENT',result.message);
-  assert.equal(result.steps[0]?.instrument?.kind,'disk-capacity');assert.equal(result.steps[0]?.instrument?.disk?.shortBytes,2**30);
-  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),steps.includes('build')?['build INSTRUMENT','tests NOT RUN']:['doctests INSTRUMENT']);
-  assert.equal(result.steps[0]?.attempt,undefined);
-  if(steps.includes('build'))assert.equal(result.steps[1]?.needs,'build');
-  assert.match(result.message,/needs 1073741824 more bytes/);
-  // The service's own decision on this run: wait for disk room, then retry.
-  assert.deepEqual(diskRetry({tree:f.tree,target:f.target},result)?.map(row=>row.shortBytes),[2**30]);
+  const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:39*2**30,freeInodes:100}});
+  const result=inUnit(t,f,steps,undefined,{},readmit(f,60*2**30));
+  assert.equal(result.state,'green',result.message);
+  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),steps.includes('build')?['build PASS','tests PASS']:['doctests PASS']);
+  const log=readFileSync(join(f.run,(steps.includes('build')?'build':'doctest-preparation')+'.log'),'utf8');
+  assert.match(log,/disk: landing build of [0-9a-f]{12} waits for disk: 39\.0 GiB free, below the 40\.0 GiB floor/);
+  assert.match(log,/admitted after \d+ s/);
   }
 });
 
 /**
  * The landing's build through the real build owner (tooling/gate/build.ts),
- * which admits its own build unless handed one. The command first moves the
- * fixture's disk observation, as other trees' builds did between the
- * landing's admission and its build's command on 2026-11-21 (#951).
+ * which reads its own disk again. The command first moves the fixture's disk
+ * observation, as other trees' builds did between the landing's admission and
+ * its build's command on 2026-11-21 (#951).
  */
 function buildOwner(t:TestContext,f:ReturnType<typeof fixture>,freeBytes:number,{target='"$CARGO_TARGET_DIR"',cargo}:{target?:string;cargo?:string}={}):{commit:string;build:string[]}{
   copyModuleClosure(['tooling/gate/build.ts'],f.tree);
@@ -74,43 +82,29 @@ ${cargo===undefined?'':`PATH=${JSON.stringify(bin)}:"$PATH" `}CARGO_TARGET_DIR=$
   return {commit:head.stdout.trim(),build:[script]};
 }
 
-test('the build owner runs inside the landing\'s admission when the disk moves below the floor after it',t=>{
+test('the build owner waits for statfs when the disk moves below the floor after the landing admitted it',t=>{
   const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:60*2**30,freeInodes:100}});
   const {commit,build}=buildOwner(t,f,39*2**30);
-  const result=inUnit(t,f,['build'],commit,{build});
-  assert.equal(result.state,'green',result.message+'\n'+readFileSync(join(f.run,'build.log'),'utf8'));
+  const result=inUnit(t,f,['build'],commit,{build},readmit(f,60*2**30));
+  const log=readFileSync(join(f.run,'build.log'),'utf8');
+  assert.equal(result.state,'green',result.message+'\n'+log);
   assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),['build PASS']);
+  assert.match(log,/the nts-dev build waits for disk: 39\.0 GiB free/);
 });
 
-test('the build owner\'s typed disk refusal holds the landing for disk, whatever its exit status',t=>{
-  // A build of another target is another admission: the owner refuses it and exits 2.
-  const f=fixture(t);ownMemory(join(f.own,'memory'),{disk:{freeBytes:60*2**30,freeInodes:100}});
-  const {commit,build}=buildOwner(t,f,45*2**30,{target:'"$CARGO_TARGET_DIR/other"'});
-  const result=inUnit(t,f,['build','tests'],commit,{build});
-  assert.equal(result.state,'held',result.message);
-  assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),['build INSTRUMENT','tests NOT RUN']);
-  const [built,tests]=result.steps;
-  assert.equal(built?.instrument?.kind,'disk-capacity');assert.equal(built?.instrument?.disk?.target,join(f.target,'other'));
-  const short=built?.instrument?.disk?.shortBytes;assert.ok(short!==undefined&&short>0);
-  assert.match(result.message,new RegExp(`^build: disk build admission: .* needs ${short} more bytes`));
-  assert.equal(tests?.needs,'build');
-  assert.deepEqual(diskRetry({tree:f.tree,target:f.target},result)?.map(row=>row.shortBytes),[short]);
-});
-
-test('the actual test-profile core step preserves the disk cause through the gate and full-check reader',t=>{
-  const f=fixture(t);
-  copyModuleClosure(['tooling/gate/test-profile.ts'],f.tree);
-  const shell=join(f.tree,'tooling/gate/all.sh'),before=readFileSync(shell,'utf8');
-  writeFileSync(shell,before.replace('  case $control in',`  [ "$step" = tests ] && exec node "$(dirname "$0")/test-profile.ts" workspace\n  case $control in`));
-  for(const args of [['add','.'],['commit','-qm','private actual disk routes']]){
-    const wrote=spawnTest('git',gitArguments(args),{cwd:f.tree,env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(wrote.status,0,wrote.stderr);
+test('a disk-full step runs again once after readmission; a second disk-full holds the landing by name',t=>{
+  for(const control of ['disk-full','always-disk-full']){
+    const f=fixture(t);f.control('tests',control);
+    const result=inUnit(t,f,['tests']);
+    const [tests]=result.steps;
+    if(control==='disk-full'){
+      assert.equal(result.state,'green',result.message);assert.equal(tests?.verdict,'PASS');assert.equal(tests?.attempt,2);
+    }else{
+      assert.equal(result.state,'held',result.message);assert.equal(tests?.verdict,'INSTRUMENT');assert.equal(tests?.instrument?.kind,'disk-full');
+      assert.equal(tests?.attempt,2,'retried once, never again');
+      assert.match(result.message,/tests INSTRUMENT: disk full twice: disk full \(ENOSPC\)/);
+    }
   }
-  const head=spawnTest('git',gitArguments(['rev-parse','HEAD']),{cwd:f.tree,env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(head.status,0,head.stderr);
-  ownMemory(join(f.own,'memory'),{disk:{freeBytes:45*2**30,freeInodes:100}});
-  const result=inUnit(t,f,['tests'],head.stdout.trim());
-  assert.equal(result.state,'held',result.message);
-  for(const row of result.steps){assert.equal(row.verdict,'INSTRUMENT',JSON.stringify(row));assert.equal(row.instrument?.kind,'disk-capacity');}
-  const read=readSummary(f.run,head.stdout.trim(),['tests']);assert.deepEqual(read.steps,{tests:'HELD'});assert.equal(verdictOf(read.steps),'held');
 });
 
 test('a compile error in the real build owner publishes no instrument and refuses the change',t=>{
@@ -124,5 +118,4 @@ test('a compile error in the real build owner publishes no instrument and refuse
   assert.deepEqual(result.steps.map(row=>row.name+' '+row.verdict),['build FAIL','tests NOT RUN']);
   assert.equal(result.steps[0]?.reason,'exit 101');assert.equal(result.steps[0]?.instrument,undefined);
   assert.equal(result.steps[1]?.needs,'build');
-  assert.equal(diskRetry({tree:f.tree,target:f.target},result),undefined);
 });

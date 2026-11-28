@@ -25,7 +25,7 @@ import {createWithdrawalWatch} from './withdrawal-watch.ts';
 import { recordLines, type Ran, type RunOptions } from "./run.ts";
 import { scratchRepo } from "./scratch-repo.ts";
 import { landingCpuMeasure,landingSelection, type Selection } from "./selection.ts";
-import { diskRetry,drain,machineConfig, prepareTree, prune, recordCosts, type Config } from "./service.ts";
+import { drain,machineConfig, prepareTree, prune, recordCosts, type Config } from "./service.ts";
 import {holder} from './lock.ts';
 import {lockChild} from './lock-fixture.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
@@ -38,7 +38,6 @@ import {testScratch} from '../gate/test-scratch.ts';
 import {pathToFileURL} from 'node:url';
 import {waitFor,spawnTest} from '../gate/test-wait.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {DiskBuildAdmissionError} from '../gate/step-result.ts';
 import {declareOwnMembers} from '../gate/test-cgroup-members.ts';
 import {holdSelection} from './selection-memory.ts';
 import {readLedger} from '../gate/memory-ledger.ts';
@@ -281,55 +280,38 @@ test("a held check waits aside, and lands once retried", async t => {
   assert.equal(f.queue.result(ea.id)!.state, "landed");
 });
 
-test('a disk-held entry lets a no-build landing pass and returns at its original arrival after a release',async t=>{
-  const f=service(t),a=f.task('fix/disk',{'src/disk.txt':'build\n'}),b=f.task('fix/docs',{'docs/disk.md':'no build\n'});
+test('a disk-held entry lets a no-build landing pass and returns at its original arrival once statfs admits',async t=>{
+  const f=service(t,{diskRecheckMs:20}),a=f.task('fix/disk',{'src/disk.txt':'build\n'}),b=f.task('fix/docs',{'docs/disk.md':'no build\n'});
   f.pool.give('fix/docs');
-  ownMemory(dirname(f.s.env.NTS_HOST_OBSERVATIONS!),{disk:{freeBytes:53*2**30,freeInodes:100}});
-  const temporary=f.pool.capacity.tryTemporary(join(f.s.dir,'capture'),2**30).lease;assert.ok(temporary);
+  const observations=dirname(f.s.env.NTS_HOST_OBSERVATIONS!);
+  ownMemory(observations,{disk:{freeBytes:39*2**30,freeInodes:100}});
+  // Reclamation's candidate measurement (du) runs only inside a reclaim, which is paced.
+  const capacity=f.pool.capacity,reclaim=capacity.reclaim.bind(capacity),allocated=capacity.host.allocatedBytes;
+  let reclaims=0,reads=0,reclaiming=false;
+  capacity.reclaim=((...args:Parameters<typeof capacity.reclaim>)=>{reclaims++;reclaiming=true;try{return reclaim(...args);}finally{reclaiming=false;}}) as typeof capacity.reclaim;
+  capacity.host.allocatedBytes=path=>{assert.ok(reclaiming,'no du outside a reclaim: '+path);return allocated(path);};
+  const reading=capacity.reading.bind(capacity);capacity.reading=path=>{reads++;return reading(path);};
   const ea=f.submit('fix/disk',a.sha),eb=f.submit('fix/docs',b.sha);
-  const green=f.config.runSteps;let attempts=0;
+  const green=f.config.runSteps;let built=0;
   f.config.select=(_base,_tip,paths)=>({selection:selection(paths.every(path=>path.startsWith('docs/'))?[]:['build']),kind:'other',interop:null,doctests:null});
-  f.config.runSteps=async options=>{
-    attempts++;
-    try{const release=f.pool.capacity.beginBuild({root:options.tree,target:options.target,outputs:['nts-dev']});release();}
-    catch(error){
-      assert.ok(error instanceof DiskBuildAdmissionError);
-      // A landing's steps after its build wait on it (run.ts's NOT RUN rows name the preparation they need).
-      return {state:'held',message:error.message,run:options.run,pending:[],refresh:[],wall_s:0,steps:[{name:'build',verdict:'INSTRUMENT',reason:error.message,instrument:{kind:error.kind,disk:error.disk}},
-        {name:'tests',verdict:'NOT RUN',needs:'build',reason:'needs build preparation, which is INSTRUMENT'}]};
-    }
-    return green(options);
-  };
+  f.config.runSteps=async options=>{if(options.steps.includes('build'))built++;return green(options);};
   let finished=false;const running=drain(f.config).finally(()=>{finished=true;});
-  t.after(async()=>{temporary.release();await running;});
-  await waitFor('the no-build entry lands past the disk hold',()=>f.queue.result(eb.id)?.state==='landed'&&f.queue.status().message?.startsWith('waiting for disk:')===true,{stopped:()=>finished?'service ended before the release':undefined});
-  assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(attempts,1,'no repeated build under the unchanged shortage');
+  t.after(async()=>{ownMemory(observations,{disk:{freeBytes:60*2**30,freeInodes:100}});await running;});
+  await waitFor('the no-build entry lands past the disk hold',()=>f.queue.result(eb.id)?.state==='landed'&&f.queue.status().message?.startsWith('waiting for disk:')===true,{stopped:()=>finished?'service ended below the floor':undefined});
+  assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(built,0,'no build starts below the floor');
   assert.equal(f.queue.checking(),null,'the held entry owns no running check');
-  assert.deepEqual(existsSync(f.pool.capacity.stateFile)?JSON.parse(readFileSync(f.pool.capacity.stateFile,'utf8')).claims:[],[],
-    'the refused build owns no claim; completed pool operations may leave an empty claim file');
   const status=landingStatus(f.s.root,f.config.home,0);
-  assert.equal(status.service.running,true);assert.equal(status.service.state,'held');assert.equal(status.checking,null);
-  assert.match(status.service.message!,new RegExp(`waiting for disk: ${ea.id} needs 1073741824 more bytes`));
-  assert.match(status.service.message!,/automatic retry/);assert.equal(status.held[0]?.retryWhen,'disk-capacity');
-  assert.match(statusText(status),new RegExp(`waiting for disk: ${ea.id}`));assert.match(statusText(status),/automatic retry when disk permits/);
-  temporary.release();
+  assert.equal(status.service.state,'held');assert.equal(status.checking,null);
+  assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; no run reservation is held`);
+  assert.equal(status.held[0]?.retryWhen,'disk-capacity');assert.match(statusText(status),/automatic retry when disk permits/);
+  const before=reads;
+  await waitFor('the waiting service to re-read statfs',()=>reads>=before+5,{stopped:()=>finished?'service ended below the floor':undefined});
+  assert.equal(reclaims,1,'re-reading statfs never reclaims again before RECLAIM_AGAIN_MS');
+  ownMemory(observations,{disk:{freeBytes:40*2**30,freeInodes:100}});
   const result=await running;
-  assert.equal(result.state,'drained');assert.equal(attempts,2);
+  assert.equal(result.state,'drained');assert.equal(built,1);
   assert.deepEqual(result.answered.map(row=>[row.id,row.state]),[[ea.id,'held'],[eb.id,'landed'],[ea.id,'landed']]);
-  assert.equal(f.queue.result(ea.id)?.state,'landed');assert.equal(f.queue.held().length,0);
   assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')),f.logs.join('\n'));
-});
-
-test('only a run that disk admission alone kept from finishing waits for disk',()=>{
-  const tree='/fixture/tree',target='/fixture/target';
-  const disk={kind:'shortfall' as const,root:tree,target,outputs:['nts-dev' as const],shortBytes:92524544,freeBytes:42857148416,floorBytes:40*2**30,buildReservedBytes:0,temporaryReservedBytes:0};
-  const build={name:'build',verdict:'INSTRUMENT' as const,reason:'disk',instrument:{kind:'disk-capacity',verdict:'INSTRUMENT',disk}};
-  const after=(needs:string)=>({name:'tests',verdict:'NOT RUN' as const,needs,reason:`needs ${needs} preparation, which is INSTRUMENT`});
-  assert.deepEqual(diskRetry({tree,target},{steps:[build,after('build')]}),[disk],'steps that need the refused build wait with it');
-  assert.equal(diskRetry({tree,target},{steps:[build,{name:'tests',verdict:'NOT RUN',reason:'needs build preparation, which is INSTRUMENT'}]}),undefined,'a reason text is no cause');
-  assert.equal(diskRetry({tree,target},{steps:[build,after('doctests')]}),undefined,'a row stopped by another step is held for a person');
-  assert.equal(diskRetry({tree,target},{steps:[build,{name:'clippy',verdict:'FAIL'}]}),undefined);
-  assert.equal(diskRetry({tree,target},{steps:[{...build,instrument:{kind:'tooling-setup',verdict:'INSTRUMENT'}},after('build')]}),undefined);
 });
 
 test('restart reads main version-1 disk-held results without a kind and returns them to the queue',async t=>{
@@ -344,58 +326,22 @@ test('restart reads main version-1 disk-held results without a kind and returns 
   assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')));
 });
 
-test('a target-fenced entry waits by intent identity and retries after retirement without claiming a byte shortfall',async t=>{
-  const f=service(t),task=f.task('fix/fenced',{'src/fenced.txt':'build\n'}),entry=f.submit('fix/fenced',task.sha);
-  const capacity=f.pool.capacity,intent=capacity.state.begin(f.config.target,'reclaim');
-  const green=f.config.runSteps;let attempts=0;
-  f.config.select=()=>({selection:selection(['build']),kind:'other',interop:null,doctests:null});
-  f.config.runSteps=async options=>{
-    attempts++;
-    try{const release=capacity.beginBuild({root:options.tree,target:options.target,outputs:['nts-dev']});release();}
-    catch(error){
-      assert.ok(error instanceof DiskBuildAdmissionError);assert.equal(error.disk.kind,'target-fenced');
-      assert.equal('shortBytes' in error.disk,false);
-      return {state:'held',message:error.message,run:options.run,pending:[],refresh:[],wall_s:0,
-        steps:[{name:'build',verdict:'INSTRUMENT',instrument:{kind:error.kind,disk:error.disk}}]};
-    }
-    return green(options);
-  };
-  let finished=false,retired=false;const running=drain(f.config).finally(()=>{finished=true;});
-  // Join the controller before scratchRepo's cleanup hooks remove its inputs.
-  void running.catch(()=>{});
-  const retire=()=>{if(!retired){capacity.state.end(intent);retired=true;}};
-  try{
-    await waitFor('service names the target fence',()=>f.queue.status().message?.includes('target-fenced')===true,
-      {stopped:()=>finished?'service ended before intent retirement':undefined});
-    assert.equal(f.queue.result(entry.id)?.state,'held');assert.equal(attempts,1);
-    assert.ok(f.queue.status().message!.includes(intent.id));assert.ok(f.queue.status().message!.includes(intent.identity));
-    assert.doesNotMatch(f.queue.status().message!,/more bytes/);
-    retire();
-    assert.equal((await running).state,'drained');assert.equal(attempts,2);assert.equal(f.queue.result(entry.id)?.state,'landed');
-  }finally{retire();await running;}
-});
-
 test('withdrawing a disk-held entry answers it immediately and the idle service exits',async t=>{
-  const f=service(t),a=f.task('fix/disk-withdraw',{'src/withdraw-disk.txt':'build\n'});
-  ownMemory(dirname(f.s.env.NTS_HOST_OBSERVATIONS!),{disk:{freeBytes:52*2**30,freeInodes:100}});
+  const f=service(t,{diskRecheckMs:20}),a=f.task('fix/disk-withdraw',{'src/withdraw-disk.txt':'build\n'});
+  const observations=dirname(f.s.env.NTS_HOST_OBSERVATIONS!);
+  ownMemory(observations,{disk:{freeBytes:39*2**30,freeInodes:100}});
   const ea=f.submit('fix/disk-withdraw',a.sha);
-  f.config.runSteps=async options=>{
-    let error:unknown;
-    try{const release=f.pool.capacity.beginBuild({root:options.tree,target:options.target,outputs:['nts-dev']});release();}
-    catch(problem){error=problem;}
-    assert.ok(error instanceof DiskBuildAdmissionError);
-    return {state:'held',message:error.message,run:options.run,pending:[],refresh:[],wall_s:0,steps:[{name:'build',verdict:'INSTRUMENT',instrument:{kind:error.kind,disk:error.disk}}]};
-  };
+  f.config.select=()=>({selection:selection(['build']),kind:'other',interop:null,doctests:null});
+  let built=0;const green=f.config.runSteps;f.config.runSteps=async options=>{built++;return green(options);};
   let finished=false;const running=drain(f.config).finally(()=>{finished=true;});
   t.after(async()=>{f.queue.withdraw(ea.id);await running;});
-  await waitFor('the service names the disk wait and its actual shortfall',()=>f.queue.status().message?.includes('waiting for disk: '+ea.id)===true,{stopped:()=>finished?'service ended before disk wait':undefined});
-  assert.match(f.queue.status().message!,/needs 1073741824 more bytes/);
+  await waitFor('the service names the disk wait',()=>f.queue.status().message?.startsWith('waiting for disk: '+ea.id)===true,{stopped:()=>finished?'service ended before disk wait':undefined});
   assert.equal(f.queue.checking(),null);assert.equal(f.queue.result(ea.id)?.state,'held');
   const cliHome=join(f.s.dir,'withdraw-home');mkdirSync(join(cliHome,'.cache'),{recursive:true});
   symlinkSync(f.config.home,join(cliHome,'.cache/nts-landing'));
   const withdrew=spawnTest(process.execPath,[new URL('./check.ts',import.meta.url).pathname,'withdraw',ea.id],{cwd:f.s.root,env:{...f.s.env,HOME:cliHome},encoding:'utf8'});
   assert.equal(withdrew.status,0,withdrew.stdout+withdrew.stderr);assert.match(withdrew.stdout,/withdrawn/);
-  assert.equal((await running).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');
+  assert.equal((await running).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');assert.equal(built,0);
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
 });
 

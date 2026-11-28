@@ -36,7 +36,7 @@ import {candidateEnvironmentFixture,candidateVersion,resolutionSubject,assertSes
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {nodeInstallation} from '../gate/toolchain-fixture.ts';
 import {removable as makeRemovable} from '../gate/run-temporary.ts';
-import {ToolingInstrumentError,DiskBuildAdmissionError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
+import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {readFailureIdentities,readSummary,verdictOf} from './measure.ts';
@@ -331,16 +331,17 @@ test("missing or invalid landing evidence is named and retains full-check rank",
   }
 });
 
-test('disk-short core results hold without a culprit and retry normally after owned room returns',async t=>{
+test('disk-full core results hold without a culprit and retry normally after owned room returns',async t=>{
   const repo=repository(t),commit=repo.commit({'a.txt':'unchanged product'},'records only'),gate=fakeGate(repo),now=new Date('2026-11-06T12:00:00Z');
-  const observed=join(repo.root,'owned-disk'),env={...fixtureEnvironment(t),...ownMemory(observed,{disk:{freeBytes:45*2**30,freeInodes:100}})};
+  const observed=join(repo.root,'owned-disk'),env={...fixtureEnvironment(t),...ownMemory(observed,{disk:{freeBytes:39*2**30,freeInodes:100}})};
   const capacity=new DiskCapacity({env,pool:null}),ordinary=gate.run.bind(gate);
   gate.steps=()=>({all:['tests','doctests'],wide:[]});
   gate.run=(...args)=>{
     const measurement=ordinary(...args);
-    try{const release=capacity.beginBuild({root:repo.root,target:join(repo.root,'target'),outputs:['nts-dev']});release();return measurement;}
-    catch(error){
-      assert.ok(error instanceof DiskBuildAdmissionError);
+    // A step that met a full disk: its own error was ENOSPC.
+    if(capacity.reading(join(repo.root,'target')).admitted)return measurement;
+    {
+      const error=new DiskFullError(Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'}));
       const steps=args[1].map(name=>{
         const file=join(measurement.run,name+'.instrument.json');
         publishToolingFailure(error,{NTS_GATE_STEP:name,NTS_GATE_STEP_ATTEMPT:'core',NTS_GATE_STEP_RESULT:file});
@@ -353,7 +354,7 @@ test('disk-short core results hold without a culprit and retry normally after ow
   const fx=harness(repo,gate,{now});await cycle(fx);
   const held=readState(repo.layout.state);
   assert.equal(held.core.last_run?.verdict,'held');assert.deepEqual(held.culprits,[]);assert.deepEqual(fx.submitted,[]);assert.deepEqual(fx.told,[]);
-  assert.ok(fx.lines.some(line=>line.includes('disk build admission')));assert.ok(!fx.lines.some(line=>line.includes('culprit search')));
+  assert.ok(fx.lines.some(line=>line.includes('disk full (ENOSPC)')));assert.ok(!fx.lines.some(line=>line.includes('culprit search')));
   ownMemory(observed,{disk:{freeBytes:100*2**30,freeInodes:100}});now.setMinutes(now.getMinutes()+31);
   await cycle(fx);
   assert.equal(readState(repo.layout.state).core.last_run?.verdict,'green');assert.equal(repo.git.commit('refs/heads/verified'),commit);

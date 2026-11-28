@@ -1,13 +1,16 @@
 // A failed instrument is evidence to wait, never evidence against a landing.
 import { readFileSync } from "node:fs";
 import {ToolingInstrumentError,publishToolingFailure,publishInstrumentResult,readDiskBuildRefusal,type InstrumentResult} from '../differential/command-entry/instrument.ts';
-export {ToolingInstrumentError,DiskBuildAdmissionError,readDiskBuildRefusal,publishToolingFailure,type DiskBuildRefusal,type InstrumentResult} from '../differential/command-entry/instrument.ts';
+export {ToolingInstrumentError,DiskFullError,diskFull,readDiskBuildRefusal,publishToolingFailure,type DiskBuildRefusal,type InstrumentResult} from '../differential/command-entry/instrument.ts';
 export type {StepDiagnostics,DiagnosticsSummary} from './run-diagnostics.ts';
 type Disposition={verdict:InstrumentResult["verdict"];disposition:"retry"|"operator-hold"|"verdict"};
 export const INSTRUMENT_DISPOSITIONS={
   "memory-pressure":{verdict:"INSTRUMENT",disposition:"retry"},
-  // The run releases its memory; the service retries only after disk admits.
+  // A refusal held before statfs admission; read for that history only.
   "disk-capacity":{verdict:"INSTRUMENT",disposition:"operator-hold"},
+  // ENOSPC: infrastructure. Its owner retries it once, after its filesystem
+  // admits again; a second is held by name (landing/run.ts).
+  "disk-full":{verdict:"INSTRUMENT",disposition:"retry"},
   "hung":{verdict:"NOT RUN",disposition:"operator-hold"},
   "runaway":{verdict:"NOT RUN",disposition:"operator-hold"},
   "tooling-setup":{verdict:"INSTRUMENT",disposition:"operator-hold"},

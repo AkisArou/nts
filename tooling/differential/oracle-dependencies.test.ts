@@ -228,16 +228,16 @@ test('an unrelated dirty file does not block dependency capture reuse',async t=>
   f.write('docs/outside.md','dirty outside-only change\n');
   assert.equal(await captureDependencies(cap),ready);assert.deepEqual(readFileSync(join(dirname(ready),'semantic.json')),before);
 });
-test('a completed cold capture publishes its claim receipt and releases disk after drain',async t=>{
+test('a completed cold capture publishes its admission receipt and leaves no disk wait',async t=>{
   const f=installFixture(t),cap=f.cap('disk-lifetime'),env=canonicalFixture(cap),capacity=new DiskCapacity({env});
   const ready=await captureDependencies(cap,undefined,env);
   const receipt=JSON.parse(readFileSync(join(dirname(ready),'admission.json'),'utf8'));
   assert.equal(receipt.admitted,true);assert.equal(receipt.claim.bytes,2**30);assert.equal(receipt.claim.pid,process.pid);
-  assert.equal(capacity.snapshot(f.parent).temporaryReservedBytes,0);
-  assert.equal(await captureDependencies(cap,undefined,env),ready,'a ready hit needs no second claim');
-  assert.equal(capacity.snapshot(f.parent).temporaryReservedBytes,0);
+  assert.equal(capacity.diskWaits().length,0);
+  assert.equal(await captureDependencies(cap,undefined,env),ready,'a ready hit needs no second admission');
+  assert.equal(capacity.diskWaits().length,0);
 });
-test('a real failed producer drains before its temporary claim is released',async t=>{
+test('a real failed producer drains and leaves no disk wait',async t=>{
   const f=installFixture(t);
   f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.0","dependencies":{"nts-missing-disk-control":"0.0.0"}}\n');
   f.git('add','packages/one/package.json');f.git('commit','-qm','Make the real frozen install fail');
@@ -246,41 +246,11 @@ test('a real failed producer drains before its temporary claim is released',asyn
   const receipt=JSON.parse(readFileSync(join(directory,'admission.json'),'utf8'));assert.equal(receipt.admitted,true);assert.ok(receipt.claim.id);
   const command=JSON.parse(readFileSync(join(directory,'command.json'),'utf8'));assert.ok(Number.isInteger(command.status)&&command.status!==0);
   assert.ok(readFileSync(join(directory,'failed.json'),'utf8').includes('tooling-setup'));
-  assert.equal(capacity.snapshot(f.parent).temporaryReservedBytes,0);
+  assert.equal(capacity.diskWaits().length,0);
 });
-for(const failedProducer of [false,true])test((failedProducer?'failed producer':'published ready')+' plus refused disk release retains both lifetime facts',async t=>{
-  const f=installFixture(t);
-  if(failedProducer){
-    f.write('packages/one/package.json','{"name":"owned-one","version":"1.0.0","dependencies":{"nts-missing-disk-control":"0.0.0"}}\n');
-    f.git('add','packages/one/package.json');f.git('commit','-qm','Make the real frozen install fail');
-  }
-  const cap=f.cap('refused-release'),env=canonicalFixture(cap),capacity=new DiskCapacity({env}),directory=join(cap.directory,'node-'+process.versions.node);
-  const original=DiskCapacity.prototype.tryTemporary;
-  t.mock.method(DiskCapacity.prototype,'tryTemporary',function(this:DiskCapacity,path:string,bytes:number){
-    const attempt=original.call(this,path,bytes),lease=attempt.lease;if(!lease)return attempt;
-    return {...attempt,lease:{...lease,release:()=>{
-      // Only this fixture's actual acquired claim state is made incompatible.
-      writeFileSync(this.temporaryStateFile,'{"version":2,"future":"keep"}\n');lease.release();
-    }}};
-  });
-  let observed:unknown;
-  try{await captureDependencies(cap,undefined,env);assert.fail('release refusal must not return a successful lifetime');}catch(error){observed=error;}
-  assert.match(String(observed),/oracle dependency cleanup failed/);assert.match(String(observed),/version/);
-  assert.equal(existsSync(join(directory,'ready.json')),!failedProducer);
-  assert.throws(()=>capacity.snapshot(f.parent),/version/,'release did not overwrite incompatible state');
-  if(failedProducer){
-    assert.ok(observed instanceof AggregateError);assert.equal(observed.errors.length,2);assert.match(String(observed.errors[0]),/capture not measured|install|lockfile/);
-    const failed=JSON.parse(readFileSync(join(directory,'failed.json'),'utf8'));assert.equal(failed.kind,'tooling-setup');assert.doesNotMatch(failed.reason,/cleanup failed/);
-    await assert.rejects(captureDependencies(cap,undefined,env),error=>error instanceof ToolingInstrumentError&&error.kind==='tooling-setup'&&/capture failed/.test(error.message));
-  }else{
-    assert.ok(observed instanceof ToolingInstrumentError);assert.equal(observed.kind,'tooling-cleanup');
-    assert.equal(existsSync(join(directory,'failed.json')),false,'capacity cleanup does not poison a valid image');
-    assert.equal(await captureDependencies(cap,undefined,env),join(directory,'ready.json'),'the next call reuses the ready image without acquiring capacity again');
-  }
-});
-test('canceling an admission wait never owns or leaks temporary bytes',async t=>{
+test('canceling an admission wait ends its wait record',async t=>{
   const f=installFixture(t),cap=f.cap('canceled-disk-wait');
-  ownMemory(join(f.parent,'memory'),{disk:{freeBytes:40*2**30,freeInodes:100}});
+  ownMemory(join(f.parent,'memory'),{disk:{freeBytes:40*2**30-1,freeInodes:100}});
   const env=canonicalFixture(cap),capacity=new DiskCapacity({env}),controller=new AbortController(),pending=captureDependencies(cap,controller.signal,env);
   let stopped:string|undefined;
   const ended=pending.then(()=>{stopped='capture completed before admission wait';return undefined;},error=>{stopped=String(error);return error;});
@@ -289,9 +259,9 @@ test('canceling an admission wait never owns or leaks temporary bytes',async t=>
       try{readFileSync(join(cap.directory,'node-'+process.versions.node,'started.json'));return true;}
       catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
     },{stopped:()=>stopped});
-    assert.equal(capacity.snapshot(f.parent).temporaryReservedBytes,0);controller.abort();
+    await waitFor('the capture\'s recorded disk wait',()=>capacity.diskWaits().length===1,{stopped:()=>stopped});controller.abort();
     assert.match(String(await ended),/abort|cancel/i);
-    assert.equal(capacity.snapshot(f.parent).temporaryReservedBytes,0);
+    assert.equal(capacity.diskWaits().length,0);
   }finally{controller.abort();await ended;}
 });
 test('a dirty workspace input blocks dependency capture',async t=>{

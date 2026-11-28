@@ -10,7 +10,7 @@ import {hostObservations} from './host-observations.ts';
 import {ownMemory} from './test-memory.ts';
 import {buildGeneration,completeBuild} from './build-completion.ts';
 import {DiskCapacity} from './disk-capacity.ts';
-import {DiskBuildAdmissionError} from '../differential/command-entry/instrument.ts';
+import {TemporaryAdmission} from './admission.ts';
 import {reclaimDisk,profileMarker,ProfileMarkerError,targetProfiles,diskTrash,DISK_TRASH,assertNoUnitUsers,assertUnitTreeUnused,parseUnitTreeOwnership,type UnitTreeOwnership,type ReclaimOwnership,type ReclaimTarget} from './disk-reclamation.ts';
 import {GateResource} from './gate-resource.ts';
 import {acquire,processIdentity,withLock} from '../landing/lock.ts';
@@ -136,8 +136,9 @@ function fixture(t:TestContext){
     if(name==='nts-dev'||name==='clippy')completeBuild(tree,name,path);
     return path;
   };
-  const options={pool:{dir,git:{root:s.root,env:s.env}},host,coldBytes:7*GiB,
-    snapshot:()=>({freeBytes:free(),floorBytes:40*GiB,reservedBytes:0}),protectedRoots:()=>[],services:[] as ReclaimTarget[],ownership:((_tree,_target)=>{}) as ReclaimOwnership};
+  // Watermarks one and two 7 GiB builds above a 40 GiB floor.
+  const options={pool:{dir,git:{root:s.root,env:s.env}},host,watermarks:{lowBytes:47*GiB,highBytes:54*GiB},
+    freeBytes:free,protectedRoots:()=>[],services:[] as ReclaimTarget[],ownership:((_tree,_target)=>{}) as ReclaimOwnership};
   return {s,dir,env,host,tree,output,options,outputs,setFree:(bytes:number)=>{initialFree=bytes;}};
 }
 
@@ -151,14 +152,14 @@ test('a second process completes admission before the reclaimer leaves its owner
   const source=generatedJavaScript(`
 import {DiskCapacity} from ${JSON.stringify(new URL('./disk-capacity.ts',import.meta.url).href)};
 const capacity=new DiskCapacity();
-const release=capacity.beginBuild({root:${JSON.stringify(join(f.s.dir,'independent'))},target:${JSON.stringify(target)},outputs:['clippy']});
-process.stdout.write('admission-published');release();`);
+capacity.admitSync(${JSON.stringify(target)},'an independent build');
+process.stdout.write('admission-published');`);
   const report=reclaimDisk({...f.options,host,state,ownership:()=>{
     now+=45_000;
     if(entered++)return;
     events.push('ownership-entered');
     // The parent cannot finish this barrier until the child has published and
-    // released its independent claim. No scheduler deadline decides the test.
+    // been admitted. No scheduler deadline decides the test.
     const child=spawnTest(process.execPath,['--input-type=module','-e',source],{env:{...f.s.env,...f.env},encoding:'utf8'});
     assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'admission-published');
     events.push('admission-published','ownership-released');
@@ -178,29 +179,6 @@ test('allocation and ownership scans use only the tree fence, and a replaced tar
   assert.ok(scans>0);assert.deepEqual(report.removed,[]);
   assert.equal(readFileSync(join(profile,'user-data'),'utf8'),'retained');
   assert.ok(existsSync(saved));assert.match(report.kept.map(row=>row.reason).join('\n'),/identity changed/);
-});
-
-test('an old-style build claim between preparation and commit retains the target without advancing generation',t=>{
-  const f=fixture(t),tree=f.tree('1'),profile=f.output(tree,'debug',16*GiB);
-  const capacity=new DiskCapacity({env:f.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:()=>{}}});
-  const run=capacity.transactions.run.bind(capacity.transactions);let inserted=false,publications=0;
-  capacity.transactions.run=(operation,path,body,wait,options)=>{
-    if(operation==='reclaim-detach-publish'){
-      publications++;
-      if(!inserted){
-        inserted=true;const generation=capacity.state.read().generation;
-        withLock(join(f.dir,'.lock'),()=>durableRecord(capacity.stateFile,{version:1,claims:[{
-          id:'old-build',pid:process.pid,identity:processIdentity(process.pid),root:tree,target:profile,outputs:['clippy'],
-        }]}));
-        assert.equal(capacity.state.read().generation,generation);
-      }
-    }
-    return run(operation,path,body,wait,options);
-  };
-  const report=capacity.reclaim(f.dir)!;
-  assert.equal(inserted,true);assert.ok(publications>0);assert.deepEqual(report.removed,[]);
-  assert.equal(readFileSync(join(profile,'built'),'utf8'),'immutable artifact');
-  assert.match(report.kept.map(row=>row.reason).join('\n'),/live lease or build claim/);
 });
 
 test('a legacy Git move after preparation cancels before the atomic detach',t=>{
@@ -229,7 +207,7 @@ test('a build admitted after the detach gets a fresh target outside the drainer 
     const lock=acquire(join(f.dir,'.lock'));assert.ok(lock);lock.release();
     assert.equal(existsSync(profile),false,'detach committed before the new admission');
     f.outputs.delete(profile);f.outputs.set(payload,16*GiB);
-    release=capacity.beginBuild({root:tree,target:profile,outputs:['clippy']});
+    capacity.admitSync(profile,'a new build');release=()=>{};
     mkdirSync(join(profile,'clippy'),{recursive:true});writeFileSync(join(profile,'clippy','new-build'),'new owner');
     assert.equal(readFileSync(join(payload,'built'),'utf8'),'immutable artifact');remove();
   }});
@@ -249,7 +227,7 @@ test('a crash between rename and the detach record repairs bounded checkout link
 import {reclaimDisk} from ${JSON.stringify(pathToFileURL(join(stage,'tooling/gate/disk-reclamation.ts')).href)};
 import {hostObservations} from ${JSON.stringify(new URL('./host-observations.ts',import.meta.url).href)};
 const host=hostObservations();
-reclaimDisk({pool:${JSON.stringify(f.options.pool)},host,coldBytes:7*2**30,snapshot:()=>({freeBytes:44*2**30,floorBytes:40*2**30,reservedBytes:0}),protectedRoots:()=>[],services:[],ownership:()=>{}});`);
+reclaimDisk({pool:${JSON.stringify(f.options.pool)},host,watermarks:{lowBytes:47*2**30,highBytes:54*2**30},freeBytes:()=>44*2**30,protectedRoots:()=>[],services:[],ownership:()=>{}});`);
   const child=spawnTest(process.execPath,['--input-type=module','-e',script],{env:{...f.s.env,...f.env},encoding:'utf8'});
   assert.equal(child.status,79,child.stderr);assert.equal(existsSync(tree),false);
   const [entry]=diskTrash(f.dir,f.host.wallNow());assert.ok(entry);assert.ok(existsSync(join(entry.path,'payload','Cargo.toml')));
@@ -278,7 +256,7 @@ test('a service profile completed during ownership inspection is retained',t=>{
   assert.match(report.kept.map(row=>row.reason).join('\n'),/no longer obsolete/);
 });
 
-test('a service intent fences output beside the checkout, including a builder of its parent target',t=>{
+test('a service intent fences output beside the checkout, including its parent target',t=>{
   const f=fixture(t),tree=join(f.s.dir,'service'),target=join(f.s.dir,'external-target');mkdirSync(tree);
   writeFileSync(join(tree,'Cargo.toml'),'[workspace]\n');
   const old=f.output(tree,'debug',16*GiB),profile=join(target,'debug');
@@ -287,10 +265,8 @@ test('a service intent fences output beside the checkout, including a builder of
   let fenced=false,inspections=0;
   const report=reclaimDisk({...f.options,services:[{tree,target,service:true}],ownership:()=>{
     assert.equal(++inspections,1,'a refused admission only observes the trash and cannot invalidate its owner');
-    assert.throws(()=>capacity.beginBuild({root:tree,target,outputs:['clippy']}),error=>{
-      assert.ok(error instanceof DiskBuildAdmissionError);assert.equal(error.disk.kind,'target-fenced');
-      assert.equal(error.disk.intent!.root,profile);fenced=true;return true;
-    });
+    const intent=capacity.fencedBy(target);
+    assert.ok(intent);assert.equal(intent.operation,'reclaim');assert.equal(intent.root,profile);fenced=true;
   }});
   assert.equal(fenced,true);assert.deepEqual(report.removed.map(row=>row.root),[profile],JSON.stringify(report));
 });
@@ -351,7 +327,6 @@ test('pressure reclaims an explicitly detached task target and preserves every f
   writeWorkerPresence(tree,'884','detached',10);
   const before=f.s.git(['status','--porcelain','--untracked-files=all'],tree);
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
-  assert.deepEqual(capacity.activeLeases(),[],'detached tasks promise no cold build');
   const report=capacity.reclaim(f.dir)!;
   assert.deepEqual(report.removed.map(row=>[row.kind,row.tree,row.task,row.allocatedBytes]),[['detached-build-output',tree,'884',16*GiB]],JSON.stringify(report));
   assert.equal(existsSync(join(tree,'target')),false);
@@ -389,9 +364,8 @@ test('a reclaimed held profile rebuilds after task resume while its stray siblin
   const p=new Pool(f.dir,f.options.pool.git,()=>{},{host:f.host,users:()=>[],reclamation:{services:[],ownership:f.options.ownership}});
   const profile=join(tree,'target/nts-dev'),binary=join(profile,'resume-fixture');
   const build=()=>{
-    const release=p.capacity.beginBuild({root:tree,target:join(tree,'target'),outputs:['nts-dev']});
-    try{const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
-    finally{release();}
+    p.capacity.admitSync(join(tree,'target'),'the resumed build');
+    const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);
   };
   f.setFree(100*GiB);build();f.outputs.set(profile,16*GiB);
   const stray=join(tree,'target/experiment');writeFileSync(stray,'retained');
@@ -429,8 +403,6 @@ test('attached, absent, corrupt, future and mismatched presence records retain t
     const report=reclaimDisk(f.options);
     assert.deepEqual(report.removed,[],JSON.stringify(report));assert.ok(existsSync(join(tree,'target/debug')));assert.equal(readFileSync(join(tree,'target/stray'),'utf8'),'retained');
     assert.ok(report.kept.some(row=>row.reason.includes(state==='attached'||state==='missing'?'attached worker':file)),JSON.stringify(report));
-    const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
-    assert.equal(capacity.activeLeases().length,1,state+' protects its build promise');
   }
 });
 
@@ -478,7 +450,7 @@ test('detached targets recheck attachment and build claims after measuring',t=>{
       if(guard==='unit')assertUnitTreeUnused([tree],{unit:'queued-build.service',workingDirectory:tree,rootDirectory:'',commands:[]});
     }});
     assert.deepEqual(report.removed,[],JSON.stringify(report));assert.ok(existsSync(join(tree,'target')));
-    assert.match(report.kept.map(row=>row.reason).join('\n'),guard==='presence'?/attached worker/:guard==='claim'?/live lease or build claim/:/queued-build.service owns WorkingDirectory/);
+    assert.match(report.kept.map(row=>row.reason).join('\n'),guard==='presence'?/attached worker/:guard==='claim'?/protected pool tree/:/queued-build.service owns WorkingDirectory/);
   }
 });
 
@@ -582,18 +554,19 @@ test('a real non-dumpable C child in the nts unit keeps its root by name',async 
   }finally{child.stdin.end();await exited;}
 });
 
-test('a stale previous-boot lock and build claim confer no ownership after reboot',t=>{
+test('a stale previous-boot lock confers no ownership after reboot',t=>{
   const f=fixture(t),tree=f.tree('1'),debug=f.output(tree,'debug',16*GiB);
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
   const identity=processIdentity(process.pid);assert.ok(identity);
   const previousBoot=identity.replace(/^[^ ]+/,'00000000-0000-0000-0000-000000000000');assert.notEqual(previousBoot,identity);
   writeFileSync(join(f.dir,'.lock'),previousBoot+'\n');
-  writeFileSync(capacity.stateFile,JSON.stringify({version:1,claims:[{id:'previous-boot',pid:process.pid,identity:previousBoot,root:tree,target:join(tree,'target')}]}));
+  // Below the low watermark (52 GiB); the removal reaches the high one (64 GiB).
+  f.setFree(50*GiB);
   const report=capacity.reclaim(f.dir);assert.deepEqual(report?.removed.map(row=>row.root),[debug],JSON.stringify(report?.kept));
   assert.equal(existsSync(join(f.dir,'.lock')),false,JSON.stringify(report?.kept));
 });
 
-test('a live lease, dirty/unpublished/branched tree and unreadable owner remain named',t=>{
+test('a protected tree, dirty/unpublished/branched tree and unreadable owner remain named',t=>{
   const f=fixture(t),leased=f.tree('1'),dirty=f.tree('2'),unpublished=f.tree('3'),branched=f.tree('4'),unreadable=f.tree('5');
   f.output(leased,'debug');f.output(unreadable,'debug');
   writeFileSync(join(dirty,'README.md'),'not committed');
@@ -603,7 +576,7 @@ test('a live lease, dirty/unpublished/branched tree and unreadable owner remain 
     ownership:(tree)=>{if(tree===unreadable)throw Error('unreadable owned unit');}});
   for(const tree of [leased,dirty,unpublished,branched,unreadable])assert.ok(existsSync(tree),JSON.stringify(report?.kept));
   const text=report.kept.map(row=>row.reason).join('\n');
-  for(const expected of [/live lease/,/uncommitted/,/unpublished detached/,/branch remains owned/,/unreadable owned unit/])assert.match(text,expected,JSON.stringify(report?.kept));
+  for(const expected of [/protected pool tree/,/uncommitted/,/unpublished detached/,/branch remains owned/,/unreadable owned unit/])assert.match(text,expected,JSON.stringify(report?.kept));
 });
 
 test('ignored local data, aliased roots and held resource locks prevent deletion',t=>{
@@ -629,31 +602,29 @@ test('replacement between inventory and removal cannot borrow the acquired root 
   assert.equal(readFileSync(join(debug,'new'),'utf8'),'foreign generation',JSON.stringify(report?.kept));
 });
 
-test('snapshot never collects; explicit admission reclamation uses the same promises and owner',t=>{
+test('a reading never collects; an admission below the floor reclaims through the same owner',t=>{
   const f=fixture(t),tree=f.tree('1');f.output(tree,'debug',16*GiB);
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
-  assert.equal(capacity.snapshot(f.dir).freeBytes,44*GiB);assert.ok(existsSync(join(tree,'target/debug')));
+  assert.equal(capacity.reading(f.dir).freeBytes,44*GiB);assert.ok(existsSync(join(tree,'target/debug')));
   const service=join(f.s.dir,'builder');mkdirSync(service);
-  writeFileSync(join(service,'Cargo.toml'),'[workspace]\n[profile.nts-dev]\ndebug=0\n');
-  const release=capacity.beginBuild({root:service,target:join(service,'target')});
-  try{assert.equal(existsSync(join(tree,'target/debug')),false);assert.equal(capacity.snapshot(f.dir).reservedBytes,7*GiB);}
-  finally{release();}
+  capacity.admitSync(join(service,'target'),'a build',{report:line=>assert.fail('above the floor nothing waits: '+line)});
+  assert.ok(existsSync(join(tree,'target/debug')),'above the floor nothing is reclaimed');
+  f.setFree(39*GiB);
+  capacity.admitSync(join(service,'target'),'a build',{report:line=>assert.fail('reclamation readmits it: '+line)});
+  assert.equal(existsSync(join(tree,'target/debug')),false);assert.equal(capacity.reading(f.dir).freeBytes,55*GiB);
 });
 
-test('temporary acquisition reclaims before atomically claiming its bytes',t=>{
-  const f=fixture(t),tree=f.tree('1'),debug=f.output(tree,'debug',16*GiB);
+test('a temporary admission below the floor reclaims first, and holds no bytes',t=>{
+  const f=fixture(t),tree=f.tree('1'),debug=f.output(tree,'debug',16*GiB);f.setFree(39*GiB);
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
-  assert.equal(capacity.snapshot(f.dir).freeBytes,44*GiB);assert.ok(existsSync(debug));
-  const attempt=capacity.tryTemporary(join(f.s.dir,'capture'),GiB);
-  assert.ok(attempt.lease,'reclaim must preserve temporary admission');
-  try{
-    assert.equal(existsSync(debug),false);
-    assert.equal(attempt.snapshot.freeBytes,60*GiB);
-    assert.equal(capacity.snapshot(f.dir).temporaryReservedBytes,GiB);
-    const audit=JSON.parse(readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8'));
-    assert.equal(audit.root,debug);assert.equal(audit.kind,'obsolete-profile');
-  }finally{attempt.lease.release();}
-  assert.equal(capacity.snapshot(f.dir).temporaryReservedBytes,0);
+  const admission=new TemporaryAdmission({path:join(f.s.dir,'capture'),context:{kind:'standalone'},reservedBytes:GiB,host:f.host,capacity});
+  const attempt=admission.attempt({what:'a capture'});
+  assert.ok(attempt,'reclaim must preserve temporary admission');
+  assert.equal(existsSync(debug),false);
+  assert.equal(attempt.snapshot.freeBytes,55*GiB);
+  const audit=JSON.parse(readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').split('\n')[0]!);
+  assert.equal(audit.root,debug);assert.equal(audit.kind,'obsolete-profile');
+  attempt.lease.release();
 });
 
 test('process ownership includes cwd, executable and open files and refuses unreadability',t=>{
@@ -811,38 +782,36 @@ for(const cacheTag of [true,false])test('build admission reclaims surplus proven
   }
   const evidence=join(old,'target','unowned-scratch','evidence');mkdirSync(join(old,'target','unowned-scratch'));writeFileSync(evidence,'preserve this evidence');
   if(!cacheTag)rmSync(join(old,'target/CACHEDIR.TAG'));
-  f.setFree(46*GiB);
+  f.setFree(39*GiB);
   const root=join(f.s.dir,'builder');mkdirSync(root);writeFileSync(join(root,'Cargo.toml'),'[workspace]\n');
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:f.options.ownership}});
-  const release=capacity.beginBuild({root,target:join(root,'target')});
-  try{
-    assert.equal(existsSync(join(old,'target/nts-dev')),false);
-    assert.ok(existsSync(join(newest,'target/nts-dev')));
-    assert.equal(existsSync(join(newer,'target')),false,'pressure restores cold-build headroom while keeping one warm target');
-    assert.equal(readFileSync(evidence,'utf8'),'preserve this evidence');
-    assert.ok(capacity.snapshot(f.dir).availableBytes>=0);
-    const log=readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
-    assert.deepEqual(log.map(row=>row.root),[join(old,'target/clippy'),join(old,'target/nts-dev'),join(newer,'target')]);assert.ok(log.every(row=>row.kind==='free-build-output'));
-  }finally{release();}
+  capacity.admitSync(join(root,'target'),'a build',{report:line=>assert.fail('reclamation readmits it: '+line)});
+  assert.equal(existsSync(join(old,'target/nts-dev')),false);
+  assert.ok(existsSync(join(newest,'target/nts-dev')));
+  assert.equal(existsSync(join(newer,'target')),false,'pressure reclaims toward the high watermark while keeping one warm target');
+  assert.equal(readFileSync(evidence,'utf8'),'preserve this evidence');
+  assert.ok(capacity.reading(f.dir).admitted);
+  const log=readFileSync(join(f.dir,'.disk-reclaim.log'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(log.map(row=>row.root),[join(old,'target/clippy'),join(old,'target/nts-dev'),join(newer,'target')]);assert.ok(log.every(row=>row.kind==='free-build-output'));
 });
 
-test('a disk refusal lists every retained warm target, unknown sibling and ownership guard',t=>{
+test('a disk wait names every retained warm target, unknown sibling and ownership guard',t=>{
   const f=fixture(t),trees=['1','2','3'].map(f.tree);
   for(const tree of trees){f.output(tree,'nts-dev');f.output(tree,'clippy',GiB);}
   const extra=join(trees[2]!,'target/unowned-scratch');mkdirSync(extra);writeFileSync(join(extra,'evidence'),'kept');
   f.setFree(40*GiB-1);
   const root=join(f.s.dir,'builder');mkdirSync(root);
   const capacity=new DiskCapacity({env:f.s.env,host:f.host,pool:f.options.pool,reclamation:{services:[],ownership:()=>{throw Error('unit protected-build.service owns WorkingDirectory');}}});
-  assert.throws(()=>capacity.beginBuild({root,target:join(root,'target')}),error=>{
-    assert.ok(error instanceof DiskBuildAdmissionError);
-    assert.equal(error.disk.shortBytes,7*GiB+1);
-    for(const tree of trees)assert.ok(error.message.includes(tree),error.message);
-    assert.match(error.message,/one warm free target retained under pressure/);
-    assert.match(error.message,/unowned-scratch: unrecognized target content; writer: unknown/);
-    assert.match(error.message,/protected-build.service owns WorkingDirectory/);
-    return true;
-  });
-  assert.equal(existsSync(capacity.stateFile),false,'denial creates no build claim');
+  const lines:string[]=[];
+  capacity.admitSync(join(root,'target'),'a build',{everyMs:1,report:line=>{lines.push(line);if(lines.length===1)f.setFree(40*GiB);}});
+  const first=lines[0]!;
+  assert.match(first,/^disk: a build waits for disk: 40\.0 GiB free, below the 40\.0 GiB floor\nDisk reclamation:/);
+  for(const tree of trees)assert.ok(first.includes(tree),first);
+  assert.match(first,/one warm free target retained under pressure/);
+  assert.match(first,/unowned-scratch: unrecognized target content; writer: unknown/);
+  assert.match(first,/protected-build.service owns WorkingDirectory/);
+  assert.match(lines[1]!,/^disk: a build admitted after/);
+  assert.deepEqual(capacity.diskWaits(),[]);
 });
 
 for(const detached of [false,true])for(const guard of ['claim','marker','tracked','lock','unit'])test('granular profile deletion rechecks '+guard+' beside removal; detached '+detached,t=>{
@@ -864,7 +833,7 @@ for(const detached of [false,true])for(const guard of ['claim','marker','tracked
     }});
     assert.ok(existsSync(profile),JSON.stringify(report));
     const reason=report.kept.map(row=>row.reason).join('\n');
-    assert.match(reason,guard==='claim'?/live lease/:guard==='marker'?/JSON/:guard==='tracked'?detached?/tracked target content/:/uncommitted changes/:guard==='lock'?/resource lock is held/:/profile-builder.service/);
+    assert.match(reason,guard==='claim'?/protected pool tree/:guard==='marker'?/JSON/:guard==='tracked'?detached?/tracked target content/:/uncommitted changes/:guard==='lock'?/resource lock is held/:/profile-builder.service/);
   }finally{lock?.close();}
 });
 

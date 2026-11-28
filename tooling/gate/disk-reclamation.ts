@@ -1,7 +1,7 @@
 import {withBuildLock} from '../conformance/pin-lock.ts';
 import {targetScratch,type TargetLock} from '../full-check/keep.ts';
 import {DiskState,DiskTransactions,type DiskIntent} from './disk-transaction.ts';
-import {ClaimReceipt,GitReceipt,DetachRecord,linkMovedCheckout,prepareCheckoutRepair,readCheckoutMove,syncDiskDirectory,type CheckoutMove} from './disk-preparation.ts';
+import {GitReceipt,DetachRecord,linkMovedCheckout,prepareCheckoutRepair,readCheckoutMove,syncDiskDirectory,type CheckoutMove} from './disk-preparation.ts';
 import type {TreePin} from '../landing/tree-pin.ts';
 // Reclaim only rebuildable outputs and clean, unbuilt pool worktrees. The
 // owner prepares outside the pool lock, commits a bounded detach under it,
@@ -29,9 +29,12 @@ export type ReclaimReport={triggered:boolean;lockHeldMs:number;maxLockHeldMs:num
   removed:ReclaimRemoval[];kept:{root:string;reason:string;routine:boolean}[]};
 export type ReclaimOwnership=(tree:string,target:string,ownPin?:TreePin)=>readonly string[]|void;
 export type ReclaimOptions={
-  pool:{dir:string;git:Git};host:HostObservations;coldBytes:number;state?:DiskState;
-  claimReceipt?:()=>ClaimReceipt;
-  snapshot:()=>{freeBytes:number;floorBytes:number;reservedBytes:number};
+  pool:{dir:string;git:Git};host:HostObservations;state?:DiskState;
+  /** The filesystem's watermarks: reclamation is triggered below `lowBytes`
+   * free and stops once free reaches `highBytes` (disk-capacity.ts). */
+  watermarks:{lowBytes:number;highBytes:number};
+  /** The free bytes of the filesystem being reclaimed, by statfs. */
+  freeBytes:()=>number;
   protectedRoots:()=>readonly {root:string;target:string}[];
   services:readonly ReclaimTarget[];ownership:ReclaimOwnership;
   locked?:<T>(body:()=>T,operation?:string,root?:string)=>T;
@@ -327,7 +330,7 @@ function present(path:string):boolean{try{lstatSync(path);return true;}catch(err
 function drainTrash(options:ReclaimOptions,entry:string,locked:<T>(body:()=>T,operation?:string,root?:string)=>T,owner:GateResource):ReclaimRemoval|null{
   let open=true;
   try{
-    const row=readTrash(entry),payload=join(entry,'payload'),before=options.snapshot().freeBytes;
+    const row=readTrash(entry),payload=join(entry,'payload'),before=options.freeBytes();
     if(present(payload)){
       payloadIdentity(payload,row);
       if(row.checkout){
@@ -354,7 +357,7 @@ function drainTrash(options:ReclaimOptions,entry:string,locked:<T>(body:()=>T,op
     // Prepared but never renamed: the original remains outside our grant.
     const removal=row.state==='detached'?{...row.removal,freeBytesChange:0}:null;
     if(removal){
-        removal.freeBytesChange=options.snapshot().freeBytes-before;
+        removal.freeBytesChange=options.freeBytes()-before;
         const log=join(options.pool.dir,'.disk-reclaim.log');
         const seen=existsSync(log)&&readFileSync(log,'utf8').trim().split('\n').filter(Boolean).some(line=>(JSON.parse(line) as {trashId?:string}).trashId===row.id);
         if(!seen)appendFileSync(log,JSON.stringify({at:options.host.wallNow(),trashId:row.id,...removal})+'\n');
@@ -394,7 +397,7 @@ function emptyEnvelope(entry:string):boolean{
 }
 
 export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
-  const {pool,host,coldBytes}=options;
+  const {pool,host,watermarks}=options;
   const state=options.state??new DiskState(new DiskTransactions(join(pool.dir,".lock"),host));
   const take=options.locked??(<T>(body:()=>T,operation='reclaim-metadata',root=pool.dir)=>state.transactions.run(operation,root,body));
   const previousHeldMs=state.transactions.totalLockHeldMs;
@@ -431,9 +434,9 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
     catch(error){if(error instanceof ToolingInstrumentError)throw error;trashKept.push({root:entry.path,reason:'disk trash drain retained: '+errorText(error),routine:false});}
   }
 
-  const first=options.snapshot(),trigger=first.floorBytes+first.reservedBytes+coldBytes;
-  const report:ReclaimReport={get lockHeldMs(){return (options.locked&&!options.state?lockHeldMs:0)+state.transactions.totalLockHeldMs-previousHeldMs;},get maxLockHeldMs(){return Math.max(maxLockHeldMs,state.transactions.maximumLockHeldMs);},triggered:first.freeBytes<trigger,before:first.freeBytes,after:first.freeBytes,
-    triggerBytes:trigger,goalBytes:trigger+coldBytes,removed:recovered,kept:trashKept};
+  const first=options.freeBytes(),trigger=watermarks.lowBytes;
+  const report:ReclaimReport={get lockHeldMs(){return (options.locked&&!options.state?lockHeldMs:0)+state.transactions.totalLockHeldMs-previousHeldMs;},get maxLockHeldMs(){return Math.max(maxLockHeldMs,state.transactions.maximumLockHeldMs);},triggered:first<trigger,before:first,after:first,
+    triggerBytes:trigger,goalBytes:watermarks.highBytes,removed:recovered,kept:trashKept};
   if(!report.triggered&&!options.maintenance)return report;
   const keep=(root:string,error:unknown,routine=error instanceof TaskBranch)=>report.kept.push({root,reason:errorText(error),routine});
   const revision=gitRead(pool.git,['rev-parse','refs/heads/main']);
@@ -467,7 +470,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   const scratchKind=(name:string):'test-scratch'|'legacy-scratch'|null=>scratch.names[name]?'test-scratch':scratch.legacy.includes(name)||/^interop-[a-zA-Z0-9_-]+$/.test(name)?'legacy-scratch':null;
   const assertUnclaimed=(root:string):void=>{
     const owner=options.protectedRoots().flatMap(owner=>[owner.root,owner.target]).find(path=>under(resolve(path),root)||under(root,resolve(path)));
-    if(owner)throw Error('live lease or build claim: '+owner);
+    if(owner)throw Error('protected pool tree: '+owner);
   };
   const candidates:Candidate[]=[];
   const poolTargets:ReclaimTarget[]=registered().map(tree=>({tree:resolve(tree.path),target:join(tree.path,'target'),service:false}));
@@ -532,9 +535,8 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
   candidates.sort((a,b)=>rank[a.kind]-rank[b.kind]||a.movedAt-b.movedAt||a.root.localeCompare(b.root));
   for(const candidate of candidates){
     const {root,tree,kind}=candidate;
-    const snapshot=options.snapshot();report.after=snapshot.freeBytes;
-    const goal=snapshot.floorBytes+snapshot.reservedBytes+2*coldBytes;
-    if(report.triggered&&snapshot.freeBytes>=goal)break;
+    const freeBytes=options.freeBytes();report.after=freeBytes;
+    if(report.triggered&&freeBytes>=watermarks.highBytes)break;
     if(!report.triggered&&options.maintenance&&candidate.movedAt>=options.maintenance.before)continue;
     if(kind==='free-build-output'&&retained.has(candidate.target)){if(!report.kept.some(row=>row.root===candidate.target&&row.reason===warmReason))keep(candidate.target,warmReason,true);continue;}
     // A previous obsolete-profile removal may have consumed this candidate.
@@ -586,8 +588,6 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
       const entry=held.entry,drainer=held.drainer,payload=join(entry,'payload');
       let git:GitReceipt,policy:GitReceipt;
       const staged=state.prepared('reclaim-detach',root,()=>{
-        const claims=options.claimReceipt?.()??new ClaimReceipt([join(pool.dir,'.disk-builds.json'),join(pool.dir,'.disk-builds.json.temporaries.json')]);
-        try{
           state.assertIntent(held.intent!);
           certify();
           if(kind==='unbuilt-checkout'){
@@ -596,11 +596,11 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
             if(gitRead(pool.git,['ls-files','--stage','-z'],tree).split('\0').some(line=>line.startsWith('160000 ')))
               throw Error('submodule checkout is not a bounded relocation: '+tree);
           }
-          const before=options.snapshot().freeBytes;
+          const before=options.freeBytes();
           const ownerFacts=options.ownership(tree,kind==='unbuilt-checkout'?join(tree,'target'):root)??[];
           // Every provenance check is repeated after slow ownership inspection.
           certify();
-          const facts=['same dev/inode/uid and physical ancestors','no live lease/claim','resource lock held','no unit/cwd/exe/fd owner',candidate.branch?'explicit detached worker; task checkout retained':candidate.service?'service: obsolete generation only':'detached clean published worktree',...(candidate.lock?['writer mutex held: '+candidate.lock.path]:[]),...ownerFacts];
+          const facts=['same dev/inode/uid and physical ancestors','no protected root','resource lock held','no unit/cwd/exe/fd owner',candidate.branch?'explicit detached worker; task checkout retained':candidate.service?'service: obsolete generation only':'detached clean published worktree',...(candidate.lock?['writer mutex held: '+candidate.lock.path]:[]),...ownerFacts];
           const removal:ReclaimRemoval={root,kind,allocatedBytes,freeBytesChange:0,facts,...(candidate.branch?{tree,task:candidate.branch}:{})};
           if(!reclaimKinds.includes(kind))throw Error('unapproved disk reclamation kind: '+kind);
           const {dev,ino,uid}=candidate.identity[0]!;
@@ -609,8 +609,7 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
           // Preparation and its drainer acquisition are outside the pool lock.
           durableRecord(join(entry,'manifest.json'),manifest);
           const record=new DetachRecord(join(entry,'manifest.json'),{...manifest,state:'detached'});
-          return {claims,git,policy,manifest,record,before};
-        }catch(error){claims.close();throw error;}
+          return {git,policy,manifest,record,before};
       },approved=>{
         state.assertIntent(held.intent!);sameRoot(candidate.identity);
         // The shared lock is also the fence that pre-intent owners honor.
@@ -622,14 +621,14 @@ export function reclaimDisk(options:ReclaimOptions):ReclaimReport{
         return {entry,drainer,before:approved.before};
       },30_000,{
         capture:()=>{git=new GitReceipt(tree,[join(root,'.nts-complete.json')]);policy=new GitReceipt(pool.git.root);},
-        validate:approved=>approved.claims.valid()&&approved.git.valid()&&approved.policy.valid(),
-        dispose:approved=>{approved.claims.close();approved.record.close();},
+        validate:approved=>approved.git.valid()&&approved.policy.valid(),
+        dispose:approved=>approved.record.close(),
       });
       state.end(held.intent!);held.intent=undefined;
       held.lock?.close();held.lock=null;
       held.drainer=null; // drainTrash owns close, including on failure.
       const removal=drainTrash(options,staged.entry,locked,staged.drainer);
-      report.after=options.snapshot().freeBytes;
+      report.after=options.freeBytes();
       if(removal){removal.freeBytesChange=report.after-staged.before;report.removed.push(removal);}
     }catch(error){
       if(error instanceof ToolingInstrumentError)throw error;

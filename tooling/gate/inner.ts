@@ -55,7 +55,7 @@ import {assertTestLayout} from './test-layout.ts';
 import {DiskCapacity} from './disk-capacity.ts';
 import {randomUUID} from 'node:crypto';
 import {assignOwnedValues} from './environment-values.ts';
-import {DiskBuildAdmissionError,readStepInstrument} from './step-result.ts';
+import {readStepInstrument} from './step-result.ts';
 
 const ROOT = realpathSync(join(fileURLToPath(import.meta.url), "../../.."));
 let launchEnvironment:NodeJS.ProcessEnv=process.env;
@@ -148,11 +148,7 @@ function heavy(phase: Phase, command: string, args: readonly string[], env: Node
   const status=run(process.execPath, [ADMIT, "--key", phase.key, "--workers", String(phase.workers), "--at-most", String(most),
     "--memory-max", phase.memoryMax, "--what", `inner loop: ${phase.what}`, "--", ...bounded], child);
   const instrument=readStepInstrument(receipt,phase.key,attempt);
-  if(instrument?.kind==='disk-capacity'){
-    const error=new DiskBuildAdmissionError(instrument.disk!);
-    error.message=instrument.reason;
-    throw error;
-  }
+  if(instrument)console.error(`inner loop: ${phase.what}: ${instrument.kind}: ${instrument.reason}`);
   return status;
 }
 
@@ -226,12 +222,10 @@ function main(argv: readonly string[],capacity:DiskCapacity): number {
       step("clang-format", () => run("clang-format", ["--style=file", "--dry-run", "-Werror", ...runtimeC]))) &&
     step("clippy", () => heavy({ key: "inner-clippy", what: "clippy", memoryMax: "14G", workers: CARGO_WORKERS }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))})) &&
     step("build", () => {
-      const release=capacity.beginBuild({root:ROOT,target:launchEnvironment.CARGO_TARGET_DIR??join(ROOT,'target'),outputs:['nts-dev']});
-      try{
+      capacity.admitSync(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,'target'),'the inner loop compiler build');
       const status = heavy({ key: "inner-build", what: "the compiler", memoryMax: "14G", workers: CARGO_WORKERS }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
       compilerReady = status === 0;
       return status;
-      }finally{release();}
     }) &&
     // Even --keep-going cannot authorize tests against a failed build's stale binary.
     compilerReady &&

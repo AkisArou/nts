@@ -11,6 +11,7 @@ import {ownMemory} from './test-memory.ts';
 import {randomUUID} from 'node:crypto';
 import {spawnTest} from './test-wait.ts';
 import {durableRecord} from './durable-record.ts';
+import {whileWaitingForDisk} from './disk-wait-fixture.ts';
 
 test('listing doctests prepares the identical graph, including dev dependency features',t=>{
   const root=testScratch(t,'doctest-build'),target=join(root,'external-target');
@@ -66,14 +67,15 @@ test('listing doctests prepares the identical graph, including dev dependency fe
   assert.throws(()=>assertDoctestPreparation(env,root),/doctests needs successful shared build preparation/,'failed preparation invalidates the earlier successful receipt');
 });
 
-test('release preparation claims its nts-dev output before starting Cargo',t=>{
+test('release preparation waits for its disk floor before starting Cargo',async t=>{
   const root=testScratch(t,'doctest-build-disk');
-  const env={...fixtureEnvironment(t),...ownMemory(join(root,'owned'),{disk:{freeBytes:45*2**30,freeInodes:100}}),
+  const env={...fixtureEnvironment(t),...ownMemory(join(root,'owned'),{disk:{freeBytes:39*2**30,freeInodes:100}}),
     CARGO_TARGET_DIR:join(root,'target'),NTS_BUILD_DOCTESTS:'1',NTS_DOCTEST_PREPARATION:join(root,'prepared.json')};
-  const ran=spawnSync(process.execPath,[new URL('./build.ts',import.meta.url).pathname,'--profile','release'],{cwd:root,env,encoding:'utf8'});
-  assert.equal(ran.status,2,ran.stdout+ran.stderr);assert.match(ran.stderr,/disk build admission/);
-  assert.equal(existsSync(join(root,'target')),false,'disk refusal precedes any compiler output');
-  assert.equal(existsSync(env.NTS_DOCTEST_PREPARATION),false,'disk refusal leaves no successful receipt');
+  await whileWaitingForDisk(process.execPath,[new URL('./build.ts',import.meta.url).pathname,'--profile','release'],{cwd:root,env},wait=>{
+    assert.equal(wait.what,'the release build');assert.equal(wait.path,join(root,'target'));
+    assert.equal(existsSync(join(root,'target')),false,'the wait precedes any compiler output');
+    assert.equal(existsSync(env.NTS_DOCTEST_PREPARATION),false,'and leaves no successful receipt');
+  });
 });
 
 test('doctest execution refuses missing preparation before Cargo or disk admission',t=>{

@@ -11,7 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { COLD_TARGET_BYTES, describePool, DISK_MARGIN_BYTES, IDLE_LIMIT_MS, Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
+import { describePool, IDLE_LIMIT_MS, Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
 import {treeProcessFixture} from './tree-users-fixture.ts';
 import {treeUsers,TreeOwnershipUnavailable} from "./tree-users.ts";
 import { scratchRepo } from "./scratch-repo.ts";
@@ -20,22 +20,20 @@ import {hostObservations} from '../gate/host-observations.ts';
 import {completeBuild} from '../gate/build-completion.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
-import {testScratch} from '../gate/test-scratch.ts';
-import {lockChild,replaceOnce,LOCK_BARRIER} from './lock-fixture.ts';
-import {pathToFileURL} from 'node:url';
 import {workerPresence,workerPresenceFile} from './pool-presence.ts';
 import {DISK_TRASH} from '../gate/disk-reclamation.ts';
 import {GateResource} from '../gate/gate-resource.ts';
+import {replaceOnce} from './lock-fixture.ts';
 import {cargoSync} from '../gate/cargo.ts';
 import {spawnTest} from '../gate/test-wait.ts';
 import {acquire} from './lock.ts';
 import {TreePin} from './tree-pin.ts';
-import {randomUUID} from 'node:crypto';
-import {processIdentity} from './lock.ts';
-import {assertNoUnitUsers} from '../gate/disk-reclamation.ts';
+import {describeUsers} from './tree-users.ts';
 import {assertWritableState} from '../gate/state-version.ts';
 
 const GB = 2 ** 30, DAY = 86_400_000;
+/** The root filesystem's floor: a pool tree needs statfs free at or above it. */
+const FLOOR = 40 * GB;
 /** The tests' "now": git's clock and every idle time are read against it, never the machine's. */
 const NOW = Date.parse("2026-11-06T12:00:00Z");
 
@@ -71,38 +69,18 @@ test('pool inventory, input linking and ownership observations do not hold the s
   f.p.capacity.host.allocatedBytes=path=>{available();return original(path);};
   const p=new Pool(f.p.dir,f.p.git,()=>available(),{host:f.p.capacity.host,users:()=>{available();return [];},reclamation:{services:[],ownership:()=>available()}});
   p.init(1);p.take('fix/outside-pool-lock');p.detach('fix/outside-pool-lock');p.attach('fix/outside-pool-lock');p.give('fix/outside-pool-lock');
-  assert.ok(checks>4);assert.equal(p.trees()[0]!.state,'free');
+  assert.ok(checks>=4);assert.equal(p.trees()[0]!.state,'free');
 });
 
 test('a refused cold take retires only its empty pinned placeholder before Git add',t=>{
-  const f=pool(t,0);f.observe({freeBytes:41*GB,freeInodes:1000});
+  const f=pool(t,0);f.observe({freeBytes:FLOOR-1,freeInodes:1000});
   assert.throws(()=>f.p.take('pin-refusal'),PoolFull);
   const path=join(f.p.dir,'1');assert.equal(existsSync(path),false);assert.deepEqual(TreePin.users(path),[]);
   assert.deepEqual(f.p.trees(),[]);assert.equal(f.s.git(['worktree','list','--porcelain']).includes(path),false);
 });
 
-test('another process admits an unrelated build while a selected-tree pool operation stays active',t=>{
-  const f=pool(t,2),owned=f.observe({freeBytes:1000*GB,freeInodes:1000});let checked=false;
-  const p=new Pool(f.p.dir,f.p.git,tree=>{
-    const other=join(f.p.dir,tree.endsWith('/1')?'2':'1');
-    const intents=f.p.capacity.state.liveIntents();assert.ok(intents.some(intent=>intent.root===tree));assert.ok(intents.every(intent=>intent.root!==f.p.dir));
-    const source=generatedJavaScript(`
-import {DiskCapacity} from ${JSON.stringify(new URL('../gate/disk-capacity.ts',import.meta.url).href)};
-import {DiskBuildAdmissionError} from ${JSON.stringify(new URL('../gate/step-result.ts',import.meta.url).href)};
-const capacity=new DiskCapacity({pool:${JSON.stringify({dir:f.p.dir,git:f.p.git})}});
-const release=capacity.beginBuild({root:${JSON.stringify(other)},target:${JSON.stringify(join(other,'target'))},outputs:['clippy']});release();
-const temporary=capacity.tryTemporary(${JSON.stringify(join(other,'capture'))},1024).lease;if(!temporary)throw Error('unrelated temporary fenced');temporary.release();
-try{capacity.beginBuild({root:${JSON.stringify(tree)},target:${JSON.stringify(join(tree,'target'))}});throw Error('changed target was not fenced');}
-catch(error){if(!(error instanceof DiskBuildAdmissionError)||error.disk.kind!=='target-fenced')throw error;}
-process.stdout.write('unrelated-admitted');`);
-    const child=spawnTest(process.execPath,['--input-type=module','-e',source],{env:{...f.s.env,...owned},encoding:'utf8'});
-    assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'unrelated-admitted');checked=true;
-  },{host:f.p.capacity.host,processes:{pids:[]},reclamation:{services:[],ownership:()=>{}}});
-  p.take('review-selected-tree');assert.equal(checked,true);
-});
-
 test('pin publication and empty-placeholder retirement change no capacity generation',t=>{
-  const f=pool(t,0);f.observe({freeBytes:41*GB,freeInodes:1000});
+  const f=pool(t,0);f.observe({freeBytes:FLOOR-1,freeInodes:1000});
   const run=f.p.capacity.transactions.run.bind(f.p.capacity.transactions),seen:string[]=[];
   f.p.capacity.transactions.run=(operation,path,body,wait,options)=>{
     if(!['pool-tree-pin','pool-placeholder-retire'].includes(operation))return run(operation,path,body,wait,options);
@@ -173,19 +151,17 @@ test("a free tree with a warm target is taken before a cold one", t => {
 
 test('attach, detach and take own worker presence while status stays read-only',t=>{
   const {p}=pool(t,1),tree=p.take('884'),file=workerPresenceFile(tree.path);
-  assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
+  assert.equal(workerPresence(tree.path,'884').state,'attached');
   p.detach('884');const bytes=readFileSync(file,'utf8');
-  assert.equal(p.room().reservedBytes,0);assert.equal(p.capacity.activeLeases().length,0);
-  const trees=p.measured(p.statusTrees()),status=statusJson(p.dir,trees,p.room(trees),NOW);
+  assert.equal(JSON.parse(bytes).version,1,'presence is written in the shape every reader parses');
+  const trees=p.measured(p.statusTrees()),status=statusJson(p.dir,trees,p.room(),NOW);
   assert.equal(status.version,2);assert.equal(status.trees[0]!.worker_presence,'detached');
   assert.equal(readFileSync(file,'utf8'),bytes,'status never attaches a worker');
   p.attach('884');assert.equal(workerPresence(tree.path,'884').state,'attached');
   p.detach('884');assert.equal(p.take('884').path,tree.path);assert.equal(workerPresence(tree.path,'884').state,'attached');
-  assert.equal(p.capacity.activeLeases().length,1);
   assert.throws(()=>p.detach('absent'),/no pool tree holds/);
   for(const body of [null,'{broken',JSON.stringify({version:99})]){
     if(body===null)rmSync(file);else writeFileSync(file,body);
-    assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
     const status=statusJson(p.dir,p.measured(p.statusTrees()),p.room(),NOW);
     assert.equal(status.trees[0]!.worker_presence,body===null?'attached':'unknown');
     if(body===null){assert.equal(status.trees[0]!.presence_diagnostic,null);assert.equal(existsSync(file),false);}
@@ -194,9 +170,9 @@ test('attach, detach and take own worker presence while status stays read-only',
   assert.throws(()=>p.attach('884'),/unsupported future state version/);
 });
 
-test('the CLI attach/detach verbs and take --issue preserve the branch and status v2 bytes with the count active',t=>{
+test('the CLI attach/detach verbs and take --issue preserve the branch and status v2 bytes',t=>{
   const f=pool(t,1),{p,s}=f,tree=p.take('884');
-  const {env,log,entry,procReads}=poolCliEnvironment(f);
+  const {env,entry}=poolCliEnvironment(f);
   const cli=(...args:string[])=>{
     const result=spawnTest(process.execPath,[entry,...args,'--pool',p.dir],{cwd:s.root,env,encoding:'utf8'});
     assert.equal(result.status,0,result.stdout+result.stderr);return result.stdout;
@@ -208,8 +184,6 @@ test('the CLI attach/detach verbs and take --issue preserve the branch and statu
   assert.match(cli('attach','884'),/task 884: attached/);
   cli('detach','884');cli('take','--issue','884');
   assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(s.git(['branch','--show-current'],tree.path),'884');
-  assert.match(readFileSync(log,'utf8'),/busctl.*ExecStart/,'detach queried the supplied active count');
-  assert.match(readFileSync(procReads,'utf8'),/ESRCH on status/,'detach observed the supplied process departing');
   for(const command of ['systemctl','busctl']){
     const unexpected=spawnTest(command,['unsupplied-observation'],{env,encoding:'utf8'});
     assert.notEqual(unexpected.status,0);
@@ -217,41 +191,16 @@ test('the CLI attach/detach verbs and take --issue preserve the branch and statu
   }
 });
 
-for(const action of ['take','attach'] as const)test('reattachment cannot spend another cold task promise: '+action,t=>{
-  const {p,observe}=pool(t,2),tree=p.take('884'),target=join(tree.path,'target');
-  mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
-  for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
-  p.detach('884');observe({freeBytes:44*GB,freeInodes:1000});
-  assert.ok(p.capacity.reclaim(p.dir)!.removed.some(row=>row.kind==='detached-build-output'));
-  assert.equal(existsSync(target),false);
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});
-  const other=p.take('885'),record=readFileSync(workerPresenceFile(tree.path),'utf8');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0,'the one available cold promise belongs to B');
-  assert.throws(()=>p[action]('884'),error=>error instanceof PoolFull);
-  assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),record,'refusal leaves A detached');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0,'A cannot overcommit B\'s admitted promise');
-  const release=p.capacity.beginBuild({root:other.path,target:join(other.path,'target')});release();
-  observe({freeBytes:DISK_MARGIN_BYTES+2*COLD_TARGET_BYTES,freeInodes:1000});
-  assert.equal(p[action]('884').presence!.state,'attached','capacity returning permits a retry');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0);
-});
-
-for(const action of ['take','attach'] as const)for(const output of ['cold','partial'] as const)test('an already-counted lease stays accessible under pressure: '+action+' '+output,t=>{
+for(const action of ['take','attach'] as const)test('an attached hold stays accessible below the floor, unchanged: '+action,t=>{
   const {p,s,observe}=pool(t,1),tree=p.take('884');
-  if(output==='partial'){
-    const profile=join(tree.path,'target/nts-dev');mkdirSync(profile,{recursive:true});completeBuild(tree.path,'nts-dev',profile);
-  }
   writeFileSync(join(tree.path,'notes.txt'),'uncommitted task work');
-  const promised=p.capacity.snapshot(p.dir).reservedBytes;assert.ok(promised>0);
-  observe({freeBytes:DISK_MARGIN_BYTES+promised-1,freeInodes:1000});
+  observe({freeBytes:FLOOR-1,freeInodes:1000});
   const record=readFileSync(workerPresenceFile(tree.path),'utf8'),inode=lstatSync(workerPresenceFile(tree.path)).ino,changes=s.git(['status','--porcelain'],tree.path);
   const resumed=p[action]('884');
   assert.equal(resumed.path,tree.path);assert.equal(resumed.head,tree.head);assert.equal(resumed.presence!.state,'attached');
   assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),record);
   assert.equal(lstatSync(workerPresenceFile(tree.path)).ino,inode,'idempotent access publishes no replacement record');
   assert.equal(s.git(['status','--porcelain'],tree.path),changes);
-  assert.equal(p.capacity.snapshot(p.dir).reservedBytes,promised,'the existing promise stays counted exactly once');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,-1,'the idempotent operation neither spends nor frees capacity');
 });
 
 test('an already-counted lease stays accessible while its resource is in use',t=>{
@@ -268,14 +217,13 @@ test('a landed hold still needs admission when taken again',t=>{
   const {p,observe}=pool(t,2,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]});
   const tree=p.take('884');busy=true;assert.equal(p.release('884',tree.head).state,'kept');busy=false;
   assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'landed');
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});p.take('885');
+  observe({freeBytes:FLOOR-1,freeInodes:1000});
   const record=readFileSync(workerPresenceFile(tree.path),'utf8');
   assert.throws(()=>p.take('884'),PoolFull);
   assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'landed');
   assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),record);
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0);
-  observe({freeBytes:DISK_MARGIN_BYTES+2*COLD_TARGET_BYTES,freeInodes:1000});
-  assert.equal(p.take('884').state,'held');assert.equal(p.capacity.snapshot(p.dir).availableBytes,0);
+  observe({freeBytes:FLOOR,freeInodes:1000});
+  assert.equal(p.take('884').state,'held');
 });
 
 /** Stage the real entry with private process and unit observations. */
@@ -333,12 +281,12 @@ for(const action of ['take','attach'] as const)test('a landed tree whose resourc
   let busy=false;
   const f=pool(t,1,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]}),{p,s}=f;
   const tree=p.take('884');busy=true;assert.equal(p.release('884',tree.head).state,'kept');busy=false;
-  const file=workerPresenceFile(tree.path),record=readFileSync(file,'utf8'),inode=lstatSync(file).ino,reserved=p.room().reservedBytes;
+  const file=workerPresenceFile(tree.path),record=readFileSync(file,'utf8'),inode=lstatSync(file).ino;
   const unchanged=()=>{
     const row=p.trees().find(row=>row.path===tree.path)!;
     assert.deepEqual([row.state,row.branch,row.head,p.landed().get('884')],['landed','884',tree.head,tree.head]);
     assert.equal(readFileSync(file,'utf8'),record);assert.equal(lstatSync(file).ino,inode,'no replacement record is published');
-    assert.equal(s.git(['status','--porcelain'],tree.path),'');assert.equal(p.room().reservedBytes,reserved,'no promise is admitted');
+    assert.equal(s.git(['status','--porcelain'],tree.path),'');
   };
   const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
   try{
@@ -348,15 +296,13 @@ for(const action of ['take','attach'] as const)test('a landed tree whose resourc
   }finally{lock.close();}
   const resumed=p[action]('884');
   assert.deepEqual([resumed.state,resumed.presence!.state,p.landed().size],['held','attached',0]);
-  assert.equal(p.room().reservedBytes,reserved+COLD_TARGET_BYTES,'the resumed cold promise is counted');
 });
 
 test('a fresh take of a free tree whose resource lock is held refuses for retry with the tree untouched',t=>{
   const f=pool(t,1),{p,s}=f,path=join(p.dir,'1');
   const observed=()=>({head:s.git(['rev-parse','HEAD'],path),branch:s.git(['branch','--show-current'],path),
     status:s.git(['status','--porcelain','--untracked-files=all','--ignored'],path),worktrees:s.git(['worktree','list','--porcelain'],s.root),
-    branches:s.git(['for-each-ref','--format=%(refname) %(objectname)','refs/heads/'],s.root),presence:existsSync(workerPresenceFile(path)),
-    reserved:p.room().reservedBytes});
+    branches:s.git(['for-each-ref','--format=%(refname) %(objectname)','refs/heads/'],s.root),presence:existsSync(workerPresenceFile(path))});
   const before=observed();assert.equal(before.branch,'');assert.equal(before.presence,false);
   const lock=GateResource.tryAcquire(path+'.lock');assert.ok(lock);
   try{
@@ -367,83 +313,16 @@ test('a fresh take of a free tree whose resource lock is held refuses for retry 
   }finally{lock.close();}
   const taken=p.take('914');
   assert.deepEqual([taken.name,taken.state,taken.branch,taken.presence!.state],['1','held','914','attached']);
-  assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
 });
 
-for(const action of ['take','attach'] as const)test('a reclaimed landed hold reserves its admitted promise before another take: '+action,t=>{
-  let busy=false;
-  const {p,s,observe}=pool(t,3,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]});
-  const tree=p.take('884'),target=join(tree.path,'target');
-  mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
-  for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
-  p.detach('884');busy=true;assert.equal(p.release('884',tree.head).state,'kept');busy=false;
-  assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'landed');
-  observe({freeBytes:44*GB,freeInodes:1000});
-  assert.ok(p.capacity.reclaim(p.dir)!.removed.some(row=>row.kind==='detached-build-output'&&row.root===target));
-  assert.equal(existsSync(target),false);
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});p.take('885');
-  const file=workerPresenceFile(tree.path),record=readFileSync(file,'utf8'),inode=lstatSync(file).ino;
-  assert.throws(()=>p[action]('884'),PoolFull);
-  assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'landed');
-  assert.equal(readFileSync(file,'utf8'),record);assert.equal(lstatSync(file).ino,inode);
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0,'the other task keeps its admitted promise');
-  observe({freeBytes:DISK_MARGIN_BYTES+2*COLD_TARGET_BYTES,freeInodes:1000});
-  assert.equal(p[action]('884').presence!.state,'attached');
-  assert.throws(()=>p.take('886'),PoolFull,'the admitted remainder is already reserved before the worker commits');
-  assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'held');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0);
-  assert.equal(p.room().reservedBytes,2*COLD_TARGET_BYTES,'both lease owners count the restored promise immediately');
-  writeFileSync(join(tree.path,'resumed.txt'),'resumed task work\n');
-  s.git(['add','resumed.txt'],tree.path);s.git(['commit','-qm','resume task'],tree.path);
-  assert.equal(p.trees().find(row=>row.path===tree.path)!.state,'held');
-  assert.equal(p.capacity.snapshot(p.dir).availableBytes,0,'the resumed hold fits beside the other promise');
-});
-
-test('reattachment admits only the partial promise and leaves complete output alone under pressure',t=>{
-  const {p,observe}=pool(t,1),tree=p.take('884'),target=join(tree.path,'target');
-  mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
-  for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
-  p.detach('884');observe({freeBytes:DISK_MARGIN_BYTES-1,freeInodes:1000});
-  assert.equal(p.attach('884').presence!.state,'attached','completed output adds no promise even under pressure');
-  assert.ok(existsSync(join(target,'nts-dev/.nts-complete.json')));
-  p.detach('884');rmSync(join(target,'clippy'),{recursive:true});
-  const needed=p.capacity.snapshot(p.dir,[{root:tree.path,target}]).reservedBytes;
-  assert.ok(needed>0&&needed<COLD_TARGET_BYTES);
-  observe({freeBytes:DISK_MARGIN_BYTES+needed-1,freeInodes:1000});
-  const record=readFileSync(workerPresenceFile(tree.path),'utf8');
-  assert.throws(()=>p.attach('884'),PoolFull);
-  assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),record);
-  assert.ok(existsSync(join(target,'nts-dev/.nts-complete.json')),'the requested partial target is protected during reclaim');
-  observe({freeBytes:DISK_MARGIN_BYTES+needed,freeInodes:1000});
-  p.attach('884');assert.equal(p.capacity.snapshot(p.dir).reservedBytes,needed);
-});
-
-test('another builder consuming its admitted bytes cannot fund a reattachment',t=>{
-  const {p,observe}=pool(t,2),a=p.take('884'),b=p.take('885');p.detach('884');
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});
-  const original=p.capacity.poolSnapshot.bind(p.capacity);let completed=false;
-  p.capacity.poolSnapshot=(path,leases)=>{
-    const snapshot=original(path,leases);
-    if(!completed){
-      completed=true;
-      for(const name of ['nts-dev','clippy'] as const){const output=join(b.path,'target',name);mkdirSync(output,{recursive:true});completeBuild(b.path,name,output);}
-      observe({freeBytes:DISK_MARGIN_BYTES,freeInodes:1000});
-    }
-    return snapshot;
-  };
-  const record=readFileSync(workerPresenceFile(a.path),'utf8');
-  assert.throws(()=>p.attach('884'),PoolFull);assert.ok(completed);
-  assert.equal(readFileSync(workerPresenceFile(a.path),'utf8'),record);assert.equal(p.capacity.snapshot(p.dir).availableBytes,0);
-});
-
-test('reattachment reclaims other approved output before refusing the requested lease',t=>{
+test('reattachment below the floor reclaims other approved output before refusing',t=>{
   const f=pool(t,2),tree=f.p.take('884'),free=join(f.p.dir,'2'),debug=join(free,'target/debug');
   f.p.detach('884');mkdirSync(debug,{recursive:true});
   writeFileSync(join(free,'target/CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
-  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES-1+(existsSync(debug)?0:2*GB)})};
+  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:FLOOR-1+(existsSync(debug)?0:2*GB)})};
   const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
   p.attach('884');assert.equal(workerPresence(tree.path,'884').state,'attached');assert.equal(existsSync(debug),false);
-  assert.ok(p.capacity.snapshot(p.dir).availableBytes>=0);
+  assert.ok(p.room().ok);
 });
 
 test('a held take recovers inputs after presence publication failed on a fresh take',t=>{
@@ -472,80 +351,6 @@ test('ending a hold refuses a future presence version before changing Git',t=>{
   assert.equal(s.git(['branch','--show-current'],tree.path),'884');assert.equal(readFileSync(file,'utf8'),future);
 });
 
-test('detach durably waits for live process, unit, claim and resource owners by name',async t=>{
-  const f=pool(t,1),tree=f.p.take('884');
-  const child=spawn('cat',[],{cwd:tree.path,env:f.s.env,stdio:['pipe','ignore','pipe']}),exited=once(child,'exit');
-  try{
-    await once(child,'spawn');
-    const owned=new Pool(f.p.dir,f.p.git,()=>{},{host:f.p.capacity.host,users:path=>treeUsers(path,{pids:[child.pid!]}),reclamation:{services:[],ownership:()=>{}}});
-    const presence=owned.detach('884').presence!;
-    assert.equal(presence.state,'detach-pending');assert.match(presence.pendingReason!,new RegExp('pid '+child.pid));
-    assert.equal(f.p.room().reservedBytes,0);
-  }finally{child.stdin.end();await exited;}
-  const unit=new Pool(f.p.dir,f.p.git,()=>{},{host:f.p.capacity.host,users:()=>[],reclamation:{services:[],ownership:()=>{throw Error('unit branch-build.service owns WorkingDirectory');}}});
-  assert.match(unit.detach('884').presence!.pendingReason!,/branch-build.service/);
-  const release=f.p.capacity.beginBuild({root:tree.path,target:join(tree.path,'target')});
-  try{
-    assert.match(f.p.detach('884').presence!.pendingReason!,/live build claim.*pid/);
-    assert.equal(f.p.capacity.snapshot(f.p.dir).reservedBytes,COLD_TARGET_BYTES,'a live build retains its own promise while the pool promise is pending');
-  }finally{release();}
-  const capture=f.p.capacity.tryTemporary(join(tree.path,'capture'),4096).lease;assert.ok(capture);
-  try{
-    assert.match(f.p.detach('884').presence!.pendingReason!,/live temporary claim.*pid/);
-    assert.equal(f.p.capacity.snapshot(f.p.dir).reservedBytes,4096,'a live temporary retains its independent claim');
-  }finally{capture.release();}
-  const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
-  try{assert.match(f.p.detach('884').presence!.pendingReason!,/resource lock is held/);}finally{lock.close();}
-  f.p.detach('884');assert.equal(workerPresence(tree.path,'884').state,'detached');
-});
-
-test('a park records a durable detach, drops only the pool promise and completes through upkeep',t=>{
-  let busy=false;
-  const {p,s,observe}=pool(t,2,{users:()=>busy?[{pid:42,command:'exiting worker',where:'its working directory'}]:[]}),tree=p.take('1031');
-  const file=workerPresenceFile(tree.path),attached=readFileSync(file,'utf8');
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});
-  assert.throws(()=>p.take('1067'),PoolFull,'a live attached worker keeps the only available promise');
-  busy=true;const presence=p.detach('1031').presence!,request=presence.detachRequest!;
-  assert.equal(presence.state,'detach-pending');assert.ok(request.id);assert.equal(request.identity,processIdentity(process.pid));
-  assert.equal(request.pid,process.pid);assert.ok(Number.isSafeInteger(request.at));assert.notEqual(readFileSync(file,'utf8'),attached);
-  assert.equal(p.capacity.activeLeases().length,0);assert.equal(p.room().reservedBytes,0);
-  assert.equal(p.capacity.snapshot(p.dir).reservedBytes,0);
-  const status=statusJson(p.dir,p.measured(p.statusTrees()),p.room(),NOW).trees[0]!;
-  assert.match(describePool(p.trees(),NOW),/detach pending:.*exiting worker/);
-  assert.equal(status.worker_presence,'detach-pending');assert.deepEqual(status.detach_request,request);assert.match(status.pending_reason!,/exiting worker/);
-  p.detach('1031');assert.deepEqual(workerPresence(tree.path,'1031').detachRequest,request,'retry preserves provenance');
-  const other=p.take('1067');assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES,'another task can use released room');
-  const waiting=p.prune({now:NOW});assert.equal(waiting.detached.length,0);assert.match(waiting.detachWaiting[0]!.why,/exiting worker/);
-  assert.deepEqual(workerPresence(tree.path,'1031').detachRequest,request);
-  const note=join(tree.path,'task-work.txt');writeFileSync(note,'preserved');busy=false;
-  const settled=p.prune({now:NOW});assert.deepEqual(settled.detached.map(row=>row.path),[tree.path]);
-  assert.match(pruneLines(settled).join('\n'),/detached tree 1, task 1031/);
-  assert.equal(workerPresence(tree.path,'1031').state,'detached');assert.equal(s.git(['branch','--show-current'],tree.path),'1031');
-  assert.equal(readFileSync(note,'utf8'),'preserved');assert.equal(p.capacity.activeLeases()[0]!.root,other.path);
-});
-
-for(const action of ['attach','take'] as const)test('pending resume restores the promise while a builder holds the resource lock: '+action,t=>{
-  const {p,observe}=pool(t,2),tree=p.take('1031');
-  const lock=GateResource.tryAcquire(tree.path+'.lock');assert.ok(lock);
-  try{
-    assert.equal(p.detach('1031').presence!.state,'detach-pending');
-    assert.match(workerPresence(tree.path,'1031').pendingReason!,/tree resource lock is held/);
-    assert.equal(p.room().reservedBytes,0);
-    observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES-1,freeInodes:1000});
-    const pending=readFileSync(workerPresenceFile(tree.path),'utf8');
-    assert.throws(()=>p[action]('1031'),PoolFull);assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),pending);
-    observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});
-    const resumed=p[action]('1031');
-    assert.equal(resumed.presence!.state,'attached');assert.equal(resumed.presence!.detachRequest,undefined);
-    assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
-    assert.equal(p.capacity.activeLeases().length,1);
-    const attached=readFileSync(workerPresenceFile(tree.path),'utf8');
-    p.prune({now:NOW});assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),attached);
-    assert.throws(()=>p.take('1067'),PoolFull,'the resumed worker keeps the sole cold promise');
-  }finally{lock.close();}
-  p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'attached');
-});
-
 for(const action of ['attach','take'] as const)test('completed detached resume waits for the resource lock without changing presence: '+action,t=>{
   const f=pool(t,1),{p}=f,tree=p.take('1031');
   assert.equal(p.detach('1031').presence!.state,'detached');
@@ -555,142 +360,41 @@ for(const action of ['attach','take'] as const)test('completed detached resume w
     assert.throws(()=>p[action]('1031'),inUse(tree.path));
     const cli=poolCli(f,action,'1031');assert.equal(cli.status,75,cli.stdout+cli.stderr);
     assert.match(cli.stderr,/tree resource lock is held/);
-    assert.equal(readFileSync(file,'utf8'),detached);assert.equal(p.room().reservedBytes,0);
+    assert.equal(readFileSync(file,'utf8'),detached);
   }finally{lock.close();}
   assert.equal(p[action]('1031').presence!.state,'attached');
-  assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
 });
 
-for(const action of ['attach','take'] as const)test('resume cancels pending detach and upkeep preserves the live promise: '+action,t=>{
-  let busy=false;
-  const {p,observe}=pool(t,2,{users:()=>busy?[{pid:42,command:'live resumed worker',where:'its working directory'}]:[]}),tree=p.take('1031');
-  busy=true;p.detach('1031');const request=workerPresence(tree.path,'1031').detachRequest!;
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES-1,freeInodes:1000});
-  const pending=readFileSync(workerPresenceFile(tree.path),'utf8');
-  assert.throws(()=>p[action]('1031'),PoolFull);assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),pending);
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});
-  p[action]('1031');const resumed=readFileSync(workerPresenceFile(tree.path),'utf8');
-  assert.equal(workerPresence(tree.path,'1031').state,'attached');assert.equal(workerPresence(tree.path,'1031').detachRequest,undefined);
-  p.prune({now:NOW});assert.equal(readFileSync(workerPresenceFile(tree.path),'utf8'),resumed,'old request '+request.id+' cannot detach a resumed worker');
-  assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);assert.equal(p.capacity.activeLeases().length,1);
-  assert.throws(()=>p.take('1067'),PoolFull,'the resumed worker keeps the sole cold promise');
-});
-
-test('a branch switch leaves pending presence protected and immutable, with its exact cause named',t=>{
-  let busy=false;
-  const {p,s,observe}=pool(t,2,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]}),tree=p.take('1031');
-  busy=true;p.detach('1031');const file=workerPresenceFile(tree.path),bytes=readFileSync(file,'utf8');busy=false;
+test('a branch switch leaves a detached record immutable and protected, with its exact cause named',t=>{
+  const {p,s}=pool(t,2),tree=p.take('1031');
+  p.detach('1031');const file=workerPresenceFile(tree.path),bytes=readFileSync(file,'utf8');
   s.git(['switch','-q','-c','1031-resumed'],tree.path);
   const presence=workerPresence(tree.path,'1031-resumed');assert.equal(presence.state,'attached');
   assert.match(presence.diagnostic!,/branch changed without presence publication: record names 1031, tree holds 1031-resumed/);
   assert.throws(()=>p.detach('1031-resumed'),/branch changed without presence publication/);
   const pruned=p.prune({now:NOW});assert.match(pruned.detachWaiting[0]!.why,/branch changed without presence publication/);
-  assert.equal(readFileSync(file,'utf8'),bytes);assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
-  observe({freeBytes:DISK_MARGIN_BYTES+COLD_TARGET_BYTES,freeInodes:1000});assert.throws(()=>p.take('1067'),PoolFull);
+  assert.equal(readFileSync(file,'utf8'),bytes);
 });
 
-test('a legacy resume or branch switch during the final observation invalidates pending completion',t=>{
-  for(const mutation of ['attach','branch']){
-    let busy=false,change=false;
-    const f=pool(t,1,{users:()=>busy?[{pid:42,command:'worker',where:'its working directory'}]:[]}),tree=f.p.take('1031');
-    busy=true;f.p.detach('1031');busy=false;
-    const resumed=()=>{
-      if(!change)return;change=false;
-      if(mutation==='attach'){
-        const row=JSON.parse(readFileSync(workerPresenceFile(tree.path),'utf8'));
-        delete row.detachRequest;delete row.pendingReason;row.state='attached';writeFileSync(workerPresenceFile(tree.path),JSON.stringify(row));
-      }else f.s.git(['switch','-q','-c','1031-new'],tree.path);
-    };
-    const p=new Pool(f.p.dir,f.p.git,()=>{},{host:f.p.capacity.host,users:()=>{resumed();return [];},reclamation:{services:[],ownership:()=>{}}});
-    change=true;const pruned=p.prune({now:NOW});assert.equal(pruned.detached.length,0);
-    assert.match(pruned.detachWaiting[0]!.why,/changed during detach observation/);
-    assert.equal(workerPresence(tree.path,mutation==='attach'?'1031':'1031-new').state,'attached');
-    assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
-  }
-});
-
-test('a branch change during detach is refused by the CLI instead of accepting unknown presence',t=>{
-  let change=()=>{},pending='';
-  const f=pool(t,1,{users:()=>{change();return [];}}),tree=f.p.take('1031'),file=workerPresenceFile(tree.path);
-  change=()=>{change=()=>{};pending=readFileSync(file,'utf8');f.s.git(['switch','-q','-c','1031-resumed'],tree.path);};
-  assert.throws(()=>f.p.detach('1031'),/branch changed without presence publication: record names 1031, tree holds 1031-resumed/);
-  assert.equal(readFileSync(file,'utf8'),pending,'the stale request is retained as evidence');
-  const cli=poolCli(f,'detach','1031-resumed');assert.equal(cli.status,1);assert.match(cli.stderr,/branch changed without presence publication/);
-  assert.equal(readFileSync(file,'utf8'),pending);assert.equal(f.p.room().reservedBytes,COLD_TARGET_BYTES);
-});
-
-test('a pending request survives its requester exit, then completes after the remaining worker drains',t=>{
-  let busy=false;
-  const f=pool(t,1,{users:()=>busy?[{pid:42,command:'exiting worker',where:'its working directory'}]:[]}),tree=f.p.take('1031');
-  const source=generatedJavaScript(`
-import {Pool} from ${JSON.stringify(new URL('./pool.ts',import.meta.url).href)};
-const p=new Pool(${JSON.stringify(f.p.dir)},{root:${JSON.stringify(f.s.root)}},()=>{}, {users:()=>[{pid:42,command:'exiting worker',where:'its working directory'}],reclamation:{services:[],ownership:()=>{}}});
-p.detach('1031');`);
-  const child=spawnTest(process.execPath,['--input-type=module','-e',source],{cwd:f.s.root,env:{...f.s.env,...f.observe({freeBytes:1000*GB,freeInodes:1000})},encoding:'utf8'});
-  assert.equal(child.status,0,child.stderr);const request=workerPresence(tree.path,'1031').detachRequest!;
-  assert.notEqual(request.pid,process.pid);assert.equal(processIdentity(request.pid),null,'the requester has exited');
-  busy=true;f.p.prune({now:NOW});assert.deepEqual(workerPresence(tree.path,'1031').detachRequest,request);
-  assert.equal(f.p.room().reservedBytes,0,'requester death does not revive the pool promise');
-  busy=false;f.p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'detached');
-});
-
-test('a real named worker unit delays completion until that unit ends',t=>{
-  const f=pool(t,1),tree=f.p.take('1031'),unit='nts-1066-blocker-'+randomUUID()+'.service';
-  const started=spawnTest('systemd-run',['--user','--collect','--quiet','--service-type=exec','--unit='+unit,'--working-directory='+tree.path,
-    '-p','RuntimeMaxSec=180','-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','--','taskset','-c','0-3,6-31','/usr/bin/sleep','infinity'],{env:f.s.env,encoding:'utf8'});
-  assert.equal(started.status,0,started.stderr);
-  let stopped=false;
-  const stop=()=>{if(stopped)return;const result=spawnTest('systemctl',['--user','stop',unit],{env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);stopped=true;};
-  t.after(stop);
-  const p=new Pool(f.p.dir,f.p.git,()=>{},{host:f.p.capacity.host,processes:{pids:[]},reclamation:{services:[],ownership:()=>assertNoUnitUsers([tree.path],[unit])}});
-  const presence=p.detach('1031').presence!;assert.equal(presence.state,'detach-pending');assert.ok(presence.pendingReason!.includes(unit));
-  p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'detach-pending');assert.equal(p.room().reservedBytes,0);
-  stop();p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'detached');
-});
-
-test('pending detach retains output and observation failures stay pending until a complete control',t=>{
-  let busy=false,blind=false;
-  const {p}=pool(t,1,{users:()=>{if(blind)throw new TreeOwnershipUnavailable([Error('supplied unreadable owner')]);return busy?[{pid:42,command:'worker',where:'its working directory'}]:[];}}),tree=p.take('1031');
-  const target=join(tree.path,'target');mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
-  for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
-  busy=true;p.detach('1031');const request=workerPresence(tree.path,'1031').detachRequest!;
-  assert.ok(p.capacity.reclaim(p.dir,1000*GB)!.kept.some(row=>row.reason.includes('attached worker')));assert.ok(existsSync(target));
-  busy=false;blind=true;p.prune({now:NOW});assert.match(workerPresence(tree.path,'1031').pendingReason!,/unreadable owner/);
-  assert.deepEqual(workerPresence(tree.path,'1031').detachRequest,request);
-  blind=false;p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'detached');
-});
-
-test('v1 presence stays readable and corrupt, future and malformed requests fail closed without repair',t=>{
+test('v1 presence is what detach writes; corrupt, future and malformed records fail closed without repair',t=>{
   const {p}=pool(t,1),tree=p.take('1031'),file=workerPresenceFile(tree.path),row=JSON.parse(readFileSync(file,'utf8'));
-  row.version=1;writeFileSync(file,JSON.stringify(row));assert.equal(workerPresence(tree.path,'1031').state,'attached');
-  assert.doesNotThrow(()=>assertWritableState(file,1));
-  p.detach('1031');assert.equal(JSON.parse(readFileSync(file,'utf8')).version,2);
-  assert.throws(()=>assertWritableState(file,1),/unsupported future state version 2/,'an old mutator cannot overwrite v2');
+  assert.equal(row.version,1);assert.equal(workerPresence(tree.path,'1031').state,'attached');
+  assert.doesNotThrow(()=>assertWritableState(file,1),'an old mutator still reads it as its own');
+  p.detach('1031');assert.equal(JSON.parse(readFileSync(file,'utf8')).version,1);
   for(const body of ['{broken',JSON.stringify({version:99}),JSON.stringify({...row,version:2,state:'detach-pending',detachRequest:{}}),
-    JSON.stringify({...row,version:2,state:'detach-pending',detachedAt:null,pendingReason:'waiting',detachRequest:{id:randomUUID(),at:Number.MAX_SAFE_INTEGER,pid:42,identity:'00000000-0000-0000-0000-000000000000 42 99'}})]){
+    JSON.stringify({...row,version:2,state:'gone',detachedAt:null})]){
     writeFileSync(file,body);const presence=workerPresence(tree.path,'1031');assert.equal(presence.state,'attached');assert.ok(presence.diagnostic);
-    assert.throws(()=>p.detach('1031'));p.prune({now:NOW});assert.equal(readFileSync(file,'utf8'),body);assert.equal(p.room().reservedBytes,COLD_TARGET_BYTES);
+    assert.throws(()=>p.detach('1031'));p.prune({now:NOW});assert.equal(readFileSync(file,'utf8'),body);
   }
 });
 
-test('completion publication failure leaves an accepted durable intent for upkeep to finish',t=>{
-  const {p}=pool(t,1),tree=p.take('1031'),run=p.capacity.transactions.run.bind(p.capacity.transactions),warnings:string[]=[];
-  t.mock.method(console,'warn',(message:string)=>warnings.push(message));
-  p.capacity.transactions.run=(operation,path,body,wait,options)=>{
-    if(operation==='pool-detach-complete')throw Error('supplied completion publication failure');
-    return run(operation,path,body,wait,options);
-  };
-  assert.equal(p.detach('1031').presence!.state,'detach-pending');assert.match(warnings[0]!,/completion deferred: supplied completion publication failure/);
-  p.capacity.transactions.run=run;p.prune({now:NOW});assert.equal(workerPresence(tree.path,'1031').state,'detached');
-});
-
-test('detach CLI exits zero for durable detached and pending states, and nonzero only for an unrecorded request',t=>{
+test('detach CLI exits zero once the detach is recorded, also while the tree is in use, and nonzero only for an unrecorded request',t=>{
   const f=pool(t,1),tree=f.p.take('1031'),file=workerPresenceFile(tree.path);
   const detached=poolCli(f,'detach','1031');assert.equal(detached.status,0,detached.stderr);assert.match(detached.stdout,/task 1031: detached/);
   f.p.attach('1031');const resource=GateResource.tryAcquire(tree.path+'.lock');assert.ok(resource);
   try{
-    const pending=poolCli(f,'detach','1031');assert.equal(pending.status,0,pending.stderr);assert.match(pending.stdout,/task 1031: detach-pending/);
-    assert.equal(workerPresence(tree.path,'1031').state,'detach-pending');
+    const busy=poolCli(f,'detach','1031');assert.equal(busy.status,0,busy.stderr);assert.match(busy.stdout,/task 1031: detached/);
+    assert.equal(workerPresence(tree.path,'1031').state,'detached');
   }finally{resource.close();}
   for(const body of ['{broken',JSON.stringify({version:99}),JSON.stringify({...JSON.parse(readFileSync(file,'utf8')),branch:'1031-old'})]){
     writeFileSync(file,body);const refused=poolCli(f,'detach','1031');assert.equal(refused.status,1);assert.match(refused.stderr,/pool: .*worker.json/);
@@ -709,9 +413,8 @@ test('a reclaimed task reattaches, rebuilds Cargo output and runs its committed 
   s.commit({'Cargo.toml':'[package]\nname="branch-fixture"\nversion="0.0.0"\nedition="2021"\n[profile.nts-dev]\ninherits="dev"\ndebug=0\n',
     'src/main.rs':'fn main() { println!("task 884"); }\n','branch.test.mjs':branchTest},'branch build and test',tree.path);
   const build=()=>{
-    const release=p.capacity.beginBuild({root:tree.path,target:join(tree.path,'target'),outputs:['nts-dev']});
-    try{const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree.path,env:s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
-    finally{release();}
+    p.capacity.admitSync(join(tree.path,'target'),'the branch build');
+    const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:tree.path,env:s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);
   };
   build();assert.ok(existsSync(join(tree.path,'target/nts-dev/branch-fixture')));
   p.detach('884');observe({freeBytes:44*GB,freeInodes:1000});
@@ -723,76 +426,47 @@ test('a reclaimed task reattaches, rebuilds Cargo output and runs its committed 
   assert.equal(tested.status,0,tested.stdout+tested.stderr);assert.match(tested.stdout,/retained branch artifact/);
 });
 
+test('take admits by statfs alone: held cold trees promise nothing',t=>{
+  const {p,observe}=pool(t,4);
+  observe({freeBytes:FLOOR,freeInodes:100});
+  for(const branch of ['fix/a','fix/b','fix/c','fix/d'])assert.equal(p.take(branch).state,'held','at the floor, every take is admitted');
+  assert.deepEqual(p.room(),{ok:true,freeBytes:FLOOR,floorBytes:FLOOR,mount:'/',why:null});
+  observe({freeBytes:FLOOR-1,freeInodes:100});
+  assert.throws(()=>p.take('fix/e'),(error:unknown)=>error instanceof PoolFull&&error.room.freeBytes===FLOOR-1&&/below its 40\.0 GB floor/.test(error.message));
+  assert.deepEqual(names(p),['1 held fix/a','2 held fix/b','3 held fix/c','4 held fix/d'],'a refused take switches no branch');
+});
+
+test('a detach-pending tree a live process still uses is migrated to detached, and reclamation still refuses its output',async t=>{
+  const UUID='0f0e0d0c-0b0a-4908-8706-050403020100';
+  let pid:number|undefined;
+  const ownership=(tree:string)=>{const users=treeUsers(tree,{pids:pid===undefined?[]:[pid]});if(users.length)throw Error(describeUsers(users)+' uses it');};
+  const {p,observe}=pool(t,1,{reclamation:{services:[],ownership}}),tree=p.take('1031'),target=join(tree.path,'target');
+  mkdirSync(target);writeFileSync(join(target,'CACHEDIR.TAG'),'Signature: 8a477f597d28d172789f06886806bc55\n');
+  for(const name of ['nts-dev','clippy'] as const){const output=join(target,name);mkdirSync(output);completeBuild(tree.path,name,output);}
+  // The writer before this change left this pending request while the worker's process still ran.
+  const root=lstatSync(tree.path);
+  writeFileSync(workerPresenceFile(tree.path),JSON.stringify({version:2,branch:'1031',dev:root.dev,ino:root.ino,state:'detach-pending',detachedAt:null,
+    detachRequest:{id:UUID,at:NOW,pid:process.pid,identity:UUID+' '+process.pid+' 1'},pendingReason:'pid 42 worker still uses it'})+'\n');
+  const worker=spawn('cat',[],{env:fixtureEnvironment(t),cwd:tree.path,stdio:['pipe','ignore','ignore']}),exited=once(worker,'exit');
+  try{
+    await once(worker,'spawn');pid=worker.pid;
+    observe({freeBytes:FLOOR-1,freeInodes:1000});
+    const pruned=p.prune({now:NOW});
+    assert.deepEqual(pruned.migrated.map(row=>row.path),[tree.path]);
+    assert.equal(JSON.parse(readFileSync(workerPresenceFile(tree.path),'utf8')).version,1);
+    assert.deepEqual(workerPresence(tree.path,'1031'),{state:'detached',detachedAt:NOW});
+    const kept=pruned.reclamation!.kept.find(row=>row.root.startsWith(target));
+    assert.ok(kept&&new RegExp('pid '+pid).test(kept.reason),JSON.stringify(pruned.reclamation));
+    assert.ok(existsSync(join(target,'nts-dev/.nts-complete.json')),'the live worker keeps its output');
+  }finally{worker.stdin.end();await exited;pid=undefined;}
+  const after=p.capacity.reclaim(p.dir)!;
+  assert.ok(after.removed.some(row=>row.kind==='detached-build-output'),'once the worker is gone, its output is reclaimable');
+});
+
 test("a branch checked out outside the pool is not taken", t => {
   const { s, p } = pool(t);
   s.git(["switch", "-q", "-c", "mine"]);
   assert.throws(() => p.take("mine"), /checked out in .* outside the pool/);
-});
-
-test("only active cold leases promise the measured build, and take reserves atomically", t => {
-  const {p,observe}=pool(t,4);
-  assert.equal(COLD_TARGET_BYTES,7*GB);
-  assert.equal(DISK_MARGIN_BYTES,40*GB);
-  assert.equal(p.room().reservedBytes,0,'four free cold checkouts promise nothing');
-  observe({freeBytes:54*GB,freeInodes:100});
-  p.take('fix/a');p.take('fix/b');
-  assert.equal(p.room().reservedBytes,14*GB);
-  assert.equal(p.room().unbuilt,2);
-  assert.throws(()=>p.take('fix/c'),(error:unknown)=>error instanceof PoolFull&&error.room.reservedBytes===14*GB&&error.room.floorBytes===47*GB);
-  assert.deepEqual(names(p),['1 held fix/a','2 held fix/b'],'refused take switches no branch; pressure may remove only the unbuilt free checkouts');
-  p.give('fix/a');
-  assert.equal(p.room().reservedBytes,7*GB,'giving a cold tree back returns its promise');
-  assert.equal(p.take('fix/c').name,'1');
-  const target=join(p.dir,'1','target');
-  observe({freeBytes:54*GB,freeInodes:100},{[join(target,'nts-dev')]:GB,[join(target,'evidence')]:77*GB,[join(target,'debug')]:40*GB});
-  assert.equal(p.room().reservedBytes,13*GB,'partial declared output consumes one GiB; evidence and obsolete debug consume no promise');
-  mkdirSync(join(target,'nts-dev'),{recursive:true});
-  assert.equal(p.room().reservedBytes,13*GB,'a directory alone does not prove completion');
-});
-
-test('concurrent cold takes cannot spend the same disk promise',async t=>{
-  const {p,s,observe}=pool(t,3);
-  const observations=observe({freeBytes:54*GB,freeInodes:100});
-  const source=generatedJavaScript(`import {Pool,PoolRetry} from ${JSON.stringify(new URL('./pool.ts',import.meta.url).href)};
-try {new Pool(process.argv[1],{root:process.argv[2]}).take(process.argv[3]);}
-catch(error){console.error(String(error));process.exitCode=error instanceof PoolRetry?75:1;}`);
-  const results=await Promise.all(['parallel/a','parallel/b','parallel/c'].map(branch=>new Promise<{status:number|null;output:string}>(done=>{
-    const child=spawn(process.execPath,['--input-type=module','-e',source,p.dir,s.root,branch],{env:{...s.env,...observations},stdio:['ignore','pipe','pipe']});
-    let output='';child.stdout.on('data',part=>output+=String(part));child.stderr.on('data',part=>output+=String(part));
-    child.once('close',status=>done({status,output}));
-  })));
-  assert.ok(results.every(result=>result.status===0||result.status===75),JSON.stringify(results));
-  assert.ok(results.some(result=>result.status===0),JSON.stringify(results));
-  assert.ok(p.trees().filter(tree=>tree.state==='held').length<=2);
-  // Busy operations refuse without waiting. Retry those requests after the
-  // concurrent owners have all departed; the byte equation still admits two.
-  for(const [index,result] of results.entries())if(result.status===75){
-    try{p.take(['parallel/a','parallel/b','parallel/c'][index]!);}catch(error){assert.ok(error instanceof PoolFull);}
-  }
-  assert.equal(p.room().reservedBytes,14*GB);
-  assert.equal(p.trees().filter(tree=>tree.state==='held').length,2);
-});
-
-test('a cold take retains its provisional promise while a neighbour refuses without waiting',async t=>{
-  const {p,s,observe}=pool(t,2),observations=observe({freeBytes:47*GB,freeInodes:100});
-  const stage=join(testScratch(t,'pool-promise-barrier'),'stage');copyModuleClosure(['tooling/landing/pool.ts'],stage);
-  const poolFile=join(stage,'tooling/landing/pool.ts');
-  let source=readFileSync(poolFile,'utf8');
-  source=replaceOnce(source,'if(!registered)this.grow(name,pin);',LOCK_BARRIER+'\n      if(!registered)this.grow(name,pin);');
-  writeFileSync(poolFile,"import {readSync as __lockRead} from 'node:fs';let __lockPaused=false;\n"+source);
-  const program=generatedJavaScript(`const {Pool,PoolRetry}=await import(process.argv[1]);
-try{new Pool(process.argv[2],{root:process.argv[3]},()=>{},{processes:{pids:[]},reclamation:{services:[],ownership:()=>{}}}).take(process.argv[4]);process.stdout.write('taken\\n');}
-catch(error){console.error(String(error));process.exitCode=error instanceof PoolRetry?75:1;}`);
-  const args=[pathToFileURL(poolFile).href,p.dir,s.root],env={...s.env,...observations};
-  const first=lockChild(t,program,[...args,'first/take','762-pause'],env);await first.wait('barrier');
-  assert.equal(p.trees().filter(tree=>tree.state==='held').length,0,'the decision precedes the branch switch');
-  const second=lockChild(t,program,[...args,'second/take'],env);
-  assert.equal(await second.closed,75,second.output()+second.errors());
-  assert.equal(second.output().includes('taken'),false);
-  assert.equal(p.room().reservedBytes,7*GB,'the pre-switch claim already protects the first request');
-  first.child.stdin.write('x');assert.equal(await first.closed,0,first.errors());
-  assert.throws(()=>p.take('second/take'),PoolFull,'after operation contention ends the capacity equation still denies a second cold promise');
-  assert.equal(p.room().reservedBytes,7*GB);assert.equal(p.trees().filter(tree=>tree.state==='held').length,1);
 });
 
 test("giving a tree back detaches it at main, keeps the branch and the target; uncommitted work refuses it", t => {
@@ -984,15 +658,14 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
 test("status shows each tree's state, task, idle time and target size, for a scheduler too", t => {
   const { p } = pool(t, 2, { targetBytes: tree => tree.endsWith("/1") ? 24 * GB : null });
   p.take("fix/a");
-  const trees = p.measured(p.statusTrees()), room = p.room(trees);
+  const trees = p.measured(p.statusTrees()), room = p.room();
   const text = describePool(trees, NOW);
   assert.match(text, / 1 {2}\S+ {2}task fix\/a, idle 0m, target 24\.0 GB/);
   assert.match(text, / 2 {2}\S+ {2}free, idle 0m, no target/);
   const json = statusJson(p.dir, trees, room, NOW);
   assert.equal(json.version, 2);
   assert.equal(json.room.ok, true);
-  assert.equal(json.room.tree_bytes, COLD_TARGET_BYTES, "whole-target size never sets the build forecast");
-  assert.equal(json.room.unbuilt, 1);
+  assert.deepEqual(json.room, { ok: true, free_bytes: 1000 * GB, floor_bytes: FLOOR, mount: "/", why: null }, "room is statfs against the floor; whole-target size never enters it");
   assert.deepEqual(json.trees.map(tree => [tree.name, tree.state, tree.task, tree.target_bytes]), [["1", "held", "fix/a", 24 * GB], ["2", "free", null, null]]);
   assert.deepEqual(json.trees.map(tree => tree.idle_ms), [0, 0], "both trees moved at NOW");
 });
@@ -1022,8 +695,9 @@ for(const blocked of [false,true])test('take reclaims the oldest surplus Cargo p
     f.freedAt(tree.name,(3-index)*DAY);
   }
   const evidence=join(old,'target/unowned-scratch/evidence');mkdirSync(join(old,'target/unowned-scratch'));writeFileSync(evidence,'keep');
-  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:DISK_MARGIN_BYTES-1+(existsSync(join(old,'target/nts-dev'))?0:16*GB)}),
-    allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?16*GB:0};
+  // Removing the old tree's profile reaches the high watermark (64 GiB).
+  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:FLOOR-1+(existsSync(join(old,'target/nts-dev'))?0:26*GB)}),
+    allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?26*GB:0};
   const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{if(blocked)throw Error('unit build-owner.service owns profile');}}});
   if(blocked){
     assert.throws(()=>p.take('919'),error=>{
@@ -1052,15 +726,15 @@ test('a reclaimed free tree is taken and Cargo rebuilds its removed profile',t=>
   }
   const old=join(f.p.dir,'1'),evidence=join(old,'target/unowned-scratch/evidence');
   mkdirSync(join(old,'target/unowned-scratch'));writeFileSync(evidence,'preserve');
-  const release=f.p.capacity.beginBuild({root:old,target:join(old,'target'),outputs:['nts-dev']});
-  try{const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);completeBuild(old,'nts-dev',join(old,'target/nts-dev'));}finally{release();}
-  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:44*GB+(existsSync(join(old,'target/nts-dev'))?0:16*GB)}),allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?16*GB:0};
+  {const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);completeBuild(old,'nts-dev',join(old,'target/nts-dev'));}
+  // Below the low watermark (52 GiB); the removal reaches the high one (64 GiB).
+  const host={...f.p.capacity.host,disk:(path:string)=>({...f.p.capacity.host.disk(path),freeBytes:50*GB+(existsSync(join(old,'target/nts-dev'))?0:16*GB)}),allocatedBytes:(path:string)=>path===join(old,'target/nts-dev')&&existsSync(path)?16*GB:0};
   const p=new Pool(f.p.dir,f.p.git,()=>{},{host,users:()=>[],reclamation:{services:[],ownership:()=>{}}});
   const report=p.capacity.reclaim(p.dir)!;assert.ok(report.removed.some(row=>row.root===join(old,'target/nts-dev')),JSON.stringify(report));
   // Occupy the warm pair so the next task takes the reclaimed checkout.
   p.take('920');p.take('921');const taken=p.take('919');assert.equal(taken.path,old);
-  const finish=p.capacity.beginBuild({root:old,target:join(old,'target'),outputs:['nts-dev']});
-  try{const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}finally{finish();}
+  p.capacity.admitSync(join(old,'target'),'the rebuild');
+  {const result=cargoSync(['build','--offline','--profile','nts-dev'],{cwd:old,env:f.s.env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
   assert.equal(execFileSync(join(old,'target/nts-dev/reclaimed-free'),{cwd:old,env:f.s.env,encoding:'utf8'}).trim(),'rebuilt free tree');
   assert.equal(readFileSync(evidence,'utf8'),'preserve');
 });

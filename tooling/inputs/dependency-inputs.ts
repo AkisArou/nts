@@ -72,7 +72,7 @@ const git=(repo:string,...args:string[])=>gitBytes(repo,...args).trim();
 /** One code-membership owner for installation and staged producer fixtures.
  * Scheduling observations and other data assets do not produce package bytes;
  * installation data is bound independently by identity.inputs. Imported data
- * can be rewritten by other tools (results/builds/cold-inner.json, for example):
+ * can be rewritten by other tools (scheduling histories, for example):
  * this fence identifies the code that ran, rather than that mutable data. */
 export function dependencyRecipeModules(source:string):string[]{
   const graph=moduleGraph({sourceRoot:source});

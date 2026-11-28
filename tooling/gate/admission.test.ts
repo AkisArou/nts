@@ -36,7 +36,7 @@ function temporaryFixture(t: { after(fn: () => void): void }) {
   return { run, temporary, path: join(temporary.path, "capture") };
 }
 
-test("both capture contexts reserve above the temporary floor, and memory is not theirs to admit", async t => {
+test("both capture contexts are admitted at the floor, and memory is not theirs to admit", async t => {
   const { temporary, path } = temporaryFixture(t);
   const observations=join(temporary.path,'observations');
   const setFree=(freeBytes:number)=>ownMemory(observations,{disk:{freeBytes,freeInodes:100}});
@@ -44,15 +44,16 @@ test("both capture contexts reserve above the temporary floor, and memory is not
   const options = { path, reservedBytes: 2 ** 30, host,capacity };
   const gate = new TemporaryAdmission({ ...options, context: { kind: "gate", temporary } });
   const standalone = new TemporaryAdmission({ ...options, context: { kind: "standalone" } });
-  for(const free of [60,40.5,41]){
+  // The floor alone decides: the request's own size is never added to it.
+  for(const free of [60,39.5,40]){
     setFree(free*2**30);
     for(const admission of [gate,standalone]){
       const attempt=await firstAnswer(admission);
       try{
-        assert.equal(attempt.snapshot.admitted,free>=41);
-        assert.equal(attempt.lease!==null,free>=41);
+        assert.equal(attempt.snapshot.admitted,free>=40);
+        assert.equal(attempt.lease!==null,free>=40);
         assert.equal(attempt.snapshot.diskFloorBytes,40*2**30);
-        assert.equal(attempt.snapshot.requiredFreeBytes,41*2**30);
+        assert.equal(attempt.snapshot.reservedBytes,2**30);
         assert.equal('availableGiB' in attempt.snapshot,false,"a capture's memory is its job's reservation in the ledger");
       }finally{attempt.lease?.release();}
     }
@@ -72,13 +73,11 @@ async function firstAnswer(admission: TemporaryAdmission) {
   }
 }
 
-test("a refused temporary waits in one recorded wait that names its holders, reports once, and ends when admitted", async t => {
+test("a refused temporary waits in one recorded wait, reports once, and ends when admitted", async t => {
   const { temporary, path } = temporaryFixture(t);
   const observations = join(temporary.path, "observations");
   const setFree = (freeBytes: number) => ownMemory(observations, { disk: { freeBytes, freeInodes: 100 } });
-  const env = setFree(41 * 2 ** 30), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
-  const holder = capacity.tryTemporary(join(temporary.path, "holder"), 2 ** 30);
-  assert.ok(holder.lease);
+  const env = setFree(40 * 2 ** 30 - 1), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
   const admission = new TemporaryAdmission({ path, reservedBytes: 2 ** 30, host, capacity, context: { kind: "gate", temporary } });
   const lines: string[] = [];
   const waited = admission.acquire({ what: "test capture", everyMs: 10, report: line => lines.push(line) });
@@ -86,10 +85,10 @@ test("a refused temporary waits in one recorded wait that names its holders, rep
   const [wait] = capacity.diskWaits();
   assert.equal(wait!.pid, process.pid);
   assert.equal(wait!.what, "test capture");
-  assert.deepEqual(wait!.holders, [{ kind: "temporary", path: join(temporary.path, "holder"), bytes: 2 ** 30 }]);
+  assert.deepEqual(wait!.holders, [], "nothing holds disk");
   assert.equal(lines.length, 1);
-  assert.match(lines[0]!, /^disk: test capture waits for 1\.0 GiB of disk above the 40\.0 GiB floor: 41\.0 GiB free, 0\.0 GiB promised to builds, 1\.0 GiB to temporaries \(.*holder 1\.0 GiB\)$/);
-  holder.lease.release();
+  assert.equal(lines[0], "disk: test capture waits for disk: 40.0 GiB free, below the 40.0 GiB floor");
+  setFree(40 * 2 ** 30);
   const admitted = await waited;
   try {
     assert.equal(admitted.snapshot.admitted, true);
@@ -103,7 +102,7 @@ test("an aborted wait removes its record, and free disk admits with no record an
   const { temporary, path } = temporaryFixture(t);
   const observations = join(temporary.path, "observations");
   const setFree = (freeBytes: number) => ownMemory(observations, { disk: { freeBytes, freeInodes: 100 } });
-  const env = setFree(40.5 * 2 ** 30), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
+  const env = setFree(39.5 * 2 ** 30), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
   const admission = new TemporaryAdmission({ path, reservedBytes: 2 ** 30, host, capacity, context: { kind: "gate", temporary } });
   const stop = new AbortController(), lines: string[] = [];
   const waited = admission.acquire({ what: "aborted capture", signal: stop.signal, everyMs: 10, report: line => lines.push(line) });
@@ -124,7 +123,7 @@ test("attempt, for an owner that cannot block on disk, keeps one recorded wait a
   const { temporary, path } = temporaryFixture(t);
   const observations = join(temporary.path, "observations");
   const setFree = (freeBytes: number) => ownMemory(observations, { disk: { freeBytes, freeInodes: 100 } });
-  const env = setFree(40.5 * 2 ** 30), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
+  const env = setFree(39.5 * 2 ** 30), host = hostObservations(env), capacity = new DiskCapacity({ env, host });
   const admission = new TemporaryAdmission({ path, reservedBytes: 2 ** 30, host, capacity, context: { kind: "gate", temporary } });
   const lines: string[] = [];
   assert.equal(admission.attempt({ what: "step temporary", report: line => lines.push(line) }), null);
@@ -141,10 +140,9 @@ test("attempt, for an owner that cannot block on disk, keeps one recorded wait a
   try {
     assert.ok(admitted?.lease);
     assert.deepEqual(capacity.diskWaits(), [], "admission ends the record");
-    assert.equal(capacity.heldTemporary(admitted.lease.id)?.path, path, "the claim is published, for the process it is handed to");
+    assert.equal(admitted.lease.path, path);
     assert.match(lines.at(-1)!, /^disk: step temporary admitted after \d+ s$/);
   } finally { admitted?.lease.release(); }
-  assert.equal(capacity.heldTemporary(admitted!.lease.id), null, "a released claim is no longer held");
 });
 
 test("gate policy rejects a replaced registration and outside or escaping capture roots", async t => {

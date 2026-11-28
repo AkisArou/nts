@@ -351,6 +351,10 @@ if (process.env.NTS_GATE_STEP === "records" && recordsFreesDisk) {
 if (process.env.NTS_GATE_STEP === "format" && advance) {
   let diskWait = null;
   if (advance.disk) {
+    // Admitted, the step's own capture then meets its disk below the floor.
+    const full = JSON.parse(readFileSync(observations, "utf8"));
+    full.disk = { freeBytes: 39 * 2 ** 30, freeInodes: 2 ** 30 };
+    durableRecord(observations, full, { compact: true });
     const { TemporaryAdmission } = await import(${JSON.stringify(pathToFileURL(join(source, "admission.ts")).href)});
     const stop = new AbortController(), admission = new TemporaryAdmission({ path: own + "/capture", context: { kind: "standalone" }, reservedBytes: 2 ** 50 });
     const waited = admission.acquire({ what: "the fixture's capture", signal: stop.signal, report: line => console.log(line) })
@@ -539,11 +543,11 @@ const handed = (own: string) => (JSON.parse(readFileSync(join(own, "format-start
 const diskPeaks = (run: { costs: string }) => readCostHistory(join(run.costs, COST_HISTORY_NAME), () => {}).steps.get("format")?.disk?.peaks;
 
 test("a step waiting for its temporary's disk holds neither slots nor memory, and starts with the claim once the disk frees", t => {
-  // The fixture's disk holds 1 GiB above the floor; format's temporary
-  // claims 2 GiB, never measured. records, running beside it, sees format's
+  // The fixture's disk is 1 GiB below the floor; format's temporary
+  // asks 2 GiB, never measured. records, running beside it, sees format's
   // wait recorded while format has not started and only records runs, then
   // frees the disk.
-  const tight = { freeBytes: 41 * GiB, freeInodes: 2 ** 30 };
+  const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
   const ran = runFixture(t, "format records", { format: 30, records: 30 }, { rows: { format: { unmeasuredDisk: 2 * GiB } }, observations: { disk: tight }, recordsFreesDisk: true, format: ["true"] });
   assert.equal(ran.result.status, 0, ran.result.stdout + ran.result.stderr);
   assert.equal(ran.format.verdict, "PASS", ran.format.reason);
@@ -559,12 +563,12 @@ test("a step waiting for its temporary's disk holds neither slots nor memory, an
 });
 
 test("a step waiting for disk is asked again only at its look time, and keeps back no slot from an elastic neighbour returning tokens", t => {
-  // format needs both slots and 2 GiB its disk cannot hold; records, elastic,
+  // format needs both slots and its disk is below the floor; records, elastic,
   // takes both slots and returns them 300 times while format waits, each
   // return a scheduling pass. A step that withheld returned tokens for itself
   // would hold records' second token back; one asked again on every pass
   // would try its disk hundreds of times.
-  const tight = { freeBytes: 41 * GiB, freeInodes: 2 ** 30 };
+  const tight = { freeBytes: 39 * GiB, freeInodes: 2 ** 30 };
   const ran = runFixture(t, "format records", { format: 60, records: 60 }, {
     rows: { format: { unmeasuredDisk: 2 * GiB, slots: 2, min: 2 }, records: { elastic: true, slots: 2 } },
     observations: { disk: tight }, recordsFreesDisk: true, recordsTokenPairs: 300, format: ["true"] });

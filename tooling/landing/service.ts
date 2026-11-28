@@ -1,4 +1,3 @@
-import {describeDiskBuildRefusal} from '../differential/command-entry/instrument.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {withStateWrite} from '../gate/state-file.ts';
 // The landing service: the queue drained one change at a time, against the
@@ -29,7 +28,7 @@ import {withStateWrite} from '../gate/state-file.ts';
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { cpus } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { advanceMain, changedPaths, deleteBranch, hasCommit, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs } from "./pool.ts";
@@ -46,10 +45,8 @@ import { selectionInfrastructure } from "../gate/owed-range.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { writeLandingVerdict } from "./verdict.ts";
 import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
-import {DiskCapacity} from '../gate/disk-capacity.ts';
-import {readDiskBuildRefusal,type DiskBuildRefusal} from '../gate/step-result.ts';
-import {DiskReadinessWake} from './disk-readiness.ts';
-import {isAbsolute,relative,resolve,sep} from 'node:path';
+import {DiskCapacity,type DiskReading,type PacedDisk} from '../gate/disk-capacity.ts';
+import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 
@@ -66,6 +63,8 @@ export type Config = {
   runSteps: (options: RunOptions) => Promise<Ran>;
   watchWithdrawals:typeof createWithdrawalWatch;
   log: (line: string) => void;
+  /** How often a queue held for disk reads statfs again (DISK_RECHECK_MS). */
+  diskRecheckMs?: number;
   /** Between runs: keep the target's incremental state to what recent builds use (incremental-retention.ts). */
   retain?: () => void;
   /** Whether the service should stop after this landing, to run its own new code. */
@@ -84,7 +83,6 @@ export async function drain(config: Config): Promise<Drained> {
   const queue = new Queue(config.home);
   const answered: Result[] = [];
   let withdrawals:WithdrawalWatch|undefined;
-  let diskWake:DiskReadinessWake|undefined;
   let currentHold:string|undefined;
   try {
     // A broken watch refuses service startup before any queued entry is taken.
@@ -101,34 +99,36 @@ export async function drain(config: Config): Promise<Drained> {
     const recovered = await recover(config, queue,withdrawals,reportHold);
     if (recovered) answered.push(recovered);
     pushIfBehind(config);
-    const capacity=config.pool?.capacity??new DiskCapacity({env:config.env,pool:null});
-    diskWake=new DiskReadinessWake(config.home,capacity);
-    // Display evidence only; each admission decision still takes a fresh snapshot.
-    const diskShortages=new Map<string,string>();
-    const diskFailed=(error:unknown):Drained=>{
-      const message='service held: disk readiness could not be observed: '+String(error)+'; restart nts-landing-check';
-      queue.setStatus({state:'held',message});config.log(message);return {state:'held',answered};
-    };
+    const disk=(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target);
     for (;;) {
       if(withdrawals.error){watcherFailed(withdrawals.error);return {state:'held',answered};}
       for(const held of queue.held())if(queue.result(held.id)?.retryDisk?.length&&queue.withdrawRequested(held.id)){
         if(queue.withdraw(held.id)==='withdrawn'){const result=queue.result(held.id)!;answered.push(result);config.log(`WITHDRAWN ${held.id}: ${result.message}`);}
       }
-      try{if(diskWake.checkpoint())for(const [id,short] of retryDiskHeld(config,queue,capacity))diskShortages.set(id,short);}catch(error){return diskFailed(error);}
+      // A change whose selection builds is set aside while the target's
+      // filesystem is below its floor (selectAndRun); every other change
+      // passes it. The set-aside ones return at their original arrival once
+      // statfs admits again, read at most every diskRecheckMs, reclaiming at
+      // most every RECLAIM_AGAIN_MS (DiskCapacity.paced).
+      const diskHeld=queue.held().filter(held=>queue.result(held.id)?.retryDisk?.length&&!queue.withdrawRequested(held.id));
+      const reading=diskHeld.length?disk.read().reading:undefined;
+      if(reading?.admitted)for(const held of diskHeld){
+        const answer=queue.result(held.id)!;
+        if(typeof answer.answerNonce!=='string'||!answer.answerNonce)throw Error('disk-held answer has no unique identity: '+held.id);
+        if(queue.retryDiskReady(held.id,answer.answerNonce))config.log(`disk admits: ${held.id} returns at its original queue arrival`);
+      }
       const entry=queue.take();
       if(!entry){
-        const diskHeld=queue.held().filter(held=>queue.result(held.id)?.retryDisk?.length&&!queue.withdrawRequested(held.id));
-        if(diskHeld.length){
-          const details=diskHeld.map(held=>`${held.id} ${diskShortages.get(held.id)??queue.result(held.id)!.retryDisk!.map(value=>{const row=readDiskBuildRefusal(value);return row.kind==='shortfall'?`needs ${row.shortBytes} more bytes (shortfall)`:describeDiskBuildRefusal(row);}).join('; ')}`);
-          queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:'waiting for disk: '+details.join('; ')+' (last measured capacity or target ownership); automatic retry at original arrival; no run reservation is held'});
-          try{await diskWake.wait();}catch(error){return diskFailed(error);}continue;
+        if(reading&&!reading.admitted){
+          queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:`waiting for disk: ${diskHeld.map(held=>held.id).join(' ')}: ${describeReading(reading)}; automatic retry at original arrival; no run reservation is held`});
+          await pause(config.diskRecheckMs??DISK_RECHECK_MS);continue;
         }
         break;
       }
       currentHold=undefined;
       const cancellation=withdrawals.entry(entry.id);
       let result: Result;
-      try { result = await landOne(config, queue, entry,{...cancellation,hold:reportHold}); }
+      try { result = await landOne(config, queue, entry,{...cancellation,hold:reportHold},disk); }
       catch (error) { result = unfinished(config, queue, error); }
       finally{cancellation.close();currentHold=undefined;}
       answered.push(result);
@@ -145,47 +145,13 @@ export async function drain(config: Config): Promise<Drained> {
     prune(join(config.home, "runs"), KEEP_DAYS);
     queue.setStatus({ state: "idle" });
     return { state: "drained", answered };
-  } finally { diskWake?.close();withdrawals?.close();lock.release(); }
+  } finally { withdrawals?.close();lock.release(); }
 }
 
-function checkedDiskRequests(config:Pick<Config,'tree'|'target'>,requests:readonly unknown[]):DiskBuildRefusal[]{
-  return requests.map(value=>{
-    const request=readDiskBuildRefusal(value),part=relative(resolve(config.target),request.target);
-    if(request.root!==resolve(config.tree)||isAbsolute(part)||part==='..'||part.startsWith('..'+sep))
-      throw Error('landing disk retry request escapes its build owner: '+request.target);
-    return request;
-  });
-}
-/** No candidate preparation or admission occurs while another entry can pass. */
-function retryDiskHeld(config:Config,queue:Queue,capacity:DiskCapacity):Map<string,string>{
-  const shortages=new Map<string,string>();
-  for(const entry of queue.held()){
-    const answer=queue.result(entry.id);if(!answer?.retryDisk?.length||queue.withdrawRequested(entry.id))continue;
-    if(typeof answer.answerNonce!=='string'||!answer.answerNonce)throw Error('disk-held answer has no unique identity: '+entry.id);
-    const requests=checkedDiskRequests(config,answer.retryDisk);
-    const snapshots=requests.map(request=>capacity.buildSnapshot(request));
-    const short=Math.max(0,...snapshots.map(snapshot=>-snapshot.availableBytes));
-    const fences=snapshots.flatMap((snapshot,index)=>snapshot.fencedBy?[{request:requests[index]!,fence:snapshot.fencedBy}]:[]);
-    shortages.set(entry.id,fences.length?fences.map(({request,fence})=>describeDiskBuildRefusal({root:request.root,target:request.target,outputs:request.outputs,kind:'target-fenced',
-      intent:{token:fence.id,root:fence.root,pid:fence.pid,identity:fence.identity}})).join('; '):`needs ${short} more bytes (shortfall)`);
-    if(short===0&&!fences.length){
-      if(queue.retryDiskReady(entry.id,answer.answerNonce))config.log(`disk room restored: ${entry.id} returns at its original queue arrival`);
-    }
-  }
-  return shortages;
-}
-
-/**
- * The disk room a held run waits for, when disk admission is all that kept it
- * from finishing: every unfinished row is a disk refusal, or a NOT RUN row
- * whose preparation (`needs`) was one. Anything else holds it for a person.
- */
-export function diskRetry(config:Pick<Config,'tree'|'target'>,ran:Pick<Ran,'steps'>):DiskBuildRefusal[]|undefined{
-  const unfinished=ran.steps.filter(row=>row.verdict!=='PASS'&&!(row.verdict==='SKIPPED'&&row.accepted));
-  const disk=unfinished.filter(row=>row.verdict==='INSTRUMENT'&&row.instrument?.kind==='disk-capacity');
-  if(!disk.length||unfinished.some(row=>!disk.includes(row)&&!(row.verdict==='NOT RUN'&&disk.some(one=>one.name===row.needs))))return;
-  return checkedDiskRequests(config,disk.map(row=>row.instrument?.disk));
-}
+/** A statfs reading in words. */
+const describeReading=(reading:DiskReading)=>`${(reading.freeBytes/2**30).toFixed(1)} GiB free on ${reading.mount}, below its ${(reading.floorBytes/2**30).toFixed(1)} GiB floor`;
+/** How often a queue held for disk reads statfs again. */
+export const DISK_RECHECK_MS=30_000;
 
 const git = (config: Config): Git => ({ root: config.root, env: config.env });
 
@@ -239,7 +205,7 @@ function pushIfBehind(config: Config): void {
   config.log(pushed.ok ? `pushed main to ${config.remote}` : `main is not on ${config.remote}: ${pushed.reason}`);
 }
 
-export async function landOne(config: Config, queue: Queue, entry: Checking,cancellation?:Cancellation): Promise<Result> {
+export async function landOne(config: Config, queue: Queue, entry: Checking,cancellation?:Cancellation,disk?:PacedDisk): Promise<Result> {
   const g = git(config);
   if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", message: "withdrawn before its check started" });
   if (!hasCommit(g, entry.sha)) return queue.answer(entry, { state: "refused", message: `${short(entry.sha)} is not a commit in ${config.root}` });
@@ -255,16 +221,13 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const {tip} = replay;
     queue.update({ base, tip, phase: "checking" });
     const paths = changedPaths(g, base, tip);
-    const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation);
+    const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
     const { selected, steps, run, ran } = checked;
     const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'});
     if (ran.state === "red") return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
-    if (ran.state === "held") {
-      const retryDisk=diskRetry(config,ran);
-      return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}`,...(retryDisk?{retryDisk}:{}) });
-    }
+    if (ran.state === "held") return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}` });
     if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn while it was checked: green, and not landed" });
     try {
       const receipt = writeLandingVerdict(config.home, {
@@ -294,7 +257,7 @@ type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; ho
  * (selection-memory.ts): nothing is admitted between the selection and its
  * build. An answer when the change stops before a verdict.
  */
-async function selectAndRun(config: Config, queue: Queue, entry: Checking, base: string, tip: string, paths: string[], cancellation?: Cancellation): Promise<Checked | { answer: Result }> {
+async function selectAndRun(config: Config, queue: Queue, entry: Checking, base: string, tip: string, paths: string[], cancellation?: Cancellation, disk?: PacedDisk): Promise<Checked | { answer: Result }> {
   queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, message: `selecting ${short(tip)}'s steps on main ${short(base)}` });
   let selectionHold: Reservation;
   try { selectionHold = await config.holdSelection(tip, cancellation?.signal); }
@@ -320,6 +283,13 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     if (!steps.length) ran = { state: "green", message: "nothing to run", run, steps: [], pending: [], refresh: [], wall_s: 0 };
     else {
       if(queue.withdrawRequested(entry.id))return { answer: queue.answer(entry,{state:'withdrawn',base,tip,run,message:'withdrawn before the landing tree was prepared'}) };
+      // A selection that builds waits for its target's disk beside the queue.
+      if(steps.includes('build')||steps.includes('doctests')){
+        const {reading}=(disk??(config.pool?.capacity??new DiskCapacity({env:config.env,pool:null})).paced(config.target)).read();
+        if(!reading.admitted)return { answer: queue.answer(entry,{state:'held',base,tip,run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
+          retryDisk:[{kind:'shortfall',root:resolve(config.tree),target:resolve(config.target),outputs:['nts-dev'],shortBytes:reading.floorBytes-reading.freeBytes,
+            freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,buildReservedBytes:0,temporaryReservedBytes:0}]}) };
+      }
       try { config.prepare(tip); }
       catch (error) { return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `the landing tree could not be prepared at ${short(tip)}: ${(error as Error).message}` }) }; }
       ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, steps, interop: selected.interop, doctests: selected.doctests,

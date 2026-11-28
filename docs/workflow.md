@@ -1313,169 +1313,105 @@ the tooling strict checker owns the source's type checking.
 
 - **An elastic pool of worktrees.** A task takes a free tree at the newest
   `main`, warm first: its build folder is kept, so the build is incremental
-  rather than cold. When every tree is held, the pool grows by one, unless
-  the disk cannot hold its remaining measured build promise and the gate's floor;
-  then `take` says why and exits 75, so a scheduler waits and retries. A tree
-  goes back warm when its task lands or is discarded, and the full check's
-  hourly upkeep reclaims idle build output while keeping two warm targets;
-  an unbuilt idle checkout is removed through Git.
+  rather than cold. When every tree is held, the pool grows by one while the
+  pool's filesystem is at or above its disk floor; below it, after one
+  reclamation, `take` says why and exits 75, so a scheduler waits and retries.
+  A tree goes back warm when its task lands or is discarded, and the full
+  check's hourly upkeep reclaims idle build output while keeping two warm
+  targets; an unbuilt idle checkout is removed through Git.
   Agents do not make worktrees of their own. The shared checkout
   `~/Projects/nts` stays on `main`.
-  A held task's worker presence is explicit: `pool.ts detach <branch>`
-  durably requests it without giving back the checkout; `pool.ts attach <branch>`
-  and taking an already-held branch attach it again. Agent hosts call detach
-  after their worker ends or parks, and attach before recovery/resume; a host
-  that only reads status must attach separately. Hosts without these hooks
-  leave trees attached. Detach exits zero once detached or once its request is
-  durable as `detach-pending`, even while the exiting worker's processes,
-  units, resource locks or disk claims still own the tree. A refusal that
-  records neither exits nonzero with its reason on stderr. Upkeep completes
-  a pending detach only after the existing ownership guards certify absence.
-  The request's UUID, timestamp and requester boot/PID/start identity are
-  provenance: the request survives the requester's exit. Resume admits the
-  restored build promise and cancels the request; upkeep cannot apply a
-  cancelled request. Git/presence receipts refuse changes during observation.
+  A held task's worker presence says only who holds the tree: `pool.ts detach
+  <branch>` records that the worker has gone without giving back the checkout;
+  `pool.ts attach <branch>` and taking an already-held branch attach it again.
+  Agent hosts call detach after their worker ends or parks, and attach before
+  recovery/resume; a host that only reads status must attach separately. Hosts
+  without these hooks leave trees attached. Detach is recorded at once and
+  exits zero, even while the worker's processes still run: it decides no disk
+  admission, and reclamation proves a tree unused before removing anything. A
+  refusal that records nothing exits nonzero with its reason on stderr.
   The pool writes an atomic, branch- and worktree-bound `<slot>.worker.json`
-  beside the tree's lease. Readers accept version 1; writers use version 2,
-  which includes the pending request. Missing state is the normal attached
-  default, with no diagnostic. Corrupt, mismatched or unknown-version state
-  protects it as attached with a named diagnostic. A branch changed by plain
-  checkout without presence publication remains protected, with that cause
-  named by the hourly count; no reader repairs it. The count also reports
-  pending requests and their remaining ownership blockers. `status --json`
-  version 2 reports attached, detach-pending, detached or unknown presence
-  without changing it. Pending releases only the unused pool build promise;
-  live build and temporary claims remain counted, and reclamation still
-  requires a completed detach. The task's Git branch, checkout and work stay
-  held throughout. Ending the hold by reset or checkout removal also removes
-  its presence record; a future-version record refuses either mutation.
-- **One disk capacity owner.** `tooling/gate/disk-capacity.ts` keeps the
-  temporary hard floor free beside active build promises. A free checkout
-  promises nothing. An attached held tree promises its remaining cold build;
-  a detached or detach-pending worker promises none. Taking a cold tree
-  atomically admits a build claim before creating its Git lease; a durable
-  detach request, landing or giving it back ends that promise. Resuming a
-  detached, pending or landed tree admits any cold
-  or partial remainder under the same capacity equation as a new take,
-  protecting that target during pressure reclamation. Both take and attach
-  retain the admitted claim and operation intent until the Git lease and
-  attached presence are published, so another request cannot spend that capacity. A refusal exits 75 and
-  leaves its presence and hold unchanged for retry. Resuming a pending detach
-  uses the pool operation owner, tree pin and capacity transaction, without
-  waiting for a builder's resource lock: pending grants no reclamation, and
-  publication cancels its request before upkeep can complete it. Resuming a
-  completed detach or a landed hold still requires the tree resource lock.
-  If a gate run or disk reclamation holds that lock, resume refuses the same way,
-  exit 75 naming the tree, before any change to its branch, checkout or
-  presence. Taking or attaching an
-  already-counted lease is idempotent, with no new admission or publication,
-  even under disk pressure or while its tree resource is in use. Complete
-  output adds no promise. A resumed
-  task or explicit build rebuilds missing output through normal build admission.
-  The forecast
-  comes from `results/builds/cold-inner.json`, recorded by
-  `tooling/gate/build-footprint.ts`: the independently sampled peaks of
-  `target/nts-dev` and `target/clippy`, summed and rounded once. Allocated bytes
-  in those declared outputs consume the promise as a partial build proceeds.
-  Evidence, scratch, obsolete profiles and unrelated target contents never size
-  it. The full workspace test owner and Clippy owner record completed profile
-  generations; a directory alone and a selected-crate test build do not prove
-  completion. Profile values and the pinned toolchain define compatibility.
-  Non-pool test and Clippy builds hold claims for their selected outputs in the
-  same owner, with process birth identity and dead-owner reclamation. Claims
-  for one target merge with its pool promise. One build is admitted once: an
-  owner that admitted a build hands its admission to the command doing that
-  build (`NTS_DISK_BUILD_ADMISSION`), as the landing check does to
-  `tooling/gate/build.ts` and `build.ts` to its doctest preparation. A handed
-  admission that covers the build's target and outputs is not admitted again,
-  so a disk that moves between the two never refuses work its owner admitted;
-  one that does not cover them admits the uncovered build on its own. A handed
-  admission whose owner no longer holds it is a `tooling-setup` instrument
-  failure, never a fresh admission. Only its owner releases it, and a
-  launcher's admission never reaches a new landing run. Temporary admission checks and
-  durably claims its measured byte allowance under that same capacity lock.
-  Its explicit lease stays held through preparation, publication and resource
-  drain, then releases in `finally`; a denied attempt owns nothing. Temporary
-  claims carry PID and birth identity and use a separate versioned file, so
-  older build-claim writers cannot overwrite them. Dead holders are reclaimed
-  by the same owner liveness check. Build, pool and temporary admissions all
-  subtract these live promises before granting new capacity. Fixtures carry a
-  private `NTS_DISK_CAPACITY` namespace with their resource capability; an
-  absent grant never discovers the account's pool.
-  The configured pool outputs and admitted capture temporaries share one
-  filesystem; this capacity namespace accounts for that filesystem as a whole.
-- **A denied build measures nothing.** Disk capacity refusal is a typed
-  `disk-capacity` instrument result, with the actual target and outputs.
-  Disk-held refusals distinguish an exact
-  positive `shortfall` from `target-fenced`, which carries an intent token and
-  holder birth identity and no byte figures. Encoders and readers reject mixed
-  or unknown variants by name. Readiness rechecks the current capacity and
-  intents, and renders the reason by variant without inventing shortage bytes.
-  Every build route preserves that result;
-  missing Cargo artifacts cannot replace its cause. The run drains and releases
-  its memory instead of waiting or repeating under the same reservation.
-  The full check holds and uses its normal retry, without a culprit search.
-  A disk-held landing waits beside the queue, allowing no-build changes past.
-  Claim releases, pool lease changes, upkeep and reclaim wake the service to
-  re-read the capacity owner's full snapshot. Once its equation permits the
-  request, the entry returns at its original arrival position. Readiness never
-  admits a build, caches a capacity projection, or guesses from elapsed time.
-  The service intentionally stays up while a disk-held entry exists; status
-  names its observed shortfall or target fence. Withdrawal answers this already
-  drained entry immediately, and the service exits when no work remains.
+  beside the tree in its version-1 shape (`attached` or `detached`), which
+  every presence reader parses, including the code a culprit or wide probe
+  runs at an older commit. A version-2 record (with a pending detach) is read,
+  and the hourly upkeep rewrites it as version 1, the pending detach becoming
+  the detach it requested. Missing state is the normal attached default, with
+  no diagnostic. Corrupt, mismatched or unknown-version state protects it as
+  attached with a named diagnostic. A branch changed by plain checkout without
+  presence publication remains protected, with that cause named by the hourly
+  count; no reader repairs it. `status --json` version 2 reports attached,
+  detached or unknown presence without changing it. Resuming a detached or
+  landed hold admits like a take and requires the tree resource lock: while a
+  gate run or disk reclamation holds it, resume refuses with exit 75 naming the
+  tree, before any change to its branch, checkout or presence. Taking or
+  attaching an already-attached hold is idempotent, with no admission or
+  publication, even below the floor. The task's Git branch, checkout and work
+  stay held throughout. Ending the hold by reset or checkout removal also
+  removes its presence record; a future-version record refuses either mutation.
+- **Disk admission is statfs against a floor.** `tooling/gate/disk-capacity.ts`
+  owns it: a job is admitted while the free space statfs reports on the
+  filesystem it writes is at or above that filesystem's floor. Nothing is
+  promised, claimed or forecast, and a request's own size never enters the
+  decision; the floor is the headroom concurrent writers share. Each mounted
+  filesystem jobs write has one row in `DISK_FLOORS` (its floor, and the low
+  and high watermarks reclamation uses); a path's filesystem is the mount
+  holding its nearest existing ancestor, and an undeclared filesystem is
+  refused by name. Below the floor, the admission reclaims toward the high
+  watermark, then waits, re-reading statfs every few seconds with no `du`, and
+  reclaims again at most every `RECLAIM_AGAIN_MS`. Builds (the landing build,
+  `build.ts`, Clippy, test profiles, the inner loop) and run temporaries
+  (`TemporaryAdmission`) admit the same way. A waiting request publishes one
+  record in the capacity's waits file, with its owner's birth identity and
+  cgroup, so an observer outside the process (the gate's and full check's run
+  bounds) names the wait; it reports once when first refused, naming what
+  reclamation kept and why, and once when admitted. The record ends in every
+  exit path and expires with its owner. Fixtures carry a private
+  `NTS_DISK_CAPACITY` namespace with their resource capability; an absent
+  grant never discovers the account's pool. While the landing target's
+  filesystem is below its floor, the landing service sets aside only a change
+  whose selection builds (`build` or `doctests`): it becomes a disk-held answer,
+  holding no run reservation, and every other change lands past it. The
+  service names the wait in its status and re-reads statfs every 30 s,
+  reclaiming at most every `RECLAIM_AGAIN_MS`; held answers return at their
+  original arrival once statfs admits. A culprit or wide probe at an older
+  commit runs its own admission code: this code writes none of the claim files
+  that code reads, and presence is in the shape its reader parses.
+- **A full disk is infrastructure, never a verdict.** A command whose own error
+  is ENOSPC (an error's code or errno, never a message that quotes another
+  process) publishes a `disk-full` instrument through its command entry
+  (`diskFull`, `DiskFullError`). Its disposition is retry: the landing reruns
+  the step once, after its filesystem admits again by statfs, and a second
+  `disk-full` holds the change by name, never retried again.
 - **Pool transactions publish state, never scan trees.** The shared
   `nts-pool/.lock` protects only bounded authoritative metadata reads,
-  generation comparisons, claim or intent publication and an atomic detach.
-  Allocation walks, Git commands, process and unit ownership observations,
-  checkout preparation, payload removal and reclamation-log finalization run
-  outside it. Admission
-  captures the monotonic capacity generation, prepares its observation after
-  releasing the lock, then compares the generation before publishing a claim.
-  A changed generation discards the observation and repeats preparation outside
-  the lock, including a change whose bytes were subsequently restored. Exact
-  claim-publication receipts also detect writers that predate the generation:
-  both owners publish v1 claims by atomic rename, and a held descriptor pins
-  every observed publication inode and its complete bytes until validation.
-  Bounded Git, registration, ref and presence receipts cover every registered
-  pool tree, including free trees, so a legacy take that writes no claim still
-  invalidates preparation. Capture and recheck each read the main repository's
-  worktree registration directory once, then its entries' small gitdir, HEAD
-  and optional locked files. Entry names, targets and inode identities must
-  match. Partial registrations remain observed values: disappearing entries or
-  changed initialization state invalidate preparation. A stable missing or empty
-  gitdir names no pool lease, matching Git's worktree listing, and cannot hold
-  unrelated admission indefinitely. Other trees contribute only lease identity:
-  registration, Git pointer, HEAD/ref, landed ref and worker presence. Their
-  index, Cargo/toolchain inputs, completion files and directory sizes do not
-  invalidate an admission. Their admin paths come from the captured registration,
-  so an empty working-tree Git pointer during checkout creation neither throws
-  nor loses the lease's ref observations. A stable empty, missing or unparsable
-  HEAD is an observed value and names no lease, matching Git's listing. A later
-  HEAD write changes the receipt and cancels preparation. Only a disappearing
-  entry or a read race makes the receipt intrinsically unstable. The request's
-  own tree and reclaim candidates retain full receipts. This shallow metadata
-  work scales with registered trees; it never traverses checkout contents or
-  runs Git. Claim schemas remain v1; worker presence writers use v2. Generation
-  and intents live only in the separate `.lock.state.json`. The final transaction reads current free disk bytes; those bytes alone never
-  validate an observation.
+  generation comparisons, intent and presence publication, disk wait records
+  and an atomic detach. Allocation walks, Git commands, process and unit
+  ownership observations, checkout preparation, payload removal and
+  reclamation-log finalization run outside it. Reclamation captures the
+  monotonic generation, prepares its observation after releasing the lock,
+  then compares the generation before its detach; a changed generation
+  discards the observation and repeats preparation outside the lock, including
+  a change whose bytes were subsequently restored. Bounded Git, ref and
+  presence receipts of the candidate tree and the build policy also invalidate
+  preparation. Generation and intents live only in the separate
+  `.lock.state.json`.
   A reclamation intent names its root, unique token, PID and process birth.
-  A live intent rejects overlapping new claims; the tree resource fence
-  rejects attachment and switching. Preflight validates current claims,
-  presence, Git and physical identity outside the shared lock. The final
-  transaction rechecks generation, claims, Git/presence receipts and the intent,
-  then detaches with one same-filesystem rename. A linked checkout also updates
-  its two small Git linking files. The detach record is rendered and fsynced
-  during preparation and atomically published in this commit; no tree scan or
-  Git process runs there. An owner admitted afterward gets a fresh target at
+  The tree resource fence rejects attachment and switching. Preflight
+  validates presence, Git and physical identity outside the shared lock. The
+  final transaction rechecks generation, Git/presence receipts and the intent,
+  then detaches with one same-filesystem rename. A linked checkout also
+  updates its two small Git linking files. The detach record is rendered and
+  fsynced during preparation and atomically published in this commit; no tree
+  scan or Git process runs there. A build afterwards gets a fresh target at
   the old path, outside the trash grant. A cross-filesystem or otherwise
-  unbounded move is retained by name. Changed or unobservable ownership retains the
-  target. Intents expire only when their owner's birth identity proves gone.
+  unbounded move is retained by name. Changed or unobservable ownership
+  retains the target. Intents expire only when their owner's birth identity
+  proves gone.
   Pool mutations have a separate nonwaiting operation owner. Once a tree is
-  selected, only that tree gets an intent; unrelated build and temporary
-  admissions remain eligible. Old and prospective leases protect their bytes
-  without fencing other trees while Git work runs.
+  selected, only that tree gets an intent, so reclamation of other trees
+  proceeds while its Git work runs.
   A short `pool-tree-pin` transaction opens a directory FD before that Git
-  work. It remains open through lease, presence and input publication, so
+  work. It remains open through presence and input publication, so
   older resetters observe the operation through their existing process-user
   rule. The pin carries one operation's PID, birth and descriptor identity.
   Its own observations ignore only that validated descriptor and continue
@@ -1483,29 +1419,23 @@ the tooling strict checker owns the source's type checking.
   All exits close it; process death closes it in the kernel. A new slot's
   empty placeholder is retired only if this operation created it, its identity
   still matches, and an atomic rmdir confirms it is still empty.
-  The operation publishes a claim before creating a new promise, and releases
-  it only after publishing its Git lease. Contention refuses for retry; it
-  never lengthens a shared-lock wait.
+  Contention refuses for retry; it never lengthens a shared-lock wait.
   Every shared transaction records its holder's identity, operation, root,
   phase, elapsed hold and maximum hold. Capture and publish rows also record
   a preparation ID, attempt, retry count, invalidation cause, outside observation
-  time and elapsed preparation time. Contention can repeat preparation; these
-  records expose its latency even before it finishes. Only a changed claim,
-  intent or lease advances the generation. Opening or closing a pin, retiring
-  an empty placeholder, and repeated releases or identical intent protections
-  do not invalidate preparations. Registration component rows name entry count
-  and belong to their enclosing hold, without charging its duration twice.
+  time and elapsed preparation time. Only a changed intent, presence or detach
+  advances the generation. Opening or closing a pin and retiring an empty
+  placeholder do not invalidate preparations.
   Advisory current-phase diagnostics
   publish by temporary file and rename and never decide admission or removal.
   Missing or malformed diagnostics report an unknown phase; a mismatched
   birth or lock owner labels the sidecar stale. Diagnostic history appends
-  only after releasing the shared lock. If a required timing observation fails
-  during claim release, the release still writes the claim's removal and
-  unlocks before raising the original named observation error. It never
-  substitutes a clock or invents a held duration. Fixture observations remain
-  alive until their claims have released.
-- **Pressure reclaims rebuildable disk state.** DiskCapacity explicitly reclaims
-  before admission and during upkeep; status reads do not delete. An intent
+  only after releasing the shared lock. A disk wait record's removal still
+  completes and unlocks before a failed timing observation is raised; it never
+  substitutes a clock or invents a held duration.
+- **Pressure reclaims rebuildable disk state.** DiskCapacity reclaims when an
+  admission finds its filesystem below the floor, and during upkeep; status
+  reads do not delete. An intent
   and tree resource fence cover preflight, durable manifest publication and
   same-filesystem detachment into `nts-pool/.disk-trash/<uuid>/payload`.
   Permission traversal and recursive deletion retain only that entry's kernel
@@ -1517,8 +1447,9 @@ the tooling strict checker owns the source's type checking.
   A rename credits no capacity: only observed free disk bytes enter admission.
   Pool status and its JSON show trash bytes and age; reclamation names drains
   older than an hour as stuck. The count recognizes only the owner's trash
-  directory and manifest-backed UUID/payload worktrees, and never deletes them. Below the floor plus live promises and one measured cold build, it
-  removes in cost order until another cold build of headroom is free: obsolete
+  directory and manifest-backed UUID/payload worktrees, and never deletes them. Below the
+  filesystem's low watermark, it removes in cost order until free reaches its
+  high watermark: obsolete
   whole profile generations, clean unbuilt pool checkouts, then free pool build
   output while keeping one compatible warm target under pressure (two at idle), then held trees' Cargo `target/`
   whose workers are explicitly detached, oldest detachment first. This last
@@ -1529,10 +1460,10 @@ the tooling strict checker owns the source's type checking.
   Unknown siblings remain by path, with their writer where known; they cannot
   veto removal of an independently proven profile. Each profile removal holds
   its intent and tree resource fence through detachment and repeats the
-  physical, claim and owner checks; neither spans byte deletion.
-  Taking the tree afterwards rebuilds missing output normally. Admission
-  refusals include their removal and retention decisions, including the warm
-  minimum. The hourly count reports retained target siblings by path and
+  physical and owner checks; neither spans byte deletion.
+  Taking the tree afterwards rebuilds missing output normally. A disk wait's
+  first report and a refused take include the removal and retention decisions,
+  including the warm minimum. The hourly count reports retained target siblings by path and
   known writer without granting deletion. Held target removal preserves
   branches, commits and uncommitted work outside `target/`. Its whole-target
   grant requires Cargo cache identity, recognized build contents and no tracked
@@ -1550,18 +1481,18 @@ the tooling strict checker owns the source's type checking.
   protect it, then removes it under the drainer owner, preserving its worktree registry. A removal refusal
   keeps its registration, payload and manifest; it never falls back to
   recursive filesystem removal of a registered worktree.
-  Each removal rechecks physical root identity, the resource lock, leases, build
-  claims, unit working/root directories and ExecStartPre/ExecStart/ExecStartPost
+  Each removal rechecks physical root identity, the resource lock, protected
+  trees, unit working/root directories and ExecStartPre/ExecStart/ExecStartPost
   paths and arguments, and process cwd/exe/open files. Unit environments and
   argument-file contents are outside this guard. Readable process owners
   always count. A non-dumpable process with a readable cgroup outside every nts
   or agent unit is excluded with its PID, birth and cgroup in the audit facts;
   unreadable nts processes and unreadable cgroups keep the root by name.
-  Held-output removal rereads its branch registration, worker presence and
-  live claims beside the final ownership and identity checks under both pool
-  and tree locks. A detached record cannot override a live owner, including
+  Held-output removal rereads its branch registration and worker presence
+  beside the final ownership and identity checks under both pool and tree
+  locks. A detached record cannot override a live owner, including
   ledger jobs' processes, units, working directories, executables or open files.
-  Old-boot claims and locks confer no ownership. One JSON line in the pool's
+  Old-boot locks confer no ownership. One JSON line in the pool's
   `.disk-reclaim.log` names each removal, its tree and task for held output,
   allocated footprint, observed free
   space change and checked ownership facts. These byte measures have separate
@@ -1604,10 +1535,9 @@ the tooling strict checker owns the source's type checking.
   named process is alive before removing the corrupt file. A process never
   takes over an incompletely published or unparseable owner. A bounded lock
   wait raises a `tooling-setup` instrument result naming the lock path,
-  holder PID and birth identity, and its unit when known. A build or temporary
-  claim release that exhausts this wait logs the named holder and defers
-  cleanup until the claim owner exits; it preserves the finished command's
-  result. The unreleased claim continues to reserve capacity until then.
+  holder PID and birth identity, and its unit when known. A disk wait record's
+  removal that exhausts this wait logs the named holder and leaves the record
+  to expire with its owner; it preserves the finished command's result.
 - **One Clippy cache.** Contributors run `node tooling/gate/clippy.ts`. The
   gate and inner route use that same owner with an explicitly selected cache.
   `clippyTarget` declares `target/clippy`; no current test or Clippy route
@@ -2298,15 +2228,13 @@ the first node task.
   bisects to the commit that added the read
   ([log](records/notebooks/decisions-log.md#undeclared-rust-test-reads-are-red-11-17)).
 
-- **A worker detach is a durable request.** Pending detach releases only the
-  unused pool promise; ownership guards still protect live claims and output.
-  Upkeep completes the same branch- and tree-bound request after owners drain.
-  Resume admits its promise and cancels the request, even while a builder
-  holds the resource lock; completed detaches and landed holds still wait
-  for that lock. The requester's exit
-  never expires it. Presence writers use v2, readers accept v1, and plain
-  branch switches remain named, protected mismatches.
-  ([log](records/notebooks/decisions-log.md#a-worker-detach-is-a-durable-request-11-26)).
+- **Presence says only who holds a tree** (11-28). Detach is recorded at once;
+  it decides no disk admission, and reclamation proves a tree unused before
+  removing its output. Records are written in the version-1 shape every
+  reader parses, so a probe at an older commit reads them correctly; upkeep
+  rewrites version-2 records, a pending detach becoming the detach it asked.
+  Plain branch switches remain named, protected mismatches
+  ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
 - **Gate disk reclamation follows declared writers.** Older green raw costs
   can go only after a known materialized summary with zero reader errors,
@@ -2848,17 +2776,12 @@ death; an absent timestamp remains explicit after forced termination.
   range cannot make two real JIT draws a deterministic landing verdict.
   ([log](records/notebooks/decisions-log.md#count-bands-are-empirical-per-column-11-12)).
 
-- **Disk promises belong to active builders** (11-12): Git leases and
-  live build claims share the floor and measured declared-output forecast.
-  Free trees promise nothing; partial outputs consume their promise and
-  compatible completed builds release it. The same owner supplies temporary
-  admission. Clippy has one declared cache on every route.
-  ([log](records/notebooks/decisions-log.md#active-build-disk-promises-11-12)).
-- **Temporary bytes are acquired, not only observed.** Captures hold an explicit
-  disk lease in the same capacity equation as pool/build promises. One locked
-  check-and-claim prevents concurrent requests spending the same free bytes;
-  release follows publication and drain, while dead process identities expire
-  ([log](records/notebooks/decisions-log.md#temporary-disk-admission-claims-capacity-11-14)).
+- **Disk admission is statfs against a floor** (11-28): a job is admitted
+  while the filesystem it writes is at or above its floor; there are no
+  promises, claims or forecasts. Below it, reclamation runs by watermark and
+  the job waits on statfs. ENOSPC is retried once as infrastructure, then held
+  by name. Clippy has one declared cache on every route
+  ([log](records/notebooks/decisions-log.md#disk-admission-is-statfs-against-a-floor-11-28)).
 
 - **Compiled cleanup follows observed ownership.** Inactivity and CPU decisions
   consume supplied observations; real-child controls use readiness barriers.
