@@ -6,7 +6,7 @@ import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {selectorRecordFamily} from '../gate/rust-selector-record-family.ts';
 import {RUST_SELECTOR_RECORD,encodeRustSelectorRecord,parseRustSelectorRecord} from '../gate/rust-selector-record.ts';
 import {
-  RUST_SELECTOR_CASE,parseWriteArguments,selectorRecordOperations,selectorSourceFence,type DirtyEntry,
+  RUST_SELECTOR_CASE,parseWriteArguments,selectorDirtyEntries,selectorRecordOperations,selectorSourceFence,type DirtyEntry,
 } from '../gate/rust-selector-write.ts';
 import {parseDelta,serializeDelta} from './delta.ts';
 import {createRecorder,type RecordFamily,type RecordStorage,type Runner} from './recorder-core.ts';
@@ -39,6 +39,7 @@ function repository(){
     [RUST_SELECTOR_RECORD,JSON.stringify(projection('the preceding committed input\n'))],
   ]);
   const working=new Map(committed);
+  const renames=new Map<string,string>();
   const read=(path:string)=>working.get(relative(ROOT,path))??null;
   const write=(path:string,text:string)=>{working.set(relative(ROOT,path),text);};
   const storage:RecordStorage={
@@ -54,9 +55,13 @@ function repository(){
     fence:(root,writes,operation)=>selectorSourceFence(root,false,writes,{
       state:()=>{
         const paths=new Set([...committed.keys(),...working.keys()]);
+        const staged=[...renames].flatMap(([from,to])=>{
+          paths.delete(from);paths.delete(to);
+          return selectorDirtyEntries(`2 R. N... 100644 100644 100644 ${HEAD} ${HEAD} R100 ${to}\0${from}\0`);
+        });
         const dirty:DirtyEntry[]=[...paths].filter(path=>working.get(path)!==committed.get(path))
           .map(path=>({path,content:working.has(path)&&committed.has(path)}));
-        return {head:HEAD,dirty};
+        return {head:HEAD,dirty:[...dirty,...staged]};
       },
       committed:operation=>operation(source),
       declarations:()=>true,
@@ -88,10 +93,11 @@ function repository(){
     put:(file:string,text:string)=>write(join(ROOT,file),text),
     reset(file?:string){
       if(file){working.set(file,committed.get(file)!);return;}
+      renames.clear();
       working.clear();
       for(const [path,text] of committed)working.set(path,text);
     },
-    move(from:string,to:string){working.set(to,working.get(from)!);working.delete(from);},
+    move(from:string,to:string){working.set(to,working.get(from)!);working.delete(from);renames.set(from,to);},
     delta:()=>parseDelta(read(DELTA)!),
   };
 }

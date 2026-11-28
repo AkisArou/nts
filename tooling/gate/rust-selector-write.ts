@@ -35,7 +35,7 @@ const NO_WRITES:RecordRunWrites=new Map();
 export type DirtyEntry={path:string;content:boolean};
 /** Porcelain v2 entries, with a rename's original path. `content` marks an
  * edit that keeps the path's presence, type and mode. */
-function dirtyEntries(text:string):DirtyEntry[]{
+export function selectorDirtyEntries(text:string):DirtyEntry[]{
   const fields=text.split('\0'),entries:DirtyEntry[]=[];
   for(let at=0;at<fields.length;at++){
     const field=fields[at]!;if(!field)continue;
@@ -131,7 +131,7 @@ function fenced<T>(root:string,tree:boolean,writes:RecordRunWrites,operation:(so
   const question=(args:string[])=>selectorQuestion('git',gitArguments(args),{purpose:'Rust selector committed source fence',cwd:root,maxBuffer:64<<20});
   const state=()=>{
     sameRoot();
-    const value={head:question(['rev-parse','--verify','HEAD']).trim(),dirty:dirtyEntries(question(['status','--porcelain=v2','-z','--untracked-files=no']))};
+    const value={head:question(['rev-parse','--verify','HEAD']).trim(),dirty:selectorDirtyEntries(question(['status','--porcelain=v2','-z','--untracked-files=no']))};
     sameRoot();return value;
   };
   const projects=new Map<string,{request:ProjectRequest;files:string}>();

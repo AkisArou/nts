@@ -43,10 +43,7 @@ export function publishInstrumentResult(result:InstrumentResult,env:NodeJS.Proce
   const path=env.NTS_GATE_STEP_RESULT;if(!path||!result.step||!result.attempt)return;
   const temporary=`${path}.${process.pid}`;writeFileSync(temporary,JSON.stringify(result)+'\n');renameSync(temporary,path);
 }
-export function toolingFailureResult(error:ToolingInstrumentError,env:NodeJS.ProcessEnv):InstrumentResult{
-  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-full')throw Error('invalid tooling instrument kind');
-  return {version:1,verdict:'INSTRUMENT',kind:error.kind,step:env.NTS_GATE_STEP??'',attempt:env.NTS_GATE_STEP_ATTEMPT??'',reason:error.message};
-}
 export function publishToolingFailure(error:ToolingInstrumentError,env:NodeJS.ProcessEnv=process.env):void{
-  publishInstrumentResult(toolingFailureResult(error,env),env);
+  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-full')throw Error('invalid tooling instrument kind');
+  publishInstrumentResult({version:1,verdict:'INSTRUMENT',kind:error.kind,step:env.NTS_GATE_STEP??'',attempt:env.NTS_GATE_STEP_ATTEMPT??'',reason:error.message},env);
 }

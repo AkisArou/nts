@@ -3,7 +3,7 @@ import {createHash} from "node:crypto";
 import {test} from "node:test";
 import {join} from "node:path";
 import {rejectLiveTestEffects} from "../gate/reject-live-test-effects.ts";
-import {ToolingInstrumentError,toolingFailureResult} from "../differential/command-entry/instrument.ts";
+import {ToolingInstrumentError,publishToolingFailure} from "../differential/command-entry/instrument.ts";
 import {OUTPUT_PREFIX_VERSION} from "../conformance/output-prefix.ts";
 import {populationOf,harnessHashOf} from "./project.ts";
 import {typescriptOracleIdentity} from "./suites/typescript.ts";
@@ -50,7 +50,6 @@ function identity(sources:ReadonlyMap<string,string>=new Map()){
 }
 
 test("the CLI holds every recorded outcome and fails closed before recorded selection", async t => {
-  rejectLiveTestEffects(t);
   const scratch="/typescript-record-fixture", familyPath="tests/typescript/record-protocol";
   const fixturePaths=["control","subject"].map(name=>`${familyPath}/${name}.ts`);
   const target=fixturePaths[0]!, fingerprint=digest("compiler").slice(0,16);
@@ -62,6 +61,18 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
   const one=join(scratch,"one.tsv"),expected=join(scratch,"expected.tsv"),rows=join(scratch,"rows.jsonl");
   const json=join(scratch,"report.json"),instrumentFile=join(scratch,"instrument.json");
   const files = new Map<string,string>();
+  rejectLiveTestEffects(t,{filesystem:{
+    writeFileSync:(path:string,value:string)=>{
+      assert.ok(path.startsWith(instrumentFile+"."));
+      files.set(path,value);
+    },
+    renameSync:(from:string,to:string)=>{
+      assert.equal(to,instrumentFile);
+      assert.ok(files.has(from));
+      files.set(to,files.get(from)!);
+      files.delete(from);
+    },
+  }});
   const existsSync=(path:string)=>files.has(path);
   const writeFileSync=(path:string,text:string)=>{files.set(path,text);};
   const readFileSync=(path:string,_encoding:"utf8")=>{assert.ok(files.has(path),path);return files.get(path)!;};
@@ -125,9 +136,9 @@ test("the CLI holds every recorded outcome and fails closed before recorded sele
       writeFileSync(json,JSON.stringify({...typeScriptReport(consumerOracle,observations),comparison:against?.comparison,outcomes}));
       return result(problems.length?1:0);
     }catch(error){
-      if(error instanceof ToolingInstrumentError)writeFileSync(instrumentFile,JSON.stringify(toolingFailureResult(error,{
-        NTS_GATE_STEP:"typescript-cases",NTS_GATE_STEP_ATTEMPT:"oracle-record-control",
-      })));
+      if(error instanceof ToolingInstrumentError)publishToolingFailure(error,{
+        NTS_GATE_STEP:"typescript-cases",NTS_GATE_STEP_ATTEMPT:"oracle-record-control",NTS_GATE_STEP_RESULT:instrumentFile,
+      });
       stdout.push(`  INSTRUMENT FAILURE: ${error instanceof Error?error.message:String(error)}`);
       return result(2);
     }
