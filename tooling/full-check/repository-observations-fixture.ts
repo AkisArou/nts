@@ -18,6 +18,24 @@ const matches=(path:string,spec:string)=>path===spec||path.startsWith(spec.endsW
 const changed=(base:Tree,next:Tree)=>[...new Set([...base.keys(),...next.keys()])].filter(path=>base.get(path)!==next.get(path)).sort();
 const key=(value:unknown)=>createHash('sha1').update(JSON.stringify(value)).digest('hex');
 
+/** The history fixtures move complete files. Supply exact-match rename observations. */
+function toolingChanges(before:Tree,after:Tree,spec:string):string[]{
+  const paths=changed(before,after).filter(path=>matches(path,spec));
+  const added=new Set(paths.filter(path=>!before.has(path)));
+  const removed=paths.filter(path=>!after.has(path));
+  const rows:string[]=[];
+  for(const from of removed){
+    const to=[...added].find(path=>after.get(path)===before.get(from));
+    if(to===undefined)rows.push('D',from);
+    else{
+      added.delete(to);
+      rows.push('R100',from,to);
+    }
+  }
+  for(const path of added)rows.push('A',path);
+  return rows;
+}
+
 function patch(base:Tree,ours:Tree,theirs:Tree):Tree|null{
   const next=new Map(ours);
   for(const path of changed(base,theirs)){
@@ -128,6 +146,17 @@ class History {
       }
       case 'rev-list':return ok(this.range(w,argv.at(-1)!).reverse().join('\n'));
       case 'log':{
+        if(argv.includes('--format=%x01%H')){
+          const separator=argv.indexOf('--');
+          assert.deepEqual(argv.slice(0,separator-1),['--first-parent','-M','--diff-filter=ADR','--name-status','-z','--format=%x01%H']);
+          const spec=value(separator+1);
+          const records=this.range(w,value(separator-1)).flatMap(sha=>{
+            const row=this.commits.get(sha)!;
+            const difference=toolingChanges(this.tree(row.parent),row.tree,spec);
+            return difference.length?['\x01'+sha+'\0\n'+difference.join('\0')+'\0']:[];
+          });
+          return ok(records.join(''));
+        }
         const revisions=argv.at(-1)!.includes('..')?this.range(w,argv.at(-1)!):[requireCommit(argv.at(-1)!)];
         return ok(revisions.map(sha=>{
           const row=this.commits.get(sha)!;
@@ -165,7 +194,8 @@ class History {
       }
       case 'ls-tree':{
         const sep=argv.indexOf('--'),tree=this.tree(requireCommit(argv[sep-1]!));
-        return ok([...tree.keys()].filter(path=>argv.slice(sep+1).some(spec=>matches(path,spec))).sort().join('\n'));
+        const paths=[...tree.keys()].filter(path=>argv.slice(sep+1).some(spec=>matches(path,spec))).sort();
+        return ok(argv.includes('-z')?paths.map(path=>path+'\0').join(''):paths.join('\n'));
       }
       case 'diff':{
         if(argv.includes('--cached'))return ok([...w.staged.keys()].sort().join('\n'));
@@ -210,8 +240,12 @@ class History {
         w.staged.clear();
         return ok();
       }
+      case 'mktree':
+        assert.equal(input,'','the fixture only supplies an empty tree');
+        return ok(this.treeId(this.empty));
       case 'commit-tree':{
-        const id=value(0),tree=id.endsWith('^{tree}')?this.tree(requireCommit(id.slice(0,-7))):this.trees.get(id);
+        const id=value(0).startsWith('-')?argv.at(-1)!:value(0);
+        const tree=id.endsWith('^{tree}')?this.tree(requireCommit(id.slice(0,-7))):this.trees.get(id);
         assert.ok(tree,'unknown fixture tree: '+id);
         const parent=argv.includes('-p')?requireCommit(value(argv.indexOf('-p')+1)):null;
         return ok(this.object(tree,parent,input??value(argv.indexOf('-m')+1),env));

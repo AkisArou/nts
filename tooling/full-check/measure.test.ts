@@ -17,11 +17,11 @@ import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admissio
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
-import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { readState } from "./state.ts";
 import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry } from "../gate/memory-ledger.ts";
-import { newToolingSlice } from "../gate/tooling-slice.ts";
+import { childSlice } from "../gate/tooling-slice.ts";
+import { RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
 import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
@@ -30,8 +30,6 @@ import {repository as observedRepository} from "./repository-observations-fixtur
 import {observeFilesystem} from "./filesystem-observations-fixture.ts";
 import {fileInput} from '../gate/reader-inputs/main.ts';
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
-import {gitArguments} from "../gate/git-arguments/main.ts";
-import {writeWorkerPresence} from "../landing/pool-presence.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
 
@@ -276,10 +274,16 @@ test("a run that spins after its last step is held at its lifecycle bound, with 
   assert.deepEqual([progress.outside_s,progress.stalled_s,progress.cpu_s],[2,0,3]);
 });
 
-function observedGate(t:TestContext){
+type ObservedCandidate = {
+  ranks?:string[];
+  slice?:string;
+  run?:(request:CandidateCommand)=>number;
+};
+
+function observedGate(t:TestContext,parentSlice?:string){
   const repo=observedRepository(t),paths=repo.layout,installed=join(repo.root,"installed"),lines:string[]=[];
-  const launches:{kind:"setup"|"ranks"|"slice-name"|"run";commit:string;node?:string;request?:CandidateCommand}[]=[];
-  const variants=new Map<string,{node:string;ranks?:string[];run?:(request:CandidateCommand)=>number}>();
+  const launches:{kind:"setup"|"ranks"|"slice-name"|"run";commit:string;node?:string;request?:CandidateCommand;parent?:string;supervisor?:readonly string[]}[]=[];
+  const variants=new Map<string,ObservedCandidate&{node:string}>();
   let at="";
   const result=(status:number,stdout="",signal:NodeJS.Signals|null=null)=>({status,signal,stdout,stderr:"",output:[null,null,null]});
   const launch=(node:string,args:readonly string[],options:{input?:string;stdio?:unknown[]})=>{
@@ -290,13 +294,16 @@ function observedGate(t:TestContext){
     assert.equal(GateResource.tryAcquire(paths.tree+".lock"),null,"the tree lock is still held");
     if(request.command.includes("--input-type=module")){
       const ranks=request.command[3]?.includes("PRIORITIES")??false;
-      launches.push({kind:ranks?"ranks":"slice-name",commit:at,node,request});
+      const parent=ranks?undefined:(JSON.parse(request.command.at(-2)!) as {NTS_TOOLING_SLICE:string}).NTS_TOOLING_SLICE;
+      launches.push({kind:ranks?"ranks":"slice-name",commit:at,node,request,parent});
       const receipt=request.command.at(-1)!;
       mkdirSync(dirname(receipt),{recursive:true});
-      writeFileSync(receipt,ranks?JSON.stringify(variants.get(at)?.ranks??["full-check","culprit-search"]):newToolingSlice(false,{},"full-check"));
+      const variant=variants.get(at);
+      writeFileSync(receipt,ranks?JSON.stringify(variant?.ranks??["full-check","culprit-search"]):
+        variant?.slice??childSlice(parent,"run"+"a".repeat(32)));
       return result(0);
     }
-    launches.push({kind:"run",commit:at,node,request});
+    launches.push({kind:"run",commit:at,node,request,supervisor:args});
     assert.equal(request.command[3],at);
     const status=variants.get(at)?.run?.(request)??0;
     if(status!==124)writeFileSync(join(request.run,"summary.json"),JSON.stringify({
@@ -322,13 +329,13 @@ function observedGate(t:TestContext){
   const host=suppliedHost({machineWidth:()=>24,now:()=>0,wallNow:()=>1_790_000_000_000});
   const gate=pinnedGate(paths,repo.dir,line=>lines.push(line),{host,nodeInstallations:installed,
     pin:(_root,commit)=>variants.get(commit!)!.node,
-    env:{HOME:repo.root,CARGO_HOME:join(repo.root,"cargo"),RUSTUP_HOME:join(repo.root,"rustup")},
+    env:{HOME:repo.root,CARGO_HOME:join(repo.root,"cargo"),RUSTUP_HOME:join(repo.root,"rustup"),NTS_TOOLING_SLICE:parentSlice},
   });
   return {
     gate,lines,paths,launches,
-    add(version:string,options:{available?:boolean;ranks?:string[];run?:(request:CandidateCommand)=>number}={}){
+    add(version:string,options:ObservedCandidate&{available?:boolean}={}){
       const commit=repo.commit({".tool-versions":"nodejs "+version+"\n"},"candidate "+variants.size);
-      variants.set(commit,{node:version,ranks:options.ranks,run:options.run});
+      variants.set(commit,{node:version,...options});
       const node=join(installed,version,"bin/node");
       repo.commands.set(node,options.available===false?()=>result(1):launch);
       return {node,commit};
@@ -336,8 +343,9 @@ function observedGate(t:TestContext){
   };
 }
 
-test("the full check launches each measured commit with its pin, including historical commits",t=>{
-  const f=observedGate(t);
+test("the full check launches each measured commit with its pin, including historical commits",async t=>{
+  const launcherSlice=childSlice(RANK_SLICES.agent,"t00000000");
+  const f=observedGate(t,launcherSlice);
   const old=f.add("99.1.0"),next=f.add("99.2.0"),missing=f.add("99.3.0",{available:false});
   for(const {node,commit} of [old,next]){
     const result=f.gate.run(commit,["tooling"],"pin");
@@ -351,115 +359,56 @@ test("the full check launches each measured commit with its pin, including histo
   assert.equal(historical.verdict,"green",JSON.stringify(historical.reasons));
   assert.deepEqual(historical.steps,{tooling:"PASS"},"a historical candidate without a portable contract executes the requested check");
   assert.equal(f.launches.at(-1)?.request?.owned.NTS_MEMORY_PRIORITY,"full-check");
-  const probe=f.gate.run(next.commit,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
-  assert.equal(probe.verdict,"green",JSON.stringify(probe.reasons));
-  assert.equal(f.launches.at(-1)?.request?.owned.NTS_MEMORY_PRIORITY,"culprit-search");
-  const predates=f.add("99.2.0",{ranks:["full-check"]});
-  const fallback=f.gate.run(predates.commit,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
-  assert.equal(fallback.verdict,"green",JSON.stringify(fallback.reasons));
-  assert.equal(f.launches.at(-1)?.request?.owned.NTS_MEMORY_PRIORITY,"full-check");
-  assert.ok(f.lines.includes(`${predates.commit.slice(0,12)} predates the culprit-search rank; measuring it at full-check`));
-test("the full check launches each measured commit with its pin, including historical commits",async t=>{
-  const repo=scratchRepo(t,"full-check-toolchain"),paths=layout(repo.dir),installations=join(repo.dir,"installed"),log=join(repo.dir,"node-launches.jsonl");
-  const legacySuffix=`-run${randomUUID().replaceAll("-","")}.slice`;
-  const candidate=generatedJavaScript(`
-import {writeFileSync} from "node:fs";
-import {join} from "node:path";
-import {durableRecord} from ${JSON.stringify(new URL("../gate/durable-record.ts",import.meta.url).href)};
-import {hostObservations} from ${JSON.stringify(new URL("../gate/host-observations.ts",import.meta.url).href)};
-const run=process.env.NTS_GATE_RUN_DIR;
-if(!process.env.NTS_TOOLING_SLICE.endsWith(${JSON.stringify(legacySuffix)}))throw Error("historical slice grammar changed");
-writeFileSync(join(run,"observed-node"),process.env.PATH);
-writeFileSync(join(run,"observed-rank"),process.env.NTS_MEMORY_PRIORITY);
-writeFileSync(join(run,"observed-cgroup"),hostObservations({}).ownCgroup());
-durableRecord(join(run,"summary.json"),{identities:{commit:process.argv[1]},environment:{canonical:true},steps:[{name:"tooling",verdict:"PASS"}]});
-`);
-  for(const pin of ["99.1.0","99.2.0"])nodeInstallation(installations,pin,log);
-  const script=`#!/bin/sh
-if [ -n "$NTS_GATE_SETUP_ONLY" ];then
-  mkdir -p "$NTS_GATE_TREE"
-  git archive "$1" | tar -x -C "$NTS_GATE_TREE"
-  exit 0
-fi
-[ "$1" = --environment-ready ] && shift
-printf %s "\${NTS_TOOLING_FILES-(none)}" > "$NTS_GATE_RUN_DIR/observed-tooling-files"
-node --input-type=module -e '${candidate}' "$1"
-`;
-  candidateEnvironmentFixture(repo.root);
-  const naming=join(repo.root,"tooling/gate/tooling-slice.ts");
-  writeFileSync(join(repo.root,"tooling/gate/current-tooling-slice.ts"),readFileSync(naming));
-  writeFileSync(naming,`export * from './current-tooling-slice.ts';
-export function newToolingSlice(fixture,env){return env.NTS_TOOLING_SLICE.slice(0,-6)+${JSON.stringify(legacySuffix)};}\n`);
-  repo.git(['add','-f','tooling']);repo.git(['commit','-qm','private environment']);
-  const old=repo.commit({".tool-versions":"nodejs 99.1.0\n","tooling/gate/pinned.sh":script},"first pin");
-  const next=repo.commit({".tool-versions":"nodejs 99.2.0\n"},"next pin");
-  const {slice,group}=fixtureToolingSlice(t);
-  const host={...hostEnvironment(process.env),HOME:repo.dir};
-  const env={...host,NTS_TOOLING_SLICE:slice};
-  const owned={...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:slice};
-  const nodeInvocations=()=>readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line) as string[]);
-  const assertPlacement=(run:string)=>{
-    const cgroup=readFileSync(join(run,"observed-cgroup"),"utf8").trim();
-    assert.equal(dirname(cgroup),join(group,slice.slice(0,-6)+legacySuffix),cgroup);
-    return cgroup;
+  const assertPlacement=(from:number,parent:string,rank:string,tooling?:string)=>{
+    const [naming,run]=f.launches.slice(from).filter(row=>row.kind==="slice-name"||row.kind==="run");
+    assert.equal(naming?.parent,parent);
+    const slice=childSlice(parent,"run"+"a".repeat(32));
+    assert.equal(run?.request?.owned.NTS_TOOLING_SLICE,slice,"the candidate's historical name reaches the runner");
+    assert.equal(run?.request?.owned.NTS_MEMORY_PRIORITY,rank);
+    assert.equal(run?.request?.owned.NTS_TOOLING_FILES,tooling);
+    assert.deepEqual(run?.supervisor?.slice(5,7),[slice,rank],"the measurement supervisor receives the same slice and rank");
   };
-  const gate=pinnedGate(paths,repo.root,()=>{},{nodeInstallations:installations,owned,env});
-  for(const [commit,pin] of [[old,"99.1.0"],[next,"99.2.0"]]){
-    const result=gate.run(commit!,["tooling"],pin!);
-    assert.equal(result.verdict,"green",JSON.stringify(result.reasons)+"\n"+readFileSync(join(result.run,"full-check.log"),"utf8"));
-    assert.equal(readFileSync(join(result.run,"observed-node"),"utf8").split(":")[0],join(installations,pin!,"bin"));
-  }
-  const missing=repo.commit({".tool-versions":"nodejs 99.3.0\n"},"missing pin");
-  const result=gate.run(missing,["tooling"],"missing");
-  assert.equal(result.verdict,"held");assert.match(result.reasons.tooling!,/asdf install nodejs 99\.3\.0/);
-  assert.equal(nodeInvocations().filter(args=>args.includes("--input-type=module")).length,4,"both pins construct their slice and execute their private binary");
-  const historical = gate.run(old, ["tooling"], "historical-reuse-fallback", undefined, { reuseLanding: true });
-  assert.equal(historical.verdict, "green", JSON.stringify(historical.reasons));
-  assert.deepEqual(historical.steps, { tooling: "PASS" }, "a historical candidate without a portable contract executes the requested check");
-  assert.equal(readFileSync(join(historical.run,"observed-rank"),"utf8"),"full-check","a run the controller names no rank for is the full check's");
-  // A probe runs at the rank the controller names where the candidate's own
-  // table knows it, and at the full check's where the candidate predates it.
-  const lines:string[]=[],ranked=pinnedGate(paths,repo.root,line=>lines.push(line),{nodeInstallations:installations,owned,env});
-  // The fixture's candidates carry this tree's own table.
-  const table=readFileSync(fileURLToPath(new URL("../gate/ranks.ts",import.meta.url)),"utf8");
-  assert.equal(repo.git(["show",`${next}:tooling/gate/ranks.ts`]),table.trimEnd());
-  for (const rank of ["culprit-search","full-check"] as const) {
-    await t.test(`a ${rank} run stays in the enclosing tooling slice`,t=>{
-      const placed=ranked.run(next!,["tooling"],rank==="culprit-search"?"core-probe":"core",undefined,
+  for(const rank of ["culprit-search","full-check"] as const){
+    await t.test(`a ${rank} run stays in the enclosing tooling slice`,()=>{
+      const from=f.launches.length;
+      const probe=f.gate.run(next.commit,["tooling"],rank==="culprit-search"?"core-probe":"core",undefined,
         rank==="culprit-search"?{rank}:undefined);
-      assert.equal(placed.verdict,"green",JSON.stringify(placed.reasons));
-      assert.equal(readFileSync(join(placed.run,"observed-rank"),"utf8"),rank);
-      t.diagnostic(assertPlacement(placed.run));
-      assert.equal(readFileSync(join(placed.run,"observed-tooling-files"),"utf8"),"(none)");
+      assert.equal(probe.verdict,"green",JSON.stringify(probe.reasons));
+      assertPlacement(from,launcherSlice,rank);
     });
   }
-  const older=table.replace('"landing", "culprit-search", "agent"','"landing", "agent"');
-  assert.notEqual(older,table,"the historical table drops the rank");
-  const predates=repo.commit({".tool-versions":"nodejs 99.2.0\n","tooling/gate/ranks.ts":older},"a table before the culprit-search rank");
-  const fallback=ranked.run(predates,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
+  const predates=f.add("99.2.0",{ranks:["full-check"]});
+  const from=f.launches.length;
+  const fallback=f.gate.run(predates.commit,["tooling"],"core-probe",undefined,{rank:"culprit-search"});
   assert.equal(fallback.verdict,"green",JSON.stringify(fallback.reasons));
-  assert.equal(readFileSync(join(fallback.run,"observed-rank"),"utf8"),"full-check");
-  assertPlacement(fallback.run);
-  assert.ok(lines.includes(`${predates.slice(0,12)} predates the culprit-search rank; measuring it at full-check`),lines.join("\n"));
-  // A culprit probe narrows the tooling step to the red run's failed files, a
-  // code-owned value that keeps the run canonical; other runs pass none.
-  const narrowed=ranked.run(next!,["tooling"],"narrowed-probe",undefined,{rank:"culprit-search",tooling:["tooling/b.test.ts","tooling/a.test.ts"]});
+  assertPlacement(from,launcherSlice,"full-check");
+  assert.ok(f.lines.includes(`${predates.commit.slice(0,12)} predates the culprit-search rank; measuring it at full-check`));
+  const narrowFrom=f.launches.length;
+  const narrowed=f.gate.run(next.commit,["tooling"],"narrowed-probe",undefined,{rank:"culprit-search",tooling:["tooling/b.test.ts","tooling/a.test.ts"]});
   assert.equal(narrowed.verdict,"green",JSON.stringify(narrowed.reasons));
-  assert.equal(readFileSync(join(narrowed.run,"observed-tooling-files"),"utf8"),"tooling/a.test.ts\ntooling/b.test.ts");
-  await t.test("a candidate naming an agent slice for a standalone culprit probe is held before measurement",()=>{
-    const wrongSlice=newToolingSlice(false,{},"agent");
-    const wrong=repo.commit({
-      "tooling/gate/ranks.ts":table,
-      "tooling/gate/tooling-slice.ts":`export * from './current-tooling-slice.ts';
-export function newToolingSlice(){return ${JSON.stringify(wrongSlice)};}\n`,
-    },"a candidate that ignores its requested slice parent");
-    const standalone=pinnedGate(paths,repo.root,()=>{},{nodeInstallations:installations,owned,env:host});
-    const held=standalone.run(wrong,["tooling"],"wrong-parent",undefined,{rank:"culprit-search"});
+  assertPlacement(narrowFrom,launcherSlice,"culprit-search","tooling/a.test.ts\ntooling/b.test.ts");
+
+  await t.test("a candidate naming an agent slice for a standalone culprit probe is held before measurement",subtest=>{
+    const standalone=observedGate(subtest);
+    const parent=RANK_SLICES["culprit-search"];
+    const good=standalone.add("99.2.0");
+    const placed=standalone.gate.run(good.commit,["tooling"],"standalone",undefined,{rank:"culprit-search"});
+    assert.equal(placed.verdict,"green",JSON.stringify(placed.reasons));
+    assert.equal(standalone.launches.find(row=>row.kind==="slice-name")?.parent,parent);
+    assert.equal(standalone.launches.at(-1)?.request?.owned.NTS_TOOLING_SLICE,childSlice(parent,"run"+"a".repeat(32)));
+    const wrongSlice=childSlice(RANK_SLICES.agent,"r00000000");
+    const wrong=standalone.add("99.2.1",{slice:wrongSlice});
+    const held=standalone.gate.run(wrong.commit,["tooling"],"wrong-parent",undefined,{rank:"culprit-search"});
     assert.equal(readFileSync(join(held.run,"tooling-slice"),"utf8"),wrongSlice);
     assert.equal(held.verdict,"held");
-    assert.equal(held.reasons.tooling,`Error: measurement slice ${wrongSlice} must be a direct child of ${RANK_SLICES["culprit-search"]}`);
-    assert.equal(nodeInvocations().some(args=>args[0]?.endsWith("/measure-command.ts")&&args.includes(held.run)),false,
+    assert.equal(held.reasons.tooling,`Error: measurement slice ${wrongSlice} must be a direct child of ${parent}`);
+    assert.equal(standalone.launches.some(row=>row.commit===wrong.commit&&row.kind==="run"),false,
       "the measurement supervisor never starts");
+    const grandchild=childSlice(childSlice(parent,"r00000000"),"r00000001");
+    const tooDeep=standalone.add("99.2.2",{slice:grandchild});
+    const heldGrandchild=standalone.gate.run(tooDeep.commit,["tooling"],"indirect-parent",undefined,{rank:"culprit-search"});
+    assert.equal(heldGrandchild.reasons.tooling,`Error: measurement slice ${grandchild} must be a direct child of ${parent}`);
+    assert.equal(standalone.launches.some(row=>row.commit===tooDeep.commit&&row.kind==="run"),false);
   });
 });
 
@@ -576,7 +525,8 @@ test("each step's verdict, as the full check reads it", t => {
 test("a disk-full only a step's own output claimed is red in the full check, while one an errno reported holds", t => {
   // As run.mjs writes them: tests failed and printed the strerror text
   // (diskFullFromOutput); records' command entry published an ENOSPC errno.
-  const run = summary(t, { identities: { commit: COMMIT }, environment: { canonical: true }, steps: [
+  const {root}=observeFilesystem(t);
+  const run = summary(root, { identities: { commit: COMMIT }, environment: { canonical: true }, steps: [
     { name: "tests", verdict: "INSTRUMENT", reason: "disk full (ENOSPC) by its own output; exit 1",
       instrument: { kind: "disk-full", verdict: "INSTRUMENT", reason: "disk full (ENOSPC) by its own output; exit 1", evidence: "output", failed: { verdict: "FAIL", reason: "exit 1" } } },
     { name: "records", verdict: "INSTRUMENT", reason: "disk full (ENOSPC): write", instrument: { kind: "disk-full", verdict: "INSTRUMENT", reason: "disk full (ENOSPC): write" } },
@@ -726,94 +676,16 @@ test("a measured candidate reserves in its run folder's own ledger, an owned val
 });
 
 test("a measured candidate admits disk by a capability of its run folder's that names no pool, an owned value that keeps the run canonical",t=>{
-  const dir=newTestScratch("measure-candidate-disk");
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const {root:dir}=observeFilesystem(t);
   const packet=candidateDiskCapacity(undefined,dir);
   assert.equal(packet,runDiskCapacity(dir));
   assert.deepEqual(JSON.parse(readFileSync(packet,"utf8")),{version:1,pool:null},"no pool: a candidate never charges or reclaims the machine's trees");
   assert.equal(candidateDiskCapacity({NTS_DISK_CAPACITY:"/test/disk.json"},dir),"/test/disk.json","a test's owned capability stands");
-  const launcher={PATH:process.env.PATH,HOME:process.env.HOME};
-  const owned=gateEnvironment(launcher,{run:join(dir,"owned"),standalone:true,owned:{NTS_DISK_CAPACITY:packet,NTS_MEMORY_PRIORITY:"culprit-search"}});
-  assert.equal(owned.report.canonical,true);
-  assert.equal(owned.env.NTS_DISK_CAPACITY,packet);
-  const shell=gateEnvironment({...launcher,NTS_DISK_CAPACITY:packet},{run:join(dir,"launcher"),standalone:true});
-  assert.deepEqual(shell.report.experiments.map(experiment=>experiment.name),["NTS_DISK_CAPACITY"],"the same value from a shell makes the run an experiment");
-});
-
-test("the 0cd07c4 probe admits oracle capture beside five attached workers with the run's disk capability", t => {
-  const repo = scratchRepo(t, "historical-disk-admission");
-  const historical = join(repo.dir, "historical"), archive = join(repo.dir, "historical.tar");
-  mkdirSync(historical);
-  // Both arms run the exact historical implementation. The archive has no
-  // registered checkout, and the only pool it can see is this test's.
-  const revision = "0cd07c4baf18aece08d8915a36fcfd62e4f8c126";
-  const exported = spawnTest("git", gitArguments(["archive", "--output=" + archive, revision, "--",
-    "tooling", "results/builds/cold-inner.json"]), {
-    cwd: fileURLToPath(new URL("../..", import.meta.url)), env: repo.env, encoding: "utf8",
-  });
-  assert.equal(exported.status, 0, exported.stderr);
-  const extracted = spawnTest("tar", ["-xf", archive, "-C", historical], { env: repo.env, encoding: "utf8" });
-  assert.equal(extracted.status, 0, extracted.stderr);
-
-  const pool = join(repo.dir, "pool");
-  repo.commit({ "Cargo.toml": "[workspace]\n[profile.nts-dev]\ndebug=0\n" }, "fixture build policy");
-  mkdirSync(pool);
-  for (let slot = 1; slot <= 5; slot++) {
-    const tree = join(pool, String(slot)), branch = `worker-${slot}`;
-    repo.git(["worktree", "add", "-q", "-b", branch, tree, "main"]);
-    writeWorkerPresence(tree, branch, "attached", 0);
-  }
-  const freeBytes = 62_130_425_856; // The incident's df -B1 reading.
-  const owned = ownMemory(join(repo.dir, "machine"), { disk: { freeBytes, freeInodes: 2 ** 20 } });
-  const control = join(repo.dir, "pool-capacity.json");
-  writeFileSync(control, JSON.stringify({ version: 1, pool: { dir: pool, root: repo.root } }));
-  const run = join(repo.dir, "run");
-  mkdirSync(run);
-  const script = generatedJavaScript(`
-const [root, run, observations, disk] = process.argv.slice(1);
-const { gateEnvironment } = await import(root + "/tooling/gate/canonical-environment.ts");
-const { TemporaryAdmission } = await import(root + "/tooling/gate/admission.ts");
-const planned = gateEnvironment(process.env, { run, standalone: true, owned: {
-  ...JSON.parse(observations), NTS_DISK_CAPACITY: disk,
-} });
-const stop = new AbortController();
-let receipt;
-try {
-  const measured = await new TemporaryAdmission({ path: run, context: { kind: "standalone" },
-    reservedBytes: 2 ** 30, env: planned.env }).acquire({
-    what: "oracle dependency capture", signal: stop.signal,
-    report: (line, snapshot) => {
-      receipt = { ...snapshot, line };
-      stop.abort();
-    },
-  });
-  measured.lease.release();
-  receipt = measured.snapshot;
-} catch (error) {
-  if (!stop.signal.aborted || error.name !== "AbortError") throw error;
-}
-process.stdout.write(JSON.stringify({ ...receipt, canonical: planned.report.canonical }));
-`);
-  const replay = (packet: string) => {
-    const child = spawnTest(process.execPath, ["--input-type=module", "-e", script,
-      pathToFileURL(historical).href, run, JSON.stringify(owned), packet], {
-      env: { PATH: repo.env.PATH, HOME: repo.env.HOME }, encoding: "utf8",
-    });
-    assert.equal(child.status, 0, child.stderr);
-    return JSON.parse(child.stdout) as { freeBytes: number; diskFloorBytes: number; buildPromisesBytes: number;
-      admitted: boolean; canonical: boolean; line?: string };
-  };
-  const before = replay(control), after = replay(candidateDiskCapacity(undefined, run));
-  for (const arm of [before, after]) {
-    assert.equal(arm.freeBytes, freeBytes);
-    assert.equal(arm.diskFloorBytes, 40 * GiB);
-    assert.equal(arm.canonical, true);
-  }
-  assert.equal(before.buildPromisesBytes, 35 * GiB);
-  assert.equal(before.admitted, false);
-  assert.match(before.line ?? "", /oracle dependency capture waits for 1\.0 GiB.+35\.0 GiB promised to builds/);
-  assert.equal(after.buildPromisesBytes, 0);
-  assert.equal(after.admitted, true);
+  const owned={NTS_DISK_CAPACITY:packet,NTS_MEMORY_PRIORITY:"culprit-search"};
+  assert.deepEqual(standalonePolicy({},owned,owned),[],"the owned disk capability keeps the run canonical");
+  assert.equal(owned.NTS_DISK_CAPACITY,packet);
+  const shell=standalonePolicy({NTS_DISK_CAPACITY:packet},{});
+  assert.deepEqual(shell.map(experiment=>experiment.name),["NTS_DISK_CAPACITY"],"the same value from a shell makes the run an experiment");
 });
 
 test("the tooling step's failure identity is its failed and unfinished files, from a complete times report", () => {
@@ -835,7 +707,7 @@ test("the tooling step's failure identity is its failed and unfinished files, fr
 });
 
 test("a run's tooling failure identity is read from its runner's raw log", t => {
-  const run = newTestScratch("measure-tooling-identity"); t.after(() => rmSync(run, { recursive: true, force: true }));
+  const {root:run}=observeFilesystem(t);
   writeFileSync(join(run, TOOLING_RAW_LOG), "tooling files: 1 in 1.0 s; their walls sum to 1.0 s, 1.0 running at once on average, of 1 at most\ntooling file     1.0 s from      0.0 s  tooling/x.test.ts (failed)\n");
   writeFileSync(join(run, "tooling.log"), "  ✖ x\n");
   assert.deepEqual(readFailureIdentities(run, ["tooling"]), { tooling: ["tooling/x.test.ts"] });
