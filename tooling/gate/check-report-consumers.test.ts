@@ -178,7 +178,7 @@ test('agrees-with-c.sh compares structured compiled answers and rejects answer m
   const control=await compare('wrong');
   assert.equal(control.status,0);assert.match(control.summary,/C answered 1 case\(s\).*JVM 1/);
   assert.equal((await compare('wrong-jvm')).status,1);
-  assert.equal((await compare('')).status,2);
+  assert.equal((await compare('')).status,3);
   for(const mutation of ['legacy-text','contradiction'])await assert.rejects(()=>compare(mutation));
 });
 

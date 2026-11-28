@@ -454,10 +454,10 @@ export function projectCheck(record: DecodedCheck, projection: 'compiled-answers
 }
 
 /** Both inputs have been sorted by the shell's shared locale. */
-export function compareCompiledAnswers(c:string,jvm:string):{status:0|1|2;summary:string}{
+export function compareCompiledAnswers(c:string,jvm:string):{status:0|1|3;summary:string}{
   const lines=(text:string)=>text===''?0:text.split('\n').length-Number(text.endsWith('\n'));
   const cLines=lines(c),jvmLines=lines(jvm);
-  return {status:cLines===0&&jvmLines===0?2:c===jvm?0:1,
+  return {status:cLines===0&&jvmLines===0?3:c===jvm?0:1,
     summary:`C answered ${cLines} case(s) node called wrong, the JVM ${jvmLines}`};
 }
 

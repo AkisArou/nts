@@ -15,7 +15,7 @@ import { chmodSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, 
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { allSteps, changedPaths, covering, gateSteps, RULES, interopBuiltWith, interopOwed, owed, parseNameStatus, selfTest, stepInputs, targetFiles, WIDE } from "./owed.mjs";
+import { allSteps, changedPaths, covering, gateSteps, RULES, interopBuiltWith, interopOwed, owed, parseNameStatus, selectorObservations, selfTest, stepInputs, targetFiles, TREE_CHECKS, WIDE } from "./owed.mjs";
 import * as policy from "./owed.mjs";
 import {preciseChange} from "./precise-changes.ts";
 import {STEPS} from "./step-table.mjs";
@@ -26,6 +26,7 @@ import {testScratch} from './test-scratch.ts';
 import {rustSelectorTrust} from './rust-selector-selection.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {discoverToolingTests} from './tooling-discovery.ts';
+import {assertAcceptedDocumentationClosures,documentationReaders,stockSelectorFacts} from './selector-observations-fixture.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
@@ -164,6 +165,35 @@ test("input ancestry queries retain declaration order after replacement and rein
 
 const stepsFor = (...paths) => gateSteps(owed(paths.map((path) => ({ path, added: false }))));
 const changeOwes = (changes) => gateSteps(owed(changes));
+
+test('stock selector fixture facts match the live reader graph',()=>{
+  const observations=selectorObservations(),{reach,byteReaders,toolingReach,tracked}=observations.graph;
+  const root=fileURLToPath(new URL('../..',import.meta.url));
+  const readers={...stockSelectorFacts.jvm,...stockSelectorFacts.workspace};
+  for(const [path,expected] of Object.entries(readers)){
+    const actual=covering(reach,path);
+    for(const step of expected)assert.ok(actual.has(step),`${path} must be read by ${step}; found ${[...actual].join(', ')}`);
+  }
+  for(const added of [false,true]){
+    const lookup=owed([{path:'tooling/jvm/member-name.ts',added}],undefined,observations);
+    const initializer=owed([{path:'tooling/android/module-initializer.sh',added}],undefined,observations);
+    assert.ok(!lookup.some(row=>row.full),'the member lookup has declared readers');
+    assert.ok(!initializer.some(row=>row.full),'the initializer has declared readers');
+    assert.equal(interopOwed(lookup),'all');
+    assert.equal(interopOwed(initializer),null);
+  }
+  const notebooks=[...new Set([...reach.keys(),...byteReaders.keys()])]
+    .filter(path=>/^docs\/records\/notebooks\/[^/]+\.md$/.test(path));
+  assert.deepEqual(documentationReaders(root,[...tracked].filter(path=>reach.has(path))),stockSelectorFacts.documentationReaders);
+  assertAcceptedDocumentationClosures(root);
+  for(const path of new Set([...stockSelectorFacts.acceptedDocumentation,...notebooks])){
+    const expected=stockSelectorFacts.documentationReach[path==='docs/plan.md'?'plan':'notebook'];
+    assert.deepEqual([...covering(reach,path)].sort(),expected.steps,`${path} step readers`);
+    assert.deepEqual([...covering(byteReaders,path)].sort(),expected.bytes,`${path} byte readers`);
+    assert.deepEqual([...toolingReach.covering(path)].sort(),expected.tests,`${path} tooling readers`);
+    assert.deepEqual(gateSteps(owed([{path,before:'# Before\n',after:'# After\n',sameMode:true}],undefined,observations)),TREE_CHECKS,path);
+  }
+});
 
 test('the JVM member audit owns its actual source roots and stays outside documentation',()=>{
   for(const path of ['compiler/core/src/lib.rs','runtime/jvm/NtsRuntime.java','tooling/full-check/keep.json'])

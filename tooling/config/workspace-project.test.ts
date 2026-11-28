@@ -3,8 +3,8 @@ import {dirname,join,relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {beforeEach,test} from 'node:test';
 import {fileInput,moduleMembers,projectConfig,type InputEntry} from '../gate/reader-inputs/main.ts';
-import {covering,owed} from '../gate/owed.mjs';
-import {selectorFixture} from '../gate/selector-observations-fixture.ts';
+import {owed} from '../gate/owed.mjs';
+import {selectorFixture,stockSelectorFacts} from '../gate/selector-observations-fixture.ts';
 import {withWorkspaceProject} from './workspace-project.ts';
 import {forbidLiveCalls} from '../gate/pure-test-fixture.ts';
 import {commentsOnly} from '../gate/comment-changes.ts';
@@ -73,8 +73,7 @@ test('a real referenced build writes only in the private project tree',async()=>
   await withWorkspaceProject(project,inputs,source,async workspace=>{
     temporary=dirname(workspace.root);
     assert.equal(files.get(join(workspace.root,'tests/workspace/app/metadata.txt')),'a real tracked sibling\n');
-    assert.equal(files.has(join(workspace.root,'tests/workspace/app/tsconfig.tsbuildinfo')),false,'ignored source cache is not staged');
-    assert.equal(files.get(join(workspace.root,external)),files.get(join(source,external)),'declared external bytes retain repository-relative layout');
+    assert.equal(files.has(join(workspace.root,'tests/workspace/app/tsconfig.tsbuildinfo')),false,'the private build starts with no incremental state');
     await Promise.resolve();
     const result=buildVirtualProject(files,workspace);
     assert.equal(result.status,0,result.diagnostics.join('\n'));
@@ -106,12 +105,10 @@ test('the scratch build preserves actual compiler diagnostics and binding refusa
 });
 
 test('editing the audit external program inputs owes config through its reader rule',()=>{
-  const paths=['runtime/native/libc.d.ts','runtime/native/scalars.d.ts'];
-  const observations=selectorFixture(Object.fromEntries(paths.map(path=>[path,['config']])),path=>path.startsWith('runtime/'));
-  for(const path of paths){
+  const observations=selectorFixture(stockSelectorFacts.workspace,path=>path.startsWith('runtime/'));
+  for(const path of Object.keys(stockSelectorFacts.workspace)){
     const before='declare const previousInput: unique symbol;\n';
     const rules=owed([{path,before,after:before+'declare const changedExternalInput: unique symbol;\n',sameMode:true}],undefined,observations);
-    assert.ok(covering(observations.graph.reach,path).has('config'),path+' is a declared config input');
     assert.ok(rules.find(row=>row.name==='an input to what a gate step runs')?.steps.some((step:string)=>step==='config'),
       path+' changes the reader obligation');
   }

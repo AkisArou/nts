@@ -97,7 +97,7 @@ node "$root/tooling/differential/check-report/main.ts" compare "$work/c.answers"
 # **Zero on both sides is not a pass.** It means node agreed with everything, so
 # the two backends were never compared here and this run measured nothing --
 # which is the failure mode the rest of this lane has a record about.
-if [ "$comparison" -eq 2 ]; then
+if [ "$comparison" -eq 3 ]; then
   echo "no case reached the uncovered space -- this run compared nothing" >&2
   exit 1
 fi

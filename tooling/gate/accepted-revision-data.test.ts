@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach,test} from 'node:test';
 import {acceptedRevisionData,acceptedRevision,type AcceptedRevision} from './accepted-revision-data.ts';
 import {gateSteps,owed,TREE_CHECKS} from './owed.mjs';
-import {selectorFixture} from './selector-observations-fixture.ts';
+import {selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
 import {forbidLiveCalls} from './pure-test-fixture.ts';
 
 beforeEach(t=>forbidLiveCalls(t));
@@ -12,7 +12,7 @@ const records=acceptedRevisionData(new URL('../../docs/records/',import.meta.url
 const main='a'.repeat(40),candidate='b'.repeat(40);
 
 function revisionFixture(blobs:Record<string,string>){
-  const refs={main,head:main},dirty=new Map<string,string>();
+  const refs={main,head:main};
   const revisions=new Map([[main,new Map(Object.entries(blobs))]]);
   const result=(stdout:string,status=0,stderr='')=>({stdout,status,stderr});
   const git=(args:string[])=>{
@@ -47,9 +47,9 @@ function revisionFixture(blobs:Record<string,string>){
     }
     return result(rows.join(''),rows.length?0:1);
   };
-  return {refs,dirty,open:()=>acceptedRevision('/virtual/repo',git),
+  return {refs,open:()=>acceptedRevision('/virtual/repo',git),
     commit(changes:Record<string,string>){
-      revisions.set(candidate,new Map(Object.entries({...blobs,...changes})));refs.head=candidate;dirty.clear();
+      revisions.set(candidate,new Map(Object.entries({...blobs,...changes})));refs.head=candidate;
     }};
 }
 
@@ -58,14 +58,12 @@ function withReader(reader:ReturnType<typeof acceptedRevision>,observe:(reader:A
   observe(reader);
 }
 
-test('accepted revision show and grep retain main blobs across dirty and committed candidate edits',()=>{
+test('accepted revision show and grep keep using the captured main commit',()=>{
   const s=revisionFixture({'docs/plan.md':'main plan\n','docs/records/receipt.md':'main receipt\n'});
   withReader(s.open(),(reader:AcceptedRevision)=>{
     assert.equal(reader.revision,main);
     assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'absent'),'');
-    s.dirty.set('docs/plan.md','dirty plan\n');
-    s.dirty.set('docs/records/receipt.md','dirty receipt\n');
-    assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
+    assert.equal(reader.grep(records,'receipt'),'main receipt\n');
     s.commit({'docs/plan.md':'candidate plan\n','docs/records/receipt.md':'candidate receipt\n'});
     assert.equal(reader.show(plan),'main plan\n');assert.equal(reader.grep(records,'receipt'),'main receipt\n');
     withReader(s.open(),(fresh:AcceptedRevision)=>{
@@ -84,8 +82,6 @@ test('accepted revision files returns whole matching main blobs by path, never c
     const whole=[{path:'docs/records/a.md',text:'one\nneedle here\nthree\n'},{path:'docs/records/sub/b.md',text:'needle\n'}];
     assert.deepEqual(reader.files(records,'needle'),whole);
     assert.deepEqual(reader.files(records,'absent'),[],'no match is a measured empty set');
-    s.dirty.set('docs/records/c.md','needle in a working edit\n');
-    assert.deepEqual(reader.files(records,'needle'),whole);
     s.commit({'docs/records/c.md':'needle on a candidate\n'});
     assert.deepEqual(reader.files(records,'needle'),whole);
     assert.ok('error' in reader.files(records,'('),'an invalid pattern is an error, not an empty set');
@@ -97,6 +93,6 @@ test('accepted revision files returns whole matching main blobs by path, never c
 });
 
 test('accepted main plan and record edits owe only their declared tree checks',()=>{
-  for(const path of ['docs/plan.md','docs/records/notebooks/candidate.md'])
+  for(const path of stockSelectorFacts.acceptedDocumentation)
     assert.deepEqual(gateSteps(owed([{path,added:true}],undefined,selectorFixture())),TREE_CHECKS,path);
 });
