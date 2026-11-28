@@ -78,12 +78,23 @@ export type SearchInput = {
 
 export type MainProbe = { commit: string; through: string; run: string };
 
-/** What a commit's own change reaches by the owed rules: the steps reached, of the catalogue its rules know; null when unknown. */
-export type Reach = { reached: string[]; catalogue: string[] } | null;
+/**
+ * What a commit's own change reaches by the owed rules: the steps reached, of
+ * the catalogue its rules know, and the `tooling` step's test files where the
+ * rules narrowed it (absent or null: the whole suite); null when unknown.
+ */
+export type Reach = { reached: string[]; catalogue: string[]; tooling?: string[] | null } | null;
 
-/** Whether a reach touches any of `steps`: an unknown reach does, and so does a step its rules do not know. */
-export function reachesAny(reach: Reach, steps: readonly string[]): boolean {
-  return !reach || steps.some(step => !reach.catalogue.includes(step) || reach.reached.includes(step));
+/**
+ * Whether a reach touches any of `steps`: an unknown reach does, and so does a
+ * step its rules do not know. Given the red run's failed tooling test files,
+ * a reach of `tooling` counts only where its owed files meet them, or where it
+ * owes the whole suite.
+ */
+export function reachesAny(reach: Reach, steps: readonly string[], toolingFiles?: readonly string[]): boolean {
+  if (!reach) return true;
+  const tooling = (): boolean => !toolingFiles?.length || !reach.tooling || reach.tooling.some(file => toolingFiles.includes(file));
+  return steps.some(step => !reach.catalogue.includes(step) || reach.reached.includes(step) && (step !== "tooling" || tooling()));
 }
 type HistoryResult =
   | { kind: "culprit"; commit: string; index: number; failed: string[]; flaky: string[]; probes: Probe[];
@@ -209,6 +220,8 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
   // One reach question per range, kept for the whole search: each step set
   // only filters its answer. An unknown reach keeps every commit.
   const asked = new Map<string, Reach[]>();
+  // The red tooling files: the aimed ones, else the red run's.
+  const toolingFiles = input.targets?.tooling ?? input.failures?.tooling;
   const reach = (commits: string[], steps: string[]): boolean[] => {
     const key = JSON.stringify([input.good, commits.at(-1), commits.length]);
     let known = asked.get(key);
@@ -217,7 +230,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
       if (known.length !== commits.length) known = commits.map(() => null);
       asked.set(key, known);
     }
-    return known.map(one => reachesAny(one, steps));
+    return known.map(one => reachesAny(one, steps, toolingFiles));
   };
   const probes: Probe[] = [];
   if (!input.candidates.length) return { kind: "held", reason: "no commit since the last green run: the red is not a commit's", probes };

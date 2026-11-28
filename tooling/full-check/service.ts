@@ -1560,14 +1560,24 @@ export function rangeReaches(git: Git, base: string, tip: string, steps: string[
   return reachesAny(selectionReach(select(git.cwd, `${base}..${tip}`)), steps);
 }
 
-/** What a selection reaches: the steps both endpoints owe and their wide reach, of the catalogue both know. */
+/**
+ * What a selection reaches: the steps both endpoints owe and their wide
+ * reach, of the catalogue both know, and the tooling test files they owe.
+ * The files are known only when every endpoint that reaches `tooling`, by its
+ * owed steps or its wide reach, names them; otherwise it is the whole suite.
+ */
 export function selectionReach(range: Pick<RangeSelection, "checks" | "views">): NonNullable<Reach> {
   const catalogue = [...new Set(range.views.flatMap(view => view.catalogue))];
   const reached = new Set([
     ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
     ...owedReach(range.views.flatMap(view => view.rules), catalogue),
   ]);
-  return { reached: [...reached].sort(), catalogue };
+  if (!reached.has("tooling")) return { reached: [...reached].sort(), catalogue };
+  const owes = (checks: RangeSelection["checks"]) => checks.steps === "all" || checks.steps.includes("tooling");
+  const files = range.views.map(view => !owes(view.checks) && !owedReach(view.rules, view.catalogue).includes("tooling") ? []
+    : view.checks.tooling ? view.checks.tooling.split("\n") : null);
+  const named = files.some(one => one === null) || owes(range.checks) && !range.checks.tooling ? [] : [...new Set(files.flat() as string[])].sort();
+  return { reached: [...reached].sort(), catalogue, tooling: named.length ? named : null };
 }
 
 /** Each commit's own reach over a range, both endpoints' rules asked once (selectEach); null where it is unknown. */

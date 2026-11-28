@@ -711,6 +711,33 @@ test("each commit's reach uses both endpoint rules and wide reach, and an unansw
   assert.equal(reach[4], null);
 });
 
+test("each commit's tooling reach names the test files both endpoints owe, or the whole suite when either cannot", t => {
+  const repo = repository(t);
+  const base = repo.commit({ "src.txt": "base" }, "base");
+  const narrow = repo.commit({ "n.txt": "n" }, "narrow"), whole = repo.commit({ "w.txt": "w" }, "whole"),
+    wide = repo.commit({ "x.txt": "x" }, "wide only"), other = repo.commit({ "o.txt": "o" }, "other step");
+  const commits = [narrow, whole, wide, other];
+  const views: Record<string, [string | null, string | null]> = {
+    [narrow]: ["tooling/a.test.ts", "tooling/a.test.ts\ntooling/b.test.ts"], [whole]: ["tooling/a.test.ts", null],
+  };
+  const select = ((_root: string, _from: string, _to: string, asked: readonly string[]) => new Map(asked.map(commit => {
+    const view = (revision: string, index: number) => commit === wide
+      ? { revision, catalogue: ["build", "tooling"], checks: { steps: ["build"], interop: null, tooling: null }, rules: [{ name: "wide reader", steps: ["tooling"], paths: ["input"], arms: [] }] }
+      : commit === other
+        ? { revision, catalogue: ["build", "tooling"], checks: { steps: ["build"], interop: null }, rules: [{ name: "build", steps: ["build"], paths: ["input"], arms: [] }] }
+        : { revision, catalogue: ["build", "tooling"], checks: { steps: ["tooling"], interop: null, tooling: views[commit]![index] }, rules: [{ name: "tests", steps: ["tooling"], paths: ["input"], arms: [] }] };
+    const both = [base, other].map(view);
+    const tooling = both.every(one => one.checks.tooling) ? [...new Set(both.flatMap(one => one.checks.tooling!.split("\n")))].sort().join("\n") : null;
+    return [commit, { checks: { steps: commit === wide || commit === other ? ["build"] : ["tooling"], interop: null, tooling }, views: both }];
+  }))) as unknown as Parameters<typeof rangeReachEach>[4];
+  const reach = rangeReachEach(repo.git, base, other, commits, select);
+  assert.deepEqual(reach.map(one => one?.tooling), [["tooling/a.test.ts", "tooling/b.test.ts"], null, null, undefined],
+    "both endpoints' files; one endpoint's whole suite; wide reach without a scope; no tooling reach");
+  const asks = (files: string[]) => reach.map(one => reachesAny(one, ["tooling"], files));
+  assert.deepEqual(asks(["tooling/b.test.ts"]), [true, true, true, false]);
+  assert.deepEqual(asks(["tooling/z.test.ts"]), [false, true, true, false], "a narrow reach that misses the red files is dropped");
+});
+
 test("one culprit does not hide another: a reverted culprit is taken out of the commits before its revert", async t => {
   const repo = repository(t);
   const gate = fakeGate(repo);

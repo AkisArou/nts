@@ -658,6 +658,34 @@ test("an aimed search sees only its targets: other failures of the step are gree
   assert.equal(unknown.kind, "held", "nothing can be judged without the identity");
 });
 
+test("a tooling red is bisected only over commits whose owed test files meet the red files, or that owe the whole suite", () => {
+  const m = model(12, { 7: ["tooling"] });
+  const owed: Record<number, string[] | null> = { 0: ["tooling/b.test.ts"], 1: ["tooling/b.test.ts"], 2: ["tooling/b.test.ts"], 4: null,
+    5: ["tooling/c.test.ts"], 6: ["tooling/b.test.ts"], 7: ["tooling/a.test.ts", "tooling/c.test.ts"], 8: ["tooling/c.test.ts"], 9: ["tooling/c.test.ts"] };
+  const input = { ...m.input(["tooling"]), failures: { tooling: ["tooling/a.test.ts"] } };
+  const result = search(input, m.measure, {
+    commit: () => m.candidates[11]!, reaches: () => true,
+    reach: (_good, commits) => commits.map((_, i) => i in owed
+      ? { reached: ["tooling"], catalogue: ["tests", "tooling"], tooling: owed[i] } : { reached: ["tests"], catalogue: ["tests", "tooling"] }),
+  });
+  assert.equal(result.kind === "culprit" && result.commit, m.candidates[7]);
+  assert.equal(result.kind === "culprit" && result.dropped, undefined);
+  const probed = new Set(m.calls.filter(call => !call.fresh).map(call => call.base));
+  assert.ok([...probed].every(i => [4, 7].includes(i)), `only c4 (the whole suite) and c7 (meets a.test.ts) are bisected: ${[...probed]}`);
+  assert.ok(![0, 1, 2, 5, 6, 8, 9].some(i => probed.has(i)), "a commit owing only other test files is not probed");
+});
+
+test("a tooling reach counts only where its owed files meet the red files, or it owes the whole suite", () => {
+  const narrow = { reached: ["tooling"], catalogue: ["tooling"], tooling: ["tooling/a.test.ts"] };
+  assert.equal(reachesAny(narrow, ["tooling"], ["tooling/a.test.ts", "tooling/z.test.ts"]), true);
+  assert.equal(reachesAny(narrow, ["tooling"], ["tooling/z.test.ts"]), false);
+  assert.equal(reachesAny(narrow, ["tooling"]), true, "no red file known: the step");
+  assert.equal(reachesAny({ ...narrow, tooling: null }, ["tooling"], ["tooling/z.test.ts"]), true, "the whole suite");
+  assert.equal(reachesAny({ reached: ["tooling"], catalogue: ["tooling"] }, ["tooling"], ["tooling/z.test.ts"]), true, "no scope: the whole suite");
+  assert.equal(reachesAny({ ...narrow, reached: ["tests", "tooling"], catalogue: ["tests", "tooling"] }, ["tests", "tooling"], ["tooling/z.test.ts"]), true,
+    "the files narrow only the tooling step");
+});
+
 test("a reach touches a step it reaches, a step its rules do not know, and everything when unknown", () => {
   const reach = { reached: ["tests"], catalogue: ["tests", "tooling"] };
   assert.equal(reachesAny(reach, ["tests"]), true);
