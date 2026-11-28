@@ -100,10 +100,10 @@ test("a root slice that names no rank is refused by name before anything is crea
 test("a job started outside nts.slice gets a scope of its own there, bound to the unit it was started in; one inside a run stays", () => {
   assert.equal(rankedScopeArgs("agent", {}, { cgroup: IN_A_RUN }), null);
   assert.ok(underRankSlice(IN_A_RUN) && !underRankSlice(AGENT_SHELL));
-  assert.deepEqual(rankedScopeArgs("agent", {}, { cgroup: AGENT_SHELL }), ["--user", "--scope", "--quiet", "--collect",
+  assert.deepEqual(rankedScopeArgs("agent", {}, { cgroup: AGENT_SHELL }), ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
     `--slice=${RANK_SLICES.agent}`, "--property=CPUWeight=100", "--property=BindsTo=tmux-spawn-1.scope", "--property=After=tmux-spawn-1.scope", "--"]);
   assert.deepEqual(rankedScopeArgs("landing", { NTS_TOOLING_SLICE: "nts-r12345678.slice" }, { cgroup: IN_A_RUN, memoryMax: "1073741824" }),
-    ["--user", "--scope", "--quiet", "--collect", "--slice=nts-r12345678.slice", "--property=BindsTo=nts-s34567890.scope",
+    ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--slice=nts-r12345678.slice", "--property=BindsTo=nts-s34567890.scope",
       "--property=After=nts-s34567890.scope", "--property=MemoryMax=1073741824", "--property=MemorySwapMax=0", "--"], "a memory cap always takes a scope");
   assert.throws(() => rankedScopeArgs("agent", {}, { cgroup: "0::/user.slice/user-1000.slice/session-3.scope\n" }), /systemd-run --user --scope/,
     "a shell outside any user-manager unit is told the command to run instead");

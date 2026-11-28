@@ -50,7 +50,9 @@ export function underRankSlice(cgroup: string = selfCgroup()): boolean {
  * weight (tooling-slice.ts's `toolingSliceArgs`), bound to the unit this
  * process runs in, so stopping that unit stops the job as before. systemd-run
  * moves itself into the scope and then becomes the command: its pid, its
- * descriptors and its signals are the command's own. `memoryMax` caps the
+ * descriptors and its signals are the command's own, and so are its
+ * arguments: `--expand-environment=no`, or systemd-run would expand a `$` in
+ * them (systemd 254 on), and `sh -c 'kill -TERM $$'` would run as `kill $`. `memoryMax` caps the
  * scope (and allows no swap). Null when nothing needs a scope: no cap, and
  * this process already runs under `nts.slice`, inside a run that carries its
  * rank. Outside a user-manager unit there is nothing to bind to, and it
@@ -62,7 +64,7 @@ export function rankedScopeArgs(rank: Priority, env: NodeJS.ProcessEnv = process
   if (options.memoryMax === undefined && underRankSlice(cgroup)) return null;
   const owner = requireOwnUnit(cgroup);
   const memory = options.memoryMax === undefined ? [] : [`--property=MemoryMax=${options.memoryMax}`, "--property=MemorySwapMax=0"];
-  return ["--user", "--scope", "--quiet", "--collect", ...toolingSliceArgs(env, rank),
+  return ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", ...toolingSliceArgs(env, rank),
     `--property=BindsTo=${owner}`, `--property=After=${owner}`, ...memory, "--"];
 }
 
