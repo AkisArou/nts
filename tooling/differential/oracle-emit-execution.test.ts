@@ -388,7 +388,10 @@ test('a literal dynamic ESM request preserves both a present module and a caught
     f.file(main,'');
     f.entries.set('resolve\0'+JSON.stringify([main,'./target.ts',{}]),present?{url:url(target),format:'module'}:undefined);
     const miss=Object.assign(Error('missing module'),{code:'ERR_MODULE_NOT_FOUND'});
-    const f2={...f.io,plainParents:new Set(present?[]:[url(main)]),descriptor:{...f.io.descriptor,resolution:{conditions:{esm:['node','import']}}}} as typeof f.io;
+    const resolution=observed<NonNullable<typeof f.io.descriptor.resolution>>('Node resolution session',{
+      conditions:{esm:['node','import'],cjs:['node','require']},
+    });
+    const f2={...f.io,plainParents:new Set(present?[]:[url(main)]),descriptor:{...f.io.descriptor,resolution}};
     const hook=oracleModuleHooks(f2);
     if(present)assert.equal(hook.resolve('./target.ts',f.context(),()=>assert.fail('captured route must bypass live Node')).url,url(target));
     else{
