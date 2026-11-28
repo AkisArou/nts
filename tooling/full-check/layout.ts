@@ -2,6 +2,8 @@
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
+export const DISK_CENSUS_UNIT='nts-full-check-disk-census';
+
 export type Layout = {
   /** ~/.cache/nts-full-check: everything the full check owns. */
   home: string;

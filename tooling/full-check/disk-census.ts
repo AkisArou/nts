@@ -8,15 +8,15 @@ import {diskDevice,type DiskSpace,type HostObservations} from '../gate/host-obse
 import {reserveJob} from '../gate/memory-ledger.ts';
 import {assertStateVersion,assertWritableState} from '../gate/state-version.ts';
 import {sharedCheckout} from '../landing/git.ts';
-import {declaredTargets,readKeep} from './keep.ts';
 import {layout} from './layout.ts';
 
 type Holder={path:string;bytes:number};
-type Holders={device:string;mount:string;holders:Holder[]};
+type Holders={device:string;mount:string;holders:Holder[];complete?:boolean};
 export type DiskCensus={version:1;at:string;filesystems:Holders[];notes:string[]};
-type DiskObservations=Pick<HostObservations,'disk'|'allocatedBytes'>;
+type DiskObservations=Pick<HostObservations,'disk'|'censusAllocatedBytes'|'now'>;
 const VERSION=1;
 const TOP_HOLDERS=5;
+const WALK_BUDGET_MS=25*60_000;
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
 
@@ -50,19 +50,42 @@ function walkRoots(path:string,disk:(path:string)=>DiskSpace):Map<string,string[
   return roots;
 }
 
+function outermost(paths:Iterable<string>):string[]{
+  const distinct=new Set(paths);
+  return [...distinct].filter(path=>{
+    let parent=path;
+    while(dirname(parent)!==parent){
+      parent=dirname(parent);
+      if(distinct.has(parent))return false;
+    }
+    return true;
+  });
+}
+
 /** The once-a-day measurement. A failed share is omitted and its cause
  * recorded. Other holders and devices still get their measured sizes. */
-export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly DiskFilesystem[],host:DiskObservations,now:()=>Date=()=>new Date()):DiskCensus{
+export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly DiskFilesystem[],host:DiskObservations,
+  {now=()=>new Date(),deadline=host.now()+WALK_BUDGET_MS}:{now?:()=>Date;deadline?:number}={}):DiskCensus{
   const notes=new Set<string>();
   const disk=memo(path=>host.disk(path));
-  const allocated=memo(path=>host.allocatedBytes(path));
-  const rows=new Map(filesystems.map(({device,mount})=>[device,{device,mount,holders:[] as Holder[]}]));
-  for(const path of new Set(paths)){
+  const allocated=memo(path=>{
+    const remaining=Math.floor(deadline-host.now());
+    if(remaining<=0)throw Error('disk census walk budget exhausted');
+    return host.censusAllocatedBytes(path,remaining);
+  });
+  const rows=new Map(filesystems.map(({device,mount})=>[device,{device,mount,holders:[] as Holder[],complete:true}]));
+  for(const path of outermost(paths)){
     let roots:Map<string,string[]>;
     try{
       if(!lstatSync(path).isDirectory())continue;
       roots=walkRoots(path,disk);
-    }catch(error){if(!missing(error))notes.add(`disk holder ${path} unmeasured: ${message(error)}`);continue;}
+    }catch(error){
+      if(!missing(error)){
+        notes.add(`disk holder ${path} unmeasured: ${message(error)}`);
+        for(const row of rows.values())row.complete=false;
+      }
+      continue;
+    }
     for(const [device,starts] of roots){
       const row=rows.get(device);
       if(!row)continue;
@@ -72,6 +95,7 @@ export function measureDiskCensus(paths:Iterable<string>,filesystems:readonly Di
         catch(error){complete=false;notes.add(`disk holder ${start} unmeasured: ${message(error)}`);}
       }
       if(complete)row.holders.push({path,bytes});
+      else row.complete=false;
     }
   }
   for(const row of rows.values()){
@@ -89,6 +113,7 @@ export function readDiskCensus(file:string):DiskCensus|null{
   if(record?.version!==VERSION||typeof record.at!=='string'||!Number.isFinite(Date.parse(record.at))||
      !Array.isArray(record.notes)||record.notes.some(note=>typeof note!=='string')||!Array.isArray(record.filesystems)||
      record.filesystems.some(row=>!row||typeof row.device!=='string'||typeof row.mount!=='string'||!isAbsolute(row.mount)||
+       row.complete!==undefined&&typeof row.complete!=='boolean'||
        !Array.isArray(row.holders)||row.holders.length>TOP_HOLDERS||row.holders.some(holder=>!holder||typeof holder.path!=='string'||
          !isAbsolute(holder.path)||!Number.isSafeInteger(holder.bytes)||holder.bytes<0)))throw Error(`invalid disk census: ${file}`);
   return record;
@@ -97,14 +122,14 @@ export function readDiskCensus(file:string):DiskCensus|null{
 export const ntsCacheName=(name:string)=>/^nts(?:[-_.]|$)/.test(name);
 
 async function main(file:string):Promise<void>{
+  const capacity=new DiskCapacity({pool:null});
+  const deadline=capacity.host.now()+WALK_BUDGET_MS;
   const job=await reserveJob({key:'disk-census',what:'daily disk census'},{report:console.log});
   try{
     const cache=join(homedir(),'.cache'),repo=process.cwd();
-    const capacity=new DiskCapacity({pool:null});
-    const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name)),
-      ...declaredTargets(cache,readKeep()).map(row=>row.target)];
+    const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name))];
     assertWritableState(file,VERSION);
-    const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host);
+    const record=measureDiskCensus(paths,capacity.filesystems(),capacity.host,{deadline});
     assertWritableState(file,VERSION);
     durableRecord(file,record);
     console.log(`disk census ${record.at}: ${record.filesystems.length} filesystem(s), ${record.notes.length} observation note(s)`);

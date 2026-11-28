@@ -53,7 +53,8 @@ test("the disk census has its own nightly timer and runs with idle I/O at backgr
   for(const setting of ['Type=oneshot','Slice=nts-rbackgrnd.slice','IOSchedulingClass=idle','IOAccounting=yes','Environment=NTS_MEMORY_PRIORITY=full-check',...lowPriority()])assert.ok(service.includes(setting),setting);
   assert.ok(service.includes(`ExecStart="/usr/bin/flock" "--shared" "${paths.controllerLock}" "/opt/node/bin/node" "${paths.controller}/tooling/full-check/disk-census.ts" "${paths.diskCensus}"`));
   const timer=diskCensusTimerText({nightly:'04:10'}).split('\n');
-  for(const setting of ['OnCalendar=*-*-* 04:10:00 UTC',`Unit=${DISK_CENSUS_UNIT}.service`,'WantedBy=timers.target'])assert.ok(timer.includes(setting),setting);
+  for(const setting of ['OnCalendar=*-*-* 03:10:00 UTC',`Unit=${DISK_CENSUS_UNIT}.service`,'WantedBy=timers.target'])assert.ok(timer.includes(setting),setting);
+  assert.match(diskCensusTimerText({nightly:'00:15'}),/^OnCalendar=\*-\*-\* 23:15:00 UTC$/m);
   assert.ok(!timer.includes('Persistent=true'),'a missed quiet hour does not start a walk during the day');
 });
 

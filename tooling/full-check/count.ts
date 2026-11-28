@@ -52,7 +52,7 @@ import { issueOfBranch } from "../tasks/branch.ts";
 import {acceptedRevisionData,acceptedRevision} from "../gate/accepted-revision-data.ts";
 import {workerPresence} from '../landing/pool-presence.ts';
 import {landingLayout} from '../landing/layout.ts';
-import {layout as fullCheckLayout} from './layout.ts';
+import {DISK_CENSUS_UNIT,layout as fullCheckLayout} from './layout.ts';
 import {INCREMENTAL_BOUNDS,incrementalUsage,readRetentionState,retainedProfiles,type RetainedProfile,type RetentionOutcome} from '../gate/incremental-retention.ts';
 
 const PLAN=acceptedRevisionData(new URL('../../docs/plan.md',import.meta.url));
@@ -519,18 +519,26 @@ function censusTime(at:string,now:number):string {
 
 /** The hourly count reads live free space and the daily census's published
  * observation. Holder sizes are historical and the device must still match. */
-function diskLines(disk: CountDisk, now:number, notes: string[], notices: string[]): void {
+function diskLines(disk: CountDisk, censusFile:string, now:number, notes: string[], notices: string[]): void {
   let census:DiskCensus|null=null;
-  try { census=disk.census(); }
+  try {
+    census=disk.census();
+    if(!census)notes.push(`disk census missing: ${censusFile} (check ${DISK_CENSUS_UNIT}.timer)`);
+  }
   catch (error) { notes.push(`disk census unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   const observed=census&&censusTime(census.at,now);
   if(census)for(const note of census.notes)notes.push(`${note} (${observed})`);
   for (const row of disk.filesystems()) {
-    const entries=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount)?.holders??[];
+    const measured=census?.filesystems.find(one=>one.device===row.device&&one.mount===row.mount);
     notices.push(`disk ${row.mount} (${row.device}): ${gib(row.freeBytes)} GiB free, ${gib(row.floorBytes)} GiB floor, `+
       `${gib(row.lowBytes)}/${gib(row.highBytes)} GiB low/high watermarks, 0 promised`);
-    for (const {path, bytes} of entries) notices.push(`  ${gib(bytes)} GiB ${path} (${observed})`);
-    if(!entries.length)notices.push('  largest holders unmeasured');
+    if(measured&&measured.complete!==true)notices.push(`  holder census incomplete (${observed})`);
+    for (const {path, bytes} of measured?.holders??[]) notices.push(`  ${gib(bytes)} GiB ${path} (${observed})`);
+    if(!measured?.holders.length){
+      if(measured?.complete===true)notices.push(`  no declared holders (${observed})`);
+      else if(census&&!measured)notices.push(`  largest holders unmeasured (device absent from census ${observed})`);
+      else notices.push('  largest holders unmeasured');
+    }
   }
 }
 
@@ -578,7 +586,7 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
   cacheLines(input, keep, red, removable,notes,notices);
   sliceLines(input, red, notes, stoppable);
   if (input.disk) {
-    try { diskLines(input.disk, input.now, notes, notices); }
+    try { diskLines(input.disk, fullCheckLayout(input.cache).diskCensus, input.now, notes, notices); }
     catch (error) { notes.push(`disk inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return { verdict: red.length ? "FAIL" : notes.length ? "INSTRUMENT" : "PASS", red, notes, ...(notices.length?{notices}:{}), removable, stoppable };

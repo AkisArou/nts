@@ -45,6 +45,16 @@ test('ordinary source exits are declared; they never authorize a failed instrume
   named(()=>infrastructureProbes(()=>{throw Error('runner launch failed');})(request),'runner launch failed');
 });
 
+test('an owner can set a longer named operation budget without changing the probe default',()=>{
+  const bound={milliseconds:900_000,label:'disk census allocation'};
+  const probe=infrastructureProbes((_command,_args,options)=>{
+    assert.equal(options.timeout,bound.milliseconds);
+    return timeout();
+  });
+  named(()=>probe({...request,bound}),'900000 ms disk census allocation bound');
+  named(()=>probe({...request,bound:{...bound,milliseconds:0}}),'invalid operation bound');
+});
+
 test('a failed probe publishes tooling-setup with its purpose, never a test outcome',t=>{
   const root=testScratch(t,'probe-receipt'),file=join(root,'instrument.json');
   named(()=>infrastructureProbes(timeout)({...request,env:{NTS_GATE_STEP_RESULT:file,NTS_GATE_STEP:'tooling',NTS_GATE_STEP_ATTEMPT:'owned'}}),'wedged-probe');

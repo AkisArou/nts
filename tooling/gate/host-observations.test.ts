@@ -5,7 +5,8 @@ import {spawn,spawnSync} from 'node:child_process';
 import {existsSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,hostObservations,parseCgroupCpu,CgroupObservations,CgroupDeparted,HostObservationError,retainedCgroupCharge,retainedCgroupMembers,retainedCgroupPopulation,reportMemoryFailure,type CgroupFiles} from './host-observations.ts';
+import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,hostObservations,observeCensusAllocatedBytes,parseCgroupCpu,CgroupObservations,CgroupDeparted,HostObservationError,retainedCgroupCharge,retainedCgroupMembers,retainedCgroupPopulation,reportMemoryFailure,type CgroupFiles} from './host-observations.ts';
+import {infrastructureProbes} from './infrastructure-probe.ts';
 import {gateEnvironment,assertLandingEnvironment} from './canonical-environment.ts';
 import {hostEnvironment,acquireHostObservations} from './host-environment.ts';
 import {TemporaryAdmission} from './admission.ts';
@@ -85,6 +86,7 @@ test('one complete owned view supplies every resource, including child observati
   assert.deepEqual(host.load(),[2,3,4]);
   assert.deepEqual(host.disk('/a/path/that/does/not/exist'),{freeBytes:789,freeInodes:12,mount:'/'});
   assert.equal(host.allocatedBytes('/owned/build'),456);
+  assert.equal(host.censusAllocatedBytes('/owned/build',900_000),456);
   assert.equal(host.allocatedBytes('/missing'),11);
   assert.deepEqual([host.processCharge(71),host.processCharge(-1),host.cgroupCharge('/owned'),host.cgroupCharge('/missing')],[56,34,78,34]);
   assert.deepEqual(host.cgroupMembers('/owned'),[71]);assert.throws(()=>host.cgroupMembers('/missing'),/host observation resident.members has no cgroup \/missing/);
@@ -97,6 +99,26 @@ test('one complete owned view supplies every resource, including child observati
     {env:{[HOST_OBSERVATIONS]:env.NTS_HOST_OBSERVATIONS},encoding:'utf8'});
   assert.equal(run.status,0,run.stderr);
   assert.deepEqual(JSON.parse(run.stdout),[{freeBytes:789,freeInodes:12,mount:'/'},56,250]);
+});
+
+test('a census allocation accepts only an exact total and classified disappearance',()=>{
+  const path='/owned/holder\nwith newline',total=`4096\t${path}\0`;
+  const gone="du: cannot access '/owned/holder/gone'$'\\n''child': No such file or directory\n";
+  const denied="du: cannot read directory '/owned/holder/private': Permission denied\n";
+  const allocate=(status:number,stdout:string,stderr:string)=>observeCensusAllocatedBytes(path,900_000,{},infrastructureProbes((command,args,options)=>{
+    assert.equal(command,'du');assert.deepEqual(args,['-sx','-B1','--null','--',path]);
+    assert.equal(options.timeout,900_000);assert.equal(options.env?.LC_ALL,'C');
+    assert.equal(options.env?.QUOTING_STYLE,'shell-escape-always');
+    return {pid:1,output:['',stdout,stderr],stdout,stderr,status,signal:null};
+  }));
+  assert.equal(allocate(0,total,''),4096);
+  assert.equal(allocate(1,total,gone),4096);
+  assert.throws(()=>allocate(1,total,gone+denied),/Permission denied/);
+  assert.throws(()=>allocate(1,total,''),/exited 1/);
+  assert.throws(()=>allocate(2,total,gone),/exited 2/);
+  for(const invalid of [total.slice(0,-1),`${total}2\t/another\0`,'4096\t/another\0','']){
+    assert.throws(()=>allocate(1,invalid,gone),/no complete total/);
+  }
 });
 
 test('own CPU is supplied, advances with the capability, and refuses an omitted counter',t=>{

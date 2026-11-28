@@ -742,7 +742,7 @@ test("the retained service targets' incremental state is reported against its bo
   assert.deepEqual(over.red.map(line=>line.split(':')[0]),['~/.cache/nts-landing/target/nts-dev/incremental'],'only the profile over its bound is red');
 });
 
-test('the daily census measures each device share and the hourly count reads its age',t=>{
+test('the daily census ranks outer holders by each device share and the hourly count reads its age',t=>{
   const cache=cacheFixture(t),GiB=2**30;
   const data=join(cache,'data'),pool=join(cache,'nts-pool'),target=join(cache,'nts-full-check/target');
   const mixed=join(cache,'nts-full-check'),reentry=join(target,'root-mount'),failed=join(cache,'nts-unreadable');
@@ -758,7 +758,7 @@ test('the daily census measures each device share and the hourly count reads its
   const env=ownMemory(join(cache,'disk-observations'));
   const calls:string[]=[];
   const bytes=new Map([[mixed,3],[pool,11],[target,7],[reentry,2]]);
-  const host={...hostObservations(env),disk:observe,allocatedBytes:(path:string)=>{
+  const host={...hostObservations(env),disk:observe,censusAllocatedBytes:(path:string)=>{
     calls.push(path);
     const size=bytes.get(path);
     if(size===undefined)throw Error('fixture could not read allocated blocks');
@@ -768,15 +768,19 @@ test('the daily census measures each device share and the hourly count reads its
   const capacity=new DiskCapacity({host,floors,pool:null});
   const file=fullCheckLayout(cache).diskCensus;
   const run=()=>count(input(t,{cache,disk:{filesystems:()=>capacity.filesystems(),census:()=>readDiskCensus(file)}}),KEEP);
-  assert.equal(run().notices?.filter(line=>line.includes('largest holders unmeasured')).length,2);
+  const absent=run();
+  assert.equal(absent.notices?.filter(line=>line.includes('largest holders unmeasured')).length,2);
+  assert.ok(absent.notes.includes(`disk census missing: ${file} (check nts-full-check-disk-census.timer)`));
   assert.deepEqual(calls,[],'the hourly count has no sizing observation');
 
   const at='2026-11-04T03:10:00.000Z';
-  const census=measureDiskCensus([mixed,target,pool,failed],capacity.filesystems(),host,()=>new Date(at));
-  assert.deepEqual(calls,[mixed,reentry,target,pool,failed],'each boundary is sized once even when two holders need it');
+  const child=join(mixed,'same-device');mkdirSync(child);
+  const census=measureDiskCensus([mixed,target,pool,failed,child],capacity.filesystems(),host,{now:()=>new Date(at)});
+  assert.deepEqual(calls,[mixed,reentry,target,pool,failed],'a nested holder is only walked when it is needed as a foreign boundary');
   assert.deepEqual(census.filesystems.map(row=>row.holders.map(({path,bytes})=>[path,bytes/GiB])),[
-    [[mixed,5],[target,2]],[[pool,11],[mixed,7],[target,7]],
+    [[mixed,5]],[[pool,11],[mixed,7]],
   ]);
+  assert.deepEqual(census.filesystems.map(row=>row.complete),[false,true]);
   writeFileSync(file,JSON.stringify(census));
   const result=run();
   const lines=result.notices??[];
@@ -788,9 +792,32 @@ test('the daily census measures each device share and the hourly count reads its
   assert.match(lines[dataAt]!,/16\.00 GiB free/);
   const time='as of 2026-11-04 03:10 UTC (2d 8h old)';
   assert.ok(lines.slice(rootAt,dataAt).includes(`  5.00 GiB ${mixed} (${time})`));
+  assert.ok(lines.slice(rootAt,dataAt).includes(`  holder census incomplete (${time})`));
   assert.ok(lines.slice(dataAt).includes(`  7.00 GiB ${mixed} (${time})`));
   assert.ok(result.notes.includes(`disk holder ${failed} unmeasured: fixture could not read allocated blocks (${time})`));
+  writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.map(row=>({...row,holders:[]}))}));
+  const empty=run().notices??[];
+  assert.ok(empty.includes(`  no declared holders (${time})`));
+  assert.equal(empty.filter(line=>line.includes('largest holders unmeasured')).length,1,'only the incomplete root device is unmeasured');
+  writeFileSync(file,JSON.stringify({...census,filesystems:census.filesystems.slice(0,1)}));
+  assert.ok(run().notices?.includes(`  largest holders unmeasured (device absent from census ${time})`));
   assert.equal(calls.length,5,'a stale census also reads the record without walking the holders');
+});
+
+test('census holder walks consume one monotonic budget, including time used before the first walk',t=>{
+  const cache=cacheFixture(t),first=join(cache,'nts-full-check'),next=join(cache,'nts-pool');
+  const disk=()=>({mount:'/',freeBytes:100,freeInodes:10});
+  const filesystems=[{mount:'/',device:'/',freeBytes:100,floorBytes:10,lowBytes:20,highBytes:30}];
+  let time=100_000;
+  const budgets:number[]=[];
+  const host={disk,now:()=>time,censusAllocatedBytes:(_path:string,remaining:number)=>{
+    budgets.push(remaining);time+=Math.min(600_000,remaining);return 4096;
+  }};
+  const census=measureDiskCensus([first,next,join(cache,'nts-landing')],filesystems,host,{deadline:1_000_000});
+  assert.deepEqual(budgets,[900_000,300_000]);
+  assert.equal(census.filesystems[0]?.complete,false);
+  assert.equal(census.filesystems[0]?.holders.length,2);
+  assert.ok(census.notes.some(note=>note.includes('nts-landing unmeasured: disk census walk budget exhausted')));
 });
 
 test('service and pin targets report their obsolete profiles in red',t=>{

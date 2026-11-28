@@ -30,11 +30,12 @@ import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
 import { DEFAULT_SCHEDULE, parseTimes, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
+import { DISK_CENSUS_UNIT } from "./layout.ts";
+export { DISK_CENSUS_UNIT };
 
 export const UNIT = "nts-full-check";
 /** The hourly count's service, and the timer of that name that starts it (service.ts --count). */
 export const COUNT_UNIT = `${UNIT}-count`;
-export const DISK_CENSUS_UNIT = `${UNIT}-disk-census`;
 /** A part's records unit (service.ts): one name for each part, so a second cannot start while one runs. */
 export const recordsUnitName = (part: Part) => `${UNIT}-records-${part}`;
 /** The nightly benchmarks' unit (service.ts, bench.ts): one at a time. */
@@ -151,12 +152,14 @@ export function countTimerText(): string {
 }
 
 export function diskCensusTimerText(schedule:Schedule):string {
+  const [hour,minutes]=schedule.nightly.split(':');
+  const earlier=String((Number(hour)+23)%24).padStart(2,'0');
   return [
     "[Unit]",
     "Description=nts full check: disk holder census, daily",
     "",
     "[Timer]",
-    `OnCalendar=*-*-* ${schedule.nightly}:00 ${FIXED_AMBIENT.TZ}`,
+    `OnCalendar=*-*-* ${earlier}:${minutes}:00 ${FIXED_AMBIENT.TZ}`,
     `Unit=${DISK_CENSUS_UNIT}.service`,
     "",
     "[Install]",

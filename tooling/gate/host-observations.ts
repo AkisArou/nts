@@ -10,7 +10,7 @@ import {PRESSURE_RESOURCES,loopDelay,parsePressure,pressureReading,type Pressure
 export type {PressureReading,LoopDelay,LoopDelayMeter} from './host-pressure.ts';
 import {availableParallelism,cpus,loadavg} from 'node:os';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
-import {infrastructureProbe} from './infrastructure-probe.ts';
+import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {observeTreeProcesses,type TreeProcessObservation} from '../landing/tree-users.ts';
 import {parseRunOwner,type RunOwner} from './scopes/run-owner.ts';
@@ -190,6 +190,8 @@ export interface HostObservations {
   paging():{inputPages:number;outputPages:number};
   disk(path:string):DiskSpace;
   allocatedBytes(path:string):number;
+  /** Device-local daily sizing with the census's remaining budget. */
+  censusAllocatedBytes(path:string,budgetMs:number):number;
   processCharge(pid:number):number;
   /** Physical acquisition is a safety observation, also in a fixed fixture.
    * Its capability records that exact scope for subsequent samplers. */
@@ -352,6 +354,21 @@ function liveAllocatedBytes(path:string,env:NodeJS.ProcessEnv):number {
   const value=/^(\d+)\s/.exec(result.stdout)?.[1];
   if(value===undefined)throw new HostObservationError('host observation allocatedBytes has no byte count: '+path);
   return number(Number(value),'allocatedBytes.'+path);
+}
+
+/** GNU du can finish a total after a listed child has gone. The census may
+ * use that total. The C locale fixes the diagnostic and shell escaping keeps
+ * path bytes from introducing diagnostic lines. */
+export function observeCensusAllocatedBytes(path:string,budgetMs:number,env:NodeJS.ProcessEnv,probe:InfrastructureProbe=infrastructureProbe):number{
+  const result=probe({purpose:'measure census allocated disk bytes for '+path,command:'du',args:['-sx','-B1','--null','--',path],
+    env:{...env,LC_ALL:'C',QUOTING_STYLE:'shell-escape-always'},exits:'classify',bound:{milliseconds:budgetMs,label:'disk census allocation'}});
+  const diagnostics=result.stderr.trimEnd();
+  const gone=/^du: (?:cannot access|cannot read directory) .+: No such file or directory$/;
+  if(!(result.status===0&&!diagnostics)&&!(result.status===1&&diagnostics&&diagnostics.split('\n').every(line=>gone.test(line))))
+    throw new HostObservationError(`disk census du exited ${result.status} for ${path}${diagnostics?': '+diagnostics:''}`);
+  const total=/^(\d+)\t/.exec(result.stdout);
+  if(!total||result.stdout.slice(total[0].length)!==path+'\0')throw new HostObservationError('disk census du has no complete total for '+path);
+  return number(Number(total[1]),'censusAllocatedBytes.'+path);
 }
 
 /** memory.peak resets belong to an open descriptor, not to a cgroup path.
@@ -591,6 +608,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
           throw new HostObservationError('host observation disk.mountIdentity is invalid');
         return {freeBytes:number(value?.freeBytes,'disk.freeBytes'),freeInodes:number(value?.freeInodes,'disk.freeInodes'),mount,...(identity?{mountIdentity:identity}:{})};},
       allocatedBytes:path=>{const value=read().allocated;return value.kind==='live'?liveAllocatedBytes(path,env):number(value.paths?.[path]??value.defaultBytes,'allocated.paths.'+path);},
+      censusAllocatedBytes:(path,budgetMs)=>{const value=read().allocated;return value.kind==='live'?observeCensusAllocatedBytes(path,budgetMs,env):number(value.paths?.[path]??value.defaultBytes,'allocated.paths.'+path);},
       processCharge:pid=>charge('processes',String(pid)),
       acquireCgroup,
       cgroupCharge:(path,inode)=>read().resident.kind==='live'?cgroups.charge(path,inode):charge('cgroups',path,inode),
@@ -635,6 +653,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env):HostObservat
     load:()=>loadavg() as [number,number,number],
     disk:liveDisk,
     allocatedBytes:path=>liveAllocatedBytes(path,env),
+    censusAllocatedBytes:(path,budgetMs)=>observeCensusAllocatedBytes(path,budgetMs,env),
     processCharge:liveProcessCharge,
     acquireCgroup:path=>({path,inode:cgroups.inode(path)}),
     cgroupCharge:(path,inode)=>cgroups.charge(path,inode),

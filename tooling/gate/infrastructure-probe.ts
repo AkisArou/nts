@@ -10,6 +10,8 @@ export const INFRASTRUCTURE_PROBE_BOUND_MS=5*60_000;
 export type ProbeRequest={
   purpose:string;command:string;args:readonly string[];
   cwd?:string;env?:NodeJS.ProcessEnv;input?:string|Buffer;maxBuffer?:number;
+  /** An owner's explicit operation budget. Ordinary probes use the wedged-tool guard. */
+  bound?:{milliseconds:number;label:string};
   /** A lock probe may inherit one explicitly owned open file description. */
   stdio?:SpawnSyncOptionsWithStringEncoding['stdio'];
   /** Source/lexer checks classify ordinary exits themselves. Signals and
@@ -27,12 +29,14 @@ export function infrastructureProbes(runner:ProbeRunner=spawnSync):Infrastructur
       const error=new ToolingInstrumentError('tooling-setup',`infrastructure probe ${request.purpose} (${request.command} ${request.args.join(' ')}): ${why}`,{cause});
       publishToolingFailure(error,request.env);throw error;
     };
+    const bound=request.bound??{milliseconds:INFRASTRUCTURE_PROBE_BOUND_MS,label:'wedged-probe'};
+    if(!Number.isSafeInteger(bound.milliseconds)||bound.milliseconds<=0||!bound.label)return failure('invalid operation bound');
     let result:ProbeResult;
     try{result=runner(request.command,request.args,{cwd:request.cwd,env:request.env,input:request.input,
-      encoding:'utf8',stdio:request.stdio,timeout:INFRASTRUCTURE_PROBE_BOUND_MS,killSignal:'SIGKILL',maxBuffer:request.maxBuffer??16*1024*1024});}
+      encoding:'utf8',stdio:request.stdio,timeout:bound.milliseconds,killSignal:'SIGKILL',maxBuffer:request.maxBuffer??16*1024*1024});}
     catch(error){return failure(`could not start: ${error instanceof Error?error.message:String(error)}`,error);}
     if(result.error){
-      if((result.error as NodeJS.ErrnoException).code==='ETIMEDOUT')return failure(`did not answer within the ${INFRASTRUCTURE_PROBE_BOUND_MS} ms wedged-probe bound`,result.error);
+      if((result.error as NodeJS.ErrnoException).code==='ETIMEDOUT')return failure(`did not answer within the ${bound.milliseconds} ms ${bound.label} bound`,result.error);
       return failure(`could not run: ${result.error.message}`,result.error);
     }
     if(result.signal)return failure(`stopped by ${result.signal}`);
