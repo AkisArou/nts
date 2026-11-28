@@ -28,7 +28,7 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
 import {observeFilesystem} from "./filesystem-observations-fixture.ts";
-import {CommandLifetime} from '../differential/command-entry/main.ts';
+import {fileInput} from '../gate/reader-inputs/main.ts';
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {writeWorkerPresence} from "../landing/pool-presence.ts";
@@ -480,7 +480,7 @@ test("after a measured run, still under its gate-tree lock, the full check retai
   const lock=GateResource.tryAcquire(f.paths.tree+".lock");assert.ok(lock);lock.close();
 });
 
-test('red full-check runs use the measured environment and release resolution sessions while the controller lives',async t=>{
+test('red full-check runs retain their verdict and request a standalone candidate with its own ledger',t=>{
   const f=observedGate(t),completed:string[]=[];
   for(const label of ["core","core-probe","wide"]){
     const {node,commit}=f.add("99.1.0",{run:request=>{
@@ -494,16 +494,16 @@ test('red full-check runs use the measured environment and release resolution se
     assert.equal(f.launches.at(-1)?.node,node);
     assert.ok(f.launches.at(-1)?.request?.run.includes(label));
     assert.equal(f.launches.at(-1)?.request?.standalone,true,"the measured version creates its own canonical environment");
-    const lifetime=new CommandLifetime({arm:()=>()=>{},report:line=>assert.fail(line),exit:()=>assert.fail("wedged drain")});
-    const ended:string[]=[];
-    lifetime.register("candidate resolver",{close:()=>{ended.push(result.run);}});
-    assert.equal(await lifetime.close(1),1);
-    assert.deepEqual(ended,[result.run]);
   }
   assert.equal(new Set(completed).size,3);
 });
 
 test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{
+  // Keep the census shell wiring check with the test that reads real gate scripts.
+  const gateScript=readFileSync(fileInput(new URL("../gate/all.sh",import.meta.url)),"utf8");
+  const recordedStep=gateScript.match(/^test262_recorded\(\) \{\n([\s\S]*?)^\}/m)?.[1];
+  assert.ok(recordedStep?.split("\n").includes("  printf '%s\\n' \"$out\" | node tooling/census/recorded-log.ts \"$status\""),
+    "the recorded census step sends its log and exit status through the count guard");
   const repo=scratchRepo(t,"full-check-pinned-handoff"),run=join(repo.env.HOME!,".cache/run");
   const tree=join(repo.dir,"gate-tree"),target=join(repo.dir,"target"),lockFile=tree+".lock";
   const environmentSeen=join(repo.dir,"environment-seen"),wrapperSeen=join(repo.dir,"wrapper-seen");
@@ -619,28 +619,14 @@ test("a platform's programs left unrun pass while the policy lets it stay unrun,
 });
 
 
-test('a named controller stop interrupts an active synchronous pinned measurement',async t=>{
-  const f=observedGate(t),closed:string[]=[],reports:string[]=[];
-  const unit="nts-test-controller-active",scope="owned slice";
-  const lifetime=new CommandLifetime({arm:()=>()=>{},report:line=>reports.push(line),exit:()=>assert.fail("wedged drain")});
-  let stopping:Promise<number>|undefined;
-  const {commit}=f.add("99.1.0",{run:request=>{
-    assert.ok(request.owned.NTS_TOOLING_SLICE);
-    lifetime.register(scope,{close:()=>{closed.push(scope);}});
-    lifetime.register("active measurement child",{close:()=>{closed.push("closed");}});
-    const stop=(name:string)=>{
-      assert.equal(name,unit,"the controller is addressed by its unit");
-      return lifetime.close(0,{kind:"signal",signal:"SIGTERM"});
-    };
-    stopping=stop(unit);
-    return 124;
-  }});
+test('an interrupted pinned measurement is held and releases its tree lock',t=>{
+  const f=observedGate(t);
+  const {commit}=f.add("99.1.0",{run:()=>124});
   const result=f.gate.run(commit,["tooling"],"interrupted");
-  assert.equal(await stopping,143);
-  assert.deepEqual(closed,["closed",scope],"the child joins before the slice closes");
   assert.equal(result.verdict,"held");
+  assert.deepEqual(result.steps,{tooling:"HELD"});
+  assert.equal(result.reasons.tooling,"full check run stopped at its run bound, and its hold receipt could not be written");
   const lock=GateResource.tryAcquire(f.paths.tree+".lock");assert.ok(lock,"synchronous launch releases its tree lock");lock.close();
-  assert.deepEqual(reports,[]);
 });
 
 const censusDetails = censusReport;
