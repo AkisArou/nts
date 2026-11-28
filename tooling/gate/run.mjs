@@ -126,7 +126,7 @@ import {CaseCosts} from "./case-costs.ts";
 import {CaseMemoryBroker} from './case-memory-broker.ts';
 import {ownerEmissionCalls} from "./owner-emission-calls.ts";
 import {STEP_CPU_MEASURE,parseGnuTime,measuredStepTime,readStepBaseline,currentStepCpu} from './step-time.ts';
-import {gib, machineMemory, priorityOf, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES} from "./memory-ledger.ts";
+import {gib, machineMemory, priorityOf, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES, trialFollow} from "./memory-ledger.ts";
 import {workerCapBytes} from "../census/worker-memory.ts";
 
 import {defaultSlots, frontendBudget} from "./budget.ts";
@@ -944,6 +944,8 @@ const BLOCK = GiB;
 const SAMPLE_MS = 250;
 /** @type {import('./memory-ledger.ts').Reservation|null} */
 let reservation = null;
+/** The admission trial's follow of this run's start (live-admission.ts's TrialFollow), on the machine's ledger. @type {import('./live-admission.ts').TrialFollow | undefined} */
+let runFollow;
 // What the machine could ever give this run: MemTotal less the floor the
 // ledger keeps for the system. No step reserves more: one that needs it all
 // runs alone.
@@ -1406,6 +1408,9 @@ async function reserveMemory() {
     drawsOn: LAUNCHER_RESERVATION },
     { env: own, signal: startupAbort.signal, report: (line) => process.stdout.write(`  ${line}\n`) });
   memoryRecord.waited_s += (Date.now() - asked) / 1000;
+  // Its end, under the id its start was given: the reservation's (live-admission.ts).
+  runFollow = trialFollow(reservation.ledger, reservation.id, env, { settle: false, report: (line) => process.stderr.write(`run.mjs: ${line}\n`) });
+  runFollow?.observe(scopes ? scopes.group : null);
   noteSize();
 }
 
@@ -2135,8 +2140,14 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     // The run's whole peak, for the trial's log: a landing run's sizes the
     // landing headroom (live-admission.ts). Evidence only; it never fails the run.
-    try{if(scopes&&reservation)recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,host.cgroupMemoryPeak(scopes.group),line=>process.stderr.write(`run.mjs: ${line}\n`));}
-    catch(error){if(isCommandExit(error))throw error;}
+    if(scopes&&reservation){
+      /** @type {number | null} */
+      let peak=null;
+      try{peak=host.cgroupMemoryPeak(scopes.group);recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,peak,line=>process.stderr.write(`run.mjs: ${line}\n`));}
+      catch(error){if(isCommandExit(error))throw error;}
+      try{runFollow?.observe(scopes.group);runFollow?.end(peak);}
+      catch(error){if(isCommandExit(error))throw error;}
+    }
     try{scopes?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{reservation?.release();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{await reservation?.closed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}

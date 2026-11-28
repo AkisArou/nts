@@ -62,7 +62,7 @@ import { hostObservations } from "../gate/host-observations.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { alive, LEDGER_DIR, LEDGER_ENV, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
-import { admitLive, trialSample } from "../gate/live-admission.ts";
+import { admitLive, trialSample, TrialFollow } from "../gate/live-admission.ts";
 import { keepRankSlices } from "../gate/rank-slices.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
@@ -210,6 +210,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (!bound) return;
     const now = host.now(), found = wait(), stalledBefore = state?.stalled_s ?? 0;
     state = bound.observe(now, found?.kind, cpu(), steps());
+    // Each sample's cgroup reading and peak: a bound may stop the slice before the end is written.
+    follow?.observe(group); followPeak();
     // Like a ledger wait, the interval belongs to the disk wait seen at its start.
     if (disk) diskStalled += state.stalled_s - stalledBefore;
     waiting = found === null ? null
@@ -225,18 +227,29 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   let cleanupFailed = false;
   // The setup stage reached, which a setup that ends without the run names.
   let stage = "finding its own unit";
+  // The trial's follow of the run's start, and the most its slice has held.
+  let follow: TrialFollow | undefined, peak: number | null = null;
+  const followPeak = () => {
+    try { if (group) peak = Math.max(peak ?? 0, host.cgroupMemoryPeak(group)); } catch { /* evidence only: the last reading stands */ }
+    return peak;
+  };
   try {
     const owner = requireOwnUnit();
     // The run starts when the machine's line lets it, before anything of it exists.
     stage = "waiting in the memory line";
     const machine = line === LEDGER_DIR;
-    await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
+    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
       ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.memory().totalBytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
         sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;
     group = startBoundSlice(slice,owner,{rank});acquired=true;
+    // This process owns the run's slice for its whole life, so it writes the
+    // start's end in the trial log: the candidate's own code reserves in a
+    // ledger of its own, or in none it knows of (live-admission.ts's TrialFollow).
+    follow = new TrialFollow(line, started.id, host, { settle: false, report: message => console.error(message) });
+    follow.observe(group);
     stage = "placing its OOM score";
     placeForOom(rank, line => console.error(line));
     stage = `starting the run's scope ${unit}`;
@@ -279,6 +292,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     });
     clearInterval(timer); timer = undefined;
     if (!expired) sample();
+    follow?.observe(group);
     // The candidate process owns resolution services. Give them time to
     // observe its exit and publish their cleanup before removing the slice.
     if (!expired) await waitForEmptyCgroup(() => expired ? 0 : populated(group));
@@ -289,6 +303,10 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   } finally {
     clearInterval(timer);
     receipt(false);
+    // Before the slice goes, failed or held runs included; a slice a bound
+    // already stopped ends with what its samples last read.
+    follow?.observe(group);
+    follow?.end(followPeak());
     try { if(acquired)stopToolingSlice(slice); }
     catch (error) {
       cleanupFailed = true;

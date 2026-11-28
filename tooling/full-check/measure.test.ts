@@ -686,7 +686,8 @@ test("the real recorded-C census filter preserves failure identities, failure st
 });
 
 test("the controller admits a measured run in the memory line at its rank before anything of it starts, behind a higher-ranked waiter",async t=>{
-  const m=measured(t,"admitted",{stall:60},run=>["sh","-c",`: > ${join(run,"started")}`],{rank:"culprit-search"});
+  // Its cgroups read live, so the trial's end record carries what its slice held.
+  const m=measured(t,"admitted",{stall:60},run=>["sh","-c",`: > ${join(run,"started")}`],{rank:"culprit-search",availableKiB:32*2**20});
   const ledger=m.memory.NTS_MEMORY_LEDGER;
   const sleeper=spawn("tail",["-f","/dev/null"],{stdio:"ignore"});
   t.after(()=>{sleeper.kill();});
@@ -701,11 +702,18 @@ test("the controller admits a measured run in the memory line at its rank before
   assert.ok(existsSync(join(m.run,"started")),"it started once the landing ahead of it had gone");
   assert.equal(readLine(ledger,alive).length,0,"it left the line, and the dead landing's file went");
   // Its start, as the trial log keeps it: at its rank, after the wait behind the landing.
-  const starts=readdirSync(join(ledger,"live")).flatMap(day=>readFileSync(join(ledger,"live",day),"utf8").trim().split("\n").map(line=>JSON.parse(line) as {kind:string;rank:string;what:string;waited_s:number}))
-    .filter(record=>record.kind==="start");
+  type Trial={kind:string;id:string;rank:string;what:string;waited_s:number;cgroup:string|null;stall_some_s?:number;oom_kill?:number};
+  const records=readdirSync(join(ledger,"live")).flatMap(day=>readFileSync(join(ledger,"live",day),"utf8").trim().split("\n").map(line=>JSON.parse(line) as Trial));
+  const starts=records.filter(record=>record.kind==="start");
   assert.equal(starts.length,1,JSON.stringify(starts));
   assert.deepEqual([starts[0]!.rank,starts[0]!.what],["culprit-search",`full check run ${m.run}`]);
   assert.ok(starts[0]!.waited_s>0,"it started after its wait");
+  // Its end, written by the controller that owned its slice, under the start's id.
+  const ends=records.filter(record=>record.kind==="end");
+  assert.equal(ends.length,1,JSON.stringify(records));
+  assert.equal(ends[0]!.id,starts[0]!.id);
+  assert.equal(ends[0]!.cgroup,m.progress()!.group,"the run's own slice");
+  assert.deepEqual([typeof ends[0]!.stall_some_s,ends[0]!.oom_kill],["number",0]);
 });
 
 test("a measured candidate reserves in its run folder's own ledger, an owned value that keeps the run canonical",t=>{

@@ -1635,15 +1635,26 @@ function caseSizing(request: Omit<JobRequest, "what">, history: string, env: Nod
 
 const WATCHER = new URL("./memory-watch.ts", import.meta.url);
 
-/** The cgroup its owner runs in now (an admit.ts job moves into a scope of its own after admission), else the one its measure names. */
+/**
+ * The cgroup a trial follow reads (live-admission.ts's TrialFollow): the one
+ * its owner runs in now (an admit.ts job moves into a scope of its own after
+ * admission), else the one its measure names. Evidence only: a read that
+ * fails is null, and never the job's failure.
+ */
 export function entryGroup(entry: LedgerEntry): string | null {
-  return cgroupOf(entry.owner.pid) ?? entry.measure.cgroup?.path ?? null;
+  try { return cgroupOf(entry.owner.pid) ?? entry.measure.cgroup?.path ?? null; }
+  catch { return entry.measure.cgroup?.path ?? null; }
 }
-const heldGroup = (held: Pick<Reservation, "ledger" | "id">) => { const entry = admittedEntry(held.ledger, held.id); return entry === null ? null : entryGroup(entry); };
+const heldGroup = (held: Pick<Reservation, "ledger" | "id">) => {
+  try { const entry = admittedEntry(held.ledger, held.id); return entry === null ? null : entryGroup(entry); }
+  catch { return null; }
+};
 
-/** The trial's follow of reservation `id` in `ledger`: the machine's ledger's jobs only, as only they started through the live line. */
+/** The trial's follow of reservation `id` in `ledger`: the machine's ledger's jobs only, as only they started through the live line. None when its observations cannot be had: the follow is evidence only. */
 export function trialFollow(ledger: string, id: string, env: NodeJS.ProcessEnv, options: { settle?: boolean; report?: (line: string) => void } = {}): TrialFollow | undefined {
-  return resolve(ledger) === resolve(LEDGER_DIR) ? new TrialFollow(ledger, id, hostObservations(env), options) : undefined;
+  if (resolve(ledger) !== resolve(LEDGER_DIR)) return undefined;
+  try { return new TrialFollow(ledger, id, hostObservations(env), options); }
+  catch (error) { (options.report ?? console.error)(`memory: the admission trial cannot follow ${id}: ${String(error)}`); return undefined; }
 }
 /** How often the watcher of a job's peak samples what its reservation's measure holds. */
 export const WATCH_MS = POLL_MS;
@@ -1754,9 +1765,11 @@ export async function reserveJob(request: JobRequest,
     // A second call does nothing: the peak goes to the history once.
     if (released) return;
     released = true;
-    let peak:number;
-    try{peak=sampler.stop();follow?.observe(heldGroup(held));follow?.end(peak);}
+    let peak:number,sampled:number|null=null;
+    try{peak=sampler.stop();sampled=peak;}
     finally {
+      // The trial's end: evidence only, so nothing it reads or writes can change the release.
+      try{follow?.observe(heldGroup(held));follow?.end(sampled);}catch{/* the trial log says less */}
       try {
         held.release();
         for (const [name, value] of Object.entries(held.env)) {

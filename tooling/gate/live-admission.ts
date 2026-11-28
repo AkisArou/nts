@@ -438,13 +438,15 @@ export class TrialFollow {
     settledRecord(this.dir, this.id, this.host, this.options.report ?? console.error);
   }
   observe(group: string | null): void {
+    // Evidence only: a reading that fails is skipped, never the job's failure.
     if (group === null) return;
     const reading = cgroupMemoryReading(this.host, group);
     if (reading === null) return;
     if (this.last === null || this.last.identity !== reading.identity) this.first = reading;
     this.last = reading;
   }
-  end(peakBytes: number): void {
+  /** Its end, with the most its cgroup held (null when that could not be read). */
+  end(peakBytes: number | null): void {
     if (this.ended) return;
     this.ended = true;
     const { first, last } = this;
