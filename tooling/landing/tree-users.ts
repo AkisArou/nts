@@ -1,7 +1,7 @@
 // One read-only process observation owner for pool reset and disk reclamation.
 // A complete supplied proc tree replaces live sampling in decision controls.
 import {readdirSync,readFileSync,readlinkSync,realpathSync,lstatSync,statSync} from 'node:fs';
-import {join,relative,resolve,sep} from 'node:path';
+import {basename,join,relative,resolve,sep} from 'node:path';
 import {cgroupOwnershipIdentity} from '../gate/host-observations.ts';
 import {HostObservationError} from '../gate/host-observation-error.ts';
 import {processEntryGone,readProcessStats} from '../differential/process-stat/main.ts';
@@ -131,9 +131,10 @@ function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups,files=liveTreeProc
   return [...owners.keys()][0];
 }
 
-export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,ownPin,pids,runTrees,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={}):TreeProcessObservation{
-  const uid=files.uid(),normalized=roots.map(root=>resolve(root));
-  const reading:TreeProcessObservation={users:[],ignored:[],unreadable:[]};
+/** This user's processes and their stat records, by the rule every observer
+ * here shares; each process that could not be read is named in `unreadable`. */
+function ownProcessStats({proc=PROC,self,pids,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions,unreadable:Error[]){
+  const uid=files.uid();
   const names=pids===undefined?files.entries(proc).filter(name=>/^[1-9][0-9]*$/.test(name)):pids.map(String);
   const candidates:number[]=[];
   for(const pid of names){
@@ -150,14 +151,20 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
         try{if(!processStillLive(Number(pid),proc,files))continue;}
         catch(again){observation(again,{proc,cgroups});}
       }
-      reading.unreadable.push(Error('unreadable process ownership '+dir,{cause:error}));
+      unreadable.push(Error('unreadable process ownership '+dir,{cause:error}));
     }
   }
   // Retry malformed stats only after every same-uid candidate was observed.
   // Filtering UID first keeps unrelated users outside this ownership scan.
-  const records=readProcessStats(candidates,pid=>procStat(pid,proc,files),(pid,error)=>{
-    reading.unreadable.push(Error('unreadable process ownership '+join(proc,String(pid)),{cause:statObservation(error,proc)}));
+  return readProcessStats(candidates,pid=>procStat(pid,proc,files),(pid,error)=>{
+    unreadable.push(Error('unreadable process ownership '+join(proc,String(pid)),{cause:statObservation(error,proc)}));
   });
+}
+
+export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,ownPin,pids,runTrees,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={}):TreeProcessObservation{
+  const normalized=roots.map(root=>resolve(root));
+  const reading:TreeProcessObservation={users:[],ignored:[],unreadable:[]};
+  const records=ownProcessStats({proc,self,pids,cgroups,files},reading.unreadable);
   for(const [number,stat] of records){
     if(!stat.live)continue;
     const pid=String(number),dir=join(proc,pid),birth=String(stat.started);
@@ -216,6 +223,50 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
     }
   }
   reading.users.sort((a,b)=>a.pid-b.pid);return reading;
+}
+/** A live process of this user running a named executable, for a guard that
+ * judges what script it runs: its birth in clock ticks since boot, command
+ * line and working directory. */
+export type ExecutableUser={pid:number;started:number;exe:string;argv:string[];cwd:string};
+export type ExecutableObservation={uptimeMs:number;users:ExecutableUser[];unreadable:Error[]};
+/**
+ * Every live process of this user whose executable's file name is `name`,
+ * with the same reading rule as observeTreeProcesses: a process that left is
+ * no user, one denied outside nts cgroups is ignored, and any other failed
+ * read is named in `unreadable`, which a caller must treat as unknown.
+ */
+export function observeExecutables(name:string,{proc=PROC,self,pids,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={}):ExecutableObservation{
+  const unreadable:Error[]=[],users:ExecutableUser[]=[];
+  const uptimeMs=Number(procText(join(proc,'uptime'),files).split(' ')[0])*1000;
+  if(!Number.isFinite(uptimeMs))throw new OwnershipObservationFailure('unreadable uptime');
+  for(const [number,stat] of ownProcessStats({proc,self,pids,cgroups,files},unreadable)){
+    if(!stat.live)continue;
+    const dir=join(proc,String(number)),birth=String(stat.started);
+    try{
+      const exe=procRead(join(dir,'exe'),files.link).replace(/ \(deleted\)$/,'');
+      if(basename(exe)!==name)continue;
+      const argv=procText(join(dir,'cmdline'),files).split('\0');
+      if(argv.at(-1)==='')argv.pop();
+      const cwd=procRead(join(dir,'cwd'),files.link).replace(/ \(deleted\)$/,'');
+      // A PID reused while it was read is another process: it is none of these.
+      if(processStillLive(number,proc,files,birth))users.push({pid:number,started:stat.started,exe,argv,cwd});
+    }catch(error){
+      observation(error,{proc,cgroups});
+      try{
+        if(!processStillLive(number,proc,files,birth))continue;
+        if(['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'')){
+          const lines=processCgroup(number,proc,files).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
+          if(group&&!group.split('/').some(part=>part==='.'||part==='..'||/^nts(?:[.-]|$)/.test(part)))continue;
+        }
+        unreadable.push(Error('unreadable process '+number+': '+errorText(error),{cause:error}));
+      }catch(reason){
+        observation(reason,{proc,cgroups});
+        unreadable.push(Error('unreadable process '+number+': '+errorText(reason),{cause:reason}));
+      }
+    }
+  }
+  users.sort((a,b)=>a.pid-b.pid);
+  return {uptimeMs,users,unreadable};
 }
 function complete(reading:TreeProcessObservation):void{
   if(reading.unreadable.length)throw new TreeOwnershipUnavailable(reading.unreadable);

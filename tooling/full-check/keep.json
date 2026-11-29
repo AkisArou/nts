@@ -65,7 +65,7 @@
   "nts-agree": { "kind": "kept", "writer": "tooling/differential/agree.mjs", "why": "the differential's binaries and objects, by content" },
   "nts-gate": { "kind": "folders", "why": "the gate's own caches, pinned.sh's tree and target, and the logs of gates run by hand",
     "targets": { "target": "tree" }, "folders": {
-    "bin": { "kind": "kept", "why": "legacy count-only gate pins; reported without automatic deletion because historical runners have no leases" },
+    "bin": { "kind": "kept", "why": "legacy gate pins from before #907, which historical runners hold without leases; the hourly sweep removes them once verified contains #907's move and no pre-#907 gate is alive (tooling/full-check/legacy-gate-bin.ts)" },
     "bin-v2": { "kind": "kept", "writer": "tooling/gate/run.mjs", "why": "the leased binaries a run executes, by content, isolated from legacy pruners" },
     "runs": { "kind": "logs", "gateRunRoot": true, "who": "gates run by hand (all.sh, pinned.sh)", "writer": "tooling/gate/run.mjs", "why": "their logs" },
     "tree": { "kind": "kept", "writer": "tooling/gate/pinned.sh", "why": "pinned.sh's tree, at the commit it runs" },

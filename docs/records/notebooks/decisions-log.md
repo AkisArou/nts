@@ -5368,3 +5368,22 @@ core was running at culprit rank. The measurement scope was bound to the
 controller service, so systemd stopped it too. The measurement scope now
 follows the independent service's lifetime, and the controller adopts its
 saved request and completed verdict before scheduling or moving its tree.
+
+## Legacy gate pins are swept (11-20)
+
+The owner approved the deletion of the pre-#907 compiler copies in
+`~/.cache/nts-gate/bin` as a standing sweep kind (question
+legacy-gate-bin-sweep-907, "Yes, as a standing sweep kind"); #920 built it.
+#907 moved `run.mjs` to the leased `bin-v2` root in 9eac32c47a, which left the
+old root with no lease to prove its runners gone. The sweep removes its
+content folders only while `verified` contains that commit and no pre-move
+`run.mjs` is alive, and no process uses the root, under the tree-users rule.
+A runner is found by its executable, command line and working directory. It
+is proved post-move by its file's bytes (a version `main` held only after the
+move, which also covers fixtures' copies outside any git tree) or by its tree
+(HEAD contains the move, the file clean), and only when the file is unchanged
+since the process started. Both facts are read again before each removal, and anything
+unknown keeps every folder. In review the coordinator added: only real
+directories of this user at exactly `bin/<64 hex>` (no link, realpath equal),
+a pre-move runner counts alive before it opens anything under the root, and
+each removal's line names its size and the facts seen at removal.

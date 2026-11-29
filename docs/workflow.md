@@ -1733,9 +1733,21 @@ the tooling strict checker owns the source's type checking.
   recency. The count reports corruption without hashing payloads under the lock.
   Malformed or future diagnostics protect the bundle from retention deletion.
   The sibling legacy `nts-gate/bin` root remains isolated from these leases:
-  historical gates can prune only their own root. Both roots have `kept` rules;
-  no existing age-based sweep proves a legacy run gone. The count reports legacy
-  content folders as leftovers without granting deletion.
+  historical gates can prune only their own root. Both roots have `kept` rules,
+  and no age proves a legacy run gone. The hourly sweep removes the legacy
+  root's content folders (`tooling/full-check/legacy-gate-bin.ts`) only while
+  two facts hold. First, `verified` contains the commit that moved `run.mjs`
+  to `bin-v2`. Second, no pre-move gate is alive: every live node process
+  running a `tooling/gate/run.mjs` (resolved against its working directory)
+  runs a file unchanged since the process started that is either a version
+  `main` held only after the move or one in a tree whose HEAD contains the
+  move and against which it is clean; and no process has its working
+  directory, executable or an open file under the legacy root (the pool's
+  tree-users rule). An unreadable process in an nts cgroup, an unread
+  ancestry or any other unknown keeps every folder; the count names why. The
+  sweep reads both facts again before each removal and keeps a folder that
+  is not a real directory of this user at exactly `bin/<64 hex>`. Its line
+  names the folder's size and the facts it saw. `bin-v2` is never a candidate.
 - **No evidence folders.** The landing check's and the full check's logs are
   the evidence; each keeps three days of them. A control or a bisect is a
   pinned compiler, not a tree: `node tooling/conformance/pin.ts <rev>` builds
@@ -3142,15 +3154,17 @@ death; an absent timestamp remains explicit after forced termination.
 - **This workflow** (11-06): the landing check, the full check after
   landing, tasks that land within a day, agents per task, and the fresh start
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
-- **The full check sweeps four kinds of leftover** (11-08, 11-09, 11-10):
-  stopped runs' scratch past its age by `keep.json`'s rule, its own pins of
-  commits that are neither `main` nor `verified`, the logs of gates run by
-  hand past three days, and an empty nts slice bound to no active unit and
-  older than the count's hour, stopped by name; every other red line stays
-  report-only
+- **The full check sweeps five kinds of leftover** (11-08, 11-09, 11-10,
+  11-20): stopped runs' scratch past its age by `keep.json`'s rule, its own
+  pins of commits that are neither `main` nor `verified`, the logs of gates
+  run by hand past three days, the legacy `nts-gate/bin` gate pins once
+  `verified` contains #907's move and no pre-#907 gate is alive, and an empty
+  nts slice bound to no active unit and older than the count's hour, stopped
+  by name; every other red line stays report-only
   ([log](records/notebooks/decisions-log.md#the-full-check-sweeps-11-08),
   [log](records/notebooks/decisions-log.md#hand-run-gate-logs-are-swept-11-09),
-  [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10)).
+  [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10),
+  [log](records/notebooks/decisions-log.md#legacy-gate-pins-are-swept-11-20)).
 - **Streams, groups and tasks** (11-10): a stream holds foundation and theme
   groups; a group names its design and rows or executable contracts and
   holds independently landable tasks. Only a ready leaf carries `task`.

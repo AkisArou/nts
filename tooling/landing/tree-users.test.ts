@@ -11,7 +11,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertNoProcessUsers, describeUsers, observedFailure, observeTreeProcesses, OwnershipObservationFailure, TreeOwnershipUnavailable, treeUsers } from "./tree-users.ts";
+import { assertNoProcessUsers, describeUsers, observedFailure, observeExecutables, observeTreeProcesses, OwnershipObservationFailure, TreeOwnershipUnavailable, treeUsers } from "./tree-users.ts";
 import {treeProcessFixture} from './tree-users-fixture.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {testScratch} from '../gate/test-scratch.ts';
@@ -317,4 +317,19 @@ for(const change of ['removed','unreadable','replaced'] as const)test('a receipt
       assert.match(error.message,/unreadable process 42: gate owner changed during attribution .*gate-scope-owner\.json/);return true;
     });
   }finally{chmodSync(join(f.task,'fd'),0o700);if(existsSync(r.file))chmodSync(r.file,0o600);}
+});
+
+test('an executable observation reads command line and working directory, and names what it cannot read',t=>{
+  const f=treeProcessFixture(t);
+  writeFileSync(join(f.proc,'uptime'),'1000.00 0.00\n');
+  rmSync(join(f.task,'exe'));symlinkSync('/opt/node/bin/node',join(f.task,'exe'));
+  writeFileSync(join(f.task,'cmdline'),'node\0tooling/gate/run.mjs\0--flag\0');
+  assert.deepEqual(observeExecutables('node',f.options),{uptimeMs:1_000_000,users:[{pid:42,started:99,exe:'/opt/node/bin/node',argv:['node','tooling/gate/run.mjs','--flag'],cwd:'/outside'}],unreadable:[]});
+  assert.deepEqual(observeExecutables('cat',f.options).users,[],'another executable is no user');
+  chmodSync(join(f.task,'cmdline'),0);
+  try{
+    assert.match(observeExecutables('node',f.options).unreadable.map(error=>error.message).join('\n'),/^unreadable process 42: .*EACCES/,'denied inside an nts cgroup is unknown');
+    writeFileSync(join(f.task,'cgroup'),'0::/user.slice/session-2.scope\n');
+    assert.deepEqual(observeExecutables('node',f.options),{uptimeMs:1_000_000,users:[],unreadable:[]},'denied outside nts is ignored, as for tree users');
+  }finally{chmodSync(join(f.task,'cmdline'),0o600);}
 });

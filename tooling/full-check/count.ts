@@ -7,17 +7,19 @@ import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts} from './legacy-gate-bin.ts';
 // The count step (docs/workflow.md, The machine: "the full check counts
 // them"). Red when a branch is named by no open issue nor docs/plan.md, a worktree is
 // outside the pool, or ~/.cache holds an nts folder no entry of keep.json
 // keeps, or a node test root a stopped runner left (n<pid in base 36>), or
 // an empty nts slice is bound to no active unit. Each red line names the
 // item and why. It reports; of what it reports, the full check removes
-// four kinds itself (sweep below): what a stopped run left in a tool's
+// five kinds itself (sweep below): what a stopped run left in a tool's
 // scratch root past that root's age, the full check's own pins of commits
 // that are neither main nor verified, the logs of gates run by hand past
-// three days, and an empty nts slice bound to no active unit, stopped by
-// name. Everything else stays a line.
+// three days, the legacy gate pins of ~/.cache/nts-gate/bin once no
+// pre-#907 gate can use them (legacy-gate-bin.ts), and an empty nts slice
+// bound to no active unit, stopped by name. Everything else stays a line.
 //
 //   node tooling/full-check/count.ts          the lines, exit 0 green, 1 red, 2 not counted
 //
@@ -118,12 +120,16 @@ export type CountInput = {
   incrementalBounds?: Readonly<Record<RetainedProfile, number>>;
   /** Complete supplied pin owner observation for deterministic upkeep controls. */
   pinOwnerObservation?:PinOwnerObservation;
+  /** The two facts that free the legacy gate-pin root (legacy-gate-bin.ts); absent keeps it. */
+  legacyGateBin?:LegacyGateFacts;
   /** Read-only device observations and sizes already measured by disk owners. */
   disk?: CountDisk;
 };
 
-/** A leftover of a kind the full check removes itself, and why it is one. */
-export type Removable = { path: string; why: string };
+/** A leftover of a kind the full check removes itself, and why it is one.
+ * `recheck` reads its live facts again just before removal: it returns them
+ * as observed, or throws why the folder is kept. */
+export type Removable = { path: string; why: string; recheck?: () => string };
 /** A slice the count found empty and bound to no active unit: the sweep stops it by name. */
 export type Stoppable = { unit: string; why: string };
 export type CountResult = { verdict: "PASS" | "FAIL" | "INSTRUMENT"; red: string[]; notes: string[]; notices?: string[]; removable: Removable[]; stoppable: Stoppable[] };
@@ -502,11 +508,10 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
   targetLines(input, keep, context, red, notes, notices);
   incrementalLines(input, keep, context, red, notes);
   red.push(...nodeTestRoots(input, context));
-  // Legacy writers have no leases. No age or absence of a new holder proves
-  // that an old runner has ended, so upkeep reports these without sweeping.
-  for(const pin of folders(join(input.cache,"nts-gate","bin"),input.folderStat)){
-    if(/^[0-9a-f]{64}$/.test(pin.name))notices.push(`${display(pin.path,context)}: legacy gate pin without lease ownership; report only, deletion awaits the user's decision`);
-  }
+  // Legacy writers have no leases: only the two facts legacy-gate-bin.ts
+  // reads, again before each removal, free their root.
+  const legacy=judgeLegacyPins(join(input.cache,"nts-gate","bin"),input.legacyGateBin,path=>display(path,context));
+  notices.push(...legacy.notices);removable.push(...legacy.removable);
   const pins=binaryPinDiagnostics(join(input.cache,"nts-gate","bin-v2"),input.pinOwnerObservation);
   red.push(...pins.warnings);notices.push(...pins.notices);
 }
@@ -617,19 +622,23 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
  * Remove what the count found removable, one folder at a time: a path must
  * sit inside `cache` and be a real folder, not a link; its folders are made
  * writable first (a run can leave read-only captured inputs), by the walk the
- * gate's own temporary folders are removed with. Returns a line
- * per folder, removed or kept with the reason.
+ * gate's own temporary folders are removed with. A folder with a recheck
+ * reads its facts again first, and its line names its size and those facts,
+ * so the hourly log is the audit trail. Returns a line per folder, removed
+ * or kept with the reason.
  */
 export function sweep(removable: readonly Removable[], cache: string): string[] {
-  return removable.map(({ path, why }) => {
+  return removable.map(({ path, why, recheck }) => {
     const shown = `~/.cache/${relative(cache, path)}`, part = relative(cache, path);
     try {
       if (!part || part.startsWith("..") || isAbsolute(part)) throw new Error("outside ~/.cache");
       const info = lstatSync(path);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("not a real folder");
+      const observed = recheck?.();
       makeRemovable(path);
+      const size = observed === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       rmSync(path, { recursive: true });
-      return `swept ${shown}: ${why}`;
+      return `swept ${shown}${size}: ${why}${observed === undefined ? "" : `; at removal: ${observed}`}`;
     } catch (error) {
       return `kept ${shown}: ${error instanceof Error ? error.message : String(error)}`;
     }
@@ -769,6 +778,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     root: git(["rev-parse", "--show-toplevel"]).trim(),
     main,
     verified: sha("verified"),
+    legacyGateBin: liveLegacyGateFacts(repo, join(cache, "nts-gate", "bin")),
     slices: unavailable(slices) ? slices : slices.slices,
     activeUnits: unavailable(slices) ? [] : slices.activeUnits,
     now,
