@@ -35,7 +35,7 @@ import {GateResource} from "../gate/gate-resource.ts";
 import {Git} from "./git.ts";
 import {removable as makeRemovable} from '../gate/run-temporary.ts';
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
-import {DiskCapacity} from '../gate/disk-capacity.ts';
+import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,readFailureIdentities,readSummary,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
@@ -335,7 +335,8 @@ test('disk-full core results hold without a culprit and retry normally after own
   const repo=repository(t),commit=repo.commit({'a.txt':'unchanged product'},'records only'),gate=fakeGate(repo),now=new Date('2026-11-06T12:00:00Z');
   let freeBytes=39*2**30;
   const host=suppliedHost({disk:()=>({freeBytes,freeInodes:100,mount:"/"})});
-  const capacity=new DiskCapacity({env:{},host,pool:null}),ordinary=gate.run.bind(gate);
+  const capacity=new DiskCapacity({env:{[DISK_CAPACITY]:join(repo.root,'disk-capacity.json')},host,pool:null});
+  const ordinary=gate.run.bind(gate);
   gate.steps=()=>({all:['tests','doctests'],wide:[]});
   gate.run=(...args)=>{
     const measurement=ordinary(...args);
