@@ -4,7 +4,7 @@
 // cannot list the tree holds the run's passing steps.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdirSync,readFileSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
+import {mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
 import {join} from 'node:path';
 import {KNOWN_WRITERS,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing} from './tree-writes.ts';
 import {verdictOf} from '../full-check/measure.ts';
@@ -19,7 +19,7 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 
-const entry=(mtimeMs:number,kind:'file'|'directory'='file')=>({kind,size:1,mtimeNs:BigInt(mtimeMs)*1_000_000n,ctimeNs:BigInt(mtimeMs)*1_000_000n,ino:1n});
+const entry=(mtimeMs:number,kind:'file'|'directory'='file')=>({kind,size:1,mtimeNs:BigInt(mtimeMs)*1_000_000n,ctimeNs:BigInt(mtimeMs)*1_000_000n,ino:1n,birthNs:1n});
 
 /** An audit over listings the test supplies, on a clock the test turns. */
 function audited(known:readonly KnownWriter[]=[]){
@@ -110,10 +110,19 @@ test('a removal is dated by its nearest surviving ancestor, and a directory\'s m
   assert.deepEqual(diffListings(before,after).map(c=>[c.change,c.path,c.atMs]),[['removed','d/e',7],['removed','d/e/g',7],['removed','d/f',7],['modified','d',7]]);
 });
 
-test('an entry that is another inode at the same path is a replacement',()=>{
-  const before:TreeListing=new Map([['.',entry(0,'directory')],['t',entry(0,'directory')],['f',entry(0)]]);
-  const after:TreeListing=new Map<string,TreeEntry>([['.',entry(5,'directory')],['t',{...entry(5,'directory'),ino:2n}],['f',entry(6)]]);
-  assert.deepEqual(diffListings(before,after).map(c=>[c.path,c.replaced??false]),[['f',false],['.',false],['t',true]]);
+test('an entry re-created at the same path is a replacement, even on the inode it had',()=>{
+  const before:TreeListing=new Map([['.',entry(0,'directory')],['t',entry(0,'directory')],['u',entry(0,'directory')],['f',entry(0)]]);
+  const after:TreeListing=new Map<string,TreeEntry>([['.',entry(5,'directory')],['t',{...entry(5,'directory'),ino:2n}],['u',{...entry(5,'directory'),birthNs:5n}],['f',entry(6)]]);
+  assert.deepEqual(diffListings(before,after).map(c=>[c.path,c.replaced??false]),[['f',false],['.',false],['t',true],['u',true]]);
+});
+
+test('the walk sees a directory removed and made again as replaced',async t=>{
+  const root=testScratch(t,'tree-recreate');
+  mkdirSync(join(root,'target'),{recursive:true});writeFileSync(join(root,'target/x'),'');
+  const before=await listTree(root,[]);
+  rmSync(join(root,'target'),{recursive:true});mkdirSync(join(root,'target'));writeFileSync(join(root,'target/x'),'');
+  const replaced=diffListings(before,await listTree(root,[])).find(c=>c.path==='target');
+  assert.equal(replaced?.replaced,true,JSON.stringify(replaced));
 });
 
 test('a directory turned unreadable is a change dated by its ctime, and what it hides is not removed',()=>{

@@ -43,9 +43,10 @@ import { lstat, readdir, readlink } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
 
 /** An entry's identity; `unreadable` says why the walk could not enter or read it. */
-export type TreeEntry = { kind: "file" | "directory" | "link" | "other"; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; link?: string; unreadable?: string };
+/** `birthNs` tells a re-created entry from the one before it when the file system hands back the same inode (statx; 0 where it is unknown). */
+export type TreeEntry = { kind: "file" | "directory" | "link" | "other"; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; birthNs: bigint; link?: string; unreadable?: string };
 export type TreeListing = Map<string, TreeEntry>;
-/** `replaced`: a modified entry that is another inode, as `rm -rf d && mkdir d` leaves it, which changed its parent's membership too. */
+/** `replaced`: a modified entry that is another file, as `rm -rf d && mkdir d` leaves it (a new inode, or the same one born again), which changed its parent's membership too. */
 export type TreeChange = { path: string; change: "created" | "modified" | "removed" | "unreadable"; kind: TreeEntry["kind"]; atMs: number | null; reason?: string; replaced?: true };
 export type SharedWrite = TreeChange & { candidates: string[] };
 export type KnownWrite = TreeChange & { candidates: string[]; issue: number; tracked: boolean };
@@ -165,7 +166,7 @@ export async function listTree(root: string, excluded: readonly string[], width 
   const call = limiter(width);
   const entryOf = (stat: import("node:fs").BigIntStats): TreeEntry => {
     const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
-    return { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino };
+    return { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino, birthNs: stat.birthtimeNs };
   };
   const unreadable = (rel: string, error: unknown) => {
     if (rel === "") throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${why(error)}`);
@@ -206,7 +207,7 @@ export async function listTree(root: string, excluded: readonly string[], width 
 }
 
 const same = (a: TreeEntry, b: TreeEntry) =>
-  a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ino === b.ino && a.link === b.link && a.unreadable === b.unreadable;
+  a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ino === b.ino && a.birthNs === b.birthNs && a.link === b.link && a.unreadable === b.unreadable;
 const ms = (ns: bigint) => Number(ns / 1_000_000n);
 const parentOf = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ".";
 
@@ -225,7 +226,7 @@ export function diffListings(before: TreeListing, after: TreeListing): TreeChang
     if (entry.unreadable && !was?.unreadable) changes.push({ path, change: "unreadable", kind: entry.kind, atMs: ms(entry.ctimeNs), reason: entry.unreadable });
     else if (!was) changes.push({ path, change: "created", kind: entry.kind, atMs: ms(entry.mtimeNs) });
     else if (!same(was, entry)) changes.push({ path, change: "modified", kind: entry.kind, atMs: ms(was.unreadable ? entry.ctimeNs : entry.mtimeNs),
-      ...(was.ino !== entry.ino || was.kind !== entry.kind ? { replaced: true as const } : {}) });
+      ...(was.ino !== entry.ino || was.birthNs !== entry.birthNs || was.kind !== entry.kind ? { replaced: true as const } : {}) });
   }
   for (const [path, was] of before) {
     if (after.has(path) || hiddenBy(path)) continue;
