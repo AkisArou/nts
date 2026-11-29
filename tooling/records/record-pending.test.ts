@@ -3,7 +3,7 @@
 // stand-ins that write rows through the same merge helpers the real ones use.
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { mergeBenchmarkRecord, serializeBenchmarkRecord, type BenchmarkOutcome } from "../bench/outcomes.ts";
 import { mergeTypeScriptRecord, serializeTypeScriptRecord, type TypeScriptObservation } from "../census/typescript-record.ts";
@@ -501,6 +501,28 @@ test('a missing revision blob fails by object ID and path after its batch exits'
   assert.equal(batches.length, 1, 'the missing reply stops replay before reading the second revision');
   assert.ok(events.some(row => row.event === 'exit' && row.sid === batches[0]!.sid && row.code === 0),
     'the batch that emitted the missing reply has exited');
+});
+
+test('a signalled revision batch reports the signal even after writing a valid blob header', t => {
+  const repo = scratchRepo(t, 'records-replay-batch-signal');
+  const fixture = 'tests/programs/interrupted';
+  const commit = repo.commit({[`${fixture}/main.ts`]: 'export const n = 1;\n'}, 'measured source');
+  const bin = join(repo.dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--batch" ]; then
+    IFS= read -r id
+    printf '%s blob 20\\npartial' "$id"
+    kill -s TERM "$$"
+  fi
+done
+export PATH="$FIXTURE_GIT_PATH"
+exec git "$@"
+`, {mode: 0o755});
+  const env = {...repo.env, PATH: [bin, repo.env.PATH].join(delimiter), FIXTURE_GIT_PATH: repo.env.PATH};
+  assert.throws(() => oracleSourceDigests(repo.root, [fixture], {commit, env}),
+    {message: `git cat-file --batch at ${commit}: terminated by SIGTERM`});
 });
 
 test("the recorder writes the delta of what it recorded: each case's row before and after, and a digest of its sources", t => {

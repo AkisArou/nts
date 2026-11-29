@@ -107,11 +107,18 @@ function revisionSourceObjects(root: string, paths: readonly string[], revision:
 function readRevisionBlobs(root: string, revision: SourceRevision, wanted: ReadonlyMap<string, string>, digests: Map<string, string>): void {
   if (!wanted.size) return;
   // The synchronous call owns stdin and drains and reaps Git before parsing any reply.
+  const maxBuffer = 256 * 1024 * 1024;
   const batch = spawnSync("git", gitArguments(["cat-file", "--batch"]), {
-    cwd: root, env: revision.env, input: [...wanted.keys()].join("\n") + "\n", maxBuffer: 1 << 28,
+    cwd: root, env: revision.env, input: [...wanted.keys()].join("\n") + "\n", maxBuffer,
   });
-  const failure = batch.status === 0 ? undefined : batch.error?.message || batch.stderr?.toString().trim() || `git exited with status ${batch.status}`;
-  const bytes = batch.stdout ?? Buffer.alloc(0);
+  if (batch.error || batch.signal || batch.status !== 0) {
+    const error = batch.error as NodeJS.ErrnoException | undefined;
+    const detail = error?.code === "ENOBUFS"
+      ? `output exceeded the ${maxBuffer}-byte capture limit (ENOBUFS)`
+      : error?.message ?? (batch.signal ? `terminated by ${batch.signal}` : batch.stderr?.toString().trim() || `exited with status ${batch.status}`);
+    throw new Error(`git cat-file --batch at ${revision.commit}: ${detail}`);
+  }
+  const bytes = batch.stdout;
   let at = 0;
   for (const [id, file] of wanted) {
     const end = bytes.indexOf(10, at);
@@ -120,15 +127,15 @@ function readRevisionBlobs(root: string, revision: SourceRevision, wanted: Reado
     const start = end + 1, size = Number(match?.[2]);
     const next = start + size;
     if (match?.[1] !== id || !Number.isSafeInteger(size) || bytes[next] !== 10) {
-      const detail = header ? JSON.stringify(header) : failure ?? 'missing header';
+      const detail = header ? JSON.stringify(header) : 'missing header';
       throw new Error(`cannot read ${file} at ${revision.commit} (object ${id}): invalid cat-file batch reply ${detail}`);
     }
     digests.set(id, sha256(bytes.subarray(start, next)));
     at = next + 1;
   }
-  if (at !== bytes.length || failure) {
+  if (at !== bytes.length) {
     const [id, file] = [...wanted].at(-1)!;
-    throw new Error(`cannot read ${file} at ${revision.commit} (object ${id}): ${failure ?? 'trailing bytes in cat-file batch reply'}`);
+    throw new Error(`cannot read ${file} at ${revision.commit} (object ${id}): trailing bytes in cat-file batch reply`);
   }
 }
 
