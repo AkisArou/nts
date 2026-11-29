@@ -23,8 +23,8 @@ if ! command -v javac > /dev/null 2>&1; then
   exit 0
 fi
 
-out="$here/target"
-rm -rf "$out"
+out=${1:-"$here/target"}
+[ -n "${1:-}" ] || rm -rf "$out"
 mkdir -p "$out"
 
 # **One command for both halves.** This was a `javac` over `java/com/example`

@@ -1,7 +1,6 @@
 // Fixed catalogue roles for shell and Java-source consumers.
 import assert from "node:assert/strict";
-import {resolve} from "node:path";
-import {pathToFileURL} from "node:url";
+import {runAsCommand} from "../differential/command-entry/main.ts";
 import names from "../../compiler/codegen/jvm/generated-members.json" with {type: "json"};
 
 const fixed: Readonly<Record<string, string>> = names.fixed;
@@ -13,5 +12,6 @@ export function writeMemberName([role, ...extra]: readonly string[], write: (tex
   write(member + "\n");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+runAsCommand(import.meta.url, () => {
   writeMemberName(process.argv.slice(2), text => process.stdout.write(text));
+}, {realpath: true});

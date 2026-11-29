@@ -2265,9 +2265,6 @@ step "clippy"  lint
 interop() {
   ran=0
   skipped=0
-  # Every skip's own words, so the summary below can count them rather than
-  # name a cause it does not know.
-  reasons=$(mktemp)
   # `project` rather than `name`: `step()` holds the step's own name in `name`,
   # `sh` has no function scope, and this loop assigned over it on every
   # iteration. So the step's failure line -- which was fixed once already, to
@@ -2311,7 +2308,6 @@ interop() {
     flock 8
   fi
   printf '%s, pid %s, since %s\n' "$root" "$$" "$(date +%H:%M:%S)" > "$interop_lock.who"
-  lanes=$(mktemp -d)
   local_lanes=${NTS_INTEROP_LOCAL_LANES:-${NTS_GATE_JOBS:-6}}
   # **Only the projects the range owes**, when owed.mjs could name them
   # (NTS_INTEROP_PROJECTS, which the landing check passes on): a JVM backend change owes
@@ -2333,6 +2329,18 @@ interop() {
     done
     echo "  the projects this range owes: $selected"
   fi
+  # Use the run's temporary directory for the lane state. The leased project
+  # and build paths are stable so nts build can reuse its object cache.
+  lanes=$(mktemp -d "$TMPDIR/nts-interop.XXXXXX") || return 1
+  # A direct --call has no run owner to collect its scratch.
+  if [ -z "${NTS_GATE_STEP:-}" ]; then trap 'rm -rf "$lanes"' EXIT; fi
+  reasons="$lanes/reasons"
+  interop_target=${CARGO_TARGET_DIR:-$root/target}
+  interop_nts=${NTS_BIN:-$root/target/release/nts}
+  case $interop_nts in /*) ;; *) interop_nts="$root/$interop_nts" ;; esac
+  node tooling/gate/interop-project.ts prepare "$interop_target" "$lanes" || return 1
+  backing=$(readlink "$lanes/active") || return 1
+  workspace="$backing/workspace"
   locals=""
   for script in tests/interop/*/build.sh; do
     project=$(basename "$(dirname "$script")")
@@ -2361,8 +2369,7 @@ interop() {
   one() {
     script=$1
     project=$(basename "$(dirname "$script")")
-    out="$PWD/target/interop/$project"
-    rm -rf "$out"
+    out="$backing/build/$project"
     began=$(date +%s)
     # One token per project build (token.sh; see "Tokens" in run.mjs).
     # **Stdin is /dev/null.** The Apple and Windows lanes read their list on
@@ -2371,7 +2378,8 @@ interop() {
     # rest of the list, and every later macOS and iOS project ended "without
     # a verdict" (2026-10-07). With the VM down, ssh failed before reading,
     # which is why no gate had shown it.
-    if output=$(NTS_BIN="${NTS_BIN:-$PWD/target/release/nts}" "$root/tooling/gate/token.sh" --case "$script" --backend interop -- sh "$script" "$out" 2>&1 8>&- </dev/null); then
+    if output=$(NTS_BIN="$interop_nts" "$root/tooling/gate/token.sh" --case "$script" --backend interop -- \
+      sh -c 'cd "$1" && exec sh "$2" "$3"' _ "$workspace" "$script" "$out" 2>&1 8>&- </dev/null); then
       printf 'ok\n' > "$lanes/$project.status"
     else
       printf 'failed\n' > "$lanes/$project.status"
@@ -2417,15 +2425,12 @@ interop() {
         printf '  %-16s FAILED: its lane ended without a verdict for it\n' "$project" ;;
     esac
   done
-  rm -rf "$lanes"
   if [ "$failed" -gt 0 ]; then
-    # Cleaned on the way out too: /tmp on this box runs out of *inodes* before
-    # it runs out of bytes, and a step that leaks one file per red run is the
-    # kind of thing that is only noticed as something else failing.
-    rm -f "$reasons"
+    node tooling/gate/interop-project.ts finish "$interop_target" "$lanes" failed || return 1
     printf '  %s interop project(s) FAILED\n' "$failed"
     return 1
   fi
+  node tooling/gate/interop-project.ts finish "$interop_target" "$lanes" ok || return 1
   # **The reason is counted, not asserted.** This line said "skipped for a
   # missing toolchain" while the skips above it said what they meant: on
   # 2026-09-26 two macOS examples skipped for a missing *desktop session* and
@@ -2438,7 +2443,6 @@ interop() {
   else
     printf '  %s built and ran, %s skipped\n' "$ran" "$skipped"
   fi
-  rm -f "$reasons"
   # A floor, so a project that stops being built is noticed rather than
   # quietly dropping out of the loop.
   #

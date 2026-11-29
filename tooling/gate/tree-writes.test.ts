@@ -390,7 +390,6 @@ test('every known writer names an issue, real steps and narrow patterns',()=>{
   const listed=spawnTest('sh',[new URL('./all.sh',import.meta.url).pathname,'--list'],{encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   const steps=new Set(listed.stdout.split(/\s+/).filter(Boolean));
-  assert.ok(KNOWN_WRITERS.length>0);
   for(const writer of KNOWN_WRITERS){
     const name=JSON.stringify(writer);
     assert.ok(Number.isSafeInteger(writer.issue)&&writer.issue>0,`${name} names no issue`);
@@ -412,7 +411,7 @@ function gateRun(t:import('node:test').TestContext,name:string,body:string,{know
   copyModuleClosure(['tooling/gate/run.mjs'],root);
   // The fixture's own known writers, in place of the tree's.
   const audit=join(gate,'tree-writes.ts'),source=readFileSync(audit,'utf8');
-  const list=/^export const KNOWN_WRITERS: readonly KnownWriter\[\] = \[$[\s\S]*?^\];$/m;
+  const list=/^export const KNOWN_WRITERS: readonly KnownWriter\[\] = \[(?:\]|$[\s\S]*?^\]);$/m;
   assert.match(source,list);
   writeFileSync(audit,source.replace(list,`export const KNOWN_WRITERS: readonly KnownWriter[] = ${JSON.stringify(known)};`));
   const preparation=new URL('./canonical-environment.ts',import.meta.url);

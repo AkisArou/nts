@@ -60,17 +60,7 @@ export type KnownWrite = TreeChange & { candidates: string[]; issue: number; tra
  */
 export type KnownWriter = { issue: number; steps: readonly string[]; paths: readonly string[] };
 
-export const KNOWN_WRITERS: readonly KnownWriter[] = [
-  // Each interop project is built in place: its cache, published packages and build output.
-  { issue: 1184, steps: ["interop"], paths: [
-    "tests/interop/**/.nts/**",
-    "tests/interop/**/node_modules/@nts/**",
-    "tests/interop/android-shape/target/**",
-    "tests/interop/java-from-ts/target/**",
-    "tests/interop/ts-from-java/target/**",
-    "tests/interop/macos-spm/.build/**",
-  ] },
-];
+export const KNOWN_WRITERS: readonly KnownWriter[] = [];
 
 /** A `KnownWriter` path pattern as an anchored expression over tree-relative paths. */
 export function knownPathPattern(pattern: string): RegExp {

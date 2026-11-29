@@ -3,11 +3,14 @@ import { spawnTest } from "../gate/test-wait.ts";
 // Black-box contracts for the Mac/simulator boundary; no VM or SDK required.
 // NTS_TEST_IOS_RUNNER selects the saved old helper for the negative control.
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { newTestScratch } from "../gate/test-scratch.ts";
+import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
+import { fixtureInput } from "../gate/reader-inputs/main.ts";
+import { scratchRepo } from "../landing/scratch-repo.ts";
 
 const runner = fileURLToPath(new URL("./run-ios.sh", import.meta.url));
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -174,39 +177,42 @@ for (const mode of ["ok", "install-fails", "app-fails", "boot-fails"] as const) 
   });
 }
 
-test("successful interop retains only the named stage clocks", () => {
-  const dir = newTestScratch("ios-clock-log");
-  const gate = join(dir, "tooling", "gate");
+test("successful interop retains only the named stage clocks", t => {
+  const { dir, root, env } = scratchRepo(t, "ios-clock-log");
+  const gate = join(root, "tooling", "gate");
   const clocks = [
     "run-ios: readiness (Test Phone) exit 0 after 3s",
     "run-ios: install exit 0 after 1s",
     "run-ios: launch-and-app exit 0 after 2s",
   ];
-  try {
-    mkdirSync(gate, { recursive: true });
-    for (const source of [new URL("../gate/all.sh", import.meta.url), new URL("../gate/costs.mjs", import.meta.url), new URL("../gate/token.sh", import.meta.url)])
-      copyFileSync(source, join(gate, source.pathname.split("/").at(-1)!));
-    chmodSync(join(gate, "token.sh"), 0o755);
-    for (const name of ["ios-clock", "native-control"]) {
-      const project = join(dir, "tests", "interop", name);
-      mkdirSync(project, { recursive: true });
-      const output = name === "ios-clock" ? [
-        ...clocks, "run-ios: install begin", "application stdout",
-        "run-ios: install exit zero after 1s", "run-ios: install exit 0 after 1s trailing",
-        "run-ios: unrelated exit 0 after 1s",
-      ] : ["native control"];
-      writeFileSync(join(project, "build.sh"), `#!/bin/sh\nprintf '%s\\n' ${output.map(quote).join(" ")}\n`);
-    }
-    const p = spawnTest("sh", [join(gate, "all.sh"), "--call", "interop"], {
-      encoding: "utf8",
-      env: { ...testEnvironment(), TMPDIR: join(dir, "tmp"), NTS_INTEROP_PROJECTS: "ios-clock native-control",
-        NTS_INTEROP_LOCAL_LANES: "1", NTS_INTEROP_LOCK: join(dir, "interop.lock"),
-        NTS_GATE_TOKENS: "", NTS_GATE_TOKEN_HELD: "1", NTS_GATE_COSTS_DIR: join(dir, "costs") },
-    });
-    assert.equal(p.status, 0, p.stdout + p.stderr);
-    for (const clock of clocks) assert.ok(p.stdout.includes(`    ${clock}\n`), p.stdout);
-    assert.equal(p.stdout.match(/^    run-ios:/gm)?.length, 3, p.stdout);
-    assert.doesNotMatch(p.stdout, /begin|application stdout|exit zero|trailing|unrelated/);
-    assert.match(p.stdout, /2 built and ran, 0 skipped/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  for (const name of ["ios-clock", "native-control"]) {
+    const project = join(root, "tests", "interop", name);
+    mkdirSync(project, { recursive: true });
+    const output = name === "ios-clock" ? [
+      ...clocks, "run-ios: install begin", "application stdout",
+      "run-ios: install exit zero after 1s", "run-ios: install exit 0 after 1s trailing",
+      "run-ios: unrelated exit 0 after 1s",
+    ] : ["native control"];
+    writeFileSync(join(project, "build.sh"), `#!/bin/sh\nprintf '%s\\n' ${output.map(quote).join(" ")}\n`);
+  }
+  copyModuleClosure([
+    fixtureInput(new URL("../gate/all.sh", import.meta.url), { dataNamespaces: {} }),
+    fixtureInput(new URL("../gate/token.sh", import.meta.url), { dataNamespaces: {} }),
+    fixtureInput(new URL("../gate/costs.mjs", import.meta.url), { dataNamespaces: {} }),
+    fixtureInput(new URL("../gate/interop-project.ts", import.meta.url), {
+      dataNamespaces: { "tests/interop": "iOS stage-clock projects" },
+    }),
+  ], root);
+  chmodSync(join(gate, "token.sh"), 0o755);
+  const p = spawnTest("sh", [join(gate, "all.sh"), "--call", "interop"], {
+    encoding: "utf8",
+    env: { ...env, TMPDIR: join(dir, "tmp"), NTS_INTEROP_PROJECTS: "ios-clock native-control",
+      NTS_INTEROP_LOCAL_LANES: "1", NTS_INTEROP_LOCK: join(dir, "interop.lock"),
+      NTS_GATE_TOKENS: "", NTS_GATE_TOKEN_HELD: "1", NTS_GATE_COSTS_DIR: join(dir, "costs") },
+  });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+  for (const clock of clocks) assert.ok(p.stdout.includes(`    ${clock}\n`), p.stdout);
+  assert.equal(p.stdout.match(/^    run-ios:/gm)?.length, 3, p.stdout);
+  assert.doesNotMatch(p.stdout, /begin|application stdout|exit zero|trailing|unrelated/);
+  assert.match(p.stdout, /2 built and ran, 0 skipped/);
 });

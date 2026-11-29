@@ -1,5 +1,5 @@
 import {dataDirectory} from "../gate/reader-inputs/main.ts";
-import {gitArguments} from "../gate/git-arguments/main.ts";
+import {copyFixtureDirectory, fixtureWorkspace} from "./fixture-workspace.ts";
 // A refusal fixture as a project `nts` can compile without writing the tree
 // under check: the one definition of how `tests/refusals/<name>` is opened.
 //
@@ -20,9 +20,8 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // project lands in the copy. Shared by `blockers-check.mjs` and
 // `integrity.ts`, the two gate steps that compile every fixture.
 
-import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const REFUSALS = fileURLToPath(dataDirectory(new URL("../../tests/refusals/", import.meta.url)));
@@ -48,14 +47,11 @@ export const mirroredFixtures = (tree: string) => join(tree, "tests", "refusals"
  * until `refusalProject` copies it.
  */
 export function refusalTree(scratch: string, refusals = REFUSALS): string {
-  mkdirSync(scratch, { recursive: false });
   const root = join(refusals, "../..");
-  for (const name of MIRRORED_ROOT) symlinkSync(join(root, name), join(scratch, name));
-  const fixtures = mirroredFixtures(scratch);
-  mkdirSync(fixtures, { recursive: true });
-  for (const entry of readdirSync(refusals, { withFileTypes: true })) {
-    if (!entry.isDirectory()) symlinkSync(join(refusals, entry.name), join(fixtures, entry.name));
-  }
+  const shared = readdirSync(refusals, { withFileTypes: true })
+    .filter(entry => !entry.isDirectory()).map(entry => `tests/refusals/${entry.name}`);
+  fixtureWorkspace(root, scratch, [...MIRRORED_ROOT, ...shared]);
+  mkdirSync(mirroredFixtures(scratch), { recursive: true });
   return scratch;
 }
 
@@ -90,24 +86,6 @@ export function escapingPaths(name: string, config: unknown, carried: ReadonlySe
 }
 
 /**
- * The fixture's files the tree carries, relative to its directory: the ones
- * git tracks or would track (untracked but not ignored, so a fixture being
- * written is read as written), and never an ignored `node_modules` an older
- * in-place build left behind. `null` outside a checkout of its own.
- */
-export function fixtureFiles(name: string, refusals = REFUSALS): string[] | null {
-  const directory = join(refusals, name);
-  // A tree that is no checkout, inside another repository's ignored
-  // directory, would list nothing from that repository.
-  const top = spawnSync("git", gitArguments(["rev-parse", "--show-toplevel"]), { cwd: directory, encoding: "utf8" });
-  if (top.status !== 0 || realpathSync(top.stdout.trim()) !== realpathSync(join(refusals, "../.."))) return null;
-  const listed = spawnSync("git", gitArguments(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]), { cwd: directory, encoding: "utf8" });
-  if (listed.status !== 0) throw new Error(`git ls-files failed in ${directory}: ${listed.stderr}`);
-  // `--cached` still lists a file deleted from the working tree.
-  return [...new Set(listed.stdout.split("\0").filter(Boolean))].filter((file) => existsSync(join(directory, file))).sort();
-}
-
-/**
  * Fixture `name` copied into the mirror at `tree`, as the project directory
  * to compile (its `tsconfig.json` is inside). Only the fixture's own files
  * are copied, by `fixtureFiles`; outside a checkout, its whole directory.
@@ -115,8 +93,6 @@ export function fixtureFiles(name: string, refusals = REFUSALS): string[] | null
  */
 export function refusalProject(tree: string, name: string, refusals = REFUSALS): string {
   const source = join(refusals, name);
-  const project = join(mirroredFixtures(tree), name);
-  if (existsSync(project) || lstatSync(source).isSymbolicLink()) throw new Error(`refusal fixture ${name} cannot be mirrored at ${project}`);
   // The shared configs are the links; a copied sibling fixture is no part of this one.
   const shared = readdirSync(mirroredFixtures(tree), { withFileTypes: true }).filter((entry) => entry.isSymbolicLink());
   const carried = new Set([...MIRRORED_ROOT, ...shared.map((entry) => `tests/refusals/${entry.name}`)]);
@@ -125,15 +101,5 @@ export function refusalProject(tree: string, name: string, refusals = REFUSALS):
     throw new Error(`refusal fixture ${name} reaches ${escaping.join(", ")}, which its mirror does not carry; ` +
       "add the root entry to MIRRORED_ROOT in tooling/conformance/refusals-project.ts");
   }
-  const files = fixtureFiles(name, refusals);
-  if (files === null) {
-    cpSync(source, project, { recursive: true, verbatimSymlinks: true });
-    return project;
-  }
-  mkdirSync(project);
-  for (const file of files) {
-    mkdirSync(dirname(join(project, file)), { recursive: true });
-    copyFileSync(join(source, file), join(project, file));
-  }
-  return project;
+  return copyFixtureDirectory(join(refusals, "../.."), tree, join("tests/refusals", name), { allowUnversioned: true });
 }

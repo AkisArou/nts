@@ -924,22 +924,19 @@ test("keep.json declares every cargo target the services' layouts, pin.ts and pi
 
 test('scratch declarations name the owner roots and bound the legacy migration',()=>{
   const policy=readKeep()['nts-pool']!;
-  assert.deepEqual(policy.targetScratch,{'test-scratch':'compiler/test-support/scratch.rs',interop:'tooling/gate/all.sh'});
+  assert.deepEqual(policy.targetScratch,{'test-scratch':'compiler/test-support/scratch.rs',interop:'tests/interop/c-from-ts/build.sh'});
   assert.ok(policy.legacyTargetScratch?.includes('accumulator-tests'));
   assert.ok(!policy.legacyTargetScratch?.includes('unowned-scratch'));
   assert.ok(!policy.legacyTargetScratch?.includes('tmp'),'Cargo metadata is not legacy scratch');
 });
 
 
-test('the interop writer uses its declared target root, so changing the writer alone drifts',()=>{
-  const policy=readKeep()['nts-pool']!;
-  const root=fileURLToPath(new URL('../..',import.meta.url));
-  for(const [name,writer] of Object.entries(policy.targetScratch??{})){
-    if(writer!=='tooling/gate/all.sh')continue;
-    const source=readFileSync(join(root,writer),'utf8');
-    assert.ok(source.includes('out="$PWD/target/'+name+'/$project"'),'interop output must use the declared root '+name);
-    assert.ok(!source.includes('out="$PWD/target/interop-$project"'),'legacy writer must not return');
-  }
+test('the interop scratch declaration names the hand-run build default',()=>{
+  const writer=new URL('../../tests/interop/c-from-ts/build.sh',import.meta.url);
+  const outputs=Object.entries(readKeep()['nts-pool']!.targetScratch??{});
+  const entry=outputs.find(([,path])=>fileURLToPath(writer)===fileURLToPath(new URL('../../'+path,import.meta.url)));
+  assert.ok(entry,'the hand-run build must have a declared scratch root');
+  assert.ok(readFileSync(writer,'utf8').includes('out=${1:-"$root/target/'+entry[0]+'/c-from-ts"}'));
 });
 
 

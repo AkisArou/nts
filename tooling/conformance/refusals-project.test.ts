@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { gitArguments } from "../gate/git-arguments/main.ts";
-import { MIRRORED_ROOT, escapingPaths, fixtureFiles, mirroredFixtures, refusalProject, refusalTree } from "./refusals-project.ts";
+import { fixtureFiles } from "./fixture-workspace.ts";
+import { MIRRORED_ROOT, escapingPaths, mirroredFixtures, refusalProject, refusalTree } from "./refusals-project.ts";
 
 /** A repository shaped like the tree: a root config, `runtime/`, `tests/` and two fixtures. */
 function repository(t: { after: (fn: () => void) => void }, { checkout = true } = {}) {
@@ -79,7 +80,7 @@ test("a mirrored fixture resolves its relative paths through the tree and takes 
 test("only the fixture's own files are copied, never an ignored node_modules an older build left", t => {
   const { scratch, root, refusals } = repository(t);
   writeFileSync(join(root, "tests/refusals/gi/src/new.ts"), "export {};\n"); // being written, not yet added
-  assert.deepEqual(fixtureFiles("gi", refusals), ["src/main.ts", "src/new.ts", "tsconfig.json", "types/extra.d.ts"]);
+  assert.deepEqual(fixtureFiles(root, join(refusals, "gi")), ["src/main.ts", "src/new.ts", "tsconfig.json", "types/extra.d.ts"]);
   const gi = refusalProject(refusalTree(join(scratch, "tree"), refusals), "gi", refusals);
   assert.deepEqual(listing(gi).map(line => line.split(" ")[0]),
     ["src", "src/main.ts", "src/new.ts", "tsconfig.json", "types", "types/extra.d.ts"]);
@@ -87,10 +88,10 @@ test("only the fixture's own files are copied, never an ignored node_modules an 
 });
 
 test("outside a checkout of its own, a fixture is its whole directory", t => {
-  const { scratch, refusals } = repository(t, { checkout: false });
+  const { scratch, root, refusals } = repository(t, { checkout: false });
   // The scratch may sit in another repository's ignored directory: that
   // repository's listing is not this tree's.
-  assert.equal(fixtureFiles("plain", refusals), null);
+  assert.equal(fixtureFiles(root, join(refusals, "plain")), null);
   const plain = refusalProject(refusalTree(join(scratch, "tree"), refusals), "plain", refusals);
   assert.deepEqual(listing(plain).map(line => line.split(" ")[0]), ["src", "src/main.ts", "tsconfig.json"]);
 });
