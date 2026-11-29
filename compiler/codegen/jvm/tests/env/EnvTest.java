@@ -57,8 +57,8 @@ public final class EnvTest {
         double first = NtsEnv.now(real);
         check(first >= 0.0 && first < 1000.0, "a fresh monotonic clock reads " + first);
         final boolean[] fired = { false };
-        NtsEnv.postDelayed(real, new NtsCallback() { public void call() { fired[0] = true; } }, 20, false);
         long start = System.nanoTime();
+        NtsEnv.postDelayed(real, new NtsCallback() { public void call() { fired[0] = true; } }, 20, false);
         NtsEnv.drain(real);
         long waited = (System.nanoTime() - start) / 1_000_000;
         check(fired[0], "a monotonic timer never fired");
