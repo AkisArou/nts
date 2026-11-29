@@ -3,7 +3,7 @@ import child from 'node:child_process';
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import os from 'node:os';
-import type {TestContext} from 'node:test';
+import type {SuiteContext,TestContext} from 'node:test';
 import type {HostObservations} from './host-observations.ts';
 
 /** Unlisted machine observations have no fallback. */
@@ -14,11 +14,13 @@ export function suppliedHost(readings:Partial<HostObservations>):HostObservation
 }
 
 /** Fail a decision test if an observation or effect escapes its supplied adapters. */
-export function rejectLiveTestEffects(t:TestContext,effects:{
+export function rejectLiveTestEffects(t:SuiteContext|TestContext,effects:{
+  homeDirectory?:string;
   filesystem?:Readonly<Record<string,(...args:never[])=>unknown>>;
   spawn?:typeof child.spawn;
   spawnSync?:(...args:never[])=>unknown;
 }={}):void{
+  assert.ok('mock' in t,'live-effect guards belong to one test');
   const calls:string[]=[];
   const deny=(operation:string)=>()=>{
     calls.push(operation);
@@ -34,8 +36,10 @@ export function rejectLiveTestEffects(t:TestContext,effects:{
     t.mock.method(fs,key,effects.filesystem?.[key]??deny('fs.'+key));
   for(const key of ['access','lstat','mkdir','open','readdir','readFile','readlink','realpath','rename','rm','stat','statfs','writeFile'] as const)
     t.mock.method(fs.promises,key,deny('fs.promises.'+key));
-  for(const key of ['availableParallelism','cpus','freemem','homedir','loadavg','totalmem','uptime','userInfo'] as const)
+  for(const key of ['availableParallelism','cpus','freemem','loadavg','totalmem','uptime','userInfo'] as const)
     t.mock.method(os,key,deny('os.'+key));
+  const home=effects.homeDirectory;
+  t.mock.method(os,'homedir',home===undefined?deny('os.homedir'):()=>home);
   t.mock.method(process,'kill',deny('process.kill'));
   syncBuiltinESMExports();
   t.after(()=>{

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {basename,dirname,relative,resolve} from 'node:path';
+import {basename,dirname,join,relative,resolve} from 'node:path';
 import type {TestContext} from 'node:test';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 
@@ -137,7 +137,7 @@ export function observeFilesystem(t:TestContext){
       }
     },
   };
-  rejectLiveTestEffects(t,{filesystem,spawnSync:(file:string,argv:string[],options:Parameters<ObservedCommand>[2])=>{
+  rejectLiveTestEffects(t,{homeDirectory:join(ROOT,'home'),filesystem,spawnSync:(file:string,argv:string[],options:Parameters<ObservedCommand>[2])=>{
     const command=commands.get(file);
     if(command)return command(file,argv,options);
     assert.equal(file,'flock','a command left its supplied adapter');
