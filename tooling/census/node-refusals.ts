@@ -2,6 +2,7 @@
 //
 //   node tooling/census/node-refusals.ts [--sites N] [--module M]
 //   node tooling/census/node-refusals.ts --from <dir> [--sites N]
+//   node tooling/census/node-refusals.ts --from <dir> --record --ceiling N --commit SHA [--source-root <dir>]
 //
 // `--from <dir>` counts a *previous* emission's diagnostics instead of running
 // one: `<dir>/<module>.sites`, one `path:line:col: NTS1001 message` per line.
@@ -85,131 +86,136 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { runAsCommand } from "../differential/command-entry/main.ts";
+import { durableBytes } from "../gate/durable-record.ts";
+import {
+  formatProfileBaseline, profilePair, profilePairKey, readProfileBaseline, refusalCeilingReport, type ProfilePair,
+} from "./profile-refusal-pairs.ts";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, "../..");
-const NTS = process.env.NTS_BIN ?? join(ROOT, "target/release/nts");
-
-const args = process.argv.slice(2);
-const limit = Number(args[args.indexOf("--sites") + 1]) || 20;
-const only = args.includes("--module") ? args[args.indexOf("--module") + 1] : null;
-const from = args.includes("--from") ? args[args.indexOf("--from") + 1] : null;
-
-/** The modules to account for, and where each one's diagnostics come from. */
-const modules = from
-  ? readdirSync(from)
-      .filter((f) => f.endsWith(".sites"))
-      .map((f) => f.slice(0, -".sites".length))
-      .filter((m) => !only || m === only)
-      .sort()
-  : readdirSync(join(ROOT, "runtime/node"))
-      .filter((m) => existsSync(join(ROOT, "runtime/node", m, "tsconfig.json")))
-      .filter((m) => !only || m === only);
-
-if (modules.length === 0) {
-  // A discovery loop that finds nothing must say so rather than report zero --
-  // the same failure `profile()` guards against in the gate, and the reason this
-  // is checked for `--from` too: an empty directory is not a clean corpus, it is
-  // a producer that wrote nothing, and under a ceiling it would read as zero
-  // refusals and pass.
-  console.error(
-    from
-      ? `no <module>.sites files under ${from}; this measured nothing`
-      : "no runtime/node modules found; this measured nothing",
-  );
-  process.exit(1);
-}
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const BASELINE = new URL("../../results/profile/node-refusal-pairs.tsv", import.meta.url);
 
 /** Strip the parts that make two reports of one cause look like two causes. */
-function generalise(message) {
+function generalise(message: string): string {
   return message
     .replace(/ is not supported by this lowering yet$/, "")
     .replace(/`[^`]*`/g, "`X`")
     .replace(/\([^)]*\)/g, "(...)");
 }
 
-const occurrences = new Map();
-const sites = new Map();
-const perModule = new Map();
-
-const perModuleSites = new Map();
-
-for (const m of modules) {
-  let lines;
-  if (from) {
-    lines = readFileSync(join(from, `${m}.sites`), "utf8").split("\n").filter((l) => l.includes("NTS1001"));
-  } else {
-    const run = spawnSync(
-      NTS,
-      ["emit-c", join(ROOT, "runtime/node", m, "tsconfig.json"), "--out", join(ROOT, "target/census-refusals", m)],
-      { encoding: "utf8", env: { ...process.env } },
-    );
-    lines = `${run.stderr ?? ""}`.split("\n").filter((l) => l.includes("NTS1001"));
-  }
-  perModule.set(m, lines.length);
-  perModuleSites.set(m, new Set());
-  for (const line of lines) {
-    const at = /^(.*?):(\d+):(\d+): NTS1001 (.*)$/.exec(line);
-    if (!at) continue;
-    const [, file, row, col, message] = at;
-    const cause = generalise(message);
-    occurrences.set(cause, (occurrences.get(cause) ?? 0) + 1);
-    if (!sites.has(cause)) sites.set(cause, new Set());
-    sites.get(cause).add(`${file}:${row}:${col}`);
-    perModuleSites.get(m).add(`${file}:${row}:${col}\u0000${cause}`);
-  }
+function runtimeModules(root: string): string[] {
+  return readdirSync(join(root, "runtime/node"))
+    .filter(name => existsSync(join(root, "runtime/node", name, "tsconfig.json")))
+    .sort();
 }
 
-const totalOccurrences = [...occurrences.values()].reduce((a, b) => a + b, 0);
-const totalSites = [...sites.values()].reduce((a, s) => a + s.size, 0);
-const distinctSites = new Set([...sites.values()].flatMap((s) => [...s])).size;
+function comparePairs(a: ProfilePair, b: ProfilePair): number {
+  const left = profilePairKey(a), right = profilePairKey(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 
-// `totalSites` sums sites per cause, so it is (site, cause) pairs and is named
-// that. `distinctSites` is the count of places, which is what the gate prints.
-console.log(
-  `${modules.length} module(s): ${totalOccurrences} refusal occurrence(s) at ` +
-    `${distinctSites} site(s), ${totalSites} (site, cause) pair(s) -- ` +
+function completedEmission(from: string, modules: readonly string[], expected: readonly string[]): boolean {
+  return modules.length === expected.length && modules.every((name, index) => {
+    const status = join(from, `${name}.status`);
+    return name === expected[index] && existsSync(status) && readFileSync(status, "utf8").trim() === "0";
+  });
+}
+
+runAsCommand(import.meta.url, () => {
+  const { values } = parseArgs({ options: {
+    from: { type: "string" }, sites: { type: "string" }, module: { type: "string" },
+    gate: { type: "boolean" }, record: { type: "boolean" }, ceiling: { type: "string" },
+    commit: { type: "string" }, "source-root": { type: "string" },
+  } });
+  const { from, module: only, gate, record, ceiling, commit } = values;
+  const root = resolve(values["source-root"] ?? ROOT), limit = Number(values.sites) || 20;
+  if ((gate || record) && (!from || only || (gate && record)))
+    throw Error("profile gate and recording require --from for the complete module census");
+  if (!record && (ceiling !== undefined || commit !== undefined || values["source-root"] !== undefined))
+    throw Error("--ceiling, --commit and --source-root belong to --record");
+  const modules = (from
+    ? readdirSync(from).filter(name => name.endsWith(".sites")).map(name => name.slice(0, -".sites".length)).sort()
+    : runtimeModules(root)).filter(name => !only || name === only);
+  if (modules.length === 0)
+    throw Error(from ? `no <module>.sites files under ${from}; this measured nothing` : "no runtime/node modules found; this measured nothing");
+
+  const occurrences = new Map<string, number>();
+  const sites = new Map<string, Set<string>>();
+  const perModule = new Map<string, { occurrences: number; pairs: number }>();
+  for (const name of modules) {
+    const output = from ? readFileSync(join(from, `${name}.sites`), "utf8") : spawnSync(
+      process.env.NTS_BIN ?? join(root, "target/release/nts"),
+      ["emit-c", join(root, "runtime/node", name, "tsconfig.json"), "--out", join(root, "target/census-refusals", name)],
+      { encoding: "utf8" },
+    ).stderr ?? "";
+    const lines = output.split("\n").filter(line => line.includes("NTS1001"));
+    const pairs = new Set<string>();
+    for (const line of lines) {
+      const at = /^(.*?):(\d+):(\d+): NTS1001 (.*)$/.exec(line);
+      if (!at) continue;
+      const [, file, row, col, message] = at;
+      const path = gate || record ? relative(root, resolve(root, file!)) : file;
+      const cause = generalise(message!);
+      const pair: ProfilePair = [`${path}:${row}:${col}`, cause];
+      if ((gate || record) && !profilePair(pair))
+        throw Error(`refusal site is not a canonical coordinate under the profile source root: ${line}`);
+      occurrences.set(cause, (occurrences.get(cause) ?? 0) + 1);
+      const locations = sites.get(cause) ?? new Set<string>();
+      locations.add(pair[0]);
+      sites.set(cause, locations);
+      pairs.add(profilePairKey(pair));
+    }
+    perModule.set(name, { occurrences: lines.length, pairs: pairs.size });
+  }
+
+  const totalOccurrences = [...occurrences.values()].reduce((a, b) => a + b, 0);
+  const totalPairs = [...sites.values()].reduce((a, set) => a + set.size, 0);
+  const distinctSites = new Set([...sites.values()].flatMap(set => [...set])).size;
+  const baseline = gate ? readProfileBaseline(readFileSync(BASELINE, "utf8")) : undefined;
+  const overCeiling = baseline !== undefined && totalPairs > baseline.ceiling;
+  if (record || overCeiling) {
+    const complete = completedEmission(from!, modules, runtimeModules(root));
+    if (record && !complete) throw Error("profile baseline recording needs a completed emission for every runtime/node module");
+    if (complete) {
+      const pairs = [...sites.entries()].flatMap(([cause, set]) => [...set].map((site): ProfilePair => [site, cause])).sort(comparePairs);
+      if (record) {
+        const limit = /^(0|[1-9]\d*)$/.test(ceiling ?? "") ? Number(ceiling) : NaN;
+        durableBytes(fileURLToPath(BASELINE), formatProfileBaseline({ commit: commit ?? "", ceiling: limit, pairs }));
+      } else if (baseline) {
+        process.stdout.write(refusalCeilingReport(baseline, pairs) + "\n");
+      }
+    }
+  }
+
+  console.log(
+    `${modules.length} module(s): ${totalOccurrences} refusal occurrence(s) at ` +
+    `${distinctSites} site(s), ${totalPairs} (site, cause) pair(s) -- ` +
     `${(totalOccurrences / Math.max(distinctSites, 1)).toFixed(1)}x`,
-);
-// **One line the gate parses, and a stable key for each number.** A step that
-// greps a prose sentence breaks the day the sentence is reworded, and a number
-// read under the wrong key is the mistake this whole file exists about.
-console.log(
-  `gate: modules=${modules.length} occurrences=${totalOccurrences} ` +
-    `places=${distinctSites} pairs=${totalSites}`,
-);
-// Per module, so a ceiling that trips can name where -- the remedy `profile`'s
-// comment prescribes five separate times ("per module, so a module that joined
-// the glob shows itself") without the step ever being able to do it.
-console.log();
-console.log("  pairs  occurs  module");
-for (const m of modules) {
-  console.log(
-    `  ${String(perModuleSites.get(m).size).padStart(5)}  ${String(perModule.get(m)).padStart(6)}  ${m}`,
   );
-}
-console.log();
-console.log("  sites  occurs  cause");
-const ranked = [...sites].sort((a, b) => b[1].size - a[1].size).slice(0, limit);
-for (const [cause, set] of ranked) {
-  console.log(
-    `  ${String(set.size).padStart(5)}  ${String(occurrences.get(cause)).padStart(6)}  ${cause.slice(0, 96)}`,
+  // The shell reads these keys independently of the human-readable tally.
+  process.stdout.write(
+    `gate: modules=${modules.length} occurrences=${totalOccurrences} places=${distinctSites} pairs=${totalPairs}` +
+    (baseline ? ` ceiling=${baseline.ceiling}` : "") + "\n",
   );
-}
+  console.log("\n  pairs  occurs  module");
+  for (const [name, tally] of perModule)
+    console.log(`  ${String(tally.pairs).padStart(5)}  ${String(tally.occurrences).padStart(6)}  ${name}`);
 
-// **The rows where the two disagree most** are the ones a by-occurrence
-// ranking would have put first, and they are the cheapest to misread.
-const skewed = [...sites]
-  .map(([cause, set]) => [cause, occurrences.get(cause) / set.size, set.size, occurrences.get(cause)])
-  .filter(([, ratio, size]) => ratio > 20 && size > 0)
-  .sort((a, b) => b[1] - a[1])
-  .slice(0, 5);
-if (skewed.length > 0) {
-  console.log();
-  console.log("  most repeated per site (a by-occurrence ranking would lead with these):");
-  for (const [cause, ratio, size, occurs] of skewed) {
-    console.log(`    ${occurs} occurrence(s) over ${size} site(s), ${ratio.toFixed(0)}x  ${cause.slice(0, 74)}`);
+  console.log("\n  sites  occurs  cause");
+  const ranked = [...sites].sort((a, b) => b[1].size - a[1].size);
+  for (const [cause, set] of ranked.slice(0, limit))
+    console.log(`  ${String(set.size).padStart(5)}  ${String(occurrences.get(cause)).padStart(6)}  ${cause.slice(0, 96)}`);
+
+  const skewed = ranked.map(([cause, set]) => {
+    const count = occurrences.get(cause)!;
+    return { cause, count, ratio: count / set.size, size: set.size };
+  }).filter(row => row.ratio > 20).sort((a, b) => b.ratio - a.ratio).slice(0, 5);
+  if (skewed.length > 0) {
+    console.log("\n  most repeated per site (a by-occurrence ranking would lead with these):");
+    for (const { cause, count, ratio, size } of skewed)
+      console.log(`    ${count} occurrence(s) over ${size} site(s), ${ratio.toFixed(0)}x  ${cause.slice(0, 74)}`);
   }
-}
+});

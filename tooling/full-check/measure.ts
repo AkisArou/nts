@@ -21,6 +21,7 @@ import {launcherEnvironment} from '../landing/run.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {fullOwned} from '../census/full-plan.ts';
+import {refusalCeilingIdentity} from "../census/profile-refusal-pairs.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { LANDING_HOME } from "../landing/queue.ts";
 import { treeOf } from "../landing/git.ts";
@@ -76,7 +77,7 @@ export type Measurement = {
   reasons: Record<string, string>;
   verdict: "green" | "red" | "held";
   reused?: string[];
-  /** Complete canonical census regression details, absent when unavailable. */
+  /** Complete canonical failure details, absent when unavailable. */
   failures?: Record<string, string[]>;
 };
 
@@ -165,10 +166,47 @@ export function toolingFailureIdentity(text: string): string[] | undefined {
   return failed.length ? [...new Set(failed)].sort() : undefined;
 }
 
+function profileFailureIdentity(text: string): string[] | undefined {
+  const lines = stripVTControlCharacters(text).split(/\r?\n/);
+  const refusal = lines.map(line =>
+    /^  \^ (\d+) \(site, cause\) pair\(s\), above the ceiling of (\d+), with \d+ definition\(s\)$/.exec(line)).find(Boolean);
+  if (refusal) return refusalCeilingIdentity(lines, { total: Number(refusal[1]), ceiling: Number(refusal[2]) });
+  if (lines.includes("  no runtime/node modules found -- this step checked nothing"))
+    return [JSON.stringify(["no-runtime-modules"])];
+  const panic = lines.map(line => /^  the emitter panicked on: ([\w-]+(?: [\w-]+)*)$/.exec(line)).find(Boolean);
+  if (panic) return [...new Set(panic[1]!.split(" "))].sort().map(name => JSON.stringify(["emitter-panic", name]));
+
+  const floor = lines.map(line => /^  \^ (\d+) definitions, below the floor of (\d+) -- code stopped being emitted$/.exec(line)).find(Boolean);
+  if (floor) {
+    const expected = lines.map(line => /^  (\d+) modules emitted, /.exec(line)).find(Boolean);
+    const tallies = lines.flatMap(line => {
+      const row = /^profile definitions: ([\w-]+) (\d+)$/.exec(line);
+      return row ? [[row[1]!, Number(row[2])] as const] : [];
+    });
+    const [total, limit] = [Number(floor[1]), Number(floor[2])];
+    if (!expected || tallies.length !== Number(expected[1]) ||
+        new Set(tallies.map(([name]) => name)).size !== tallies.length ||
+        total >= limit || total !== tallies.reduce((sum, [, count]) => sum + count, 0)) return;
+    return [JSON.stringify(["definition-floor", limit, tallies.sort()])];
+  }
+
+  const expected = lines.map(line => /^  expected invalid HIR in: ([\w -]*)$/.exec(line)).find(Boolean);
+  const actual = lines.map(line => /^  actually invalid in:     ([\w :\-]*)$/.exec(line)).find(Boolean);
+  if (!expected || !actual) return;
+  const known = new Set(expected[1]!.split(" ").filter(Boolean));
+  const seen = new Set(actual[1]!.split(" ").filter(Boolean));
+  const rows = [
+    ...[...seen].filter(name => !known.has(name)).map(name => JSON.stringify(["unexpected-hir", name])),
+    ...[...known].filter(name => !seen.has(name)).map(name => JSON.stringify(["missing-known-invalid-hir", name])),
+  ];
+  return rows.length ? rows.sort() : undefined;
+}
+
 export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};
   for (const step of steps) {
-    const identity = step === "tooling" ? readToolingIdentity(run, read) : censusFailureIdentity(logOf(run, step, read));
+    const identity = step === "tooling" ? readToolingIdentity(run, read)
+      : (step === "profile" ? profileFailureIdentity : censusFailureIdentity)(logOf(run, step, read));
     if (identity) failures[step] = identity;
   }
   return failures;

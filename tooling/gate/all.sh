@@ -461,17 +461,22 @@ profile() {
   # counting implementation, and the ranked form and the ceiling read the same
   # bytes. `gate:` is a machine-readable line with a key per number, so a
   # reworded sentence cannot silently change which number this reads.
-  counted=$(node "$root/tooling/census/node-refusals.ts" --from "$work" 2>&1 \
-              | awk '/^gate: /')
+  census="$work/census.log"
+  if ! node "$root/tooling/census/node-refusals.ts" --from "$work" --gate >"$census" 2>&1; then
+    cat "$census"
+    return 1
+  fi
+  counted=$(awk '/^gate: /' "$census")
   refusals=$(printf '%s' "$counted" | sed -n 's/.*occurrences=\([0-9]*\).*/\1/p')
   places=$(printf '%s' "$counted" | sed -n 's/.*places=\([0-9]*\).*/\1/p')
   pairs=$(printf '%s' "$counted" | sed -n 's/.*pairs=\([0-9]*\).*/\1/p')
+  ceiling=$(printf '%s' "$counted" | sed -n 's/.*ceiling=\([0-9]*\).*/\1/p')
   # **Not measured is a failure, and an empty count is not zero.** The census
   # exits non-zero and prints no `gate:` line when it found no `.sites` files at
   # all -- a producer that wrote nothing -- and under a ceiling that would read
   # as a corpus with no refusals in it and pass. The same rule `definitions.ts`
   # states for a module that emits nothing.
-  if [ -z "$pairs" ] || [ -z "$refusals" ] || [ -z "$places" ]; then
+  if [ -z "$pairs" ] || [ -z "$refusals" ] || [ -z "$places" ] || [ -z "$ceiling" ]; then
     echo "  no gate: line from node-refusals.ts --from -- this counted nothing, which is not zero"
     return 1
   fi
@@ -779,10 +784,8 @@ profile() {
   # - class-union length (2): a-length-field-in-a-disjunctive-class-guard.
   # - arguments (1): strict-arguments-length; indirect throws (5):
   #   a-callback-held-in-a-field-with-the-raising-gate-off (L15).
-  # Accepted baseline for the recorded generic backing-type and ZIP gaps.
-  # Keep the existing 40-pair headroom: 1889 + 40, no extra slack. The
-  # restoration tasks in docs/plan.md ratchet this back with the recovered reach.
-  ceiling=1929
+  # The ceiling and accepted pair set live in the profile record, written
+  # together by node-refusals.ts --record.
   # **A band, not a floor, and the difference is deliberate.**
   #
   # 17882 definitions at `9a9fa3a8`. A floor at that number would go red the
@@ -798,7 +801,13 @@ profile() {
   # — `addons` catches a module that stops building, and these two numbers are
   # for reading together.
   floor=17500
+  if [ -n "$crashed" ]; then
+    printf '  the emitter panicked on: %s\n' "$(printf '%s\n' "$crashed" | paste -sd ' ' -)"
+    return 1
+  fi
   if [ "$defined" -lt "$floor" ]; then
+    awk 'FNR == 1 {name=FILENAME; sub(/^.*\//, "", name); sub(/\.defined$/, "", name);
+                   printf "profile definitions: %s %s\n", name, $0}' "$work"/*.defined
     printf '  ^ %s definitions, below the floor of %s -- code stopped being emitted
 '       "$defined" "$floor"
     return 1
@@ -817,8 +826,9 @@ profile() {
     # got bigger, and now gets it.
     printf '  ^ %s (site, cause) pair(s), above the ceiling of %s, with %s definition(s)\n' \
       "$pairs" "$ceiling" "$defined"
+    awk '/^profile refusal ceiling: /' "$census"
     printf '  ^ which module: node tooling/census/node-refusals.ts --from %s\n' "$work"
-    printf '  ^ definitions up as well means the corpus grew -- raise the ceiling\n'
+    printf '  ^ for accepted corpus growth, re-record the pair set and ceiling together with node-refusals.ts --record\n'
     printf '  ^ definitions flat or down means reach went backwards -- do not\n'
     return 1
   fi
@@ -829,12 +839,7 @@ profile() {
   # threshold has to be the movement that actually earns a lower bound, which is
   # larger than the headroom, not equal to it.
   [ "$pairs" -lt $((ceiling - 100)) ] && \
-    printf '  ^ lower the ceiling in tooling/gate/all.sh toward %s\n' "$pairs"
-  if [ -n "$crashed" ]; then
-    echo "  the emitter panicked on:"
-    echo "$crashed" | sed 's/^/    /'
-    return 1
-  fi
+    printf '  ^ re-record the pair set and lower the ceiling toward %s\n' "$pairs"
 
   # And the SSA form the profile produces, which nothing here asked about.
   #

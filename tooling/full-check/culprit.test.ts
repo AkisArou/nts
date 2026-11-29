@@ -4,9 +4,17 @@
 // commit wherever it is, a known culprit is taken out of the commits before
 // its revert, and a red that does not repeat reverts nothing.
 import {censusReport, recordedCensus} from "./census-log-fixture.ts";
-import {censusFailureIdentity} from "./measure.ts";
+import {censusFailureIdentity, readFailureIdentities} from "./measure.ts";
+import {readProfileBaseline} from "../census/profile-refusal-pairs.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
+import {join} from "node:path";
+import { test, type TestContext } from "node:test";
+import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
+import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
+import {fixtureEnvironment} from "../gate/test-environment.ts";
+import {testScratch} from "../gate/test-scratch.ts";
+import {spawnTest} from "../gate/test-wait.ts";
 import { aim, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 
@@ -447,6 +455,143 @@ test("initial range extension uses identities carried by the real C census filte
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[2]);
   assert.equal(extensions, 1, "the C record's preserved original identity authorizes the extension");
   assert.deepEqual("range" in result && result.range, {tip: m.candidates[15], candidates: 16});
+});
+
+const profileBaseline = fileInput(new URL("../../results/profile/node-refusal-pairs.tsv", import.meta.url));
+
+test("the profile record names its source and fits within its ceiling", () => {
+  const baseline = readProfileBaseline(readFileSync(profileBaseline, "utf8"));
+  assert.match(baseline.commit, /^[0-9a-f]{40}$/);
+  assert.ok(baseline.ceiling >= baseline.pairs.length);
+});
+
+test("the other profile guards identify their observed failures", () => {
+  const identity = (text: string) => readFailureIdentities("fixture", ["profile"], () => text).profile;
+  assert.deepEqual(identity("  no runtime/node modules found -- this step checked nothing\n"), ['["no-runtime-modules"]']);
+  assert.deepEqual(identity("  the emitter panicked on: z a\n"), ['["emitter-panic","a"]', '["emitter-panic","z"]']);
+  const floor = "  2 modules emitted, 0 refusal(s)\nprofile definitions: b 3\nprofile definitions: a 2\n" +
+    "  ^ 5 definitions, below the floor of 17500 -- code stopped being emitted\n";
+  assert.deepEqual(identity(floor), ['["definition-floor",17500,[["a",2],["b",3]]]']);
+  assert.equal(identity(floor.replace("profile definitions: a 2\n", "")), undefined);
+  assert.deepEqual(identity("  expected invalid HIR in: a \n  actually invalid in:     CRASHED:b \n"),
+    ['["missing-known-invalid-hir","a"]', '["unexpected-hir","CRASHED:b"]']);
+});
+
+function profileFixture(t: TestContext) {
+  const tree = testScratch(t, "profile-identity");
+  copyModuleClosure([
+    fixtureInput(new URL("../gate/all.sh", import.meta.url), {dataNamespaces: {}}),
+    fixtureInput(new URL("../gate/token.sh", import.meta.url), {dataNamespaces: {}}),
+    fixtureInput(new URL("../census/node-refusals.ts", import.meta.url), {dataNamespaces: {}}),
+  ], tree);
+  const module = join(tree, "runtime/node/fixture");
+  const baseline = join(tree, "results/profile/node-refusal-pairs.tsv");
+  const observations = join(tree, "observations");
+  mkdirSync(module, {recursive: true});
+  mkdirSync(observations);
+  writeFileSync(join(module, "tsconfig.json"), "{}\n");
+  const diagnostics = join(observations, "fixture.sites");
+  const emitter = join(tree, "emitter");
+  writeFileSync(emitter, `#!/bin/sh
+if [ "$1" = hir ]; then exit 0; fi
+[ "$1" = emit-c ] && [ "$3" = --out ] || exit 2
+mkdir -p "$4"
+awk 'BEGIN { for (i = 0; i < 17500; i++) print "void generated() {" }' > "$4/program.c"
+cat "$PROFILE_DIAGNOSTICS" >&2
+exit "$PROFILE_EMITTER_STATUS"
+`, {mode: 0o755});
+  const environment = (status: number) => fixtureEnvironment(t, {
+    NTS_BIN: emitter, PROFILE_DIAGNOSTICS: diagnostics, PROFILE_EMITTER_STATUS: String(status),
+  });
+  const run = (diagnosticsText: string, status = 0) => {
+    writeFileSync(diagnostics, diagnosticsText + "\n");
+    return spawnTest("sh", [join(tree, "tooling/gate/all.sh"), "--call", "profile"], {
+      cwd: tree, env: environment(status), encoding: "utf8",
+    });
+  };
+  const record = (ceiling: number) => spawnTest(process.execPath, [
+    join(tree, "tooling/census/node-refusals.ts"), "--from", observations, "--record",
+    "--ceiling", String(ceiling), "--commit", "a".repeat(40),
+  ], {cwd: tree, env: environment(0), encoding: "utf8"});
+  const row = (site: number, cause = "accepted") => `${module}/src.ts:${site}:1: NTS1001 ${cause}`;
+  const accepted = [1, 2, 3, 4].map(site => row(site));
+  writeFileSync(diagnostics, accepted.join("\n") + "\n");
+  writeFileSync(join(observations, "fixture.status"), "0\n");
+  const written = record(4);
+  assert.equal(written.status, 0, written.stdout + written.stderr);
+  const saved = readFileSync(baseline, "utf8");
+  const refused = record(3);
+  assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+  assert.match(refused.stderr, /ceiling at least as large as its pair count/);
+  assert.equal(readFileSync(baseline, "utf8"), saved);
+  return {accepted, row, run};
+}
+
+test("a profile red keeps its introduced pairs as accepted pairs churn along a moving range", t => {
+  const f = profileFixture(t), step = "profile", steps = [step];
+  const existing = f.row(5, "standing refusal"), introduced = f.row(6, "new refusal");
+  const key = (site: number, cause: string) => JSON.stringify([`runtime/node/fixture/src.ts:${site}:1`, cause]);
+  const standing = key(5, "standing refusal"), target = key(6, "new refusal");
+  const red = (rows: string[]) => {
+    const p = f.run(rows.join("\n"));
+    assert.equal(p.status, 1, p.stdout + p.stderr);
+    assert.match(p.stdout, /above the ceiling of 4/);
+    return p.stdout;
+  };
+  const identity = (log: string) => readFailureIdentities("fixture", steps, () => log);
+  const initial = red([...f.accepted.slice(0, 3), existing, introduced]);
+  const historical = red([...f.accepted, existing, introduced]);
+  const newest = red([introduced, ...f.accepted.slice(1).reverse(), existing, introduced, "unrelated diagnostic"]);
+  const before = red([...f.accepted, existing]);
+  const changed = red([...f.accepted.slice(1), existing, f.row(6, "a different refusal")]);
+  const green = f.run(f.accepted.join("\n"));
+  assert.equal(green.status, 0, green.stdout + green.stderr);
+  assert.doesNotMatch(green.stdout, /^profile refusal ceiling: /m);
+  const partial = f.run([...f.accepted, existing].join("\n"), 1);
+  assert.equal(partial.status, 1, partial.stdout + partial.stderr);
+  assert.match(partial.stdout, /above the ceiling of 4/);
+  assert.deepEqual(identity(partial.stdout), {});
+  assert.match(historical, /6 \(site, cause\) pair\(s\), above/);
+  for (const log of [initial, historical, newest]) assert.deepEqual(identity(log), {profile: [standing, target]});
+  assert.deepEqual(identity(changed), {profile: [standing, key(6, "a different refusal")]});
+
+  const withoutDetail = (log: string) => log.replace(/^profile refusal ceiling: .*\n/m, "");
+  const [receipt] = initial.match(/^profile refusal ceiling: .*/m)!;
+  const reordered = initial.replace(receipt, receipt.replace(`[${standing},${target}]`, `[${target},${standing},${target}]`));
+  assert.notEqual(initial, reordered);
+  assert.deepEqual(identity(reordered), identity(initial));
+  assert.deepEqual(identity(reordered + receipt + "\n"), identity(initial));
+  assert.deepEqual(identity(initial.replace(/(^profile refusal ceiling: .*?)\}\n/m, "$1\n")), {});
+  assert.deepEqual(identity(initial.replace(/"matched":3/, '"matched":2')), {});
+  assert.deepEqual(identity(initial.replace("5 (site, cause) pair(s), above", "6 (site, cause) pair(s), above")), {});
+  for (const mode of ["complete", "missing", "changed"] as const) {
+    const m = model(10, {2: steps}), input = m.input(steps);
+    input.candidates = m.candidates.slice(0, 8);
+    input.failures = identity(mode === "missing" ? withoutDetail(initial) : initial);
+    if (mode === "complete") input.targets = aim(steps, input.failures, [{commit: "standing", steps, failures: {profile: [standing]}}]).targets;
+    let tip = m.candidates[7]!;
+    const result = search(input, (...args) => {
+      const p = m.measure(...args);
+      const index = m.candidates.indexOf(p.base);
+      if (index === 2 && args[3]) tip = m.candidates[9]!;
+      if (p.failed.length || (mode === "complete" && index >= 0)) {
+        const log = index < 2 ? before : index < 7 ? historical : index === 7 ? initial : mode === "changed" ? changed : newest;
+        return {...p, verdict: "red", failed: steps,
+          failures: identity(mode === "missing" ? withoutDetail(log) : log)};
+      }
+      return p;
+    }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
+      candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
+    })});
+    if (mode === "complete") {
+      assert.equal(result.kind === "culprit" && result.commit, m.candidates[2]);
+      assert.deepEqual(result.kind === "culprit" && result.failures, {profile: [target]});
+      assert.deepEqual("range" in result && result.range, {tip: m.candidates[9], candidates: 10});
+    } else {
+      assert.equal(result.kind, "held");
+      assert.match(result.reason, mode === "missing" ? /failure identity unavailable: no failure identity for profile/ : /newest main changed the failure identity for profile/);
+    }
+  }
 });
 
 test("a known initial identity change cannot be masked by another step's missing detail", () => {
