@@ -338,7 +338,8 @@ export async function sealOracleRun(planned) { return planned; }`));
   const script=join(gate,'fixture-step.mjs');
   writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
 const root=process.cwd(),tmp=process.env.TMPDIR,step=process.env.NTS_GATE_STEP,run=process.env.NTS_GATE_RUN_DIR;
-const until=async path=>{const end=Date.now()+30000;while(!fs.existsSync(path)){if(Date.now()>end)throw new Error('timed out waiting for '+path);await new Promise(r=>setTimeout(r,20));}};
+// Readiness files order the steps without deadlines; the run's unit bounds a wait that never ends.
+const until=path=>new Promise(resolve=>{const dir=path.slice(0,path.lastIndexOf('/')),done=()=>{if(fs.existsSync(path)){watcher.close();resolve();}},watcher=fs.watch(dir,done);done();});
 ${body}
 `));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh
