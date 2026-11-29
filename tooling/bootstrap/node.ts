@@ -4,6 +4,7 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {dirname,join,relative,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {fileInput} from '../gate/reader-inputs/main.ts';
@@ -74,14 +75,15 @@ export async function prepare(destination=join(ROOT,'third_party/node-source'),r
 
 export function resolveRecipe(source:string,output=join(ROOT,'build/node-deps/recipes.json'),check=false):void {
  verifySource(source,nodePin());
- mkdirSync(dirname(output),{recursive:true});
- const stage=mkdtempSync(join(dirname(output),'.node-recipe-'));
+ // The evaluation is staged outside the tree: a check reads the committed
+ // recipe beside concurrent readers of that tree and writes nothing there.
+ const stage=mkdtempSync(join(tmpdir(),'nts-node-recipe-'));
  try {
   const generated=join(stage,'recipes.json');
   execFileSync('python3',['-B',fileURLToPath(new URL('./node_recipe.py',import.meta.url)),resolve(source),generated],{stdio:['ignore','pipe','pipe']});
   const bytes=readFileSync(generated);
   if(check){if(!bytes.equals(readFileSync(output)))throw Error('committed Node recipe differs from fresh GYP evaluation; run bootstrap with --resolve-recipe');}
-  else writeFileSync(output,bytes);
+  else {mkdirSync(dirname(output),{recursive:true});writeFileSync(output,bytes);}
  }finally{rmSync(stage,{recursive:true,force:true});}
 }
 

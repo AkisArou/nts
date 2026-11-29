@@ -147,7 +147,7 @@ import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {prepareGateDoctests} from './doctest-preparation.ts';
-import {TreeWriteAudit,describeWrite,sanctionedOutputs,sharedWriteLines,soleWriteReason} from './tree-writes.ts';
+import {TreeWriteAudit,describeWrite,knownWriteLines,sanctionedOutputs,sharedWriteLines,soleWriteReason} from './tree-writes.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -2018,6 +2018,7 @@ async function writeSummary() {
     if (r.verdict === "FAIL") lines.push(`${color(31, "FAILED")}: ${name}`);
     else lines.push(`${color(31, r.verdict)}: ${name} -- ${r.reason}`);
   }
+  for (const line of treeAudit ? knownWriteLines(treeAudit) : []) lines.push(color(33, line));
   for (const line of treeAudit ? sharedWriteLines(treeAudit) : []) lines.push(color(31, line));
   lines.push(green ? `\n${color(32, "green")}` : `\n${color(31, "red")}`);
   process.stdout.write(lines.join("\n") + "\n");
@@ -2040,7 +2041,7 @@ async function writeSummary() {
     root: ROOT,
     // What the steps wrote inside the tree that no single step is proved to
     // have written, and how long each listing took (tree-writes.ts).
-    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs } : null,
+    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs } : null,
     identities,
     budget: { slots: SLOTS, frontends: FRONTENDS },
     // The run's reservation in the machine's memory ledger: its largest size,
@@ -2324,7 +2325,11 @@ if (stopping) {
   for (const name of plan) finish(name,verdict,reason,{instrument});
   done();
 } else {
-  treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target) });
+  // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
+  const tracked = spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
+    tracked: tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
+      : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
   treeAudit.begin();
   schedule();
 }
