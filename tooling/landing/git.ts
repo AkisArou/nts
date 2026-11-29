@@ -61,26 +61,20 @@ export function changedPaths(git: Git, base: string, tip: string): string[] {
   return checked(git, ["diff", "--name-only", "--no-renames", "-z", base, tip]).split("\0").filter(Boolean);
 }
 
-export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[] } | { conflict: string; files: string[]; reason?: string };
+export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true } | { conflict: string; files: string[]; reason?: string };
 
-/** Explicit records provenance, or the exact protocol older controllers write. */
+/** Read the measured revision from the full-check records trailer. */
 function recordsMeasuredAt(git:Git,commit:string,message:string):string|null{
   const trailers=checked(git,['interpret-trailers','--parse'],git.root,undefined,message);
   const measured=[...trailers.matchAll(/^Records-measured-at: (.*)$/gm)];
-  if(measured.length){
-    if(measured.length!==1||! /^[0-9a-f]{40,64}$/.test(measured[0]![1]!))throw new GitError(`${commit}: invalid Records-measured-at trailer`);
-    return revParse(git,measured[0]![1]!);
-  }
-  // Remove this compatibility arm once verified includes the new writer.
-  const subject=/^records: the pending and accepted rows at ([0-9a-f]{12})$/.exec(message.split('\n')[0]!);
-  if(!subject||[...trailers.matchAll(/^Full-check-run: \S.*$/gm)].length!==1)return null;
-  return revParse(git,subject[1]!);
+  if(!measured.length)return null;
+  if(measured.length!==1||! /^[0-9a-f]{40,64}$/.test(measured[0]![1]!))throw new GitError(`${commit}: invalid Records-measured-at trailer`);
+  return revParse(git,measured[0]![1]!);
 }
 
 /** Remove stale oracle edits before replay, preserving even a newer base shard.
  * The private index never becomes a checkout's index or changes its files. */
 function filterOracleSubmission(git:Git,commit:string,base:string):{commit:string|null;leftPending:string[]}{
-  // Legacy recognition requires the subject's exact original leading bytes.
   const message=checkedOutput(git,['log','-1','--format=%B',commit]).trimEnd();
   const measured=recordsMeasuredAt(git,commit,message);
   if(measured===null)return {commit,leftPending:[]};
@@ -92,8 +86,9 @@ function filterOracleSubmission(git:Git,commit:string,base:string):{commit:strin
   });
   if(!shards.length)return {commit,leftPending:[]};
   const names=shards.map(one=>one.fixture);
-  const was=oracleSourceDigests(git.root,names,{commit:measured,...(git.env?{env:git.env}:{})});
-  const now=oracleSourceDigests(git.root,names,{commit:base,...(git.env?{env:git.env}:{})});
+  const sourceOptions={blobDigests:new Map<string,string>(),...(git.env?{env:git.env}:{})};
+  const was=oracleSourceDigests(git.root,names,{...sourceOptions,commit:measured});
+  const now=oracleSourceDigests(git.root,names,{...sourceOptions,commit:base});
   const stale=shards.filter(one=>was.get(one.fixture)!==now.get(one.fixture));
   if(!stale.length)return {commit,leftPending:[]};
   const scratch=git.env?.TMPDIR??process.env.TMPDIR??join(homedir(),'.cache/nts-landing');
@@ -131,17 +126,22 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
   const pending = marks.filter(line => line.startsWith("+ ")).map(line => line.slice(2));
   let tip = onto;
   const leftPending:string[]=[];
+  let dropped=0;
   for (const commit of pending) {
     const filtered=filterOracleSubmission(git,commit,tip);
     leftPending.push(...filtered.leftPending);
-    if(filtered.commit===null)continue;
+    if(filtered.commit===null){dropped++;continue;}
     if(revParse(git,`${filtered.commit}^`)===tip){tip=filtered.commit;continue;}
     const replay = run(git, ["replay", "--onto", tip, "--ref", "refs/landing/replayed", "--ref-action", "print", `${filtered.commit}^..${filtered.commit}`]);
     const update = /^update \S+ ([0-9a-f]{40,64}) /m.exec(replay.stdout);
     if (replay.status !== 0 || !update) return { conflict: commit, files: conflictedFiles(git, commit, tip) };
     tip = update[1]!;
   }
-  return { tip, replayed: onLine?0:pending.length, skipped: marks.length - pending.length,...(leftPending.length?{leftPending:[...new Set(leftPending)]}:{}) };
+  return {
+    tip, replayed: onLine?0:pending.length, skipped: marks.length - pending.length,
+    ...(leftPending.length?{leftPending:[...new Set(leftPending)]}:{}),
+    ...(dropped>0&&dropped===marks.length?{allOracleEditsDropped:true}:{}),
+  };
 }
 
 /**
@@ -175,10 +175,12 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
     return { state: 'refused', message };
   }
   for (const fixture of rebased.leftPending ?? []) report(`left pending: ${fixture}: oracle sources changed at landing base ${short(base)}; its recorded rows were dropped`);
+  if (rebased.leftPending?.length && (rebased.tip === base || treeOf(git, rebased.tip) === treeOf(git, base))) {
+    const reason = rebased.allOracleEditsDropped ? 'all records were dropped' : 'nothing left after replay';
+    return { state: 'withdrawn', message: `withdrawn: ${reason}; left pending: ${rebased.leftPending.join(', ')}` };
+  }
   if (isAncestor(git, rebased.tip, base)) {
-    return rebased.leftPending?.length
-      ? { state: 'withdrawn', message: `withdrawn: all records were dropped; left pending: ${rebased.leftPending.join(', ')}` }
-      : { state: 'already', message: `${short(sha)} is on main already` };
+    return { state: 'already', message: `${short(sha)} is on main already` };
   }
   const issue = branch === null ? null : issueOfBranch(branch);
   return { state: 'check', tip: issue === null ? rebased.tip : namingIssue(git, base, rebased.tip, issue) };

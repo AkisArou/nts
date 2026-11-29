@@ -51,11 +51,17 @@ export interface RecordFamily{
 export type RecordTable=Readonly<Record<string,{family:RecordFamily;steps:readonly string[];part:Part}>>;
 const inCheckout = (root: string) => existsSync(join(root, ".git"));
 
-export type SourceRevision = { commit: string; env?: NodeJS.ProcessEnv };
-/** The files under each path at a revision, in the checkout's index, or in a non-checkout fixture. */
-function filesUnder(root: string, paths: readonly string[], revision?: SourceRevision): Map<string, string[]> {
+export type SourceRevision = {
+  commit: string;
+  env?: NodeJS.ProcessEnv;
+  /** Shared by the revisions in one comparison. */
+  blobDigests?: Map<string, string>;
+};
+
+/** The files under each requested path, in a revision, the index or a non-checkout fixture. */
+function filesUnder(root: string, paths: readonly string[], objects?: ReadonlyMap<string, string>): Map<string, string[]> {
   const under = new Map(paths.map(path => [path, [] as string[]]));
-  if (!revision && !inCheckout(root)) {
+  if (!objects && !inCheckout(root)) {
     for (const path of paths) {
       const full = join(root, path);
       if (!existsSync(full)) continue;
@@ -65,11 +71,14 @@ function filesUnder(root: string, paths: readonly string[], revision?: SourceRev
     }
     return under;
   }
-  // One listing of the whole tree, each file then given to the path it is under.
-  const args = revision ? ["--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", revision.commit, "--", ...paths] : ["ls-files", "-z"];
-  const listed = spawnSync("git", gitArguments(args), { cwd: root, encoding: "utf8", maxBuffer: 1 << 28, ...(revision?.env ? {env:revision.env} : {}) });
-  if (listed.status !== 0) throw new Error(`git source listing in ${root}${revision ? ` at ${revision.commit}` : ''}: ${(listed.error?.message || listed.stderr || "").trim()}`);
-  for (const file of listed.stdout.split("\0").filter(Boolean)) {
+  let files: Iterable<string>;
+  if (objects) files = objects.keys();
+  else {
+    const listed = spawnSync("git", gitArguments(["ls-files", "-z"]), { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
+    if (listed.status !== 0) throw new Error(`git source listing in ${root}: ${(listed.error?.message || listed.stderr || "").trim()}`);
+    files = listed.stdout.split("\0").filter(Boolean);
+  }
+  for (const file of files) {
     for (let at = file; ; at = at.slice(0, at.lastIndexOf("/"))) {
       under.get(at)?.push(file);
       if (!at.includes("/")) break;
@@ -80,23 +89,74 @@ function filesUnder(root: string, paths: readonly string[], revision?: SourceRev
 
 const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-export function digestSources(root:string,cases:readonly {name:string;paths:readonly string[];except:string|null}[],revision?:SourceRevision):Map<string,string|null>{
- const wanted=new Map(cases.map(one=>[one.name,one]));
- const files=filesUnder(root,[...new Set([...wanted.values()].flatMap(one=>one.paths))],revision);
- const content=new Map<string,string>();const digestOf=(file:string)=>{
-  if(!content.has(file)){
-   let bytes:Uint8Array;
-   if(revision){
-    const shown=spawnSync('git',gitArguments(['cat-file','blob',`${revision.commit}:${file}`]),{cwd:root,maxBuffer:1<<28,...(revision.env?{env:revision.env}:{})});
-    if(shown.status!==0)throw Error(`cannot read ${file} at ${revision.commit}: ${shown.stderr?.toString().trim()||shown.error?.message}`);
-    bytes=shown.stdout;
-   }else bytes=readFileSync(join(root,file));
-   content.set(file,sha256(bytes));
+function revisionSourceObjects(root: string, paths: readonly string[], revision: SourceRevision): Map<string, string> {
+  if (!paths.length) return new Map();
+  const args = ["--literal-pathspecs", "ls-tree", "-r", "-z", revision.commit, "--", ...paths];
+  const listed = spawnSync("git", gitArguments(args), { cwd: root, env: revision.env, encoding: "utf8", maxBuffer: 1 << 28 });
+  if (listed.status !== 0) throw new Error(`git source listing in ${root} at ${revision.commit}: ${(listed.error?.message || listed.stderr || "").trim()}`);
+  const objects = new Map<string, string>();
+  for (const entry of listed.stdout.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const metadata = /^[0-7]{6} \w+ ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(entry.slice(0, tab));
+    if (tab < 0 || !metadata) throw new Error(`invalid git source listing at ${revision.commit}: ${entry}`);
+    objects.set(entry.slice(tab + 1), metadata[1]!);
   }
-  return content.get(file)!;
- };
- const digests=new Map<string,string|null>();
- for(const [id,{paths,except}]of wanted){const present=[...new Set(paths.flatMap(path=>files.get(path)??[]))].filter(file=>file!==except&&(revision||existsSync(join(root,file)))).sort();digests.set(id,present.length?sha256(JSON.stringify(present.map(file=>[file,digestOf(file)]))):null);}return digests;
+  return objects;
+}
+
+function readRevisionBlobs(root: string, revision: SourceRevision, wanted: ReadonlyMap<string, string>, digests: Map<string, string>): void {
+  if (!wanted.size) return;
+  // The synchronous call owns stdin and drains and reaps Git before parsing any reply.
+  const batch = spawnSync("git", gitArguments(["cat-file", "--batch"]), {
+    cwd: root, env: revision.env, input: [...wanted.keys()].join("\n") + "\n", maxBuffer: 1 << 28,
+  });
+  const failure = batch.status === 0 ? undefined : batch.error?.message || batch.stderr?.toString().trim() || `git exited with status ${batch.status}`;
+  const bytes = batch.stdout ?? Buffer.alloc(0);
+  let at = 0;
+  for (const [id, file] of wanted) {
+    const end = bytes.indexOf(10, at);
+    const header = end < 0 ? "" : bytes.toString("utf8", at, end);
+    const match = /^(\S+) blob (\d+)$/.exec(header);
+    const start = end + 1, size = Number(match?.[2]);
+    const next = start + size;
+    if (match?.[1] !== id || !Number.isSafeInteger(size) || bytes[next] !== 10) {
+      const detail = header ? JSON.stringify(header) : failure ?? 'missing header';
+      throw new Error(`cannot read ${file} at ${revision.commit} (object ${id}): invalid cat-file batch reply ${detail}`);
+    }
+    digests.set(id, sha256(bytes.subarray(start, next)));
+    at = next + 1;
+  }
+  if (at !== bytes.length || failure) {
+    const [id, file] = [...wanted].at(-1)!;
+    throw new Error(`cannot read ${file} at ${revision.commit} (object ${id}): ${failure ?? 'trailing bytes in cat-file batch reply'}`);
+  }
+}
+
+export function digestSources(root: string, cases: readonly { name: string; paths: readonly string[]; except: string | null }[], revision?: SourceRevision): Map<string, string | null> {
+  const wanted = new Map(cases.map(one => [one.name, one]));
+  const paths = [...new Set([...wanted.values()].flatMap(one => one.paths))];
+  const objects = revision && revisionSourceObjects(root, paths, revision);
+  const files = filesUnder(root, paths, objects);
+  const populations = new Map([...wanted].map(([id, { paths, except }]) => {
+    const present = [...new Set(paths.flatMap(path => files.get(path) ?? []))]
+      .filter(file => file !== except && (objects || existsSync(join(root, file)))).sort();
+    return [id, present] as const;
+  }));
+  const content = revision?.blobDigests ?? new Map<string, string>();
+  const sources = new Set([...populations.values()].flat());
+  if (revision && objects) {
+    const uncached = new Map<string, string>();
+    for (const file of sources) {
+      const id = objects.get(file)!;
+      if (!content.has(id) && !uncached.has(id)) uncached.set(id, file);
+    }
+    readRevisionBlobs(root, revision, uncached, content);
+  } else {
+    for (const file of sources) content.set(file, sha256(readFileSync(join(root, file))));
+  }
+  return new Map([...populations].map(([id, present]) => [id, present.length
+    ? sha256(JSON.stringify(present.map(file => [file, content.get(objects ? objects.get(file)! : file)!])))
+    : null]));
 }
 /** The path's text at HEAD, or null when HEAD has no such file. */
 function committedBytes(root: string, file: string): string | null {

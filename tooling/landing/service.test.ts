@@ -154,16 +154,20 @@ const mkdirSync=(...args:Parameters<ObservedService["files"]["mkdirSync"]>)=>act
 const readFileSync=(path:string,encoding:"utf8")=>active().files.readFileSync(path,encoding);
 const writeFileSync=(path:string,text:string)=>active().files.writeFileSync(path,text);
 
-test('a replay names stale oracle fixtures and lands its remaining records; an all-stale submission is withdrawn',async t=>{
-  for(const keepOther of [true,false]){
+test('a replay names stale oracle fixtures, lands surviving edits, and distinguishes both withdrawals',async t=>{
+  for(const other of ['new','absent','on main']){
     const f=service(t),fixture='tests/programs/changed',source=`${fixture}/main.ts`,shard=recordPath(fixture);
     const measured=f.s.commit({[source]:'export function old(){return 1;}\n'},'A: measured fixture');
     const message=recordsMessage({commit:measured,part:'core',main:measured,run:'/runs/core',attempt:1,output:''});
-    const {sha:submission}=f.task('records',{[shard]:'measured at A\n',...(keepOther?{'results/other.tsv':'fresh\n'}:{})},{message});
-    const base=f.s.commit({[source]:'export function old(){return 1;}\nexport function added(){return 2;}\n'},'B: new cases');
+    const {sha:submission}=f.task('records',{[shard]:'measured at A\n',...(other!=='absent'?{'results/other.tsv':'fresh\n'}:{})},{message});
+    const base=f.s.commit({
+      [source]:'export function old(){return 1;}\nexport function added(){return 2;}\n',
+      ...(other==='on main'?{'results/other.tsv':'fresh\n'}:{}),
+    },'B: new cases');
     const entry=f.queue.submit(submission,{branch:'records',by:'full-check'});
     await drain(f.config);
     const result=f.queue.result(entry.id)!;
+    const keepOther=other==='new';
     assert.equal(result.state,keepOther?'landed':'withdrawn',result.message);
     assert.equal(result.id,entry.id);
     assert.equal(result.submitted_at,entry.submitted_at);
@@ -174,7 +178,8 @@ test('a replay names stale oracle fixtures and lands its remaining records; an a
     if(keepOther)assert.equal(readFileSync(join(f.s.root,'results/other.tsv'),'utf8'),'fresh\n');
     else{
       assert.equal(f.main(),base,'nothing is left to land');
-      assert.match(result.message,/all records were dropped; left pending: tests\/programs\/changed/);
+      const reason=other==='absent'?'all records were dropped':'nothing left after replay';
+      assert.equal(result.message,`withdrawn: ${reason}; left pending: ${fixture}`);
       assert.deepEqual(f.checked,[],'an empty submission starts no checks');
     }
   }

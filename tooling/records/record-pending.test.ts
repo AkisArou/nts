@@ -25,6 +25,7 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {advanceMain,rebaseOnto} from '../landing/git.ts';
 import {recordsMessage} from '../full-check/records.ts';
 import {oracleSourceDigests} from '../differential/oracle-source-digests.ts';
+import {GENERATOR} from '../differential/oracle-record-paths.ts';
 
 const BACKENDS = ["c", "llvm", "jvm"] as const;
 const refused: TypeScriptObservation = { kind: "refused", diagnostics: [{ code: "NTS1001", where: "body" }] };
@@ -434,6 +435,72 @@ test('oracle rows measured at A are filtered when their submission is replayed o
   const again=rebaseOnto(git,later,submission);
   assert.ok('tip' in again,JSON.stringify(again));
   assert.deepEqual(again.leftPending,names.slice().sort(),'both stale measurements are reconsidered');
+});
+
+type GitTraceEvent = {event: string; sid: string; argv?: string[]; code?: number};
+function gitTrace(file: string): GitTraceEvent[] {
+  return readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line) as GitTraceEvent);
+}
+
+test('replaying 256 oracle shards uses at most 22 ordinary Git processes and two blob batches', t => {
+  const repo = scratchRepo(t, 'records-replay-population');
+  const fixtures = Array.from({length: 256}, (_, i) => `tests/programs/case-${i}`);
+  for (const [i, fixture] of fixtures.entries()) write(repo.root, `${fixture}/main.ts`, `export const n = ${i};\n`);
+  const unusual = `${fixtures[1]}/bytes\nwith\ttabs`;
+  write(repo.root, unusual, 'é\0\n');
+  write(repo.root, `${fixtures[2]}/empty`, '');
+  write(repo.root, GENERATOR, 'generator\n');
+  repo.git(['add', '--', '.']);
+  repo.git(['commit', '-qm', 'A: measured population']);
+  const measured = repo.git(['rev-parse', 'HEAD']);
+  const cacheTrace = join(repo.dir, 'cache.trace');
+  const sourceOptions = {env: {...repo.env, GIT_TRACE2_EVENT: cacheTrace}, blobDigests: new Map<string, string>()};
+  const original = oracleSourceDigests(repo.root, fixtures, {...sourceOptions, commit: measured});
+  assert.deepEqual(original, oracleSourceDigests(repo.root, fixtures), 'revision and worktree hash the same paths and bytes');
+  repo.git(['switch', '-qc', 'records']);
+  for (const fixture of fixtures) write(repo.root, recordPath(fixture), `${fixture}\n`);
+  repo.git(['add', '--', '.']);
+  repo.git(['commit', '-qm', recordsMessage({commit: measured, part: 'core', main: measured, run: '/runs/core', attempt: 1, output: ''})]);
+  const submission = repo.git(['rev-parse', 'HEAD']);
+  assert.deepEqual(oracleSourceDigests(repo.root, fixtures, {...sourceOptions, commit: submission}), original);
+  assert.equal(gitTrace(cacheTrace).filter(row => row.event === 'start' && row.argv?.includes('cat-file')).length,
+    1, 'the second revision has the same source blob IDs and reuses their digests');
+  repo.git(['switch', '-q', 'main']);
+  const base = repo.commit({[`${fixtures[0]}/main.ts`]: 'export const n = -1;\n'}, 'B: change one fixture');
+  const trace = join(repo.dir, 'replay.trace');
+  const rebased = rebaseOnto({root: repo.root, env: {...repo.env, GIT_TRACE2_EVENT: trace}}, base, submission);
+  assert.ok('tip' in rebased, JSON.stringify(rebased));
+  assert.deepEqual(rebased.leftPending, [fixtures[0]]);
+  const survived = repo.git(['diff', '--name-only', base, rebased.tip]).split('\n').sort();
+  assert.deepEqual(survived, fixtures.slice(1).map(recordPath).sort());
+
+  const starts = gitTrace(trace).filter(row => row.event === 'start');
+  const batches = starts.filter(row => row.argv?.includes('cat-file'));
+  assert.equal(batches.length, 2, 'one cat-file per revision with uncached blobs');
+  assert.ok(batches.every(row => row.argv?.includes('--batch')));
+  assert.ok(starts.length <= 24, `expected at most 24 Git processes, observed ${starts.length}`);
+});
+
+test('a missing revision blob fails by object ID and path after its batch exits', t => {
+  const repo = scratchRepo(t, 'records-replay-missing-blob');
+  const fixture = 'tests/programs/missing', path = `${fixture}/main.ts`;
+  const measured = repo.commit({[path]: 'export const n = 47;\n'}, 'A: measured source');
+  const id = repo.git(['rev-parse', `${measured}:${path}`]);
+  repo.git(['switch', '-qc', 'records']);
+  const submission = repo.commit({[recordPath(fixture)]: 'measurement\n'},
+    recordsMessage({commit: measured, part: 'core', main: measured, run: '/runs/core', attempt: 1, output: ''}));
+  repo.git(['switch', '-q', 'main']);
+  const base = repo.commit({[path]: 'export const n = 193;\n'}, 'B: replace the measured source');
+  const objects = repo.git(['rev-parse', '--path-format=absolute', '--git-path', 'objects']);
+  rmSync(join(objects, id.slice(0, 2), id.slice(2)));
+  const trace = join(repo.dir, 'missing.trace');
+  assert.throws(() => rebaseOnto({root: repo.root, env: {...repo.env, GIT_TRACE2_EVENT: trace}}, base, submission),
+    {message: `cannot read ${path} at ${measured} (object ${id}): invalid cat-file batch reply "${id} missing"`});
+  const events = gitTrace(trace);
+  const batches = events.filter(row => row.event === 'start' && row.argv?.includes('cat-file'));
+  assert.equal(batches.length, 1, 'the missing reply stops replay before reading the second revision');
+  assert.ok(events.some(row => row.event === 'exit' && row.sid === batches[0]!.sid && row.code === 0),
+    'the batch that emitted the missing reply has exited');
 });
 
 test("the recorder writes the delta of what it recorded: each case's row before and after, and a digest of its sources", t => {

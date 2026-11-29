@@ -206,22 +206,29 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
     let tip = base;
     const pending: string[] = [];
     let count = 0;
-    for (const id of range(base, sha)) {
+    let dropped = 0;
+    const commits = range(base, sha);
+    for (const id of commits) {
       const row = snapshot(id), parent = row.parent!;
-      const edits = changes(parent, id).filter(path => {
+      const original = changes(parent, id);
+      const edits = original.filter(path => {
         const fixture = omit(row, path, tip);
         if (fixture) pending.push(fixture);
         return !fixture;
       });
       const conflicts = edits.filter(path => snapshot(parent).files.get(path) !== snapshot(tip).files.get(path) && row.files.get(path) !== snapshot(tip).files.get(path));
       if (conflicts.length) return { conflict: id, files: conflicts };
-      if (!edits.length) continue;
-      if (parent === tip && edits.length === changes(parent, id).length) { tip = id; continue; }
+      if (!edits.length) {
+        if (original.length) dropped++;
+        continue;
+      }
+      if (parent === tip && edits.length === original.length) { tip = id; continue; }
       const merged = new Map(snapshot(tip).files);
       for (const path of edits) { const text = row.files.get(path); if (text === undefined) merged.delete(path); else merged.set(path, text); }
       tip = create(tip, row.message, merged); count++;
     }
-    return { tip, replayed: count, skipped: 0, ...(pending.length ? { leftPending: pending } : {}) };
+    return { tip, replayed: count, skipped: 0, ...(pending.length ? { leftPending: pending } : {}),
+      ...(dropped > 0 && dropped === commits.length ? { allOracleEditsDropped: true } : {}) };
   };
   return { root, origin, git: run, gitView: git, command, commit, create, snapshot, resolve, checkout, checkouts, ancestor, dirty,
     refs, remote, changes, main: () => must(mainRef), rebase, starting,
