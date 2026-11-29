@@ -272,6 +272,28 @@ test('yielding sampling returns only idle elastic history and keeps live case gr
  state.outrankedNow=false;idle.extra=3*GiB;sample();assert.equal(idle.extra,3*GiB,'ordinary sampling retains the existing grant policy');
 });
 
+test('the run publishes a rise in its growth still to come at once, a fall only past a few blocks and once a second, and keeps its last figure when a write is skipped',async()=>{
+ const writes:{bytes:number;forBytes:number}[]=[];let written=true,figure=GiB,now=0;
+ const state:Record<string,unknown>={stopping:false,summaryWritten:false,toComeWriting:false,toComePublished:GiB,toComeAt:0,TO_COME_STEP:64*2**20,
+  reservation:{toCome:async(bytes:number,forBytes:number)=>{writes.push({bytes,forBytes});return written;}},
+  stepsToCome:()=>figure,reserved:()=>10*GiB,host:{now:()=>now},process:{stderr:{write:()=>{}}}};
+ const publish=runInContext('('+policy('publishToCome')+')',createContext(state)) as ()=>void;
+ const settle=()=>new Promise(resolve=>setImmediate(resolve));
+ figure=GiB+32*2**20;publish();await settle();
+ assert.deepEqual(writes,[],'a change below the step is not written');
+ figure=2*GiB;publish();await settle();
+ assert.deepEqual(writes,[{bytes:2*GiB,forBytes:10*GiB}],'a rise is written at once, against the bytes it was computed from');
+ assert.equal(state.toComePublished,2*GiB);
+ now=500;figure=GiB;publish();await settle();
+ assert.equal(writes.length,1,'a fall within a second of the last write waits');
+ now=1500;publish();await settle();
+ assert.deepEqual(writes.at(-1),{bytes:GiB,forBytes:10*GiB},'a fall past a few blocks, a second on');
+ written=false;figure=3*GiB;publish();await settle();
+ assert.equal(state.toComePublished,GiB,'a skipped write leaves the last published figure, so the next sample tries again');
+ publish();await settle();
+ assert.equal(writes.length,4,'and it does');
+});
+
 test('a rejected growth retains the observation stack before the runner stops',async()=>{
   const run=controlledGrowth(),error=Error('supplied memory read EIO');
   const stopped=assert.rejects(run.closed,/memory: supplied memory read EIO/);

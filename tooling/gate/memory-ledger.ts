@@ -816,10 +816,14 @@ export type Reservation = {
   noteOver(key: string): Promise<void>;
   /**
    * Publishes the growth still to come its holder computes from its parts
-   * (LedgerEntry.toCome), for the live line. Inside a parent's reservation it
-   * says nothing: the parent's own measure counts what runs inside it.
+   * (LedgerEntry.toCome), for the live line, as computed while it held
+   * `forBytes`. It is written only if the entry still holds exactly that
+   * (true), so a figure from before a growth or shrink never overwrites what
+   * that change wrote; false says nothing was written, and the holder
+   * computes again. Inside a parent's reservation it says nothing: the
+   * parent's own measure counts what runs inside it.
    */
-  toCome(bytes: number): Promise<void>;
+  toCome(bytes: number, forBytes: number): Promise<boolean>;
   /** Ends the reservation, withdrawing a growth that waits; a second call does nothing. */
   release(): void;
   /** Release has finished its locked deletion, and any sampler has exited. */
@@ -1022,7 +1026,7 @@ function inside(parent: string | undefined, dir: string, pid: number, what: stri
     },
     outranked: () => outrankedIn(dir, entry),
     noteOver: async () => {},
-    toCome: async () => {},
+    toCome: async () => true,
     release: () => {},
   };
 }
@@ -1032,7 +1036,7 @@ function inside(parent: string | undefined, dir: string, pid: number, what: stri
  * makes it from the entry as it stands (null: leave it); an entry that is
  * gone (released, or dropped once its owner exited) stays gone.
  */
-async function rewriteEntry(dir: string, id: string, change: (entry: LedgerEntry) => LedgerEntry | null, every = POLL_MS): Promise<void> {
+async function rewriteEntry(dir: string, id: string, change: (entry: LedgerEntry) => LedgerEntry | null, every = POLL_MS): Promise<boolean> {
   for (let retry = LOCK_RETRY_MS; ; retry = Math.min(2 * retry, Math.max(every, LOCK_RETRY_MS))) {
     const lock = lockLedger(dir);
     if (lock === null) { await pause(retry); continue; }
@@ -1040,10 +1044,10 @@ async function rewriteEntry(dir: string, id: string, change: (entry: LedgerEntry
       const file = entryPath(dir, "admitted", id);
       let entry: LedgerEntry;
       try { entry = parseEntry(readFileSync(file, "utf8"), file); }
-      catch (error) { if (gone(error)) return; throw error; }
+      catch (error) { if (gone(error)) return false; throw error; }
       const next = change(entry);
       if (next !== null) writeEntry(dir, "admitted", next);
-      return;
+      return next !== null;
     } finally { lock.release(); }
   }
 }
@@ -1609,10 +1613,12 @@ function holding(self: LedgerEntry, context: Context): Reservation {
     },
     outranked: () => !released && outrankedIn(dir, self),
     noteOver: async key => { if (!released) await noteOver(dir, self.id, key); },
-    async toCome(more) {
+    async toCome(more, forBytes) {
       if (!Number.isSafeInteger(more) || more < 0) throw new RangeError(`memory: ${self.what}'s growth still to come is a whole number of bytes, not ${more}`);
-      if (released) return;
-      await rewriteEntry(dir, self.id, entry => released ? null : { ...entry, toCome: more }, context.every);
+      if (released) return false;
+      // Against the bytes it was computed from, under the lock: a growth
+      // admitted meanwhile has already added its peak, which this must keep.
+      return rewriteEntry(dir, self.id, entry => released || entry.bytes !== forBytes ? null : { ...entry, toCome: more }, context.every);
     },
     async shrink(less) {
       amount(less, self.what, "gives back");
@@ -1968,7 +1974,7 @@ export async function reserveJob(request: JobRequest,
     shrink: bytes => held.shrink(bytes),
     outranked: () => held.outranked(),
     noteOver: key => held.noteOver(key),
-    toCome: bytes => held.toCome(bytes),
+    toCome: (bytes, forBytes) => held.toCome(bytes, forBytes),
     release,
   };
 }

@@ -362,7 +362,11 @@ export function peakReservation(peaks: readonly number[]): number {
  * peaks, that peak (its grant without RESERVATION_PER_PEAK's margin) less its
  * charge; of one sized by the largest of its kind or a share of the machine,
  * only its live use's margin, since such a size is no forecast; and the
- * measured peak of what the run holds unspent for parts about to start.
+ * measured peak of what the run holds unspent for parts about to start. The
+ * unspent part is counted whatever basis it was grown for, deliberately: it
+ * is memory the run may hand a part at any moment without the line (a step
+ * starting in the slack, an elastic step's next token), and a share-sized
+ * step's unheld tokens stay counted so while the run holds them.
  */
 export function partsToCome(parts: Iterable<{ readonly basis: MemorySizing["basis"]; readonly grant: number; readonly charge: number }>, reservedBytes: number): number {
   let toCome = 0, granted = 0;

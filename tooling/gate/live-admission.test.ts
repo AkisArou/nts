@@ -633,8 +633,38 @@ test("a gate run's growth still to come is what it publishes from its steps: a s
   ownMemory(memory, reading(64 * GiB));
   await run.grow(4 * GiB);
   assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, GiB / 4 + peakOf(4 * GiB), "an admitted growth counts its peak until the run publishes again");
-  await run.toCome(3 * GiB);
+  assert.equal(await run.toCome(3 * GiB, run.bytes), true);
   assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, 3 * GiB);
+});
+
+test("a run's figure computed before a growth never overwrites the peak that growth added, so a start behind the growth counts it", async t => {
+  const root = testScratch(t, "live-admission-stale-to-come"), memory = join(root, "memory");
+  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
+  const used = new Map([["gate run", GiB]]), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
+  const run = await reserve({ bytes: 4 * GiB, what: "gate run", priority: "agent", toCome: GiB }, options);
+  t.after(() => run.release());
+  // The runner samples before its growth: its figure does not hold the growth.
+  const before = run.bytes, stale = GiB;
+  // The lock is held while the growth and the stale write both wait for it; the growth gets it first.
+  const lock = lockLedger(dir)!;
+  const grown = run.grow(8 * GiB);
+  lock.release();
+  await grown;
+  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, GiB + peakOf(8 * GiB), "the growth added its peak");
+  assert.equal(await run.toCome(stale, before), false, "computed for the bytes before the growth, it is not written");
+  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, GiB + peakOf(8 * GiB), "and the growth's peak stays counted");
+  // A start that waited behind the growth: room for the floor beside the stale figure, not beside the growth's peak.
+  ownMemory(memory, reading(START_FLOOR_BYTES + GiB + GiB / 2));
+  const lines: string[] = [], abort = new AbortController();
+  const next = reserve({ bytes: GiB, what: "the next start", priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal })
+    .then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
+  await waitFor("the next start to count the growth", () => lines.some(line => line.includes("most for gate run")));
+  abort.abort(new Error("seen"));
+  assert.equal(await next, "withdrawn");
+  // Computed against the bytes it holds now, the run's figure is written.
+  assert.equal(await run.toCome(2 * GiB, run.bytes), true);
+  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, 2 * GiB);
 });
 
 test("a newer arrival ordered ahead of a started job (the same rank, an earlier stamp) still counts it: the line decides again under the ledger's lock", async t => {

@@ -1311,7 +1311,9 @@ function publishToCome() {
   const now = stepsToCome(), at = host.now(), change = now - toComePublished;
   if (!(change >= TO_COME_STEP || (-change >= 4 * TO_COME_STEP && at - toComeAt >= 1000))) return;
   toComeWriting = true;
-  reservation.toCome(now).then(() => { toComePublished = now; toComeAt = at; },
+  // Written only against the bytes it was computed from: a growth or shrink
+  // meanwhile skips it, and the next sample computes again.
+  reservation.toCome(now, reserved()).then(written => { if (written) { toComePublished = now; toComeAt = at; } },
     error => process.stderr.write(`run.mjs: the memory ledger kept the run's last growth still to come: ${error.message}\n`))
     .finally(() => { toComeWriting = false; });
 }
