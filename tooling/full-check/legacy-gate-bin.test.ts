@@ -246,7 +246,7 @@ for(const change of ['removed','retargeted'] as const)test(`a gate started throu
   assert.deepEqual(result.removable,[]);
   const lines=named(result.notices,/kept:/);
   assert.equal(lines.length,1,JSON.stringify(lines));
-  assert.ok(lines[0]!.startsWith(`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${old}): ${why}`),lines[0]);
+  assert.ok(lines[0]!.startsWith(`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${old}): ${why}`),lines[0]!);
 });
 
 test('a path not in normal form is unproved: the kernel and the runtime may read it as different files',async t=>{
