@@ -16,9 +16,34 @@ test('count sizing uses instructions and subtracts the matching empty bracket',a
     return {instructions:(warmup?2300:2000)+n*6_000_000,value:{n,warmup,checksum:'same',nsPerOp:n?1:0}};
   });
   const reps=Math.ceil(COUNT_TARGET_INSTRUCTIONS/6_000_000);
-  assert.deepEqual(calls,[{n:0,warmup:0,arm:'probe-empty'},{n:1,warmup:0,arm:'probe'},
+  assert.deepEqual(calls,[{n:0,warmup:0,arm:'probe-empty'},{n:1,warmup:0,arm:'probe-1'},
     {n:0,warmup:reps,arm:'empty'},{n:reps,warmup:reps,arm:'work'}]);
   assert.equal(result.instructions,reps*6_000_000);assert.equal(result.instrument,COUNT_INSTRUMENT);
+  assert.equal(result.calibration.probe_operations,1);
+});
+
+// node's empty brackets, measured for #992: 80k-235k user instructions from
+// its own threads, moving by more than one cold event-state operation costs.
+const noisy=(perOperation:number)=>{
+  const floors=[106_047,98_518-8_000,235_257,219_103,102_054];let draw=0;
+  return async(n:number,warmup:number)=>({instructions:floors[draw++%floors.length]!+n*perOperation,
+    value:{n,warmup,checksum:'same',nsPerOp:n?1:0}});
+};
+
+test('a probe whose one operation is under its empty bracket grows until it resolves',async()=>{
+  const calls:number[]=[],sample=noisy(8_000);
+  const result=await netCount(async(n,warmup,arm)=>{if(arm.startsWith('probe'))calls.push(n);return sample(n,warmup);});
+  // 1 and 16 operations sit inside the noise; 256 nets 2.0M against 106k.
+  assert.deepEqual(calls,[0,1,16,256]);
+  assert.equal(result.calibration.probe_operations,256);
+  const estimate=result.calibration.per_operation_instructions;
+  assert.ok(Math.abs(estimate-8_000)/8_000<0.15,'resolved estimate '+estimate);
+  assert.ok(result.instructions>0);
+});
+
+test('a probe that never clears its empty bracket names its numbers',async()=>{
+  await assert.rejects(netCount(async(n,warmup)=>({instructions:100_000+(n%2)*50,value:{n,warmup,checksum:'same',nsPerOp:1}})),
+    /count driver: a probe of 50000000 operations netted 0 instructions, under 10 times its empty bracket's 100000/);
 });
 
 test('a changed checksum or work request and nonpositive net counts refuse',async()=>{

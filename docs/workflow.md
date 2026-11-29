@@ -1014,8 +1014,9 @@ slows another in its group is seen in the same sitting.
 **Counting compares before and after without the lock.**
 `nts-bench --count [case ...]` (also `--count --group <name>`) prints each
 selected row's net instruction counts per column. One shared count driver
-chooses fixed work from an instruction-count probe, warms the empty and work
-processes by that same count, and subtracts the matching empty bracket.
+chooses fixed work from an instruction-count probe that grows until its net
+is ten times its own empty bracket, warms the empty and work processes by
+that same count, and subtracts the matching empty bracket.
 Neither the chosen repetitions nor the subtraction depends on wall time.
 The counter runs on any CPU outside 4–5.
 It takes no measurement lock and publishes no run record, so agents count

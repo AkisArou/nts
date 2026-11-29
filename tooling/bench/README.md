@@ -240,6 +240,11 @@ null and pre-correction invalid timings stay invalid.
 of timing: one count-driver owner serves native, Java and JS columns. It
 chooses repetitions from an instruction-count probe, uses that fixed work
 for warmup, and subtracts a matching empty bracket from the work bracket.
+The probe runs 1, 16, 256, … operations until its net is at least ten times
+its own empty bracket: a JIT's threads run inside an empty bracket and move
+it between processes by as much as one operation costs, so a single
+operation's net can come out negative. A probe that never resolves is a
+count-driver failure that names its operations, net and floor.
 Wall time never chooses the repetitions. Each counter is pinned to one CPU
 outside the measurement pair 4–5. The printed cell is net instructions per
 operation, beside each column's empirical repeat range from the

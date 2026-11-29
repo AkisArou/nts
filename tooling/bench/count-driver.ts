@@ -13,6 +13,11 @@ export const COUNT_INSTRUMENT='instruction-calibrated-empty-subtracted-v1';
 // the chosen work depend on machine load. The existing driver bound remains.
 export const COUNT_TARGET_INSTRUCTIONS=100_000_000;
 const MAX_REPETITIONS=50_000_000;
+// A probe resolves when its net is at least this many empty brackets: node's
+// empty bracket moved by up to about 1.5 times itself between processes, so a
+// resolved probe's estimate is off by a bounded share, not by its sign.
+export const PROBE_RESOLUTION=10;
+const PROBE_GROWTH=16;
 type Value={checksum:string;n:number;warmup:number;nsPerOp:number;[key:string]:unknown};
 type Bracket={instructions:number;value:Value;receipt?:unknown};
 type Sample=(n:number,warmup:number,arm:string)=>Promise<Bracket>;
@@ -35,8 +40,22 @@ export async function netCount(sample:Sample){
     if(brackets['probe-empty'])assert.equal(row.value.checksum,brackets['probe-empty'].value.checksum,'count driver: checksums disagree');
     brackets[arm]=row;return row;
   };
-  const probeEmpty=await take(0,0,'probe-empty'),probe=await take(1,0,'probe');
-  const perOperation=positive(probe.instructions-probeEmpty.instructions,'one-operation net instructions');
+  // An empty bracket is not empty: a JIT's own threads run inside it, and
+  // what they add moves between processes by as much as the bracket itself.
+  // The probe grows until its net clears that floor PROBE_RESOLUTION times
+  // over, so its noise moves the per-operation estimate by a bounded share
+  // and never makes it nonpositive.
+  const probeEmpty=await take(0,0,'probe-empty'),floor=probeEmpty.instructions;
+  let probeOperations=1,probeNet=0;
+  for(;;){
+    const probe=await take(probeOperations,0,'probe-'+probeOperations);
+    probeNet=probe.instructions-floor;
+    if(probeNet>0&&probeNet>=PROBE_RESOLUTION*floor)break;
+    if(probeOperations>=MAX_REPETITIONS)throw new Error(`count driver: a probe of ${probeOperations} operations netted ${probeNet} instructions, `+
+      `under ${PROBE_RESOLUTION} times its empty bracket's ${floor}`);
+    probeOperations=Math.min(MAX_REPETITIONS,probeOperations*PROBE_GROWTH);
+  }
+  const perOperation=probeNet/probeOperations;
   const reps=Math.min(MAX_REPETITIONS,Math.max(1,Math.ceil(COUNT_TARGET_INSTRUCTIONS/perOperation)));
   // Exactly the same warmup in the empty and work processes. Its size comes
   // from instructions too; no wall-clock calibration survives in count mode.
@@ -44,7 +63,7 @@ export async function netCount(sample:Sample){
   const instructions=positive(work.instructions-empty.instructions,'empty-subtracted instructions');
   assert.ok(Number.isFinite(work.value.nsPerOp)&&work.value.nsPerOp>0,'count driver: invalid driver timing');
   return {instrument:COUNT_INSTRUMENT,instructions,counted:work.value,
-    calibration:{reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,one_operation_instructions:perOperation},brackets};
+    calibration:{reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,probe_operations:probeOperations,per_operation_instructions:perOperation},brackets};
 }
 
 function capture(command:string[],cwd:string,env:NodeJS.ProcessEnv){
