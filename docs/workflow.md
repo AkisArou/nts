@@ -231,7 +231,8 @@ always build their Programs. The two endpoints run at once, each in its own
 process, under the wedged-probe bound.
 
 **A tooling-only change proves with its focused tests and `check.ts <commit>
---dry-run`**, without `inner.ts`. `inner.ts --no-agree` is for a
+--dry-run`**, without `inner.ts`; the dry run runs the change's owed tree
+checks (below). `inner.ts --no-agree` is for a
 change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.
 
 The decisions log is append-only: dated entries go at its end, and a correction
@@ -550,6 +551,23 @@ it owes, mapped through that table. An estimate from each step's measured
 cost keeps them under ten minutes, moving the costliest deferrable ones to
 the full check. `node tooling/landing/check.ts <commit> --dry-run` prints the
 landing steps, the deferred ones and the estimate from the submitted history.
+
+**A dry run runs the owed tree checks.** The landing steps a change owes
+whose step-table row is `treeOnly` (they read only the tree, build and run
+nothing, and take seconds: test-host, test-timing, tooling-types, old-paths
+and the rest) run in the dry run, through the landing's runner and the tree's
+own gate, as `rerun` runs a step (`tooling/landing/dry-run.ts`). They run in
+the caller's pool tree at its HEAD, which must be the commit, clean, on a
+current installation catalog and with no live gate runner (the preconditions
+`rerun` shares, `tooling/landing/own-tree.ts`), at an agent's rank, with the
+caller's host capabilities and the landing's ceiling, and the selection's
+reservation handed on to them. Unlike a landing, the first FAIL cancels
+nothing, so one dry run names every red tree check and prints its log. The
+step list marks the steps that run now; every other step is an estimate.
+The last line gives the tree checks' wall time, which is what they add to
+the dry run. It exits 0 only when they ran green, 1 when one is red, and 3
+when they could not run here, with the reason. The landing runs them again
+on the change rebased onto the newest `main`.
 
 **A landing stops at its first red step.** The landing runs the gate with
 `NTS_GATE_FAIL_FAST=1`, a value the landing owns like its step ceiling. When
@@ -3853,3 +3871,10 @@ death; an absent timestamp remains explicit after forced termination.
   the whole landing through a second landing path: the replay, its checkout
   parking and restore receipts are gone
   ([log](records/notebooks/decisions-log.md#a-landing-stops-at-its-first-red-step-a-refused-step-is-rerun-11-28)).
+
+- **A dry run runs the owed tree checks** (11-29): the owed landing steps the
+  step table marks `treeOnly` run in the dry run through the landing's
+  runner, in the caller's tree at the commit, so a source audit a dry run
+  shows green cannot refuse the landing. The timing lint is such a step,
+  `test-timing`, rather than a whole-tree assertion inside the tooling suite
+  ([log](records/notebooks/decisions-log.md#a-dry-run-runs-the-owed-tree-checks-11-29)).

@@ -293,6 +293,8 @@ export const LANDING = {
   doctests: { form: "as-is" },
   tooling: { form: "as-is" },
   "test-host": { form: "tree" },
+  // Owed by the test files and fixture modules it reads, and by its own modules.
+  "test-timing": { form: "as-is" },
   "tooling-types": { form: "tree" },
   "services-smoke": { form: "as-is" },
   "gate-inputs": { form: "after" },
@@ -450,6 +452,7 @@ export const ASKS = {
   reformat: ["hygiene", "no whitespace-only diffs"],
   tooling: ["valid", "do the gate's own tools pass their tests (tokens, owed)"],
   "test-host": ["hygiene", "do tooling tests and their dependencies obey host observation ownership"],
+  "test-timing": ["hygiene", "is every timer and clock in a tooling test or fixture module an exact reviewed site"],
   "tooling-types": ["hygiene", "does every registered TypeScript project keep or lower its diagnostic counts"],
   "services-smoke": ["hygiene", "do both services still load from this tree and read the state the running services write"],
   "gate-inputs": ["hygiene", "does every newly placed gate input keep the full-fallback inventory from growing"],
@@ -1442,7 +1445,7 @@ const ALWAYS = { name: "every change", when: () => true, steps: ["old-paths", "t
 /** What compiling and testing Rust owes: only a Rust input owes it. */
 export const RUST_STEPS = ["clippy", "tests", "rustfmt"];
 const RUST_INPUT = "a Rust input";
-const TIMING_LINT = "the test timing lint", TIMING_LINT_TEST = "tooling/gate/test-timing.test.ts";
+const TIMING_LINT = "the test timing lint";
 /** The rule naming the paths that owe every tooling test file: the step's runner reaches them, or no test file does. */
 const WHOLE_TOOLING_SUITE = "the whole tooling suite: the tooling runner reaches the path, or no test file's declared reach does";
 /** The rule naming the paths that owe every Rust test target: no source, manifest or runtime declaration attributes them to one. */
@@ -2592,9 +2595,9 @@ export function owed(changes,options,observations=selectorObservations(options))
     // full gate below.
     if (observations.rustInput(path)) add(RUST_INPUT, path, RUST_STEPS, { wide: false });
     // The test timing lint reads every test file and shared fixture module as
-    // data, by its own predicate: exactly those owe its test. Like the Rust
+    // data, by its own predicate: exactly those owe its step. Like the Rust
     // input, this reader places nothing.
-    if (lintsPath(path)) add(TIMING_LINT, path, ["tooling"], { wide: false }, null, [TIMING_LINT_TEST]);
+    if (lintsPath(path)) add(TIMING_LINT, path, ["test-timing"], { wide: false });
 
     // The crate graph.
     const roots = new Set();

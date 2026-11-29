@@ -2585,6 +2585,7 @@ services_smoke() {
 }
 step "services-smoke" services_smoke
 step "test-host" node tooling/gate/test-host-audit.ts
+step "test-timing" node tooling/gate/test-timing.ts
 step "tooling-types" node tooling/gate/tooling-types.ts
 step "gate-inputs" node tooling/gate/owed.mjs --full-census
 step "integrity-runtime" integrity_runtime

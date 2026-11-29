@@ -3,7 +3,9 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //
 //   node tooling/landing/check.ts <commit>             queue it, and wait for its answer
 //   node tooling/landing/check.ts <commit> --no-wait   queue it and return
-//   node tooling/landing/check.ts <commit> --dry-run   its landing steps, deferred steps and estimate
+//   node tooling/landing/check.ts <commit> --dry-run   its landing steps, deferred steps and estimate,
+//                                                      and its owed tree checks run in this pool tree
+//                                                      (0 they ran green, 1 one is red, 3 not run or held)
 //   node tooling/landing/check.ts rerun <id> --step <name> [--trace-rust-inputs]
 //                                                      one step of a refused landing, again, in this tree
 //   node tooling/landing/check.ts status [--json]      the service, the queue, recent answers, the pool
@@ -39,6 +41,7 @@ import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
 import { registerCommandCloser } from '../differential/command-entry/main.ts';
 import { GateResource } from '../gate/gate-resource.ts';
 import { rerunIn } from './rerun.ts';
+import { runTreeChecks, treeCheckSteps } from './dry-run.ts';
 
 /** The landing tree's per-target tests record, which estimates a narrowed tests step. */
 const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
@@ -69,18 +72,44 @@ async function dryRun(root: string, sha: string, argv: string[]): Promise<number
   const costs = option(argv, "--costs") ? resolve(option(argv, "--costs")!) : join(LANDING_HOME, "costs.json");
   // A planning command is heavy work too: it waits its turn at an agent's
   // rank, says what it waits for as the wait starts, and yields to a landing.
-  const hold = await holdSelection("dry-run", sha, join(toplevel() || root, "target"), { report: say });
-  let selected: Selected;
-  try { selected = ruleSelect(root, costs, BUDGET, TEST_COSTS)(base, sha, paths); }
-  finally { await closeSelection(hold); }
-  reportRustRecordDecisions(selected.rustRecords,say);
-  say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
-  console.log(describeSelection(selected.selection));
-  if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
-  if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
-    console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
+  const tree = toplevel();
+  const hold = await holdSelection("dry-run", sha, join(tree || root, "target"), { report: say });
+  try {
+    const selected: Selected = ruleSelect(root, costs, BUDGET, TEST_COSTS)(base, sha, paths);
+    const steps = treeCheckSteps(selected.selection);
+    reportRustRecordDecisions(selected.rustRecords,say);
+    say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
+    console.log(describeSelection(selected.selection, new Set(steps)));
+    if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
+    if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
+      console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
+    }
+    say("the landing runs these again on the change rebased onto the newest main");
+    // The tree checks, in this pool tree at its HEAD: the selection's reservation is handed on to them.
+    if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { say(`tree checks NOT RUN: they run in a task's pool tree; ${tree || process.cwd()} is not one`); return 3; }
+    return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal, { handover: hold }));
+  } finally { await closeSelection(hold); }
+}
+
+/**
+ * Run `work` in the caller's pool tree under its resource lock, cancelled
+ * and drained when the command is stopped: a rerun, or a dry run's tree checks.
+ */
+async function inOwnTree(tree: string, what: string, work: (signal: AbortSignal) => Promise<number>): Promise<number> {
+  const resource = GateResource.tryAcquire(`${tree}.lock`);
+  if (!resource) { say(`${what} cannot acquire the tree resource lock for ${tree}`); return 3; }
+  const abort = new AbortController();
+  let finished!: () => void;
+  const closed = new Promise<void>(resolve => { finished = resolve; });
+  const unregister = registerCommandCloser(what, { cancel: reason => abort.abort(reason), close: () => closed });
+  try {
+    return await work(abort.signal);
+  } catch (error) {
+    say(`${what}: ${(error as Error).message}`);
+    return 2;
+  } finally {
+    try { resource.close(); } finally { finished(); unregister(); }
   }
-  return 0;
 }
 
 /**
@@ -114,20 +143,7 @@ async function rerun(root: string, id: string, step: string, traceRustInputs: bo
   if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { say(`rerun runs in a task's pool tree; ${tree || process.cwd()} is not one`); return 2; }
   const ranked = rankAgentWork("rerun");
   if (ranked !== undefined) return ranked;
-  const resource = GateResource.tryAcquire(`${tree}.lock`);
-  if (!resource) { say(`rerun cannot acquire the tree resource lock for ${tree}`); return 3; }
-  const abort = new AbortController();
-  let finished!: () => void;
-  const closed = new Promise<void>(resolve => { finished = resolve; });
-  const unregister = registerCommandCloser('rerun', { cancel: reason => abort.abort(reason), close: () => closed });
-  try {
-    return await rerunIn(root, tree, id, step, traceRustInputs, abort.signal);
-  } catch (error) {
-    say(`rerun: ${(error as Error).message}`);
-    return 2;
-  } finally {
-    try { resource.close(); } finally { finished(); unregister(); }
-  }
+  return inOwnTree(tree, "rerun", signal => rerunIn(root, tree, id, step, traceRustInputs, signal));
 }
 
 async function wait(root: string, id: string): Promise<number> {

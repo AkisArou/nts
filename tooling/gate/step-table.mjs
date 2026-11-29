@@ -118,6 +118,7 @@ export const STEPS = [
   { name: "tooling-types", slots: 1, treeOnly: true, doc: "every tooling module is strictly checked; legacy diagnostics may only fall" },
   { name: "gate-inputs", slots: 1, treeOnly: true, doc: "the inventory of full-gate inputs may only fall" },
   { name: "test-host", slots: 1, treeOnly: true, doc: "test dependencies obey host observation ownership" },
+  { name: "test-timing", slots: 1, treeOnly: true, doc: "every timer or clock in a test or fixture module is an exact reviewed site" },
   // No committed baseline: the by-hand run (#1136) took 4.9 min wall and
   // 4.8 CPU minutes, 344 s of it waiting for memory a gate step never waits
   // for; the selection itself is two endpoint graphs of about 2 min each.

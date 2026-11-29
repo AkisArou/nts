@@ -8,7 +8,8 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 //
 // The tree is a fixture whose tooling/gate holds the real run.mjs and step
 // table beside a stand-in all.sh: each step does what a file in the fixture's
-// controls says (pass, fail, pressure once, pending lines). The gate's
+// controls says (pass, fail, pressure once, pending lines, or `exec <command>`,
+// the step's real command run in the tree). The gate's
 // environment drops a launcher's variables, so the controls are files
 // (fail-after-<step> fails once <step>, stuck, has started;
 // fail-after-finished-<step> once the runner has drained elastic <step>, which
@@ -83,6 +84,7 @@ if [ "$1" = --call ]; then
     target-dir) printf '%s' "$CARGO_TARGET_DIR" > "$controls/target-dir"; exit 0 ;;
     oracle-context) node --input-type=module -e 'import {readFileSync,writeFileSync} from "node:fs";import {createHash} from "node:crypto";const capture=JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES),parent=readFileSync(${JSON.stringify(join(controls,"parent-record"))},"utf8");writeFileSync(${JSON.stringify(join(controls,"oracle-context.json"))},JSON.stringify({capture,imageSource:JSON.parse(readFileSync(capture.seal.record,"utf8")).source,parentSha256:createHash("sha256").update(readFileSync(parent)).digest("hex"),temporary:JSON.parse(process.env[${JSON.stringify(ENVIRONMENT_CONTEXT)}]).temporary}));'; exit $? ;;
     fail) echo "  $step: a recorded case went wrong"; exit 1 ;;
+    "exec "*) eval "\${control#exec }"; exit $? ;;
     pending) echo "  pending: tests/x/a.ts is not recorded in results/x.tsv yet"; echo "  improved, record pending: tests/x/b.ts refused -> pass"; echo "  refresh requested: memory-census: x in results/memory-census/x.json"; exit 0 ;;
     pressure) [ -e "$controls/$step.pressured" ] && exit 0; : > "$controls/$step.pressured"; instrument INSTRUMENT memory-pressure "memory: 9.0 GB available" ;;
     always-pressure) instrument INSTRUMENT memory-pressure "memory: 9.0 GB available" ;;

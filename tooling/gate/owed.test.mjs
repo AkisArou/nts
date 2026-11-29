@@ -785,30 +785,34 @@ test("a leaf tooling change owes the cheap tree checks and only the test files t
     const own=policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.test.ts",added}]));
     assert.ok(Array.isArray(own)&&own.includes("tooling/gate/ledger-history.test.ts"),String(own));
   }
-  // A new test owes itself and the lint that reads every test file.
-  const fresh=policy.toolingOwed(owed([{path:"tooling/gate/new-leaf.test.ts",added:true}]));
-  assert.deepEqual(fresh,["tooling/gate/new-leaf.test.ts","tooling/gate/test-timing.test.ts"]);
+  // A new test owes itself and the lint step that reads every test file.
+  const freshRules=owed([{path:"tooling/gate/new-leaf.test.ts",added:true}]);
+  assert.deepEqual(policy.toolingOwed(freshRules),["tooling/gate/new-leaf.test.ts"]);
+  assert.ok(gateSteps(freshRules).includes("test-timing"),gateSteps(freshRules).join(" "));
+  // Control: an ordinary module is no test code, so it owes no timing lint.
+  assert.ok(!steps.includes("test-timing"),steps.join(" "));
 });
 
-test("a whole-tree lint that reads files as data owes its test for a fixture module or a test file it scans",()=>{
-  // #1143 went red on test-timing.test.ts alone after a fixture module gained
+test("a whole-tree lint that reads files as data owes its step for a fixture module or a test file it scans",()=>{
+  // #1143 went red on the timing lint alone after a fixture module gained
   // sleep loops: the lint reads every test file and fixture module as data.
   for(const path of ["tooling/landing/run-fixture.ts","tooling/landing/queue.test.ts","tooling/gate/new-scanned.test.ts"]){
-    const files=policy.toolingOwed(owed([{path,added:path.includes("new-")}]));
-    assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts"),path+": "+String(files));
+    const rules=owed([{path,added:path.includes("new-")}]),files=policy.toolingOwed(rules);
+    assert.ok(gateSteps(rules).includes("test-timing"),path+": "+gateSteps(rules).join(" "));
+    assert.ok(Array.isArray(files)&&!files.includes("tooling/gate/test-timing.test.ts"),path+" owes the step, not the lint's unit tests: "+String(files));
   }
 });
 
 test("every whole-tree lint that scans tests or fixtures as data stays owed for any test or fixture change, in the mode the landing reads",()=>{
-  // The timing lint is a tooling test; the host and source audits are the
-  // test-host step; the Rust layout lint runs first in the tests step.
+  // The timing lint is the test-timing step; the host and source audits are
+  // the test-host step; the Rust layout lint runs first in the tests step.
   const accepted=rustSelectorTrust(fileURLToPath(new URL("../..",import.meta.url)));
   for(const change of [{path:"tooling/gate/ledger-history.test.ts",added:false},{path:"tooling/gate/new-guarded.test.ts",added:true},{path:"tooling/landing/run-fixture.ts",added:false}]){
     const path=change.path,changes=[{...change,deleted:false}],mode=policy.corpusMode(changes,accepted);
     assert.equal(mode,"declared",path+" is a tooling-only change");
-    const rules=owed(changes,{...accepted,corpusProjects:mode}),files=policy.toolingOwed(rules);
+    const rules=owed(changes,{...accepted,corpusProjects:mode});
     assert.ok(gateSteps(rules).includes("test-host"),path+" owes the host and source audits");
-    assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts"),path+": "+String(files));
+    assert.ok(gateSteps(rules).includes("test-timing"),path+" owes the timing lint");
   }
   for(const path of ["compiler/core/tests/integration.rs","tests/programs/arith/src/main.ts"]){
     const changes=[{path,added:false,deleted:false}];
@@ -818,8 +822,9 @@ test("every whole-tree lint that scans tests or fixtures as data stays owed for 
     assert.ok(steps.includes("test-host"),path+" owes the host and source audits");
     if(path.endsWith(".rs"))assert.ok(steps.includes("tests"),path+" owes the tests step, which checks the layout first");
   }
-  // Control: a module no lint scans owes none of the lint's tests.
-  const control=policy.toolingOwed(owed([{path:"tooling/landing/rerun.ts",added:false,deleted:false}],{...accepted,corpusProjects:"declared"}));
+  // Control: a module no lint scans owes neither the lint nor its tests.
+  const controlRules=owed([{path:"tooling/landing/rerun.ts",added:false,deleted:false}],{...accepted,corpusProjects:"declared"}),control=policy.toolingOwed(controlRules);
+  assert.ok(!gateSteps(controlRules).includes("test-timing"),gateSteps(controlRules).join(" "));
   assert.ok(Array.isArray(control)&&!control.includes("tooling/gate/test-timing.test.ts"),String(control));
 });
 
@@ -827,7 +832,8 @@ test("the timing lint and its reviewed list keep their own narrow reach, outside
   // owed.mjs reads only the lint's path predicate (test-code.ts), so the lint
   // and the reviewed list it checks stay out of the runner's closure.
   for(const path of ["tooling/gate/test-timing-reviewed.ts","tooling/gate/test-timing.ts"]){
-    const files=policy.toolingOwed(owed([{path,added:false}]));
+    const rules=owed([{path,added:false}]),files=policy.toolingOwed(rules);
+    assert.ok(gateSteps(rules).includes("test-timing"),path+" is the step's own command: "+gateSteps(rules).join(" "));
     assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts")&&files.length<20,path+": "+String(files));
   }
 });
@@ -975,7 +981,8 @@ test("the offline Node migration inventory owes its discovered tooling tests", (
     const rules = owed([{path, added}]);
     assert.ok(rules.some(rule => rule.name === "the node migration work-list inventory"));
     assert.ok(!rules.some(rule => rule.full), path);
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", "tooling", "tooling-types"], path);
+    // A test file is test code, which the timing lint reads.
+    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
     for (const step of ["addons", "profile", "integrity", "bench-agree", "interop"])
       assert.ok(!gateSteps(rules).includes(step), `${path} does not execute ${step}`);
   }
@@ -987,7 +994,8 @@ test("the offline Node transcription proof owes its discovered tooling tests", (
     const rules = owed([{path, added}]);
     assert.ok(rules.some(rule => rule.name === "the node transcription proof"));
     assert.ok(!rules.some(rule => rule.full), path);
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", "tooling", "tooling-types"], path);
+    // A test file is test code, which the timing lint reads.
+    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
   }
   assert.ok(owed([{path:"tooling/conformance/unplaced-transcription.mjs",added:true}]).some(rule => rule.full));
 });
@@ -1488,7 +1496,7 @@ test("the node harness owes only what every change owes", () => {
 test("the finite Node preload planner and the harness it reads owe their tooling consumer",()=>{
   const always=stepsFor("tooling/gate/times.tsv");
   for(const path of ["tooling/conformance/node-preloads.ts","tooling/conformance/node-preloads.test.ts","tooling/conformance/run.mjs","tooling/conformance/run-one.mjs","tooling/conformance/tmpdir.mjs","tooling/conformance/common.mjs"])
-    assert.deepEqual([...stepsFor(path)].sort(),[...new Set([...always,"tooling"])].sort(),path);
+    assert.deepEqual([...stepsFor(path)].sort(),[...new Set([...always,"tooling",...(path.includes(".test.")?["test-timing"]:[])])].sort(),path);
 });
 
 test("the declared host project reader places its own configuration",()=>{

@@ -1,5 +1,5 @@
-// The check command's own behaviour: status, withdraw, retry, rerun, and the
-// refusals it makes before doing anything.
+// The check command's own behaviour: status, withdraw, retry, rerun, the dry
+// run's tree checks, and the refusals it makes before doing anything.
 //
 //   node --test tooling/landing/check.test.ts
 //
@@ -26,6 +26,11 @@ import { recordedHost, rerunIn } from './rerun.ts';
 import { gitArguments } from '../gate/git-arguments/main.ts';
 import { oracleWorkspaceEnvironment } from '../differential/oracle-workspace-fixture.ts';
 import { FIXTURE_DEPENDENCY_CACHE } from '../gate/cache-capabilities.ts';
+import { copyModuleClosure } from '../gate/module-closure-fixture.ts';
+import { STEPS } from '../gate/step-table.mjs';
+import { REVIEWED_TEST_TIMING } from '../gate/test-timing-reviewed.ts';
+import { runTreeChecks, treeCheckSteps } from './dry-run.ts';
+import type { StepRow } from './selection.ts';
 
 const CHECK = fileURLToPath(new URL("./check.ts", import.meta.url));
 
@@ -292,4 +297,117 @@ test("a recorded environment gives only host capabilities: another name refuses 
   assert.throws(() => recordedHost({ environment: { host: { HOME: home, NTS_GATE_SLOTS: "4" } } }), /names NTS_GATE_SLOTS, which is not a host capability/);
   assert.throws(() => recordedHost({ environment: { host: { JAVA_HOME: "/no/such/jdk" } } }), /recorded JAVA_HOME \/no\/such\/jdk no longer exists/);
   assert.throws(() => recordedHost({}), /records no host environment/);
+});
+
+test("a dry run runs exactly the owed landing steps the step table marks treeOnly", () => {
+  const landing = (...steps: string[]) => ({ landing: steps.map(step => ({ step, form: "as-is" as const, seconds: 1, cost: { cpu: 1, measured: false, source: "default" } })) });
+  assert.deepEqual(treeCheckSteps(landing("build", "tests", "tooling", "test-host", "test-timing", "tooling-types", "old-paths", "services-smoke")),
+    ["test-host", "test-timing", "tooling-types", "old-paths"], "the build, tests, tooling and the live-state smoke stay estimates");
+  assert.deepEqual(treeCheckSteps(landing("build", "tests")), []);
+  // The step table's own property chooses them: a row that loses it is no tree check.
+  assert.deepEqual(treeCheckSteps(landing("test-host", "tooling"), [{ name: "test-host" }, { name: "tooling", treeOnly: true }]), ["tooling"]);
+  const rows = new Map((STEPS as readonly StepRow[]).map(row => [row.name, row]));
+  for (const step of ["test-host", "test-timing", "tooling-types", "old-paths"]) assert.equal(rows.get(step)?.treeOnly, true, step);
+});
+
+/**
+ * A run fixture's tree holding the real test-host and test-timing audits as
+ * those steps' commands, committed clean, with `source` as one test file.
+ * The timing lint's reviewed list is the real one, less the files this tree
+ * does not hold, whose reviews would otherwise be missing sites.
+ */
+function auditTree(t: TestContext) {
+  const f = fixture(t);
+  const git = (...args: string[]) => execFileSync("git", gitArguments(args), { cwd: f.tree, env: { ...f.options([]).env, GIT_CONFIG_GLOBAL: "/dev/null" }, encoding: "utf8" }).trim();
+  copyModuleClosure(["tooling/gate/test-host-audit.ts", "tooling/gate/test-timing.ts"], f.tree);
+  writeFileSync(join(f.tree, "tooling/gate/test-timing-reviewed.ts"), `export type ReviewedTiming = {file:string;source:string;kind:string;reason:string;count:number};
+export const REVIEWED_TEST_TIMING: readonly ReviewedTiming[] = ${JSON.stringify(REVIEWED_TEST_TIMING.filter(row => existsSync(join(f.tree, row.file))))};\n`);
+  for (const dir of ["compiler", "runtime", "tooling/dry-run-case"]) mkdirSync(join(f.tree, dir), { recursive: true });
+  writeFileSync(join(f.tree, ".gitignore"), "target/\n");
+  f.control("test-host", `exec node ${JSON.stringify(join(f.tree, "tooling/gate/test-host-audit.ts"))}`);
+  f.control("test-timing", `exec node ${JSON.stringify(join(f.tree, "tooling/gate/test-timing.ts"))}`);
+  const commit = (source: string) => {
+    writeFileSync(join(f.tree, "tooling/dry-run-case/wait.test.ts"), source);
+    git("add", "-A");
+    git("-c", "user.name=dry run control", "-c", "user.email=dry-run@example.invalid", "commit", "-qm", "dry-run case");
+    return git("rev-parse", "HEAD");
+  };
+  const caller = oracleWorkspaceEnvironment(t, f.cache), home = join(f.own, "landing");
+  /** The dry run's tree checks on `sha`, with the fixture's build and owned controls: status, printed lines and runner requests. */
+  const dryRun = async (sha: string, steps = ["test-host", "test-timing"]) => {
+    const lines: string[] = [], requests: RunOptions[] = [];
+    const log = t.mock.method(console, "log", (line: unknown) => { lines.push(String(line)); });
+    try {
+      const status = await runTreeChecks(f.tree, f.tree, sha, steps, 30, new AbortController().signal, {
+        home, owned: f.options([]).owned, caller,
+        runSteps: (options: RunOptions) => { requests.push(options); return runLanding({ ...options, target: f.target, build: f.options([]).build }); },
+      });
+      return { status, out: lines.join("\n"), requests };
+    } finally { log.mock.restore(); }
+  };
+  return { f, commit, dryRun };
+}
+
+// The audits read this file too: its case's clock and timer are spelled apart.
+const CLOCK = ["Date", "now()"].join("."), SLEEP = ["set", "Timeout"].join("");
+const UNOWNED = `import { test } from "node:test";
+test("waits for its worker", async () => {
+  const started = ${CLOCK};
+  await new Promise(resolve => ${SLEEP}(resolve, 50));
+  if (started < 0) throw Error("unreachable");
+});
+`;
+const OWNED = `import { test } from "node:test";
+import { EventEmitter, once } from "node:events";
+test("waits for its worker", async () => {
+  const worker = new EventEmitter();
+  queueMicrotask(() => worker.emit("ready"));
+  await once(worker, "ready");
+});
+`;
+
+test("a dry run's tree checks refuse an unowned clock read and an unreviewed timer by their lines, and pass the commit that waits on the event", async t => {
+  const a = auditTree(t);
+  const red = await a.dryRun(a.commit(UNOWNED));
+  assert.equal(red.status, 1, red.out);
+  const [request] = red.requests;
+  assert.deepEqual(request!.steps, ["test-host", "test-timing"]);
+  assert.equal(request!.failFast, false, "a dry run's first FAIL cancels nothing");
+  assert.equal(request!.priority, "agent");
+  assert.ok(request!.run.includes("dry-run-"), request!.run);
+  assert.match(red.out, /FAIL\s+test-host /);
+  assert.match(red.out, /FAIL\s+test-timing /, "the other red audit ran to its own verdict");
+  assert.match(red.out, /^ {4}tooling\/dry-run-case\/wait\.test\.ts:3: clock read outside its owner: Date\.now\(\)$/m);
+  assert.match(red.out, /^ {4}tooling\/dry-run-case\/wait\.test\.ts:4: unreviewed test timing: await new Promise\(resolve => set[T]imeout\(resolve, 50\)\);/m);
+  assert.match(red.out, /tree checks red in \d+\.\d s, the dry run's added wall time/);
+  // The control: the same test, waiting on the real event.
+  const green = await a.dryRun(a.commit(OWNED));
+  assert.equal(green.status, 0, green.out);
+  assert.match(green.out, /PASS\s+test-host /);
+  assert.match(green.out, /PASS\s+test-timing /);
+  assert.doesNotMatch(green.out, /outside its owner|unreviewed test timing/);
+  assert.match(green.out, /tree checks green in \d+\.\d s, the dry run's added wall time/);
+});
+
+test("a dry run runs no tree check where the tree cannot stand for the commit, and says why", async t => {
+  const a = auditTree(t);
+  const first = a.commit(OWNED), second = a.commit(UNOWNED);
+  const refused = async (sha: string, status: number, pattern: RegExp) => {
+    const ran = await a.dryRun(sha);
+    assert.equal(ran.status, status, ran.out);
+    assert.match(ran.out, pattern);
+    assert.deepEqual(ran.requests, [], "nothing ran");
+  };
+  await refused(first, 2, new RegExp(`tree checks NOT RUN: .*HEAD ${second.slice(0, 12)} is not ${first.slice(0, 12)}`));
+  const lock = join(a.f.tree, "target/.gate-run.lock");
+  mkdirSync(join(a.f.tree, "target"), { recursive: true });
+  writeFileSync(lock, `${process.pid} ${join(a.f.own, "runs/live")}\n`);
+  await refused(second, 3, /tree checks NOT RUN: the gate runner \(pid \d+, .*\) owns /);
+  rmSync(lock);
+  writeFileSync(join(a.f.tree, "tooling/dry-run-case/wait.test.ts"), OWNED);
+  await refused(second, 2, /tree checks NOT RUN: the dry run checks a commit, and this tree has uncommitted changes/);
+  // Control: with nothing owed, nothing runs and nothing is refused.
+  const none = await a.dryRun(second, []);
+  assert.equal(none.status, 0, none.out);
+  assert.match(none.out, /tree checks: the change owes none/);
 });

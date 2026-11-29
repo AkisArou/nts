@@ -100,7 +100,7 @@ Nothing reaches `main` except through the landing check
 ([`docs/workflow.md`](docs/workflow.md)). From your pool tree:
 
 ```sh
-node tooling/landing/check.ts <commit> --dry-run   # the steps it runs, the deferred ones, the estimate
+node tooling/landing/check.ts <commit> --dry-run   # the steps, the deferred ones, the estimate; runs the owed tree checks
 node tooling/landing/check.ts <commit>             # queue it; run it in the background
 node tooling/landing/check.ts rerun <id> --step <name>   # run one step of a refused landing again, in your tree
 ```
@@ -212,8 +212,10 @@ against a pin). They take minutes, and they caught seventeen regressions that
 fixtures, examples and blockers did not.
 
 **A tooling-only change proves with its focused tests and `node
-tooling/landing/check.ts <commit> --dry-run`**, without `inner.ts`.
-Tooling-only means every path is tooling TypeScript, a tooling script or
+tooling/landing/check.ts <commit> --dry-run`**, without `inner.ts`. The
+dry run runs the change's owed tree checks (the source audits such as
+test-host and test-timing) at the commit, in your clean pool tree, and exits
+0 only when they pass. Tooling-only means every path is tooling TypeScript, a tooling script or
 docs; Rust under `tooling/` (any Cargo package's directory) is not. Its
 landing owes the tree checks and the tooling test files its change reaches
 (the tests whose declared imports and readers include a changed path), less

@@ -5442,3 +5442,17 @@ reflog, and the revert read are notes when they cannot be read. The open
 issues' texts are read once per sweep, shared with the run folders' guard;
 every other guard is read again before each removal. The hand pruner of cited
 folders keeps its record reader.
+
+## A dry run runs the owed tree checks (11-29)
+
+On 11-29 five tooling changes were refused after a green dry run: two on
+test-host (#1108, #1195) and three on the timing lint (#1199, #1115, #1197).
+The dry run listed those audits without running them, though each takes
+seconds. #1207 makes the dry run run the owed landing steps the step table
+marks `treeOnly`, through the landing's runner, as `rerun` runs a step, so no
+second audit path can drift from the landing's. The step table's property
+chooses them, not a list. The timing lint, a whole-tree source audit that ran
+as one assertion inside the tooling suite, became the `test-timing` step,
+owed by the test files and fixture modules it reads and by its own modules;
+its unit cases stay in the suite. A dry run's tree checks run to the end
+(no fail-fast) so one run names every red audit; the landing keeps fail-fast.

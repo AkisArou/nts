@@ -151,6 +151,8 @@ export type RunOptions = {
   attempts?: number;
   /** Installed toolchains; private fixtures supply their own installation root. */
   nodeInstallations?: string;
+  /** Whether the first FAIL cancels the other steps: true (the landing's) unless a dry run says false. */
+  failFast?: boolean;
   /** The most any step may run, in seconds: the landing check's ceiling (step-bound.ts's landingCeiling). */
   ceiling?: number;
   /** A submission's durable withdrawal watch, never an environment policy. */
@@ -408,7 +410,8 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       ...(options.steps.includes('doctests')?{NTS_BUILD_DOCTESTS:'1',NTS_DOCTEST_PREPARATION:join(run,'doctest-build.json')}:{}),
       ...STANDING_GATE_POLICY,
       // The first red step ends the landing: the rest are cancelled, not waited for.
-      NTS_GATE_FAIL_FAST: "1",
+      // A dry run's tree checks run to the end instead, so one run names every red one.
+      ...(options.failFast === false ? {} : { NTS_GATE_FAIL_FAST: "1" }),
       NTS_MEMORY_PRIORITY: runRank(options),
       // The scopes the rules narrowed a step to: the touched crates' doc tests, the interop projects a change reaches.
       ...(options.doctests && options.steps.includes("doctests") ? { NTS_DOCTEST_CRATES: options.doctests } : {}),

@@ -514,7 +514,7 @@ test("the real unchanged selector reaches a newly added census test without a co
   assert.deepEqual(selected.candidateNewPaths?.paths,[path]);
   assert.ok(selected.checks.steps.includes("tooling"));
   assert.equal(selected.views.some(view=>view.rules.some(rule=>rule.name==="owes the full gate")),false);
-  assert.deepEqual([...selected.checks.steps].sort(),["build","old-paths","test-host","tooling","tooling-types"],"a tooling leaf owes no Rust step");
+  assert.deepEqual([...selected.checks.steps].sort(),["build","old-paths","test-host","test-timing","tooling","tooling-types"],"a tooling leaf owes no Rust step, and a new test owes the timing lint");
   assert.ok(selected.checks.tooling?.split("\n").includes(path),"the new test owes itself");
   assert.ok(selected.checks.tooling!.split("\n").length<20,"and the few files whose type project reads it, never the whole suite");
 });

@@ -376,16 +376,17 @@ export function machineBudget(cores: number, seconds = 600): Budget {
 // ---------------------------------------------------------------------------
 const minutes = (seconds: number) => seconds >= 60 ? `${(seconds / 60).toFixed(1)} min` : `${Math.round(seconds)} s`;
 
-export function describeSelection(selection: Selection): string {
+/** `runs`: the steps a dry run runs now (dry-run.ts); every other row is an estimate. */
+export function describeSelection(selection: Selection, runs?: ReadonlySet<string>): string {
   const lines: string[] = [];
   const { estimate: e, budget } = selection;
-  lines.push(`landing steps (${selection.landing.length}):`);
+  lines.push(runs ? `landing steps (${selection.landing.length}; the dry run runs the ${runs.size} marked "runs now", and estimates the rest):` : `landing steps (${selection.landing.length}):`);
   // The build, then what never moves, what may, and the tree checks last.
   const rank = (s: Landing) => s.step === "build" ? 0 : ["as-is", "fixtures", "sample", "prerequisite", "tree"].indexOf(s.form) + 1;
   for (const step of [...selection.landing].sort((a, b) => rank(a) - rank(b) || (a.step < b.step ? -1 : 1))) {
     const stands = step.for ? ` for ${step.for.join(" ")}` : "";
     const cost = step.cost.measured ? `cpu ${Math.round(step.cost.cpu)} s (${step.cost.source})` : `not measured: ${step.form === "tree" ? "seconds, as the step table says" : "a minute at full width"}`;
-    lines.push(`  ${step.step.padEnd(24)} ${step.form.padEnd(8)} ~${minutes(step.seconds).padEnd(8)} ${cost}${stands}`);
+    lines.push(`  ${step.step.padEnd(24)} ${step.form.padEnd(8)} ~${minutes(step.seconds).padEnd(8)} ${cost}${stands}${runs?.has(step.step) ? "; runs now" : ""}`);
   }
   const groups = new Map<Why, Deferred[]>();
   for (const d of selection.deferred) groups.set(d.why, [...(groups.get(d.why) ?? []), d]);
