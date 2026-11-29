@@ -147,7 +147,8 @@ import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {prepareGateDoctests} from './doctest-preparation.ts';
-import {TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
+import {TreeAuditError,TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
+import {startTreeWalker} from './tree-walker.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -529,6 +530,8 @@ let lifecycle;
 let diagnosticsFailure;
 /** What the steps wrote inside the checked tree (tree-writes.ts); listed before the first step starts. @type {TreeWriteAudit|undefined} */
 let treeAudit;
+/** The thread the audit's listings run on (tree-walker.ts). @type {import('./tree-walker.ts').TreeWalker|undefined} */
+let treeWalker;
 /**
  * Steps that ended and whose listing has not yet come back: their verdict
  * may still turn FAIL, so nothing that needs or follows them starts, and the
@@ -2006,6 +2009,11 @@ async function writeSummary() {
   identities.node = process.version;
   for (const name of plan) if (!results.has(name)) finish(name, "NOT RUN", interrupted ?? "never scheduled", interrupted ? { stopped: true } : {});
   await treeAudit?.scan();
+  // The last listing is in: the walker's thread is done.
+  if (treeWalker) {
+    treeWalker.stop();
+    try { await treeWalker.closed; } catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`tree audit: ${String(error)}\n`); }
+  }
   for (const name of treeAudit?.unclaimed() ?? []) failTreeWrites(name);
   holdUnaudited();
 
@@ -2358,7 +2366,12 @@ if (!stopping && !setupFailure && !dependencySealFailure) {
   // prepares, so no step can start before it.
   const tracked = existsSync(join(ROOT, ".git"))
     ? spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }) : null;
+  // A walker that cannot start leaves the audit unable to list: it holds the run.
+  try { treeWalker = startTreeWalker(env, line => process.stderr.write(`${line}\n`)); }
+  catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`tree audit: its walker did not start: ${String(error)}\n`); }
+  const walker = treeWalker;
   treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
+    list: walker ? (root, excluded) => walker.list(root, excluded) : () => { throw new TreeAuditError("the tree audit's walker did not start"); },
     tracked: tracked === null ? new Set() : tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
       : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
   await treeAudit.begin();

@@ -4,9 +4,10 @@
 // cannot list the tree holds the run's passing steps.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
+import {lstatSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
+import {startTreeWalker} from './tree-walker.ts';
 import {join} from 'node:path';
-import {KNOWN_WRITERS,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing} from './tree-writes.ts';
+import {KNOWN_WRITERS,TreeAuditError,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing,type TreeWalkIo} from './tree-writes.ts';
 import {verdictOf} from '../full-check/measure.ts';
 import {gateInterruption} from '../landing/run.ts';
 import {instrumentPolicy} from './step-result.ts';
@@ -134,9 +135,9 @@ test('an entry re-created at the same path is a replacement, even on the inode i
 test('the walk sees a directory removed and made again as replaced',async t=>{
   const root=testScratch(t,'tree-recreate');
   mkdirSync(join(root,'target'),{recursive:true});writeFileSync(join(root,'target/x'),'');
-  const before=await listTree(root,[]);
+  const before=listTree(root,[]);
   rmSync(join(root,'target'),{recursive:true});mkdirSync(join(root,'target'));writeFileSync(join(root,'target/x'),'');
-  const replaced=diffListings(before,await listTree(root,[])).find(c=>c.path==='target');
+  const replaced=diffListings(before,listTree(root,[])).find(c=>c.path==='target');
   assert.equal(replaced?.replaced,true,JSON.stringify(replaced));
 });
 
@@ -152,20 +153,67 @@ test('the walk excludes the sanctioned outputs, records links without following 
   mkdirSync(join(root,'src'));writeFileSync(join(root,'src/a.ts'),'');
   const outside=testScratch(t,'tree-walk-outside');writeFileSync(join(outside,'big'),'');
   symlinkSync(outside,join(root,'third_party'));
-  const listing=await listTree(root,sanctionedOutputs(root,join(root,'target')));
+  const listing=listTree(root,sanctionedOutputs(root,join(root,'target')));
   assert.deepEqual([...listing.keys()].sort(),['.','src','src/a.ts','third_party']);
   assert.equal(listing.get('third_party')?.link,outside);
   mkdirSync(join(root,'locked/inner'),{recursive:true});writeFileSync(join(root,'locked/inner/f'),'');chmodSync(join(root,'locked'),0o000);
   mkdirSync(join(root,'unsearchable'));writeFileSync(join(root,'unsearchable/f'),'');chmodSync(join(root,'unsearchable'),0o444);
   try {
-    const locked=await listTree(root,['target']);
+    const locked=listTree(root,['target']);
     assert.deepEqual([...locked.keys()].sort(),['.','locked','src','src/a.ts','third_party','unsearchable']);
     assert.match(locked.get('locked')!.unreadable!,/EACCES/);
     assert.match(locked.get('unsearchable')!.unreadable!,/EACCES/);
   } finally { chmodSync(join(root,'locked'),0o755);chmodSync(join(root,'unsearchable'),0o755); }
   chmodSync(root,0o000);
-  try { await assert.rejects(listTree(root,['target']),/the tree audit cannot read the tree/); }
+  try { assert.throws(()=>listTree(root,['target']),/the tree audit cannot read the tree/); }
   finally { chmodSync(root,0o755); }
+});
+
+test('a directory\'s entry is the stat that brackets the read of its members',t=>{
+  // A writer adds d/new after the walk stat'ed d from its parent and before
+  // it reads d: the listing must hold d at the mtime that goes with d/new,
+  // or the next listing sees d's membership move with no member that did.
+  const root=testScratch(t,'tree-bracket');
+  mkdirSync(join(root,'d'));writeFileSync(join(root,'d/old'),'');
+  const stale=lstatSync(join(root,'d'),{bigint:true});
+  let added=false;
+  const io:TreeWalkIo={lstat:path=>lstatSync(path,{bigint:true}),readlink:path=>readlinkSync(path),
+    readdir:path=>{if(path===join(root,'d')&&!added){added=true;writeFileSync(join(root,'d/new'),'');}return readdirSync(path);}};
+  const listing=listTree(root,[],io);
+  assert.ok(listing.has('d/new'));
+  assert.notEqual(listing.get('d')!.mtimeNs,stale.mtimeNs,'the stat before the read would have been kept');
+  assert.equal(listing.get('d')!.mtimeNs,lstatSync(join(root,'d'),{bigint:true}).mtimeNs);
+  assert.deepEqual(diffListings(listing,listTree(root,[])),[]);
+  // A member added between the read and the stat after it is read again.
+  let late=false;
+  const racing:TreeWalkIo={...io,readdir:path=>{const names=readdirSync(path);if(path===join(root,'d')&&!late){late=true;writeFileSync(join(root,'d/later'),'');}return names;}};
+  const again=listTree(root,[],racing);
+  assert.ok(again.has('d/later'));
+  assert.deepEqual(diffListings(again,listTree(root,[])),[]);
+});
+
+test('only a permission refusal is the tree\'s state; any other walk error fails the listing',t=>{
+  const root=testScratch(t,'tree-errors');mkdirSync(join(root,'d'));
+  const failing=(code:string):TreeWalkIo=>({lstat:path=>lstatSync(path,{bigint:true}),readlink:path=>readlinkSync(path),
+    readdir:path=>{if(path===join(root,'d'))throw Object.assign(new Error(`${code}: on d`),{code});return readdirSync(path);}});
+  assert.match(listTree(root,[],failing('EACCES')).get('d')!.unreadable!,/EACCES/);
+  assert.match(listTree(root,[],failing('EPERM')).get('d')!.unreadable!,/EPERM/);
+  for(const code of ['EMFILE','ENFILE','EIO','ENOMEM'])assert.throws(()=>listTree(root,[],failing(code)),(error:unknown)=>error instanceof TreeAuditError&&new RegExp(`cannot read d: ${code}`).test((error as Error).message),code);
+});
+
+test('the walker thread lists as listTree does, fails a listing as the audit\'s own, and stops by message',async t=>{
+  const root=testScratch(t,'tree-walker');
+  mkdirSync(join(root,'src'));writeFileSync(join(root,'src/a.ts'),'');symlinkSync('src',join(root,'link'));
+  const tree=join(root,'src');
+  const lines:string[]=[];
+  const walker=startTreeWalker({...fixtureEnvironment(t),...gateFixtureMemory(join(root,'memory'),root)},line=>lines.push(line));
+  try {
+    assert.deepEqual(await walker.list(tree,[]),listTree(tree,[]));
+    await assert.rejects(walker.list(join(root,'missing'),[]),(error:unknown)=>error instanceof TreeAuditError&&/cannot read the tree/.test((error as Error).message));
+  } finally { walker.stop(); }
+  await walker.closed;
+  assert.ok(lines.some(line=>/^worker drain: .*"label":"tree walker","stage":"exit".*"problem":null/.test(line)),lines.join('\n'));
+  await assert.rejects(walker.list(root,[]),/the tree audit's walker exited/);
 });
 
 test('an entry unreadable before the first step fails the audit by name',async()=>{

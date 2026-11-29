@@ -39,7 +39,7 @@
 // reported, with that issue, and changes no verdict; any other write is red.
 // Each writer's fix deletes its entry in the same commit.
 
-import { lstat, readdir, readlink } from "node:fs/promises";
+import { lstatSync, readdirSync, readlinkSync, type BigIntStats } from "node:fs";
 import { join, relative, isAbsolute, sep } from "node:path";
 
 /** An entry's identity; `unreadable` says why the walk could not enter or read it. */
@@ -139,68 +139,89 @@ export function sanctionedOutputs(root: string, target: string): string[] {
 
 export class TreeAuditError extends Error {}
 
-/** At most `width` calls in flight: the runner's own file system calls share libuv's pool with the walk. */
-function limiter(width: number): <T>(call: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const waiting: (() => void)[] = [];
-  return async call => {
-    if (active >= width) await new Promise<void>(resolve => waiting.push(resolve));
-    active++;
-    try { return await call(); }
-    finally { active--; waiting.shift()?.(); }
-  };
-}
-
-const gone = (error: unknown) => { const code = (error as NodeJS.ErrnoException).code; return code === "ENOENT" || code === "ENOTDIR"; };
+const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const gone = (error: unknown) => code(error) === "ENOENT" || code(error) === "ENOTDIR";
+/** Only a permission refusal is the tree's state; any other error is the walk's own. */
+const refused = (error: unknown) => code(error) === "EACCES" || code(error) === "EPERM";
 const why = (error: unknown) => (error as Error).message;
+/** How often a directory is read again while its membership keeps moving under the walk. */
+const STABLE_READS = 5;
 
 /**
  * Every entry under `root` but the excluded relative paths, without following
- * a link. A directory the walk cannot enter, or whose entries it cannot stat,
- * is listed with `unreadable` and nothing below it; only the root itself
- * unreadable fails the listing.
+ * a link. A directory the walk may not enter, or whose entries it may not
+ * stat, is listed with `unreadable` and nothing below it. Any other error
+ * (EMFILE, EIO, ENOMEM, ...) fails the listing: it says nothing about what a
+ * step did. Synchronous: the runner calls it on a thread of its own
+ * (tree-walker.ts).
+ *
+ * A directory's entry is the stat that brackets the read of its members: it
+ * is stat'ed again after its read, and read again while that moved its mtime,
+ * so the listing never holds members newer than its directory's mtime, nor
+ * an mtime newer than its members.
  */
-export async function listTree(root: string, excluded: readonly string[], width = 16): Promise<TreeListing> {
+/** The file system calls a walk makes; a test supplies its own. */
+export type TreeWalkIo = { lstat: (path: string) => BigIntStats; readdir: (path: string) => string[]; readlink: (path: string) => string };
+const liveIo: TreeWalkIo = { lstat: path => lstatSync(path, { bigint: true }), readdir: path => readdirSync(path), readlink: path => readlinkSync(path) };
+
+export function listTree(root: string, excluded: readonly string[], io: TreeWalkIo = liveIo): TreeListing {
   const skip = new Set(excluded);
   const listing: TreeListing = new Map();
-  const call = limiter(width);
-  const entryOf = (stat: import("node:fs").BigIntStats): TreeEntry => {
+  const entryOf = (stat: BigIntStats): TreeEntry => {
     const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
     return { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino, birthNs: stat.birthtimeNs };
   };
-  const unreadable = (rel: string, error: unknown) => {
-    if (rel === "") throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${why(error)}`);
-    const entry = listing.get(rel);
-    if (entry) entry.unreadable ??= why(error);
+  const failed = (path: string, error: unknown) => new TreeAuditError(`the tree audit cannot read ${path || "the tree " + root}: ${why(error)}`);
+  /** The directory's members, and the stat its read is consistent with; null once it is gone. */
+  const members = (dir: string, rel: string, before: BigIntStats): { names: string[]; stat: BigIntStats } | null | "unreadable" => {
+    for (let read = 1; ; read++) {
+      let names: string[], after: BigIntStats;
+      try { names = io.readdir(dir); after = io.lstat(dir); }
+      catch (error) {
+        if (gone(error) && rel !== "") return null;
+        if (refused(error) && rel !== "") { listing.get(rel)!.unreadable ??= why(error); return "unreadable"; }
+        throw failed(rel, error);
+      }
+      if (after.mtimeNs === before.mtimeNs && after.ino === before.ino || read === STABLE_READS) return { names, stat: after };
+      before = after;
+    }
   };
-  const visit = async (dir: string, rel: string): Promise<void> => {
-    let names: string[];
-    // Removed while it was walked: its parent's mtime carries the change.
-    try { names = await call(() => readdir(dir)); }
-    catch (error) { if (gone(error) && rel !== "") return; unreadable(rel, error); return; }
-    await Promise.all(names.map(async name => {
+  const visit = (dir: string, rel: string, stat: BigIntStats): void => {
+    const read = members(dir, rel, stat);
+    if (read === null) { listing.delete(rel); return; }
+    if (read === "unreadable") return;
+    const own = entryOf(read.stat);
+    listing.set(rel === "" ? "." : rel, rel === "" ? own : { ...own, ...(listing.get(rel)?.unreadable ? { unreadable: listing.get(rel)!.unreadable } : {}) });
+    for (const name of read.names) {
       const path = rel === "" ? name : `${rel}/${name}`;
-      if (skip.has(path)) return;
+      if (skip.has(path)) continue;
       const full = join(dir, name);
-      let stat;
-      try { stat = await call(() => lstat(full, { bigint: true })); }
-      // An entry that cannot be stat'ed is the directory's: it lost search permission.
-      catch (error) { if (!gone(error)) unreadable(rel, error); return; }
-      const entry = entryOf(stat);
+      let child: BigIntStats;
+      try { child = io.lstat(full); }
+      catch (error) {
+        if (gone(error)) continue;
+        // An entry that may not be stat'ed is the directory's: it lost search permission.
+        if (refused(error) && rel !== "") { listing.get(rel)!.unreadable ??= why(error); return; }
+        throw failed(path, error);
+      }
+      const entry = entryOf(child);
       listing.set(path, entry);
       if (entry.kind === "link") {
-        try { entry.link = await call(() => readlink(full)); }
-        catch (error) { if (gone(error)) listing.delete(path); else entry.unreadable = why(error); }
-      } else if (entry.kind === "directory") await visit(full, path);
-    }));
+        try { entry.link = io.readlink(full); }
+        catch (error) {
+          if (gone(error)) listing.delete(path);
+          else if (refused(error)) entry.unreadable = why(error);
+          else throw failed(path, error);
+        }
+      } else if (entry.kind === "directory") visit(full, path, child);
+    }
   };
-  // The root's own mtime: an entry created and removed directly in it.
-  try { listing.set(".", entryOf(await lstat(root, { bigint: true }))); }
-  catch (error) { throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${why(error)}`); }
-  await visit(root, "");
-  if (listing.get(".")!.unreadable) throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${listing.get(".")!.unreadable}`);
-  // What an unreadable directory holds is unknown, not listed: a sibling's
-  // walk may have listed some of it before the directory refused.
+  let top: BigIntStats;
+  try { top = io.lstat(root); }
+  catch (error) { throw failed("", error); }
+  listing.set(".", entryOf(top));
+  visit(root, "", top);
+  // What an unreadable directory holds is unknown, not listed.
   const hidden = [...listing].filter(([, entry]) => entry.unreadable && entry.kind === "directory").map(([path]) => `${path}/`);
   if (hidden.length) for (const path of [...listing.keys()]) if (hidden.some(prefix => path.startsWith(prefix))) listing.delete(path);
   return listing;
@@ -286,7 +307,7 @@ export class TreeWriteAudit {
     this.root = root;
     this.excluded = options.excluded;
     this.#clock = options.clock ?? Date.now;
-    this.#list = options.list ?? listTree;
+    this.#list = options.list ?? ((root, excluded) => listTree(root, excluded));
     this.#writers = options.known ?? KNOWN_WRITERS;
     this.#tracked = options.tracked ?? new Set();
   }
