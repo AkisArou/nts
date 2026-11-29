@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "uncompilable-c",
-  "nts": "error: passing argument 2 of 'nts_string_eq' makes pointer from integer without a cast [-Wint-conversion]",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: string and boolean=false;",
   "node": "exit 1; nts: uncaught Observed: string and boolean=false;",
-  "measured_with": "1c4825476e64cde1",
+  "measured_with": "58e79565e5656742",
   "source": "measured"
 }

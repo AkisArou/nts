@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "wrong-answer",
-  "nts": "exit 1; nts: uncaught Observed: value read through two generics=false;",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: value read through two generics=true;",
   "node": "exit 1; nts: uncaught Observed: value read through two generics=true;",
-  "measured_with": "c8b424f379662011",
+  "measured_with": "58e79565e5656742",
   "source": "measured"
 }

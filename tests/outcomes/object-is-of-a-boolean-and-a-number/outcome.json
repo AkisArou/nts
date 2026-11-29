@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "invalid-hir",
-  "nts": "invalid HIR: MixedOperands { func: \"module#init\", op: \"==\", left: Bool, right: Int { bits: 32, signed: true } }",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: true vs 1=false;",
   "node": "exit 1; nts: uncaught Observed: true vs 1=false;",
-  "measured_with": "04afdf791f7d52be",
+  "measured_with": "58e79565e5656742",
   "source": "measured"
 }

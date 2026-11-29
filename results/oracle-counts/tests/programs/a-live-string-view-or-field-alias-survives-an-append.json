@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-live-string-view-or-field-alias-survives-an-append",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-live-string-view-or-field-alias-survives-an-append/src/main.ts",
+      "signature": "6518f20e4284db7cd643b18f38030e896861a895a3a45090551ba15e936caf75",
+      "keys": {
+        "c": "78ac92adf86935c662fa2e12f602c4b2",
+        "jvm": "09fad4b5eac99e7b1dbd5f83b59db432",
+        "llvm": "f242d8349086f032a2784a194f2f89de"
+      },
+      "cases_sha256": "571eb9b404f64a0be835e2310cf8e5eb4163978d31f4e1e06407b2c65aa9f2d5",
+      "driver_sha256": "7087c0fbb590a72b5faf6a04456c509bf4230c5ba5f1521bae75dfcd548f2059",
+      "populations": {
+        "fieldAlias": {
+          "count": 58,
+          "cases_sha256": "2b1ad0cfb9da318dfa0beec6173e6ec6270bfee61fdc94f4094766792370f54b"
+        },
+        "liveViews": {
+          "count": 58,
+          "cases_sha256": "f654aeba92e68c4334a47419e5d30de7505d38ef4604d348650cce2cbb409b7d"
+        },
+        "work": {
+          "count": 29,
+          "cases_sha256": "93a253466e9772fecc7244b7ce13ef95b74767df09adc0e8d1713bc99f771f45"
+        }
+      },
+      "complete": true,
+      "count": 145
+    }
+  ]
+}

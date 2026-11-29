@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-recursive-generic-forwards-its-own-type-parameter",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-recursive-generic-forwards-its-own-type-parameter/src/main.ts",
+      "signature": "7c133c690098fce567e9a1298cc875345d46df934be6977672c87cb4530a1168",
+      "keys": {
+        "c": "9f914df48df27124d5e8e6df2add321e",
+        "jvm": "ac00d8cf59231efb740d4407ffa47e62",
+        "llvm": "d3346c67dd9e7c64680fb230df2ad177"
+      },
+      "cases_sha256": "d33866b86b5647e88b0134ebba0027280c7ef5690c7d0ae2acdf4d73a16567a5",
+      "driver_sha256": "3ea07ab80a0d3997463375da2e251e7622bf30594a5de39deb535d3744106df4",
+      "populations": {
+        "atTheBound": {
+          "count": 29,
+          "cases_sha256": "9b60282e7e428eb09d5ab356e6c95cab687481e69fb9173230798ac224a243c8"
+        },
+        "eachOther": {
+          "count": 29,
+          "cases_sha256": "64cf695c2f0141a5d7070d946ebf2c54f17b2437d69e0a8fc654baf0795593ed"
+        },
+        "itself": {
+          "count": 29,
+          "cases_sha256": "75a8448265657d985840bc272da5d92c420a83cf8d825934d7c200b5a2756c8d"
+        }
+      },
+      "complete": true,
+      "count": 87
+    }
+  ]
+}

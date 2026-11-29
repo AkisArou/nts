@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-cut-static-block-keeps-its-class",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-cut-static-block-keeps-its-class/src/main.ts",
+      "signature": "939d05153b8590a0349a1a7decc8345c4699b14f14ebe07a589610fc77b880c3",
+      "keys": {
+        "c": "fb5ada4f7a7635beb0dac4dfead9ff89",
+        "jvm": "dfdd39b105ab7a0daab29b2c21f69cfe",
+        "llvm": "5f517f07d363e6a582581e5215d457ce"
+      },
+      "cases_sha256": "b0bfae056b3ebfa6bd065c066fc0f57e7fb3babfaff52038e7b0bd6f5f000b6d",
+      "driver_sha256": "11cd96c24cba2ea60a1d252205ba8ebb0e3d89fc226e7d4a3125c1fb703af871",
+      "populations": {
+        "control": {
+          "count": 29,
+          "cases_sha256": "6393f453fde83f0eb54ff20426d78ecf53819ace3a51bd2c8dc3dc79297a7dfb"
+        },
+        "probe": {
+          "count": 29,
+          "cases_sha256": "aed43d80ae173b087afb7c8e9623465d4b74d5f91e1e21402d7957966e286c47"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}
