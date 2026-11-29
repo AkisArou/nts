@@ -138,6 +138,7 @@ already maps them. Examples:
 | tooling TypeScript (`tooling/`, outside a Cargo package) | the tree checks and the tooling test files the change reaches |
 | the landing tools (`tooling/landing`, `tooling/full-check`) | those, and `services-smoke`: both services load and read the live landing and full-check state, from the candidate tree |
 | tests only | the new or changed tests, on every backend |
+| comments in a Rust crate with doc examples | the tree checks and that crate's doctests, without the compiler build |
 | docs only | the tree checks, which take seconds |
 
 A Chromium change never waits for the compiler's suites, and a compiler
@@ -153,6 +154,17 @@ declarations and the modules they import, walked fresh like any step's
 entries, and the crates' `include_str!` reads. No stored record decides it.
 Every other ordinary change owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
+
+**Doctests do not bring the build.** A doc example compiles against its
+crate's libraries and never runs the compiler: the doctest routes carry no
+`NTS_BIN` or `NTS_SUITE_BIN`, so an example that reached for one fails by
+name. The step table therefore states no dependency of `doctests` on `build`.
+Owed alone, doctests prepare their libraries with `build.ts --no-compiler`
+in the landing's admitted preparation, and their row keeps that
+preparation's evidence. Owed with the build, the one preparation serves both,
+and its failure leaves doctests NOT RUN. In a gate run, the shared Cargo lock
+alone keeps them from running beside the build step, and a failed build step
+does not cancel them.
 
 **The tests step runs the Cargo test targets a change reaches**
 ([`tooling/gate/rust-target-reach.ts`](../tooling/gate/rust-target-reach.ts)),
@@ -3284,6 +3296,12 @@ death; an absent timestamp remains explicit after forced termination.
   fresh artifacts. Compiler changes cannot charge a cold library build to the
   warm doctest step. Selection still decides whether preparation is owed
   ([log](records/notebooks/decisions-log.md#doctest-compilation-belongs-to-admitted-preparation-11-20)).
+- **Doctests do not need the build.** No doc example runs the compiler, and
+  their routes withhold `NTS_BIN` and `NTS_SUITE_BIN`, so the step table gives
+  `doctests` no dependency on `build`. A change owing doctests alone prepares
+  their libraries without building the compiler; the cargo lock orders them
+  against a build step
+  ([log](records/notebooks/decisions-log.md#doctests-do-not-need-the-build-11-29)).
 - **Proof jobs have stable history keys**: `hir-compare`, `perf-count` and
   `test262-records` name the prepared-HIR corpus comparison, instruction
   counts and five test262 records. Issue numbers belong in labels and logs,

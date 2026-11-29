@@ -5334,3 +5334,22 @@ landing at the caller's HEAD with the landing's recorded host environment,
 narrowing and ceiling, and never lands anything. No restore receipt was on
 disk when the replay was deleted.
 
+## Doctests do not need the build (11-29)
+
+For #934, the coordinator approved dropping `needs: ["build"]` from the
+`doctests` step. #890 had replaced `after` with `needs` when it moved doctest
+compilation into admitted preparation, yet that preparation never reads the
+build step's output. The `needs` made `landingSelection` add `build` to every
+owed doctests, so the doctests-only route never ran in production
+(241 retained landings, none without the build, in
+`~/.cache/nts-scratch/897/production-route-audit.json`).
+
+The measurement: a direct `NTS_GATE_STEPS=doctests` gate over the whole
+workspace, with `target/release/nts` absent and `target/nts-dev/nts` replaced
+by a tripwire, passed all 13 doctests (every one `compile_fail`). The tripwire
+never fired, and an execve trace showed no compiler run
+(`~/.cache/nts-scratch/934/execve.trace`, SHA-256
+27819a92fc7003b9c359bc8617049d31c1a6ea83285a2362467433f81b47b319). The
+doctest routes now withhold `NTS_BIN` and `NTS_SUITE_BIN`, so a future example
+that reached for the compiler fails by name instead of running a stale build.
+The cargo lock alone orders doctests against the build step.

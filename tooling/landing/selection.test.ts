@@ -244,3 +244,32 @@ test("the rules and the table together: docs, a tool and the compiler's core", (
   assert.ok(core.landing.every(l => l.form === "tree" || l.form === "as-is"), describeSelection(core));
   for (const step of ["examples", "llvm", "jvm", "rc", "blockers", "integrity", "typescript-c", "test262-cases", "compile-time"]) assert.ok(deferredSteps(core).includes(step), step);
 });
+
+test("a comment-only Rust change owes its crate's doctests alone: they never bring the compiler build", () => {
+  const path = "compiler/core/src/landing-example.rs";
+  const observations = selectorFixture({}, file => file.endsWith(".rs"));
+  const crates = new Map([["compiler/core", { name: "nts-core", deps: [], users: [], doctests: true, runtimeTargets: [] }]]);
+  observations.crates = () => crates;
+  observations.crateOf = file => [...crates.keys()].find(crate => file.startsWith(crate + "/")) ?? null;
+  observations.dependents = crate => [crate];
+  observations.testDependents = observations.dependents;
+  const selectFor = (change: { path: string; added?: boolean; before?: string; after?: string; sameMode?: boolean }) => {
+    const rules = owed([{ added: false, ...change }], undefined, observations);
+    return landingSelection({ owed: { steps: gateSteps(rules), reach: owedReach(rules, catalogue) }, paths: [path], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });
+  };
+  const prose = selectFor({ path, before: "/// The old prose.\npub fn f() {}\n", after: "/// The new prose.\npub fn f() {}\n", sameMode: true });
+  assert.ok(prose.owed.includes("doctests") && !prose.owed.includes("build"), prose.owed.join(" "));
+  assert.ok(names(prose).includes("doctests"), describeSelection(prose));
+  assert.ok(!names(prose).includes("build"), describeSelection(prose));
+  assert.equal(prose.landing.find(l => l.step === "doctests")?.form, "as-is");
+  assert.equal(prose.estimate.build, 0);
+  // A change that owes the build too runs both, each as owed, neither as the other's prerequisite.
+  const code = selectFor({ path });
+  for (const step of ["build", "doctests"]) assert.ok(names(code).includes(step), describeSelection(code));
+  assert.ok(code.landing.every(l => l.form !== "prerequisite"), describeSelection(code));
+  // The step table states no relation between them; the cargo lock alone orders them.
+  assert.equal(rows.get("doctests")?.needs, undefined);
+  const doctests = (STEPS as readonly { name: string; after?: readonly string[]; lock?: string }[]).find(row => row.name === "doctests");
+  assert.equal(doctests?.after, undefined);
+  assert.equal(doctests?.lock, "cargo");
+});

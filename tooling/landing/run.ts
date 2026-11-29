@@ -12,6 +12,13 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // (canonical-environment.ts), with the run's slots, memory reservation and
 // summary.json the runner keeps.
 //
+// **Doctests need no compiler.** Their examples compile against libraries and
+// never run `nts` (the step table states no build dependency for them, and
+// their routes carry no NTS_BIN), so a change that owes doctests but not the
+// build, such as a comment edit in a crate with doc examples, prepares only
+// their libraries (`--no-compiler`) in the same admitted preparation, and its
+// doctest row keeps that preparation's evidence.
+//
 // **Memory is the machine's memory ledger's to give** (tooling/gate/
 // memory-ledger.ts), at the priority the caller names (NTS_MEMORY_PRIORITY):
 // the service's runs at the landing priority, ahead of agents' work and the

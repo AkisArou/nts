@@ -57,7 +57,13 @@ export const STEPS = [
   { name: "audit", slots: 1, treeOnly: true, doc: "classification reasons, authorities and suite entries" },
   { name: "unicode-freshness", slots: 1, treeOnly: true, doc: "URL-host cases match the offline pinned Unicode source and Node oracle" },
   { name: "jvm-members", slots: 1, treeOnly: true, doc: "JVM catalogue outputs are fresh and reserved names have one owner" },
-  { name: "doctests", slots: 4, min: 1, lock: "cargo", needs: ["build"], bound: 3600, doc: "touched crates' doc examples compile and pass" },
+  // No `needs` or `after` on build: its libraries come from the admitted
+  // doctest preparation before step scopes (doctest-preparation.ts, build.ts
+  // --no-compiler), never from the build step, and no doc example runs the
+  // compiler (its routes carry no NTS_BIN, test-profile.ts). So owed doctests
+  // do not bring the compiler build. The cargo lock alone keeps it and build
+  // from running Cargo at once.
+  { name: "doctests", slots: 4, min: 1, lock: "cargo", bound: 3600, doc: "touched crates' doc examples compile and pass" },
   { name: "test262", slots: 1, after: ["build"], doc: "test262 pin, inventory, features audit" },
   // The conformance steps are elastic: the resident pool starts all its
   // workers, and each case holds one token from dispatch to answer

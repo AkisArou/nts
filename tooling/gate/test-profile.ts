@@ -53,6 +53,11 @@ export function testInvocation(route:TestRoute,selection:readonly string[]=[],en
   if(!TEST_ROUTES.includes(route))fail('unknown route '+String(route));
   if(environment.CARGO_INCREMENTAL!==undefined&&environment.CARGO_INCREMENTAL!==TEST_INCREMENTAL)fail(route+' requires CARGO_INCREMENTAL='+TEST_INCREMENTAL);
   const env:NodeJS.ProcessEnv={...environment,CARGO_INCREMENTAL:TEST_INCREMENTAL,NTS_CHECKERS:'1'};
+  // Doc examples compile against libraries and never run the compiler, so the
+  // doctests step needs no build (step-table.mjs). Withholding the compiler
+  // keeps that true: an example that reached for it fails by name instead of
+  // running a binary left by an earlier commit.
+  if(route==='doctests'||route==='doctests-build'){delete env.NTS_BIN;delete env.NTS_SUITE_BIN;}
   let chosen:string[];
   if(route==='workspace')chosen=['--workspace',...selection];
   else if(route==='frontend'){

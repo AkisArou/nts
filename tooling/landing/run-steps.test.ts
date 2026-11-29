@@ -167,6 +167,39 @@ test("failed doctest-only preparation reports the selected step and never report
   assert.deepEqual(f.runners, []);
 });
 
+test("a doctest-only preparation that cannot measure holds the change: doctests never run without it", async () => {
+  const f = observedRun();
+  f.effects.disk = () => ({ admit: async () => { throw new Error("statfs refused"); } });
+  const ran = await f.execute(["rustfmt", "doctests"], { doctests: "nts-core" });
+  assert.equal(ran.state, "held", ran.message);
+  assert.deepEqual(ran.steps.map(row => row.name + " " + row.verdict), ["doctests INSTRUMENT", "rustfmt NOT RUN"]);
+  assert.match(ran.message, /^doctests: .*statfs refused/);
+  assert.deepEqual(f.building, []);
+  assert.deepEqual(f.runners, []);
+});
+
+test("build and doctests both owed: one preparation builds the compiler and doctest libraries, then doctests run in the gate", async () => {
+  const f = observedRun();
+  const ran = await f.execute(["build", "doctests"], { doctests: "nts-core" });
+  assert.equal(ran.state, "green", ran.message);
+  assert.deepEqual(ran.steps.map(row => row.name + " " + row.verdict), ["build PASS", "doctests PASS"]);
+  assert.equal(f.building.length, 1);
+  assert.ok(!f.building[0]!.command.includes("--no-compiler"), "the selected build prepares the compiler too");
+  assert.equal(f.building[0]!.owned.NTS_BUILD_DOCTESTS, "1");
+  assert.deepEqual(f.runners.map(call => call.owned.NTS_GATE_STEPS), ["doctests"]);
+  assert.ok(f.trace.indexOf(f.building[0]!) < f.trace.indexOf(f.runners[0]!), "preparation before the gate run");
+  assert.equal(ran.steps.find(row => row.name === "doctests")!.preparation, undefined, "the build row carries the shared preparation");
+});
+
+test("build and doctests both owed: a failed build stops doctests by name, their libraries came from that preparation", async () => {
+  const f = observedRun();
+  f.candidate.build = () => ({ status: 101, signal: null, stdout: "error[E0308]: mismatched types", stderr: "" });
+  const ran = await f.execute(["build", "doctests"], { doctests: "nts-core" });
+  assert.equal(ran.state, "red", ran.message);
+  assert.deepEqual(ran.steps.map(row => `${row.name} ${row.verdict} ${row.needs ?? ""}`.trim()), ["build FAIL", "doctests NOT RUN build"]);
+  assert.deepEqual(f.runners, []);
+});
+
 test("a direct build and doctests selection compiles both profiles before step scopes", async () => {
   const f = observedRun(), calls: string[] = [], hold = testReservation("preparation");
   const own = (env: NodeJS.ProcessEnv) => {

@@ -168,6 +168,19 @@ test('an inner run accepts its complete seal and requires the executable in its 
   assert.throws(()=>assertPreparedInnerTests(invocation),/inner NTS_BIN is unavailable/);
 });
 
+test('doctest routes withhold the compiler, so no doc example can run a stale build; inner keeps it',()=>{
+  const env={NTS_BIN:'/built/nts',NTS_SUITE_BIN:'/built/nts-suite',NTS_DOCTEST_CRATES:'nts-core'};
+  for(const route of ['doctests','doctests-build'] as const){
+    const invocation=testInvocation(route,[],env);
+    assert.equal(invocation.env.NTS_BIN,undefined,route);
+    assert.equal(invocation.env.NTS_SUITE_BIN,undefined,route);
+    assert.equal(invocation.env.NTS_DOCTEST_CRATES,'nts-core',route);
+  }
+  assert.equal(env.NTS_BIN,'/built/nts','the caller environment is not mutated');
+  assert.equal(testInvocation('inner',['--no-run'],env).env.NTS_BIN,'/built/nts');
+  assert.equal(testInvocation('workspace',[],env).env.NTS_SUITE_BIN,'/built/nts-suite');
+});
+
 test('compile-only inner builds do not need runtime preparation and a test filter cannot pretend to be no-run',()=>{
   assert.doesNotThrow(()=>assertPreparedInnerTests(testInvocation('inner',['--no-run'],{})));
   assert.throws(()=>assertPreparedInnerTests(testInvocation('inner',['--','--no-run'],{})),/inner tests need prepared/);

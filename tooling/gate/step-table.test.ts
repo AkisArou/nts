@@ -3,7 +3,7 @@
 //
 //   node --test tooling/gate/step-table.test.ts
 import assert from "node:assert/strict";
-import {existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync, rmSync} from "node:fs";
+import {existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync, rmSync} from "node:fs";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 
@@ -18,6 +18,8 @@ import {spawnTest} from "./test-wait.ts";
 import {newTestScratch} from "./test-scratch.ts";
 import {ownMemory} from "./test-memory.ts";
 import {toolingSliceArgs} from "./tooling-slice.ts";
+import {testInvocation} from "./test-profile.ts";
+import {gateFixtureMemory,writeGateFixtureScript} from "./fixed-members-fixture.ts";
 
 test('the shell and runner catalogues contain exactly the same complete step set',()=>{
   const listed=spawnTest('sh',[fileURLToPath(new URL('./all.sh',import.meta.url)),'--list'],{encoding:'utf8'});
@@ -80,4 +82,35 @@ export const STEPS = rows.map(row => {
   assert.equal(refused.status, 2, refused.stdout + refused.stderr);
   assert.match(refused.stderr, /run\.mjs: steps wait for one another: (clippy -> tests -> clippy|tests -> clippy -> tests)/);
   assert.equal(existsSync(started), false, "no step started");
+});
+
+test("a failed build step does not cancel doctests: they run on their own preparation, ordered only by the cargo lock", t => {
+  const own = newTestScratch("step-table-doctests");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
+  const root = join(own, "repo"), gate = join(root, "tooling/gate"), run = join(own, "home/.cache/gate-run"), target = join(own, "target"), order = join(own, "order");
+  const source = fileURLToPath(new URL("./", import.meta.url));
+  mkdirSync(gate, { recursive: true });mkdirSync(target, { recursive: true });
+  copyModuleClosure(["tooling/gate/run.mjs"],root);
+  symlinkSync(join(source, "times.tsv"), join(gate, "times.tsv"));
+  const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  // Each step appends its name; the build fails, as a compile error in the compiler would.
+  writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\n  echo "$NTS_GATE_STEP start $(date +%s%N)" >> ${JSON.stringify(order)}\n  sleep 0.5\n  echo "$NTS_GATE_STEP end $(date +%s%N)" >> ${JSON.stringify(order)}\n  [ "$NTS_GATE_STEP" = build ] && exit 1\n  exit 0\nfi\n`);
+  // The admitted preparation already succeeded: its receipt, as build.ts publishes it.
+  const receipt = join(own, "doctest-build.json"), expected = testInvocation("doctests-build", [], { CARGO_TARGET_DIR: target }, root);
+  writeFileSync(receipt, JSON.stringify({ version: 2, status: 0, buildFinished: true, artifacts: [join(target, "nts-dev/deps/libfixture.rlib")],
+    buildNamespace: realpathSync(target), invocation: { cwd: expected.cwd, profileDirectory: expected.profileDirectory, args: expected.args } }));
+  const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: { NTS_GATE_STEPS: "build doctests",
+    CARGO_TARGET_DIR: target, NTS_DOCTEST_PREPARATION: receipt, ...gateFixtureMemory(join(own, "memory"), root) } });
+  const unit = `nts-test-step-table-doctests-${randomUUID()}`;
+  const ran = spawnTest("systemd-run", ["--user", ...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
+    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=90",
+    `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
+    process.execPath, join(gate, "run.mjs")], {encoding:"utf8"});
+  const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string }[] };
+  assert.deepEqual(summary.steps.map(row => row.name + " " + row.verdict).sort(), ["build FAIL", "doctests PASS"], ran.stdout + ran.stderr);
+  // Both hold the cargo lock, so one ran after the other, never beside it.
+  const events = readFileSync(order, "utf8").trim().split("\n").map(line => line.split(" ")).sort((a, b) => Number(BigInt(a[2]!) - BigInt(b[2]!)));
+  assert.equal(events.length, 4, events.join("; "));
+  assert.equal(events[0]![1], "start");assert.equal(events[1]![1], "end");assert.equal(events[0]![0], events[1]![0], events.join("; "));
+  assert.deepEqual(new Set(events.map(event => event[0])), new Set(["build", "doctests"]));
 });
