@@ -15,6 +15,7 @@ import {CARGO_PROFILE_LOCKS,retainIncremental} from '../gate/incremental-retenti
 import { count, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
 import {scratchRecordCitations} from './keep.ts';
 import { waitFor } from "../gate/test-wait.ts";
+import { testScratch } from "../gate/test-scratch.ts";
 import { bindsToProperties } from "../gate/scopes/bound-slice.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -287,6 +288,26 @@ test("a machine within the rules is green; one the count could not read is not",
     "not counted: GitHub's open pull requests (gh: not logged in), so no branch is named by one",
     "not counted: GitHub's open issues (gh: not logged in), so no branch is named by one",
   ]);
+});
+
+test("a historical gate's pin directory is a report-only leftover", t => {
+  const cache = testScratch(t, "count-historical-pin");
+  const gate = join(cache, "nts-gate");
+  mkdirSync(gate);
+  const facts = input(t, {
+    cache, root: cache, local: [], remote: [], pulls: [], issues: [], worktrees: [], slices: [],
+  });
+  assert.equal(count(facts).verdict, "PASS");
+
+  const pin = join(gate, "bin", "a".repeat(64));
+  mkdirSync(pin, { recursive: true });
+  const compiler = join(pin, "nts");
+  writeFileSync(compiler, "historical compiler");
+  const result = count(facts);
+  assert.equal(result.verdict, "FAIL");
+  assert.deepEqual(result.red, ["~/.cache/nts-gate/bin: kept by no entry of keep.json under nts-gate/"]);
+  assert.deepEqual(result.removable, []);
+  assert.equal(readFileSync(compiler, "utf8"), "historical compiler");
 });
 
 test('the count names corrupt and future worker records, and leaves the normal missing default quiet',t=>{

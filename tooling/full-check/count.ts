@@ -11,7 +11,6 @@ import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
 import {listedCgroupPopulated} from '../gate/host-observations.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
-import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts} from './legacy-gate-bin.ts';
 // The count step (docs/workflow.md, The machine: "the full check counts
 // them"). Red when a branch is named by no open issue nor docs/plan.md, a worktree is
 // outside the pool, or ~/.cache holds an nts folder no entry of keep.json
@@ -19,10 +18,9 @@ import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts}
 // an empty nts slice is bound to no active unit. Each red line names the
 // item and why. The full check removes aged scratch from stopped runs,
 // its own unused compiler pins, aged gate logs, full-check run folders past
-// their declared age, legacy gate pins once no pre-#907 gate can use
-// them, and issue scratch three days after its issue closed when nothing
-// cites it (issue-scratch.ts). It stops an empty nts slice bound to no
-// active unit by name.
+// their declared age, and issue scratch three days after its issue closed
+// when nothing cites it (issue-scratch.ts). It stops an empty nts slice
+// bound to no active unit by name.
 //
 //   node tooling/full-check/count.ts          the lines, exit 0 green, 1 red, 2 not counted
 //
@@ -129,8 +127,6 @@ export type CountInput = {
   incrementalBounds?: Readonly<Record<RetainedProfile, number>>;
   /** Complete supplied pin owner observation for deterministic upkeep controls. */
   pinOwnerObservation?:PinOwnerObservation;
-  /** The two facts that free the legacy gate-pin root (legacy-gate-bin.ts); absent keeps it. */
-  legacyGateBin?:LegacyGateFacts;
   /** Read-only device observations and sizes already measured by disk owners. */
   disk?: CountDisk;
 };
@@ -568,10 +564,6 @@ function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[]
   targetLines(input, keep, context, red, notes, notices);
   incrementalLines(input, keep, context, red, notes);
   red.push(...nodeTestRoots(input, context));
-  // Legacy writers have no leases: only the two facts legacy-gate-bin.ts
-  // reads, again before each removal, free their root.
-  const legacy=judgeLegacyPins(join(input.cache,"nts-gate","bin"),input.legacyGateBin,path=>display(path,context));
-  notices.push(...legacy.notices);removable.push(...legacy.removable);
   const pins=binaryPinDiagnostics(join(input.cache,"nts-gate","bin-v2"),input.pinOwnerObservation);
   red.push(...pins.warnings);notices.push(...pins.notices);
 }
@@ -676,6 +668,16 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
     catch (error) { notes.push(`disk inventory unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return { verdict: red.length ? "FAIL" : notes.length ? "INSTRUMENT" : "PASS", red, notes, ...(notices.length?{notices}:{}), removable, stoppable };
+}
+
+/** Count allocated blocks without following symbolic links. */
+function allocatedBytes(path: string): number {
+  const info = lstatSync(path);
+  let bytes = info.blocks * 512;
+  if (info.isDirectory()) {
+    for (const name of readdirSync(path)) bytes += allocatedBytes(join(path, name));
+  }
+  return bytes;
 }
 
 /**
@@ -860,7 +862,6 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     root: git(["rev-parse", "--show-toplevel"]).trim(),
     main,
     verified: sha("verified"),
-    legacyGateBin: liveLegacyGateFacts(repo, join(cache, "nts-gate", "bin")),
     slices: unavailable(slices) ? slices : slices.slices,
     activeUnits: unavailable(slices) ? [] : slices.activeUnits,
     ...(unavailable(slices) ? {} : {measurementUnit: slices.measurementUnit}),

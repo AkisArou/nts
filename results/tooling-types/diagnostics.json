@@ -504,6 +504,7 @@
         "tooling/conformance/expect-ir.ts",
         "tooling/conformance/export-reach.mjs",
         "tooling/conformance/fixture-configs.mjs",
+        "tooling/conformance/fixture-workspace.ts",
         "tooling/conformance/fixtures.mjs",
         "tooling/conformance/fuzz-deep-equal.mjs",
         "tooling/conformance/fuzz-expressions.mjs",
@@ -744,8 +745,6 @@
         "tooling/full-check/landing-verdict.test.ts",
         "tooling/full-check/landing-verdict.ts",
         "tooling/full-check/layout.ts",
-        "tooling/full-check/legacy-gate-bin.test.ts",
-        "tooling/full-check/legacy-gate-bin.ts",
         "tooling/full-check/measure-command.ts",
         "tooling/full-check/measure-reuse.test.ts",
         "tooling/full-check/measure.test.ts",
@@ -955,6 +954,8 @@
         "tooling/gate/integrity-case-identity.test.ts",
         "tooling/gate/integrity-supervision.test.ts",
         "tooling/gate/integrity.test.mjs",
+        "tooling/gate/interop-project.test.ts",
+        "tooling/gate/interop-project.ts",
         "tooling/gate/jdk.test.ts",
         "tooling/gate/jdk.ts",
         "tooling/gate/job-basis.test.ts",
@@ -1650,7 +1651,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:11f87be7cabaffc235a17a1add18d56284625042a0b195c4c9e3befdd01765c1"
+      "source": "sha256:b976903422afeaa5c84f708253a2ccf3d48b22b1ad5040cab86b1550623dbf88"
     }
   }
 }

@@ -1879,25 +1879,6 @@ the tooling strict checker owns the source's type checking.
   member mismatch records a versioned corruption diagnostic and does not refresh
   recency. The count reports corruption without hashing payloads under the lock.
   Malformed or future diagnostics protect the bundle from retention deletion.
-  The sibling legacy `nts-gate/bin` root remains isolated from these leases:
-  historical gates can prune only their own root. Both roots have `kept` rules,
-  and no age proves a legacy run gone. The hourly sweep removes the legacy
-  root's content folders (`tooling/full-check/legacy-gate-bin.ts`) only while
-  two facts hold. First, `verified` contains the commit that moved `run.mjs`
-  to `bin-v2`. Second, no pre-move gate is alive: every live node process
-  running a `tooling/gate/run.mjs` (resolved against its working directory)
-  runs a file unchanged since the process started that is either a version
-  `main` held only after the move or one in a tree whose HEAD contains the
-  move and against which it is clean; and no process has its working
-  directory, executable or an open file under the legacy root (the pool's
-  tree-users rule). A runner started by a relative path (`run.mjs` changes
-  its working directory as it starts), by a path not in normal form, or
-  through a link is unproved. An
-  unreadable process in an nts cgroup, an unread ancestry or any other
-  unknown keeps every folder; the count names why. The
-  sweep reads both facts again before each removal and keeps a folder that
-  is not a real directory of this user at exactly `bin/<64 hex>`. Its line
-  names the folder's size and the facts it saw. `bin-v2` is never a candidate.
 - **No evidence folders.** The landing check's and the full check's logs are
   the evidence. The landing check keeps three days of logs, and the full
   check retains runs under the hourly sweep's rules below. A control or a bisect is a
@@ -1962,6 +1943,8 @@ the tooling strict checker owns the source's type checking.
   does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
   `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
   it. Non-issue exceptions remain explicit.
+  If a historical gate probe recreates `~/.cache/nts-gate/bin`, the count
+  reports the undeclared folder as a red line and leaves it in place.
   `keep.json` also declares each cargo target inside a rule's folder, with
   the tree whose builds write it; a pool declares every slot's `target/`. The
   count is red for each obsolete profile in a declared target, by the one
@@ -1983,8 +1966,7 @@ the tooling strict checker owns the source's type checking.
   It removes hand-run gate logs (`~/.cache/nts-gate/runs`) and inner run logs
   (`~/.cache/nts-inner`) past three days if nothing inside changed in that
   time. It removes full-check run folders past their declared age in
-  `keep.json` and legacy gate pins once pre-move runners can no longer use
-  them. It stops an empty nts slice bound to no active unit by name.
+  `keep.json`. It stops an empty nts slice bound to no active unit by name.
   It removes an issue's scratch folder
   (`tooling/full-check/issue-scratch.ts`) once the issue, or the pull request
   of that number, is closed and its three days have passed, nothing inside
@@ -3380,17 +3362,15 @@ death; an absent timestamp remains explicit after forced termination.
   landing, tasks that land within a day, agents per task, and the fresh start
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
 - **The full check sweeps approved leftovers** (11-08, 11-09, 11-10,
-  11-20, 11-29): stopped runs' scratch past its age by `keep.json`'s rule, its own
+  11-29): stopped runs' scratch past its age by `keep.json`'s rule, its own
   pins of commits that are neither `main` nor `verified`, the logs of gates
   run by hand past three days, full-check run folders past their declared
-  age with the hourly sweep's retention guards, the legacy `nts-gate/bin` gate pins once
-  `verified` contains #907's move and no pre-#907 gate is alive, and an empty
-  nts slice bound to no active unit and older than the count's hour, stopped
+  age with the hourly sweep's retention guards, and an empty nts slice
+  bound to no active unit and older than the count's hour, stopped
   by name. Every other red line stays report-only
   ([log](records/notebooks/decisions-log.md#the-full-check-sweeps-11-08),
   [log](records/notebooks/decisions-log.md#hand-run-gate-logs-are-swept-11-09),
   [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10),
-  [log](records/notebooks/decisions-log.md#legacy-gate-pins-are-swept-11-20),
   [log](records/notebooks/decisions-log.md#full-check-run-folders-are-swept-11-29)).
 - **Streams, groups and tasks** (11-10): a stream holds foundation and theme
   groups; a group names its design and rows or executable contracts and
