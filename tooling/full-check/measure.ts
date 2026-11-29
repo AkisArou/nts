@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
+import { NATIVE_COUNT_PROTOCOL, PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
 import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
 import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
@@ -275,6 +275,7 @@ export type Gate = {
  * NTS_TOOLING_FILES; a candidate whose collector takes no list runs every file.
  * `countBase`: the snapshot the `native-counts` step compares with, or `seed`
  * for an explicit seeding, passed as the code-owned NTS_COUNT_BASE.
+ * The controller declares the protocol for this step even if the base is missing.
  */
 export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string };
 
@@ -511,12 +512,15 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       // ones stand): no stale file of a machine ledger and no pool tree holds
       // it, and the controller has admitted it (measure-command.ts).
       const ranked = { ...owned, NTS_MEMORY_PRIORITY: placed, NTS_MEMORY_LEDGER: candidateLedger(options.owned, run), NTS_DISK_CAPACITY: candidateDiskCapacity(options.owned, run) };
+      const countEnvironment = steps.includes(NATIVE_COUNTS) ? {
+        NTS_COUNT_PROTOCOL: NATIVE_COUNT_PROTOCOL, ...(countBase ? { NTS_COUNT_BASE: countBase } : {}),
+      } : {};
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
-          ...(countBase && steps.includes(NATIVE_COUNTS) ? { NTS_COUNT_BASE: countBase } : {}) }, standalone: true,
+          ...countEnvironment }, standalone: true,
         command: ['sh', pinned, '--environment-ready', commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed] });

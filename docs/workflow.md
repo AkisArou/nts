@@ -755,15 +755,18 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   and drivers with the host's clang and perf versions; the commit it was
   measured at; and its net instructions with the repetitions they bracket.
   A count binary not built from the measured commit's sources is refused.
-- **The base rule.** The controller names the step's base in
-  `NTS_COUNT_BASE`: verified's snapshot, for the core and for every culprit
-  probe, whose cached verdicts are keyed by that verified too. A base whose
-  files name another revision, or whose rows were measured off its history,
+- **The base rule.** The controller declares `NTS_COUNT_PROTOCOL=1` and names
+  the step's base in `NTS_COUNT_BASE`. The core and every culprit probe use
+  verified's snapshot, and cached probe verdicts are keyed by that verified.
+  A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
   with a neighbour; the seeding is a measurement in `nts-full-check-gate`
-  like the core's, adopted the same way after a restart; before anything is verified, the first core seeds its
-  own commit. Without a base the step holds.
+  like the core's and is adopted the same way after a restart. Before anything
+  is verified, the first core seeds its own commit. A controller that predates
+  the protocol gets a visible, accepted `SKIPPED` and writes no snapshot.
+  A controller that declares the protocol without a base holds by name. A hand
+  run supplies a base with `--base` or requests a seed with `--seed`.
 - **Comparison.** Counts compare per operation, as integers, against the
   column's band in `results/benchmarks/count-bands.json`. A count that
   moves past its band is counted again, and the move decides only when that

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { renameSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
 import { testEnvironment } from "../gate/test-environment.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
-import { ToolingInstrumentError } from "../gate/step-result.ts";
+import { completedStep, ToolingInstrumentError } from "../gate/step-result.ts";
+import { acceptsLegacyNativeCountsSkip, LEGACY_NATIVE_COUNTS_SKIP } from "../gate/verdict-policy.ts";
+import { spawnTest } from "../gate/test-wait.ts";
 import { COUNT_BACKENDS, writeSnapshots } from "../records/native-counts.ts";
 import { chosenBase, comparisonLines, readBands, readBase, rowObservations } from "./native-counts.ts";
 
@@ -39,10 +42,41 @@ test("counts from a binary built from other sources, or malformed, are refused",
   assert.throws(() => rowObservations("", "fib", DIGEST), /wrote no header/);
 });
 
-test("without a base the step holds by name; seeding is explicit", () => {
-  assert.throws(() => chosenBase(undefined, {}), (error: unknown) => error instanceof ToolingInstrumentError && /no base supplied \(NTS_COUNT_BASE\)/.test(error.message));
-  assert.equal(chosenBase(undefined, { NTS_COUNT_BASE: "seed" }), "seed");
-  assert.equal(chosenBase("/store/x", { NTS_COUNT_BASE: "seed" }), "/store/x");
+test("an old controller's count step is visibly skipped and leaves no output, even with a stray seed", t => {
+  const entry = fileURLToPath(new URL("./native-counts.ts", import.meta.url));
+  const output = join(testScratch(t, "native-counts-skipped"), "output");
+  for (const base of [undefined, "seed"]) {
+    const env = testEnvironment({ NTS_COUNT_BASE: base });
+    const run = spawnTest(process.execPath, [entry, "--output", output], { env, encoding: "utf8" });
+    assert.equal(run.status, 77, run.stdout + run.stderr);
+    const step = completedStep(run.status, run.signal, run.stdout + run.stderr);
+    assert.deepEqual(step, { verdict: "SKIPPED", reason: "not measured: the full check at verified predates native counts" });
+    assert.equal(acceptsLegacyNativeCountsSkip("native-counts", step.reason, env), true);
+    assert.equal(existsSync(output), false);
+  }
+  assert.equal(acceptsLegacyNativeCountsSkip("native-counts", "counter unavailable", {}), false);
+  assert.equal(acceptsLegacyNativeCountsSkip("on-device", LEGACY_NATIVE_COUNTS_SKIP, {}), false);
+  assert.equal(acceptsLegacyNativeCountsSkip("native-counts", LEGACY_NATIVE_COUNTS_SKIP, { NTS_COUNT_PROTOCOL: "1" }), false);
+});
+
+test("a current controller missing its base holds by name", () => {
+  assert.throws(() => chosenBase(undefined, { NTS_COUNT_PROTOCOL: "1" }),
+    (error: unknown) => error instanceof ToolingInstrumentError && /no base supplied \(NTS_COUNT_BASE\)/.test(error.message));
+  assert.throws(() => chosenBase(undefined, { NTS_COUNT_PROTOCOL: "2", NTS_COUNT_BASE: "seed" }),
+    (error: unknown) => error instanceof ToolingInstrumentError && /unsupported NTS_COUNT_PROTOCOL/.test(error.message));
+});
+
+test("a current controller supplies a comparison base or an explicit seed", () => {
+  const env = { NTS_COUNT_PROTOCOL: "1" };
+  assert.equal(chosenBase(undefined, { ...env, NTS_COUNT_BASE: "seed" }), "seed");
+  assert.equal(chosenBase(undefined, { ...env, NTS_COUNT_BASE: "/store/base" }), "/store/base");
+  assert.equal(chosenBase("/store/override", { ...env, NTS_COUNT_BASE: "seed" }), "/store/override");
+});
+
+test("an operator's explicit seed or comparison base needs no controller protocol", () => {
+  assert.equal(chosenBase("seed", {}), "seed");
+  assert.equal(chosenBase("/store/base", {}), "/store/base");
+  assert.equal(chosenBase("/store/base", { NTS_COUNT_PROTOCOL: "2", NTS_COUNT_BASE: "seed" }), "/store/base");
 });
 
 test("a base that names another revision, or holds a row measured off its history, is refused", t => {

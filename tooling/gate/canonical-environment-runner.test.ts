@@ -13,6 +13,7 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {spawnTest} from './test-wait.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
+import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.ts';
 
 test('a runner reports its owned environment, diagnostics, capture costs and cleanup',t=>{
   const {dir:run,root,git}=scratchRepo(t,'canonical-runner'),gate=join(root,'tooling/gate');
@@ -31,6 +32,14 @@ export async function sealOracleRun(planned) { return planned; }`));
   writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
 import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
 const env=process.env,cap=JSON.parse(env.NTS_ORACLE_DEPENDENCIES);
+if(env.NTS_GATE_STEP==='native-counts'){
+  console.log(${JSON.stringify(LEGACY_NATIVE_COUNTS_SKIP)});
+  process.exit(77);
+}
+if(env.NTS_GATE_STEP==='on-device'){
+  console.log('SKIP: no device');
+  process.exit(77);
+}
 if(env.NTS_GATE_STEP==='rustfmt'){
   durableRecord(env.NTS_GATE_RUN_DIR+'/observed.json',env);
   for(const [nodeVersion,wallMs,peakBytes] of [['26.0.0',1234.5,1048576],['26.1.0',2345.5,2097152]]){
@@ -57,8 +66,11 @@ fi
 `);
   const base={...fixtureEnvironment(t),HOME:join(run,'home'),JAVA_HOME:'/jdk with spaces'};
   const directory=join(base.HOME,'.cache/canary');
+  const compiler=join(run,'fixture-nts');
+  writeFileSync(compiler,'#!/bin/sh\nexit 99\n',{mode:0o755});
   const planned=gateEnvironment({...base,LANG:'en_US.UTF-8',NODE_OPTIONS:'--max-old-space-size=8192',PRIVATE_TOKEN:'hidden'},
-    {run:directory,oracleRoot:root,owned:{NTS_GATE_STEPS:'rustfmt records',CARGO_TARGET_DIR:join(run,'target'),...memory}});
+    {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:'rustfmt records native-counts on-device',
+      CARGO_TARGET_DIR:join(run,'target'),NTS_BIN:compiler,NTS_SUITE_BIN:compiler,...memory}});
   const cap=JSON.stringify({version:1,source:root,sourceRevision:git(['rev-parse','HEAD']),lockfileSha256:'a'.repeat(64),
     directory:join(planned.temporary.path,'oracle-dependencies'),admission:{kind:'gate',temporary:runTemporaryIdentity(planned.temporary)},ownerStep:null});
   mkdirSync(join(planned.temporary.path,'oracle-dependencies'));
@@ -84,6 +96,12 @@ fi
   assert.equal(summary.steps[0].verdict,'PASS');
   assert.equal(summary.steps[0].exit,0);
   assert.equal(summary.steps[0].reason,'');
+  const skips=summary.steps.filter((row:{verdict:string})=>row.verdict==='SKIPPED');
+  assert.deepEqual(skips.map(({name,reason,accepted}:{name:string;reason:string;accepted?:boolean})=>({name,reason,accepted})),[
+    {name:'native-counts',reason:LEGACY_NATIVE_COUNTS_SKIP,accepted:true},
+    {name:'on-device',reason:'SKIP: no device',accepted:true},
+  ]);
+  assert.ok(readFileSync(skips[0].log,'utf8').includes(LEGACY_NATIVE_COUNTS_SKIP+'\n\nstep budget:'));
   const observed=JSON.parse(readFileSync(join(directory,"observed.json"),"utf8"));
   const tmp=join(directory,"tmp");
   assert.equal(summary.temporary.state,"removed after green");

@@ -496,6 +496,23 @@ test('red full-check runs retain their verdict and request a standalone candidat
   assert.equal(new Set(completed).size,3);
 });
 
+test("full-check measurements declare the native count protocol independently of the base", t => {
+  const f = observedGate(t);
+  const { commit } = f.add("99.1.0");
+  for (const [label, steps, base, expected] of [
+    ["count-seed", ["native-counts"], "seed", ["1", "seed"]],
+    ["core", ["tooling", "native-counts"], "/store/base", ["1", "/store/base"]],
+    ["core-probe", ["native-counts"], undefined, ["1", undefined]],
+    ["wide", ["tooling"], "/store/base", [undefined, undefined]],
+  ] as const) {
+    f.gate.run(commit, steps, label, undefined, { countBase: base });
+    const launch = f.launches.at(-1);
+    assert.equal(launch?.kind, "run");
+    const owned = launch?.request?.owned;
+    assert.deepEqual([owned?.NTS_COUNT_PROTOCOL, owned?.NTS_COUNT_BASE], expected);
+  }
+});
+
 test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{
   const repo=scratchRepo(t,"full-check-pinned-handoff"),run=join(repo.env.HOME!,".cache/run");
   const tree=join(repo.dir,"gate-tree"),target=join(repo.dir,"target"),lockFile=tree+".lock";

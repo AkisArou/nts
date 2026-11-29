@@ -4,6 +4,14 @@ export const STANDING_GATE_POLICY = Object.freeze({
   NTS_GATE_ACCEPT_SKIP: "on-device",
 });
 
+export const NATIVE_COUNT_PROTOCOL = "1";
+export const LEGACY_NATIVE_COUNTS_SKIP = "not measured: the full check at verified predates native counts";
+
+/** The candidate's gate can accept this skip even when the controller predates the policy. */
+export function acceptsLegacyNativeCountsSkip(step: string, reason: string, env: NodeJS.ProcessEnv): boolean {
+  return step === "native-counts" && reason === LEGACY_NATIVE_COUNTS_SKIP && env.NTS_COUNT_PROTOCOL === undefined;
+}
+
 /** Exact program disagreements, kept visible until their outcome task is fixed. */
 const PROGRAM_DISAGREEMENTS: Readonly<Record<string, string>> = Object.freeze({
   "typed-array-aliasing": "node 26 answers 302 for a resizable ArrayBuffer with maxByteLength 2^31-1 or 2^32-1; nts throws RangeError. The old 2 GiB address-space oracle bound made node fail too",

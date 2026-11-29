@@ -3,8 +3,8 @@
 // LLVM at the tree's commit, compared row by row with an accepted base
 // snapshot (tooling/records/native-counts.ts) under count-bands.json's band.
 //
-//   node tooling/bench/native-counts.ts      the gate step: the base is NTS_COUNT_BASE
-//     [--base <store>/<revision> | --seed]  an explicit base, or explicit seeding (no comparison)
+//   node tooling/bench/native-counts.ts      the gate step: protocol and base come from the controller
+//     [--base <store>/<revision> | --seed]    hand run with a comparison base or explicit seeding
 //     [--output <dir>]                       default: the gate run's native-counts/
 //     [--bench <nts-bench>] [--jobs N]
 //     [case ...]                             count only these rows: compared, never accepted
@@ -17,6 +17,7 @@
 // count binary was not built from this commit, or the instrument could not
 // count a row the base has. The full check accepts <output>/snapshot/ as the
 // commit's snapshot only once its whole core run is green.
+// Exit 77 (skipped): no explicit flag and no protocol declaration from the controller.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -30,6 +31,7 @@ import { gitArguments } from "../gate/git-arguments/main.ts";
 import { reserveJob } from "../gate/memory-ledger.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
+import { LEGACY_NATIVE_COUNTS_SKIP, NATIVE_COUNT_PROTOCOL } from "../gate/verdict-policy.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readSnapshots, verdictOf, writeSnapshots,
@@ -99,8 +101,13 @@ export function rowObservations(text: string, row: string, digest: string): Map<
   }));
 }
 
-/** The base a run compares with, from its flag or the full check's variable. */
-export function chosenBase(flag: string | undefined, env: NodeJS.ProcessEnv): string | "seed" {
+/** An explicit flag takes precedence. The controller's base requires its protocol declaration. */
+export function chosenBase(flag: string | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  if (flag === undefined) {
+    const protocol = env.NTS_COUNT_PROTOCOL;
+    if (protocol === undefined) return undefined;
+    if (protocol !== NATIVE_COUNT_PROTOCOL) return hold(`unsupported NTS_COUNT_PROTOCOL ${JSON.stringify(protocol)} (expected ${NATIVE_COUNT_PROTOCOL})`);
+  }
   const chosen = flag ?? env[COUNT_BASE];
   if (!chosen) return hold(`no base supplied (${COUNT_BASE}): the full check names each run's base, or seeds one explicitly`);
   return chosen === "seed" ? "seed" : resolve(chosen);
@@ -170,7 +177,7 @@ export function comparisonLines(one: CountComparison): string[] {
 }
 
 /** `host` supplies the step's clock and width: a test's own observations, else the live host's. */
-export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env, host: HostObservations = hostObservations(env)): Promise<number> {
+export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env, host?: HostObservations): Promise<number> {
   let baseFlag: string | undefined, output: string | undefined, bench: string | undefined, jobs: number | undefined;
   const selected: string[] = [];
   while (args.length) {
@@ -184,6 +191,11 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     else assert.fail(`usage: native-counts.ts [--base <store>/<revision> | --seed] [--output <dir>] [--bench <nts-bench>] [--jobs N] [case ...]; not ${flag}`);
   }
   const chosen = chosenBase(baseFlag, env);
+  if (chosen === undefined) {
+    console.log(LEGACY_NATIVE_COUNTS_SKIP);
+    return 77;
+  }
+  const observations = host ?? hostObservations(env);
   output = resolve(output ?? (env.NTS_GATE_RUN_DIR ? join(env.NTS_GATE_RUN_DIR, "native-counts") : hold("no --output, and no gate run directory")));
   bench = resolve(bench ?? (env.NTS_BIN ? join(dirname(env.NTS_BIN), "nts-bench") : join(ROOT, "target/release/nts-bench")));
   if (!existsSync(bench)) hold(`no count binary at ${bench}`);
@@ -207,13 +219,13 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     // started last is the run's whole tail.
     const walls = base?.walls ?? {};
     const order = [...paths].sort((a, b) => (walls[b] ?? Infinity) - (walls[a] ?? Infinity) || (a < b ? -1 : 1));
-    const width = jobs ?? (env.NTS_GATE_JOBS ? Number(env.NTS_GATE_JOBS) : Math.min(8, host.availableWidth()));
+    const width = jobs ?? (env.NTS_GATE_JOBS ? Number(env.NTS_GATE_JOBS) : Math.min(8, observations.availableWidth()));
     assert.ok(Number.isSafeInteger(width) && width >= 1, `the step's workers are a whole number of at least 1, not ${env.NTS_GATE_JOBS}`);
     const lanes = Math.min(width, order.length);
     console.log(`native counts at ${commit.slice(0, 12)} against ${base ? `base ${base.revision.slice(0, 12)}` : "no base (seeding)"}: ${paths.length} rows, ${lanes} at once; bands ${JSON.stringify(bands)} bp; driver ${driver.slice(0, 12)} (${tools.clang}; ${tools.perf})`);
     reservation = await reserveJob({ key: "native-counts", units: lanes, what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
     const held = reservation, cohort = caseCohort(held, env, new AbortController().signal, line => console.error(line));
-    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => host.now()),
+    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now()),
       { outranked: () => held.outranked(), cohort, ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
     const byPath = new Map(measured.map(row => [row.path, row]));
     assert.equal(sourceDigest(ROOT, commit, "nts-bench"), digest, "the count sources changed during the run");
@@ -227,7 +239,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const moved = [...new Set(COUNT_BACKENDS.flatMap(backend => movedRows({ base: baseOf(backend), identities, observations: observed(backend, byPath), band: bands[backend] })))].sort();
     if (moved.length) console.log(`counting again ${moved.length} row(s) that moved past their band: ${moved.join(", ")}`);
     const repeated = new Map((await runCells(moved.map(path => ({ path, backend: "native-counts" })), Math.max(1, Math.min(lanes, moved.length)),
-      cell => countRow(bench!, cell.path, output!, digest, env, () => host.now(), ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
+      cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
       observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend] }));
     const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),

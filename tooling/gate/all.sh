@@ -2622,9 +2622,10 @@ step "benchmark-identities" node tooling/bench/build-records.ts --check-identiti
 step "benches"  ./tooling/gate/benches.sh
 # Every benchmark row counted on nts C and nts LLVM, each against the snapshot
 # the full check accepted at verified, which it names in NTS_COUNT_BASE: a rise
-# past the row's band (results/benchmarks/count-bands.json) is red. Counts,
-# not times: no lock, never CPUs 4-5. Only the full check runs it; without a
-# base it holds.
+# past the row's band (results/benchmarks/count-bands.json) is red. Counting
+# takes no measurement lock and excludes CPUs 4-5. The full check declares
+# NTS_COUNT_PROTOCOL=1. A controller that predates it gets an accepted,
+# visible skip. A declaration without a base holds.
 step "native-counts" node tooling/bench/native-counts.ts
 step "example-refusals" example_refusals
 

@@ -41,9 +41,8 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //     requested) is NOT RUN when that one fails.
 //   - The summary is printed and `summary.json`/`summary.tsv` written on every
 //     exit: green, red, Ctrl-C, SIGTERM, or this file throwing.
-//   - `green` only when every requested step PASSed. SKIPPED is red unless the
-//     step is named in NTS_GATE_ACCEPT_SKIP, and the summary says it was
-//     accepted. A step that did nothing is never counted as one that passed.
+//   - `green` when every requested step PASSed or had an accepted SKIPPED
+//     verdict. The summary keeps accepted skips visible, with their reason.
 //
 // **Scheduling.** Each step has a row below: the slots (workers) it can use,
 // whether it starts frontends, and what it needs or must follow. The budget is
@@ -103,6 +102,7 @@ import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
+import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
@@ -292,6 +292,12 @@ const FRONTENDS = (() => {
 })();
 const FAIL_FAST = (env.NTS_GATE_FAIL_FAST ?? "") !== "" && env.NTS_GATE_FAIL_FAST !== "0";
 const ACCEPT_SKIP = new Set((env.NTS_GATE_ACCEPT_SKIP ?? "").split(/\s+/).filter(Boolean));
+/** @param {string} name @param {string} reason */
+function skipPolicy(name, reason) {
+  if (acceptsLegacyNativeCountsSkip(name, reason, env)) return "legacy count controller";
+  if (ACCEPT_SKIP.has(name)) return "NTS_GATE_ACCEPT_SKIP";
+  return undefined;
+}
 const TIME_STRICT = (env.NTS_GATE_TIME_STRICT ?? "") === "1";
 const RECORD_TIMES = (env.NTS_GATE_RECORD_TIMES ?? "") === "1";
 // The landing check's ceiling on every step's bound (step-bound.ts); unset in the full check.
@@ -1803,12 +1809,13 @@ function start(step, slots, rider = false) {
     }
     const {cpu,user,sys,maxrss_kb:maxrss}=measurement??{};
     // After the drain, so no process of the step can still write over it.
+    // Classify the child's output before the runner appends diagnostics.
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
     // A fixed step reports its budget once it waited (its own disk wait).
     if (elastic || Object.values(boundState.waited_s).some(value => value > 0)) writeFileSync(log, `\nstep budget: ${boundState.used_s.toFixed(3)} s execution; admission waits ${JSON.stringify(boundState.waited_s)}; ${progressSummary(boundState)}\n`, { flag: "a" });
     if (owned.overBound) writeFileSync(log, `\n${boundFailure}: stopped through its scope\n`, { flag: "a" });
     let oracleCapture, captureProblem;
     try { oracleCapture = captureCost(step.name, log); } catch (error) {if(isCommandExit(error))throw error; captureProblem = error.message; }
-    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
     for(const line of text.split('\n'))if(line.startsWith('check telemetry:'))caseCosts?.errors.push(`${step.name}: ${line}`);
     account();
     // What the step held at most, sampled on the ledger's basis, against the
@@ -1999,7 +2006,7 @@ function done(){
 function runIsGreen(failures=[]) {
   return !failures.length&&!interrupted&&!diagnosticsFailure&&scopeCleanup.state==='complete'&&(treeAudit?.clean??true)&&
     (!TIME_STRICT||!slower().some(s=>results.get(s.name)?.verdict==='PASS'))&&
-    plan.every(name=>{const row=results.get(name);return row?.verdict==='PASS'||row?.verdict==='SKIPPED'&&ACCEPT_SKIP.has(name);});
+    plan.every(name=>{const row=results.get(name);return row?.verdict==='PASS'||row?.verdict==='SKIPPED'&&skipPolicy(name,row.reason)!==undefined;});
 }
 
 async function writeSummary() {
@@ -2029,7 +2036,7 @@ async function writeSummary() {
     const r = results.get(name);
     counts[r.verdict]++;
     if (r.verdict === "PASS") continue;
-    if (r.verdict === "SKIPPED" && ACCEPT_SKIP.has(name)) { r.accepted = true; continue; }
+    if (r.verdict === "SKIPPED" && skipPolicy(name, r.reason)) { r.accepted = true; continue; }
     red.push(name);
   }
   const green = runIsGreen();
@@ -2052,7 +2059,7 @@ async function writeSummary() {
     const t = r.wall !== undefined ? `${String(Math.round(r.wall)).padStart(6)}s` : "       ";
     const c = r.cpu !== undefined ? ` cpu ${String(Math.round(r.cpu)).padStart(6)}s` : "";
     const host = r.verdict === "SKIPPED" && BY_NAME.get(name).host ? ` (needs ${BY_NAME.get(name).host})` : "";
-    const how = r.verdict === "SKIPPED" ? (r.accepted ? "  [accepted: NTS_GATE_ACCEPT_SKIP]" : `  [red; NTS_GATE_ACCEPT_SKIP=${name} accepts it]`) : "";
+    const how = r.verdict === "SKIPPED" ? (r.accepted ? `  [accepted: ${skipPolicy(name, r.reason)}]` : `  [red; NTS_GATE_ACCEPT_SKIP=${name} accepts it]`) : "";
     const why = r.verdict === "PASS" ? "" : `  ${r.reason}${host}${how}`;
     lines.push(`  ${tag} ${name.padEnd(24)}${t}${c}${why}`);
     if (r.memory?.over) lines.push(color(33, `  OVER     ${name.padEnd(24)} held ${gib(r.memory.peak_bytes)}, past its ${gib(r.memory.reserved_bytes)} reservation`));
