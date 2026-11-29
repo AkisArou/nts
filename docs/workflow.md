@@ -695,17 +695,23 @@ they cannot poison the reusable baseline for unchanged artifacts.
   while the unit runs, lands what it made once it ends, and starts it once
   more, never beside a running one, when it ended without saying how.
 
-When the controller must adopt a newer `verified`, restart takes precedence
-over scheduling. It checks at the cycle boundary and immediately before every
-core, wide or culprit-probe launch. A busy controller-tree lock leaves the
-status at `restarting for verified <sha>` and starts no run. A run already in
-flight finishes normally; background units remain adoptable after restart.
-A restart request is neither a held run nor evidence against a commit.
+Core, wide and culprit probes measure one at a time in `nts-full-check-gate`.
+The controller saves the request before starting the unit. The measurement
+scope is bound to that unit, which continues after the controller stops.
+A replacement controller adopts the measurement before moving its own tree
+to newer `verified` or starting work on the gate tree. It waits while the
+unit runs, and applies a completed outcome to the original commit and step
+list when the receipt matches the saved request. A missing or mismatched
+outcome holds the run and is retried through the usual held-run route.
+The unit keeps the controller tree locked shared while reading its code.
 
-Between cycles the controller awaits a timer owned by its command lifetime.
-Shutdown clears the timer without starting another cycle. An active measurement
-is interrupted through the controller unit's control group and its bound
-measurement scope; an interrupted measurement stays held.
+When the controller must adopt a newer `verified`, restart takes precedence
+over new scheduling. It checks at the cycle boundary and immediately before
+every core, wide or culprit-probe launch. A busy controller-tree lock leaves
+the status at `restarting for verified <sha>`. A restart request is neither
+a held run nor evidence against a commit. The controller's command lifetime
+owns its timers, and shutdown clears them. Stop the active measurement with
+`systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.
@@ -2301,9 +2307,9 @@ the tooling strict checker owns the source's type checking.
   core's second, agents'
   third, the full check's other runs last: `tooling/gate/ranks.ts` holds one
   table of what each rank gets from the kernel, its memory admission order,
-  its OOM score and its CPU weight. The full check's measurement places a
-  promoted run, started inside the full check's unit, at its rank's OOM score. The rank travels in
-  `NTS_MEMORY_PRIORITY`. Every rank's work runs under `nts.slice`, where
+  its OOM score and its CPU weight. The full check starts the measurement unit
+  in the run's rank slice and with that rank's OOM score. The controller
+  retains full-check rank. The rank travels in `NTS_MEMORY_PRIORITY`. Every rank's work runs under `nts.slice`, where
   siblings share a saturated machine by weight: each run's root slice
   carries its rank's `CPUWeight` (`startBoundSlice`, which refuses a root
   whose launcher names no rank), and so does a unit or gate command scope
@@ -2899,8 +2905,10 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **Controller adoption precedes scheduling.** A pending move to newer verified
   prevents new runs even while the controller waits for its tree lock. The
-  restarted controller adopts independent background units; completed runs
-  keep their measured verdicts.
+  restarted controller adopts the ranked measurement unit before moving its
+  tree or scheduling work. Completed measurements keep their measured verdicts.
+  Records and benchmarks are also adopted by name
+  ([log](records/notebooks/decisions-log.md#gate-measurements-own-their-service-lifetime-11-29)).
 
 - **Verifier setup belongs to the run.** Compiling the driver is shared
   preparation; verification stays isolated by project. A reusable baseline

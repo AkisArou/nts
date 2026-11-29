@@ -1,10 +1,11 @@
 // A measurement: gate steps at one commit, run the way the full run runs them
 // -- pinned.sh in the full check's own tree and target, in the gate's
 // canonical environment -- and read back from the run's summary.json.
-import { stripVTControlCharacters } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
 import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
@@ -14,7 +15,7 @@ import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { MEASUREMENT_HOLD, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import {nodePin} from "../bootstrap/node.ts";
-import {nodeToolchain} from "../gate/toolchain.ts";
+import {hostTool, nodeToolchain} from "../gate/toolchain.ts";
 import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {GateResource} from '../gate/gate-resource.ts';
@@ -25,7 +26,12 @@ import { LANDING_HOME } from "../landing/queue.ts";
 import { treeOf } from "../landing/git.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
-import { RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
+import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
+import { versionedRecord } from "../gate/state-file.ts";
+import { runAsCommand } from "../differential/command-entry/main.ts";
+import { look, newJob, writeOutcome, type Job, type Units, type UnitSpec } from "./background.ts";
+import { Git } from "./git.ts";
+import { layout as defaultLayout } from "./layout.ts";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -234,6 +240,76 @@ export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: re
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */
 export const FULL_CHECK_RANK: Priority = "full-check";
 
+/** The work and controller code whose verdict may answer this particular start. */
+export type MeasurementRequest = {
+  version: 1;
+  id: string;
+  controller: string;
+  commit: string;
+  steps: readonly string[];
+  label: string;
+  lastGreen?: RunRecord;
+  options: RunOptions & { rank: Priority };
+};
+export type MeasurementJob = { job: Job; request: MeasurementRequest };
+
+const REQUEST = "measurement.request.json";
+const OUTCOME = "measurement.outcome.json";
+const WORKER = new URL("./measure.ts", import.meta.url);
+
+export function newMeasurement(unit: string, runs: string, at: Date, { lastGreen, ...work }: Omit<MeasurementRequest, "version" | "id">): MeasurementJob {
+  const id = randomUUID();
+  const run = join(runs, `job-${work.label}-${work.commit.slice(0, 12)}-${id}`);
+  return { job: newJob(unit, join(run, OUTCOME), at), request: { version: 1, id, ...work, ...(lastGreen ? { lastGreen } : {}) } };
+}
+
+export function measurementUnit(layout: Layout, controller: string, active: MeasurementJob, node: string): UnitSpec {
+  const dir = dirname(active.job.outcome), file = join(dir, REQUEST);
+  versionedRecord(file, 1, active.request);
+  return {
+    name: active.job.unit,
+    rank: active.request.options.rank,
+    cwd: controller,
+    command: [hostTool("flock", process.env), "--shared", "--no-fork", layout.controllerLock,
+      node, fileURLToPath(WORKER), file],
+    log: join(dir, "measurement.unit.log"),
+  };
+}
+
+/** A worker publishes only after the gate has returned and drained under its own unit. */
+export function runMeasurementJob(active: MeasurementJob, controller: string | null, gate: Gate): void {
+  const { job, request } = active;
+  if (!controller || controller !== request.controller) throw Error(`measurement controller code ${controller} does not match request ${request.controller}`);
+  const measurement = gate.run(request.commit, request.steps, request.label, request.lastGreen, request.options);
+  writeOutcome(job.outcome, { status: 0, request, measurement });
+}
+
+/** The unit boundary is authoritative. Incomplete or conflicting receipts hold every requested step. */
+export function measurementResult(active: MeasurementJob, units: Units, now: Date): Measurement | null {
+  const { job, request } = active;
+  const seen = look<{ request: MeasurementRequest; measurement: Measurement }>(job, units, now);
+  if (seen.state === "running") return null;
+  if (seen.state === "lost") {
+    const reason = seen.again ? `measurement unit ${job.unit} ended without an outcome` : `measurement unit ${job.unit}: ${seen.why}`;
+    return heldMeasurement(request.commit, dirname(job.outcome), request.steps, reason);
+  }
+  const { outcome } = seen;
+  const m = outcome.measurement;
+  if (outcome.status !== 0 || !Number.isFinite(Date.parse(outcome.at)) || !isDeepStrictEqual(outcome.request, request) || !m || m.commit !== request.commit
+    || typeof m.run !== "string" || !m.steps || !m.reasons || Object.keys(m.steps).length !== request.steps.length
+    || !request.steps.every(step => ["PASS", "FAIL", "HELD"].includes(m.steps[step]!)) || m.verdict !== verdictOf(m.steps)) {
+    return heldMeasurement(request.commit, dirname(job.outcome), request.steps,
+      `measurement unit ${job.unit} wrote an outcome that does not match request ${request.id}`);
+  }
+  job.ended = outcome.at;
+  return m;
+}
+
+function heldMeasurement(commit: string, run: string, steps: readonly string[], reason: string): Measurement {
+  return { commit, run, steps: Object.fromEntries(steps.map(step => [step, "HELD"])),
+    reasons: Object.fromEntries(steps.map(step => [step, reason])), verdict: "held" };
+}
+
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
 /** The floor of a run's stall bound; over the machine's width, of its CPU bound; and thrice, of its lifecycle bound. */
@@ -423,7 +499,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     }
     catch(error) {
       const reason=String(error);log(reason);
-      return {commit,run,steps:Object.fromEntries(steps.map(step=>[step,"HELD" as const])),reasons:Object.fromEntries(steps.map(step=>[step,reason])),verdict:"held"};
+      return heldMeasurement(commit, run, steps, reason);
     }
     if (result.error) log(`pinned.sh did not start: ${result.error.message}`);
     const read = result.status === 124 && !existsSync(join(run, MEASUREMENT_HOLD))
@@ -474,3 +550,15 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     },
   };
 }
+
+runAsCommand(import.meta.url, () => {
+  const [file, ...extra] = process.argv.slice(2);
+  if (!file || extra.length) throw Error("measure.ts needs its measurement request file");
+  const request = JSON.parse(readFileSync(file, "utf8")) as MeasurementRequest;
+  if (request.version !== 1 || !request.steps.length || !PRIORITIES.includes(request.options.rank)) {
+    throw Error(`invalid measurement request ${file}`);
+  }
+  const controller = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  const job = newJob("", join(dirname(file), OUTCOME), new Date());
+  runMeasurementJob({ job, request }, new Git(controller).commit("HEAD"), pinnedGate(defaultLayout(), controller, console.log));
+});

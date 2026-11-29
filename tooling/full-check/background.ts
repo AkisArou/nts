@@ -31,7 +31,8 @@ import {versionedRecord,withStateWrite} from '../gate/state-file.ts';
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { systemdEnvironment } from "../gate/environment.ts";
-import { toolingSliceArgs } from "../gate/tooling-slice.ts";
+import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
+import type { Priority } from "../gate/ranks.ts";
 
 /** One unit: its name, the tree it works in and whose code it runs, its command, and the file its output goes to. */
 export type UnitSpec = {
@@ -43,6 +44,7 @@ export type UnitSpec = {
   log: string;
   /** Its own properties, beside those every unit has (a hang guard, RuntimeMaxSec=, say). */
   properties?: readonly string[];
+  rank?: Priority;
 };
 
 export type Units = {
@@ -141,16 +143,19 @@ function shown(text: string): Record<string, string> {
  * lowPriority), the gate's host capabilities from `env` and its working
  * directory, as Type=exec, so a command that cannot start fails its start.
  * Inside a tooling run it joins that run's slice, which stops it with the run;
- * otherwise it competes among every rank's work at the full check's rank.
+ * otherwise it competes among every rank's work at its named rank.
  */
-export function systemdUnits(properties: readonly string[], env: NodeJS.ProcessEnv = process.env): Units {
+export function systemdUnits(properties: (rank: Priority) => readonly string[], env: NodeJS.ProcessEnv = process.env): Units {
   return {
     start(spec) {
+      const rank = spec.rank ?? "full-check";
+      const slice = spec.rank && toolingSlice(env);
       const r = spawnSync("systemd-run", [
-        "--user", `--unit=${spec.name}`, "--collect", "--quiet", ...toolingSliceArgs(env, "full-check"),
-        "--property=Type=exec", ...[...properties, ...spec.properties ?? []].map(property => `--property=${property}`),
+        "--user", `--unit=${spec.name}`, "--collect", "--quiet", "--expand-environment=no", ...toolingSliceArgs(env, rank),
+        "--property=Type=exec", ...[...properties(rank), ...spec.properties ?? []].map(property => `--property=${property}`),
         `--property=StandardOutput=append:${spec.log}`, `--property=StandardError=append:${spec.log}`,
-        `--working-directory=${spec.cwd}`, ...systemdEnvironment(env), "--", ...spec.command,
+        `--working-directory=${spec.cwd}`, ...systemdEnvironment(env),
+        ...(slice ? [`--setenv=NTS_TOOLING_SLICE=${slice}`] : []), "--", ...spec.command,
       ], { encoding: "utf8" });
       if (r.error) return `systemd-run: ${r.error.message}`;
       return r.status === 0 ? null : `systemd-run exited ${r.status}: ${r.stderr.trim()}`;

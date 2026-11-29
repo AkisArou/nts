@@ -5358,3 +5358,13 @@ history over width outranks the warm build's), they take the cargo lock, and
 every step that drives `nts` waits doctests' wall time longer for the build.
 `after` waits for the build whatever its verdict, and `landingSelection` reads
 only `needs`, so owed doctests still never bring the build.
+
+## Gate measurements own their service lifetime (11-29)
+
+#1181 moves core, wide and culprit-probe measurements into a named service
+with the requested rank's slice and OOM score. The controller stays at
+full-check rank. A global OOM killed the controller while the stale-verified
+core was running at culprit rank. The measurement scope was bound to the
+controller service, so systemd stopped it too. The measurement scope now
+follows the independent service's lifetime, and the controller adopts its
+saved request and completed verdict before scheduling or moving its tree.

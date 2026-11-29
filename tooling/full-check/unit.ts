@@ -2,7 +2,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // The full check's systemd user units: the controller, one long-running
 // service at low priority from a controller worktree of its own at `verified`;
 // the hourly count and daily disk census, started by their own timers; and each part's records
-// unit and the nightly benchmarks' unit, which the controller starts itself
+// unit, the gate measurement unit and the nightly benchmarks' unit, which the controller starts itself
 // (service.ts, background.ts) and so are not installed.
 //
 //   node tooling/full-check/unit.ts                  print the controller, count and census units
@@ -13,8 +13,8 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // `systemctl --user enable --now nts-full-check-count.timer` the count, and
 // `journalctl --user -u nts-full-check -f` follows the controller.
 // `systemctl --user stop nts-full-check` stops it and every process it
-// started (the unit's cgroup), except the records and benchmarks units, which
-// run on and are adopted by name when it starts again: `systemctl --user stop
+// started in its cgroup. The measurement, records and benchmarks units run
+// on and are adopted by name when it starts again: `systemctl --user stop
 // nts-full-check-records-core` stops one. The schedule lives on the
 // controller's ExecStart line: edit it with `--install` and new options, or
 // `systemctl --user edit --full nts-full-check`.
@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, OOM_SCORE, PRIORITY_ENV, RANK_SLICES } from "../gate/ranks.ts";
+import { CPU_WEIGHT, OOM_SCORE, PRIORITY_ENV, RANK_SLICES, type Priority } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -40,19 +40,16 @@ export const COUNT_UNIT = `${UNIT}-count`;
 export const recordsUnitName = (part: Part) => `${UNIT}-records-${part}`;
 /** The nightly benchmarks' unit (service.ts, bench.ts): one at a time. */
 export const BENCH_UNIT = `${UNIT}-bench`;
+/** Core, wide and culprit probes share one gate tree and one measurement unit. */
+export const MEASUREMENT_UNIT = `${UNIT}-gate`;
 
-/**
- * How every unit of the full check runs: landing checks and agents come first,
- * so the lowest priority, the full check's CPU weight (ranks.ts) and a small
- * IO weight; the measurement CPUs
- * 4-5 excluded; the first to go when the machine runs out of memory; and no
- * core dumps of the gate's deliberate crashes stored.
- */
 /** The slice the full check's own units run in: its rank's (ranks.ts's RANK_SLICES). */
 export const UNIT_SLICE = `Slice=${RANK_SLICES["full-check"]}`;
 
-export function lowPriority(cpus = "0-3 6-31"): string[] {
-  return ["Nice=19", `CPUWeight=${CPU_WEIGHT["full-check"]}`, "IOWeight=20", `CPUAffinity=${cpus}`, `OOMScoreAdjust=${OOM_SCORE["full-check"]}`, "LimitCORE=0"];
+/** CPU weight and OOM adjustment follow the unit's rank. Every unit uses low
+ * I/O weight, excludes the measurement CPUs and disables core dumps. */
+export function lowPriority(cpus = "0-3 6-31", rank: Priority = "full-check"): string[] {
+  return ["Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, "IOWeight=20", `CPUAffinity=${cpus}`, `OOMScoreAdjust=${OOM_SCORE[rank]}`, "LimitCORE=0"];
 }
 
 export type UnitOptions = { node: string; layout: Layout; schedule: Schedule; env: NodeJS.ProcessEnv };

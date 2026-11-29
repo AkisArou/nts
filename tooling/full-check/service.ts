@@ -93,11 +93,12 @@ import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outco
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { removable as makeRemovable } from "../gate/run-temporary.ts";
-import { aim, reachesAny, search, type Measure, type Probe, type Reach } from "./culprit.ts";
+import { aim, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, pinnedGate, readFailureIdentities, TOOLING_RAW_LOG, type Gate } from "./measure.ts";
+import { FULL_CHECK_RANK, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities,
+  TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
@@ -109,8 +110,8 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
-import { BENCH_UNIT, lowPriority, recordsUnitName } from "./unit.ts";
+import { layout as defaultLayout, PARTS, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 /** Logs are evidence for three days (docs/workflow.md, The machine). */
@@ -136,8 +137,10 @@ export type Effects = {
   reaches: (base: string, tip: string, steps: string[]) => boolean;
   /** What each of `commits` (first parents after `base`, up to `tip`) reaches by its own change (rangeReachEach). */
   reachEach: (base: string, tip: string, commits: string[]) => Reach[];
-  /** The units the full check's background work runs in: each part's records unit (background.ts). */
+  /** The units the full check's independent work runs in. */
   units: Units;
+  /** The production gate's independent worker. In-process gates supply their own results. */
+  measurement?: { unit: string; code: () => string; wait: () => Promise<void> };
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
   node: (tree: string) => string;
   /** One of the full check's trees at a commit, set up as pinned.sh sets a gate tree up: checked out, cleaned, its inputs linked. */
@@ -168,6 +171,16 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
   retainTaskHistory(state,fx.now());
   writeState(fx.layout.state,state);
   try {
+    if (state.measurement) {
+      const active = state.measurement;
+      const m = measurementResult(active, fx.units, fx.now());
+      if (!m) return "idle";
+      if (typeof active.owner === "string") {
+        await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m);
+        return active.owner;
+      }
+      finishProbe(fx, state, active.owner, active.request.steps, active.request.options.tooling, m);
+    }
     beforeRun(fx);
     if (state.now?.doing === "restarting") { delete state.now; writeState(fx.layout.state, state); }
     return await scheduleCycle(fx, state);
@@ -212,6 +225,13 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   housekeeping(fx, state);
   if (await followRecords(fx, state)) return "records";
   if (await followBenchmarks(fx, state)) return "benchmarks";
+  if (state.searching) {
+    const { part, commit, run } = state.searching;
+    const red = state[part].last_run;
+    if (red?.commit !== commit || red.run !== run || red.verdict !== "red") throw Error("the unfinished culprit search has no matching red run");
+    await findCulprit(fx, state, part, red);
+    return part;
+  }
   refreshNightly(fx, state);
   const now = fx.now();
   const verified = fx.git.commit("refs/heads/verified");
@@ -333,27 +353,61 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
     held(fx, state, part, { commit, run: "", verdict: "held", at, failed: [], reason: `${commit.slice(0, 12)} lists no ${part} steps` });
     return;
   }
-  const m = doing(fx, state, part, commit, () => {
-    fx.log(`${part}: ${steps.length} step(s) at ${short(commit)} (${fx.git.subject(commit)})`);
-    beforeRun(fx);
-    if(part==="wide")beforeWideMeasurement(fx,state);
-    const rank = part === "core" ? coreRank(fx, commit, fx.log) : FULL_CHECK_RANK;
-    if (part === "wide") {
-      delete state.wide.postponed_for_verified;
-      writeState(fx.layout.state, state);
-    }
-    return fx.gate.run(commit, steps, part, state[part].last_green, { reuseLanding: part === "core", rank });
-  }, at);
-  const end=part==='wide'?fx.now().toISOString():undefined;
+  fx.log(`${part}: ${steps.length} step(s) at ${short(commit)} (${fx.git.subject(commit)})`);
+  beforeRun(fx);
+  if(part==="wide")beforeWideMeasurement(fx,state);
+  const rank = part === "core" ? coreRank(fx, commit, fx.log) : FULL_CHECK_RANK;
+  if (part === "wide") {
+    delete state.wide.postponed_for_verified;
+    writeState(fx.layout.state, state);
+  }
+  const m = await measureGate(fx, state, part, at, { commit, steps, label: part,
+    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank } });
+  await finishPart(fx, state, part, steps, at, m);
+}
+
+async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
+  work: Omit<MeasurementRequest, "id" | "version" | "controller">): Promise<Measurement> {
+  const what = typeof owner === "string" ? owner : "probe";
+  const worker = fx.measurement;
+  if (!worker) return doing(fx, state, what, work.commit,
+    () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
+  if (state.measurement || fx.units.running(worker.unit)) throw Error(`measurement unit ${worker.unit} already owns the gate tree`);
+  const active = { ...newMeasurement(worker.unit, fx.layout.runs, new Date(at), { ...work, controller: worker.code() }), owner };
+  const spec = measurementUnit(fx.layout, fx.git.cwd, active, fx.node(fx.git.cwd));
+  const error = start(fx.units, spec, active.job, () => {
+    state.measurement = active;
+    state.now = { doing: what, commit: work.commit, since: at };
+    writeState(fx.layout.state, state);
+  });
+  fx.log(error ? `measurement unit ${active.job.unit} did not start: ${error}; logs ${spec.log}`
+    : `${work.label} at ${short(work.commit)} measures in ${active.job.unit}; logs ${spec.log}`);
+  for (;;) {
+    const result = measurementResult(active, fx.units, fx.now());
+    if (result) return result;
+    await worker.wait();
+  }
+}
+
+function consumeMeasurement(state: State): void {
+  if (state.measurement) {
+    delete state.measurement;
+    delete state.now;
+  }
+}
+
+async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement): Promise<void> {
+  const { commit } = m;
+  const end = part === "wide" ? state.measurement?.job.ended ?? fx.now().toISOString() : undefined;
   const failed = steps.filter(step => m.steps[step] === "FAIL");
   const record: RunRecord = { commit, run: m.run, verdict: m.verdict, at, failed, ...(end?{ended_at:end}:{}) };
   if (m.verdict === "held") {
     record.reason = steps.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ");
+    consumeMeasurement(state);
     held(fx, state, part, record);
     return;
   }
   state[part].last_run = record;
-  writeState(fx.layout.state, state);
   if (m.verdict === "green") {
     // Read once: the status counts them, and the records are written from them.
     const listed = listedIn(m.run);
@@ -362,10 +416,14 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
     clearCulprits(fx, state, part, commit);
     if (part === "core") moveVerified(fx, state, commit);
+    consumeMeasurement(state);
     writeState(fx.layout.state, state);
     await writeRecords(fx, state, part, commit, m.run, listed);
     return;
   }
+  if (fx.measurement) state.searching = { part, commit, run: m.run, probes: {} };
+  consumeMeasurement(state);
+  writeState(fx.layout.state, state);
   fx.log(`${part} RED at ${short(commit)}: ${failed.join(", ")}; logs ${m.run}`);
   await findCulprit(fx, state, part, record);
   writeState(fx.layout.state, state);
@@ -429,7 +487,13 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
+  if (fx.measurement && !state.searching) {
+    state.searching = { part, commit: red.commit, run: red.run, probes: {} };
+    writeState(fx.layout.state, state);
+  }
   red.search = { result: await searchAndRevert(fx, state, part, red, new Map()), at: fx.now().toISOString() };
+  delete state.searching;
+  writeState(fx.layout.state, state);
 }
 
 /**
@@ -474,7 +538,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const chains = toolingFiles && toolingChains(fx.git, good, red.commit, fx.git.isAncestor(red.commit, newest) ? newest : red.commit, toolingFiles);
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
-  const result = search({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
+  const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}) },
     probe(fx, state, part, chains), {
     commit: () => {
@@ -752,9 +816,19 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-function probe(fx: Effects, state: State, part: Part, tooling?: readonly ToolingChain[]): Measure {
-  return (base, reverts, steps, fresh) => {
+function probe(fx: Effects, state: State, part: Part, tooling?: readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
+  const occurrences = new Map<string, number>();
+  const code = fx.measurement?.code();
+  return async (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
+    // A fresh proof is reusable only at the same call in this interrupted
+    // search. A later fresh measurement on the same line still runs again.
+    const key = JSON.stringify([code, base, reverts, steps, fresh]);
+    const occurrence = (occurrences.get(key) ?? 0) + 1;
+    occurrences.set(key, occurrence);
+    const slot = `${key}:${occurrence}`;
+    const resumed = state.searching?.probes[slot];
+    if (resumed) return resumed;
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
     // The clean line: every culprit the search takes out, reverted on top.
@@ -771,19 +845,14 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
-    // The line's own names of the red files: a renamed file's failures read
-    // back under the red run's name, so an aimed search still sees them.
-    const redName = new Map([...named ?? []].map(([red, there]) => [there, red]));
-    const asRed = (failures: Record<string, string[]> | undefined) => !failures?.tooling || !named ? failures
-      : { ...failures, tooling: [...new Set(failures.tooling.map(file => redName.get(file) ?? file))].sort() };
-    const composition = probeKey(base, reverts);
-    const keyOf = (step: string) => step === "tooling" && files ? `${composition} tooling:${files.join(",")}` : composition;
+    const owner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}) };
     if (!fresh) {
-      const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step } : state.probes.find(p => p.key === keyOf(step) && p.step === step));
+      const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
+        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
-          failures: asRed(Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))) };
+          failures: probeFailures(owner, Object.assign({}, ...cached.filter(p => p!.run).map(p => readFailureIdentities(p!.run, [p!.step])))) };
       }
     }
     let all: string[];
@@ -797,31 +866,50 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
     // A probe outranks agents' work, below a landing (ranks.ts): the search
     // exists to restore verified, which records, benchmarks and every later
     // search wait on. The rank is this run's alone and ends with it.
-    const m = doing(fx, state, "probe", commit, () => {
-      beforeRun(fx);
-      if(part==="wide")beforeWideMeasurement(fx,state);
-      return fx.gate.run(commit, present, `${part}-probe`, state[part].last_green,
-        { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK, ...(files?.length ? { tooling: files } : {}) });
-    });
-    const at = fx.now().toISOString();
-    for (const step of present) {
-      // Imported observations are cheap to revalidate against the candidate's
-      // current contract, so they never become an unqualified cached probe.
-      if (m.reused?.includes(step)) {
-        state.probes = state.probes.filter(p => !(p.key === keyOf(step) && p.step === step));
-        continue;
-      }
-      const verdict = m.steps[step] === "PASS" ? "green" : m.steps[step] === "FAIL" ? "red" : null;
-      if (!verdict) continue;
-      state.probes = state.probes.filter(p => !(p.key === keyOf(step) && p.step === step));
-      state.probes.push({ key: keyOf(step), step, verdict, run: m.run, at });
-    }
-    writeState(fx.layout.state, state);
-    const failed = present.filter(step => m.steps[step] === "FAIL");
-    if (failed.length) return { ...result("red", m.run, failed), failures: asRed(m.failures) };
-    if (present.every(step => m.steps[step] === "PASS")) return result("green", m.run);
-    return result("skip", m.run, [], present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; "));
+    beforeRun(fx);
+    if(part==="wide")beforeWideMeasurement(fx,state);
+    const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
+      lastGreen: state[part].last_green, options: { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
+        ...(files?.length ? { tooling: files } : {}) } });
+    return finishProbe(fx, state, owner, present, files, m);
   };
+}
+
+function probeCacheKey(base: string, reverts: string[], step: string, files: readonly string[] | undefined): string {
+  const composition = probeKey(base, reverts);
+  return step === "tooling" && files ? `${composition} tooling:${files.join(",")}` : composition;
+}
+
+function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {
+  if (!failures?.tooling || !owner.names) return failures;
+  // Restore the red run's file names before comparing failure identities.
+  const redNames = new Map(owner.names.map(([red, there]) => [there, red]));
+  return { ...failures, tooling: [...new Set(failures.tooling.map(file => redNames.get(file) ?? file))].sort() };
+}
+
+function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], files: readonly string[] | undefined, m: Measurement): Probe {
+  const { base, reverts, steps, slot } = owner;
+  const at = fx.now().toISOString();
+  for (const step of present) {
+    const key = probeCacheKey(base, reverts, step, files);
+    // Imported observations are revalidated against the candidate's contract
+    // on the next search, so they cannot become unqualified cached probes.
+    const reused = m.reused?.includes(step);
+    const verdict = m.steps[step] === "PASS" ? "green" : m.steps[step] === "FAIL" ? "red" : null;
+    if (!verdict && !reused) continue;
+    state.probes = state.probes.filter(p => !(p.key === key && p.step === step));
+    if (verdict && !reused) state.probes.push({ key, step, verdict, run: m.run, at });
+  }
+  const failed = present.filter(step => m.steps[step] === "FAIL");
+  const probe = { base, reverts, steps, failed, run: m.run };
+  const result: Probe = failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
+    : m.verdict === "green" ? { ...probe, verdict: "green" }
+    : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
+  if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
+  if (state.searching) state.searching.probes[slot] = result;
+  consumeMeasurement(state);
+  writeState(fx.layout.state, state);
+  return result;
 }
 
 /** Culprits whose revert is on `tip`'s first-parent history since the culprit. */
@@ -1590,6 +1678,7 @@ function clearCulprits(fx: Effects, state: State, part: Part, green: string): vo
 function housekeeping(fx: Effects, state: State): void {
   const now = fx.now().getTime();
   const kept = new Set([state.core.last_run?.run, state.wide.last_run?.run, state.core.last_green?.run, state.wide.last_green?.run]);
+  for (const probe of Object.values(state.searching?.probes ?? {})) kept.add(probe.run);
   for (const part of PARTS) {
     const records = state[part].records;
     if (recording(records) || records?.outcome === "recording") kept.add(records.run);
@@ -1723,8 +1812,17 @@ function production(options: { schedule: Schedule }): Effects {
     restartTarget: () => controllerTarget(git, layout),
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
     reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
-    // Each unit at the controller's own priority and on its own CPUs, never the measurement pair.
-    units: systemdUnits(lowPriority(gateCpus(inheritedCpus()))),
+    // The measurement worker gets its own rank. All units exclude the measurement pair.
+    units: systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)),
+    measurement: {
+      unit: MEASUREMENT_UNIT,
+      code: () => {
+        const head = git.commit("HEAD");
+        if (!head) throw Error("cannot identify the controller code for the measurement worker");
+        return head;
+      },
+      wait: () => waitForControllerCycle(5_000),
+    },
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,
     checkout: (tree, commit) => prepareTree(sharedCheckout(ROOT), tree, commit),
     applier: (tree, delta, log) => applyRecords(tree, delta, log),
@@ -2113,14 +2211,14 @@ async function main(argv: readonly string[]): Promise<number> {
   }
   mkdirSync(layout.home, { recursive: true });
   takeLock(layout.lock);
-  // Nothing runs before the first cycle: what a stopped controller was doing is not being done.
+  // A measurement belongs to its own unit and keeps its status across a restart.
   const left = readState(layout.state);
-  if (left.now) { delete left.now; writeState(layout.state, left); }
+  if (left.now && !left.measurement) { delete left.now; writeState(layout.state, left); }
   const fx = production(options);
   stamp(`full check: core on main, wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
   if (options.ignored.length) stamp(`ignored obsolete options ${options.ignored.join(" ")}: wide follows verified when idle; benchmarks stay due until the next nightly slot; the current unit definition omits these options`);
   for (;;) {
-    if (followVerified(fx.git, layout)) return 0;
+    if (!readState(layout.state).measurement && followVerified(fx.git, layout)) return 0;
     let did: Awaited<ReturnType<typeof cycle>>;
     try { did = await cycle(fx); }
     catch (error) {

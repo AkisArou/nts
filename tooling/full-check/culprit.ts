@@ -54,6 +54,8 @@ export type Probe = {
 };
 
 export type Measure = (base: string, reverts: string[], steps: string[], fresh: boolean) => Probe;
+type ProbeRequest = Parameters<Measure>;
+type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 
 export type SearchInput = {
   /** The last commit the part was green at. */
@@ -139,6 +141,15 @@ export type Main = {
  * range.
  */
 export function bisect(n: number, probe: (index: number) => "red" | "green" | "skip"): { culprit: number } | { range: [number, number] } {
+  const flow = bisecting<number, BisectionVerdict>(n, function*(index) { return yield index; });
+  let next = flow.next();
+  while (!next.done) next = flow.next(probe(next.value));
+  return next.value;
+}
+
+type BisectionVerdict = "red" | "green" | "skip";
+function* bisecting<Request, Answer>(n: number, probe: (index: number) => Generator<Request, BisectionVerdict, Answer>):
+  Generator<Request, { culprit: number } | { range: [number, number] }, Answer> {
   let green = -1, red = n - 1;
   const skipped = new Set<number>();
   for (;;) {
@@ -147,7 +158,7 @@ export function bisect(n: number, probe: (index: number) => "red" | "green" | "s
     if (open.length === 0) break;
     const middle = (green + red) / 2;
     const next = open.reduce((best, index) => Math.abs(index - middle) < Math.abs(best - middle) ? index : best);
-    const verdict = probe(next);
+    const verdict = yield* probe(next);
     if (verdict === "red") red = next;
     else if (verdict === "green") green = next;
     else skipped.add(next);
@@ -222,7 +233,22 @@ export function aim(failed: readonly string[], failures: Record<string, string[]
 }
 
 export function search(input: SearchInput, measured: Measure, main: Main): SearchResult {
-  const measure: Measure = (...args) => aimedAt(measured(...args), input.targets);
+  const flow = searching(input, main);
+  let next = flow.next();
+  while (!next.done) next = flow.next(measured(...next.value));
+  return next.value;
+}
+
+/** Wait for a measured probe without putting its entire search in the worker. */
+export async function searchAsync(input: SearchInput, measured: (...args: ProbeRequest) => Promise<Probe>, main: Main): Promise<SearchResult> {
+  const flow = searching(input, main);
+  let next = flow.next();
+  while (!next.done) next = flow.next(await measured(...next.value));
+  return next.value;
+}
+
+function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
+  const measure = function*(...args: ProbeRequest): ProbeFlow<Probe> { return aimedAt(yield args, input.targets); };
   // One reach question per range, kept for the whole search: each step set
   // only filters its answer. An unknown reach keeps every commit.
   const asked = new Map<string, Reach[]>();
@@ -254,7 +280,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
     }
     observations.set(key, entries);
   };
-  const historical: Measure = (base, reverts, steps, fresh) => {
+  const historical = function*(base: string, reverts: string[], steps: string[], fresh: boolean): ProbeFlow<Probe> {
     const known = steps.map(step => observations.get(observationKey(base, reverts))?.get(step));
     if (known.every(p => p && (!fresh || p.fresh))) {
       const failed = steps.filter((_, index) => known[index]!.verdict === "red");
@@ -262,7 +288,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
       // in-process decision assembled from them, never a new run receipt.
       return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: "", failures: Object.fromEntries(steps.flatMap((step, index) => known[index]?.failure ? [[step, known[index]!.failure!]] : [])) };
     }
-    const p = measure(base, reverts, steps, fresh);
+    const p = yield* measure(base, reverts, steps, fresh);
     // A line that could not be built ran nothing, and observes nothing.
     if (p.verdict !== "blocked") { probes.push(p); remember(p, fresh); }
     return p;
@@ -297,7 +323,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
   let note: string | undefined;
   let originalRangeOnly = false;
   const newest = main.commit();
-  const current = measure(newest, [], input.steps, true);
+  const current = yield* measure(newest, [], input.steps, true);
   probes.push(current); remember(current, true);
   if (current.verdict === "skip") return held(`newest main ${newest.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
   const green = (p: Probe, through: string): SearchResult => p.base === input.candidates.at(-1)
@@ -318,7 +344,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
     }
     // A different or unknown initial identity cannot move the historical tip.
     // Confirm that original tip freshly: a flake must stay a flake.
-    result = searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
+    result = yield* searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
     if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
     if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
   }
@@ -331,7 +357,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
     if (affected) {
       // One newest-tip measurement per historical decision. If affected main
       // moves during it, hold with all observations retained for the next cycle.
-      deciding = measure(through, [], input.steps, true);
+      deciding = yield* measure(through, [], input.steps, true);
       probes.push(deciding); remember(deciding, true);
       if (deciding.verdict === "skip") return held(`newest main ${through.slice(0, 12)} could not be measured: ${deciding.reason ?? "no verdict"}`);
       if (deciding.verdict === "red") {
@@ -347,7 +373,7 @@ export function search(input: SearchInput, measured: Measure, main: Main): Searc
         if (changedCompositions || after.length < before.length) {
           if (!changedCompositions && result.kind === "culprit" && result.failed.some(step => after.includes(step))) {
             result = { ...result, failed: result.failed.filter(step => after.includes(step)) };
-          } else result = searchHistory({ ...range, steps: after }, historical, deciding, reach);
+          } else result = yield* searchHistory({ ...range, steps: after }, historical, deciding, reach);
         }
       }
       through = main.commit();
@@ -374,7 +400,7 @@ class Blocked extends Error {
  * and the proof of what it finds. Only steps that still fail on main with
  * culprits left in are searched.
  */
-function searchHistory(input: SearchInput, measure: Measure, current: Probe, reach: (commits: string[], steps: string[]) => boolean[], changedIdentity?: string): HistoryResult {
+function* searchHistory(input: SearchInput, measure: (...args: ProbeRequest) => ProbeFlow<Probe>, current: Probe, reach: (commits: string[], steps: string[]) => boolean[], changedIdentity?: string): ProbeFlow<HistoryResult> {
   const probes: Probe[] = [];
   const n = input.candidates.length;
   const tip = input.candidates[n - 1];
@@ -385,8 +411,8 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, rea
   // The line of candidate `index` takes out only culprits that reach the steps.
   const line = (index: number, steps: string[]) => takenOut(input, index, culprit => reaches(position.get(culprit)!, steps));
   // A measurement on a line that could be built; one that could not stops the search.
-  const at = (index: number, steps: string[], fresh: boolean): Probe & { verdict: Exclude<ProbeVerdict, "blocked"> } => {
-    const p = measure(sha(index), line(index, steps), steps, fresh);
+  const at = function*(index: number, steps: string[], fresh: boolean): ProbeFlow<Probe & { verdict: Exclude<ProbeVerdict, "blocked"> }> {
+    const p = yield* measure(sha(index), line(index, steps), steps, fresh);
     if (p.verdict === "blocked") {
       throw new Blocked(p.blockedBy ?? "", p.base, `the line at ${p.base.slice(0, 12)} cannot be built: ${p.reason ?? `the revert of ${(p.blockedBy ?? "a culprit").slice(0, 12)} does not apply`}`);
     }
@@ -395,7 +421,7 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, rea
     return { ...p, verdict };
   };
   try {
-    const confirm = tip === current.base && !line(n - 1, input.steps).length ? current : at(n - 1, input.steps, true);
+    const confirm = tip === current.base && !line(n - 1, input.steps).length ? current : yield* at(n - 1, input.steps, true);
     if (confirm === current) probes.push(current);
     if (confirm.verdict === "skip") return { kind: "held", reason: `the tip could not be measured again: ${confirm.reason ?? "no verdict"}`, probes };
     if (confirm.verdict === "green") return { kind: confirm.reverts.length ? "explained" : "flaky", probes };
@@ -404,13 +430,12 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, rea
     const flaky = input.steps.filter(step => !confirm.failed.includes(step));
     // Attribution by reach: only commits whose own change reaches a red step.
     const kept = input.candidates.flatMap((_, index) => index === n - 1 || reaches(index, failed) ? [index] : []);
-    const verdict = (index: number, steps: string[]) => at(index, steps, false).verdict;
-    const found = bisect(kept.length, k => k === kept.length - 1 ? "red" : verdict(kept[k]!, failed));
+    const found = yield* bisecting(kept.length, function*(k) { return k === kept.length - 1 ? "red" : (yield* at(kept[k]!, failed, false)).verdict; });
     if ("range" in found) {
       return { kind: "ambiguous", commits: input.candidates.slice(found.range[0] === 0 ? 0 : kept[found.range[0] - 1]! + 1, kept[found.range[1]]! + 1), failed, probes };
     }
     const index = kept[found.culprit]!, lastGreen = found.culprit === 0 ? -1 : kept[found.culprit - 1]!;
-    const proof = prove(index, failed);
+    const proof = yield* prove(index, failed);
     if (proof.kind !== "parent-red") return proof.kind === "proved" ? { ...proof.result, flaky } : proof.result;
     if (index - 1 === lastGreen) {
       return { kind: "held", reason: lastGreen < 0
@@ -421,9 +446,9 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, rea
     // first-parent range it dropped, between the last kept green and the
     // parent just measured red, and name what it finds as a selection defect.
     const steps = proof.failed, base = lastGreen + 1, width = index - base;
-    const inner = bisect(width, k => k === width - 1 ? "red" : verdict(base + k, steps));
+    const inner = yield* bisecting(width, function*(k) { return k === width - 1 ? "red" : (yield* at(base + k, steps, false)).verdict; });
     if ("range" in inner) return { kind: "ambiguous", commits: input.candidates.slice(base + inner.range[0], base + inner.range[1] + 1), failed: steps, probes };
-    const hidden = base + inner.culprit, again = prove(hidden, steps);
+    const hidden = base + inner.culprit, again = yield* prove(hidden, steps);
     if (again.kind === "parent-red") return { kind: "held", reason: `${sha(hidden - 1).slice(0, 12)}, the parent of ${sha(hidden).slice(0, 12)}, is red too: no commit is proved`, probes };
     if (again.kind !== "proved") return again.result;
     return { ...again.result, flaky, dropped: [sha(hidden)] };
@@ -433,16 +458,16 @@ function searchHistory(input: SearchInput, measure: Measure, current: Probe, rea
   }
 
   /** Red at the candidate and green at its first parent, each on its line, fresh, with the same steps. */
-  function prove(index: number, steps: string[]):
-    | { kind: "proved"; result: Extract<HistoryResult, { kind: "culprit" }> }
+  function* prove(index: number, steps: string[]): ProbeFlow<
+    { kind: "proved"; result: Extract<HistoryResult, { kind: "culprit" }> }
     | { kind: "parent-red"; failed: string[] }
-    | { kind: "held"; result: HistoryResult } {
-    const red = at(index, steps, true), commit = sha(index);
+    | { kind: "held"; result: HistoryResult }> {
+    const red = yield* at(index, steps, true), commit = sha(index);
     const failed = steps.filter(step => red.failed.includes(step));
     if (red.verdict !== "red" || !failed.length) {
       return { kind: "held", result: { kind: "held", reason: `${commit.slice(0, 12)} was red once and ${red.verdict === "green" ? "green" : "unmeasurable"} when measured again`, probes } };
     }
-    const parent = at(index - 1, failed, true);
+    const parent = yield* at(index - 1, failed, true);
     if (parent.verdict === "skip") return { kind: "held", result: { kind: "held", reason: `${sha(index - 1).slice(0, 12)}, the parent of ${commit.slice(0, 12)}, could not be measured: ${parent.reason ?? "no verdict"}`, probes } };
     if (parent.verdict === "red") return { kind: "parent-red", failed };
     const failures = Object.fromEntries(failed.flatMap(step => {

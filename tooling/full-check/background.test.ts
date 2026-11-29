@@ -93,7 +93,7 @@ function ownedUnit(t: TestContext, what: string): string {
 }
 
 test("a real unit runs its command in its tree, at low priority off the measurement CPUs, its output in its log, and is read once it ends", async t => {
-  const dir = scratch(t), tree = join(dir, "tree"), units = systemdUnits(lowPriority(gateCpus(inheritedCpus())));
+  const dir = scratch(t), tree = join(dir, "tree"), units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
   mkdirSync(tree);
   const name = ownedUnit(t, "ends"), outcome = join(dir, "outcome.json"), log = join(dir, "unit.log");
   // The work says where and how it runs, then writes its outcome as its last act.
@@ -116,7 +116,7 @@ test("a real unit runs its command in its tree, at low priority off the measurem
 });
 
 test("a real unit that runs on is running, refuses a second of its name, and once stopped by its name is lost without an outcome", async t => {
-  const dir = scratch(t), units = systemdUnits(lowPriority(gateCpus(inheritedCpus())));
+  const dir = scratch(t), units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
   const name = ownedUnit(t, "runs"), outcome = join(dir, "outcome.json");
   const spec: UnitSpec = { name, cwd: dir, command: ["tail", "-f", "/dev/null"], log: join(dir, "unit.log") };
   const job = newJob(name, outcome, AT);
@@ -131,7 +131,7 @@ test("a real unit that runs on is running, refuses a second of its name, and onc
 });
 
 test("a real unit's own properties reach it: past its hang guard it is stopped, gone with no outcome, and not measured", async t => {
-  const dir = scratch(t), units = systemdUnits(lowPriority(gateCpus(inheritedCpus())));
+  const dir = scratch(t), units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));
   const name = ownedUnit(t, "guard"), outcome = join(dir, "outcome.json");
   const job = newJob(name, outcome, AT);
   assert.equal(start(units, { name, cwd: dir, command: ["tail", "-f", "/dev/null"], log: join(dir, "unit.log"), properties: ["RuntimeMaxSec=1"] }, job, () => {}), null);

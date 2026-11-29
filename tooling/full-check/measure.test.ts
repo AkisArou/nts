@@ -12,7 +12,7 @@ import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,uti
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf } from "./measure.ts";
+import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admission.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
@@ -30,8 +30,38 @@ import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
 import {observeFilesystem} from "./filesystem-observations-fixture.ts";
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
+import { writeOutcome } from "./background.ts";
+import { stubUnits } from "./repository-fixture.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
+
+test("measurement adoption requires the exact request and a complete matching verdict", t => {
+  const { root } = observeFilesystem(t);
+  const units = stubUnits();
+  const now = new Date("2026-11-29T08:00:00Z");
+  const active = newMeasurement("nts-test-measurement", root, now, {
+    controller: "a".repeat(40), commit: COMMIT, steps: ["tests"], label: "core", options: { rank: "culprit-search", reuseLanding: true },
+  });
+  const { job, request } = active;
+  const run = join(root, "completed"), measurement = { commit: COMMIT, run, steps: { tests: "PASS" }, reasons: {}, verdict: "green" } as const;
+  const gate: Gate = { steps: () => assert.fail("worker already has the steps"), run: () => measurement };
+  assert.throws(() => runMeasurementJob(active, "b".repeat(40), gate), /does not match request/);
+  assert.equal(existsSync(job.outcome), false);
+  const mismatches: Partial<MeasurementRequest>[] = [
+    { id: "leftover" }, { controller: "b".repeat(40) }, { commit: "e".repeat(40) },
+    { steps: ["tooling"] }, { options: { rank: "full-check", reuseLanding: true } },
+  ];
+  for (const mismatch of mismatches) {
+    writeOutcome(job.outcome, { status: 0, request: { ...request, ...mismatch }, measurement });
+    const rejected = measurementResult(active, units, now)!;
+    assert.equal(rejected.verdict, "held");
+    assert.match(rejected.reasons.tests!, /outcome that does not match request/);
+  }
+  writeOutcome(job.outcome, { status: 0, request, measurement: { ...measurement, steps: {} } });
+  assert.equal(measurementResult(active, units, now)?.verdict, "held");
+  runMeasurementJob(active, request.controller, gate);
+  assert.deepEqual(measurementResult(active, units, now), measurement);
+});
 
 function summary(root:string,value:unknown):string{
   const run=mkdtempSync(join(root,"summary-"));

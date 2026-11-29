@@ -12,7 +12,8 @@ import {createHash} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
-import type { ProbeVerdict } from "./culprit.ts";
+import type { Probe, ProbeVerdict } from "./culprit.ts";
+import type { MeasurementJob } from "./measure.ts";
 import type { LandingAnswer } from "./queue.ts";
 
 export {layout,type Layout} from './layout.ts';
@@ -182,6 +183,17 @@ export type BenchmarksDue = {
  */
 export type PartState = { last_run?: RunRecord; last_green?: RunRecord; records?: RecordsRun; waiting?: string; since?: string };
 
+/** One gate-tree user across controller restarts. The request owns the original commit and steps. */
+export type ActiveMeasurement = MeasurementJob & { owner: Part | ProbeMeasurement };
+export type ProbeMeasurement = {
+  slot: string;
+  base: string;
+  reverts: string[];
+  steps: string[];
+  /** The red run's tooling file names and their names on the measured line. */
+  names?: [string, string][];
+};
+
 export type State = {
   version: 2;
   core: PartState;
@@ -191,6 +203,9 @@ export type State = {
   };
   culprits: Culprit[];
   probes: ProbeRecord[];
+  measurement?: ActiveMeasurement;
+  /** An interrupted search can replay its exact probes, including fresh proof runs. */
+  searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe> };
   /**
    * The last nightly benchmark attempt that ran, or the night that ended
    * without one, and what came of it: `measured` only when nts-bench kept a
