@@ -4,6 +4,7 @@
 // tree's HEAD, and both refuse here, with the same words, when the tree
 // cannot stand for the commit they check.
 import { spawnSync } from "node:child_process";
+import { gateEnvironmentError } from "../gate/environment.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { HOST_CAPABILITIES } from "../gate/host-environment.ts";
 import { liveTreeRunLock, treeRunLockPath } from "../gate/tree-run-lock.ts";
@@ -41,4 +42,14 @@ export function ownTreeRefusal(what: string, root: string, tree: string, caller:
   const path = treeRunLockPath(tree), owner = liveTreeRunLock(path);
   if (owner) return { status: 3, message: `the gate runner (pid ${owner.pid}, logs ${owner.run}) owns ${path}` };
   return null;
+}
+
+/**
+ * Why `steps` cannot run in `tree` with the launcher environment `env`, or
+ * null: a capability a step declares (run.mjs --capabilities) that `env`
+ * lacks, named before anything starts rather than as a late hold.
+ */
+export function environmentRefusal(tree: string, steps: readonly string[], interop: string | null, env: Record<string, string>): OwnTreeRefusal | null {
+  const missing = gateEnvironmentError(tree, steps.filter(name => name !== "build"), interop, env);
+  return missing ? { status: 2, message: missing } : null;
 }

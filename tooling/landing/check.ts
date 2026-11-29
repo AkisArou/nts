@@ -41,7 +41,7 @@ import {reportRustRecordDecisions} from '../gate/rust-selector-decision.ts';
 import { registerCommandCloser } from '../differential/command-entry/main.ts';
 import { GateResource } from '../gate/gate-resource.ts';
 import { rerunIn } from './rerun.ts';
-import { runTreeChecks, treeCheckSteps } from './dry-run.ts';
+import { notRun, runTreeChecks, treeCheckSteps } from './dry-run.ts';
 
 /** The landing tree's per-target tests record, which estimates a narrowed tests step. */
 const TEST_COSTS = join(landingLayout().target, "gate-costs", "tests.json");
@@ -77,27 +77,35 @@ async function dryRun(root: string, sha: string, argv: string[]): Promise<number
   try {
     const selected: Selected = ruleSelect(root, costs, BUDGET, TEST_COSTS)(base, sha, paths);
     const steps = treeCheckSteps(selected.selection);
-    reportRustRecordDecisions(selected.rustRecords,say);
-    say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
-    console.log(describeSelection(selected.selection, new Set(steps)));
-    if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
-    if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
-      console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
-    }
-    say("the landing runs these again on the change rebased onto the newest main");
+    // The step list, once it is known which of them run now: a refused tree marks none.
+    const plan = (runs: ReadonlySet<string>) => {
+      reportRustRecordDecisions(selected.rustRecords,say);
+      say(`${note}: ${paths.length} path(s); ${selected.kind === "rust" ? "recompiles Rust" : "recompiles no Rust"}`);
+      console.log(describeSelection(selected.selection, runs));
+      if (selected.rust) say(`tests: ${selected.rust.length} Rust test target(s): ${selected.rust.join(" ")}`);
+      if (paths.some(p => p.startsWith("tooling/landing/") || p === "tooling/gate/owed.mjs" || p === "tooling/gate/step-table.mjs")) {
+        console.log("note: this change edits the landing check itself; main's landing check checks it, and its own table applies once it lands");
+      }
+      say("the landing runs these again on the change rebased onto the newest main");
+    };
     // The tree checks, in this pool tree at its HEAD: the selection's reservation is handed on to them.
-    if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { say(`tree checks NOT RUN: they run in a task's pool tree; ${tree || process.cwd()} is not one`); return 3; }
-    return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal, { handover: hold }));
+    // Whatever keeps them from running here exits 3.
+    if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { plan(new Set()); return notRun(`they run in a task's pool tree; ${tree || process.cwd()} is not one`); }
+    return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal, { handover: hold, plan }),
+      reason => { plan(new Set()); return notRun(reason); });
   } finally { await closeSelection(hold); }
 }
 
 /**
  * Run `work` in the caller's pool tree under its resource lock, cancelled
  * and drained when the command is stopped: a rerun, or a dry run's tree checks.
+ * `refused` answers a lock another run holds or a failure of `work` itself;
+ * by default it says so and exits 3 and 2, as a rerun does.
  */
-async function inOwnTree(tree: string, what: string, work: (signal: AbortSignal) => Promise<number>): Promise<number> {
+async function inOwnTree(tree: string, what: string, work: (signal: AbortSignal) => Promise<number>,
+  refused: (reason: string, status: 2 | 3) => number = (reason, status) => { say(reason); return status; }): Promise<number> {
   const resource = GateResource.tryAcquire(`${tree}.lock`);
-  if (!resource) { say(`${what} cannot acquire the tree resource lock for ${tree}`); return 3; }
+  if (!resource) return refused(`${what} cannot acquire the tree resource lock for ${tree}`, 3);
   const abort = new AbortController();
   let finished!: () => void;
   const closed = new Promise<void>(resolve => { finished = resolve; });
@@ -105,8 +113,7 @@ async function inOwnTree(tree: string, what: string, work: (signal: AbortSignal)
   try {
     return await work(abort.signal);
   } catch (error) {
-    say(`${what}: ${(error as Error).message}`);
-    return 2;
+    return refused(`${what}: ${(error as Error).message}`, 2);
   } finally {
     try { resource.close(); } finally { finished(); unregister(); }
   }

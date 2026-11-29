@@ -22,7 +22,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
-import { gateEnvironmentError } from "../gate/environment.ts";
 import { HOST_CAPABILITIES } from "../gate/host-environment.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
@@ -32,7 +31,7 @@ import { Queue, type Result } from "./queue.ts";
 import { runLanding, type Ran } from "./run.ts";
 import { KEEP_DAYS, prune } from "./service.ts";
 import { treeOf, revParse, type Git } from "./git.ts";
-import { callerHost, DERIVED, ownTreeRefusal } from "./own-tree.ts";
+import { callerHost, DERIVED, environmentRefusal, ownTreeRefusal } from "./own-tree.ts";
 
 const say = (line: string) => console.log(`landing: ${line}`);
 
@@ -130,8 +129,8 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   let plan: ReturnType<typeof planRerun>;
   try { plan = planRerun({ home, id, step, git: { root }, head: revParse({ root: tree }, "HEAD"), caller }); }
   catch (error) { say(`rerun: ${(error as Error).message}`); return 2; }
-  const missing = gateEnvironmentError(tree, plan.steps.filter(name => name !== "build"), plan.interop, plan.env);
-  if (missing) { say(missing); return 2; }
+  const missing = environmentRefusal(tree, plan.steps, plan.interop, plan.env);
+  if (missing) { say(missing.message); return missing.status; }
   prune(join(home, "runs"), KEEP_DAYS);
   const run = join(home, "runs", `rerun-${id}-${step}-${hostObservations({ ...caller, ...options.owned }).wallNow()}`);
   if (traceRustInputs) snapshotCostHistory(historyFile({ CARGO_TARGET_DIR: join(tree, "target") }, tree), join(run, "observation-costs", COST_HISTORY_NAME));

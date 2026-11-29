@@ -10,7 +10,8 @@
 // at an agent's rank, with the caller's host capabilities only and the
 // landing's ceiling. Unlike a landing, the first FAIL cancels nothing, so one
 // dry run names every red tree check. A tree that cannot stand for the commit
-// (own-tree.ts) runs none, and says why.
+// (own-tree.ts) runs none, says why, and exits 3, as every run that did not
+// happen here does.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostObservations } from "../gate/host-observations.ts";
@@ -18,7 +19,7 @@ import type { Reservation } from "../gate/memory-ledger.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { STEPS } from "../gate/step-table.mjs";
 import { LANDING_HOME } from "./layout.ts";
-import { callerHost, ownTreeRefusal } from "./own-tree.ts";
+import { callerHost, environmentRefusal, ownTreeRefusal } from "./own-tree.ts";
 import { runLanding, type Ran } from "./run.ts";
 import { landingSteps, type Selection, type StepRow } from "./selection.ts";
 import { KEEP_DAYS, prune } from "./service.ts";
@@ -53,30 +54,42 @@ export type TreeCheckOptions = {
   runSteps?: typeof runLanding; home?: string; owned?: Record<string, string>; caller?: NodeJS.ProcessEnv;
   /** The selection's reservation, handed on to the run's first request (run.ts). */
   handover?: Reservation;
+  /** Told, before anything runs, which steps will run now: none when the tree refuses them. */
+  plan?: (runs: ReadonlySet<string>) => void;
 };
+
+/** A dry run whose tree checks did not run here: said with its reason, and always exit status 3. */
+export function notRun(reason: string): number {
+  say(`tree checks NOT RUN: ${reason}`);
+  return 3;
+}
 
 /**
  * Run `steps` against `commit` in `tree`, the caller's pool tree, whose
  * resource lock the caller holds. Exit status: 0 green, 1 red, 3 held or not
- * run here, 2 a tree that cannot stand for the commit.
+ * run here, whatever kept them from running.
  */
 export async function runTreeChecks(root: string, tree: string, commit: string, steps: readonly string[], estimate_s: number, signal: AbortSignal,
   options: TreeCheckOptions = {}): Promise<number> {
-  const home = options.home ?? LANDING_HOME, caller = options.caller ?? process.env;
+  const home = options.home ?? LANDING_HOME, caller = options.caller ?? process.env, env = callerHost(caller);
+  const refusal = steps.length ? ownTreeRefusal("the dry run", root, tree, caller, commit) ?? environmentRefusal(tree, steps, null, env) : null;
+  options.plan?.(new Set(refusal ? [] : steps));
   if (!steps.length) { say("tree checks: the change owes none"); return 0; }
-  const refusal = ownTreeRefusal("the dry run", root, tree, caller, commit);
-  if (refusal) { say(`tree checks NOT RUN: ${refusal.message}`); return refusal.status; }
+  if (refusal) return notRun(refusal.message);
   prune(join(home, "runs"), KEEP_DAYS);
   const run = join(home, "runs", `dry-run-${commit.slice(0, 12)}-${hostObservations({ ...caller, ...options.owned }).wallNow()}`);
   say(`tree checks: runs ${steps.join(" ")} on ${commit.slice(0, 12)} in this tree, as the landing runs them; logs ${run}`);
-  const ran = await (options.runSteps ?? runLanding)({
-    tree, target: join(tree, "target"), run, commit, steps, priority: "agent", signal, env: callerHost(caller),
-    failFast: false, ceiling: landingCeiling(estimate_s),
-    ...(options.handover ? { handover: options.handover } : {}),
-    ...(options.owned ? { owned: options.owned } : {}),
-    hold: reason => say(`held: ${reason}`),
-  });
+  let ran: Ran;
+  try {
+    ran = await (options.runSteps ?? runLanding)({
+      tree, target: join(tree, "target"), run, commit, steps, priority: "agent", signal, env,
+      failFast: false, ceiling: landingCeiling(estimate_s),
+      ...(options.handover ? { handover: options.handover } : {}),
+      ...(options.owned ? { owned: options.owned } : {}),
+      hold: reason => say(`held: ${reason}`),
+    });
+  } catch (error) { return notRun(`the runner failed: ${(error as Error).message}; logs ${run}`); }
   for (const line of describeTreeChecks(ran)) console.log(line);
-  say(`tree checks ${ran.state} in ${ran.wall_s.toFixed(1)} s, the dry run's added wall time: ${ran.message}`);
+  say(`tree checks ${ran.state} in ${ran.wall_s.toFixed(1)} s, the dry run's added wall time${ran.state === "green" ? "" : `: ${ran.message}`}`);
   return ran.state === "green" ? 0 : ran.state === "red" ? 1 : 3;
 }
