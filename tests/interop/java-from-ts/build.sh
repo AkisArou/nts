@@ -118,7 +118,9 @@ fi
 # during any edit that left `refused.ts` dirty, which is the normal state while
 # working on it, the assertion this whole file is built around silently did not
 # run. It looked like a failing build either way, which is why it survived: the
-# exit code was 1 for a different reason than the one being read.
+# exit code was 1 for a different reason than the one being read. The check no
+# longer refuses a dirty `refused.ts` (it probes a private copy), but a claim
+# that stops being true still exits, so it stays after the answer.
 # And every refusal this project documents, produced rather than asserted in
 # prose. `src/refused.ts` used to quote nine `NTS41xx` codes that do not exist
 # in the compiler; the first run of this script found a tenth kind of wrong --
