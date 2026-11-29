@@ -25,7 +25,7 @@ import { copyModuleClosure } from "./module-closure-fixture.ts";
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import { ownMemory } from "./test-memory.ts";
-import { readLedger } from "./memory-ledger.ts";
+import { lockLedger, readLedger } from "./memory-ledger.ts";
 import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import { hangDeadline, waitFor, type HangDeadline } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
@@ -216,9 +216,19 @@ for (const how of ["main", "unit"] as const) {
   });
 }
 
-for (const how of ["main", "unit"] as const) {
-  test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} while an admission waits, with --keep-going, withdraws it, releases nothing and starts nothing`, async t => {
+for (const how of ["main", "unit", "withdrawal"] as const) {
+  const description = how === "withdrawal"
+    ? "a unit SIGTERM during an admission's withdrawal removes its waiter and starts nothing"
+    : `a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} while an admission waits, with --keep-going, withdraws it, releases nothing and starts nothing`;
+  test(description, async t => {
     const f = innerTree(t, { admit: "real", holdFmt: true });
+    const lockReady = join(f.root, "withdrawal-lock-ready");
+    if (how === "withdrawal") {
+      writeFileSync(join(f.root, "bin", "flock"), `#!/bin/sh
+if [ "$1" = -w ]; then printf ready > ${JSON.stringify(lockReady)}; fi
+exec /usr/bin/flock "$@"
+`, { mode: 0o755 });
+    }
     const { child, ended, stopped } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
     // The run's own oracle seal reserves first; then, with 2 GiB available,
     // all of it kept for the system, clippy's admission waits.
@@ -234,11 +244,30 @@ for (const how of ["main", "unit"] as const) {
     if (!waiting) { const result = await ended; assert.fail("clippy's admission waits for memory its reading does not show: " + result.stdout + result.stderr); }
     const ledger = f.env.NTS_MEMORY_LEDGER!;
     assert.deepEqual(readLedger(ledger).waiting.map(entry => entry.what), ["inner loop: clippy"]);
-    const deadline = stopUnit(t, f.unit, how);
+    let deadline: HangDeadline;
+    if (how === "withdrawal") {
+      // Hold the real lock until the whole unit has been signalled. The
+      // first signal starts withdrawal, the second reaches its lock helper.
+      let lock!: NonNullable<ReturnType<typeof lockLedger>>;
+      await waitFor("the fixture to acquire the ledger lock", () => {
+        const held = lockLedger(ledger);
+        if (held === null) return false;
+        lock = held;
+        return true;
+      }, { stopped });
+      try {
+        stopUnit(t, f.unit, "main");
+        await waitFor("the withdrawal's contended lock", () => existsSync(lockReady), { stopped });
+        const whole = testUserManager("systemctl", ["kill", "--kill-whom=all", "--signal=SIGTERM", f.unit], { env: fixtureEnvironment(t), once: true });
+        assert.equal(whole.status, 0, whole.stderr);
+        deadline = hangDeadline(STOPPED_WITHIN_MS);
+      } finally { lock.release(); }
+    } else deadline = stopUnit(t, f.unit, how);
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
     assert.equal(result.status, 143, result.stdout + result.stderr);
-    assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] }, "the wait was withdrawn, and nothing was admitted or left held");
+    assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] },
+      "the wait was withdrawn, and nothing was admitted or left held\n" + result.stdout + result.stderr);
     assert.deepEqual(f.cargoCalls().filter(args => args[0] !== "metadata" && args[0] !== "fmt"), [], "neither clippy nor any later phase ran");
     assert.doesNotMatch(result.stdout, /^== build/m, "no later phase was asked for");
     assert.match(result.stdout, /stopped by SIGTERM; not started: build, tests/);

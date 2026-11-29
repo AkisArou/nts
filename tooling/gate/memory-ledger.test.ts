@@ -1650,50 +1650,48 @@ test('a contended release keeps answering peer sockets and its closed boundary w
   await held.closed;assert.equal(existsSync(path),false);assert.equal(f.lines.some(line=>line.includes('release could not lock')),false);
 });
 
-test("a unit signal during cleanup lock acquisition names the fallback and the next decision reclaims it",async t=>{
-  const f=fixture(t),root=testScratch(t,'ledger-lock-signal'),bin=join(root,'bin'),ready=join(root,'lock-ready'),pipe=join(root,'barrier'),cleanup=join(root,'cleanup.json');
+test("a unit SIGTERM during release removes the admitted row and exits 143",async t=>{
+  const f=fixture(t),root=testScratch(t,'ledger-lock-signal'),bin=join(root,'bin');
+  const ready=join(root,'reservation-ready'),locking=join(root,'release-lock-ready');
   mkdirSync(bin);
-  const fifo=spawnTest('mkfifo',[pipe],{encoding:'utf8'});assert.equal(fifo.status,0,fifo.stderr);
-  // Only cleanup's blocking acquisition pauses. No lock is held behind this
-  // barrier: the parent still owns fd 8, but flock has not acquired it yet.
   writeFileSync(join(bin,'flock'),`#!/bin/sh
-if [ "$1" = -n ] && [ -e ${JSON.stringify(cleanup)} ]; then exit 75; fi
-if [ "$1" = -w ]; then
-  printf ready > ${JSON.stringify(ready)}
-  read barrier_byte < ${JSON.stringify(pipe)}
-fi
+if [ "$1" = -w ]; then printf ready > ${JSON.stringify(locking)}; fi
 exec /usr/bin/flock "$@"
 `,{mode:0o755});
   const script=join(root,'release.ts');
   writeFileSync(script,generatedJavaScript(`
+import {MessageChannel} from 'node:worker_threads';
 import {reserve} from ${JSON.stringify(LEDGER)};
+import {registerCommandCloser,runAsCommand} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
 import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
-process.on('SIGTERM',()=>{});
-const held=await reserve({bytes:2**30,what:'signal release control'});
-durableRecord(${JSON.stringify(cleanup)},{closing:true});
-held.release();
-await held.closed;
-console.log('release finished');
+runAsCommand(import.meta.url,async()=>{
+  const held=await reserve({bytes:2**30,what:'signal release control'});
+  registerCommandCloser('reservation',{close:()=>{held.release();return held.closed;}});
+  new MessageChannel().port1.on('message',()=>{});
+  durableRecord(${JSON.stringify(ready)},{id:held.id});
+  await new Promise(()=>{});
+});
 `));
   const env=fixtureEnvironment(t,f.env);env.PATH=bin+':'+env.PATH;
   const unit='nts-test-ledger-release-'+randomUUID()+'.service';
   const {ended,stopped}=startTestUnit([...toolingSliceArgs(env,"agent"),'--unit='+unit,'--collect','--quiet','--wait','--pipe',
-    '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
+    '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s','-p','TimeoutStopSec=5s',
     ...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
     process.execPath,script],{env:fixtureEnvironment(t)});
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
-  await waitFor('cleanup flock to reach its acquisition barrier',()=>existsSync(ready),{stopped});
-  const free=lockLedger(f.dir);assert.ok(free,'the directory lock is free at the barrier');free.release();
-  const killed=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit]);assert.equal(killed.status,0,killed.stderr);
+  await waitFor('the reservation and its closer to be ready',()=>existsSync(ready),{stopped});
+  assert.deepEqual(readLedger(f.dir).admitted.map(row=>[row.what,row.live]),[['signal release control',true]]);
+  const lock=lockLedger(f.dir);assert.ok(lock,'the admitted command has released the decision lock');
+  try{
+    const main=testUserManager('systemctl',['kill','--kill-whom=main','--signal=SIGTERM',unit],{once:true});
+    assert.equal(main.status,0,main.stderr);
+    await waitFor('the release to reach its contended lock',()=>existsSync(locking),{stopped});
+    const whole=testUserManager('systemctl',['kill','--kill-whom=all','--signal=SIGTERM',unit],{once:true});
+    assert.equal(whole.status,0,whole.stderr);
+  }finally{lock.release();}
   const result=await ended,output=result.stdout+result.stderr;
-  assert.deepEqual([result.status,result.signal],[0,null],output);
-  assert.match(output,/signal release control release cleanup failed; remaining entries left for dead-owner reclamation:.*flock ended SIGTERM/);
-  assert.match(output,/release finished/);
-  const abandoned=readLedger(f.dir).admitted;assert.equal(abandoned.length,1);assert.equal(abandoned[0]!.live,false);
-  const next=await f.ask({bytes:GiB,what:'after signalled cleanup'});next.release();
-  assert.deepEqual(readLedger(f.dir),{waiting:[],admitted:[]});
-  assert.match(f.lines.join('\n'),/dropped signal release control's reservation.*has exited/);
-  t.diagnostic(JSON.stringify({freeAtBarrier:free!==null,abandoned:abandoned.length,output,reclamation:f.lines.filter(line=>line.includes('signal release control'))}));
+  assert.deepEqual([result.status,result.signal],[143,null],output);
+  assert.deepEqual(readLedger(f.dir),{waiting:[],admitted:[]},output);
 });
 
 // The holders census, as a waiting request states it: supplied cgroups and
