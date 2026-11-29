@@ -624,6 +624,15 @@ runs anything. A catalog whose pins no longer match the tree
 `node tooling/inputs/linker.ts work` command that republishes it. A tree with
 no package graph owes no catalog.
 
+**A checkout's dependency namespace holds one receipt pair per checkout.**
+`~/.cache/nts-dependencies/<shared checkout>/trees/` keeps each installed
+checkout's catalog and importer inventory, replaced in place on every install;
+a transient owner (a selector's source tree) removes its own pair. A run-owned
+image (an oracle dependency image) reads the shared store and publishes no
+receipt. Installs lock one of a fixed set of stripes in `locks/`, a tree's
+before an identity's, never an inode per key. An importer inventory written
+without `writer: 2` names a writer older than this contract.
+
 **One queue.** One service, `nts-landing-check`, checks changes
 one at a time, each rebased onto the newest `main`. Green: `main`
 fast-forwards and is pushed, the task's branch is deleted here and on

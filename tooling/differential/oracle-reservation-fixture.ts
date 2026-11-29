@@ -8,7 +8,7 @@ import {spawnTestUnit,testUserManager} from '../gate/test-unit.ts';
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {gateEnvironment} from '../gate/canonical-environment.ts';
@@ -91,8 +91,12 @@ if(mode==='--consume'){
   const ledger=join(cap.directory,'oracle-dependency-calls.jsonl'),counts:number[]=[];
   const count=()=>{counts.push(readFileSync(ledger,'utf8').trim().split('\n').length);};
   let accountingClosed=false;
+  // A run image reads the shared store and publishes no tree receipt or lock inode.
+  const receipts=()=>({trees:readdirSync(join(cache.path,'trees')).sort(),locks:readdirSync(join(cache.path,'locks')).filter(name=>!/^(?:tree|identity)-[0-3][0-9a-f]\.lock$/.test(name))});
+  const receiptsBefore=receipts();
   try{
     const first=await captureDependencies(cap,undefined,accounting.env);count();
+    assert.deepEqual(receipts(),receiptsBefore,'a cold run image added a receipt to its dependency namespace');
     assert.equal(await captureDependencies(cap,undefined,accounting.env),first);count();
     await assert.rejects(captureDependencies({...cap,helperSha256:'0'.repeat(64)},undefined,accounting.env),/provisioner source mismatch/);count();
     assert.deepEqual(counts,[1,2,2]);

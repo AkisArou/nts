@@ -11,7 +11,7 @@ import {chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpa
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as pause} from 'node:timers/promises';
-import {DEPENDENCY_ROOT_INPUTS,identity,installDependencies} from '../inputs/dependency-inputs.ts';
+import {DEPENDENCY_ROOT_INPUTS,identity,installRunImage} from '../inputs/dependency-inputs.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {managerPin,withPackageManager,type ManagerPin} from '../inputs/package-manager.ts';
 import {activeCommand} from '../gate/active-command.ts';
@@ -383,12 +383,9 @@ async function build(capability:DependencyCapability,inputSha256:string){
   const paths=inputSet.paths.filter(path=>present.has(path));
   git(capability.source,'archive','--format=tar','--output='+archive,capability.sourceRevision,'--',...paths.map(path=>':(literal)'+path));
   execFileSync('tar',['-xf',archive,'-C',tree]);rmSync(archive);
-  // The existing offline installer enumerates tracked module paths. A fresh
-  // archive has none yet; all workspace importers still come from pnpm itself.
-  execFileSync('git',gitArguments(['init','--quiet',tree]));
+  // A fresh run-owned image: it reads the shared store and publishes no receipt.
   const common=resolve(capability.source,git(capability.source,'rev-parse','--git-common-dir')),shared=dirname(common);
-  if(await installDependencies(shared,tree,{managerWorkers:1,packageImportMethod:'copy',expectedIdentityKey:inputSet.identity.key})!==inputSet.identity.key)throw Error('oracle dependency installed input identity mismatch');
-  rmSync(join(tree,'.git'),{recursive:true});
+  if(await installRunImage(shared,tree,{managerWorkers:1,packageImportMethod:'copy',expectedIdentityKey:inputSet.identity.key})!==inputSet.identity.key)throw Error('oracle dependency installed input identity mismatch');
   if(hash(readFileSync(join(tree,'pnpm-lock.yaml')))!==capability.lockfileSha256)throw Error('oracle dependency installed lockfile mismatch');
   const entries=protectDependencyImage(tree),allocatedBytes=lstatSync(tree).blocks*512+entries.reduce((sum,entry)=>sum+lstatSync(join(tree,entry.path)).blocks*512,0);
   publish(join(capability.directory,'build-result.json'),{entries,allocatedBytes});

@@ -6,6 +6,7 @@ import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {constants,cpSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from "node:fs";
 import {userInfo} from "node:os";
+import {AsyncLocalStorage} from "node:async_hooks";
 import {dirname,join,relative,resolve,sep} from "node:path";
 
 import {setTimeout as pause} from "node:timers/promises";
@@ -142,11 +143,29 @@ function hasDependencies(tree:string):boolean {
   }
   return true;
 }
-async function locked<T>(path:string,operation:()=>Promise<T>):Promise<T> {
+/** Dependency locks come from a fixed population: one stripe per kind and
+ * key prefix, never an inode per tree or identity. One operation holds at most
+ * one stripe of each kind, and a tree stripe is never taken while an identity
+ * stripe is held, so no two processes can wait on each other's stripes.
+ * Unrelated keys on one stripe only serialize; a waiter polls without blocking. */
+export const DEPENDENCY_LOCK_STRIPES=64;
+type LockKind='tree'|'identity';
+export function dependencyLockPath(cache:string,kind:LockKind,key:string):string{
+  if(!/^[0-9a-f]{64}$/.test(key))throw failure(`dependency lock key is not a sha256: ${key}`);
+  return join(cache,'locks',`${kind}-${(parseInt(key.slice(0,2),16)%DEPENDENCY_LOCK_STRIPES).toString(16).padStart(2,'0')}.lock`);
+}
+const heldLocks=new AsyncLocalStorage<readonly LockKind[]>();
+export async function lockedDependency<T>(cache:string,kind:LockKind,key:string,operation:()=>Promise<T>):Promise<T> {
+  const held=heldLocks.getStore()??[],path=dependencyLockPath(cache,kind,key);
+  if(held.includes(kind))throw failure(`this operation already holds its ${kind} dependency lock`);
+  if(kind==='tree'&&held.includes('identity'))throw failure('a tree dependency lock is never taken while an identity lock is held');
   let lock:GateResource|null;
   while(!(lock=GateResource.tryAcquire(path)))await pause(100);
-  try{return await operation();}finally{lock.close();}
+  try{return await heldLocks.run([...held,kind],operation);}finally{lock.close();}
 }
+/** Written into each checkout's identity record. Older writers omit it, which
+ * names their receipts; their readers check only the record's version. */
+export const DEPENDENCY_RECEIPT_WRITER=2;
 import type {Identity} from './dependency-identity.ts';
 const liveIdentityInputs={
   read:(file:string)=>readFileSync(file),
@@ -235,7 +254,7 @@ export async function acquireRevision(root:string,repo:string,revision:string,en
     if(!hasDependencies(tree))return;
     return await withPackageManager(tree,{acquire:true},async manager=>{
       const id=await identity(tree,manager);
-      return await locked(join(cache,"locks",id.key+".lock"),async()=>{
+      return await lockedDependency(cache,"identity",id.key,async()=>{
         const record=recordAt(cache,id);
         if(existsSync(record)) {
           const previous=JSON.parse(readFileSync(record,"utf8"));
@@ -266,44 +285,57 @@ export async function acquireSubmission(root:string,tree:string,sha:string,env=p
   }catch(error){throw error instanceof ToolingInstrumentError?error:failure(String(error));}
 }
 
-/** A composed lock may be new; its acquired content union must resolve offline. */
-export async function installDependencies(root:string,tree:string,options:{managerWorkers?:1;packageImportMethod?:'copy';expectedIdentityKey?:string;env?:NodeJS.ProcessEnv}={}):Promise<string|undefined> {
+type InstallOptions={managerWorkers?:1;packageImportMethod?:'copy';expectedIdentityKey?:string;env?:NodeJS.ProcessEnv};
+/** Install a checkout and publish its one receipt pair: the catalog its
+ * readers authenticate installed bytes through, and its importer inventory.
+ * A composed lock may be new; its acquired content union must resolve offline. */
+export const installDependencies=(root:string,tree:string,options:InstallOptions={})=>install(root,tree,options,'checkout');
+/** Install a run-owned image: a fresh tree its caller alone holds, so no
+ * shared lock. It publishes no tree receipt; nothing reads an image's catalog. */
+export const installRunImage=(root:string,tree:string,options:InstallOptions&{expectedIdentityKey:string})=>install(root,tree,options,'run');
+async function install(root:string,tree:string,options:InstallOptions,owner:'checkout'|'run'):Promise<string|undefined> {
   tree=realpathSync(tree);
   if(!hasDependencies(tree))return;
   assertPrivate(root,tree);
-  const cache=writableDependencyCache(root,options.env??process.env);
+  const cache=writableDependencyCache(root,options.env??process.env),checkout=owner==='checkout';
   const source=realpathSync(fileURLToPath(new URL('../..',import.meta.url))),sameSource=source===tree;
+  if(!checkout&&sameSource)throw failure('a run image is never its producer checkout');
   // A fresh tree has no parser until installation finishes. Bind its source
   // state first; derive executable membership after the verified install.
   // A CLI producer executing in its target has one code generation, so both
   // roles share the same parser-free snapshot and final membership check.
-  const candidates=dependencySourceCandidates(source),capturedProducer=sourceState(source,candidates),capturedTarget=sameSource?undefined:sourceState(tree,candidates);
-  return locked(join(cache,"trees",digest(realpathSync(tree))+".lock"),async()=>withPackageManager(tree,{workers:options.managerWorkers},async manager=>{
+  const candidates=dependencySourceCandidates(source),capturedProducer=sourceState(source,candidates),capturedTarget=checkout&&!sameSource?sourceState(tree,candidates):undefined;
+  const run=()=>withPackageManager(tree,{workers:options.managerWorkers},async manager=>{
     const id=await identity(tree,manager),state=identityPath(cache,tree),catalog=catalogPath(cache,tree);
     if(options.expectedIdentityKey!==undefined&&id.key!==options.expectedIdentityKey)throw failure("archive does not contain the exact selected install inputs");
-    let previous:string[]=[];
-    if(existsSync(state)) {
-      const record=JSON.parse(readFileSync(state,"utf8"));if(record.version!==1)throw failure("unsupported importer inventory");previous=record.importers;
-      if(!Array.isArray(previous)||previous.some(p=>typeof p!=="string"||resolve(tree,p)!==tree&&!resolve(tree,p).startsWith(tree+sep)))throw failure("invalid previous importer inventory");
-    }
-    rmSync(catalog,{force:true});
-    removeModules(tree,[...new Set([...previous,...id.importers])]);
+    if(checkout){
+      let previous:string[]=[];
+      if(existsSync(state)) {
+        const record=JSON.parse(readFileSync(state,"utf8"));if(record.version!==1)throw failure("unsupported importer inventory");previous=record.importers;
+        if(!Array.isArray(previous)||previous.some(p=>typeof p!=="string"||resolve(tree,p)!==tree&&!resolve(tree,p).startsWith(tree+sep)))throw failure("invalid previous importer inventory");
+      }
+      rmSync(catalog,{force:true});
+      removeModules(tree,[...new Set([...previous,...id.importers])]);
+    }else for(const modules of id.importers.map(path=>join(tree,path,'node_modules')))
+      if(lstatSync(modules,{throwIfNoEntry:false}))throw failure(`a run image installs only into a fresh tree: ${modules} exists`);
     await manager.run(["install","--offline","--frozen-lockfile","--ignore-scripts","--verify-store-integrity","--store-dir",dependencyStorePath(cache,id),"--reporter=append-only",...(options.packageImportMethod?["--package-import-method="+options.packageImportMethod]:[])]);
     if((await identity(tree,manager)).key!==id.key)throw failure("dependency inputs changed during offline installation");
     const members=dependencyRecipeModules(source);
-    const recipes=members.map(path=>{
+    const built=checkout?installationCatalog(tree,id,members.map(path=>{
       const present=existsSync(join(tree,path));
       return {path,sha256:present?dependencyHash(readFileSync(join(tree,path))):'absent'};
-    });
-    const built=installationCatalog(tree,id,recipes);
-    if((await identity(tree,manager)).key!==id.key)throw failure('dependency inputs changed during catalog inventory');
+    })):undefined;
+    if(checkout&&(await identity(tree,manager)).key!==id.key)throw failure('dependency inputs changed during catalog inventory');
     assertSourceState(source,capturedProducer,members,'producer');
-    if(!sameSource)assertSourceState(tree,capturedTarget!,members,'target');
-    durableRecord(catalog,built);
-    durableRecord(state,{version:1,identity:id.key,importers:id.importers});
+    if(capturedTarget)assertSourceState(tree,capturedTarget,members,'target');
+    if(built){
+      durableRecord(catalog,built);
+      durableRecord(state,{version:1,writer:DEPENDENCY_RECEIPT_WRITER,identity:id.key,importers:id.importers});
+    }
     durableRecord(recordAt(cache,id),{version:1,identity:id,acquired:true});
     return id.key;
-  }));
+  });
+  return checkout?lockedDependency(cache,'tree',digest(tree),run):run();
 }
 
 runAsCommand(import.meta.url,async()=>{

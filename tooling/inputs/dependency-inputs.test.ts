@@ -1,10 +1,12 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import assert from "node:assert/strict";
-import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
-import {dirname,join} from "node:path";
+import {existsSync,mkdirSync,readdirSync,readFileSync,realpathSync,rmSync,writeFileSync} from "node:fs";
+import {readFile} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {basename,dirname,join} from "node:path";
 import {test} from "node:test";
-import {spawnTest} from "../gate/test-wait.ts";
-import {identity,installDependencies,installationCatalogState,installationCatalogPath,installationCatalogTrust} from "./dependency-inputs.ts";
+import {spawnTest,waitFor} from "../gate/test-wait.ts";
+import {DEPENDENCY_LOCK_STRIPES,DEPENDENCY_RECEIPT_WRITER,dependencyLockPath,identity,installDependencies,installRunImage,installationCatalogState,installationCatalogPath,installationCatalogTrust,installationIdentityPath,lockedDependency} from "./dependency-inputs.ts";
 import {oracleWorkspaceEnvironment,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 import {installedCatalogFixture} from '../gate/installed-catalog-fixture.ts';
 import {readDependencyCatalog} from './dependency-catalog.ts';
@@ -201,4 +203,69 @@ test('a tree\'s catalog state: current, stale by a changed pin with the command 
   assert.deepEqual(installationCatalogState(shared,fixture.root,null),{state:'stale',message:`installation catalog is missing; publish with node tooling/inputs/linker.ts work "${shared}" "${fixture.root}"`});
   const scratch=testScratch(t,'catalog-no-graph');
   assert.deepEqual(installationCatalogState(shared,scratch,null),{state:'none'},'a tree that installs nothing owes no catalog');
+});
+
+const EMPTY_LOCK="lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n";
+async function emptyGraph(t:import('node:test').TestContext,tree:string,tracked:boolean):Promise<void>{
+  mkdirSync(tree);
+  writeFileSync(join(tree,'package.json'),JSON.stringify({name:'receipt-control',private:true,packageManager:'pnpm@10.15.0'}));
+  writeFileSync(join(tree,'pnpm-lock.yaml'),EMPTY_LOCK);
+  if(tracked){
+    writeFileSync(join(tree,'.gitignore'),'node_modules/\n');
+    const init=spawnTest('git',gitArguments(['init','--quiet']),{cwd:tree,env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(init.status,0,init.stderr);
+  }
+  await withPackageManager(tree,{},manager=>manager.run(['install','--offline','--lockfile-only','--ignore-scripts']));
+}
+const pathKey=(path:string)=>createHash('sha256').update(realpathSync(path)).digest('hex');
+
+test('a checkout keeps one receipt pair with its writer fence, a run image publishes none, and two checkouts on one stripe install concurrently',async t=>{
+  const scratch=testScratch(t,'dependency-receipts'),shared=join(scratch,'shared');
+  mkdirSync(join(shared,'.git'),{recursive:true});
+  const cache=privateDependencyCache(t,shared),env=oracleWorkspaceEnvironment(t,cache);
+  const checkout=join(scratch,'checkout-0');await emptyGraph(t,checkout,true);
+  const lock=dependencyLockPath(cache.path,'tree',pathKey(checkout));
+  // A second checkout whose path key shares the first one's tree stripe.
+  let other='';for(let i=1;!other;i++){const path=join(scratch,'checkout-'+i);mkdirSync(path);if(dependencyLockPath(cache.path,'tree',pathKey(path))===lock)other=path;rmSync(path,{recursive:true});}
+  await emptyGraph(t,other,true);
+  const listing=()=>({trees:readdirSync(join(cache.path,'trees')).sort(),locks:readdirSync(join(cache.path,'locks')).sort()});
+  const [key,otherKey]=await Promise.all([installDependencies(shared,checkout,{env}),installDependencies(shared,other,{env})]);
+  assert.match(key!,/^[0-9a-f]{64}$/);assert.equal(otherKey,key);
+  const pairs=[checkout,other].flatMap(tree=>[pathKey(tree)+'.catalog.json',pathKey(tree)+'.json']).sort();
+  const first=listing();
+  assert.deepEqual(first,{trees:pairs,locks:[basename(lock)]},'one pair per checkout, no per-tree lock inode');
+  for(const tree of [checkout,other])assert.equal(JSON.parse(readFileSync(installationIdentityPath(shared,tree,env),'utf8')).writer,DEPENDENCY_RECEIPT_WRITER);
+  assert.equal(await installDependencies(shared,checkout,{env}),key);
+  assert.deepEqual(listing(),first,'a reinstall replaces its pair in place');
+  const image=join(scratch,'image');await emptyGraph(t,image,false);
+  assert.equal(await installRunImage(shared,image,{env,expectedIdentityKey:key!}),key);
+  assert.deepEqual(listing(),first,'a run image publishes no tree receipt and takes no shared lock');
+  const used=join(scratch,'used-image');await emptyGraph(t,used,false);mkdirSync(join(used,'node_modules'));
+  await assert.rejects(installRunImage(shared,used,{env,expectedIdentityKey:key!}),/a run image installs only into a fresh tree/);
+  await assert.rejects(installRunImage(shared,image,{env,expectedIdentityKey:'0'.repeat(64)}),/exact selected install inputs/);
+});
+
+test('dependency locks are a fixed stripe population with one acquisition order, and a same-stripe waiter never blocks the event loop',async t=>{
+  const cache=testScratch(t,'dependency-lock-stripes'),noop=async()=>{};
+  const keys=Array.from({length:130},(_,i)=>createHash('sha256').update(String(i)).digest('hex'));
+  for(const key of keys){await lockedDependency(cache,'tree',key,noop);await lockedDependency(cache,'identity',key,noop);}
+  const files=readdirSync(join(cache,'locks'));
+  assert.ok(files.every(name=>/^(?:tree|identity)-[0-3][0-9a-f]\.lock$/.test(name)),files.join(' '));
+  for(const kind of ['tree','identity'])assert.ok(files.filter(name=>name.startsWith(kind+'-')).length<=DEPENDENCY_LOCK_STRIPES);
+  const [a,b]=keys as [string,string];
+  await lockedDependency(cache,'tree',a,()=>lockedDependency(cache,'identity',b,noop));
+  await assert.rejects(lockedDependency(cache,'identity',a,()=>lockedDependency(cache,'tree',b,noop)),/never taken while an identity lock is held/);
+  await assert.rejects(lockedDependency(cache,'tree',a,()=>lockedDependency(cache,'tree',b,noop)),/already holds its tree dependency lock/);
+  await assert.rejects(lockedDependency(cache,'identity',a,()=>lockedDependency(cache,'identity',a,noop)),/already holds its identity dependency lock/);
+  const one='aa'+'0'.repeat(62),two='ea'+'0'.repeat(62),events:string[]=[];
+  assert.equal(dependencyLockPath(cache,'tree',one),dependencyLockPath(cache,'tree',two));
+  let release!:()=>void;const held=new Promise<void>(resolve=>{release=resolve;});
+  const first=lockedDependency(cache,'tree',one,async()=>{events.push('one in');await held;events.push('one out');});
+  await waitFor('the first stripe holder',()=>events.includes('one in'));
+  // The second holder's first attempt runs now and fails; it then waits, and
+  // this chain still runs real I/O turns on the same event loop meanwhile.
+  const second=lockedDependency(cache,'tree',two,async()=>{events.push('two in');});
+  for(let turn=0;turn<20;turn++)await readFile(join(cache,'locks',basename(dependencyLockPath(cache,'tree',one))));
+  assert.deepEqual(events,['one in'],'the second holder waits for the first');
+  release();await Promise.all([first,second]);
+  assert.deepEqual(events,['one in','one out','two in']);
 });
