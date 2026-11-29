@@ -19,8 +19,7 @@ import {fileURLToPath} from "node:url";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {LINKER_INPUTS} from '../inputs/linker.ts';
 import {corporaFixture,CORPUS_STORE_IGNORES} from '../bootstrap/corpora-test-fixture.ts';
-import {fixtureDependencyCache} from '../inputs/dependency-inputs.ts';
-import {oracleWorkspaceEnvironment,oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
+import {oracleWorkspaceEnvironment,oracleWorkspaceFixture,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 
 export const REGISTRY_FIXTURE_PACKAGE = "nts-registry-input-fixture";
 export const REGISTRY_FIXTURE_MARKER = "candidate-registry-input-v1";
@@ -153,7 +152,7 @@ export async function registryInputsFixture(t: TestContext,
   await git(main, ["init", "--initial-branch=main"]);
   await git(main, ["add", "package.json", "pnpm-workspace.yaml", ".gitignore", ".npmrc", ".tool-versions", "build/node-deps/recipes.json", ...linkerFiles, "tooling/inputs/node-inputs.json"]);
   await git(main, ["commit", "-m", "fixture main has no registry dependency or test importer"]);
-  const cache=fixtureDependencyCache(main);mkdirSync(cache.path);
+  const cache=privateDependencyCache(t,main);
   const dependencyEnv=oracleWorkspaceEnvironment(t,cache);
   mkdirSync(join(main, "node_modules"));
   const mainIdentity = treeIdentity(main);

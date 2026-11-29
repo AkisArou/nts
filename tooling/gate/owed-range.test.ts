@@ -348,7 +348,7 @@ test("a rule cannot narrow its own committed range and dirty policy cannot alter
   const env = { ...fixtureEnvironment(t), GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid" };
   for (const key of Object.keys(env)) if (key.startsWith("GIT_") && !/GIT_(AUTHOR|COMMITTER)_/.test(key)) delete env[key];
   const git = (...args: string[]) => execFileSync("git", gitArguments(["-c","core.hooksPath=/dev/null",...args]), { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  const {select}=fixtureRepository(t,repo,env);
+  const {env:installation}=fixtureRepository(t,repo,env);
   const base = git("rev-parse", "HEAD");
   const policy = join(repo, "tooling/gate/owed.mjs");
   const original = readFileSync(policy, "utf8");
@@ -360,7 +360,7 @@ test("a rule cannot narrow its own committed range and dirty policy cannot alter
   git("add", "tooling/gate/owed.mjs", "new-area/control.dat");
   git("commit", "-qm", "classify a previously unmatched path");
   const tip = git("rev-parse", "HEAD");
-  const selected = select(()=>selectRange(repo, `${base}..${tip}`));
+  const selected = selectRange(repo, `${base}..${tip}`, installation);
   assert.equal(selected.rustRecords,undefined,'no Rust selector record is consulted');
   const expanded = (v: RuleView) => v.checks.steps === "all" ? v.catalogue : v.checks.steps;
   const oldOnly = expanded(selected.views[0]).filter(s => !expanded(selected.views[1]).includes(s));
@@ -369,7 +369,7 @@ test("a rule cannot narrow its own committed range and dirty policy cannot alter
   for (const step of oldOnly) assert.ok(joined.includes(step), `base rule still owes ${step}`);
   // A later working-tree edit is outside both selected commits.
   writeFileSync(policy, "throw new Error('dirty policy must not run');\n");
-  assert.deepEqual(select(()=>selectRange(repo, `${base}..${tip}`)).checks, selected.checks);
+  assert.deepEqual(selectRange(repo, `${base}..${tip}`, installation).checks, selected.checks);
   assert.equal(git("rev-parse", "HEAD"), tip);
   const worktrees = git("worktree", "list", "--porcelain");
   assert.equal(worktrees.split("\n").filter(l => l.startsWith(`worktree ${directory}/`)).length, 1, "only the fixture's own primary tree remains registered");
@@ -378,7 +378,7 @@ test("a rule cannot narrow its own committed range and dirty policy cannot alter
   writeFileSync(policy, committed.replace("export function selfTest(options) {", 'export function selfTest(options) { return "broken rule control"; }\nfunction unusedOriginalSelfTest(options) {'));
   git("add", "tooling/gate/owed.mjs");
   git("commit", "-qm", "break the rule self-check");
-  assert.throws(() => select(()=>selectRange(repo, `${tip}..HEAD`)), /broken rule control/);
+  assert.throws(() => selectRange(repo, `${tip}..HEAD`, installation), /broken rule control/);
 });
 
 test("a failed range worktree creation is identified as infrastructure",t=>{
@@ -505,10 +505,10 @@ test("the real unchanged selector reaches a newly added census test without a co
   const repo=join(directory,basename(directory)+"-repo"),env={...fixtureEnvironment(t),GIT_AUTHOR_NAME:"t",GIT_AUTHOR_EMAIL:"t@t",GIT_COMMITTER_NAME:"t",GIT_COMMITTER_EMAIL:"t@t"};
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   const git=(...args:string[])=>execFileSync("git",gitArguments(["-c","core.hooksPath=/dev/null",...args]),{cwd:repo,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
-  const {select}=fixtureRepository(t,repo,env);
+  const {env:installation}=fixtureRepository(t,repo,env);
   const base=git("rev-parse","HEAD"),path="tooling/census/new-scope-control.test.ts";
   writeFileSync(join(repo,path),"import {test} from 'node:test';test('new leaf',()=>{});\n");git("add",path);git("commit","-qm","new leaf");
-  const selected=select(()=>selectRange(repo,`${base}..HEAD`));
+  const selected=selectRange(repo, `${base}..HEAD`, installation);
   assert.equal(selected.rustRecords,undefined,'no Rust selector record is consulted');
   assert.deepEqual(selected.candidateNewPaths?.paths,[path]);
   assert.ok(selected.checks.steps.includes("tooling"));

@@ -36,6 +36,21 @@ export function oracleWorkspaceEnvironment(t:Fixture,cache:ReturnType<typeof fix
   return gateEnvironment({...env,HOME:home},{run:join(home,'.cache','dependency-cache'),owned:{...env,...cache.owned}}).env;
 }
 
+type StoreIdentity=Parameters<typeof dependencyStorePath>[1];
+/** The one owner of a fixture's private dependency cache: inside the
+ * fixture checkout's own Git directory, owner-only, removed with the test.
+ * Offline installers write store metadata as well as catalogs and locks, so a
+ * cold installer gets a copy of the source's registry bytes, never a writable
+ * path into the shared cache. */
+export function privateDependencyCache(t:Fixture,tree:string,store?:{shared:string;identity:StoreIdentity}):ReturnType<typeof fixtureDependencyCache>{
+  const cache=fixtureDependencyCache(tree);
+  mkdirSync(cache.path,{mode:0o700});
+  t.after(()=>rmSync(cache.path,{recursive:true,force:true}));
+  if(store)cpSync(dependencyStorePath(dependencyCache(store.shared),store.identity),dependencyStorePath(cache.path,store.identity),
+    {recursive:true,dereference:true,mode:constants.COPYFILE_FICLONE});
+  return cache;
+}
+
 export function oracleWorkspaceFixture(t:Fixture,tree:string,options:WorkspaceOptions&{mode:'staging'}):{metadata:string[];cache?:never};
 export function oracleWorkspaceFixture(t:Fixture,tree:string,options:WorkspaceOptions&{mode:'private'}):{metadata:string[];cache:ReturnType<typeof fixtureDependencyCache>};
 export function oracleWorkspaceFixture(t:Fixture,tree:string,{source=fileURLToPath(pins.url),mode,coldInstall}:WorkspaceOptions){
@@ -62,13 +77,7 @@ export function oracleWorkspaceFixture(t:Fixture,tree:string,{source=fileURLToPa
   writeFileSync(join(tree,'.gitignore'),'tooling/\nnode_modules/\n');
   git(tree,'init','-q','-b','main');git(tree,'add','-f','.gitignore',...metadata,...producer);git(tree,'commit','-qm','owned oracle workspace');
   if(mode==='staging')return {metadata};
-  const cache=fixtureDependencyCache(tree),id=sourceCatalog.catalog.identity;
-  mkdirSync(cache.path,{mode:0o700});
-  t.after(()=>rmSync(cache.path,{recursive:true,force:true}));
-  // Offline installers can write store metadata as well as catalogs and locks.
-  // Copy registry bytes into the fixture so it has no writable path to the source.
-  if(coldInstall)cpSync(dependencyStorePath(dependencyCache(shared),id),dependencyStorePath(cache.path,id),
-    {recursive:true,dereference:true,mode:constants.COPYFILE_FICLONE});
+  const cache=privateDependencyCache(t,tree,coldInstall?{shared,identity:sourceCatalog.catalog.identity}:undefined);
   const bytes=installationCatalogBytes(dependencyCatalog.catalogPath);
   assert.equal(dependencyHash(bytes),dependencyCatalog.catalogSha256,'the catalog still authenticates the linked installation');
   mkdirSync(dirname(cache.catalog));

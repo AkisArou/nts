@@ -4,7 +4,6 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 // and offline into its own tree. No installed tree is an input of another.
 import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
-import {AsyncLocalStorage} from "node:async_hooks";
 import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from "node:fs";
 import {userInfo} from "node:os";
 import {dirname,join,relative,resolve,sep} from "node:path";
@@ -29,17 +28,11 @@ import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 
 const digest=(data:string|Buffer)=>createHash("sha256").update(data).digest("hex");
 const fixtureCachePath=(root:string)=>join(root,'.git','nts-dependencies');
-const installationEnvironment=new AsyncLocalStorage<NodeJS.ProcessEnv>();
 
-/** An in-process caller can supply the same handoff a linker child receives. */
-export function withInstallationEnvironment<T>(env:NodeJS.ProcessEnv,operation:()=>T):T{
-  return installationEnvironment.run(env,operation);
-}
-export function dependencyInstallationEnvironment():NodeJS.ProcessEnv{
-  return installationEnvironment.getStore()??process.env;
-}
-/** The grant names the staged checkout. The cache stays inside its own Git directory. */
-export function dependencyCache(root:string,env:NodeJS.ProcessEnv=dependencyInstallationEnvironment()):string {
+/** The grant names the staged checkout. The cache stays inside its own Git
+ * directory. An in-process caller passes the same environment a linker child
+ * receives; nothing ambient beyond the process environment supplies it. */
+export function dependencyCache(root:string,env:NodeJS.ProcessEnv=process.env):string {
   root=realpathSync(root);
   const raw=env[FIXTURE_DEPENDENCY_CACHE];
   const path=fixtureCachePath(root);
@@ -59,8 +52,8 @@ export function dependencyCache(root:string,env:NodeJS.ProcessEnv=dependencyInst
 const receiptBase=(cache:string,canonicalTree:string)=>join(cache,'trees',digest(canonicalTree));
 const identityPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.json';
 const catalogPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.catalog.json';
-export function installationIdentityPath(root:string,tree:string):string{
-  return identityPath(dependencyCache(root),tree);
+export function installationIdentityPath(root:string,tree:string,env?:NodeJS.ProcessEnv):string{
+  return identityPath(dependencyCache(root,env),tree);
 }
 export function installationCatalogPath(root:string,tree:string,env?:NodeJS.ProcessEnv):string{
   return catalogPath(dependencyCache(root,env),tree);

@@ -18,7 +18,7 @@ import {linkTree} from "../inputs/linker.ts";
 import {cargoConfigurationFailure,withCargoConfigurationSync} from './cargo.ts';
 import {acceptedRustSelectorIdentity,type RustSelectorTrust} from "./rust-selector.ts";
 import {readRustRecordDecision,type RustRecordDecision,type RustRecordDecisionAtRevision} from './rust-selector-decision.ts';
-import {dependencyInstallationEnvironment,installationCatalogTrust,installationCatalogPath,installationIdentityPath,installationPins} from '../inputs/dependency-inputs.ts';
+import {installationCatalogTrust,installationCatalogPath,installationIdentityPath,installationPins} from '../inputs/dependency-inputs.ts';
 import {readDependencyCatalogTrust,InvalidInstallationCatalog} from '../inputs/dependency-catalog.ts';
 
 type Arm = { kind: string; asks: string; run: string; if?: string };
@@ -248,8 +248,10 @@ export function unionViews(views: RuleView[]): Checks {
 
 /** One synchronous lifetime for committed selector sources. Each endpoint is
  * prepared once by its own ordinary linker; no working-tree output is copied.
- * Callers receive the exact catalog from that preparation, never ambient trust. */
-export function withSelectorSources<T>(repo:string,revisions:readonly string[],operation:(sources:{shared:string;prepare:(index:number)=>string})=>T):T{
+ * Callers receive the exact catalog from that preparation, never ambient trust.
+ * `installation` is the environment that names the dependency cache: the
+ * linker child receives it, and every in-process cache path reads it. */
+export function withSelectorSources<T>(repo:string,revisions:readonly string[],operation:(sources:{shared:string;prepare:(index:number)=>string})=>T,installation:NodeJS.ProcessEnv=process.env):T{
   if(!revisions.length||revisions.length>2||revisions.some(revision=>!/^[a-f0-9]{40,64}$/.test(revision)))throw Error('selector sources need one or two resolved commits');
   const parent = join(homedir(), ".cache/nts-owed-range");
   const shared=dirname(git(repo,"rev-parse","--path-format=absolute","--git-common-dir"));
@@ -297,10 +299,10 @@ export function withSelectorSources<T>(repo:string,revisions:readonly string[],o
       prepared.add(index);const revision=revisions[index]!;
       const tree=join(own,`${basename(own)}-${index}`);
       git(registry,'worktree','add','--quiet','--detach',tree,revision);
-      dependencyReceipts.push(installationIdentityPath(shared,tree),installationCatalogPath(shared,tree));
+      dependencyReceipts.push(installationIdentityPath(shared,tree,installation),installationCatalogPath(shared,tree,installation));
       // Recorded before the linker can write them, for a collector after SIGKILL.
       infrastructure("selector owner record",()=>writeSourceRecord(own,record()));
-      if(existsSync(join(tree,'pnpm-lock.yaml')))infrastructure('selector inputs',()=>linkTree(tree,'work',shared,{env:dependencyInstallationEnvironment()}));
+      if(existsSync(join(tree,'pnpm-lock.yaml')))infrastructure('selector inputs',()=>linkTree(tree,'work',shared,{env:installation}));
       return tree;
     }});
     if(result&&typeof (result as {then?:unknown}).then==='function')throw Error('selector source callback must be synchronous');
@@ -324,12 +326,12 @@ function projectBaseSource(value:unknown):EndpointTrust['projectBase']{
       ||!('revision'in value)||typeof value.revision!=='string'||!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(value.revision))throw Error('invalid committed project base source');
   return {tree:value.tree,revision:value.revision};
 }
-export function withCommittedSelectorSource<T>(repo:string,operation:(source:CommittedSelectorSource)=>T):T{
+export function withCommittedSelectorSource<T>(repo:string,operation:(source:CommittedSelectorSource)=>T,installation:NodeJS.ProcessEnv=process.env):T{
   const revision=git(repo,'rev-parse','--verify','--end-of-options','HEAD^{commit}');
   return withSelectorSources(repo,[revision],sources=>{
-    const tree=sources.prepare(0),dependencyCatalog=infrastructure('selector committed installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));
+    const tree=sources.prepare(0),dependencyCatalog=infrastructure('selector committed installation catalog identity',()=>installationCatalogTrust(sources.shared,tree,installation));
     return operation({tree,revision,dependencyCatalog});
-  });
+  },installation);
 }
 
 /** One endpoint question for the fan-out: its tree, revision and stdin. */
@@ -346,13 +348,13 @@ const ENDPOINT_OUTPUT_LIMIT=64<<20;
  * fan-out process runs both endpoints at once, each under its own bound, so
  * the range waits for the slower endpoint rather than their sum.
  */
-function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>,paths:readonly string[]):string[]{
+function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>,paths:readonly string[],installation:NodeJS.ProcessEnv):string[]{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const questions:EndpointQuestion[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'],corpusProjects:CorpusProjects='checked';
   for(const [index,revision]of revisions.entries()){
     const tree=sources.prepare(index);
     if(index===0){
-      dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));projectBase={tree,revision};
+      dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree,installation));projectBase={tree,revision};
       // Decided once, from the range's changes and the base's catalog pins; both
       // endpoints read in it. An invalid catalog proves nothing declared: the
       // endpoints, which own its validation, read it 'checked'. Any other
@@ -423,26 +425,26 @@ async function fanOut(questions:readonly EndpointQuestion[]):Promise<EndpointAns
  * range that neither end has is not seen; the search's proof catches what
  * that misses.
  */
-export function selectEach(repo:string,base:string,tip:string,commits:readonly string[]):Map<string,Pick<RangeSelection,"checks"|"views">|{unknown:string}>{
+export function selectEach(repo:string,base:string,tip:string,commits:readonly string[],installation:NodeJS.ProcessEnv=process.env):Map<string,Pick<RangeSelection,"checks"|"views">|{unknown:string}>{
   const [from,to]=endpoints(repo,`${base}..${tip}`);
   const batches=commits.map(commit=>infrastructure('selector committed paths',()=>committedChanges(repo,`${commit}^`,commit)));
   return withSelectorSources(repo,[from,to],sources=>{
     // One mode for the whole batch: 'checked' when any commit needs it.
-    const answers=askEndpoints(repo,[from,to],sources,{batches},batches.flat().map(change=>change.path)).map((text,index)=>readViews(text,index?to:from,commits.length));
+    const answers=askEndpoints(repo,[from,to],sources,{batches},batches.flat().map(change=>change.path),installation).map((text,index)=>readViews(text,index?to:from,commits.length));
     return new Map(commits.map((commit,index)=>{
       const views=answers.map(views=>views[index]!);
       const unknown=views.find((view):view is {unknown:string}=>"unknown" in view);
       return [commit,unknown?{unknown:unknown.unknown}:{checks:unionViews(views as RuleView[]),views:views as RuleView[]}];
     }));
-  });
+  },installation);
 }
 
-export function selectRange(repo:string,range:string):RangeSelection{
+export function selectRange(repo:string,range:string,installation:NodeJS.ProcessEnv=process.env):RangeSelection{
   const [base,tip]=endpoints(repo,range);
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const changes=infrastructure('selector committed paths',()=>committedChanges(repo,base,tip));
   return withSelectorSources(repo,[base,tip],sources=>{
-    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path)).map((text,index)=>readView(text,index?tip:base));
+    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path),installation).map((text,index)=>readView(text,index?tip:base));
     // Code and policy data are unchanged: candidate reach for an added path
     // is the same selector evaluated in the tree where that path exists.
     // Existing paths retain their independent base obligations.
@@ -453,7 +455,7 @@ export function selectRange(repo:string,range:string):RangeSelection{
     return { base, tip, checks: unionViews(views), views,acceptedRustRecord:acceptedRustRecord??null,
       ...(rustRecords.length?{rustRecords}:{}),
       ...(stable?{candidateNewPaths:{identity,paths:changes.filter(change=>change.added).map(change=>change.path)}}:{}) };
-  });
+  },installation);
 }
 
 /** The endpoint's rules, loaded and self-tested, as a question of changed paths. */
