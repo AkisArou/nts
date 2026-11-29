@@ -129,7 +129,7 @@ test('preparation inside a reservation asks for nothing whatever the host reads;
     assert.throws(()=>dependencyCache(tree,fixtureEnvironment(t)),/NTS_FIXTURE_DEPENDENCY_CACHE is missing for checkout/);
     assert.throws(()=>dependencyCache(root,prepared.env),/NTS_FIXTURE_DEPENDENCY_CACHE belongs to .*; requested checkout/);
     const planned=await sealOracleRun(prepared);
-    const step=withoutHanded(oracleStepEnvironment(planned.env,'tests'));
+    const step=withoutHanded(oracleStepEnvironment(planned.env,'tests',true));
     // A gate step's reservation, which counts this test's children.
     held=await reserve({bytes:8*2**30,what:'tests step'},{env:{...step}});
     ownMemory(memoryDirectory,{...ample,availableKiB:0});

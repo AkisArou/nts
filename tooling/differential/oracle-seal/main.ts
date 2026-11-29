@@ -67,8 +67,19 @@ export function dependencySealReady(cap:{version:number;source:string;sourceRevi
   return record;
 }
 
+/** A gate step that declares no oracle use (its step-table row is treeOnly)
+ * hands its commands a context naming it; every oracle entry refuses there,
+ * so an undeclared use fails by the step's name and never runs unsealed. */
+export function refuseDeclinedOracle(env:NodeJS.ProcessEnv):void{
+  let step:unknown;
+  try{step=(JSON.parse(env[ENVIRONMENT_CONTEXT]??'null') as {oracleDeclined?:unknown}|null)?.oracleDeclined;}catch{return;/* the callers' own validation names it */}
+  if(step===undefined)return;
+  throw Object.assign(new Error('gate step '+String(step)+' is treeOnly in tooling/gate/step-table.mjs, which declares that it uses no oracle, but it started an oracle run'),{code:'NTS_ORACLE_UNDECLARED'});
+}
+
 /** A supplied run must already own the complete pinned oracle services. */
 export function assertSealedOracleRun(env:NodeJS.ProcessEnv,platform=process.platform,nodeVersion=process.versions.node,io=liveSealIO):void{
+  refuseDeclinedOracle(env);
   const raw=env.NTS_ORACLE_DEPENDENCIES;
   let cap:Parameters<typeof dependencySealReady>[0]|undefined,context:{resolutionOwner?:unknown}|null=null;
   try{

@@ -10,7 +10,10 @@ export type EnvironmentReport = {
   /** The JDK the run uses, when its tree declares one (jdk.ts). */
   jdk?: JdkChoice;
 };
-export type Context = { report: EnvironmentReport; owned: Record<string, string>; temporary:RunTemporary;resolutionOwner?:NodeResolutionRun };
+/** `oracleDeclined` names the gate step whose step-table row declares no oracle
+ * use (treeOnly): its environment carries no oracle capability, and every
+ * oracle entry under it refuses by that name (oracle-seal/main.ts). */
+export type Context = { report: EnvironmentReport; owned: Record<string, string>; temporary:RunTemporary;resolutionOwner?:NodeResolutionRun;oracleDeclined?:string };
 export type {Context as GateEnvironmentContext};
 /** In-process ownership; the observation object never enters Context's wire. */
 export type GateEnvironment = { env: NodeJS.ProcessEnv; report: EnvironmentReport; temporary:RunTemporary; observations:HostObservations };

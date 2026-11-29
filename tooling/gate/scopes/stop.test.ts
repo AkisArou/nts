@@ -77,7 +77,9 @@ export class GateScopes extends ActualGateScopes {
 }
 
 // Without fail-fast the runner terminates without a timeout: records releases
-// old-paths. With it, format's failure stops old-paths and never admits records.
+// services-smoke. With it, format's failure stops services-smoke and never admits records.
+// services-smoke is the step that is not treeOnly, so the run seals the oracle
+// and hands it the capability the cancellation arms read.
 function runFixture(t: { after: (fn: () => void | Promise<void>) => void }, failFast: boolean, hold: boolean, escape?: "double-fork" | "outlive-leader", missing?: "DBUS_SESSION_BUS_ADDRESS" | "XDG_RUNTIME_DIR", control: { launcherFailure?: boolean; repository?: boolean; nested?:boolean; oracleCancellation?: "clean" | "seal" } = {}) {
   const own = newTestScratch("runner-stop-run");
   // A closed run temporary is an evictable cache. This fixture owns its
@@ -108,7 +110,7 @@ function runFixture(t: { after: (fn: () => void | Promise<void>) => void }, fail
   copyModuleClosure(["tooling/gate/run.mjs"],root);
   const workspace=control.oracleCancellation?oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true}):undefined;
   if (control.oracleCancellation) cancellationScope(gate, source, own, control.oracleCancellation === "seal");
-  writeFileSync(join(gate, "times.tsv"), "format\t3000\t3000\t1\nold-paths\t2000\t2000\t1\nrecords\t1000\t1000\t1\n");
+  writeFileSync(join(gate, "times.tsv"), "format\t3000\t3000\t1\nservices-smoke\t2000\t2000\t1\nrecords\t1000\t1000\t1\n");
   const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
   writeFileSync(join(own, "descendant.mjs"), `
@@ -140,7 +142,7 @@ function until(path) {
     if (existsSync(path)) { watcher.close(); resolve(); }
   });
 }
-if (process.env.NTS_GATE_STEP === "old-paths") {
+if (process.env.NTS_GATE_STEP === "services-smoke") {
   if (${JSON.stringify(Boolean(control.oracleCancellation))}) durableRecord(own+'/seal-handoff.json',JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES));
   const escape=${JSON.stringify(escape)};
   if(escape){
@@ -198,7 +200,7 @@ const r=spawnSync('/usr/bin/systemd-run',args,{stdio:'inherit'});process.exit(r.
   if(outer)writeFileSync(join(outer.temporary.path,'sentinel'),'outermost fixture lifetime');
   if(enclosing){launcher=enclosing.env;writeFileSync(join(enclosing.temporary.path,'sentinel'),'outer lifetime');}
   planned = gateEnvironment(launcher, { run, ...(control.oracleCancellation ? { oracleAdmissionContext: "gate" as const,oracleRoot:root } : {}), owned: { ...workspace?.cache.owned,
-    NTS_GATE_STEPS: "format old-paths records", NTS_GATE_SLOTS: "2",
+    NTS_GATE_STEPS: "format services-smoke records", NTS_GATE_SLOTS: "2",
     ...gateFixtureMemory(join(own, "memory"),root), CARGO_TARGET_DIR: target, ...(failFast ? { NTS_GATE_FAIL_FAST: "1" } : {}),
     ...(control.launcherFailure ? { PATH: launcher.PATH } : {}),
   } });
@@ -248,7 +250,7 @@ for (const arm of ["clean", "seal"] as const) test(`a fail-fast SIGTERM with ${a
   const format=summary.steps.find(row => row.name === "format")!;
   assert.equal(format.verdict,"FAIL");assert.ok(format.scope);
   assert.ok(normalDrains.includes(format.scope.slice),'the persistent format descendant must take the normal drain path');
-  const cancelled = summary.steps.find(row => row.name === "old-paths")!;
+  const cancelled = summary.steps.find(row => row.name === "services-smoke")!;
   assert.ok(cancelled.scope); assert.ok(cancellation);
   assert.equal(cancelled.signal, "SIGTERM");
   assert.equal(cancelled.scope?.populated, 0);
@@ -299,7 +301,7 @@ test("fail-fast stops a live sibling and pending work after a failure", t => {
   assert.equal(summary.fail_fast, true);
   assert.equal(summary.interrupted, FAIL_FAST_STOP);
   assert.deepEqual(summary.steps.filter(row => row.name !== "format").map(row => [row.name, row.verdict, row.reason, row.stopped]).sort(),
-    [["old-paths", "NOT RUN", `stopped: ${FAIL_FAST_STOP}`, true], ["records", "NOT RUN", FAIL_FAST_STOP, true]]);
+    [["records", "NOT RUN", FAIL_FAST_STOP, true], ["services-smoke", "NOT RUN", `stopped: ${FAIL_FAST_STOP}`, true]]);
   assert.equal(summary.steps.find(row => row.name === "format")?.stopped, undefined, "the failing step itself is no stopped row");
 });
 

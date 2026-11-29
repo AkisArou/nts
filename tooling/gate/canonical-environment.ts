@@ -13,7 +13,7 @@ import {nodeProcessBirth,nodeResolutionDirectory,nodeResolutionOptions} from '..
 
 import {hostObservations,HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT} from './host-observations.ts';
 import {startNodeResolutionSession,closeNodeResolutionSession} from '../differential/oracle-resolution.ts';
-import {assertSealedOracleRun} from '../differential/oracle-seal/main.ts';
+import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle-seal/main.ts';
 import {exitCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './memory-ledger.ts';
@@ -96,11 +96,19 @@ export function reportLauncherDrops(launcher: NodeJS.ProcessEnv, write: (text: s
 }
 
 /** The runner binds telemetry ownership before launching a step. Children
- * retain it through the existing capability, independently of mock step names. */
-export function oracleStepEnvironment(env:NodeJS.ProcessEnv,step:string):NodeJS.ProcessEnv {
+ * retain it through the existing capability, independently of mock step names.
+ * A step that declares no oracle use (`treeOnly`) gets no capability at all,
+ * and a context naming it, so any oracle entry under it refuses by name. */
+export function oracleStepEnvironment(env:NodeJS.ProcessEnv,step:string,usesOracle:boolean):NodeJS.ProcessEnv {
   if(!/^[a-z][a-z0-9-]*$/.test(step))throw new Error('invalid oracle capture owner step');
   const context:Context=JSON.parse(env[ENVIRONMENT_CONTEXT]??'null');
   if(context?.report?.version!==1||!context.owned)throw new Error('missing canonical oracle step context');
+  if(!usesOracle){
+    delete context.owned.NTS_ORACLE_DEPENDENCIES;context.report.host.NTS_ORACLE_DEPENDENCIES=null;
+    const declined:NodeJS.ProcessEnv={...env,[ENVIRONMENT_CONTEXT]:JSON.stringify({...context,oracleDeclined:step} satisfies Context)};
+    delete declined.NTS_ORACLE_DEPENDENCIES;
+    return declined;
+  }
   const raw=context.owned.NTS_ORACLE_DEPENDENCIES;if(!raw)return env;
   if(env.NTS_ORACLE_DEPENDENCIES!==raw||context.report.host.NTS_ORACLE_DEPENDENCIES!==raw)throw new Error('invalid owned oracle dependency handoff');
   const next=JSON.stringify({...JSON.parse(raw),ownerStep:step});
@@ -242,7 +250,9 @@ export function gateEnvironment(
   // prepare too. It grants no source authority until ordinary validation.
   const parentImage=foreignRoot&&inheritedCapability?.seal?inheritedCapability:undefined;
   if(parentImage)io.assertSealedOracleRun(launcher);
-  const dependencies=inheritedCapability&&!foreignRoot?JSON.stringify({...inheritedCapability,admission}):(oracle&&io.exists(join(toolingRoot,"pnpm-lock.yaml"))?
+  // A declined step's children inherit the decline, never a fresh candidate.
+  const declined=prior?.oracleDeclined;
+  const dependencies=declined!==undefined?undefined:inheritedCapability&&!foreignRoot?JSON.stringify({...inheritedCapability,admission}):(oracle&&io.exists(join(toolingRoot,"pnpm-lock.yaml"))?
     JSON.stringify({...io.dependencyCapability(toolingRoot,capture,admission,null,env,{owned:runTemporaryIdentity(temporary),home:host.HOME!}),...(parentImage?{parentImage}:{})}):undefined);
   if(dependencies){env.NTS_ORACLE_DEPENDENCIES=dependencies;owned.NTS_ORACLE_DEPENDENCIES=dependencies;}
   const report: EnvironmentReport = {
@@ -261,12 +271,13 @@ export function gateEnvironment(
     }
     io.nodeResolutionDirectory(resolutionOwner);
   }
-  env[ENVIRONMENT_CONTEXT] = JSON.stringify({ report, owned, temporary,...(resolutionOwner?{resolutionOwner}:{}) } satisfies Context);
+  env[ENVIRONMENT_CONTEXT] = JSON.stringify({ report, owned, temporary,...(resolutionOwner?{resolutionOwner}:{}),...(declined!==undefined?{oracleDeclined:declined}:{}) } satisfies Context);
   return { env, report, temporary, observations };
 }
 
 /** Validate once in the run parent, then forward its exact pinned seal. */
 export async function sealOracleRun(planned:GateEnvironment,signal?:AbortSignal,onSession?:(session:NodeResolutionSession,closed:Promise<void>)=>void):Promise<GateEnvironment>{
+  refuseDeclinedOracle(planned.env);
   const raw=planned.env.NTS_ORACLE_DEPENDENCIES;if(!raw)return planned;
   const context:Context=JSON.parse(planned.env[ENVIRONMENT_CONTEXT]??'null');
   if(context?.report?.version!==1||context.owned?.NTS_ORACLE_DEPENDENCIES!==raw||context.report.host.NTS_ORACLE_DEPENDENCIES!==raw)throw new Error('invalid owned oracle dependency run');
@@ -296,6 +307,7 @@ export function bindOracleSeal(planned:GateEnvironment,context:Context,cap:unkno
 type EntryCapability={source?:string;seal?:unknown;admission?:{kind:string;temporary?:RunTemporary}};
 /** Preserve the enclosing capability while deciding whether this source owns its seal. */
 export function oracleEntryInputs(launcher:NodeJS.ProcessEnv,values:Readonly<Record<string,string>>){
+  refuseDeclinedOracle(launcher);
   const context:Context|undefined=launcher[ENVIRONMENT_CONTEXT]?JSON.parse(launcher[ENVIRONMENT_CONTEXT]):undefined;
   if(context){
     if(context.report?.version!==1||!context.owned)throw new ToolingInstrumentError('tooling-setup','invalid oracle entry environment handoff');

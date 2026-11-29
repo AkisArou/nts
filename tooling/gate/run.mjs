@@ -525,7 +525,8 @@ function stepEnv(step, slots, scope, phaseHandoff) {
   // Bind this owner's changes and revocations after the step is complete.
   assignOwnedValues(e,Object.fromEntries([...new Set([...Object.keys(before),...Object.keys(e)])]
     .filter(name=>e[name]!==before[name]).map(name=>[name,e[name]])));
-  return oracleStepEnvironment(e,step.name);
+  // A treeOnly row declares that its step uses no oracle (step-table.mjs).
+  return oracleStepEnvironment(e,step.name,!step.treeOnly);
 }
 
 /** @type {RunDiagnostics|undefined} */
@@ -2353,7 +2354,10 @@ if (!setupFailure) {
   try { await reserveMemory(); }
   catch (error) {if(isCommandExit(error))throw error; if (!stopping) setupFailure = error.message; }
 }
-if (!setupFailure && !stopping) {
+// Only a run with a step that may use the oracle captures and seals its
+// dependencies: a treeOnly row declares that its step uses none.
+const oracleRun = plan.some(name => !BY_NAME.get(name)?.treeOnly);
+if (!setupFailure && !stopping && oracleRun) {
   try { normalized = await sealOracleRun(normalized,startupAbort.signal,(session,closed)=>{resolutionSession=session;resolutionClosed=closed;}); env = normalized.env; }
   catch (error) {if(isCommandExit(error))throw error; dependencySealFailure = error; }
 }
@@ -2386,6 +2390,7 @@ process.stdout.write(
   `gate: ${plan.length} step(s), ${SLOTS} slots, memory from the ledger at ${PRIORITY} priority, ${FRONTENDS} frontends; logs in ${RUN_DIR}\n` +
     `  nts ${ntsBin}${pinned.nts ? ` (run as ${pinned.nts})` : ""}\n` + settings() +
     `  steps: ${plan.join(" ")}\n` +
+    (oracleRun ? "" : "  oracle: not captured; every requested step is treeOnly\n") +
     `  memory sized by ${HISTORY_FILE}` + (MEMORY.size && unmeasured().length
       ? `; unmeasured there, sized by the largest of their kind or their share of the machine: ${unmeasured().join(" ")}\n` : "\n"),
 );

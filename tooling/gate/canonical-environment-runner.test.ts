@@ -1,7 +1,7 @@
 import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 // One gate process proves canonical handoff, owned observations, summary and drain.
 import assert from 'node:assert/strict';
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gateEnvironment} from './canonical-environment.ts';
@@ -15,46 +15,24 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.ts';
 
-test('a runner reports its owned environment, diagnostics, capture costs and cleanup',t=>{
-  const {dir:run,root,git}=scratchRepo(t,'canonical-runner'),gate=join(root,'tooling/gate');
+// The runner seals oracle dependencies through this stand-in, which records
+// that it was called; the step script below is each step's whole command.
+function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string){
+  const {dir:run,root,git}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
   copyModuleClosure(['tooling/gate/run.mjs'],root);
   const preparation=new URL('./canonical-environment.ts',import.meta.url);
   writeFileSync(join(gate,'canonical-environment.ts'),generatedJavaScript(
     `export * from ${JSON.stringify(preparation.href)};
-export async function sealOracleRun(planned) { return planned; }`));
+import {writeFileSync} from 'node:fs';
+export async function sealOracleRun(planned) { writeFileSync(planned.env.NTS_GATE_RUN_DIR+'/sealed',''); return planned; }`));
   symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));
   const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
   const listed=spawnTest('sh',[new URL('./all.sh',import.meta.url).pathname,'--list'],{encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   const script=join(gate,'fixture-step.mjs');
-  writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
-import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
-const env=process.env,cap=JSON.parse(env.NTS_ORACLE_DEPENDENCIES);
-if(env.NTS_GATE_STEP==='native-counts'){
-  console.log(${JSON.stringify(LEGACY_NATIVE_COUNTS_SKIP)});
-  process.exit(77);
-}
-if(env.NTS_GATE_STEP==='on-device'){
-  console.log('SKIP: no device');
-  process.exit(77);
-}
-if(env.NTS_GATE_STEP==='rustfmt'){
-  durableRecord(env.NTS_GATE_RUN_DIR+'/observed.json',env);
-  for(const [nodeVersion,wallMs,peakBytes] of [['26.0.0',1234.5,1048576],['26.1.0',2345.5,2097152]]){
-    const directory=cap.directory+'/node-'+nodeVersion;
-    const owner={version:1,step:'rustfmt',nodeVersion,project:process.cwd(),directory,mode:'emit',inputsSha256:'a'.repeat(64)};
-    fs.appendFileSync(cap.directory+'/oracle-owner-calls.jsonl',JSON.stringify(owner)+'\\n');
-    fs.mkdirSync(directory,{recursive:true});
-    durableRecord(directory+'/ready.json',{version:1,inputSet:{identity:{node:nodeVersion}},sourceRevision:cap.sourceRevision,
-      lockfileSha256:cap.lockfileSha256,ownerStep:'rustfmt',cost:{wallMs,peakBytes}});
-    for(const mode of ['cold','hit','hit'])
-      fs.appendFileSync(env.NTS_GATE_RUN_DIR+'/oracle-dependency-calls.jsonl',JSON.stringify({version:1,step:'rustfmt',nodeVersion,
-        directory,mode,pnpmSelectionCommands:0,wallMs:mode==='cold'?wallMs:1})+'\\n');
-  }
-}
-`));
+  writeFileSync(script,generatedJavaScript(stepScript));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh
 if [ "$1" = --list ]; then
 cat <<'NAMES'
@@ -69,7 +47,7 @@ fi
   const compiler=join(run,'fixture-nts');
   writeFileSync(compiler,'#!/bin/sh\nexit 99\n',{mode:0o755});
   const planned=gateEnvironment({...base,LANG:'en_US.UTF-8',NODE_OPTIONS:'--max-old-space-size=8192',PRIVATE_TOKEN:'hidden'},
-    {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:'rustfmt records native-counts on-device',
+    {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:steps,
       CARGO_TARGET_DIR:join(run,'target'),NTS_BIN:compiler,NTS_SUITE_BIN:compiler,...memory}});
   const cap=JSON.stringify({version:1,source:root,sourceRevision:git(['rev-parse','HEAD']),lockfileSha256:'a'.repeat(64),
     directory:join(planned.temporary.path,'oracle-dependencies'),admission:{kind:'gate',temporary:runTemporaryIdentity(planned.temporary)},ownerStep:null});
@@ -84,8 +62,76 @@ fi
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=90s','--working-directory='+root,
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
     'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')], { env:fixtureEnvironment(t) });
-  assert.equal(actual.status,0,actual.stdout+actual.stderr);
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));
+  const step=(name:string)=>summary.steps.find((row:{name:string})=>row.name===name);
+  return {actual,directory,planned,summary,step,sealed:existsSync(join(directory,'sealed'))};
+}
+
+// What a step's command sees of the oracle, and an oracle entry it may start.
+const observe=`import fs from 'node:fs';
+import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
+import {assertSealedOracleRun} from ${JSON.stringify(new URL('../differential/oracle-seal/main.ts',import.meta.url).href)};
+const env=process.env;
+durableRecord(env.NTS_GATE_RUN_DIR+'/observed-'+env.NTS_GATE_STEP+'.json',{dependencies:env.NTS_ORACLE_DEPENDENCIES??null,
+  declined:JSON.parse(env.NTS_GATE_ENV_CONTEXT).oracleDeclined??null});
+if(env.NTS_GATE_STEP==='records')assertSealedOracleRun(env);
+`;
+const undeclared=/gate step records is treeOnly in tooling\/gate\/step-table\.mjs, which declares that it uses no oracle, but it started an oracle run/;
+
+test('a run of only treeOnly steps captures no oracle dependencies, and an oracle entry in one fails by its name',t=>{
+  const {actual,directory,step,sealed}=runnerFixture(t,'tree-only-runner','rustfmt records',observe);
+  assert.equal(actual.status,1,actual.stdout+actual.stderr);
+  assert.equal(sealed,false,'no requested step uses the oracle, so the run seals nothing');
+  assert.match(actual.stdout,/oracle: not captured; every requested step is treeOnly/);
+  const observed=JSON.parse(readFileSync(join(directory,'observed-rustfmt.json'),'utf8'));
+  assert.deepEqual(observed,{dependencies:null,declined:'rustfmt'});
+  assert.equal(step('rustfmt').verdict,'PASS');
+  assert.equal(step('records').verdict,'FAIL','the undeclared oracle use is red');
+  assert.match(readFileSync(step('records').log,'utf8'),undeclared);
+});
+
+test('a run with a step that may use the oracle seals it, and still refuses a treeOnly step\'s oracle entry by name',t=>{
+  const {actual,directory,step,sealed,planned}=runnerFixture(t,'oracle-runner','services-smoke records',observe);
+  assert.equal(actual.status,1,actual.stdout+actual.stderr);
+  assert.equal(sealed,true,'services-smoke is not treeOnly, so the run seals');
+  assert.doesNotMatch(actual.stdout,/oracle: not captured/);
+  const observed=JSON.parse(readFileSync(join(directory,'observed-services-smoke.json'),'utf8'));
+  assert.equal(observed.declined,null);
+  assert.equal(JSON.parse(observed.dependencies).ownerStep,'services-smoke');
+  assert.equal(JSON.parse(observed.dependencies).directory,join(planned.temporary.path,'oracle-dependencies'));
+  assert.equal(step('services-smoke').verdict,'PASS');
+  assert.equal(step('records').verdict,'FAIL');
+  assert.match(readFileSync(step('records').log,'utf8'),undeclared);
+});
+
+test('a runner reports its owned environment, diagnostics, capture costs and cleanup',t=>{
+  const {actual,directory,planned,summary}=runnerFixture(t,'canonical-runner','services-smoke react-sources native-counts on-device',`import fs from 'node:fs';
+import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
+const env=process.env,cap=JSON.parse(env.NTS_ORACLE_DEPENDENCIES);
+if(env.NTS_GATE_STEP==='native-counts'){
+  console.log(${JSON.stringify(LEGACY_NATIVE_COUNTS_SKIP)});
+  process.exit(77);
+}
+if(env.NTS_GATE_STEP==='on-device'){
+  console.log('SKIP: no device');
+  process.exit(77);
+}
+if(env.NTS_GATE_STEP==='services-smoke'){
+  durableRecord(env.NTS_GATE_RUN_DIR+'/observed.json',env);
+  for(const [nodeVersion,wallMs,peakBytes] of [['26.0.0',1234.5,1048576],['26.1.0',2345.5,2097152]]){
+    const directory=cap.directory+'/node-'+nodeVersion;
+    const owner={version:1,step:'services-smoke',nodeVersion,project:process.cwd(),directory,mode:'emit',inputsSha256:'a'.repeat(64)};
+    fs.appendFileSync(cap.directory+'/oracle-owner-calls.jsonl',JSON.stringify(owner)+'\\n');
+    fs.mkdirSync(directory,{recursive:true});
+    durableRecord(directory+'/ready.json',{version:1,inputSet:{identity:{node:nodeVersion}},sourceRevision:cap.sourceRevision,
+      lockfileSha256:cap.lockfileSha256,ownerStep:'services-smoke',cost:{wallMs,peakBytes}});
+    for(const mode of ['cold','hit','hit'])
+      fs.appendFileSync(env.NTS_GATE_RUN_DIR+'/oracle-dependency-calls.jsonl',JSON.stringify({version:1,step:'services-smoke',nodeVersion,
+        directory,mode,pnpmSelectionCommands:0,wallMs:mode==='cold'?wallMs:1})+'\\n');
+  }
+}
+`);
+  assert.equal(actual.status,0,actual.stdout+actual.stderr);
   assert.equal(summary.environment.canonical,true);assert.equal(summary.environment.host.JAVA_HOME,planned.report.host.JAVA_HOME);
   assert.equal(summary.diagnostics.state,'complete');assert.equal(summary.diagnostics.sourceRun,directory);
   assert.deepEqual(summary.diagnostics.loopDelay,{count:0,maxMs:null,p99Ms:null});
@@ -110,14 +156,14 @@ fi
   assert.equal(JSON.parse(observed.NTS_ORACLE_DEPENDENCIES).admission.kind,"gate","the actual runner chooses its gate context explicitly");
     assert.equal(summary.oracle_owners.status,"complete","owner observations must be captured before tmp disposal");
     assert.equal(summary.oracle_owners.emits,2);
-    const owner=summary.steps.find((row:{name:string})=>row.name==="rustfmt");
-    assert.equal(owner.oracle_capture.ownerStep,"rustfmt");
+    const owner=summary.steps.find((row:{name:string})=>row.name==="services-smoke");
+    assert.equal(owner.oracle_capture.ownerStep,"services-smoke");
     assert.equal(owner.oracle_capture.images.length,2,"both owned runtime images must be recovered");
     assert.deepEqual(owner.oracle_capture.images.find((image:{nodeVersion:string})=>image.nodeVersion==="26.0.0").cost,{wallMs:1234.5,peakBytes:1048576});
     assert.deepEqual(owner.oracle_capture.images.find((image:{nodeVersion:string})=>image.nodeVersion==="26.1.0").cost,{wallMs:2345.5,peakBytes:2097152});
     assert.equal(owner.oracle_capture.calls.cold,2);assert.equal(owner.oracle_capture.calls.hits,4);
     assert.equal(summary.steps.filter((row:{oracle_capture?:unknown})=>row.oracle_capture).length,1,"the cached user's step does not own the build cost");
-    const cached=summary.steps.find((row:{name:string})=>row.name==="records");
+    const cached=summary.steps.find((row:{name:string})=>row.name==="react-sources");
     assert.doesNotMatch(readFileSync(cached.log,"utf8"),/oracle dependency capture:/);
     const log=readFileSync(owner.log,"utf8");
     assert.equal(log.split("\n").filter(line=>line.startsWith("oracle dependency capture: ")).length,2,"each swallowed child cost reaches its owning step log exactly once");

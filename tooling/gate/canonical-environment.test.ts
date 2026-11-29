@@ -4,11 +4,11 @@ import {dirname,join} from 'node:path';
 import {FIXTURE_ENVIRONMENT} from './cache-environment.ts';
 import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {runTemporaryIdentity} from './run-temporary.ts';
-import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
+import {ENVIRONMENT_CONTEXT,assertSealedOracleRun} from '../differential/oracle-seal/main.ts';
 import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
 import * as hostEnvironmentAuthority from './host-environment.ts';
 import {FIXED_AMBIENT,measuredCompileEnvironment,nodeCompileCacheRoot} from './host-environment.ts';
-import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment} from './canonical-environment.ts';
+import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleEntryInputs,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment,sealOracleRun} from './canonical-environment.ts';
 import {CaseBudgetError,ToolingInstrumentError,completedStep,failedParentCapture,instrumentPolicy,nodeHeapOomReason,readStepInstrument} from './step-result.ts';
 import {environmentFixture,home,oracle,source} from './canonical-environment-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
@@ -367,10 +367,29 @@ test("temporary output cannot be assigned to tmpfs",()=>{
 
 test("the declared capture owner survives a child's mock step environment",()=>{
   const {run,base,plan}=environmentFixture(),parent=plan(base,{run});
-  const env=oracleStepEnvironment(parent.env,'tooling');
+  const env=oracleStepEnvironment(parent.env,'tooling',true);
   const child=plan({...env,NTS_GATE_STEP:'typescript-cases'},{run});
   assert.equal(JSON.parse(child.env.NTS_ORACLE_DEPENDENCIES!).ownerStep,'tooling');
   assert.equal(child.report.host.NTS_ORACLE_DEPENDENCIES,child.env.NTS_ORACLE_DEPENDENCIES);
+});
+
+test("a step that declares no oracle use hands no capability, and every oracle entry under it refuses by its name",async()=>{
+  const {run,base,plan}=environmentFixture(),parent=plan(base,{run});
+  assert.ok(parent.env.NTS_ORACLE_DEPENDENCIES,"the control: a run carries a dependency candidate");
+  const env=oracleStepEnvironment(parent.env,'records',false);
+  assert.equal(env.NTS_ORACLE_DEPENDENCIES,undefined);
+  const context=JSON.parse(env[ENVIRONMENT_CONTEXT]!);
+  assert.equal(context.oracleDeclined,'records');
+  assert.equal(context.owned.NTS_ORACLE_DEPENDENCIES,undefined);assert.equal(context.report.host.NTS_ORACLE_DEPENDENCIES,null);
+  // A nested canonical child, even a source-owned one, inherits the decline
+  // and never mints a fresh unsealed candidate.
+  const child=plan({...env},{run,oracleRoot:source});
+  assert.equal(child.env.NTS_ORACLE_DEPENDENCIES,undefined);
+  assert.equal(JSON.parse(child.env[ENVIRONMENT_CONTEXT]!).oracleDeclined,'records');
+  const named=/gate step records is treeOnly in tooling\/gate\/step-table\.mjs, which declares that it uses no oracle, but it started an oracle run/;
+  assert.throws(()=>assertSealedOracleRun(child.env),named);
+  await assert.rejects(sealOracleRun(child),named);
+  assert.throws(()=>oracleEntryInputs(child.env,{}),named);
 });
 
 test("a failed Node heap reports its specific diagnostic",()=>{

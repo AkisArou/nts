@@ -20,7 +20,9 @@
 //   host   what the machine must have, named when the step SKIPs
 //   favoured  runs at the runner's own priority; every other step at nice +5
 //   treeOnly  true when it reads only the tree, builds and runs nothing, and
-//          takes seconds: one never measured is costed at seconds
+//          takes seconds: one never measured is costed at seconds. It uses no
+//          oracle: a run of only treeOnly steps captures no oracle
+//          dependencies, and an oracle entry inside one fails by its name
 //   capabilities  environment requirements, read before a landing/full run takes the lock
 //   bound  seconds the step may run before it is stopped and held, for a step
 //          whose recorded cost cannot derive one (step-bound.ts): no committed

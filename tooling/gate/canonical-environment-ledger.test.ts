@@ -91,7 +91,7 @@ child.release();
   const compiler=join(run,'compiler');writeFileSync(compiler,'startup fixture compiler');
   const {slice,group}=fixtureToolingSlice(t);
   const directory=join(run,'gate-run'),planned=gateEnvironment(base,{run:directory,owned:{
-    ...cache.owned,NTS_BIN:compiler,NTS_GATE_STEPS:oracle?'program-oracles':'rustfmt',...memory,NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(run,'target'),
+    ...cache.owned,NTS_BIN:compiler,NTS_GATE_STEPS:oracle?'program-oracles':'services-smoke',...memory,NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(run,'target'),
     ...(oracle==='priority'?{NTS_MEMORY_PRIORITY:'full-check'}:{}),
   }});
   const unit='nts-startup-wait-'+run.split('/').pop()!+'.service';
