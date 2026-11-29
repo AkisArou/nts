@@ -970,28 +970,15 @@ fn run_workload_case(
     let mode = counting.map_or(MeasurementMode::Timed, |_| MeasurementMode::Counted);
     let selection = Selection::new(wanted_lanes(), mode);
     let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
+    let renderable = emitted.write(&specialized, &plain, &rendered)?;
     let workload = emitted.workload;
     if let Ok(numeric) = workload.numeric() {
         println!("workload: {shown}: {}({})", numeric.callee, numeric.input());
     }
     if let Some(ref name) = emitted.refused {
-        eprintln!(
-            "note: {shown:<16} this compiler refuses `{name}`, so its four columns \
-             are `--`; the references and the engines still ran"
-        );
+        eprintln!("{}", refusal_note(&shown, name));
     }
     let lowers = emitted.refused.is_none();
-    std::fs::write(&specialized, &emitted.specialized)
-        .with_context(|| format!("writing {specialized}"))?;
-    // A column that was not emitted leaves no file behind from an earlier
-    // run, so nothing in the build directory claims to be this run's output.
-    written_or_absent(&plain, emitted.plain.as_deref())?;
-    // The second backend is allowed to fail here and further down. Anything it
-    // cannot render leaves its column empty rather than taking the row with it.
-    let renderable = match &emitted.rendered {
-        Some(text) => std::fs::write(&rendered, text).is_ok(),
-        None => written_or_absent(&rendered, None).map(|()| false)?,
-    };
 
     let emission = Emission {
         renderable,
@@ -1052,6 +1039,33 @@ struct Emissions {
     /// The class files, or the decline that left the column empty, when the
     /// JVM column runs.
     jvm: Option<Result<JvmProgram>>,
+}
+
+impl Emissions {
+    /// Write the native programs to the row's files, and say whether the LLVM
+    /// column has a program to build. A column that was not emitted (not
+    /// selected, or the row refused) leaves no file behind from an earlier
+    /// run, so nothing in the build directory claims to be this run's output.
+    fn write(&self, specialized: &Utf8Path, plain: &Utf8Path, rendered: &Utf8Path) -> Result<bool> {
+        std::fs::write(specialized, &self.specialized)
+            .with_context(|| format!("writing {specialized}"))?;
+        written_or_absent(plain, self.plain.as_deref())?;
+        // The second backend is allowed to fail here and further down. Anything
+        // it cannot render leaves its column empty rather than taking the row
+        // with it.
+        Ok(match &self.rendered {
+            Some(text) => std::fs::write(rendered, text).is_ok(),
+            None => written_or_absent(rendered, None).map(|()| false)?,
+        })
+    }
+}
+
+/// The line a refused row prints: every column of ours is `--` for one reason.
+fn refusal_note(shown: &str, name: &str) -> String {
+    format!(
+        "note: {shown:<16} this compiler refuses `{name}`, so its four columns \
+         are `--`; the references and the engines still ran"
+    )
 }
 
 /// What the JVM backend made of a row.
@@ -3646,6 +3660,98 @@ mod tests {
             super::jvm_observed(Err(declined), &mut std::collections::BTreeMap::new())?;
         assert!(measured.is_none());
         assert!(matches!(absence, Some(super::JvmAbsence::Refused)));
+        Ok(())
+    }
+
+    /// A refused row emits nothing of ours past the C program that shows the
+    /// refusal: no f64 or LLVM file is written, a stale one is removed, and
+    /// the refusal note still names the entry. The control differs only in
+    /// the entry being lowerable, and writes both.
+    #[test]
+    fn a_refused_row_writes_no_f64_or_llvm_program_and_keeps_its_note() -> anyhow::Result<()> {
+        let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize_utf8()?;
+        let session = super::build::Session::new(&root)?;
+        let mut builds = super::build::Recorder::new(&session);
+        let dir = super::scratch::ScratchDir::in_target("refused-row");
+        let mut row = |name: &str, global: &str, uses: &str| -> anyhow::Result<super::Emissions> {
+            let case = dir.join(name);
+            std::fs::create_dir(&case)?;
+            std::fs::write(
+                case.join("case.ts"),
+                format!(
+                    "{global}\nexport function work(n: number): number {{ return n + {uses}; }}\nexport const seed = 3;\n"
+                ),
+            )?;
+            let tsconfig = case.join("tsconfig.json");
+            std::fs::write(
+                &tsconfig,
+                format!(r#"{{"extends":"{root}/tsconfig.fixtures.json","files":["case.ts"]}}"#),
+            )?;
+            super::emit_row(
+                &root,
+                &case,
+                &tsconfig,
+                nts_core::hir::Memory::NoGc,
+                None,
+                &mut builds,
+            )
+        };
+        let files = |name: &str| {
+            ["specialized.c", "plain.c", "specialized.ll"]
+                .map(|kind| dir.join(format!("{name}.{kind}")))
+        };
+        let write = |emitted: &super::Emissions, name: &str| -> anyhow::Result<bool> {
+            let [specialized, plain, rendered] = files(name);
+            for stale in [&plain, &rendered] {
+                std::fs::write(stale, "an earlier run's output")?;
+            }
+            emitted.write(&specialized, &plain, &rendered)
+        };
+
+        let refused = row(
+            "refused",
+            "type Tree = Tree[];\nconst tree: Tree = [];",
+            "tree.length",
+        )?;
+        assert_eq!(
+            refused.refused.as_deref(),
+            Some("work"),
+            "{}",
+            refused.specialized
+        );
+        assert!(refused.plain.is_none() && refused.rendered.is_none() && refused.jvm.is_none());
+        assert!(
+            !write(&refused, "refused")?,
+            "a refused row has no LLVM program to build"
+        );
+        let [specialized, plain, rendered] = files("refused");
+        assert!(specialized.exists(), "the C program shows the refusal");
+        assert!(
+            !plain.exists() && !rendered.exists(),
+            "stale f64 and LLVM files are removed"
+        );
+        assert!(
+            super::refusal_note("refused", "work")
+                .contains("refuses `work`, so its four columns are `--`")
+        );
+
+        let control = row("control", "const offset = 1;", "offset")?;
+        assert_eq!(control.refused, None, "{}", control.specialized);
+        assert!(
+            write(&control, "control")?,
+            "the control's LLVM program builds"
+        );
+        let [specialized, plain, rendered] = files("control");
+        for file in [specialized, plain, rendered] {
+            assert_ne!(
+                std::fs::read_to_string(&file)?,
+                "an earlier run's output",
+                "{file}"
+            );
+        }
+        assert!(control.jvm.is_some(), "the control emits its JVM program");
         Ok(())
     }
 
