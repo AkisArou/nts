@@ -29,6 +29,7 @@ import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
 import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { versionedRecord } from "../gate/state-file.ts";
+import { framedFailureIdentity } from "../gate/failure-identity.ts";
 import { runAsCommand } from "../differential/command-entry/main.ts";
 import { look, newJob, writeOutcome, type Job, type Units, type UnitSpec } from "./background.ts";
 import { Git } from "./git.ts";
@@ -203,10 +204,13 @@ function profileFailureIdentity(text: string): string[] | undefined {
   return rows.length ? rows.sort() : undefined;
 }
 
+const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat"]);
+
 export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};
   for (const step of steps) {
-    const identity = step === "tooling" ? readToolingIdentity(run, read)
+    const identity = FRAMED_FAILURE_STEPS.has(step) ? framedFailureIdentity(step, logOf(run, step, read))
+      : step === "tooling" ? readToolingIdentity(run, read)
       : (step === "profile" ? profileFailureIdentity : censusFailureIdentity)(logOf(run, step, read));
     if (identity) failures[step] = identity;
   }

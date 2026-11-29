@@ -20,7 +20,14 @@ export function inspectCargoTestCalls(file:string,source:string,root:Node|Source
   for(const node of facts.calls){
     const guarded=/(?:^|\/)cargo\.ts\.(?:cargoSync|cargoOutput)$/.test(facts.name(node.expression));
     if(ast.isCallExpression(node)&&(literal(node.arguments[0])==='cargo'||guarded)){
-      const args=value(node.arguments[guarded?0:1]),first=args&&ast.isArrayLiteralExpression(args)?literal(args.elements[0]):undefined;
+      const args=value(node.arguments[guarded?0:1]);
+      // An executable fixture can supply complete shell source after its file
+      // name. Check the script's command positions and retain the call site.
+      if(!guarded&&args&&ast.isStringLiteralLikeNode(args)&&/^#!\/bin\/(?:ba)?sh\r?\n/.test(args.text)){
+        if(inspectShellCargoTests(file,args.text).length)add(node);
+        continue;
+      }
+      const first=args&&ast.isArrayLiteralExpression(args)?literal(args.elements[0]):undefined;
       // Unknown command arrays cannot certify that the helper excludes tests.
       if(first===undefined||first==='test')add(node);
     }

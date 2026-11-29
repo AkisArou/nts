@@ -11,6 +11,7 @@ import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import { test, type TestContext } from "node:test";
 import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
+import {failureIdentityFrame} from "../gate/failure-identity.ts";
 import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
@@ -456,6 +457,47 @@ test("initial range extension uses identities carried by the real C census filte
   assert.equal(extensions, 1, "the C record's preserved original identity authorizes the extension");
   assert.deepEqual("range" in result && result.range, {tip: m.candidates[15], candidates: 16});
 });
+
+for (const [step, path] of [
+  ["format", "runtime/c/nts_runtime.c"],
+  ["rustfmt", "compiler/core/src/lib.rs"],
+  ["reformat", "tooling/gate/owed.mjs"],
+] as const) {
+  test(`${step} attributes the first red and compares its frame when main moves`, () => {
+    const read = (log: string) => readFailureIdentities("fixture", [step], file => {
+      assert.equal(file, join("fixture", `${step}.log`));
+      return log;
+    });
+    const frame = failureIdentityFrame(step, [["path", path]]);
+    const original = read(`first diagnostic\n${frame}`);
+    assert.deepEqual(original, {[step]: [JSON.stringify(["path", path])]});
+    for (const [mode, log] of [
+      ["same", `different noise and run path\n${frame}`],
+      ["changed", failureIdentityFrame(step, [["path", "other/file"]])],
+      ["incomplete", frame.slice(0, -1)],
+    ] as const) {
+      const m = model(10, {2: [step]});
+      const input = {...m.input([step]), candidates: m.candidates.slice(0, 8), failures: original};
+      let tip = m.candidates[7]!;
+      const result = search(input, (...args) => {
+        const p = m.measure(...args);
+        if (p.base === m.candidates[2] && args[3]) tip = m.candidates[9]!;
+        return p.failed.length ? {...p, failures: read(p.base === m.candidates[9] ? log : frame)} : p;
+      }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
+        candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
+      })});
+      if (mode === "same") {
+        assert.equal(result.kind, "culprit");
+        assert.equal(result.commit, m.candidates[2]);
+        assert.deepEqual(result.failures, original);
+        assert.deepEqual(result.range, {tip, candidates: 10});
+      } else {
+        assert.equal(result.kind, "held");
+        assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
+      }
+    }
+  });
+}
 
 const profileBaseline = fileInput(new URL("../../results/profile/node-refusal-pairs.tsv", import.meta.url));
 

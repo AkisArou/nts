@@ -193,77 +193,9 @@ lint() {
 #
 # Skipped rather than failed where clang-format is absent: it is not a build
 # dependency, and a contributor without it should still be able to run the gate.
-# A file whose working-tree change is *only* formatting.
-#
-# `clang-format` on `runtime/c` is a gate step, so C formatting is enforced.
-# Rust formatting is not: `cargo fmt` is forbidden by a sentence in a document,
-# nothing watches, and one editor with format-on-save defeats it silently. On
-# 2026-09-04 `compiler/core/src/hir/bounds.rs` was reflowed by nobody who would
-# admit to it, and it was found three hours later by someone reading `git
-# status` rather than by anything that runs.
-#
-# This makes no claim about what the formatting *should* be. For Rust that is
-# now `rustfmt`'s step: the one deliberate run rewriting every file was paid on
-# 2026-10-09, announced to every lane, and that step keeps it. This one still
-# refuses to let an unattributed reformat of anything else through unnoticed.
-#
-# Compared with every whitespace character removed, so a *reflow* is caught and
-# not merely a re-indent. Moving tokens between lines is exactly what rustfmt
-# does, and a line-wise comparison would miss it.
-#
-# What it does NOT catch, stated because it is the case that motivated it: a
-# reformat that also removes redundant *syntax*. The `bounds.rs` change above
-# reflowed one expression **and** dropped a closure body's `{ }`, so the token
-# stream differs by two characters and this is silent on it. I found that out by
-# reintroducing the change and watching the step pass -- which is the same
-# lesson as the three `| 0` examples that agreed with node while the bug was
-# still in: a check has to be shown failing before it is believed.
-#
-# It is kept anyway, because `cargo fmt` does not run on one file. A bulk run
-# touches hundreds, most of them re-indented only, and this fires on those --
-# which is the alarm that matters. It is a smoke detector, not a lock.
-#
-# Three sessions share this tree, so this can fail on somebody else's in-flight
-# edit. That is intended, and the resolution is the same either way: commit it
-# deliberately, or revert it.
-reformatted() {
-  bad=$(git --no-optional-locks diff --name-only -- '*.rs' '*.ts' '*.mjs' | while read -r f; do
-          [ -f "$f" ] || continue
-          before=$(git --no-optional-locks show "HEAD:$f" 2>/dev/null | tr -d '[:space:]' | cksum)
-          after=$(tr -d '[:space:]' < "$f" | cksum)
-          [ "$before" = "$after" ] && echo "$f"
-        done)
-  [ -z "$bad" ] && return 0
-  echo "  changed with no content, only formatting:"
-  echo "$bad" | sed 's/^/    /'
-  echo "  commit it deliberately or revert it -- a reformat nobody claims"
-  echo "  buries three sessions' real diffs"
-  return 1
-}
-
-# The Rust tree as `cargo fmt` writes it (`rustfmt.toml`: edition 2024, the
-# default width). One deliberate run formatted all of it on 2026-10-09; this
-# keeps it so, so a diff is never a reformat in disguise. A function the run
-# pushed past clippy's 100 lines carries `#[expect(clippy::too_many_lines)]`,
-# which goes unfulfilled -- and so red -- the day it is split.
-rust_formatted() {
-  out=$(node tooling/gate/cargo.ts fmt --check 2>&1) && return 0
-  echo "  not formatted:"
-  echo "$out" | sed -n -E "s#^Diff in $PWD/(.*):[0-9]+:\$#    \\1#p" | sort -u
-  echo "  run: cargo fmt"
-  return 1
-}
-
 format() {
   command -v clang-format >/dev/null || { echo "  SKIP: clang-format absent"; return 77; }
-  bad=$(for f in runtime/c/*.c runtime/c/*.h runtime/c/tests/*.c; do
-          clang-format --style=file "$f" | cmp -s - "$f" || echo "$f"
-        done)
-  [ -z "$bad" ] && return 0
-  echo "  not formatted:"
-  echo "$bad" | sed 's/^/    /'
-  echo "  run: clang-format --style=file -i runtime/c/*.c runtime/c/*.h runtime/c/tests/*.c"
-  return 1
+  node tooling/gate/format-checks.ts format runtime/c/*.c runtime/c/*.h runtime/c/tests/*.c
 }
 # Output kept, and printed when it fails.
 #
@@ -2521,8 +2453,8 @@ interop() {
 }
 
 step "format"  format
-step "rustfmt" rust_formatted
-step "reformat" reformatted
+step "rustfmt" node tooling/gate/format-checks.ts rustfmt
+step "reformat" node tooling/gate/format-checks.ts reformat
 step "records" records
 step "old-paths" old_paths
 step "test262" test262

@@ -198,8 +198,13 @@ test('the source rule follows invocation values and wrappers, and parses shell c
       'function cargo(args){return spawnSync("cargo",args);} cargo(["test"]);',
       'const args=["test"]; { const args=["metadata"]; spawnSync("cargo",args); } spawnSync("cargo",args);',
       'spawnSync("cargo",[...args]);',
+      'fixture.run("cargo", ["test"]);',
+      'fixture.tool("cargo", "#!/bin/sh\\ncargo test --workspace\\n");',
     ])assert.ok(inspect(source).length,source);
-    assert.deepEqual(inspect('const expected=["test"]; spawnSync("cargo",["metadata"]);'),[]);
+    for(const source of [
+      'const expected=["test"]; spawnSync("cargo",["metadata"]);',
+      'fixture.tool("cargo", "#!/bin/sh\\n[ \\"$1\\" = fmt ] || exit 2\\necho \\"cargo test\\\"\\n");',
+    ])assert.deepEqual(inspect(source),[],source);
     assert.equal(inspectShellCargoTests('tooling/private.sh','echo "cargo test"\n# cargo test\ncargo build\n').length,0);
     for(const source of ['cargo test --workspace','exec cargo test --workspace',"'cargo' 'test' --workspace"])
       assert.equal(inspectShellCargoTests('tooling/private.sh',source).length,1,source);
