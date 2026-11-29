@@ -30,8 +30,9 @@ function sequence(effects:Partial<PhaseEffects>={}){
     },...effects});
   return {own,held,timers};
 }
-/** A node child that says it is ready, then does what `body` says on SIGTERM/SIGINT/SIGHUP. */
-const child=(ready:string,body:string):[string,string[]]=>[process.execPath,['-e',`const fs=require('node:fs');${body};fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000);`]];
+/** A node child that says it is ready, then does what `body` says on
+ * SIGTERM/SIGINT/SIGHUP; a message port keeps it alive until then. */
+const child=(ready:string,body:string):[string,string[]]=>[process.execPath,['-e',`const fs=require('node:fs');${body};new (require('node:worker_threads').MessageChannel)().port1.on('message',()=>{});fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));`]];
 
 test('a stop starts nothing after it, and a run asked for after it says so without spawning',async()=>{
   let spawned=0;
@@ -51,7 +52,8 @@ test('a stop that arrives while the phase is being spawned still reaches the chi
     own.stop({kind:'signal',signal:'SIGINT'});
     return started;
   }}));
-  const result=await own.run('sleep',['30'],{env:testEnvironment()});
+  // Blocked until a signal ends it: SIGINT's default action.
+  const result=await own.run('tail',['-f','/dev/null'],{env:testEnvironment()});
   assert.deepEqual([result.started,result.signal,result.stopped],[true,'SIGINT','SIGINT']);
 });
 
@@ -118,7 +120,7 @@ test('a phase that outlives the grace is killed, and only its own group',async t
 
 for(const [signal,status] of [['SIGINT',130],['SIGTERM',143]] as const)test(`a command stopped by ${signal} passes it on, starts no later phase and exits ${status}`,async t=>{
   const root=testScratch(t,'phase-entry'),entry=join(root,'entry.mjs'),ready=join(root,'ready'),seen=join(root,'seen'),later=join(root,'later');
-  const [command,args]=child(ready,`for(const s of ['SIGTERM','SIGINT'])process.on(s,()=>{setTimeout(()=>{fs.writeFileSync(${JSON.stringify(seen)},s);process.exit(0);},300);})`);
+  const [command,args]=child(ready,`for(const s of ['SIGTERM','SIGINT'])process.on(s,()=>{fs.writeFileSync(${JSON.stringify(seen)},s);process.exit(0);})`);
   writeFileSync(entry,`import {runAsCommand} from ${JSON.stringify(helper)};import {PhaseSequence} from ${JSON.stringify(phases)};
 runAsCommand(import.meta.url,async()=>{
  const phases=new PhaseSequence('entry');

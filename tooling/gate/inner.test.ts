@@ -85,7 +85,7 @@ type InnerTree = { root: string; memory: string; tree: string; calls: string; sc
  * PATH that logs each call to `calls`. `build` replaces the fake build's
  * body; `admit: "real"` keeps the real admission runner, which admits against
  * this fixture's own memory reading, where the stand-in runs the command at once.
- * `holdFmt` holds the fake fmt until `${calls}.fmt-go` exists, so a test can
+ * `holdFmt` holds the fake fmt until the test writes the FIFO `${calls}.fmt-go`, so a test can
  * change the reading (`memory`) between the run's own start and its first admission.
  */
 function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false }:
@@ -127,7 +127,8 @@ if(args[0]==='metadata') {
 }
 if(args[0]==='fmt'&&${holdFmt}) {
   writeFileSync(${JSON.stringify(calls+'.fmt-started')},'');
-  setInterval(()=>{if(existsSync(${JSON.stringify(calls+'.fmt-go')}))process.exit(0);},50);
+  // Blocks until the test writes the FIFO: the release is that event.
+  readFileSync(${JSON.stringify(calls+'.fmt-go')});
 }
 if(args[0]==='clippy') writeFileSync(${JSON.stringify(calls+'.clippy-target')},process.env.CARGO_TARGET_DIR);
 if(args[0]==='build') {
@@ -142,6 +143,7 @@ if(args[0]==='test') {
 `, { mode: 0o755 });
   // The real admission runner is not under test here. Its private stand-in
   // runs only fake cargo, while the real inner CLI builds its normal commands.
+  if (holdFmt) { const made = spawnSync("mkfifo", [calls + ".fmt-go"], { env: fixtureEnvironment(t), encoding: "utf8" }); assert.equal(made.status, 0, made.stderr); }
   if (admit === "stand-in") writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawnSync} from 'node:child_process';
 const args=process.argv.slice(2),command=args.slice(args.indexOf('--')+1);
 process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1);
@@ -193,12 +195,13 @@ function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): HangDeadl
 
 for (const how of ["main", "unit"] as const) {
   test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} in the build phase, with --keep-going, starts no later phase, drains the build and exits 143`, async t => {
-    // The build drains as cargo finishing its work would: exit 0 a second
-    // after its stop. #1049's run tested that compiler after its stop.
+    // The build ends as cargo finishing its work would: exit 0 at its stop.
+    // #1049's run tested that compiler after its stop. A message port keeps
+    // the fake alive until then; nothing waits on time.
     const f = innerTree(t, { build: ({ calls, fresh }) => `  ${fresh}
-  process.on('SIGTERM',()=>{setTimeout(()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},'SIGTERM');process.exit(0);},1000);});
-  writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));
-  setInterval(()=>{},1000);` });
+  process.on('SIGTERM',()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},'SIGTERM');process.exit(0);});
+  const {MessageChannel}=await import('node:worker_threads');new MessageChannel().port1.on('message',()=>{});
+  writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));` });
     const { child, ended } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]).slice(1), {env:fixtureEnvironment(t)});
     ended.catch(() => {});
     let output = "";
