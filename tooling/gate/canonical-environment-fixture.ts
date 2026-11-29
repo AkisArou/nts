@@ -3,6 +3,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {dependencyCapability,type DependencyRepository} from '../differential/oracle-dependencies.ts';
 import {nodeResolutionDirectory,type NodeResolutionRun} from '../differential/oracle-runtime.ts';
+import {fixtureDependencyCache} from '../inputs/dependency-inputs.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {declaredOracleToolchain,ownedCacheEnvironment,ownTemporary,childTemporary} from './host-environment.ts';
 import {HOST_OBSERVATIONS,hostObservations,type HostObservationFixture} from './host-observations.ts';
@@ -85,6 +86,7 @@ export function environmentFixture(){
     resolutionOwner(path){mkdir(path);const {dev,ino,uid}=stat(path);return {...processIdentity,root:{path,dev,ino,uid}};},
   };
   return {run,base,home,source,oracle,dependency,processIdentity,observationPath:'/virtual/observations',
+    dependencyCache:fixtureDependencyCache(source,realpath),
     plan:(env:NodeJS.ProcessEnv,options:Parameters<typeof gateEnvironment>[1])=>gateEnvironment(env,options,io),
     cache:(env:NodeJS.ProcessEnv,path:string)=>ownedCacheEnvironment(env,{temporary:path},storage),
     own:(path:string,env:NodeJS.ProcessEnv)=>ownTemporary(path,env,storage),

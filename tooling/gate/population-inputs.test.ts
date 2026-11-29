@@ -59,7 +59,8 @@ test('oracle workspace staging separates verified installer pins from explicit s
   const catalog=readDependencyCatalog(installationCatalogTrust(shared,source),source);assert.equal(catalog.state,'current');
   const pins=new Set(catalog.catalog.identity.inputs.filter(row=>row.sha256!=='absent').map(row=>row.path));
   const outside=git(source,'ls-files','-z','--',':(glob)**/package.json').split('\0').find(path=>path&&!pins.has(path));assert.ok(outside);
-  const metadata=oracleWorkspaceFixture(t,tree,source);
+  assert.throws(()=>oracleWorkspaceFixture(t,tree,{source,mode:'staging',coldInstall:true}),/cold installer requires a private dependency cache/);
+  const {metadata}=oracleWorkspaceFixture(t,tree,{source,mode:'staging'});
   for(const path of pins)assert.deepEqual(readFileSync(join(tree,path)),readFileSync(join(source,path)),path);
   assert.ok(metadata.includes(outside),'the explicit installation-status population reproduces non-importer candidates');
   assert.deepEqual(readFileSync(join(tree,outside)),readFileSync(join(source,outside)));

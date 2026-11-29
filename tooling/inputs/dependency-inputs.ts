@@ -4,6 +4,7 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 // and offline into its own tree. No installed tree is an input of another.
 import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
+import {AsyncLocalStorage} from "node:async_hooks";
 import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from "node:fs";
 import {userInfo} from "node:os";
 import {dirname,join,relative,resolve,sep} from "node:path";
@@ -22,20 +23,58 @@ export {DEPENDENCY_ROOT_INPUTS} from './dependency-input-names.ts';
 import {executableModuleSource} from '../gate/reader-inputs/main.ts';
 import {installationCatalog,installationCatalogBytes,dependencyHash,readDependencyCatalog,type DependencyCatalog,type DependencyCatalogTrust} from './dependency-catalog.ts';
 import {dependencyPackageContent} from './dependency-inventory.ts';
+import {FIXTURE_DEPENDENCY_CACHE,FIXTURE_ENVIRONMENT} from '../gate/cache-capabilities.ts';
+import type {Context} from '../gate/environment-types.ts';
+import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 
 const digest=(data:string|Buffer)=>createHash("sha256").update(data).digest("hex");
-export function dependencyCache(root:string):string {
-  return join(userInfo().homedir,".cache/nts-dependencies",digest(realpathSync(root)));
+const fixtureCachePath=(root:string)=>join(root,'.git','nts-dependencies');
+const installationEnvironment=new AsyncLocalStorage<NodeJS.ProcessEnv>();
+
+/** An in-process caller can supply the same handoff a linker child receives. */
+export function withInstallationEnvironment<T>(env:NodeJS.ProcessEnv,operation:()=>T):T{
+  return installationEnvironment.run(env,operation);
 }
+export function dependencyInstallationEnvironment():NodeJS.ProcessEnv{
+  return installationEnvironment.getStore()??process.env;
+}
+/** The grant names the staged checkout. The cache stays inside its own Git directory. */
+export function dependencyCache(root:string,env:NodeJS.ProcessEnv=dependencyInstallationEnvironment()):string {
+  root=realpathSync(root);
+  const raw=env[FIXTURE_DEPENDENCY_CACHE];
+  const path=fixtureCachePath(root);
+  if(raw===undefined){
+    if(existsSync(path))throw Error(`${FIXTURE_DEPENDENCY_CACHE} is missing for checkout ${root}`);
+    return join(userInfo().homedir,".cache/nts-dependencies",digest(root));
+  }
+  const context:Context|null=JSON.parse(env[ENVIRONMENT_CONTEXT]??'null');
+  if(context?.report?.version!==1||typeof context.report.canonical!=='boolean'||
+    context.owned?.[FIXTURE_DEPENDENCY_CACHE]!==raw||context.owned[FIXTURE_ENVIRONMENT]!=='1'||env[FIXTURE_ENVIRONMENT]!=='1')
+    throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires an owned fixture environment`);
+  if(raw!==root)throw Error(`${FIXTURE_DEPENDENCY_CACHE} belongs to ${raw}; requested checkout ${root}`);
+  if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)
+    throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires a private directory at ${path}`);
+  return path;
+}
+const receiptBase=(cache:string,canonicalTree:string)=>join(cache,'trees',digest(canonicalTree));
+const identityPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.json';
+const catalogPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.catalog.json';
 export function installationIdentityPath(root:string,tree:string):string{
-  return join(dependencyCache(root),'trees',digest(realpathSync(tree))+'.json');
+  return identityPath(dependencyCache(root),tree);
 }
-export function installationCatalogPath(root:string,tree:string):string{
-  return installationIdentityPath(root,tree).replace(/\.json$/,'.catalog.json');
+export function installationCatalogPath(root:string,tree:string,env?:NodeJS.ProcessEnv):string{
+  return catalogPath(dependencyCache(root,env),tree);
+}
+export function fixtureDependencyCache(root:string,canonical:(root:string)=>string=realpathSync){
+  root=canonical(root);
+  const path=fixtureCachePath(root),catalog=receiptBase(path,root)+'.catalog.json';
+  return {path,catalog,owned:{[FIXTURE_ENVIRONMENT]:'1',[FIXTURE_DEPENDENCY_CACHE]:root}};
 }
 /** Only the real source owner discovers this; endpoints receive it by value. */
-export function installationCatalogTrust(root:string,tree:string):DependencyCatalogTrust|null{
-  const catalogPath=installationCatalogPath(root,tree);
+export function installationCatalogTrust(root:string,tree:string,env?:NodeJS.ProcessEnv):DependencyCatalogTrust|null{
+  return catalogTrust(installationCatalogPath(root,tree,env));
+}
+function catalogTrust(catalogPath:string):DependencyCatalogTrust|null{
   try{return {catalogPath,catalogSha256:dependencyHash(installationCatalogBytes(catalogPath))};}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
 }
@@ -49,10 +88,10 @@ export function installationCatalogPublication(root:string,tree:string):string{
  * package graph installs nothing and owes no catalog; a missing or stale one
  * names the command that publishes it. A malformed catalog throws.
  */
-export function installationCatalogState(shared:string,tree:string,trust?:DependencyCatalogTrust|null):
+export function installationCatalogState(shared:string,tree:string,trust?:DependencyCatalogTrust|null,env?:NodeJS.ProcessEnv):
   {state:'current';catalog:DependencyCatalog}|{state:'none'}|{state:'stale';message:string}{
   if(!hasDependencies(tree))return {state:'none'};
-  const result=readDependencyCatalog(trust===undefined?installationCatalogTrust(shared,tree):trust,tree);
+  const result=readDependencyCatalog(trust===undefined?installationCatalogTrust(shared,tree,env):trust,tree);
   return result.state==='current'?result:{state:'stale',message:`${result.reason}; publish with ${installationCatalogPublication(shared,tree)}`};
 }
 /** Acquisition pins authenticate the catalog; only runtime bytes identify behavior. */
@@ -122,10 +161,10 @@ export async function identity(tree:string,manager:PackageManager,inputs=liveIde
   const value={version:2 as const,pnpm:version,manager:"sha512."+manager.pin.sha512,...inputs.runtime,inputs:identityInputs,importers};
   return {...value,key:digest(JSON.stringify(value))};
 }
-function storeAt(root:string,id:Identity):string {
-  return join(dependencyCache(root),`pnpm-${id.pnpm}-${id.platform}-${id.arch}`,"store");
+export function dependencyStorePath(cache:string,id:Pick<Identity,'pnpm'|'platform'|'arch'>):string {
+  return join(cache,`pnpm-${id.pnpm}-${id.platform}-${id.arch}`,"store");
 }
-function recordAt(root:string,id:Identity):string {return join(dependencyCache(root),"identities",id.key+".json");}
+const recordAt=(cache:string,id:Identity)=>join(cache,"identities",id.key+".json");
 function assertPrivate(root:string,tree:string):void {
   if(realpathSync(root)===realpathSync(tree))throw failure("prepare a private tree; the shared checkout is never an installation target");
 }
@@ -162,8 +201,8 @@ function removeModules(tree:string,importers:string[]):void {
 }
 
 /** The only online path, run on an immutable archive, never main or a caller's tree. */
-export async function acquireRevision(root:string,repo:string,revision:string):Promise<string|undefined> {
-  const cache=dependencyCache(root),parent=join(cache,"acquiring");mkdirSync(parent,{recursive:true});
+export async function acquireRevision(root:string,repo:string,revision:string,env?:NodeJS.ProcessEnv):Promise<string|undefined> {
+  const cache=dependencyCache(root,env),parent=join(cache,"acquiring");mkdirSync(parent,{recursive:true});
   const scratch=mkdtempSync(join(parent,"revision-")),tree=join(scratch,"tree"),archive=join(scratch,"source.tar");mkdirSync(tree);
   try {
     const sha=git(repo,"rev-parse","--verify",`${revision}^{commit}`);
@@ -173,14 +212,14 @@ export async function acquireRevision(root:string,repo:string,revision:string):P
     return await withPackageManager(tree,{acquire:true},async manager=>{
       const id=await identity(tree,manager);
       return await locked(join(cache,"locks",id.key+".lock"),async()=>{
-        const record=recordAt(root,id);
+        const record=recordAt(cache,id);
         if(existsSync(record)) {
           const previous=JSON.parse(readFileSync(record,"utf8"));
           if(previous.version!==1||previous.acquired!==true||JSON.stringify(previous.identity)!==JSON.stringify(id))throw failure("dependency identity record changed");
         }
         // A record is provenance, not proof that regenerable content still
         // exists. pnpm validates the store and acquires any missing bytes.
-        await manager.run(["fetch","--frozen-lockfile","--ignore-scripts","--verify-store-integrity","--fetch-retries=0","--store-dir",storeAt(root,id),"--reporter=append-only"]);
+        await manager.run(["fetch","--frozen-lockfile","--ignore-scripts","--verify-store-integrity","--fetch-retries=0","--store-dir",dependencyStorePath(cache,id),"--reporter=append-only"]);
         const after=await identity(tree,manager);
         if(after.key!==id.key) {
           const changed=after.inputs.filter(file=>id.inputs.find(old=>old.path===file.path)?.sha256!==file.sha256).map(file=>file.path);
@@ -216,7 +255,7 @@ export async function installDependencies(root:string,tree:string,options:{manag
   // roles share the same parser-free snapshot and final membership check.
   const candidates=dependencySourceCandidates(source),capturedProducer=sourceState(source,candidates),capturedTarget=sameSource?undefined:sourceState(tree,candidates);
   return locked(join(cache,"trees",digest(realpathSync(tree))+".lock"),async()=>withPackageManager(tree,{workers:options.managerWorkers},async manager=>{
-    const id=await identity(tree,manager),state=installationIdentityPath(root,tree),catalog=installationCatalogPath(root,tree);
+    const id=await identity(tree,manager),state=identityPath(cache,tree),catalog=catalogPath(cache,tree);
     if(options.expectedIdentityKey!==undefined&&id.key!==options.expectedIdentityKey)throw failure("archive does not contain the exact selected install inputs");
     let previous:string[]=[];
     if(existsSync(state)) {
@@ -225,7 +264,7 @@ export async function installDependencies(root:string,tree:string,options:{manag
     }
     rmSync(catalog,{force:true});
     removeModules(tree,[...new Set([...previous,...id.importers])]);
-    await manager.run(["install","--offline","--frozen-lockfile","--ignore-scripts","--verify-store-integrity","--store-dir",storeAt(root,id),"--reporter=append-only",...(options.packageImportMethod?["--package-import-method="+options.packageImportMethod]:[])]);
+    await manager.run(["install","--offline","--frozen-lockfile","--ignore-scripts","--verify-store-integrity","--store-dir",dependencyStorePath(cache,id),"--reporter=append-only",...(options.packageImportMethod?["--package-import-method="+options.packageImportMethod]:[])]);
     if((await identity(tree,manager)).key!==id.key)throw failure("dependency inputs changed during offline installation");
     const members=dependencyRecipeModules(source);
     const recipes=members.map(path=>{
@@ -238,7 +277,7 @@ export async function installDependencies(root:string,tree:string,options:{manag
     if(!sameSource)assertSourceState(tree,capturedTarget!,members,'target');
     durableRecord(catalog,built);
     durableRecord(state,{version:1,identity:id.key,importers:id.importers});
-    durableRecord(recordAt(root,id),{version:1,identity:id,acquired:true});
+    durableRecord(recordAt(cache,id),{version:1,identity:id,acquired:true});
     return id.key;
   }));
 }

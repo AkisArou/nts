@@ -1,6 +1,6 @@
 import {gitArguments} from "./git-arguments/main.ts";
 import assert from "node:assert/strict";
-import {acquireRevision,dependencyCache} from "../inputs/dependency-inputs.ts";
+import {acquireRevision} from "../inputs/dependency-inputs.ts";
 import { readFileSync, writeFileSync, rmSync, readdirSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,12 +9,11 @@ import { command, registryInputsFixture, REGISTRY_FIXTURE_MARKER,
   REGISTRY_FIXTURE_PACKAGE, SECOND_REGISTRY_PACKAGE, SECOND_REGISTRY_MARKER, treeIdentity } from "./registry-inputs-fixture.ts";
 
 const prepare = (fixture: Awaited<ReturnType<typeof registryInputsFixture>>) => {
-  const home=join(fixture.root,"consumer-home");mkdirSync(home,{recursive:true});
-  return command("sh", [fixture.inputs, "work", fixture.main, fixture.frozen], fixture.root,undefined,{HOME:home,NTS_NODE_INPUTS_CACHE:fixture.nodeInputs,COREPACK_ENABLE_NETWORK:"0"});
+  return command("sh", [fixture.inputs, "work", fixture.main, fixture.frozen], fixture.root,undefined,{NTS_NODE_INPUTS_CACHE:fixture.nodeInputs,COREPACK_ENABLE_NETWORK:"0"},fixture.dependencyEnv);
 };
 
 test("a frozen candidate gets its new registry dev dependency before main has it", async t => {
-  const fixture = await registryInputsFixture(t,async fixture=>{const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));await acquireRevision(fixture.main,fixture.candidate,"HEAD");});
+  const fixture = await registryInputsFixture(t,async fixture=>{await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);});
   const prepared = await prepare(fixture);
   assert.equal(treeIdentity(fixture.main), fixture.mainIdentity, "preparation changed main");
   assert.equal(prepared.status, 0, prepared.stdout + prepared.stderr);
@@ -25,7 +24,7 @@ test("a frozen candidate gets its new registry dev dependency before main has it
 });
 
 test("a manifest/lock mismatch names the registry package and refuses without main fallback", async t => {
-  const fixture = await registryInputsFixture(t,async fixture=>{const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));await acquireRevision(fixture.main,fixture.candidate,"HEAD");});
+  const fixture = await registryInputsFixture(t,async fixture=>{await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);});
   const path = join(fixture.frozen, "test/new-importer/package.json");
   const manifest = JSON.parse(readFileSync(path, "utf8"));
   manifest.devDependencies[REGISTRY_FIXTURE_PACKAGE] = "2.0.0";
@@ -37,7 +36,7 @@ test("a manifest/lock mismatch names the registry package and refuses without ma
 });
 
 test("an integrity mismatch names the registry package and refuses with the registry closed", async t => {
-  const fixture = await registryInputsFixture(t,async fixture=>{const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));await acquireRevision(fixture.main,fixture.candidate,"HEAD");});
+  const fixture = await registryInputsFixture(t,async fixture=>{await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);});
   const path = join(fixture.frozen, "pnpm-lock.yaml");
   const lock = readFileSync(path, "utf8");
   assert.ok(lock.includes(fixture.integrity));
@@ -50,28 +49,28 @@ test("an integrity mismatch names the registry package and refuses with the regi
 
 test("concurrent acquisition publishes one complete identity and leaves main unchanged",async t=>{
   const fixture=await registryInputsFixture(t,async fixture=>{
-    const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));
+    const cache=fixture.dependencyCache;
     const before=fixture.registryRequests.filter(path=>path.endsWith("/-/package.tgz")).length;
-    const keys=await Promise.all([acquireRevision(fixture.main,fixture.candidate,"HEAD"),acquireRevision(fixture.main,fixture.candidate,"HEAD")]);
+    const keys=await Promise.all([acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv),acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv)]);
     assert.equal(keys[0],keys[1]);
     assert.equal(fixture.registryRequests.filter(path=>path.endsWith("/-/package.tgz")).length-before,1,"the second acquisition uses the published content identity");
     const records=readdirSync(join(cache,"identities")).filter(name=>name.endsWith(".json"));assert.equal(records.length,1);
-    const row=JSON.parse(readFileSync(join(cache,"identities",records[0]),"utf8"));assert.equal(row.identity.key,keys[0]);assert.equal(row.acquired,true);
+    const row=JSON.parse(readFileSync(join(cache,"identities",records[0]!),"utf8"));assert.equal(row.identity.key,keys[0]);assert.equal(row.acquired,true);
   });
   const result=await prepare(fixture);assert.equal(result.status,0,result.stdout+result.stderr);assert.equal(treeIdentity(fixture.main),fixture.mainIdentity);
 });
 
 test("a new composed lock uses the acquired content offline rather than requiring its own fetch",async t=>{
   const fixture=await registryInputsFixture(t,async fixture=>{
-    const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));await acquireRevision(fixture.main,fixture.candidate,"HEAD");
+    await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);
     const second=join(fixture.root,"second-candidate"),cloned=await command("git",gitArguments(["clone","--quiet","--no-hardlinks",fixture.main,second]),fixture.root);assert.equal(cloned.status,0,cloned.stderr);
     const importer=join(second,"test/second-importer");mkdirSync(importer,{recursive:true});
     writeFileSync(join(importer,"package.json"),JSON.stringify({name:"second-importer",private:true,type:"module",devDependencies:{[SECOND_REGISTRY_PACKAGE]:"1.0.0"}}));
     const installed=await command("pnpm",["install","--ignore-scripts","--fetch-retries=0"],second);assert.equal(installed.status,0,installed.stdout+installed.stderr);
     const added=await command("git",gitArguments(["add","pnpm-lock.yaml","test/second-importer"]),second);assert.equal(added.status,0,added.stderr);
     const committed=await command("git",gitArguments(["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","core.hooksPath=/dev/null","-c","commit.gpgsign=false","commit","-qm","second independent dependency"]),second);assert.equal(committed.status,0,committed.stderr);
-    await acquireRevision(fixture.main,second,"HEAD");
-    assert.equal(readdirSync(join(cache,"identities")).filter(name=>name.endsWith(".json")).length,2);
+    await acquireRevision(fixture.main,second,"HEAD",fixture.dependencyEnv);
+    assert.equal(readdirSync(join(fixture.dependencyCache,"identities")).filter(name=>name.endsWith(".json")).length,2);
   });
   const importer=join(fixture.frozen,"test/second-importer");mkdirSync(importer,{recursive:true});
   writeFileSync(join(importer,"package.json"),JSON.stringify({name:"second-importer",private:true,type:"module",devDependencies:{[SECOND_REGISTRY_PACKAGE]:"1.0.0"}}));
@@ -83,8 +82,8 @@ test("a new composed lock uses the acquired content offline rather than requirin
 });
 
 test("missing acquired content is an instrument failure even when main has a substitute",async t=>{
-  const fixture=await registryInputsFixture(t,async fixture=>{const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));await acquireRevision(fixture.main,fixture.candidate,"HEAD");});
-  const cache=dependencyCache(fixture.main);
+  const fixture=await registryInputsFixture(t,async fixture=>{await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);});
+  const cache=fixture.dependencyCache;
   for(const name of readdirSync(cache))if(name.startsWith("pnpm-"))rmSync(join(cache,name),{recursive:true,force:true});
   const substitute=join(fixture.main,"node_modules",REGISTRY_FIXTURE_PACKAGE);mkdirSync(substitute,{recursive:true});
   writeFileSync(join(substitute,"package.json"),JSON.stringify({type:"module",exports:"./index.js"}));writeFileSync(join(substitute,"index.js"),"export const marker='main fallback';");
@@ -94,7 +93,6 @@ test("missing acquired content is an instrument failure even when main has a sub
 
 test("scoped workspace links bind to the frozen tree while registry content stays offline",async t=>{
   const fixture=await registryInputsFixture(t,async fixture=>{
-    const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));
     const supplier=join(fixture.candidate,"test/supplier"),importer=join(fixture.candidate,"test/new-importer");mkdirSync(supplier,{recursive:true});
     writeFileSync(join(supplier,"package.json"),JSON.stringify({name:"@nts/fixture-workspace",version:"1.0.0",private:true,type:"module",exports:"./index.js"}));
     writeFileSync(join(supplier,"index.js"),"export const where=import.meta.url;");
@@ -103,7 +101,7 @@ test("scoped workspace links bind to the frozen tree while registry content stay
     const installed=await command("pnpm",["install","--no-frozen-lockfile","--ignore-scripts","--fetch-retries=0"],fixture.candidate);assert.equal(installed.status,0,installed.stdout+installed.stderr);
     const added=await command("git",gitArguments(["add","pnpm-lock.yaml","test"]),fixture.candidate);assert.equal(added.status,0,added.stderr);
     const committed=await command("git",gitArguments(["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","core.hooksPath=/dev/null","-c","commit.gpgsign=false","commit","-qm","workspace supplier"]),fixture.candidate);assert.equal(committed.status,0,committed.stderr);
-    await acquireRevision(fixture.main,fixture.candidate,"HEAD");
+    await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);
   });
   const result=await prepare(fixture);assert.equal(result.status,0,result.stdout+result.stderr);
   const linked=join(fixture.frozen,"test/new-importer/node_modules/@nts/fixture-workspace");assert.equal(realpathSync(linked),join(fixture.frozen,"test/supplier"));
@@ -112,11 +110,11 @@ test("scoped workspace links bind to the frozen tree while registry content stay
 
 test("submission preparation reacquires deleted content despite a retained identity record",async t=>{
   const fixture=await registryInputsFixture(t,async fixture=>{
-    const cache=dependencyCache(fixture.main);t.after(()=>rmSync(cache,{recursive:true,force:true}));
-    await acquireRevision(fixture.main,fixture.candidate,"HEAD");
+    const cache=fixture.dependencyCache;
+    await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);
     for(const name of readdirSync(cache))if(name.startsWith("pnpm-"))rmSync(join(cache,name),{recursive:true,force:true});
     const before=fixture.registryRequests.filter(path=>path.endsWith("/-/package.tgz")).length;
-    await acquireRevision(fixture.main,fixture.candidate,"HEAD");
+    await acquireRevision(fixture.main,fixture.candidate,"HEAD",fixture.dependencyEnv);
     assert.equal(fixture.registryRequests.filter(path=>path.endsWith("/-/package.tgz")).length-before,1);
   });
   const result=await prepare(fixture);assert.equal(result.status,0,result.stdout+result.stderr);

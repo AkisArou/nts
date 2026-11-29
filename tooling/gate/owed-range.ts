@@ -16,7 +16,7 @@ import {linkTree} from "../inputs/linker.ts";
 import {cargoConfigurationFailure,withCargoConfigurationSync} from './cargo.ts';
 import {acceptedRustSelectorIdentity,type RustSelectorTrust} from "./rust-selector.ts";
 import {readRustRecordDecision,type RustRecordDecision,type RustRecordDecisionAtRevision} from './rust-selector-decision.ts';
-import {installationCatalogTrust,installationCatalogPath,installationIdentityPath} from '../inputs/dependency-inputs.ts';
+import {dependencyInstallationEnvironment,installationCatalogTrust,installationCatalogPath,installationIdentityPath} from '../inputs/dependency-inputs.ts';
 import {readDependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
 
 type Arm = { kind: string; asks: string; run: string; if?: string };
@@ -290,7 +290,7 @@ export function withSelectorSources<T>(repo:string,revisions:readonly string[],o
       dependencyReceipts.push(installationIdentityPath(shared,tree),installationCatalogPath(shared,tree));
       // Recorded before the linker can write them, for a collector after SIGKILL.
       infrastructure("selector owner record",()=>writeSourceRecord(own,record()));
-      if(existsSync(join(tree,'pnpm-lock.yaml')))infrastructure('selector inputs',()=>linkTree(tree,'work',shared));
+      if(existsSync(join(tree,'pnpm-lock.yaml')))infrastructure('selector inputs',()=>linkTree(tree,'work',shared,{env:dependencyInstallationEnvironment()}));
       return tree;
     }});
     if(result&&typeof (result as {then?:unknown}).then==='function')throw Error('selector source callback must be synchronous');

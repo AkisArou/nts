@@ -54,6 +54,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdir
 import { join,relative } from "node:path";
 import { gateCommand } from "../gate/affinity.ts";
 import {ENVIRONMENT_EXPERIMENT} from '../gate/canonical-environment.ts';
+import {FIXTURE_DEPENDENCY_CACHE} from '../gate/cache-capabilities.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { gateEnvironmentError } from "../gate/environment.ts";
 import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
@@ -251,6 +252,7 @@ const BUILD_WIDTH = STEPS.find(row => row.name === "build")!.slots;
  */
 export function launcherEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const own = { ...env };
+  if (own[ENVIRONMENT_CONTEXT]) delete own[FIXTURE_DEPENDENCY_CACHE];
   delete own[ENVIRONMENT_CONTEXT];
   delete own[ENVIRONMENT_EXPERIMENT];
   return own;

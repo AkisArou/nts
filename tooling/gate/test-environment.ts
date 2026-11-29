@@ -14,6 +14,7 @@ import {fixtureCgroup} from './test-cgroup-members.ts';
 import {durableRecord} from './durable-record.ts';
 import {assertRunTemporary,removable} from './run-temporary.ts';
 import {toolchainDirectories} from './toolchain.ts';
+import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,contentCacheEnvironment} from './cache-environment.ts';
 
 const HANDOFF = ['NTS_BIN','NTS_SUITE_BIN','NTS_TOOLING_SLICE','NTS_ORACLE_TYPESCRIPT','NTS_ORACLE_DEPENDENCIES'] as const;
@@ -125,6 +126,6 @@ export function assignTestValues(env:NodeJS.ProcessEnv,owned:NodeJS.ProcessEnv):
  * expression works in both CommonJS and ESM without loading another runtime. */
 export function testEnvironmentHandoff(names:readonly string[]=[]):string {
   const allowed=[...new Set([...HOST_CAPABILITIES,...Object.keys(FIXED_AMBIENT),...WRITABLE,...HANDOFF,
-    ...HOST_OBSERVATION_ENVIRONMENT,...CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,ENVIRONMENT_CONTEXT,'NTS_GATE_RUN_DIR',...names])];
+    ...HOST_OBSERVATION_ENVIRONMENT,...CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,FIXTURE_DEPENDENCY_CACHE,ENVIRONMENT_CONTEXT,'NTS_GATE_RUN_DIR',...names])];
   return `Object.fromEntries(${JSON.stringify(allowed)}.filter(name=>process.env[name]!==undefined).map(name=>[name,process.env[name]]))`;
 }

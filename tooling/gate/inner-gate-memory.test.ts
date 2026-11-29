@@ -48,7 +48,7 @@ function fixture(t: TestContext) {
   // The gate's own files, with the runner copied so that it takes the fixture for its tree.
   mkdirSync(gate, { recursive: true });
   copyModuleClosure(["tooling/gate/run.mjs"],root);
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   symlinkSync(join(GATE, "times.tsv"), join(gate, "times.tsv"));
   // The stand-in shell executes this declared runtime asset.
   symlinkSync(join(GATE, "token.sh"), join(gate, "token.sh"));
@@ -70,7 +70,7 @@ fi
   const planned = (name: string, availableKiB: number) => {
     const run = join(own, "home/.cache", name), memory = gateFixtureMemory(join(own, name),root, { availableKiB, totalKiB: 32_000_000 });
     return { run, memory, env: gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") },
-      { run, oracleRoot:root, owned: { NTS_GATE_STEPS: "examples", NTS_BIN: compiler, CARGO_TARGET_DIR: join(own, "target"), ...memory } }).env };
+      { run, oracleRoot:root, owned: { NTS_GATE_STEPS: "examples", NTS_BIN: compiler, CARGO_TARGET_DIR: join(own, "target"), ...memory, ...cache.owned } }).env };
   };
   return { root, gate, started, planned };
 }

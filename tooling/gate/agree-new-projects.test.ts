@@ -15,7 +15,7 @@ import { ownMemory } from "./test-memory.ts";
 import { gateEnvironment } from "./canonical-environment.ts";
 import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
 
-function fixture(t:{after(fn:()=>void):void}) {
+function fixture(t:{after(fn:()=>void):void},coldInstall=true) {
   const directory=testScratch(t, "agree-new-project-case");
   const root=join(directory,"repo"),home=join(directory,"home");mkdirSync(root);mkdirSync(home);
   let env:NodeJS.ProcessEnv=Object.fromEntries(Object.entries(fixtureEnvironment(t)).filter(([key])=>!key.startsWith("GIT_") && !key.startsWith("NTS_")));
@@ -31,7 +31,7 @@ function fixture(t:{after(fn:()=>void):void}) {
   const header={version:1,generator_version:1,generator_digest:"a".repeat(32),seed:null} as const;
   const row=(name:string)=>({kind:"measured" as const,source:`tests/programs/${name}/src/main.ts`,signature:"b".repeat(64),keys:{c:"c".repeat(32)},cases_sha256:"d".repeat(64),driver_sha256:"e".repeat(64),count:2,complete:true as const});
   const table=(names:string[])=>JSON.stringify({...header,rows:names.map(row)});
-  const metadata=oracleWorkspaceFixture(t,root);
+  const {metadata,cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall});
   mkdirSync(join(root,"benchmarks/cases"),{recursive:true});
   put("benchmarks/cases/.keep", "");
   put("tooling/inputs/link.sh", "#!/bin/sh\nexit 0\n");
@@ -78,13 +78,13 @@ console.log(JSON.stringify(value));
   });
   const [before,after]=binaries;
   writeFileSync(join(dirname(before),"provenance.json"),JSON.stringify({sha:base,clean:true,applied:null,binary_sha256:createHash("sha256").update(readFileSync(before)).digest("hex")}));
-  env=gateEnvironment(fixtureEnvironment(t),{run:join(home,'.cache/agree-fixture'),owned:{NTS_AGREE_JOBS:'1',...memory}}).env;
+  env=gateEnvironment(fixtureEnvironment(t),{run:join(home,'.cache/agree-fixture'),owned:{NTS_AGREE_JOBS:'1',...memory,...cache.owned}}).env;
   const run=(extra:NodeJS.ProcessEnv={},comparisonBase=base)=>{const child={...env};assignTestValues(child,extra);return spawnTest(process.execPath,[join(root,"tooling/differential/agree.mjs"),before,after,"--only=new-fixture,existing",`--base=${comparisonBase}`],{cwd:root,env:child,encoding:"utf8"});};
   return {root,directory,base,before,after,run,put,git,env};
 }
 
 test("newness comes from added Git projects independently of oracle rows or backend keys",t=>{
-  const f=fixture(t);
+  const f=fixture(t,false);
   assert.deepEqual([...candidateAddedProjects(f.root,f.before,f.base)],["new-fixture"]);
   rmSync(join(f.root,"results/oracle-counts"),{recursive:true});
   f.put("tests/programs/untracked/tsconfig.json","{}");

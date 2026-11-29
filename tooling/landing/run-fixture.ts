@@ -39,14 +39,14 @@ const WAIT_FOR = `import {existsSync,readFileSync,watch} from "node:fs";import {
 
 export const GATE = dirname(fileURLToPath(new URL("../gate/all.sh", import.meta.url)));
 
-export function fixture(t: TestContext) {
+export function fixture(t: TestContext, {coldInstall = true}: {coldInstall?: boolean} = {}) {
   // A red run keeps read-only captured inputs in its temporary directory: removeRun restores them first.
   const own = newTestScratch("landing-run"); t.after(() => removeRun(own));
   const tree = join(own, "tree"), gate = join(tree, "tooling/gate"), controls = join(own, "controls"), home = join(own, "home");
   const target = join(home, ".cache/target"), run = join(home, ".cache/runs/one");
   for (const dir of [gate, controls, target]) mkdirSync(dir, { recursive: true });
   copyModuleClosure(["tooling/gate/run.mjs"],tree);
-  oracleWorkspaceFixture(t,tree);
+  const {cache}=oracleWorkspaceFixture(t,tree,{mode:'private',coldInstall});
   writeFileSync(join(tree,".tool-versions"),`nodejs ${process.versions.node}\n`);
   symlinkSync(fileURLToPath(new URL("../gate/times.tsv", import.meta.url)), join(gate, "times.tsv"));
   const names = execFileSync("sh", [join(GATE, "all.sh"), "--list"], {env:fixtureEnvironment(t), encoding: "utf8" }).trim();
@@ -113,9 +113,9 @@ fi
   const control = (step: string, what: string) => writeFileSync(join(controls, step), what);
   const options = (steps: string[], extra: Partial<RunOptions> = {}): RunOptions => ({
     tree, target, run, commit, steps, build: [build,...(steps.includes('build')?[]:['--no-compiler'])], env: { ...fixtureEnvironment(t), HOME: home },
-    owned: { NTS_GATE_SLOTS: "4", ...memory, NTS_TOOLING_SLICE: slice }, ...extra,
+    ...extra, owned: { ...(extra.owned ?? { NTS_GATE_SLOTS: "4", ...memory, NTS_TOOLING_SLICE: slice }), ...cache.owned },
   });
-  return { own, tree, target, run, controls, control, options, memory, slice, calls: () => { try { return readFileSync(join(controls, "calls"), "utf8").trim().split("\n"); } catch { return []; } } };
+  return { own, tree, target, run, controls, control, options, memory, slice, cache, calls: () => { try { return readFileSync(join(controls, "calls"), "utf8").trim().split("\n"); } catch { return []; } } };
 }
 
 // A job that holds the ledger's room until a request waits behind it.

@@ -39,7 +39,7 @@ function start(t:TestContext,root:string,env:NodeJS.ProcessEnv,entry:string,args
 test('real tooling compilers leave no per-PID check records in the enclosing runner',async t=>{
   const own=testScratch(t,'tooling-check-publication'),root=join(own,'repo'),run=join(own,'run'),target=join(own,'target'),gate=join(root,'tooling/gate');
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-runner.ts','tooling/gate/test-environment.ts'],root);
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const compiler=process.env.NTS_BIN??join(import.meta.dirname,'../../target/nts-dev/nts');
   assert.ok(existsSync(compiler),'build the prepared nts-dev compiler before this wiring control');
   const project=join(root,'project');mkdirSync(project);writeFileSync(join(project,'tsconfig.json'),JSON.stringify({compilerOptions:{strict:true},files:['main.ts']}));
@@ -60,7 +60,7 @@ durableRecord(${JSON.stringify(receipt)},[process.env,fixture].map(env=>Object.f
   const memory=gateFixtureMemory(join(own,'memory'),root,{resident:{kind:'fixed',defaultBytes:128*2**20},scopePeak:{kind:'fixed',bytes:128*2**20,resettable:true}});
   const observations=JSON.parse(readFileSync(memory.NTS_HOST_OBSERVATIONS,'utf8'));observations.width={logical:1,available:1};durableRecord(memory.NTS_HOST_OBSERVATIONS,observations);
   mkdirSync(join(target,'release'),{recursive:true});writeFileSync(join(target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
-  const planned=gateEnvironment(fixtureEnvironment(t),{run,oracleRoot:root,owned:{...memory,CARGO_TARGET_DIR:target,NTS_BIN:compiler}});
+  const planned=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run,oracleRoot:root,owned:{...memory,...cache.owned,CARGO_TARGET_DIR:target,NTS_BIN:compiler}});
   const child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
   assert.equal(await child.closed,0,child.output());
   const inventory=readdirSync(join(run,'costs')).map(name=>({name,info:statSync(join(run,'costs',name))}));
@@ -77,13 +77,15 @@ durableRecord(${JSON.stringify(receipt)},[process.env,fixture].map(env=>Object.f
 for(const scenario of ['ordinary','full','oversized'] as const)test(`real tooling files ${scenario==='full'?'wait on full supplied memory then enter':scenario==='oversized'?'refuse a head lease beyond the pool budget by name':'enter beside two ordinary agent jobs'}`,async t=>{
   const full=scenario==='full',oversized=scenario==='oversized';
   const own=testScratch(t,'tooling-file-wiring'),root=join(own,'repo'),run=join(own,'run'),target=join(own,'target'),gate=join(root,'tooling/gate');
-  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-runner.ts','tooling/gate/test-wait.ts'],root);
-  oracleWorkspaceFixture(t,root);
+  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-runner.ts','tooling/gate/test-cgroup-members.ts','tooling/gate/test-environment.ts','tooling/gate/test-wait.ts'],root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const listed=spawnSync('sh',[new URL('./all.sh',source).pathname,'--list'],{env:fixtureEnvironment(t),encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
+  let independentCache:ReturnType<typeof import('../inputs/dependency-inputs.ts').fixtureDependencyCache>|undefined;
   const independent=full||oversized?undefined:{root:join(own,'nested-repo'),run:join(own,'nested-run'),target:join(own,'nested-target'),marker:join(own,'nested-marker.json'),memory:gateFixtureMemory(join(own,'nested-memory'),join(own,'nested-repo'))};
   if(independent){
-    copyModuleClosure(['tooling/gate/run.mjs'],independent.root);oracleWorkspaceFixture(t,independent.root);
+    copyModuleClosure(['tooling/gate/run.mjs'],independent.root);
+    independentCache=oracleWorkspaceFixture(t,independent.root,{mode:'private',coldInstall:true}).cache;
     mkdirSync(join(independent.target,'release'),{recursive:true});writeFileSync(join(independent.target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
     const observe=`const fs=require('node:fs');if(process.env.NTS_MEMORY_LEDGER!==${JSON.stringify(independent.memory.NTS_MEMORY_LEDGER)})throw Error('nested runner escaped its supplied ledger');fs.writeFileSync(${JSON.stringify(independent.marker)},JSON.stringify({ledger:process.env.NTS_MEMORY_LEDGER,reservation:process.env.NTS_MEMORY_RESERVATION}));`;
     writeFileSync(join(independent.root,'tooling/gate/nested-marker.mjs'),generatedJavaScript(observe.replace("const fs=require('node:fs');","import fs from 'node:fs';")));
@@ -93,12 +95,13 @@ for(const scenario of ['ordinary','full','oversized'] as const)test(`real toolin
   // Explicit live kernel wiring; admission still uses the complete supplied
   // fixture below. The production owner alone reads the child scope's group.
   const observeCgroup='import{hostObservations}from '+JSON.stringify(join(gate,'host-observations.ts'))+';process.stdout.write(hostObservations({}).ownCgroup());';
-  const nestedControl=independent?`const own=${JSON.stringify(independent)};
+  const nestedControl=independent?`const own=${JSON.stringify({...independent,cache:independentCache?.owned})};
 const before=readLedger(process.env.NTS_MEMORY_LEDGER).admitted.map(row=>row.id).sort();
-const env=gateEnvironment(process.env,{run:own.run,oracleRoot:own.root,owned:{...own.memory,CARGO_TARGET_DIR:own.target}}).env;
+const env=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run:own.run,oracleRoot:own.root,owned:{...own.memory,...own.cache,CARGO_TARGET_DIR:own.target}}).env;
 if(env.NTS_MEMORY_LEDGER===process.env.NTS_MEMORY_LEDGER||env.NTS_MEMORY_RESERVATION)throw Error('nested runner inherited the outer file reservation');
 const unit='nts-test-file-nested-'+randomUUID();t.after(()=>spawnSync('systemctl',['--user','stop',unit],{stdio:'ignore'}));
-const child=spawnSync('systemd-run',['--user','--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=120','-p','LimitCORE=0','--working-directory='+own.root,...Object.entries(env).filter(([,value])=>value!==undefined).map(([key,value])=>'--setenv='+key+'='+value),process.execPath,own.root+'/tooling/gate/run.mjs','format'],{encoding:'utf8'});
+const command=fixedMembersUnitCommand([process.execPath,own.root+'/tooling/gate/run.mjs','format']);
+const child=spawnSync('systemd-run',['--user','--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=120','-p','LimitCORE=0','--working-directory='+own.root,...Object.entries(env).filter(([,value])=>value!==undefined).map(([key,value])=>'--setenv='+key+'='+value),...command],{encoding:'utf8'});
 if(child.status!==0)throw Error(child.stdout+child.stderr);
 const observed=JSON.parse(readFileSync(own.marker,'utf8'));
 if(observed.ledger!==own.memory.NTS_MEMORY_LEDGER||!observed.reservation)throw Error('nested runner did not reserve in its private ledger');
@@ -109,6 +112,8 @@ import{toolingSliceArgs}from ${JSON.stringify(join(gate,'tooling-slice.ts'))};
 import{readLimits}from ${JSON.stringify(join(gate,'scopes/memory-limits.ts'))};import{inResidentWorker}from ${JSON.stringify(join(root,'tooling/census/worker-memory.ts'))};
 import{hostObservations}from ${JSON.stringify(join(gate,'host-observations.ts'))};import{waitFor}from ${JSON.stringify(join(gate,'test-wait.ts'))};
 import{gateEnvironment}from ${JSON.stringify(join(gate,'canonical-environment.ts'))};import{readLedger}from ${JSON.stringify(join(gate,'memory-ledger.ts'))};
+import{fixedMembersUnitCommand}from ${JSON.stringify(join(gate,'test-cgroup-members.ts'))};
+import{fixtureEnvironment}from ${JSON.stringify(join(gate,'test-environment.ts'))};
 test('file ${index}',async t=>{if(inResidentWorker()||process.env.NTS_CENSUS_POOL_WORKER)throw Error('a tooling entry inherited census worker policy');
 if(${index}===0&&!existsSync(${JSON.stringify(join(own,'entered-1'))}))throw Error('the measured costly file was not dispatched first');
 const nested=spawnSync('systemd-run',['--user','--scope','--collect','--quiet','--unit=nts-test-file-descendant-'+randomUUID(),...toolingSliceArgs(process.env,'agent'),process.execPath,'--input-type=module','-e',${JSON.stringify(observeCgroup)}],{encoding:'utf8'});
@@ -154,7 +159,7 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
   assert.equal(writeCostHistory(historyFile(memory),{steps:[{name:'tooling',memory:{unit:'step',peak:16*GiB}}],jobs:[]}),undefined);
   assert.equal(writeCaseHistory(caseHistoryFile('tooling',memory,root),paths.map((path,index)=>({key:caseMemoryKey({step:'tooling',backend:'node',path}),peak:oversized&&index===1?64*GiB:2.5*GiB}))),undefined);
   mkdirSync(join(target,'release'),{recursive:true});writeFileSync(join(target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
-  const planned=gateEnvironment(fixtureEnvironment(t),{run,oracleRoot:root,owned:{...memory,CARGO_TARGET_DIR:target}});
+  const planned=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run,oracleRoot:root,owned:{...memory,...cache.owned,CARGO_TARGET_DIR:target}});
   const child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
   await waitFor('the elastic tooling payload to start',()=>existsSync(ready),{stopped:child.stopped});
   const updateMemory=(availableKiB:number)=>{
@@ -267,7 +272,8 @@ if(rows.length!==2||rows.some(row=>row.result?.status!==0)||rows[0].path!==${JSO
 
 for(const outcome of ['pass','fail','observation'] as const)test(`the pooled selector self-test runs once and retains its ${outcome} outcome`,async t=>{
   const own=testScratch(t,'tooling-selector-entry'),root=join(own,'repo'),gate=join(root,'tooling/gate'),run=join(own,'run'),target=join(own,'target');
-  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-file-admission.ts','tooling/gate/test-wait.ts'],root);oracleWorkspaceFixture(t,root);
+  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-file-admission.ts','tooling/gate/test-wait.ts'],root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const selector=join(gate,'owed.mjs'),before=readFileSync(selector,'utf8'),begin=before.indexOf('export function acceptedSourceSelfTest() {'),end=before.indexOf('\nfunction main()',begin);
   assert.ok(begin>=0&&end>begin);
   const marker=join(own,'selector.json'),ordinary=join(own,'ordinary-started'),entry=join(root,'tooling/ordinary.test.mjs'),ready=join(gate,'selector-ready.mjs');
@@ -294,8 +300,10 @@ runAsCommand(import.meta.url,async()=>{const result=await runToolingFiles({files
   mkdirSync(join(target,'release'),{recursive:true});writeFileSync(join(target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
   const memory=gateFixtureMemory(join(own,'memory'),root,{availableKiB:20*2**20,totalKiB:31*2**20,resident:{kind:'fixed',defaultBytes:128*2**20},scopePeak:{kind:'fixed',bytes:128*2**20,resettable:true}});
   const observations=JSON.parse(readFileSync(memory.NTS_HOST_OBSERVATIONS,'utf8'));observations.width={logical:3,available:3};durableRecord(memory.NTS_HOST_OBSERVATIONS,observations);
-  const planned=gateEnvironment(fixtureEnvironment(t),{run,oracleRoot:root,owned:{...memory,CARGO_TARGET_DIR:target,NTS_CENSUS_MEMORY_CAP_KB:String(512*1024)}}),child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
-  const code=await child.closed,summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8')) as {steps:{verdict:string;reason?:string}[]};
+  const planned=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run,oracleRoot:root,owned:{...memory,...cache.owned,CARGO_TARGET_DIR:target,NTS_CENSUS_MEMORY_CAP_KB:String(512*1024)}}),child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
+  const code=await child.closed,summaryPath=join(run,'summary.json');
+  assert.ok(existsSync(summaryPath),child.output());
+  const summary=JSON.parse(readFileSync(summaryPath,'utf8')) as {steps:{verdict:string;reason?:string}[]};
   assert.equal(summary.steps[0]?.verdict,outcome==='pass'?'PASS':outcome==='fail'?'FAIL':'INSTRUMENT',child.output());
   assert.equal(code===0,outcome==='pass',child.output());
   assert.equal(JSON.parse(readFileSync(marker,'utf8')).count,1,'the selector source owner ran exactly once');

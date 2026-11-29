@@ -106,7 +106,8 @@ function runFixture(t: { after: (fn: () => void | Promise<void>) => void }, fail
   mkdirSync(join(target, "gate-costs"), { recursive: true });
   const source = fileURLToPath(new URL("../", import.meta.url));
   copyModuleClosure(["tooling/gate/run.mjs"],root);
-  if (control.oracleCancellation) {oracleWorkspaceFixture(t,root);cancellationScope(gate, source, own, control.oracleCancellation === "seal");}
+  const workspace=control.oracleCancellation?oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true}):undefined;
+  if (control.oracleCancellation) cancellationScope(gate, source, own, control.oracleCancellation === "seal");
   writeFileSync(join(gate, "times.tsv"), "format\t3000\t3000\t1\nold-paths\t2000\t2000\t1\nrecords\t1000\t1000\t1\n");
   const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
@@ -196,7 +197,7 @@ const r=spawnSync('/usr/bin/systemd-run',args,{stdio:'inherit'});process.exit(r.
   const enclosing=outer?gateEnvironment(outer.env,{run:join(outer.temporary.path,'enclosing'),owned:gateFixtureMemory(join(own,'enclosing-memory'),root)}):undefined;
   if(outer)writeFileSync(join(outer.temporary.path,'sentinel'),'outermost fixture lifetime');
   if(enclosing){launcher=enclosing.env;writeFileSync(join(enclosing.temporary.path,'sentinel'),'outer lifetime');}
-  planned = gateEnvironment(launcher, { run, ...(control.oracleCancellation ? { oracleAdmissionContext: "gate" as const,oracleRoot:root } : {}), owned: {
+  planned = gateEnvironment(launcher, { run, ...(control.oracleCancellation ? { oracleAdmissionContext: "gate" as const,oracleRoot:root } : {}), owned: { ...workspace?.cache.owned,
     NTS_GATE_STEPS: "format old-paths records", NTS_GATE_SLOTS: "2",
     ...gateFixtureMemory(join(own, "memory"),root), CARGO_TARGET_DIR: target, ...(failFast ? { NTS_GATE_FAIL_FAST: "1" } : {}),
     ...(control.launcherFailure ? { PATH: launcher.PATH } : {}),

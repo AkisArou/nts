@@ -41,7 +41,7 @@ function startupRunner(t:{after(fn:()=>void):void},availableKiB:number,oracle?:"
   const source=new URL('./',import.meta.url).pathname;
   const looked=join(run,'schedule-looked');
   copyModuleClosure(['tooling/gate/run.mjs'],root);
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   if(oracle==='priority'){
     const target=join(root,'tooling/gate/run.mjs');
       const text=readFileSync(target,'utf8'),callback='outrankedLook = null; schedule();';
@@ -91,7 +91,7 @@ child.release();
   const compiler=join(run,'compiler');writeFileSync(compiler,'startup fixture compiler');
   const {slice,group}=fixtureToolingSlice(t);
   const directory=join(run,'gate-run'),planned=gateEnvironment(base,{run:directory,owned:{
-    NTS_BIN:compiler,NTS_GATE_STEPS:oracle?'program-oracles':'rustfmt',...memory,NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(run,'target'),
+    ...cache.owned,NTS_BIN:compiler,NTS_GATE_STEPS:oracle?'program-oracles':'rustfmt',...memory,NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(run,'target'),
     ...(oracle==='priority'?{NTS_MEMORY_PRIORITY:'full-check'}:{}),
   }});
   const unit='nts-startup-wait-'+run.split('/').pop()!+'.service';

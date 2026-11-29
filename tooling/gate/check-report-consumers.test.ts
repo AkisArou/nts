@@ -10,11 +10,14 @@ import {packageVerdict} from '../npm-survey/verdict.ts';
 import type {InstrumentResult} from './step-result.ts';
 import {commandSample,scriptedCommand} from './command-observations-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
+import {environmentFixture,source} from './canonical-environment-fixture.ts';
+import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 
 const binary='/virtual/compiler',cwd='/virtual',frame='/virtual/instrument.json';
 const decoy='  nts  decoy text answer\n  not emitted: NTS4999 decoy text refusal\n';
 const command=(mutation='',commands:string[]=[]):CheckRunner=>async (file,args,options)=>{
   assert.equal(file,binary);
+  assert.equal(options.env?.[FIXTURE_DEPENDENCY_CACHE],source);
   if(args.includes('--help'))return scriptedCommand(file,{},[],{stdout:'  check        compile, run, and compare against node (--json)\n'});
   assert.ok(args.includes('--json'));
   const name=basename(dirname(args[1]!)),backend=options.env?.NTS_BACKEND;
@@ -85,7 +88,10 @@ function report(mutation:string,name:string,backend?:string):{status:number;stdo
   return {status,stdout:mutation==='legacy-text'?'checked 2 cases across 1 function(s)\nagreed on every case':JSON.stringify(report)};
 }
 
-const runOptions={cwd,compilerIdentity:()=>undefined,env:{NTS_ORACLE_TYPESCRIPT:'/virtual/typescript'}};
+function checkOptions(){
+  const {run,base,plan,dependencyCache:cache}=environmentFixture();
+  return {cwd,compilerIdentity:()=>undefined,env:plan(base,{run,owned:cache.owned}).env};
+}
 const benchmark='benchmarks/cases/control';
 const header=`# nts-benchmark-runs {"version":1,"backend":"jvm","commit":"${'a'.repeat(40)}","compiler":"${'b'.repeat(16)}","under":"benchmarks/cases"}\n`;
 const row=(outcome:object)=>`${benchmark}\t${JSON.stringify(outcome)}\n`;
@@ -104,6 +110,7 @@ function batch(t:TestContext){
       files.set(frame,files.get(String(from))!);files.delete(String(from));
     },
   }});
+  const runOptions=checkOptions();
   const compiledWeb=[{name:'jvm',backend:'jvm'},{name:'c',backend:'c'},{name:'llvm',backend:'llvm'}];
   let record:string|undefined;
   return {
@@ -145,9 +152,12 @@ function batch(t:TestContext){
   };
 }
 
-const checked=(mutation:string,backend?:string)=>runCheck(binary,'/virtual/control/tsconfig.json',{
-  ...runOptions,run:command(mutation),env:{...runOptions.env,NTS_BACKEND:backend},
-});
+function checked(mutation:string,backend?:string){
+  const options=checkOptions();
+  return runCheck(binary,'/virtual/control/tsconfig.json',{
+    ...options,run:command(mutation),env:{...options.env,NTS_BACKEND:backend},
+  });
+}
 
 test('a named program disagreement stays loud and cannot accept another fixture or failure kind',async t=>{
   const {run}=batch(t);
@@ -247,6 +257,7 @@ test('the npm survey reads diagnostic fields and refuses a broken report',async 
 
 test('the sweep requires structured completed comparisons',async t=>{
   rejectLiveTestEffects(t);
+  const runOptions=checkOptions();
   const consume=(mutation:string)=>runConsumer(binary,'/virtual/control/tsconfig.json','program',{...runOptions,run:command(mutation)});
   assert.equal((await consume('')).exitCode,0);
   assert.notEqual((await consume('unavailable')).exitCode,0);

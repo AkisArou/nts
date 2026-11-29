@@ -20,6 +20,7 @@ import type {JobRequest} from './memory-ledger.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
 import type {Context,EnvironmentReport,GateEnvironment} from './environment-types.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT} from './cache-environment.ts';
+import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {toolchainDirectories} from './toolchain.ts';
 import {chooseJdk} from './jdk.ts';
@@ -150,7 +151,11 @@ export function gateEnvironment(
     prior = JSON.parse(inherited) as Context;
     if (prior.report?.version !== 1 || !prior.owned || typeof prior.report.canonical !== "boolean") throw new Error("invalid gate environment handoff");
   }
+  if (launcher[FIXTURE_DEPENDENCY_CACHE] !== prior?.owned[FIXTURE_DEPENDENCY_CACHE])
+    throw new Error(`${FIXTURE_DEPENDENCY_CACHE} must come from owned fixture values`);
   const owned: Record<string,string> = { ...prior?.owned, ...strings(options.owned ?? {}), NTS_GATE_RUN_DIR: resolve(options.run) };
+  if (owned[FIXTURE_DEPENDENCY_CACHE] !== undefined && owned[FIXTURE_ENVIRONMENT] !== '1')
+    throw new Error(`${FIXTURE_DEPENDENCY_CACHE} requires an owned fixture environment`);
   for (const name of CONSUMED) {
     if (launcher[name] === undefined && options.owned?.[name] === undefined) delete owned[name];
   }

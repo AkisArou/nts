@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
 import {chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,unlinkSync,writeFileSync,symlinkSync,readdirSync} from "node:fs";
 import {createHash} from "node:crypto";
-import {join,dirname,resolve} from "node:path";
+import {join,dirname} from "node:path";
 import {gateEnvironment,sealOracleRun} from '../gate/canonical-environment.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
@@ -40,7 +40,7 @@ export function gateEnvironment(...args){
 
 test('a downlevel candidate closes a red image with its owned view instead of the ambient empty view',async t=>{
  for(const held of [true,false])await t.test(held?'owned holder keeps the image':'owned empty view permits disposal',async t=>{
- const f=fixture(t),options=f.options([]),processes=treeProcessFixture(t),image=join(f.run,'tmp/compat-image/tree');
+ const f=fixture(t,{coldInstall:false}),options=f.options([]),processes=treeProcessFixture(t),image=join(f.run,'tmp/compat-image/tree');
  if(held)symlinkSync(image,join(processes.task,'fd/3'));
  const memory=ownMemory(join(f.own,'supplied-view'),{processUsers:{kind:'proc',root:processes.proc}}),ambient=ownMemory(join(f.own,'ambient-view'));
  downlevelFactory(join(f.tree,'tooling/gate/canonical-environment.ts'));
@@ -82,7 +82,7 @@ durableRecord(${JSON.stringify(receipt)},{owned,result});process.exitCode=1;
 });
 
 test('the candidate launcher validates its owned view before a downlevel factory can allocate',async t=>{
- const f=fixture(t),options=f.options([]),entered=join(f.controls,'factory-entered'),file=join(f.tree,'tooling/gate/canonical-environment.ts');
+ const f=fixture(t,{coldInstall:false}),options=f.options([]),entered=join(f.controls,'factory-entered'),file=join(f.tree,'tooling/gate/canonical-environment.ts');
  downlevelFactory(file,entered);
  // Keep the generated factory synchronous, with an observable entry before the
  // real factory's own validation. Only the launcher's precondition can prevent it.
@@ -96,7 +96,7 @@ test('the candidate launcher validates its owned view before a downlevel factory
 });
 
 test('a candidate that rewrites its owned observation descriptor refuses before the payload',async t=>{
- const f=fixture(t),options=f.options([]),file=join(f.tree,'tooling/gate/canonical-environment.ts'),other=ownMemory(join(f.own,'rewritten-view'));
+ const f=fixture(t,{coldInstall:false}),options=f.options([]),file=join(f.tree,'tooling/gate/canonical-environment.ts'),other=ownMemory(join(f.own,'rewritten-view'));
  const source=readFileSync(file,'utf8'),anchor='return { env, report, temporary, observations };';assert.equal(source.split(anchor).length,2);unlinkSync(file);
  writeFileSync(file,source.replace(anchor,`env.NTS_HOST_OBSERVATIONS=${JSON.stringify(other.NTS_HOST_OBSERVATIONS)};${anchor}`));
  const result=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:options.owned!,command:['/must-not-start'],discardTemporary:true},launcherEnvironment(options.env));
@@ -141,7 +141,7 @@ test("a landing launches the candidate's pinned Node and forwards it to the buil
 
 test("missing and wrong-version candidate Node installations hold without a launcher fallback",async t=>{
   for(const present of [false,true])await t.test(present?"wrong version":"not installed",async()=>{
-    const f=fixture(t),pin="99.1.0",installations=join(f.own,"installed");
+    const f=fixture(t,{coldInstall:false}),pin="99.1.0",installations=join(f.own,"installed");
     writeFileSync(join(f.tree,".tool-versions"),`nodejs ${pin}\n`);
     if(present)nodeInstallation(installations,pin,join(f.own,"node-launches.jsonl"),"98.0.0");
     const rustRecords=[{revision:'a'.repeat(40),decision:{record:'absent-live' as const,reason:'unverified-record: no accepted blob',blob:null}}];
@@ -173,7 +173,7 @@ test("the candidate creates its build and gate environment with its own changed 
   // The full check's controller-root grant is foreign. The measured runner
   // already captures with its own producer after pinned.sh changes trees.
   const full=join(f.own,'home/.cache/full'),env=fullEnvironment({candidate:false,commit:options.commit,label:'MAIN',run:full,tree:f.tree,target:f.target},['rustfmt'],hostEnvironment(options.env!));
-  const fullOwned=gateEnvironment(env,{run:full,owned:f.memory}).env;
+  const fullOwned=gateEnvironment(env,{run:full,owned:{...f.memory,...f.cache.owned}}).env;
   const measured=spawnSync(process.execPath,[join(f.tree,'tooling/gate/run.mjs')],{cwd:f.tree,env:fullOwned,encoding:'utf8'});
   assert.equal(measured.status,0,measured.stdout+measured.stderr);
   const observed=JSON.parse(readFileSync(join(full,'summary.json'),'utf8'));
@@ -182,14 +182,14 @@ test("the candidate creates its build and gate environment with its own changed 
 });
 
 test("a candidate missing the gateEnvironment contract is refused by name without executing its build",async t=>{
-  const f=fixture(t),file=join(f.tree,'tooling/gate/canonical-environment.ts');unlinkSync(file);writeFileSync(file,'export const legacy=true;\n');
+  const f=fixture(t,{coldInstall:false}),file=join(f.tree,'tooling/gate/canonical-environment.ts');unlinkSync(file);writeFileSync(file,'export const legacy=true;\n');
   const ran=await runLanding(f.options(['build'],{build:['sh','-c',`echo forbidden > ${JSON.stringify(join(f.controls,'built'))}`]}));
   assert.equal(ran.state,'red');assert.equal(existsSync(join(f.controls,'built')),false);
   assert.match(readFileSync(ran.steps[0]!.log!,'utf8'),/candidate environment contract: .*canonical-environment.ts must export gateEnvironment/);
 });
 
 test('an exception creating the candidate environment holds the landing instead of failing its build',async t=>{
-  const f=fixture(t),file=join(f.tree,'tooling/gate/canonical-environment.ts');unlinkSync(file);
+  const f=fixture(t,{coldInstall:false}),file=join(f.tree,'tooling/gate/canonical-environment.ts');unlinkSync(file);
   writeFileSync(file,"export function gateEnvironment(){throw Error('candidate environment setup control');}\n");
   const ran=await runLanding(f.options(['build'],{build:['sh','-c',`echo forbidden > ${JSON.stringify(join(f.controls,'built'))}`],attempts:1}));
   assert.equal(ran.state,'held');assert.equal(ran.steps[0]!.verdict,'INSTRUMENT');
@@ -199,7 +199,7 @@ test('an exception creating the candidate environment holds the landing instead 
 
 test("the candidate environment launcher preserves killed and unstarted build observations",async t=>{
   for(const command of [['sh','-c','kill -TERM $$'],['/no-such-nts-build-command']]){
-    const f=fixture(t),options=f.options([]),result=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:options.owned!,command},launcherEnvironment(options.env));
+    const f=fixture(t,{coldInstall:false}),options=f.options([]),result=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:options.owned!,command},launcherEnvironment(options.env));
     if(command[0]==='sh')assert.equal(result.signal,'SIGTERM');
     else assert.match(result.error!.message,/ENOENT/);
   }
@@ -207,16 +207,16 @@ test("the candidate environment launcher preserves killed and unstarted build ob
 
 test("a candidate gate rebinds an equal-input foreign oracle image but holds its own changed seal",async t=>{
   for(const foreign of [true,false])await t.test(foreign?"foreign root reuses the image under its own seal":"same-root corruption holds",async()=>{
-    const f=fixture(t),options=f.options(["rustfmt"]);f.control("rustfmt","oracle-context");
+    const f=fixture(t),parentWorkspace=foreign?fixture(t):f,options=f.options(["rustfmt"]);f.control("rustfmt","oracle-context");
     const launcher=launcherEnvironment(options.env);
-    const planned=gateEnvironment(launcher,{run:f.run,owned:{...options.owned,NTS_GATE_STEPS:"rustfmt"},oracleAdmissionContext:"gate",
-      ...(!foreign?{oracleRoot:f.tree}:{})});
+    const planned=gateEnvironment(launcher,{run:f.run,owned:{...options.owned,...parentWorkspace.cache.owned,NTS_GATE_STEPS:"rustfmt"},
+      oracleAdmissionContext:"gate",oracleRoot:parentWorkspace.tree});
     const parent=await sealOracleRun(planned),before=JSON.parse(parent.env.NTS_ORACLE_DEPENDENCIES!) as {source:string;sourceRevision:string;directory:string;admission:unknown;seal:{version:number;source:string;sourceRevision:string;record:string}};
-    assert.equal(before.source,foreign?resolve(GATE,"../.."):f.tree);
+    assert.equal(before.source,parentWorkspace.tree);
     const original=readFileSync(before.seal.record);
     writeFileSync(join(f.controls,"parent-record"),before.seal.record);
     if(!foreign){chmodSync(before.seal.record,0o644);writeFileSync(before.seal.record,Buffer.concat([original,Buffer.from(" ")]));chmodSync(before.seal.record,0o444);}
-    const child=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:{},command:[process.execPath,join(f.tree,"tooling/gate/run.mjs")]},parent.env);
+    const child=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:f.cache.owned,command:[process.execPath,join(f.tree,"tooling/gate/run.mjs")]},parent.env);
     if(foreign){
       assert.equal(child.status,0,(child.stdout??'')+(child.stderr??''));
       const observed=JSON.parse(readFileSync(join(f.controls,"oracle-context.json"),"utf8")) as {capture:typeof before;imageSource:string;parentSha256:string;temporary:unknown};
@@ -236,7 +236,7 @@ test("a candidate gate rebinds an equal-input foreign oracle image but holds its
 });
 
 test('the candidate launcher refuses a malformed inherited oracle grant before executing a command',async t=>{
-  const f=fixture(t),options=f.options(['rustfmt']),planned=gateEnvironment(options.env!,{run:f.run,owned:options.owned,oracleRoot:f.tree});
+  const f=fixture(t,{coldInstall:false}),options=f.options(['rustfmt']),planned=gateEnvironment(options.env!,{run:f.run,owned:options.owned,oracleRoot:f.tree});
   const context=JSON.parse(planned.env[ENVIRONMENT_CONTEXT]!),cap=JSON.parse(planned.env.NTS_ORACLE_DEPENDENCIES!);cap.version=0;
   const raw=JSON.stringify(cap);context.owned.NTS_ORACLE_DEPENDENCIES=raw;context.report.host.NTS_ORACLE_DEPENDENCIES=raw;
   const child=await candidateCommandAsync(process.execPath,{tree:f.tree,run:f.run,owned:{},command:['sh','-c',`echo forbidden > ${JSON.stringify(join(f.controls,'launched'))}`]},
@@ -257,7 +257,7 @@ test("the real gate runner selects the declared Clippy cache",async t=>{
 
 
 test('synchronous transaction and asynchronous candidate launchers share output and child receipts',async t=>{
- const f=fixture(t),options=f.options([]),request={tree:f.tree,run:f.run,owned:options.owned!,command:[process.execPath,'-e',"process.stdout.write('out');process.stderr.write('err');process.exitCode=7;"]};
+ const f=fixture(t,{coldInstall:false}),options=f.options([]),request={tree:f.tree,run:f.run,owned:options.owned!,command:[process.execPath,'-e',"process.stdout.write('out');process.stderr.write('err');process.exitCode=7;"]};
  const sync=candidateCommand(process.execPath,request,launcherEnvironment(options.env));
  const asyncResult=await candidateCommandAsync(process.execPath,request,launcherEnvironment(options.env));
  const fields=(result:typeof asyncResult)=>({status:result.status,signal:result.signal,stdout:result.stdout,stderr:result.stderr,error:result.error?.message});
@@ -269,7 +269,7 @@ test('a candidate child leaves the parent available to join a real Worker',async
  const {Worker}=await import('node:worker_threads');
  const {workerLifecycle,newWorkerTerminal,workerDrainClock}=await import('../gate/worker-lifecycle.ts');
  const {waitFor}=await import('../gate/test-wait.ts');
- const f=fixture(t),options=f.options([]),ready=join(f.controls,'child-ready'),release=join(f.controls,'child-release'),workerFile=join(f.controls,'sampler.mjs'),terminal=newWorkerTerminal(),reports:string[]=[];
+ const f=fixture(t,{coldInstall:false}),options=f.options([]),ready=join(f.controls,'child-ready'),release=join(f.controls,'child-release'),workerFile=join(f.controls,'sampler.mjs'),terminal=newWorkerTerminal(),reports:string[]=[];
  writeFileSync(workerFile,`import {parentPort,workerData} from 'node:worker_threads';import {recordWorkerTerminal} from ${JSON.stringify(new URL('../gate/worker-lifecycle.ts',import.meta.url).href)};recordWorkerTerminal(new BigInt64Array(workerData.terminal),()=>71);parentPort.on('message',()=>{parentPort.postMessage({kind:'stopped',peak:0});parentPort.close();});`);
  const worker=new Worker(workerFile,{execArgv:[],env:fixtureEnvironment(t),workerData:{terminal:terminal.buffer}});
  const life=workerLifecycle(worker,'real candidate control',line=>reports.push(line),{...workerDrainClock({...options.env,...options.owned}),wallNow:()=>101},terminal);

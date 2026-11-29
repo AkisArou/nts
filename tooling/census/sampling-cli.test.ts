@@ -20,7 +20,7 @@ import {removeOracleSnapshot} from '../differential/oracle-snapshot.ts';
 import { ownMemoryEnv } from '../gate/test-memory.ts';
 
 import {setupOracleTestEnvironment} from '../differential/oracle-test-fixture.ts';
-import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
+import {oracleWorkspaceEnvironment,oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
 
 await setupOracleTestEnvironment();
 
@@ -29,7 +29,8 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
   assert.ok(existsSync(binary),'compiler missing: '+binary);
   const scratch=mkdtempSync(join(tmpdir(),'nts-sampled-records-'));t.after(()=>removeOracleSnapshot(scratch));
   const fixture=join(scratch,'fixture'),census=join(fixture,'tooling/census');mkdirSync(fixture);
-  oracleWorkspaceFixture(t,fixture);
+  const {cache}=oracleWorkspaceFixture(t,fixture,{mode:'private',coldInstall:true});
+  const environment=(overrides:NodeJS.ProcessEnv)=>oracleWorkspaceEnvironment(t,cache,fixtureEnvironment(t,overrides));
   mkdirSync(join(fixture,'tests/typescript/private'),{recursive:true});
   for(const value of [1,2])writeFileSync(join(fixture,'tests/typescript/private',value+'.ts'),`assert.sameValue(${value},${value});\n`);
   copyModuleClosure(['tooling/census/conformance262.ts'],fixture,{reuseSourceLinks:true,dataNamespaces:{'tests/typescript':'sampling CLI fixture'}});
@@ -48,7 +49,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
     writeFileSync(rows,JSON.stringify({fingerprint,under:metadata.under,harness:metadata.harness,output_prefix:OUTPUT_PREFIX_VERSION,
       observations:TYPESCRIPT_OBSERVATIONS_VERSION,oracleIdentity:typescriptOracleIdentity()})+'\n'+(observed?JSON.stringify({path:target,...observed})+'\n':''));
     const result=spawnSync(process.execPath,['tooling/census/conformance262.ts','--suite','typescript',mode,record,'--sample','1','--jobs','1','--rows',rows,'--resume','--json',report],
-      {cwd:fixture,encoding:'utf8',maxBuffer:16*1024*1024,env:ownMemoryEnv(join(scratch,'memory'),fixtureEnvironment(t,{NTS_BIN:binary,NTS_CENSUS_DIR:join(scratch,'run'),NTS_GATE_STEP:'sampling-fixture'}))});
+      {cwd:fixture,encoding:'utf8',maxBuffer:16*1024*1024,env:ownMemoryEnv(join(scratch,'memory'),environment({NTS_BIN:binary,NTS_CENSUS_DIR:join(scratch,'run'),NTS_GATE_STEP:'sampling-fixture'}))});
     return {...result,json:existsSync(report)?JSON.parse(readFileSync(report,'utf8')):undefined};
   };
   await t.test('a recorded case outside the sample is not run or missing',()=>{
@@ -83,7 +84,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
     rmSync(report,{force:true});
     writeFileSync(rows,JSON.stringify({fingerprint,under:'test/language',harness:harnessHashOf('js'),output_prefix:OUTPUT_PREFIX_VERSION})+'\n'+JSON.stringify({path:paths[0],bucket:'strict-pass'})+'\n');
     const result=spawnSync(process.execPath,['tooling/census/conformance262.ts','--recorded',record,'--sample','1','--jobs','1','--rows',rows,'--resume','--json',report],
-      {cwd:fixture,encoding:'utf8',maxBuffer:16*1024*1024,env:ownMemoryEnv(join(scratch,'memory'),fixtureEnvironment(t,{NTS_BIN:binary,NTS_TEST262_PROTOCOL:protocol,NTS_CENSUS_DIR:join(scratch,'js-run'),NTS_GATE_STEP:'sampling-fixture'}))});
+      {cwd:fixture,encoding:'utf8',maxBuffer:16*1024*1024,env:ownMemoryEnv(join(scratch,'memory'),environment({NTS_BIN:binary,NTS_TEST262_PROTOCOL:protocol,NTS_CENSUS_DIR:join(scratch,'js-run'),NTS_GATE_STEP:'sampling-fixture'}))});
     assert.equal(result.status,0,result.stdout+result.stderr);
     const json=JSON.parse(readFileSync(report,'utf8'));assert.equal(json.population,1);assert.deepEqual(json.comparison.MISSING,[]);
   });

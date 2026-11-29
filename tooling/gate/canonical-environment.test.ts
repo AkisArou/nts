@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach,test} from 'node:test';
 import {dirname,join} from 'node:path';
 import {FIXTURE_ENVIRONMENT} from './cache-environment.ts';
+import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {runTemporaryIdentity} from './run-temporary.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {assertNoObservedProcessUsers} from '../landing/tree-users.ts';
@@ -252,7 +253,7 @@ test("different launcher ambients produce identical step environments",()=>{
 });
 
 test("land refuses every verdict override by name, without its value",()=>{
-  for (const name of ["NTS_RC_NAIVE","NTS_GATE_STEPS","NTS_JOBS","NTS_GATE_SLOTS","NTS_GATE_JOBS","NTS_DEX_METHOD_FLOOR","NTS_COREDUMPS","CARGO_PROFILE_DEV_DEBUG","CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS","RUSTFLAGS","RUSTUP_TOOLCHAIN",ENVIRONMENT_CONTEXT,ENVIRONMENT_EXPERIMENT,
+  for (const name of ["NTS_RC_NAIVE","NTS_GATE_STEPS","NTS_JOBS","NTS_GATE_SLOTS","NTS_GATE_JOBS","NTS_DEX_METHOD_FLOOR","NTS_COREDUMPS","CARGO_PROFILE_DEV_DEBUG","CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS","RUSTFLAGS","RUSTUP_TOOLCHAIN",ENVIRONMENT_CONTEXT,ENVIRONMENT_EXPERIMENT,FIXTURE_DEPENDENCY_CACHE,
     "NTS_LAND_HOME","NTS_LAND_AUTHOR_BRANCH","NTS_LAND_AUTHOR_ADDRESS","NTS_LAND_TRAIN_MAX","NTS_LAND_LOCKED","NTS_LAND_ENTRY","NTS_LAND_FAST","NTS_LAND_SUBMISSION_UNIT","NTS_LAND_TRAIN_UNIT","NTS_LAND_TRAIN_DIRECTORY","NTS_LAND_TRAIN_TRACE"]) {
     assert.throws(()=>assertLandingEnvironment({[name]:"private-value"}),error=>{
       assert.match(String(error),new RegExp(name));assert.doesNotMatch(String(error),/private-value/);return true;
@@ -262,11 +263,15 @@ test("land refuses every verdict override by name, without its value",()=>{
 });
 
 test("source-owned values survive the handoff without becoming experiments",()=>{
-  const {run,base,plan}=environmentFixture();
-  const source=plan(base,{run,owned:{NTS_GATE_STEPS:"examples jvm",NTS_GATE_ACCEPT_SKIP:"on-device",CARGO_INCREMENTAL:"0",NTS_GATE_LOCK_FD:"8"}});
+  const {run,base,plan,dependencyCache:cache}=environmentFixture();
+  const source=plan(base,{run,owned:{...cache.owned,NTS_GATE_STEPS:"examples jvm",NTS_GATE_ACCEPT_SKIP:"on-device",CARGO_INCREMENTAL:"0",NTS_GATE_LOCK_FD:"8"}});
   assert.equal(source.report.canonical,true);
   const child=plan({...source.env,NTS_GATE_LOCK_FD:undefined},{run});
   assert.equal(child.env.NTS_GATE_STEPS,"examples jvm");assert.equal(child.env.CARGO_INCREMENTAL,"0");assert.equal(child.env.NTS_GATE_LOCK_FD,undefined);
+  for(const [name,value] of Object.entries(cache.owned)){
+    assert.equal(child.env[name],value);
+    assert.equal(JSON.parse(child.env[ENVIRONMENT_CONTEXT]!).owned[name],value);
+  }
   assert.equal(child.report.canonical,true);
   assert.equal(child.report.ambient.NODE_OPTIONS,null);
 });

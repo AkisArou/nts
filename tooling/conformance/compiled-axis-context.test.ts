@@ -38,7 +38,7 @@ function fixture(t: TestContext) {
     new URL('./common.mjs',import.meta.url),new URL('./tmpdir.mjs',import.meta.url),new URL('./fixtures.mjs',import.meta.url),
     new URL('./hijackstdio.mjs',import.meta.url),new URL('./run-cjs-worker.mjs',import.meta.url),
   ].map(url=>relative(SOURCE,fileURLToPath(url)))});
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   for(const name of ['tsconfig.fixtures.json'])write(name,readFileSync(join(SOURCE,name),'utf8'));
   assert.equal(readFileSync(join(root,'tooling/conformance/tsconfig.json'),'utf8'),readFileSync(preloadProject.url,'utf8'));
   write("runtime/node/subject/tsconfig.json", '{"files":["src/main.ts"]}\n');
@@ -83,7 +83,7 @@ const [mode]=process.argv.slice(2),root=${JSON.stringify(root)},memory=${JSON.st
 import {declareOwnMembers} from './tooling/gate/test-cgroup-members.ts';
 declareOwnMembers(memory,[process.pid]);
 const run=join(root,'home/.cache/outer'),out=${JSON.stringify(out)};
-let planned=gateEnvironment(hostEnvironment(process.env),{run,oracleRoot:root,oracleAdmissionContext:'gate',owned:{...memory,NTS_TOOLING_SLICE:${JSON.stringify(slice)},NTS_ADDON_OUT:out}});
+let planned=gateEnvironment(hostEnvironment(process.env),{run,oracleRoot:root,oracleAdmissionContext:'gate',owned:{...memory,...${JSON.stringify(cache.owned)},NTS_TOOLING_SLICE:${JSON.stringify(slice)},NTS_ADDON_OUT:out}});
 Object.assign(process.env,planned.env);
 if(mode==='sealed')planned=await sealOracleRun(planned);
 const ledger=join(run,'oracle-dependency-calls.jsonl');

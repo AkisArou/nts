@@ -231,8 +231,8 @@ async function runDependencyBuild(capability:DependencyCapability,inputSha256:st
   catch(error){if(signal?.aborted)throw new ToolingInstrumentError('tooling-setup','oracle dependency capture canceled while it waited for memory');throw error;}
   const memory=new MemoryRun({budgetBytes:CAPTURE_BYTES,id:'oracledependency'+process.pid});
   try{
-    const worker=memory.worker('build',CAPTURE_BYTES),scope=worker.scope('prlimit',['--core=0','--cpu='+CAPTURE_CPU_SECONDS+':'+(CAPTURE_CPU_SECONDS+1),process.execPath,fileURLToPath(import.meta.url),'--build',JSON.stringify(capability),inputSha256]);
-    const run=await activeCommand('systemd-run',scope.argv,{cwd:capability.source,env:{...process.env,...scope.env},cpuBudgetSeconds:CAPTURE_CPU_SECONDS,idleMs:120_000,maxBuffer:32*2**20});
+    const worker=memory.worker('build',CAPTURE_BYTES),scope=worker.scope('prlimit',['--core=0','--cpu='+CAPTURE_CPU_SECONDS+':'+(CAPTURE_CPU_SECONDS+1),process.execPath,fileURLToPath(import.meta.url),'--build',JSON.stringify(capability),inputSha256],env);
+    const run=await activeCommand('systemd-run',scope.argv,{cwd:capability.source,env:scope.env,cpuBudgetSeconds:CAPTURE_CPU_SECONDS,idleMs:120_000,maxBuffer:32*2**20});
     const peakBytes=Number(readFileSync('/sys/fs/cgroup'+memory.group+'/memory.peak','utf8'));
     const cpu=Object.fromEntries(readFileSync('/sys/fs/cgroup'+memory.group+'/cpu.stat','utf8').trim().split('\n').map(line=>{const [key,value]=line.split(' ');return [key!,Number(value)];}));
     const result={run,args:scope.argv,scope:memory.group,peakBytes,cpu,oom:worker.counters().oom};

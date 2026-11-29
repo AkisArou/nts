@@ -9,8 +9,8 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname,join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquire } from "./lock.ts";
 import { Queue } from "./queue.ts";
@@ -24,7 +24,9 @@ import { fixture } from './run-fixture.ts';
 import { runLanding, type RunOptions } from './run.ts';
 import { recordedHost, rerunIn } from './rerun.ts';
 import { gitArguments } from '../gate/git-arguments/main.ts';
-import { installationCatalogPath, installationCatalogState } from '../inputs/dependency-inputs.ts';
+import { dependencyCache } from '../inputs/dependency-inputs.ts';
+import { oracleWorkspaceEnvironment } from '../differential/oracle-workspace-fixture.ts';
+import { FIXTURE_DEPENDENCY_CACHE } from '../gate/cache-capabilities.ts';
 
 const CHECK = fileURLToPath(new URL("./check.ts", import.meta.url));
 
@@ -84,6 +86,11 @@ test("the command refuses before it acts: usage, policy variables, the removed -
   const policy = c.run(["rerun", "some-id", "--step", "outcomes"], c.s.root, { NTS_GATE_SLOTS: "4" });
   assert.equal(policy.status, 2);
   assert.match(policy.out, /verdict-policy overrides are not allowed.*NTS_GATE_SLOTS/);
+  const cacheGrant = { [FIXTURE_DEPENDENCY_CACHE]: c.s.root };
+  const shellCache = c.run(["rerun", "some-id", "--step", "outcomes"], c.s.root, cacheGrant);
+  assert.equal(shellCache.status, 2, shellCache.out);
+  assert.match(shellCache.out, /verdict-policy overrides are not allowed.*NTS_FIXTURE_DEPENDENCY_CACHE/);
+  assert.throws(() => dependencyCache(c.s.root, cacheGrant), /NTS_FIXTURE_DEPENDENCY_CACHE requires an owned fixture environment/);
   // --here is gone, and says so rather than queueing the commit it names.
   const gone = c.run(["HEAD", "--here"]);
   assert.equal(gone.status, 2, gone.out);
@@ -200,13 +207,6 @@ async function refusedLanding(t: TestContext) {
   writeFileSync(join(f.tree, ".gitignore"), "target/\n");
   git("add", ".");
   git("-c", "user.name=rerun control", "-c", "user.email=rerun@example.invalid", "commit", "-qm", "private rerun inputs");
-  // The fixture's node_modules is its source's: the source's catalog authenticates it.
-  const source = fileURLToPath(new URL("../..", import.meta.url));
-  const sourceShared = dirname(execFileSync("git", gitArguments(["rev-parse", "--path-format=absolute", "--git-common-dir"]), { cwd: source, encoding: "utf8" }).trim());
-  const catalog = installationCatalogPath(f.tree, f.tree);
-  copyFileSync(installationCatalogPath(sourceShared, source), catalog);
-  t.after(() => rmSync(catalog, { force: true }));
-  assert.equal(installationCatalogState(f.tree, f.tree).state, "current");
   const commit = git("rev-parse", "HEAD"), android = join(f.own, "android-sdk");
   mkdirSync(android);
   f.control("outcomes", "fail");
@@ -216,7 +216,7 @@ async function refusedLanding(t: TestContext) {
   queue.submit(commit);
   const refused = queue.answer(queue.take()!, { state: "refused", message: `red: ${landed.message}`, base: commit, tip: commit, run: landed.run,
     landing: ["build", "examples", "outcomes"], deferred: [], estimate_s: 60 });
-  return { f, commit, android, home, queue, id: refused.id };
+  return { f, commit, android, home, queue, id: refused.id, caller: oracleWorkspaceEnvironment(t, f.cache) };
 }
 
 /** `rerunIn` with the fixture's build and owned controls, its printed lines and every runner request it made. */
@@ -225,7 +225,7 @@ async function rerunFixture(t: TestContext, r: Awaited<ReturnType<typeof refused
   const log = t.mock.method(console, "log", (line: unknown) => { lines.push(String(line)); });
   try {
     const status = await rerunIn(r.f.tree, r.f.tree, id, step, false, new AbortController().signal, {
-      home: r.home, owned: r.f.options([]).owned,
+      home: r.home, owned: r.f.options([]).owned, caller: r.caller,
       // The fixture's build writes its own target; a pool tree's is its tree's.
       runSteps: (options: RunOptions) => { requests.push(options); return runLanding({ ...options, target: r.f.target, build: r.f.options([]).build }); },
     });
@@ -276,6 +276,13 @@ test("rerun refuses what it cannot reproduce, by name, before running anything",
   rmSync(r.android, { recursive: true });
   await refused(r.id, "outcomes", new RegExp(`${r.id}: its recorded ANDROID_HOME ${r.android} no longer exists`));
   mkdirSync(r.android);
+  const catalog = r.f.cache.catalog, current = readFileSync(catalog);
+  writeFileSync(catalog, "{}");
+  try {
+    await refused(r.id, "outcomes", /rerun cannot read this tree's installation catalog: invalid installation catalog schema/);
+  } finally {
+    writeFileSync(catalog, current);
+  }
   writeFileSync(join(r.f.tree, "README.md"), "edited\n");
   await refused(r.id, "outcomes", /rerun checks a commit, and this tree has uncommitted changes/);
 });

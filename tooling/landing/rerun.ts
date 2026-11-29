@@ -127,9 +127,9 @@ export function describeRerun(plan: RerunPlan, step: string): string {
 }
 
 /** Why a rerun cannot start on `tree`'s installation catalog, or null when it is current or the tree installs nothing. */
-export function catalogRefusal(root: string, tree: string): string | null {
+function catalogRefusal(root: string, tree: string, caller: NodeJS.ProcessEnv): string | null {
   let state: ReturnType<typeof installationCatalogState>;
-  try { state = installationCatalogState(root, tree); }
+  try { state = installationCatalogState(root, tree, undefined, caller); }
   catch (error) { return `rerun cannot read this tree's installation catalog: ${(error as Error).message}`; }
   return state.state === "stale" ? `rerun runs on this tree's installed packages, and ${state.message}` : null;
 }
@@ -143,7 +143,7 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   let plan: ReturnType<typeof planRerun>;
   try { plan = planRerun({ home, id, step, git: { root }, head: revParse({ root: tree }, "HEAD"), caller }); }
   catch (error) { say(`rerun: ${(error as Error).message}`); return 2; }
-  const refusal = catalogRefusal(root, tree);
+  const refusal = catalogRefusal(root, tree, caller);
   if (refusal) { say(refusal); return 2; }
   const path = treeRunLockPath(tree), owner = liveTreeRunLock(path);
   if (owner) { say(`the gate runner (pid ${owner.pid}, logs ${owner.run}) owns ${path}`); return 3; }

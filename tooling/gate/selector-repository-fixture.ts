@@ -3,9 +3,10 @@ import {execFileSync} from 'node:child_process';
 import {existsSync,mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join,relative} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
-import {dependencyCache} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
+import {dependencyCache,withInstallationEnvironment} from '../inputs/dependency-inputs.ts';
 import {LINKER_INPUTS} from '../inputs/linker.ts';
+import {corporaFixture} from '../bootstrap/corpora-test-fixture.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
@@ -20,12 +21,15 @@ const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 type Fixture=Parameters<typeof oracleWorkspaceFixture>[0];
 
 /** The real selector and installer, with one independent Rust input owner. */
-export function smallSelectorRepository(t:Fixture,repo:string,env:NodeJS.ProcessEnv,options:{ignoredRuntimeInput?:string}={}):void{
+export function smallSelectorRepository(t:Fixture,repo:string,env:NodeJS.ProcessEnv,options:{ignoredRuntimeInput?:string}={}){
   mkdirSync(repo,{recursive:true});
   const entries:InputEntry[]=[fixtureInput(new URL('./owed.mjs',import.meta.url),{dataNamespaces:{}}),...LINKER_INPUTS.map(url=>relative(ROOT,fileURLToPath(url))),
     ...SELECTOR_POLICY_DATA.map(path=>({kind:'file' as const,url:fileInput(pathToFileURL(join(ROOT,path)))}))];
   const copied=copyModuleClosure(entries,repo);
-  oracleWorkspaceFixture(t,repo,ROOT);
+  const {cache}=oracleWorkspaceFixture(t,repo,{source:ROOT,mode:'private',coldInstall:true});
+  corporaFixture(join(repo,'third_party','fixture-corpora'),repo,[repo],env);
+  const launch=oracleWorkspaceEnvironment(t,cache,env);
+  const select=<T>(operation:()=>T):T=>withInstallationEnvironment(launch,operation);
   const git=(...args:string[])=>execFileSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   const put=(path:string,text:string)=>{mkdirSync(dirname(join(repo,path)),{recursive:true});writeFileSync(join(repo,path),text);};
   // This source owner makes real candidate commits, including new tooling
@@ -58,11 +62,12 @@ ${names.map(name=>'step "'+name+'" '+(commands[name]??'true')).join('\n')}
   git('add','-f','--',...copied.filter(path=>path!==RUST_SELECTOR_RECORD&&existsSync(join(repo,path))),
     ...['.gitignore','Cargo.toml','Cargo.lock','src/lib.rs','docs/runtime-input.txt','tooling/control.test.ts',RUST_RUNTIME_DECLARATIONS].filter(path=>existsSync(join(repo,path))));
   git('commit','-qm','one-crate selector source and actual policy');
-  recordRustSelector(repo);
+  select(()=>recordRustSelector(repo));
   git('add','--',RUST_SELECTOR_RECORD);git('commit','-qm','accepted one-crate selector record');
   // Candidate commits remain detached, so the selection owner acquires only
   // the fixture's accepted main body, exactly as on the production route.
   git('checkout','--quiet','--detach','HEAD');
+  return {env:launch,select};
 }
 
 /** Only the wide integrity control uses the full source population. */

@@ -201,7 +201,7 @@ test("measured CPU work starts TypeScript at full width against a competing fixe
   mkdirSync(gate, { recursive: true }); mkdirSync(join(target, "gate-costs"), { recursive: true });
   const source = fileURLToPath(new URL("./", import.meta.url));
   copyModuleClosure(["tooling/gate/run.mjs"],root);
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const baseline = fixtureBaseline("tests\t900\t10000\t8\ntypescript-c\t1\t1\t8\ntypescript-oracles\t1\t1\t8\n");
   writeFileSync(join(gate, "times.tsv"), baseline);
   // The run's history is the test's own, as its memory is.
@@ -223,7 +223,7 @@ fi
   const compiler = join(own, "nts"); writeFileSync(compiler, "controlled compiler identity\n");
   // Publishing the fixture's empty reference must never reuse an outer
   // TypeScript producer's capture directory.
-  const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: {
+  const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: { ...cache.owned,
     NTS_GATE_STEPS: "tests typescript-c", NTS_GATE_SLOTS: "12",
     ...memory, CARGO_TARGET_DIR: target, NTS_BIN: compiler,
   } });

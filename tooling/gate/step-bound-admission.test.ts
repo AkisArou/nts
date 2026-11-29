@@ -102,7 +102,7 @@ ${mode==="active"
   ?`await new Promise(()=>{watch(${JSON.stringify(own)},()=>{});});`
   :'release();console.log("case complete");'}
 `);
-  oracleWorkspaceFixture(t,root);
+  const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const memoryDir=join(own,"memory");
   const setAvailable=(availableGiB:number)=>gateFixtureMemory(memoryDir,root,{
     availableKiB:availableGiB*2**20,totalKiB:16*2**20,clock:{kind:"file",file:clock},
@@ -115,7 +115,7 @@ ${mode==="active"
   mkdirSync(join(own,"target/release"),{recursive:true});
   writeFileSync(join(own,"target/release/nts"),"#!/bin/sh\nexit 0\n",{mode:0o755});
   const run=join(own,"run"),planned=gateEnvironment({...hostEnvironment(process.env),HOME:join(own,"home")},{run,owned:{
-    ...memory,NTS_GATE_STEPS:STEP,NTS_GATE_SLOTS:"8",NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(own,"target"),
+    ...memory,...cache.owned,NTS_GATE_STEPS:STEP,NTS_GATE_SLOTS:"8",NTS_TOOLING_SLICE:slice,CARGO_TARGET_DIR:join(own,"target"),
     ...(mode==="ceiling"?{NTS_GATE_STEP_CEILING_S:"1"}:{}),
   }});
   // Setup and payload readiness use named event waits. The service follows

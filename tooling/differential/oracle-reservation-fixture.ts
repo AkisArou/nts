@@ -19,7 +19,7 @@ import {declareOwnMembers,fixedMembersUnitCommand} from '../gate/test-cgroup-mem
 import {spawnTest} from '../gate/test-wait.ts';
 import {assertOracleProducerSource,oracleWorkspaceFixture} from './oracle-workspace-fixture.ts';
 import {captureDependencies,type DependencyCapability} from './oracle-dependencies.ts';
-import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {fixtureDependencyCache,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {assertSealedOracleRun,dependencySealReady} from './oracle-seal/main.ts';
 import {closeOracleExecution,finishOracleSnapshot,oracleExecution,oracleLoaderReady,prepareOracle} from './oracle-emit.ts';
@@ -79,11 +79,12 @@ if(mode==='--consume'){
 }else if(mode==='--owned-producer'){
   const own=process.argv[3];assert.ok(own);
   assertOracleProducerSource(source,own);
+  const cache=fixtureDependencyCache(source);
   const run=join(own,'run'),home=join(own,'home');mkdirSync(home);
   const memory=gateFixtureMemory(join(own,'memory'),source),low=ownMemory(join(own,'pressure'),{availableKiB:0,totalKiB:2**20}).NTS_HOST_OBSERVATIONS;
   declareOwnMembers(memory,[process.pid]);
   const base={...hostEnvironment(process.env),HOME:home};
-  const accounting=gateEnvironment(base,{run:join(own,'accounting'),standalone:true,oracleRoot:source,owned:{...memory}});
+  const accounting=gateEnvironment(base,{run:join(own,'accounting'),standalone:true,oracleRoot:source,owned:{...memory,...cache.owned}});
   const cap:DependencyCapability=JSON.parse(accounting.env.NTS_ORACLE_DEPENDENCIES!);
   assert.equal(cap.source,source);assert.equal(process.cwd(),source);
   const ledger=join(cap.directory,'oracle-dependency-calls.jsonl'),counts:number[]=[];
@@ -129,7 +130,7 @@ fi
   try{
     // run.mjs owns the cold preparation in its reservation, before this step
     // sees the intentionally empty host. The step consumes that exact seal.
-    const planned=gateEnvironment(base,{run,standalone:true,oracleRoot:source,owned:{NTS_GATE_RUN_DIR:run,NTS_GATE_STEPS:'tests',...memory,NTS_BIN:fake,NTS_SUITE_BIN:fake,NTS_CHECKERS:'1'}});
+    const planned=gateEnvironment(base,{run,standalone:true,oracleRoot:source,owned:{NTS_GATE_RUN_DIR:run,NTS_GATE_STEPS:'tests',...memory,...cache.owned,NTS_BIN:fake,NTS_SUITE_BIN:fake,NTS_CHECKERS:'1'}});
     const result=spawnTest('systemd-run',['--user','--scope','--unit='+unit,'--collect','--quiet','prlimit','--core=0',...fixedMembersUnitCommand([process.execPath,fileURLToPath(GATE_RUN)])],{cwd:source,env:planned.env,encoding:'utf8',maxBuffer:16*2**20},'owned producer preparation before a zero-memory consuming test');
     const stepLog=join(run,'tests.log');
     const log=existsSync(stepLog)?readFileSync(stepLog,'utf8'):'';
@@ -152,7 +153,7 @@ fi
     const common=execFileSync('git',gitArguments(['rev-parse','--path-format=absolute','--git-common-dir']),{cwd:source,env:testEnvironment(),encoding:'utf8'}).trim();
     const trust=installationCatalogTrust(dirname(common),source);assert.ok(trust);
     copyModuleClosure([fixtureInput(new URL('./oracle-reservation-fixture.ts',import.meta.url),{dataNamespaces:{}})],tree,{sourceRoot:source,dependencyCatalog:trust});
-    oracleWorkspaceFixture({after:fn=>cleanup.push(fn)},tree,source);
+    oracleWorkspaceFixture({after:fn=>cleanup.push(fn)},tree,{source,mode:'private',coldInstall:true});
     writeFileSync(join(tree,'.tool-versions'),`nodejs ${process.versions.node}\n`);
     const result=spawnTest(process.execPath,[join(tree,'tooling/differential/oracle-reservation-fixture.ts'),'--owned-producer',own],{cwd:tree,env:testEnvironment(),encoding:'utf8',maxBuffer:16*2**20},'producer fixture executes its installer from staged Git source');
     process.stdout.write(result.stdout);process.stderr.write(result.stderr);assert.equal(result.status,0,result.stdout+result.stderr);

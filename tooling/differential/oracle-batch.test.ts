@@ -14,6 +14,7 @@ import {hostEnvironment} from '../gate/host-environment.ts';
 import {readLedger,reserve} from '../gate/memory-ledger.ts';
 import {ownMemory,ownMemoryEnv,withoutHanded} from '../gate/test-memory.ts';
 import {oracleWorkspaceFixture} from './oracle-workspace-fixture.ts';
+import {dependencyCache} from '../inputs/dependency-inputs.ts';
 
 for(const mode of ['virtual','timeout','memory-cap','runaway','pressure'] as const){
   test(`finite oracle preparation records ${mode} at the compiler boundary`,t=>{
@@ -112,19 +113,25 @@ assert.ok(!calls[0].args.some(arg=>String(arg).startsWith('--as=')),'virtual spa
 
 test('preparation inside a reservation asks for nothing whatever the host reads; alone, it waits its turn in the ledger and starts no compiler first',async t=>{
   const root=testScratch(t,'oracle-step-admission'),tree=join(root,'tree'),run=join(root,'run'),home=join(root,'home');
+  let held:Awaited<ReturnType<typeof reserve>>|undefined;
   try{
     mkdirSync(tree);mkdirSync(home);
     copyModuleClosure(['tooling/gate/canonical-environment.ts'],tree);
-    oracleWorkspaceFixture(t,tree);
+    const {cache}=oracleWorkspaceFixture(t,tree,{mode:'private',coldInstall:true});
     // The job's own ledger and reading: room for the step's reservation, and
     // then none of the machine's memory available at all.
     const memoryDirectory=join(root,'memory'),ample={availableKiB:64_000_000,totalKiB:64_000_000},memory=ownMemory(memoryDirectory,ample);
-  declareOwnMembers(memory,[process.pid]);
-    const planned=await sealOracleRun(gateEnvironment({...hostEnvironment(process.env),HOME:home},{run,oracleRoot:tree,oracleAdmissionContext:'gate',owned:{...memory}}));
+    declareOwnMembers(memory,[process.pid]);
+    const launcher={...hostEnvironment(process.env),HOME:home};
+    assert.throws(()=>gateEnvironment({...launcher,...cache.owned},{run,standalone:true}),/NTS_FIXTURE_DEPENDENCY_CACHE must come from owned fixture values/);
+    const prepared=gateEnvironment(launcher,{run,oracleRoot:tree,oracleAdmissionContext:'gate',owned:{...memory,...cache.owned}});
+    assert.equal(dependencyCache(tree,prepared.env),cache.path);
+    assert.throws(()=>dependencyCache(tree,{}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing for checkout/);
+    assert.throws(()=>dependencyCache(root,prepared.env),/NTS_FIXTURE_DEPENDENCY_CACHE belongs to .*; requested checkout/);
+    const planned=await sealOracleRun(prepared);
     const step=withoutHanded(oracleStepEnvironment(planned.env,'tests'));
     // A gate step's reservation, which counts this test's children.
-    const held=await reserve({bytes:8*2**30,what:'tests step'},{env:{...step}});
-    t.after(()=>held.release());
+    held=await reserve({bytes:8*2**30,what:'tests step'},{env:{...step}});
     ownMemory(memoryDirectory,{...ample,availableKiB:0});
     const script=join(root,'preparation.mjs'),emit=new URL('./oracle-emit.ts',import.meta.url).href;
     writeFileSync(script,`
@@ -179,8 +186,8 @@ try{
       assert.equal(existsSync(join(root,'alone','preparation','request-0')),false,'no compiler starts before the reservation');
       ownMemory(memoryDirectory,ample);
       assert.equal(await closed,0,output);
-    }finally{if(alone.exitCode===null)alone.kill();}
+    }finally{if(alone.exitCode===null)alone.kill();await closed;}
     assert.match(output,/memory: oracle preparation of 2 program\(s\) waits for \d+\.\d [MG]iB \(agent\)/);
     assert.deepEqual(readLedger(memory.NTS_MEMORY_LEDGER).admitted.map(entry=>entry.id),[held.id],'its own reservation ended with it');
-  }finally{removable(root);}
+  }finally{if(held){held.release();await held.closed;}removable(root);}
 });

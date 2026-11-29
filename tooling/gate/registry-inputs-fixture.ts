@@ -1,5 +1,5 @@
 import {gitArguments} from "./git-arguments/main.ts";
-import {testEnvironment} from "./test-environment.ts";
+import {assignTestValues,testEnvironment} from "./test-environment.ts";
 // A real registry, tarball, pnpm store and committed candidate for preparation
 // controls. The registry is closed before the frozen tree is prepared.
 import assert from "node:assert/strict";
@@ -19,7 +19,8 @@ import {fileURLToPath} from "node:url";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {LINKER_INPUTS} from '../inputs/linker.ts';
 import {corporaFixture,CORPUS_STORE_IGNORES} from '../bootstrap/corpora-test-fixture.ts';
-import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
+import {fixtureDependencyCache} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
 
 export const REGISTRY_FIXTURE_PACKAGE = "nts-registry-input-fixture";
 export const REGISTRY_FIXTURE_MARKER = "candidate-registry-input-v1";
@@ -27,14 +28,15 @@ export const SECOND_REGISTRY_PACKAGE = "nts-registry-input-fixture-second";
 export const SECOND_REGISTRY_MARKER = "candidate-registry-input-second-v1";
 export type CommandResult = { status: number | null; stdout: string; stderr: string };
 
-export function command(program: string, args: string[], cwd: string, input?: Buffer, overrides:NodeJS.ProcessEnv={}): Promise<CommandResult> {
+export function command(program: string, args: string[], cwd: string, input?: Buffer, overrides:NodeJS.ProcessEnv={},owned?:NodeJS.ProcessEnv): Promise<CommandResult> {
   if(program==="pnpm"){
     assert.equal(input,undefined,"the pinned manager takes command arguments, not stdin");
     assert.equal(Object.keys(overrides).length,0,"manager capabilities come from the canonical host environment");
     return withPackageManager(cwd,{},async manager=>({status:0,stdout:await manager.run(args),stderr:""}));
   }
   return new Promise((resolve, reject) => {
-    const env=testEnvironment(overrides);
+    const env=owned?{...owned}:testEnvironment();
+    assignTestValues(env,overrides);
     for(const key of ["NTS_GATE_STEP","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_ATTEMPT"])delete env[key];
     const child = spawn(program, args, { cwd, env: { ...env, CI: "true", NO_COLOR: "1",
       HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "127.0.0.1" }, stdio: "pipe" });
@@ -71,7 +73,7 @@ export function treeIdentity(root: string): string {
 
 export type RegistryInputsFixture = {
   root: string; main: string; candidate: string; frozen: string; store: string;
-  integrity: string; mainIdentity: string; registryRequests: string[]; inputs:string; nodeInputs:string; awfy:string;
+  integrity: string; mainIdentity: string; registryRequests: string[]; inputs:string; nodeInputs:string; awfy:string; dependencyCache:string; dependencyEnv:NodeJS.ProcessEnv;
 };
 
 /** The optional hook is the submission cache-population seam for the fix. */
@@ -101,7 +103,7 @@ export async function registryInputsFixture(t: TestContext,
   writeFileSync(join(main,"tooling/inputs/node-inputs.json"),JSON.stringify(table));
   // This separately staged linker executes producer code too. Give it the
   // same tracked recipe and installed-SDK authority as other oracle fixtures.
-  oracleWorkspaceFixture(t,consumer,toolingRoot);
+  oracleWorkspaceFixture(t,consumer,{source:toolingRoot,mode:'staging'});
   const inputs=join(linkerDir,"link.sh");
   const packageJson = { name: REGISTRY_FIXTURE_PACKAGE, version: "1.0.0", type: "module",
     exports: "./index.js", license: "MIT" };
@@ -151,6 +153,8 @@ export async function registryInputsFixture(t: TestContext,
   await git(main, ["init", "--initial-branch=main"]);
   await git(main, ["add", "package.json", "pnpm-workspace.yaml", ".gitignore", ".npmrc", ".tool-versions", "build/node-deps/recipes.json", ...linkerFiles, "tooling/inputs/node-inputs.json"]);
   await git(main, ["commit", "-m", "fixture main has no registry dependency or test importer"]);
+  const cache=fixtureDependencyCache(main);mkdirSync(cache.path);
+  const dependencyEnv=oracleWorkspaceEnvironment(t,cache);
   mkdirSync(join(main, "node_modules"));
   const mainIdentity = treeIdentity(main);
   await git(root, ["clone", "--quiet", "--no-hardlinks", main, candidate]);
@@ -164,7 +168,7 @@ export async function registryInputsFixture(t: TestContext,
   await git(candidate, ["add", "pnpm-lock.yaml", "test/new-importer"]);
   await git(candidate, ["commit", "-m", "candidate adds a registry dev dependency in a new importer"]);
   const fixture: RegistryInputsFixture = { root, main, candidate, frozen, store, integrity,
-    mainIdentity, registryRequests, inputs, nodeInputs,awfy };
+    mainIdentity, registryRequests, inputs, nodeInputs,awfy, dependencyCache:cache.path,dependencyEnv };
   // Seed acquisition is allowed here; preparation below cannot contact even
   // this isolated registry once the submission cache has been populated.
   await populateCache?.(fixture);
