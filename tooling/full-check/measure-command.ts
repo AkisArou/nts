@@ -61,7 +61,7 @@ import { stopToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { alive, LEDGER_DIR, LEDGER_ENV, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
+import { alive, LEDGER_DIR, LEDGER_ENV, ledgerGrowth, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
 import { admitLive, trialSample, TrialFollow } from "../gate/live-admission.ts";
 import { keepRankSlices } from "../gate/rank-slices.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
@@ -317,7 +317,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     // The run starts when the machine's line lets it, before anything of it exists.
     stage = "waiting in the memory line";
     const machine = line === LEDGER_DIR;
-    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, report: message => console.error(message),
+    // Its start counts what the line's admitted jobs are still expected to
+    // take; its own growth is in its run folder's ledger, which the line does not read (#1201).
+    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, growth: () => ledgerGrowth(line, host), report: message => console.error(message),
       ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
         sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,

@@ -20,7 +20,8 @@
 // key refuses a call without `--case`, naming the per-case route.
 // Without an observation of its own, the job has no forecast: admission asks
 // for its live margin and the ledger follows its use until that first peak.
-// With `--bytes`, it reserves that much, and nothing is measured.
+// With `--bytes`, it reserves that much, and nothing is measured: the live
+// line counts only its live use's margin as its growth still to come.
 //
 // It waits its turn in the ledger (./memory-ledger.ts), printing a line when
 // it starts waiting and one when it is admitted, and then *becomes* the
@@ -252,6 +253,8 @@ async function main(argv: readonly string[]): Promise<void> {
   try {
     reservation = await reserve({ bytes: options.bytes, what: options.what, priority: options.priority,
       liveUse: options.job?.basis === "live",
+      // --bytes states a size; the live line trusts only a measured forecast.
+      declared: options.job === null,
       unmeasured: options.job && options.job.basis !== "measured" ? [options.job.key] : [] },
       // A keyed job's peak watcher outlives this process, which becomes the command: it follows the start (memory-watch.ts).
       { report: say, signal: waiting.signal, joint, followed: options.job !== undefined });

@@ -1,19 +1,20 @@
 // Live memory admission: whether a job may start now, from what the machine
-// holds now, and in what order waiting jobs start. It replaces the memory
-// ledger's reservations (memory-ledger.ts) for the trial of #1144; the ledger
-// still decides beside it, and its decision is only recorded (`counterfactual`
+// holds now and what the jobs already started are still expected to take, and
+// in what order waiting jobs start. It replaces the memory ledger's
+// reservations (memory-ledger.ts) for the trial of #1144; the ledger still
+// decides beside it, and its decision is only recorded (`counterfactual`
 // records below), so the trial can say what it would have held.
 //
 // **A job starts when it is first in line and the machine has room**
 // (`decideStart`):
 //
-//   room = MemAvailable - landing headroom        (none for a landing itself)
+//   room = MemAvailable - landing headroom - growth still to come
 //   start when room >= START_FLOOR_BYTES and memory PSI full avg10 < PRESSURE_FULL_MAX
 //
-// The floor is the same for every job: nothing here knows or forecasts a
-// job's size. The kernel enforces what admission cannot: the landing's slice
-// is protected (MemoryLow, set by rank-slices.ts), so under pressure the lower
-// ranks' slices are reclaimed first; the OOM scores (ranks.ts) order kills.
+// The floor is the same for every job, and nothing here charges the starting
+// job's own size. The kernel enforces what admission cannot: the landing's
+// slice is protected (MemoryLow, set by rank-slices.ts), so under pressure the
+// lower ranks' slices are reclaimed first; the OOM scores (ranks.ts) order kills.
 //
 // **The landing headroom** is what a landing is expected to take that it does
 // not hold yet: the p90 of its runs' measured peaks (`run-peak` records,
@@ -26,15 +27,30 @@
 // (the first trial records were cgroup memory.peak, cache included) is not a
 // landing peak and is never counted.
 //
+// **The growth still to come** is, for each job the ledger has admitted, what
+// it is still expected to take beyond what it holds (`AdmittedGrowth`, read by
+// memory-ledger.ts's `ledgerGrowth`): its forecast from its own measured peaks
+// in the scheduling history, less its charge now; for a job with no history or
+// a size its caller declared, only its live use's margin. A start counts the
+// growth of admitted jobs at its own rank or higher; lower ranks are reclaimed
+// and killed first. A landing's is its headroom, so a landing's admitted
+// entry is never counted again here. The term is bounded by what is running:
+// a job's part is zero once it holds its forecast, shrinks as its steps end,
+// and goes with the job. Two individually eligible heavy jobs therefore cannot
+// both start into the same memory (the global OOM of the trial, 07:26Z 11-29).
+// The full check's measured runs reserve in a ledger in their own run folder,
+// which the machine's line does not read: their growth is not counted.
+//
 // **The line.** One file per waiting job under `<ledger>/waiters/`, naming its
 // rank, its arrival and its process (pid, boot, start time). Waiters are
 // ordered by rank (ranks.ts), then by arrival. A reader drops a waiter whose
-// process has gone. A waiter starts only at the head of the line: with one
-// floor for every job, a head that cannot start means nobody behind it could.
-// Nothing is held once a job starts: there are no sizes, sums or promises.
+// process has gone. A waiter starts only at the head of the line: everyone
+// behind the head is of its rank or lower, so counts at least the growth the
+// head counts against the same floor; a head that cannot start means nobody
+// behind it could.
 //
 // **The trial log** is `<ledger>/live/<UTC day>.jsonl`, one JSON line per
-// event: each `start` (its wait, the room and pressure it saw, the landing
+// event: each `start` (its wait, the room, growth and pressure it saw, the landing
 // slice's protection and events, the rank slices' memory stall counters),
 // each ledger `counterfactual`, each `run-peak`, and a landing run's
 // `landing-pressure` at its start and end (the landing slice's own memory
@@ -76,6 +92,12 @@ export const RUN_PEAK_BASIS = "anon+kernel+shmem";
 /** A job in the line. `arrived` is wall-clock milliseconds; `id` makes two waiters of one process distinct. */
 export type Waiter = { id: string; rank: Priority; arrived: number; pid: number; boot: string; start: string; what: string };
 
+/**
+ * One admitted job's growth still to come: what it is expected to take beyond
+ * what it holds now (memory-ledger.ts's `ledgerGrowth`), at its rank.
+ */
+export type AdmittedGrowth = { id: string; what: string; rank: Priority; bytes: number };
+
 /** What a decision reads of the machine. */
 export type AdmissionObservation = {
   availableBytes: number;
@@ -86,6 +108,8 @@ export type AdmissionObservation = {
   landingP90Bytes: number;
   /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
   landingUnread?: string;
+  /** Every admitted job's growth still to come; a decision counts those at its rank or higher, landings aside. */
+  growth: readonly AdmittedGrowth[];
 };
 
 export type StartDecision = {
@@ -93,6 +117,8 @@ export type StartDecision = {
   /** Why it waits; null when it starts. */
   reason: string | null;
   roomBytes: number; headroomBytes: number;
+  /** The admitted jobs' growth still to come this decision counted, and the largest of them. */
+  growthBytes: number; largestGrowth: AdmittedGrowth | null;
   /** Live waiters ahead of it, and the first of them. */
   ahead: number; head: Waiter | null;
 };
@@ -113,6 +139,16 @@ export function landingHeadroom(observation: AdmissionObservation, waiters: read
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`;
 
 /**
+ * The admitted jobs' growth a start at `rank` counts: theirs at its rank or
+ * higher, with the largest first. A landing's is its headroom, never counted
+ * here; a lower rank's is reclaimed and killed first.
+ */
+export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[]): AdmittedGrowth[] {
+  return growth.filter(job => job.rank !== "landing" && job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank))
+    .sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
  * Whether `self` starts now, among the live `waiters` (which may include
  * `self`), on `observation`. A pure function of its arguments.
  */
@@ -120,12 +156,15 @@ export function decideStart(self: Waiter, waiters: readonly Waiter[], observatio
   const line = waiters.filter(waiter => waiter.id !== self.id).sort(waiterOrder);
   const before = line.filter(waiter => waiterOrder(waiter, self) < 0);
   const headroomBytes = self.rank === "landing" ? 0 : landingHeadroom(observation, line);
-  const roomBytes = observation.availableBytes - headroomBytes;
+  const counted = countedGrowth(self.rank, observation.growth);
+  const growthBytes = counted.reduce((sum, job) => sum + job.bytes, 0), largestGrowth = counted[0] ?? null;
+  const roomBytes = observation.availableBytes - headroomBytes - growthBytes;
   const head = before[0] ?? null;
-  const common = { roomBytes, headroomBytes, ahead: before.length, head };
+  const common = { roomBytes, headroomBytes, growthBytes, largestGrowth, ahead: before.length, head };
   if (head !== null) return { start: false, reason: `${before.length} ahead of it, first ${head.what} (${head.rank})`, ...common };
   if (roomBytes < START_FLOOR_BYTES) {
-    return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}) is below the ${gib(START_FLOOR_BYTES)} start floor`, ...common };
+    const growing = largestGrowth === null ? "" : `, ${gib(growthBytes)} still to come for ${counted.length} started job${counted.length === 1 ? "" : "s"}, most for ${largestGrowth.what} (${gib(largestGrowth.bytes)})`;
+    return { start: false, reason: `${gib(roomBytes)} of room (${gib(observation.availableBytes)} available${headroomBytes ? `, ${gib(headroomBytes)} kept for the landing` : ""}${growing}) is below the ${gib(START_FLOOR_BYTES)} start floor`, ...common };
   }
   if (observation.memoryFullAvg10 >= PRESSURE_FULL_MAX) {
     return { start: false, reason: `memory pressure (full avg10 ${observation.memoryFullAvg10}%) is at or above ${PRESSURE_FULL_MAX}%`, ...common };
@@ -307,8 +346,12 @@ export function rankParentGroup(host: Pick<HostObservations, "ownCgroup">): stri
 /** The cgroup of a rank's slice. */
 export const rankGroup = (host: Pick<HostObservations, "ownCgroup">, rank: Priority) => `${rankParentGroup(host)}/${RANK_SLICES[rank]}`;
 
-/** What a decision reads, through `host`; the landing peaks from `dir`'s trial log. */
-export function liveObservation(host: HostObservations, dir: string): AdmissionObservation {
+/**
+ * What a decision reads, through `host`; the landing peaks from `dir`'s trial
+ * log; the admitted jobs' growth from `growth` (memory-ledger.ts's
+ * `ledgerGrowth` over the same ledger).
+ */
+export function liveObservation(host: HostObservations, dir: string, growth: () => readonly AdmittedGrowth[]): AdmissionObservation {
   const { availableBytes } = host.memory();
   const memoryFullAvg10 = host.machinePressure().resources.memory.full.avg10;
   const landing = rankGroup(host, "landing");
@@ -324,7 +367,7 @@ export function liveObservation(host: HostObservations, dir: string): AdmissionO
     if (!(error instanceof HostObservationError)) throw error;
     landingUnread = error.message;
   }
-  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingP90(landingPeaks(dir)), ...(landingUnread ? { landingUnread } : {}) };
+  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingP90(landingPeaks(dir)), ...(landingUnread ? { landingUnread } : {}), growth: growth() };
 }
 
 /**
@@ -369,7 +412,9 @@ export type LiveAdmissionOptions = {
   everyMs?: number;
   /** Await the next observation during an admission replay. */
   wait?: () => Promise<void>;
-  /** The decision's observation; production reads the machine through `host`. */
+  /** The admitted jobs' growth still to come, in `dir`'s ledger (memory-ledger.ts's `ledgerGrowth`). */
+  growth: () => readonly AdmittedGrowth[];
+  /** The decision's observation; production reads the machine through `host` and the growth through `growth`. */
   observe?: () => AdmissionObservation;
   /** This process, as its waiter names it, and whether a waiter's process still runs (memory-ledger.ts's processIdentity). */
   self: WaiterProcess;
@@ -399,7 +444,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const report = options.report ?? console.error;
   const { pid, boot, start } = options.self;
   const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
-  const observe = options.observe ?? (() => liveObservation(host, dir));
+  const observe = options.observe ?? (() => liveObservation(host, dir, options.growth));
   const wait = options.wait ?? (()=>pause(options.everyMs ?? ADMISSION_POLL_MS,undefined,{signal:options.signal}));
   const from = host.now();
   let file: string | undefined, reportedAt: number | undefined, prepared = false;
@@ -424,6 +469,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
         appendTrial(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
           asked_bytes: options.askedBytes ?? null, waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
+          growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes })),
           available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
           landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}), ...(options.sample ? { sample: options.sample() } : {}) }, report);
         if (options.sample && options.settle !== false) settle(dir, waiter.id, host, report);

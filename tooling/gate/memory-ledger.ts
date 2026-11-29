@@ -158,7 +158,7 @@ import { historyFile, KEY, TOOLING_ROOT, peakReservation, bindJobBasis, jobReser
 import {caseIdentity} from "./case-memory.ts";
 import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./memory-holders.ts";
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
-import {admitLive,appendTrial,readLine,trialSample,TrialFollow,type AdmissionObservation} from "./live-admission.ts";
+import {admitLive,appendTrial,readLine,trialSample,TrialFollow,type AdmissionObservation,type AdmittedGrowth} from "./live-admission.ts";
 import {keepRankSlices} from "./rank-slices.ts";
 export type {HeldPart} from "./memory-holders.ts";
 
@@ -461,6 +461,12 @@ export type LedgerEntry = {
   unmeasured?: string[];
   /** An unmeasured job promises its live use and margin, rather than a forecast. */
   liveUse?: boolean;
+  /**
+   * Its bytes are a size its caller stated (`admit.ts --bytes`), not a
+   * forecast from measured peaks: the live line counts only its live use's
+   * margin as its growth still to come (`ledgerGrowth`).
+   */
+  declared?: boolean;
   /** Largest live sample observed by this job's peak watcher. */
   sampledPeak?: number;
   /** The steps or jobs of this reservation that held more than they reserved. */
@@ -520,6 +526,7 @@ function parseEntry(text: string, file: string): LedgerEntry {
       || (entry.drained !== undefined && (entry.grows !== null || !Number.isSafeInteger(entry.drained) || entry.drained <= 0 || entry.drained > entry.bytes))
       || !keyList(entry.unmeasured) || !keyList(entry.over)
       || (entry.liveUse !== undefined && typeof entry.liveUse !== "boolean")
+      || (entry.declared !== undefined && typeof entry.declared !== "boolean")
       || (entry.sampledPeak !== undefined && (!Number.isSafeInteger(entry.sampledPeak) || entry.sampledPeak <= 0))
       || (entry.replaces !== undefined && (typeof entry.replaces !== "string" || !ID.test(entry.replaces)))
       || (entry.drawsOn !== undefined && (typeof entry.drawsOn !== "string" || !ID.test(entry.drawsOn)))
@@ -670,6 +677,8 @@ export type ReserveRequest = {
   unmeasured?: readonly string[];
   /** No forecast exists: admit its live margin and charge live use until its peak is known. */
   liveUse?: boolean;
+  /** `bytes` is a size the caller states rather than a forecast from measured peaks (LedgerEntry.declared). */
+  declared?: boolean;
   /** An admitted reservation this one takes over: the decision that admits it ends that one, under the same lock. */
   replaces?: string;
   /**
@@ -1077,7 +1086,8 @@ async function waitInLine(context: Context, priority: Priority, what: string, as
   };
   const self = processIdentity(process.pid);
   if (self === null) throw new Error("this process has no identity in /proc");
-  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, id, settle, ...(signal ? { signal } : {}),
+  const growth = () => growthOf(dir, host, context.measure);
+  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, id, settle, growth, ...(signal ? { signal } : {}),
     ...(context.machine ? { prepare, sample: () => trialSample(host) } : {}) });
 }
 
@@ -1101,6 +1111,10 @@ function pendingFor(admitted: Iterable<PendingInput>, deciding: Pick<LedgerEntry
   for (const holder of admitted) pending += promisedBy(holder, deciding);
   return pending;
 }
+
+/** A test's supplied use (ReserveOptions.used) as an entry's measured parts. */
+const suppliedMeasure = (used: NonNullable<ReserveOptions["used"]>): Context["measure"] =>
+  entry => { const supplied = used(entry); return typeof supplied === "number" ? suppliedParts(entry, supplied) : [...supplied]; };
 
 /** One admitted reservation's part of `pendingFor`: what it may still take, as the decision on `deciding` counts it. */
 function promisedBy({ entry, used, lent }: PendingInput, deciding: Pick<LedgerEntry, "priority" | "replaces"> | null): number {
@@ -1159,6 +1173,32 @@ function accountsOf(admitted: ReadonlyMap<string, LedgerEntry>, use: (entry: Led
 function drawnOn(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>): string | undefined {
   const on = entry.grows === null ? entry.drawsOn : admitted.get(entry.grows)?.drawsOn;
   return on !== undefined && admitted.has(on) ? on : undefined;
+}
+
+/**
+ * Each live admitted job's growth still to come in `dir`, for the live line
+ * (live-admission.ts's `AdmittedGrowth`): what `promisedBy` says it may still
+ * take with no request deciding, over the same accounts a decision builds
+ * (`accountsOf`), so a job drawing on another's reservation is counted once.
+ * That is its forecast from its own measured peaks (step-scheduling.ts's
+ * `peakReservation`, grown and shrunk with its steps) less its charge now,
+ * and zero once it holds its forecast. A job with no history (`liveUse`) and
+ * one whose size was declared count only their live use's margin. Read
+ * without the lock, as a status reader reads the ledger; nothing is held.
+ */
+export function ledgerGrowth(dir: string, host: HostObservations = hostObservations(), used?: ReserveOptions["used"]): AdmittedGrowth[] {
+  return growthOf(dir, host, used ? suppliedMeasure(used) : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where));
+}
+
+function growthOf(dir: string, host: HostObservations, measure: Context["measure"]): AdmittedGrowth[] {
+  const live = liveReservations(dir);
+  let table: Table | undefined;
+  const read = () => table ??= processTable();
+  const accounts = accountsOf(live, (entry, exclude) => measure(entry, read, exclude, false), read, host);
+  return [...live.values()].map(entry => {
+    const forecast = entry.liveUse || entry.declared ? { ...entry, liveUse: true } : entry;
+    return { id: entry.id, what: entry.what, rank: reservationOrder(entry, live).priority, bytes: promisedBy({ entry: forecast, ...accounts.get(entry.id)! }, null) };
+  });
 }
 
 /** One decision, holding the lock: drop what is dead, then admit `self` or queue it. */
@@ -1546,6 +1586,7 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
     measure: measureFor(host, owner, request.owner?.cgroup, request.owner?.tree), since: new Date().toISOString(), grows: null,
     ...(unmeasured.length ? { unmeasured } : {}),
     ...(request.liveUse ? { liveUse: true } : {}),
+    ...(request.declared ? { declared: true } : {}),
     ...(request.replaces !== undefined ? { replaces: request.replaces } : {}),
     ...(drawsOn !== undefined ? { drawsOn } : {}),
   };
@@ -1554,7 +1595,7 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
   const context: Context = {
     dir, host, report, every: options.everyMs ?? POLL_MS, observe: options.observe ?? (() => {}),
     live: (options.admission ?? (machine ? "live" : "ledger")) === "live", machine,
-    measure: used ? entry => { const supplied = used(entry); return typeof supplied === "number" ? suppliedParts(entry, supplied) : [...supplied]; } : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where),
+    measure: used ? suppliedMeasure(used) : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where),
   };
   // A job of its own waits in the live line. One drawing on another job's
   // reservation runs inside that job, and one taking a reservation over

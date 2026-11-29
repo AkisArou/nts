@@ -2470,12 +2470,25 @@ the tooling strict checker owns the source's type checking.
     waits in the live line (`tooling/gate/live-admission.ts`). The line is one
     file per waiter, ordered by rank and then arrival; a dead waiter's file is
     dropped. The head starts when MemAvailable, less the headroom of a running
-    or waiting landing, is at least the start floor, and memory PSI `full`
+    or waiting landing and less the growth still to come of admitted jobs at
+    its rank or higher, is at least the start floor, and memory PSI `full`
     avg10 is under its threshold. That headroom is the p90 of landing runs'
     measured peaks less what the landing's slice holds.
-  - Nothing is held once a job starts: there are no sizes, sums or promises.
-    A job inside another's reservation, a takeover and a draining growth start
-    at once.
+  - An admitted job's growth still to come is its forecast from its own
+    measured peaks (step-scheduling.ts's `peakReservation`, grown and shrunk
+    with a gate run's steps) less what it holds now, read from the ledger's
+    accounts (`ledgerGrowth` in `memory-ledger.ts`), so a job drawing on
+    another's reservation counts once. A job with no history, and one whose
+    size its caller declared (`admit.ts --bytes`), count only their live use's
+    margin. It is zero once a job holds its forecast and goes when the job
+    ends. A landing's admitted entry is not counted again: its headroom is its
+    growth. A lower rank's growth is not counted, since the kernel reclaims
+    and kills it first. The starting job's own size is never charged, and
+    nothing is held for it. A job inside another's reservation, a takeover
+    and a draining growth start at once.
+  - The full check's measured runs reserve in a ledger in their own run
+    folder, which the machine's line does not read, so their growth is not
+    counted (#1201).
   - Each rank's work runs in its own slice under `nts.slice` (ranks.ts's
     `RANK_SLICES`). `tooling/gate/rank-slices.ts` gives each slice its rank's
     CPU weight. It gives the landing's slice and `nts.slice` MemoryLow at the

@@ -680,7 +680,7 @@ test("the controller admits a measured run in the memory line at its rank before
   enterLine(ledger,{id:"landing",rank:"landing",arrived:0,...identity,pid:2,what:"a landing"});
   const admitted=await admitLive({
     rank,what,dir:ledger,host,self:identity,alive,id:"measured",report:line=>reports.push(line),
-    observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0}),
+    growth:()=>[],observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,growth:[]}),
     wait:async()=>{
       assert.deepEqual(readLine(ledger,alive).map(row=>row.rank),["landing","culprit-search"]);
       assert.equal(started,false);
