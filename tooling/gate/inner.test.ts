@@ -27,7 +27,7 @@ import {hostEnvironment} from './host-environment.ts';
 import { ownMemory } from "./test-memory.ts";
 import { readLedger } from "./memory-ledger.ts";
 import { startTestUnit } from "./test-unit.ts";
-import { waitFor } from "./test-wait.ts";
+import { hangDeadline, waitFor, type HangDeadline } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
@@ -184,11 +184,11 @@ const STOPPED_WITHIN_MS = 20_000;
 
 /** Sends the stop the way `how` says: to inner.ts alone (`systemctl kill
  * --kill-whom=main`, so nothing else of the unit hears it), or as the unit's stop. */
-function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): number {
+function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): HangDeadline {
   const args = how === "main" ? ["--user", "kill", "--kill-whom=main", "--signal=SIGTERM", unit] : ["--user", "stop", "--no-block", unit];
   const sent = spawnSync("systemctl", args, {env:fixtureEnvironment(t), encoding: "utf8" });
   assert.equal(sent.status, 0, sent.stderr);
-  return performance.now();
+  return hangDeadline(STOPPED_WITHIN_MS);
 }
 
 for (const how of ["main", "unit"] as const) {
@@ -205,11 +205,10 @@ for (const how of ["main", "unit"] as const) {
     child.stdout.on("data", (part: string) => { output += part; });
     child.stderr.on("data", (part: string) => { output += part; });
     await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped: () => child.exitCode === null ? undefined : "the run ended: " + output });
-    const sent = stopUnit(t, f.unit, how);
+    const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
-    const took = performance.now() - sent;
+    assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
     assert.equal(result.status, 143, result.stdout + result.stderr);
-    assert.ok(took < STOPPED_WITHIN_MS, `stopped within ${STOPPED_WITHIN_MS} ms, not ${Math.round(took)}`);
     assert.equal(readFileSync(f.calls + ".build-drained", "utf8"), "SIGTERM", "the build received the stop and drained");
     assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
     assert.match(result.stdout, /STOPPED\s+build/);
@@ -237,11 +236,10 @@ for (const how of ["main", "unit"] as const) {
     if (!waiting) { const result = await ended; assert.fail("clippy's admission waits for memory its reading does not show: " + result.stdout + result.stderr); }
     const ledger = f.env.NTS_MEMORY_LEDGER!;
     assert.deepEqual(readLedger(ledger).waiting.map(entry => entry.what), ["inner loop: clippy"]);
-    const sent = stopUnit(t, f.unit, how);
+    const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
-    const took = performance.now() - sent;
+    assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
     assert.equal(result.status, 143, result.stdout + result.stderr);
-    assert.ok(took < STOPPED_WITHIN_MS, `stopped within ${STOPPED_WITHIN_MS} ms, not ${Math.round(took)}`);
     assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] }, "the wait was withdrawn, and nothing was admitted or left held");
     assert.deepEqual(f.cargoCalls().filter(args => args[0] !== "metadata" && args[0] !== "fmt"), [], "neither clippy nor any later phase ran");
     assert.doesNotMatch(result.stdout, /^== build/m, "no later phase was asked for");

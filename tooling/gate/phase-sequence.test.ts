@@ -123,8 +123,8 @@ for(const [signal,status] of [['SIGINT',130],['SIGTERM',143]] as const)test(`a c
 runAsCommand(import.meta.url,async()=>{
  const phases=new PhaseSequence('entry');
  try{
-  await phases.run(${JSON.stringify(command)},${JSON.stringify(args)},{env:process.env});
-  await phases.run('touch',[${JSON.stringify(later)}],{env:process.env});
+  await phases.run(${JSON.stringify(command)},${JSON.stringify(args)},{env:${JSON.stringify(testEnvironment())}});
+  await phases.run('touch',[${JSON.stringify(later)}],{env:${JSON.stringify(testEnvironment())}});
   return phases.stopped?1:0;
  }finally{phases.end();}
 });`);

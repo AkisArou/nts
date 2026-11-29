@@ -121,10 +121,15 @@ const statusOf = (result: PhaseResult): number => {
   return result.status ?? 1;
 };
 
+/** A phase's environment: the run's own, with the phase's owned values. */
+function phaseEnvironment(env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const child={...launchEnvironment};assignOwnedValues(child,env);
+  return child;
+}
+
 async function run(phases: PhaseSequence, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): Promise<number> {
   const invocation=command==='cargo'?[process.execPath,CARGO_OWNER,...args]:[command,...args];
-  const child={...launchEnvironment};assignOwnedValues(child,env);
-  return statusOf(await phases.run(invocation[0]!, invocation.slice(1), { cwd: ROOT, env:child }));
+  return statusOf(await phases.run(invocation[0]!, invocation.slice(1), { cwd: ROOT, env:phaseEnvironment(env) }));
 }
 
 function text(command: string, args: readonly string[], environment?:NodeJS.ProcessEnv): string {
@@ -224,11 +229,12 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
 
   const phases = new PhaseSequence("inner loop");
   try {
-    // main's pinned compiler, once, for every agree run: pin.ts can build it.
+    // main's pinned compiler, once, for every agree run: pin.ts can build it,
+    // in the run's own environment, as every phase runs.
     let before: string | undefined;
     const pinned = async (): Promise<string | undefined> => {
       if (before !== undefined) return before;
-      const result = await phases.run("node", ["tooling/conformance/pin.ts", base], { cwd: ROOT, env: process.env, capture: true });
+      const result = await phases.run("node", ["tooling/conformance/pin.ts", base], { cwd: ROOT, env: phaseEnvironment(), capture: true });
       if (result.stopped) return undefined;
       if (result.status !== 0) throw new Error(`node tooling/conformance/pin.ts ${base}: ${(result.error ? String(result.error) : result.stderr).trim()}`);
       return before = result.stdout.trim().split("\n").at(-1) ?? "";
