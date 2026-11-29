@@ -276,6 +276,8 @@ export class TreeWriteAudit {
   failure: string | undefined;
   /** Each listing's duration, for the run's summary. */
   readonly walksMs: number[] = [];
+  /** When each listing began and ended (the audit's clock), for the run's summary. */
+  readonly walks: { from: number; to: number }[] = [];
   /** The listing in progress, and the one queued behind it that every later request joins. */
   #walking: Promise<void> = Promise.resolve();
   #queued: Promise<void> | undefined;
@@ -297,7 +299,9 @@ export class TreeWriteAudit {
     let listing: TreeListing;
     try { listing = await this.#list(this.root, this.excluded); }
     catch (error) { this.#fail(error); return; }
-    this.walksMs.push(this.#clock() - from);
+    const to = this.#clock();
+    this.walksMs.push(to - from);
+    this.walks.push({ from, to });
     // Unreadable before any step ran: what it hides cannot be compared later.
     const unreadable = [...listing].filter(([, entry]) => entry.unreadable);
     if (unreadable.length) {
@@ -341,6 +345,7 @@ export class TreeWriteAudit {
     catch (error) { this.#fail(error); return; }
     const to = this.#clock();
     this.walksMs.push(to - from);
+    this.walks.push({ from, to });
     const since = this.#listedFrom;
     // The steps that ran at some moment of the interval this listing covers.
     const active = [...this.#windows].filter(([, w]) => w.start <= to && (w.end === null || w.end >= since)).map(([name]) => name);

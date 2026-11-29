@@ -529,6 +529,12 @@ let lifecycle;
 let diagnosticsFailure;
 /** What the steps wrote inside the checked tree (tree-writes.ts); listed before the first step starts. @type {TreeWriteAudit|undefined} */
 let treeAudit;
+/**
+ * Steps that ended and whose listing has not yet come back: their verdict
+ * may still turn FAIL, so nothing that needs or follows them starts, and the
+ * run does not end, until it has. @type {Set<string>}
+ */
+const auditPending = new Set();
 function finish(name, verdict, reason, extra = {}) {
   results.set(name, { verdict, reason, ...extra });
 }
@@ -691,15 +697,15 @@ function blockedBy(step) {
   for (const d of step.needs ?? []) {
     if (!plan.includes(d)) continue;
     const r = results.get(d);
-    if (r === undefined) return { wait: true };
+    if (r === undefined || auditPending.has(d)) return { wait: true };
     if (r.verdict !== "PASS") return { notRun: `needs ${d}, which is ${r.verdict}` };
   }
   for (const d of step.after ?? []) {
-    if (plan.includes(d) && !results.has(d)) return { wait: true };
+    if (plan.includes(d) && (!results.has(d) || auditPending.has(d))) return { wait: true };
   }
   if (step.nts && plan.includes("build")) {
     const r = results.get("build");
-    if (r === undefined) return { wait: true };
+    if (r === undefined || auditPending.has("build")) return { wait: true };
     if (r.verdict !== "PASS") return { notRun: `needs build, which is ${r.verdict}` };
   }
   return null;
@@ -1621,7 +1627,7 @@ function schedule() {
   }
   grant();
   adjustMemory();
-  if (pending.length === 0 && running.size === 0) done();
+  if (pending.length === 0 && running.size === 0 && auditPending.size === 0) done();
   else if (outrankedNow && !summaryWritten) lookAgain();
 }
 
@@ -1767,10 +1773,14 @@ function start(step, slots, rider = false) {
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
     // Drained: nothing of it can write the tree any more. The listing runs
-    // while the rest of its end is recorded; its verdict waits for it.
+    // while the rest of its end is recorded; its verdict waits for it, and
+    // its slot does not: a step started meanwhile is one of that interval's
+    // candidates, and fail-fast still stops it if this verdict turns FAIL.
     treeAudit?.ended(step.name);
     const scanned = treeAudit?.scan();
+    if (scanned) auditPending.add(step.name);
     lifecycle?.finished(step.name);
+    if (!stopping) schedule();
     const wall = (Date.now() - started) / 1000;
     let gnuTime,measurement;
     try { gnuTime=parseGnuTime(readFileSync(timeFile,'utf8')); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
@@ -1868,6 +1878,7 @@ function start(step, slots, rider = false) {
     }
     await scanned;
     failTreeWrites(step.name);
+    auditPending.delete(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
     if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
@@ -1888,7 +1899,7 @@ function start(step, slots, rider = false) {
       stop(FAIL_FAST_STOP);
     }
     if (!stopping) schedule();
-    else if (running.size === 0) done();
+    else if (running.size === 0 && auditPending.size === 0) done();
   };
   child.on("exit", (code, signal) => { void complete(code, signal); });
   child.on("error", error => { void complete(null, null, error); });
@@ -1907,7 +1918,7 @@ function stop(why) {
     try { r.scope.kill(); }
     catch (error) {if(isCommandExit(error))throw error; scopeCleanup = { state: "error", reason: `cannot cancel ${r.scope.slice}: ${error.message}` }; }
   }
-  if (running.size === 0 && !preparing) done();
+  if (running.size === 0 && auditPending.size === 0 && !preparing) done();
 }
 
 // **The binaries every step runs are a copy named by their content**, made once
@@ -2070,7 +2081,7 @@ async function writeSummary() {
     root: ROOT,
     // What the steps wrote inside the tree that no single step is proved to
     // have written, and how long each listing took (tree-writes.ts).
-    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs } : null,
+    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs, walks: treeAudit.walks } : null,
     identities,
     budget: { slots: SLOTS, frontends: FRONTENDS },
     // The run's reservation in the machine's memory ledger: its largest size,

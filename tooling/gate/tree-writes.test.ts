@@ -104,6 +104,21 @@ test('scans requested while one lists share the next listing, which starts after
   assert.deepEqual(audit.shared.map(w=>[w.path,w.candidates]),[['x',['a','b','c']]]);
 });
 
+test('a step started while a listing runs is one of that interval\'s candidates',async()=>{
+  let now=1_000,release:(()=>void)|undefined,calls=0;
+  const listing:TreeListing=new Map([['.',entry(0,'directory')]]);
+  const audit=new TreeWriteAudit('/tree',{excluded:[],clock:()=>now,list:async()=>{calls++;if(calls===2)await new Promise<void>(r=>{release=r;});return new Map(listing);}});
+  await audit.begin();
+  now=2_000;audit.started('a');audit.started('b');
+  now=3_000;audit.ended('b');const scanned=audit.scan();
+  await new Promise(r=>setImmediate(r));
+  // b's slot went to c while b's listing runs; c writes before the listing reaches the path.
+  now=3_100;audit.started('c');listing.set('.nts/x',entry(3_200));
+  now=3_300;release!();await scanned;
+  assert.deepEqual(audit.shared.map(w=>[w.path,w.candidates]),[['.nts/x',['a','b','c']]]);
+  assert.deepEqual(paths(audit.takeWrites('c').shared),['.nts/x']);
+});
+
 test('a removal is dated by its nearest surviving ancestor, and a directory\'s membership is a change of its own',()=>{
   const before:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(0,'directory')],['d/f',entry(0)],['d/e',entry(0,'directory')],['d/e/g',entry(0)]]);
   const after:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(7,'directory')]]);
@@ -248,7 +263,7 @@ test('every known writer names an issue, real steps and narrow patterns',()=>{
  * One gate run in its own unit, over a fixture all.sh whose steps all run
  * `body` (`step` is the step's name, `run` the run directory they share).
  */
-function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void}={}){
+function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before,owned={}}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void;owned?:Record<string,string>}={}){
   const {dir:run,root}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
@@ -283,7 +298,7 @@ fi
 `);
   const base={...fixtureEnvironment(t),HOME:join(run,'home')};
   const directory=join(base.HOME,'.cache/tree-writes');
-  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
+  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{...owned,NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
   before?.(root);
   const unit='nts-1108-tree-writes-'+run.split('/').pop()!+'.service';
   t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
@@ -295,7 +310,7 @@ fi
   const rows=new Map<string,StepRow>(summary.steps.map((row:StepRow)=>[row.name,row]));
   return {status:actual.status,output:actual.stdout+actual.stderr,summary,step:summary.steps[0] as StepRow,rows};
 }
-type StepRow={name:string;verdict:string;reason:string;log:string;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
+type StepRow={name:string;verdict:string;reason:string;log:string;started_at:string;wall:number;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
 /** What the full check and the landing read: the step rows, never the run's own verdict. */
 function consumers(summary:{steps:StepRow[];interrupted?:unknown;fail_fast?:boolean}){
   const full=verdictOf(Object.fromEntries(summary.steps.map(row=>[row.name,row.verdict==='PASS'?'PASS':row.verdict==='FAIL'?'FAIL':'HELD'])));
@@ -409,4 +424,26 @@ test('an entry unreadable before the first step holds the passing step, by name'
   assert.match(step.reason,/^tree audit: the tree audit cannot read locked \(EACCES.*\) before the first step$/);
   assert.match(summary.tree_writes.failure,/cannot read locked/);
   assert.deepEqual(consumers(summary),{full:'held',landing:'none',failed:[]});
+});
+
+test('a step\'s freed slot starts the next step while its listing runs, and that step\'s write is its own',t=>{
+  // One slot: format starts only when rustfmt's slot frees. A large tree
+  // makes the listing rustfmt's end asks for long enough to see that.
+  const {status,output,rows,summary}=gateRun(t,'tree-slot-during-walk',`
+if(step==='format'){fs.writeFileSync(root+'/late','');}`,
+    {steps:'rustfmt format',owned:{NTS_GATE_SLOTS:'1'},before:root=>{
+      for(let d=0;d<40;d++){mkdirSync(join(root,'bulk',String(d)),{recursive:true});for(let f=0;f<500;f++)writeFileSync(join(root,'bulk',String(d),String(f)),'');}
+    }});
+  assert.equal(status,1,output);
+  const first=rows.get('rustfmt')!,second=rows.get('format')!;
+  assert.equal(first.verdict,'PASS',output);
+  // The first listing after the baseline is the one rustfmt's end asked
+  // for; format started before it came back, where waiting for it would
+  // have started format only after its end.
+  const walks:{from:number;to:number}[]=summary.tree_writes.walks;
+  const requested=walks.find(w=>w.from>=Date.parse(first.started_at))!,started=Date.parse(second.started_at);
+  assert.ok(started<requested.to,JSON.stringify({started,walks}));
+  assert.equal(second.verdict,'FAIL',output);
+  assert.match(second.reason,/^wrote inside the checked tree: created late/);
+  assert.deepEqual(summary.tree_writes.shared,[]);
 });
