@@ -790,8 +790,12 @@ What follows from a run:
   fix is a task again: the issue the commit names is reopened, with a comment
   that gives the red steps, their logs, the search and the revert. A commit
   that names no issue leaves a task line in the full check's status, for an
-  issue. When that part goes green with the commit still in, it
-  was no culprit: a revert of it still waiting to land is withdrawn.
+  issue. The controller saves the culprit decision and exact revert before
+  submitting or withdrawing it. Recovery uses that same queue action.
+  Each public notification is claimed in state before sending. A controller
+  interrupted during the notification leaves a task to check whether the
+  issue was told and reopened. When that part goes green with the commit
+  still in, it was no culprit: a revert of it still waiting to land is withdrawn.
 - **Task lines stay open until answered.** Status names each unanswered task
   by its stable ID. An issue number or a named reason closes it; the same
   acknowledgement is idempotent, and a conflicting answer is refused. Open

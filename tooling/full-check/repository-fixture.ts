@@ -171,7 +171,7 @@ export type StubQueue = {
   submitted: { commit: string; first: boolean }[]; withdrawn: string[];
   /** The landing check's answers, by commit, as a test gives them; a submitted commit with none waits. */
   answers: Map<string, LandingAnswer>;
-  submit(commit: string, options?: { first?: boolean }): void;
+  submit(commit: string, options?: { first?: boolean; once?: boolean }): void | null;
   withdraw(commit: string): "withdrawn" | "unknown";
   answer(commit: string): LandingAnswer | "waiting" | null;
   busy(): string | null;
@@ -183,7 +183,11 @@ export function stubQueue(): StubQueue {
   return {
     submitted, withdrawn, answers,
     busy: () => submitted.some(entry => !withdrawn.includes(entry.commit) && !answers.has(entry.commit)) ? "a fixture landing is queued" : null,
-    submit(commit, options) { submitted.push({ commit, first: options?.first === true }); },
+    submit(commit, options) {
+      if (options?.once && submitted.some(entry => entry.commit === commit)) return null;
+      submitted.push({ commit, first: options?.first === true });
+      return undefined;
+    },
     withdraw(commit) {
       if (!submitted.some(entry => entry.commit === commit) || withdrawn.includes(commit)) return "unknown";
       withdrawn.push(commit); return "withdrawn";

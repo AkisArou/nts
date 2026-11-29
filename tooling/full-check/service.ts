@@ -181,6 +181,7 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
       }
       finishProbe(fx, state, active.owner, active.request.steps, active.request.options.tooling, m);
     }
+    await followCulpritAction(fx, state);
     beforeRun(fx);
     if (state.now?.doing === "restarting") { delete state.now; writeState(fx.layout.state, state); }
     return await scheduleCycle(fx, state);
@@ -494,6 +495,7 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
   red.search = { result: await searchAndRevert(fx, state, part, red, new Map()), at: fx.now().toISOString() };
   delete state.searching;
   writeState(fx.layout.state, state);
+  await followCulpritAction(fx, state);
 }
 
 /**
@@ -597,7 +599,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (blocker && main) {
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
-          standDown(fx, state, blocker, main, onMain.conflict);
+          await standDown(fx, state, blocker, main, onMain.conflict);
           return `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${await searchAndRevert(fx, state, part, red, asked)}`;
         }
       }
@@ -623,64 +625,88 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       if (result.dropped) {
         task(fx, state, `- Selection missed a reach: the owed rules say ${result.dropped.map(short).join(", ")} reaches none of ${result.failed.join(", ")}, and the full check's ${part} culprit search proved it turned them red (${red.run}). Declare the reader that reaches them.`);
       }
-      await revertCulprit(fx, state, finding);
+      prepareRevert(fx, state, finding);
       return `culprit ${short(result.commit)}`;
     }
   }
 }
 
-async function revertCulprit(fx: Effects, state: State, finding: Finding): Promise<void> {
+/** Save the finding and exact revert with the search result before publishing either. */
+function prepareRevert(fx: Effects, state: State, finding: Finding): void {
   if (state.culprits.some(c => c.commit === finding.culprit)) {
     fx.log(`${short(finding.culprit)} was already found; its revert is on the way`);
     return;
   }
-  const main = finding.main.through;
-  const made = makeRevert(fx.git, main, finding);
-  if ("conflict" in made) {
-    // No revert can be made: the culprit stands until it is fixed forward,
-    // and its issue is told once.
-    state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: null, reason: made.conflict,
-      found_on: main, ...(finding.failures ? { failures: finding.failures } : {}) });
-    reopen(fx, state, finding, null, made.conflict);
-    return;
-  }
-  // Reachable until it lands: the queue holds a commit, not a branch.
-  fx.git.run(["update-ref", `refs/full-check/reverts/${short(finding.culprit)}`, made.commit]);
-  const submitted = await submitTo(fx.queue, made.commit, { first: true });
-  fx.log(`revert ${short(made.commit)} of ${short(finding.culprit)}: ${submitted.line}`);
-  state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run, found_at: fx.now().toISOString(), revert: made.commit,
-    ...(submitted.submitted ? {} : { reason: submitted.line }), ...(finding.failures ? { failures: finding.failures } : {}) });
-  reopen(fx, state, finding, made.commit);
+  const main = finding.main.through, made = makeRevert(fx.git, main, finding);
+  const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
+  state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
+    found_at: fx.now().toISOString(), revert, ...(why === undefined ? {} : { reason: why, found_on: main }),
+    ...(finding.failures ? { failures: finding.failures } : {}) });
+  state.culpritAction = { culprit: finding.culprit, ...(revert ? { queue: { kind: "submit", revert } } : {}),
+    notice: culpritNotice(fx, finding.culprit, issueComment(finding, revert, why), taskLine(finding, revert, why)) };
 }
 
-/**
- * The culprit's task is open again: each issue its commit names (as fixed, or
- * as "Part of") is reopened with what went red. A commit that names none, or
- * an issue that cannot be told, leaves a task line for an issue instead.
- */
-function reopen(fx: Effects, state: State, finding: Finding, revert: string | null, why?: string): void {
-  const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", finding.culprit]));
-  const told = issues.map(n => fx.issue(n, issueComment(finding, revert, why)));
-  for (const outcome of told) fx.log(outcome.line);
-  if (!told.length || told.some(outcome => !outcome.ok)) task(fx, state, taskLine(finding, revert, why));
+function culpritNotice(fx: Effects, culprit: string, comment: string, task: string): NonNullable<State["culpritAction"]>["notice"] {
+  const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit]));
+  return { issues, comment, task, needsTask: issues.length === 0 };
 }
 
 /**
  * A culprit whose queued revert stopped applying on main: the revert is
  * withdrawn and the culprit stands, awaiting its fix forward (rule of
- * revertCulprit's conflict), and its issue is told once.
+ * prepareRevert's conflict), and its issue is told once.
  */
-function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string): void {
+async function standDown(fx: Effects, state: State, culprit: Culprit, main: string, why: string): Promise<void> {
   const revert = culprit.revert!;
-  const withdrawn = fx.queue.withdraw(revert);
-  fx.git.run(["update-ref", "-d", `refs/full-check/reverts/${short(culprit.commit)}`]);
-  fx.log(`the revert ${short(revert)} of ${short(culprit.commit)} no longer applies on main ${short(main)}: ${why}; it is ${withdrawn === "withdrawn" ? "withdrawn" : "withdrawn when its check ends"}, and ${short(culprit.commit)} is fixed forward`);
-  culprit.revert = null; culprit.reason = why; culprit.found_on = main;
   const told: StandDown = { part: culprit.part, culprit: culprit.commit, subject: fx.git.subject(culprit.commit), steps: culprit.steps, revert, main, why };
-  const issues = issuesNamed(fx.git.run(["log", "-1", "--format=%B", culprit.commit]));
-  const outcomes = issues.map(n => fx.issue(n, standDownComment(told)));
-  for (const outcome of outcomes) fx.log(outcome.line);
-  if (!outcomes.length || outcomes.some(outcome => !outcome.ok)) task(fx, state, standDownLine(told));
+  state.culpritAction = { culprit: culprit.commit, queue: { kind: "withdraw", revert },
+    notice: culpritNotice(fx, culprit.commit, standDownComment(told), standDownLine(told)) };
+  culprit.revert = null; culprit.reason = why; culprit.found_on = main;
+  writeState(fx.layout.state, state);
+  await followCulpritAction(fx, state);
+}
+
+/** Replay the exact landing action. Claim each public notification before sending it. */
+async function followCulpritAction(fx: Effects, state: State): Promise<void> {
+  const action = state.culpritAction;
+  if (!action) return;
+  const culprit = state.culprits.find(c => c.commit === action.culprit);
+  if (!culprit) throw Error(`pending action has no culprit ${action.culprit}`);
+  if (action.queue) {
+    const { kind, revert } = action.queue, ref = `refs/full-check/reverts/${short(culprit.commit)}`;
+    if (kind === "submit") {
+      if (fx.git.commit(ref) !== revert) fx.git.run(["update-ref", ref, revert]);
+      const submitted = await submitTo(fx.queue, revert, { first: true, once: true });
+      if (!submitted.submitted) culprit.reason = submitted.line;
+      fx.log(`revert ${short(revert)} of ${short(culprit.commit)}: ${submitted.line}`);
+    } else {
+      const withdrawn = fx.queue.withdraw(revert, { once: true });
+      if (fx.git.commit(ref) === revert) fx.git.run(["update-ref", "-d", ref, revert]);
+      fx.log(`the revert ${short(revert)} of ${short(culprit.commit)} no longer applies on main ${short(culprit.found_on!)}: ${culprit.reason}; withdrawal ${withdrawn}, and ${short(culprit.commit)} awaits a fix forward`);
+    }
+    delete action.queue;
+    writeState(fx.layout.state, state);
+  }
+  const notice = action.notice;
+  if (notice.inFlight !== undefined) {
+    // GitHub may have accepted the comment before the controller died.
+    // Keep the uncertainty actionable locally, without another public post.
+    taskOnce(fx, state, `${notice.task} Check whether issue #${notice.inFlight} was told and reopened. Its notification was interrupted.`);
+    delete notice.inFlight;
+  }
+  while (notice.issues.length) {
+    const n = notice.issues.shift()!;
+    notice.inFlight = n;
+    writeState(fx.layout.state, state);
+    const outcome = fx.issue(n, notice.comment);
+    if (!outcome.ok) notice.needsTask = true;
+    delete notice.inFlight;
+    writeState(fx.layout.state, state);
+    fx.log(outcome.line);
+  }
+  if (notice.needsTask) task(fx, state, notice.task);
+  delete state.culpritAction;
+  writeState(fx.layout.state, state);
 }
 
 /** A task line, unless the same line is already open. */
@@ -2218,7 +2244,8 @@ async function main(argv: readonly string[]): Promise<number> {
   stamp(`full check: core on main, wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
   if (options.ignored.length) stamp(`ignored obsolete options ${options.ignored.join(" ")}: wide follows verified when idle; benchmarks stay due until the next nightly slot; the current unit definition omits these options`);
   for (;;) {
-    if (!readState(layout.state).measurement && followVerified(fx.git, layout)) return 0;
+    const current = readState(layout.state);
+    if (!current.measurement && !current.culpritAction && followVerified(fx.git, layout)) return 0;
     let did: Awaited<ReturnType<typeof cycle>>;
     try { did = await cycle(fx); }
     catch (error) {

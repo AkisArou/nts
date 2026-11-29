@@ -90,6 +90,7 @@ export type QueueEffects = {
   now: typeof now;
   uuid(): string;
 };
+type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string };
 
 const liveQueueEffects: QueueEffects = {
   mkdir: path => mkdirSync(path, { recursive: true }),
@@ -115,15 +116,30 @@ export class Queue {
   private remove(path:string):void {this.effects.remove(path,this.path("queue-state"));}
 
   /** Queue `sha` to land. `first` puts it ahead of every change waiting (the full check's reverts). */
-  submit(sha: string, options: { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string } = {}): Entry {
-    return this.mutate(()=>{
-      if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`submit wants a full commit id, not ${sha}`);
-      const first = options.first === true;
-      const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`, sha, branch: options.branch ?? null,
-        tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
-      this.record(this.path("queue", `${this.key(entry)}.json`), entry);
-      return entry;
+  submit(sha: string, options: Placement = {}): Entry {
+    return this.mutate(() => this.enqueue(sha, options));
+  }
+
+  /** A caller replaying a durable decision asks for this exact commit once. */
+  submitOnce(sha: string, options: Placement): Entry | null {
+    return this.mutate(() => {
+      this.checkCommit(sha);
+      if (this.checking()?.sha === sha || this.waiting().some(entry => entry.sha === sha) ||
+        this.held().some(entry => entry.sha === sha) || this.results().some(result => result.sha === sha)) return null;
+      return this.enqueue(sha, options);
     });
+  }
+
+  private checkCommit(sha: string): void {
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`submit wants a full commit id, not ${sha}`);
+  }
+  private enqueue(sha: string, options: Placement): Entry {
+    this.checkCommit(sha);
+    const first = options.first === true;
+    const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`, sha, branch: options.branch ?? null,
+      tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
+    this.record(this.path("queue", `${this.key(entry)}.json`), entry);
+    return entry;
   }
   // `0-` sorts ahead of `1-`; among equals, by time and then id.
   private key(entry: Entry): string {
@@ -241,16 +257,24 @@ export class Queue {
    * Publication and this request share the same lock: after main advances,
    * a withdrawal is too late rather than a promise that it cannot land.
    */
-  withdraw(asked: string): "withdrawn" | "requested" | "too-late" | "unknown" {
+  withdraw(asked: string, options: { once?: boolean } = {}): "withdrawn" | "requested" | "too-late" | "unknown" {
     return this.mutate(()=>{
       const found = this.find(asked);
-      if (!found) return this.results().some(e=>e.state==='landed'&&(e.id===asked||(asked.length>=7&&e.sha.startsWith(asked))))?'too-late':"unknown";
+      if (!found) {
+        const results = this.results().filter(e => e.id === asked || (asked.length >= 7 && e.sha.startsWith(asked)));
+        if (results.some(e => e.state === "landed")) return "too-late";
+        if (options.once && results.some(e => e.state === "withdrawn")) return "withdrawn";
+        return "unknown";
+      }
       if(found.where==='checking'&&this.checking()?.phase==='landing')return 'too-late';
       if(found.where==='held'&&this.result(found.entry.id)?.diskHold){
         this.answer(found.entry,{state:'withdrawn',message:'withdrawn while waiting for disk: its run already drained'});return 'withdrawn';
       }
       if(found.where==='checking'||found.where==='held'&&this.withdrawRequested(found.entry.id)){
-        this.record(this.path('withdraw',found.entry.id),{version:1,at:this.effects.now(),request:this.effects.uuid()});return 'requested';
+        if (!options.once || !this.withdrawRequested(found.entry.id)) {
+          this.record(this.path('withdraw',found.entry.id),{version:1,at:this.effects.now(),request:this.effects.uuid()});
+        }
+        return 'requested';
       }
       for (const dir of ["queue", "held"]) for (const name of this.effects.files(this.path(dir))) {
         if (this.effects.readJson<Entry>(this.path(dir, name))?.id === found.entry.id) this.remove(this.path(dir, name));

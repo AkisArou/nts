@@ -35,6 +35,24 @@ test("changes are checked in the order they were queued, and a revert goes first
   assert.throws(() => q.submit("main"), /full commit id/);
 });
 
+test("durable revert actions keep one queue entry and one cancellation request across replay", t => {
+  const dir = home(t), options = { first: true, by: "full-check" }, commit = sha("c");
+  const q = new Queue(dir), entry = q.submitOnce(commit, options)!;
+  assert.equal(new Queue(dir).submitOnce(commit, options), null, "queued");
+  assert.equal(q.take()?.id, entry.id);
+  assert.equal(new Queue(dir).submitOnce(commit, options), null, "checking");
+  assert.equal(q.withdraw(commit, { once: true }), "requested");
+  const marker = q.withdrawalMarker(entry.id);
+  assert.ok(marker);
+  assert.equal(new Queue(dir).withdraw(commit, { once: true }), "requested");
+  assert.equal(q.withdrawalMarker(entry.id), marker);
+  q.answer(q.checking()!, { state: "withdrawn", message: "stopped" });
+  assert.equal(new Queue(dir).withdraw(commit, { once: true }), "withdrawn");
+  assert.equal(new Queue(dir).submitOnce(commit, options), null, "answered");
+  assert.deepEqual(q.waiting(), []);
+  assert.deepEqual(q.results().map(row => row.id), [entry.id]);
+});
+
 test("an answer is durable before the change leaves checking, and a crash puts it back in front", t => {
   const q = new Queue(home(t));
   const a = q.submit(sha("a")), b = q.submit(sha("b"));

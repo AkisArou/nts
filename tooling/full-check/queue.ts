@@ -4,16 +4,17 @@
 // Submitting starts the landing service when none is draining the queue. A
 // revert the full check no longer stands behind is withdrawn. The queue's
 // answers are read back, so a records commit it refused is seen and retried.
-import { LANDING_HOME, Queue, submit, type State } from "../landing/queue.ts";
+import { ensureService, LANDING_HOME, Queue, submit, type State } from "../landing/queue.ts";
+import { sharedCheckout } from "../landing/git.ts";
 
-export type SubmitOptions = { first?: boolean };
+export type SubmitOptions = { first?: boolean; once?: boolean };
 /** The landing owner's result, including publication already past withdrawal. */
 export type Withdrawal = ReturnType<Queue['withdraw']>;
 /** The landing check's answer to a commit: what came of it, when, its message, and main's tip once it landed. */
 export type LandingAnswer = { state: State; at: string; message: string; tip?: string };
 export type LandingQueue = {
   submit(commit: string, options: SubmitOptions): unknown;
-  withdraw(commit: string): Withdrawal;
+  withdraw(commit: string, options?: { once?: boolean }): Withdrawal;
   /** "waiting" while the commit waits or is checked, the landing check's latest answer once it has one, null when the queue has no record of it. */
   answer(commit: string): LandingAnswer | "waiting" | null;
   /** A queued or running landing prevents new wide work, while held answers do not. */
@@ -27,8 +28,15 @@ export type LandingQueue = {
  */
 export function landingQueue(where: { root?: string; home?: string } = {}): LandingQueue {
   return {
-    submit: (commit, options) => submit(commit, { first: options.first === true, by: "full-check", ...where }),
-    withdraw: commit => new Queue(where.home ?? LANDING_HOME).withdraw(commit),
+    submit: (commit, options) => {
+      const placement = { first: options.first === true, by: "full-check" };
+      if (!options.once) return submit(commit, { ...placement, ...where });
+      const root = where.root ?? sharedCheckout(), home = where.home ?? LANDING_HOME;
+      const entry = new Queue(home).submitOnce(commit, placement);
+      ensureService(root, home);
+      return entry;
+    },
+    withdraw: (commit, options) => new Queue(where.home ?? LANDING_HOME).withdraw(commit, options),
     answer: commit => answerOf(new Queue(where.home ?? LANDING_HOME), commit),
     busy: () => {
       const queue = new Queue(where.home ?? LANDING_HOME);
@@ -65,7 +73,8 @@ export function landedTimes(home = LANDING_HOME): Map<string, string> {
 /** Submit, and say what happened in one line; a failure is reported, not thrown. */
 export async function submitTo(queue: Pick<LandingQueue, "submit">, commit: string, options: SubmitOptions): Promise<{ submitted: boolean; line: string }> {
   try {
-    await queue.submit(commit, options);
+    const entry = await queue.submit(commit, options);
+    if (options.once && entry === null) return { submitted: true, line: `the landing queue already knows ${commit}` };
     return { submitted: true, line: `submitted ${commit}${options.first ? " first" : ""} to the landing queue` };
   } catch (error) {
     return { submitted: false, line: `the landing queue refused ${commit}: ${error instanceof Error ? error.message : String(error)}` };

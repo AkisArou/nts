@@ -115,6 +115,61 @@ function detached(fx: Harness, code: string): Harness {
   return fx;
 }
 
+/** Use the durable measurement route with a worker that finishes immediately. */
+function measuredInline(fx: Harness, code: string): Harness {
+  detached(fx, code);
+  const start = fx.units.start.bind(fx.units);
+  fx.units.start = spec => {
+    const error = start(spec);
+    if (!error && spec.name === TEST_MEASUREMENT) {
+      const active = readState(fx.layout.state).measurement!;
+      fx.units.finish(spec.name, () => runMeasurementJob(active, code, fx.gate));
+    }
+    return error;
+  };
+  return fx;
+}
+
+for (const fault of ["submission", "notification"] as const) test(`a controller interrupted after culprit ${fault} applies the recorded decision once`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits(), queue = stubQueue();
+  const good = repo.commit({ "base.txt": "good\n" }, "good");
+  const interrupted = Error(`controller interrupted after ${fault}`);
+  const first = measuredInline(harness(repo, gate, { units, queue, issue: () => {
+    if (fault === "notification") throw interrupted;
+    return { ok: true, line: "fixture issue reopened" };
+  } }), good);
+  await cycle(first);
+  const culprit = repo.commit({ "RED/tests": "" }, "broken\n\nFixes #42");
+  const log = first.log;
+  first.log = line => {
+    log(line);
+    if (fault === "submission" && /^revert .*: submitted /.test(line)) throw interrupted;
+  };
+  await assert.rejects(cycle(first), error => error === interrupted);
+
+  const saved = readState(repo.layout.state);
+  assert.equal(queue.submitted.length, 1);
+  const revert = queue.submitted[0]!.commit;
+
+  // A recomputed commit would now have a different identity.
+  repo.git.env.GIT_COMMITTER_DATE = "2026-11-06T13:00:00Z";
+  const restarted = detached(harness(repo, gate, { units, queue }), good);
+  const measurements = gate.measured.length;
+  await cycle(restarted);
+  assert.equal(await cycle(restarted), "idle");
+  const final = readState(repo.layout.state);
+  assert.deepEqual(queue.submitted, [{ commit: revert, first: true }]);
+  assert.equal(repo.git.commit(`refs/full-check/reverts/${culprit.slice(0, 12)}`), revert);
+  assert.deepEqual([...first.told, ...restarted.told].map(row => row.n), [42]);
+  assert.equal(saved.culprits[0]?.revert, revert);
+  assert.equal(saved.core.last_run?.search?.result, `culprit ${culprit.slice(0, 12)}`);
+  assert.equal(saved.searching, undefined);
+  assert.equal(saved.culpritAction?.notice.inFlight, fault === "notification" ? 42 : undefined);
+  assert.equal(gate.measured.length, measurements);
+  assert.equal(final.culpritAction, undefined);
+  assert.equal(final.tasks.some(task => task.line.includes("issue #42 was told and reopened")), fault === "notification");
+});
+
 test("a lost core unit is held and the normal core retry measures afresh", async t => {
   const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
   const original = repo.commit({"a.txt": "before"}, "before");
@@ -1185,6 +1240,38 @@ test("a queued revert that stops applying on main is withdrawn, its culprit fixe
   assert.ok(fx.lines.some(line => line.includes(`awaiting the fix forward of ${first.slice(0, 12)} on tests`)), fx.lines.join("\n"));
   assert.ok(!fx.lines.some(line => line.startsWith("TASK for an issue:") && line.includes("cannot take")), "no blocked task: the search went on");
   assert.equal(ranges.filter(tip => tip === second).length, 1, "one reach selection for the red run, its stand-down search and every step set included");
+});
+
+test("a controller interrupted after withdrawing a culprit's revert finishes standing it down and continues the search", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits(), queue = stubQueue();
+  const good = repo.commit({ "src.txt": "base\n" }, "good");
+  const fx = measuredInline(harness(repo, gate, { units, queue }), good);
+  await cycle(fx);
+  const first = repo.commit({ "RED/tests": "", "x.txt": "one\n" }, "breaks tests\n\nPart of #872");
+  await cycle(fx);
+  const revert = readState(repo.layout.state).culprits[0]!.revert!;
+  repo.commit({ "x.txt": "two\n" }, "edits the culprit's file");
+  const second = repo.commit({ "RED/typescript-c": "" }, "breaks typescript-c");
+
+  const interrupted = Error("controller interrupted after withdrawal"), log = fx.log;
+  fx.log = line => {
+    log(line);
+    if (line.startsWith("the revert ") && line.includes("withdrawal withdrawn")) throw interrupted;
+  };
+  await assert.rejects(cycle(fx), error => error === interrupted);
+  const saved = readState(repo.layout.state);
+  assert.equal(saved.culprits[0]?.revert, null);
+  assert.equal(saved.searching?.commit, second);
+  assert.deepEqual(queue.withdrawn, [revert]);
+
+  const restarted = detached(harness(repo, gate, { units, queue }), good);
+  assert.equal(await cycle(restarted), "core");
+  const final = readState(repo.layout.state);
+  assert.deepEqual(queue.withdrawn, [revert]);
+  assert.deepEqual(final.culprits.map(c => [c.commit, c.revert === null]), [[first, true], [second, false]]);
+  assert.deepEqual(restarted.told.map(row => row.n), [872]);
+  assert.match(restarted.told[0]!.comment, /no longer applies on main/);
+  assert.equal(final.culpritAction, undefined);
 });
 
 const toolingRaw = (failed: string[]) => [

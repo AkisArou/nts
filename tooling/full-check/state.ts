@@ -194,6 +194,19 @@ export type ProbeMeasurement = {
   names?: [string, string][];
 };
 
+/** Published with the corresponding culprit disposition, before external effects. */
+export type CulpritAction = {
+  culprit: string;
+  queue?: { kind: "submit" | "withdraw"; revert: string };
+  notice: {
+    issues: number[];
+    comment: string;
+    task: string;
+    inFlight?: number;
+    needsTask: boolean;
+  };
+};
+
 export type State = {
   version: 2;
   core: PartState;
@@ -206,6 +219,7 @@ export type State = {
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
   searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe> };
+  culpritAction?: CulpritAction;
   /**
    * The last nightly benchmark attempt that ran, or the night that ended
    * without one, and what came of it: `measured` only when nts-bench kept a
