@@ -123,7 +123,12 @@ export async function runToolingEntry(file:string,progress:(event:'start'|'compl
     events.on('test:complete',data=>{
       owners.file(data);
       const definite=completedTestFailure(data),held=definite?completedHostFault(data):undefined;
-      if(held)instrument??=new HostStateError(held.kind,`${data.name}: ${held.message}`,{cause:held});
+      // One kind holds the file as that kind; host faults of different kinds
+      // (an unanswered manager beside a cgroup that never realized) are a
+      // person's to judge, tooling-setup, never a retry.
+      if(held)instrument=!instrument?new HostStateError(held.kind,`${data.name}: ${held.message}`,{cause:held})
+        :instrument.kind===held.kind?instrument
+        :new HostStateError('tooling-setup',`${instrument.message}; ${data.name}: ${held.message}`,{cause:new AggregateError([instrument,held])});
       if(timedOut(data))unfinished=true;
       const failed=definite&&!held;if(failed)completedFailures++;
       progress('complete',data.testId,data.name,failed);

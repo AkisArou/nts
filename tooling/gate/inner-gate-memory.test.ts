@@ -104,6 +104,8 @@ test("an inner gate run whose reading has no room for it waits in its own ledger
     createInterface({ input: child.stderr }).on("line", seen);
     child.on("close", () => resolve(false));
   });
+  // Awaited below; an assertion that fails first leaves no unhandled rejection.
+  ended.catch(() => {});
   // A unit the manager never started is the manager's fault, raised by its owner.
   if (!waiting) await ended;
   assert.ok(waiting, "the run waits for memory its reading does not show");

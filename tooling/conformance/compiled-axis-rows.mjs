@@ -8,7 +8,7 @@ import { constants } from "node:os";
 
 export const AXIS_PREFIX = "NTS_NODE_AXIS_RESULT ";
 const kinds = ["pass", "fail", "skip", "n/a", "not-measured"];
-const stopKinds = ["hung", "runaway", "tooling-setup", "tooling-cleanup", "memory-pressure"];
+const stopKinds = ["hung", "runaway", "tooling-setup", "tooling-cleanup", "user-manager", "memory-pressure"];
 
 /** Observation failures and externally killed work cannot become artifacts. */
 export function commandObservation(result, before, after, aggregateBefore, aggregateAfter, label) {

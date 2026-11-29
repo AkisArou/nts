@@ -120,6 +120,10 @@ test('a file whose transient unit start a stand-in bus refused is a user-manager
   const async=`test('starts its unit',async()=>{const {ended}=startTransientUnit(['--unit=fixture','--wait','--pipe','true'],{env:${env}});assert.equal((await ended).status,0);});`;
   await assert.rejects(run('held-sync',sync),held,f.text());
   await assert.rejects(run('held-async',async),held,f.text());
+  // Host faults of two kinds in one file are a person's to judge, never a retry.
+  const realization=`test('realization',async()=>{const {HostStateError}=await import(${JSON.stringify(new URL('./host-state.ts',import.meta.url).href)});throw new HostStateError('tooling-setup','resident cap: cgroup realization failed');});`;
+  await assert.rejects(run('mixed',sync+realization),(error:unknown)=>error instanceof ToolingInstrumentError&&error.kind==='tooling-setup'
+    &&/Failed to start transient service unit/.test(error.message)&&/cgroup realization failed/.test(error.message),f.text());
   // The control differs in one thing: a definite assertion failure beside the refused start.
   const red=await run('beside-failure',sync+`test('assertion',()=>{assert.equal(1,2);});`);
   assert.equal(red.status,1,f.text());assert.equal(red.completedFailures,1,f.text());

@@ -4,6 +4,10 @@ import type {SpawnSyncReturns} from 'node:child_process';
 import {hostFault,startTransientUnit,transientUnit,transientUnitFault,userManager,userManagerAnswers,userManagerFailure,UserBusUnreachableError,UserManagerSignalError,type TransientUnitSpawn,type UserManagerSpawn} from './user-manager.ts';
 import {instrumentPolicy} from './step-result.ts';
 import {HostStateError} from './host-state.ts';
+import {chmodSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {testScratch} from './test-scratch.ts';
+import {testEnvironment} from './test-environment.ts';
 import {ToolingInstrumentError} from './step-result.ts';
 
 type Answer={status:number|null;signal?:NodeJS.Signals|null;stdout?:string;stderr?:string;error?:Error};
@@ -137,10 +141,23 @@ test('a transient unit whose start the manager never answered is a bus fault; wh
     'a signal on a scope is its payload\'s');
 });
 
-test('an asynchronous transient unit rejects with the bus fault its own output shows, and its caller still reads the output',async()=>{
-  const ran=startTransientUnit(['--this-option-does-not-exist']);
-  let seen='';ran.child.stderr.on('data',chunk=>{seen+=String(chunk);});
-  const result=await ran.ended;
+test('an asynchronous transient unit rejects with the bus fault its own output shows; a refusal resolves, and its caller still reads the output',async t=>{
+  // A stand-in systemd-run first on PATH, as a timed-out user manager leaves it.
+  const bin=testScratch(t,'transient-unit-bus');
+  const busFirst=(first:string)=>{const env=testEnvironment();return {...env,PATH:`${first}:${env.PATH}`};};
+  writeFileSync(join(bin,'systemd-run'),"#!/bin/sh\necho 'Failed to start transient service unit: Connection timed out' >&2\nexit 1\n");chmodSync(join(bin,'systemd-run'),0o755);
+  const lost=startTransientUnit(['--unit=fixture','--wait','--pipe','true'],{env:busFirst(bin)});
+  let heard='';lost.child.stderr.on('data',chunk=>{heard+=String(chunk);});
+  await assert.rejects(lost.ended,(error:unknown)=>{
+    assert.ok(error instanceof UserBusUnreachableError);assert.equal(error.phase,'tooling-setup');
+    assert.match(error.message,/systemd-run --user --unit=fixture --wait --pipe true: Failed to start transient service unit: Connection timed out \(its unit never started\)$/);
+    return true;
+  });
+  assert.equal(heard,'Failed to start transient service unit: Connection timed out\n','the caller reads the output the owner judged');
+  // The real client refusing an option it does not know: the caller's to judge.
+  const refused=startTransientUnit(['--this-option-does-not-exist']);
+  let seen='';refused.child.stderr.on('data',chunk=>{seen+=String(chunk);});
+  const result=await refused.ended;
   assert.notEqual(result.status,0,'an unknown option is the manager client\'s refusal, not a fault');
   assert.equal(seen,result.stderr,'both the caller and the owner read the whole output');
 });

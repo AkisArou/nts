@@ -1503,11 +1503,15 @@ the tooling strict checker owns the source's type checking.
   the verdict it failed with: a red is measured again at the tip and the last
   green before any culprit is named, which is its retry once the disk is
   back. A `disk-full` an errno reported holds the full check's run.
-- **An unanswered user manager is infrastructure, never a verdict.** Every
-  call to the systemd user manager (`systemctl --user`, `busctl --user`,
-  and `systemd-run --user`'s transient units) goes through
-  `tooling/gate/user-manager.ts`. Only that owner reads the client's own
-  transport-errno lines, since sd-bus reports them in no other form. A
+- **An unanswered user manager is infrastructure, never a verdict.**
+  `tooling/gate/user-manager.ts` is the owner of calls to the systemd user
+  manager (`systemctl --user`, `busctl --user`, and `systemd-run --user`'s
+  transient units), and the one place that reads a client's
+  transport-errno lines, since sd-bus reports them in no other form. The
+  launchers that go through it are the resident census and tooling slices
+  (`tooling/census/worker-memory.ts`, `tooling/gate/scopes/bound-slice.ts`)
+  and tests' units (`tooling/gate/test-unit.ts`). Other call sites still
+  spawn the clients directly, and their failures stay ordinary. A
   manager that did not answer is a `UserManagerError`, whose instrument kind
   is `user-manager`. A manager that answered and refused is the caller's
   failure. A call the manager cannot repeat safely (a transient unit's
@@ -1516,9 +1520,8 @@ the tooling strict checker owns the source's type checking.
   held, and a step whose only problems are such holds publishes a
   `user-manager` instrument. A completed failure anywhere in the step keeps
   it FAIL, and any other problem beside the hold makes it `tooling-setup`.
-  Tests start their units through `tooling/gate/test-unit.ts`. The landing
-  runs a `user-manager` step again once, with the same selection, after the
-  manager answers a liveness call within its bound
+  The landing runs a `user-manager` step again once, with the same
+  selection, after the manager answers a liveness call within its bound
   (`USER_MANAGER_LIVENESS_BOUND_MS`). A second `user-manager` result, or a
   manager still silent at the bound, holds the change by name.
 - **Pool transactions publish state, never scan trees.** The shared

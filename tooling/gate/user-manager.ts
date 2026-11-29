@@ -11,10 +11,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {HostStateError} from './host-state.ts';
 import {hostObservations} from './host-observations.ts';
 
-/** sd-bus's transport errnos, in systemctl's and busctl's whole-line forms.
- * A missing socket or runtime directory ("Failed to connect to bus: No such
- * file or directory") is configuration, and stays a failure. */
-const TRANSPORT=/^(?:Failed to [^:\n]+|Call failed): (?:Transport endpoint is not connected|Connection timed out|Connection refused|Connection reset by peer)$/m;
+/** sd-bus's transport errnos, as its clients print them. A missing socket or
+ * runtime directory ("Failed to connect to bus: No such file or directory")
+ * is configuration, and stays a failure. */
+const TRANSPORT_ERRNO='(?:Transport endpoint is not connected|Connection timed out|Connection refused|Connection reset by peer)';
+/** The errnos in systemctl's and busctl's whole-line forms. */
+const TRANSPORT=new RegExp(`^(?:Failed to [^:\\n]+|Call failed): ${TRANSPORT_ERRNO}$`,'m');
 
 export type UserManagerCommand='systemctl'|'busctl';
 export type UserManagerPhase='tooling-setup'|'tooling-cleanup';
@@ -109,7 +111,6 @@ export function userManager(command:UserManagerCommand,args:readonly string[],
  * output. The query form ends a --wait whose unit's result the manager never
  * returned: what systemd-run then reports is not the payload's status.
  */
-const TRANSPORT_ERRNO='(?:Transport endpoint is not connected|Connection timed out|Connection refused|Connection reset by peer)';
 const START_REFUSED=new RegExp(`^Failed to start transient [a-z]+ unit: ${TRANSPORT_ERRNO}$`);
 const WAIT_LOST=new RegExp(`^Failed to query unit state: ${TRANSPORT_ERRNO}$`);
 export type TransientUnitResult={status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;error?:Error};
