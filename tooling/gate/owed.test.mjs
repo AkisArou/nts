@@ -1109,6 +1109,22 @@ test("the tooling load experiment has exact placement and a manual full round", 
   }
 });
 
+test("the hand-run JVM backend instruments are placed by name, and only those two", () => {
+  for (const added of [false, true]) {
+    for (const path of ["tooling/gate/declines.sh", "tooling/jvm/agrees-with-c.sh"]) {
+      const rules = owed([{path,added}]);
+      assert.ok(!rules.some(rule => rule.full), path);
+      const driver = rules.find(rule => rule.name === "the standalone JVM backend instruments");
+      assert.ok(driver?.arms.some(arm => arm.run.includes("sh tooling/gate/declines.sh")), path);
+      assert.ok(driver?.arms.some(arm => arm.run.includes("sh tooling/jvm/agrees-with-c.sh")), path);
+      superset(gateSteps(rules), ["old-paths", "test-host", "tooling-types"], path);
+    }
+  }
+  // Control: an unlisted sibling instrument still owes the full gate.
+  for (const path of ["tooling/gate/declines-unknown.sh", "tooling/jvm/unknown.sh"])
+    assert.ok(owed([{path,added:true}]).some(rule => rule.full && rule.fallback), path);
+});
+
 test("tool-written result outputs owe tree checks while recorded baselines retain their readers", () => {
   const tree = new Set(["rustfmt","format","reformat","records","old-paths","primitives","config","licenses","audit","test-host","tooling-types","benchmark-identities"]);
   for (const path of ["results/benchmarks/cells.tsv","results/typed-release/cells.tsv","results/suite/corpus.md","results/a-new-tool/measurements.json"]) {
