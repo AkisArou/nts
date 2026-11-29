@@ -15,8 +15,8 @@ import {count,sweep,type CountInput} from './count.ts';
 import {goneFact,runnerHistory,verifiedFact,type Fact,type LegacyGateFacts} from './legacy-gate-bin.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {testScratch} from '../gate/test-scratch.ts';
-import {hostObservations} from '../gate/host-observations.ts';
 import {treeProcessFixture} from '../landing/tree-users-fixture.ts';
+import {observeExecutables} from '../landing/tree-users.ts';
 
 // As the real runner does, it moves to its tree's root as it starts.
 const RUNNER='process.chdir(new URL("../..",import.meta.url).pathname);process.stdin.resume();process.stdout.write("ready\\n");process.stdin.on("end",()=>process.exit(0));\n';
@@ -55,12 +55,13 @@ function fixture(t:TestContext){
   };
   const checkout=(sha:string,dir=join(repo.dir,'checkout-'+sha.slice(0,8)))=>{repo.git(['worktree','add','-q','--detach',dir,sha]);return realpathSync(dir);};
   const verified=(sha:string)=>repo.git(['branch','-f','verified',sha]);
-  // Runners' files were written just before they started; the supplied wall
-  // clock reads a minute later, so each file is older than its process by
-  // that much, as a long-running gate's is.
+  // Runners' files were written just before they started. The supplied boot
+  // time, the kernel's own plus `later`, places each start that much after
+  // its file, as a long-running gate's is; no case reads a wall clock.
+  const boot=observeExecutables('node',{pids:[]}).bootWallMs;
   const facts=(later=60_000):LegacyGateFacts=>({
     verified:()=>verifiedFact(repo.root,{move}),
-    gone:()=>goneFact(bin,{pids,move,history:runnerHistory(repo.root,{move}),wallNow:()=>hostObservations().wallNow()+later}),
+    gone:()=>goneFact(bin,{pids,move,history:runnerHistory(repo.root,{move}),bootWallMs:boot+later}),
   });
   const counted=(legacyGateBin:LegacyGateFacts|undefined)=>count({plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],
     shared:cache,cache,root:cache,main:null,verified:null,slices:[],activeUnits:[],now:0,...(legacyGateBin?{legacyGateBin}:{})} satisfies CountInput,
@@ -174,7 +175,7 @@ test('unobserved owners keep the legacy pins',t=>{
 test('a node process that cannot be read inside an nts cgroup keeps the legacy pins',t=>{
   const f=fixture(t);f.verified(f.move);
   const p=treeProcessFixture(t);
-  writeFileSync(join(p.proc,'uptime'),'1000.00 0.00\n');
+  writeFileSync(join(p.proc,'stat'),'btime 1000\n');
   rmSync(join(p.task,'exe'));symlinkSync('/opt/node/bin/node',join(p.task,'exe'));
   writeFileSync(join(p.task,'cmdline'),'node\0tooling/gate/run.mjs\0');chmodSync(join(p.task,'cmdline'),0);
   const facts:LegacyGateFacts={verified:()=>verifiedFact(f.repo.root,{move:f.move}),gone:()=>goneFact(f.bin,{proc:p.proc,move:f.move,ticksPerSecond:100})};

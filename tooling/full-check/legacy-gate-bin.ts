@@ -20,14 +20,17 @@ import {lstatSync,readdirSync,realpathSync} from 'node:fs';
 import {basename,dirname,isAbsolute,join,resolve,sep} from 'node:path';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {describeUsers,observeExecutables,observeTreeProcesses} from '../landing/tree-users.ts';
-import {hostObservations} from '../gate/host-observations.ts';
 import {commandCpuFrequency} from '../gate/active-process.ts';
 
 /** The commit after which run.mjs writes bin-v2 and never the legacy root. */
 export const LEGACY_PIN_MOVE='9eac32c47a58e107ca1153dae445ecbe41c727cb';
 const RUNNER=join('tooling','gate','run.mjs');
-/** A run.mjs changed within this long of its process's start may be what it loaded. */
-const LOADED_MARGIN_MS=100;
+/** A run.mjs changed within this long before its process's computed start
+ * counts as changed after it. The computed start is never later than the
+ * true one (boot time is whole seconds and the birth whole clock ticks, both
+ * rounded down), so a change within the start's own second or tick already
+ * counts as after it; the margin absorbs a small wall-clock step since. */
+const LOADED_MARGIN_MS=1000;
 
 /** A fact the sweep needs, as observed now: what was seen, or why it does not hold. */
 export type Fact={holds:true;observed:string}|{holds:false;why:string};
@@ -58,8 +61,8 @@ export type RunnerOptions={
   proc?:string;
   /** The process that asks, never a runner of its own. */
   self?:number;
-  /** The wall clock a script's change time is read against. */
-  wallNow?:()=>number;
+  /** The kernel's boot time in wall-clock milliseconds; observed when absent. */
+  bootWallMs?:number;
   ticksPerSecond?:number;
   move?:string;
   git?:GitRead;
@@ -83,14 +86,14 @@ export function runnerHistory(repo:string,{move=LEGACY_PIN_MOVE,ref='main',git=l
 /** `tree` is null when the path the process was started by names no file for certain; `cwd` is its working directory as read. */
 export type Runner={pid:number;script:string|null;tree:string|null;cwd:string;old:string|null};
 
-/** Why the run.mjs a process loaded `startedAgoMs` ago may write the legacy
- * root, or null when main's history or its tree proves it does not. */
-function oldRunner(script:string,startedAgoMs:number,now:number,move:string,git:GitRead,history:RunnerHistory):string|null{
+/** Why the run.mjs a process started at `startedWallMs` loaded may write the
+ * legacy root, or null when main's history or its tree proves it does not. */
+function oldRunner(script:string,startedWallMs:number,move:string,git:GitRead,history:RunnerHistory):string|null{
   let info;
   try{info=lstatSync(script);}catch(error){return `its ${script} is unreadable: ${(error as Error).message}`;}
   if(!info.isFile())return `its ${script} is not a file`;
   // The file is what the process loaded only if nothing changed it since.
-  if(!(now-info.ctimeMs>startedAgoMs+LOADED_MARGIN_MS))return `its ${script} changed after it started`;
+  if(!(info.ctimeMs<startedWallMs-LOADED_MARGIN_MS))return `its ${script} changed after it started`;
   // A copy of a version main held after the move (a fixture's, pinned.sh's) is proved by its bytes.
   if(!('error' in history)){
     const blob=git(dirname(script),['hash-object','--no-filters','--',script]);
@@ -120,11 +123,11 @@ function oldRunner(script:string,startedAgoMs:number,now:number,move:string,git:
  * its code may be from before the move. `unknown` names each process
  * landing/tree-users.ts could not read: it may be one.
  */
-export function observeRunners({pids,proc,self=process.pid,wallNow=()=>hostObservations().wallNow(),ticksPerSecond,move=LEGACY_PIN_MOVE,git=liveGit,history={error:'not read'}}:RunnerOptions={}):{runners:Runner[];unknown:string[]}{
+export function observeRunners({pids,proc,self=process.pid,bootWallMs,ticksPerSecond,move=LEGACY_PIN_MOVE,git=liveGit,history={error:'not read'}}:RunnerOptions={}):{runners:Runner[];unknown:string[]}{
   const reading=observeExecutables('node',{self,...(proc?{proc}:{}),...(pids?{pids}:{})});
-  const frequency=ticksPerSecond??commandCpuFrequency(),now=wallNow(),runners:Runner[]=[];
+  const frequency=ticksPerSecond??commandCpuFrequency(),boot=bootWallMs??reading.bootWallMs,runners:Runner[]=[];
   for(const user of reading.users){
-    const startedAgoMs=reading.uptimeMs-user.started*1000/frequency;
+    const startedWallMs=boot+Math.floor(user.started*1000/frequency);
     for(const arg of user.argv.slice(1)){
       if(basename(arg)!=='run.mjs')continue;
       const unproved=(script:string|null,why:string)=>runners.push({pid:user.pid,script,tree:script&&dirname(dirname(dirname(script))),cwd:user.cwd,old:why});
@@ -142,7 +145,7 @@ export function observeRunners({pids,proc,self=process.pid,wallNow=()=>hostObser
       if(!named.endsWith(sep+RUNNER)&&!script.endsWith(sep+RUNNER))continue;
       // A link may have pointed elsewhere when the process started.
       if(script!==named){unproved(script,`its ${named} is reached through a link (${script})`);continue;}
-      runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),cwd:user.cwd,old:oldRunner(script,startedAgoMs,now,move,git,history)});
+      runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),cwd:user.cwd,old:oldRunner(script,startedWallMs,move,git,history)});
     }
   }
   return {runners,unknown:reading.unreadable.map(error=>error.message)};

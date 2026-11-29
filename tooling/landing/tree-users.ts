@@ -237,7 +237,10 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
  * judges what script it runs: its birth in clock ticks since boot, command
  * line and working directory. */
 export type ExecutableUser={pid:number;started:number;exe:string;argv:string[];cwd:string};
-export type ExecutableObservation={uptimeMs:number;users:ExecutableUser[];unreadable:Error[]};
+/** `bootWallMs` is the kernel's boot time (/proc/stat btime) in wall-clock
+ * milliseconds; it is whole seconds, rounded down, so a birth computed from
+ * it is never later than the true one. */
+export type ExecutableObservation={bootWallMs:number;users:ExecutableUser[];unreadable:Error[]};
 /**
  * Every live process of this user whose executable's file name is `name`,
  * with the same reading rule as observeTreeProcesses: a process that left is
@@ -246,8 +249,9 @@ export type ExecutableObservation={uptimeMs:number;users:ExecutableUser[];unread
  */
 export function observeExecutables(name:string,{proc=PROC,self,pids,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions={}):ExecutableObservation{
   const unreadable:Error[]=[],users:ExecutableUser[]=[];
-  const uptimeMs=Number(procText(join(proc,'uptime'),files).split(' ')[0])*1000;
-  if(!Number.isFinite(uptimeMs))throw new OwnershipObservationFailure('unreadable uptime');
+  const btime=/^btime (\d+)$/m.exec(procText(join(proc,'stat'),files))?.[1];
+  if(btime===undefined)throw new OwnershipObservationFailure('unreadable boot time');
+  const bootWallMs=Number(btime)*1000;
   for(const [number,stat] of ownProcessStats({proc,self,pids,cgroups,files},unreadable)){
     if(!stat.live)continue;
     const dir=join(proc,String(number)),birth=String(stat.started);
@@ -272,7 +276,7 @@ export function observeExecutables(name:string,{proc=PROC,self,pids,cgroups,file
     }
   }
   users.sort((a,b)=>a.pid-b.pid);
-  return {uptimeMs,users,unreadable};
+  return {bootWallMs,users,unreadable};
 }
 function complete(reading:TreeProcessObservation):void{
   if(reading.unreadable.length)throw new TreeOwnershipUnavailable(reading.unreadable);
