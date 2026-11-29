@@ -1,6 +1,6 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
 // The full check's systemd user units: the controller, one long-running
-// service at low priority from a controller worktree of its own at `verified`;
+// service at low priority, with a supervisor entry that selects the controller's code;
 // the hourly count and daily disk census, started by their own timers; and each part's records
 // unit, the gate measurement unit and the nightly benchmarks' unit, which the controller starts itself
 // (service.ts, background.ts) and so are not installed.
@@ -31,7 +31,7 @@ import { linkInputs } from "../landing/pool.ts";
 import { DEFAULT_SCHEDULE, parseTimes, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, type Layout, type Part } from "./state.ts";
 import { DISK_CENSUS_UNIT } from "./layout.ts";
-export { DISK_CENSUS_UNIT };
+export { DISK_CENSUS_UNIT, MEASUREMENT_UNIT } from "./layout.ts";
 
 export const UNIT = "nts-full-check";
 /** The hourly count's service, and the timer of that name that starts it (service.ts --count). */
@@ -40,8 +40,6 @@ export const COUNT_UNIT = `${UNIT}-count`;
 export const recordsUnitName = (part: Part) => `${UNIT}-records-${part}`;
 /** The nightly benchmarks' unit (service.ts, bench.ts): one at a time. */
 export const BENCH_UNIT = `${UNIT}-bench`;
-/** Core, wide and culprit probes share one gate tree and one measurement unit. */
-export const MEASUREMENT_UNIT = `${UNIT}-gate`;
 
 /** The slice the full check's own units run in: its rank's (ranks.ts's RANK_SLICES). */
 export const UNIT_SLICE = `Slice=${RANK_SLICES["full-check"]}`;
@@ -97,8 +95,7 @@ export function unitText(options: UnitOptions): string {
 
 /**
  * The count's service: service.ts --count once, from the controller's tree,
- * holding that tree's lock shared while it reads it, so the controller never
- * moves the tree to `verified` under it (service.ts's followVerified). A count
+ * holding the tree lock shared while it reads the selected code. A count
  * that hangs is stopped after half an hour, and the next hour counts again.
  */
 type TimedServiceOptions = Pick<UnitOptions, "node" | "layout" | "env"> & { flock: string };

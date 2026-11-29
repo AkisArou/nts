@@ -22,7 +22,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerTarget, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, followVerified, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
@@ -112,7 +112,7 @@ function commitAt(repo: Repository, at: string, subject: string): string {
 
 const TEST_MEASUREMENT = "nts-test-full-check-gate";
 function detached(fx: Harness, code: string): Harness {
-  fx.measurement = { unit: TEST_MEASUREMENT, code: () => code, wait: () => new Promise(() => {}) };
+  fx.measurement = { unit: TEST_MEASUREMENT, code: () => code, source: () => fx.git.cwd, wait: () => new Promise(() => {}) };
   return fx;
 }
 
@@ -326,7 +326,7 @@ runAsCommand(import.meta.url, async () => {
     landedTimes: () => new Map([[p.candidate, "2026-11-29T04:00:00Z"]]),
     restartTarget: () => role === "restart" ? p.candidate : null, schedule: { nightly: "03:00" },
     push: () => ({ ok: true, line: "fixture push" }), log: console.log,
-    measurement: p.independent ? { unit: p.worker, code: () => p.code, wait: () => waitForControllerCycle(20) } : undefined,
+    measurement: p.independent ? { unit: p.worker, code: () => p.code, source: () => git.cwd, wait: () => waitForControllerCycle(20) } : undefined,
   };
   let did = await cycle(fx);
   if (role === "restart") {
@@ -2672,118 +2672,97 @@ test("cache upkeep runs with the hourly count, and its warnings never change the
   assert.ok(fx.lines.some(line => line.includes("unreadable private cache")));
 });
 
-test("the controller follows verified with the inputs its new code needs, or stays on its own code", t => {
-  const repo = repository(t);
-  const first = repo.commit({ "a.txt": "1\n" }, "first"), second = repo.commit({ "a.txt": "2\n" }, "second");
-  repo.git.run(["branch", "verified", second]);
-  repo.git.run(["checkout", "-q", "--detach", first]);
-  const layout = { ...repo.layout, controller: repo.dir }, linked: string[] = [];
-  const refuse = (tree: string) => {
-    const at = new Git(tree, repo.git.env).commit("HEAD")!; linked.push(at);
-    if (at === second) throw new Error("dependency-inputs.ts --offline: a package is not in the registry cache");
+for (const part of ["core", "wide"] as const) test(`main moving during ${part} preparation hands off before launching the gate`, async t => {
+  const repo = repository(t), first = repo.commit({"a.txt": "1"}, "one"), second = repo.commit({"a.txt": "2"}, "two");
+  repo.git.run(["branch", "verified", first]);
+  repo.git.run(["update-ref", "refs/heads/main", first]);
+  const gate = fakeGate(repo), fx = harness(repo, gate, {idle: part === "wide"});
+  if (part === "wide") {
+    const state = emptyState();
+    state.core.last_run = {commit: first, at: fx.now().toISOString(), run: "", verdict: "green", failed: []};
+    writeState(repo.layout.state, state);
+  }
+  fx.restartTarget = () => repo.git.commit("main") === second ? second : null;
+  const steps = gate.steps;
+  gate.steps = commit => { repo.git.run(["update-ref", "refs/heads/main", second]); return steps(commit); };
+  assert.equal(await cycle(fx), "restart");
+  assert.deepEqual(gate.measured, []);
+  assert.equal(readState(repo.layout.state)[part].last_run, undefined);
+  assert.equal(readState(repo.layout.state).now, undefined);
+});
+
+test("a main switch adopts the existing measurement from its original code tree", async t => {
+  const repo = repository(t), first = repo.commit({"a.txt": "1"}, "one"), second = repo.commit({"a.txt": "2"}, "two");
+  repo.git.run(["update-ref", "refs/heads/main", first]);
+  const gate = fakeGate(repo), units = stubUnits();
+  const old = detached(harness(repo, gate, {units}), first);
+  old.measurement!.source = commit => { assert.equal(commit, first); return repo.layout.measurementCode; };
+  old.restartTarget = () => repo.git.commit("main") === second ? second : null;
+  const start = units.start.bind(units);
+  units.start = spec => {
+    const result = start(spec);
+    assert.equal(spec.cwd, repo.layout.measurementCode);
+    assert.ok(spec.command.includes(join(repo.layout.measurementCode, "tooling/full-check/measure.ts")));
+    assert.ok(spec.command.includes(repo.layout.measurementCode + ".lock"));
+    repo.git.run(["update-ref", "refs/heads/main", second]);
+    return result;
   };
-  // Inputs that cannot be linked keep the code that runs: the tree goes back, its own inputs linked again.
-  assert.equal(followVerified(repo.git, layout, repo.dir, refuse), false);
-  assert.equal(repo.git.commit("HEAD"), first);
-  assert.deepEqual(linked, [second, first]);
-  linked.length = 0;
-  assert.equal(followVerified(repo.git, layout, repo.dir, tree => { linked.push(new Git(tree, repo.git.env).commit("HEAD")!); }), true);
-  assert.equal(repo.git.commit("HEAD"), second);
-  assert.deepEqual(linked, [second], "the new code's inputs are linked after its checkout");
-  // A service that does not run from the controller never moves it.
-  assert.equal(followVerified(repo.git, { ...layout, controller: join(repo.root, "elsewhere") }, repo.dir, () => assert.fail("linked")), false);
+  assert.equal(await cycle(old), "restart");
+  const active = readState(repo.layout.state).measurement!;
+  assert.equal(active.request.controller, first);
+  const next = detached(harness(repo, gate, {units}), second);
+  assert.equal(await cycle(next), "idle");
+  assert.deepEqual(readState(repo.layout.state).measurement, active);
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+  assert.equal(await cycle(next), "core");
+  assert.equal(readState(repo.layout.state).core.last_green?.commit, first);
+  assert.equal(units.specs.length, 1);
 });
 
-test("the controller moves to verified only while no count reads its tree", t => {
-  const repo = repository(t);
-  const first = repo.commit({ "a.txt": "1\n" }, "first"), second = repo.commit({ "a.txt": "2\n" }, "second");
-  repo.git.run(["branch", "verified", second]);
-  repo.git.run(["checkout", "-q", "--detach", first]);
-  const layout = { ...repo.layout, controller: repo.dir };
-  const releaseCount = repo.holdShared(layout.controllerLock);
-  const linked: string[] = [], link = (tree: string) => { linked.push(new Git(tree, repo.git.env).commit("HEAD")!); };
-  assert.equal(followVerified(repo.git, layout, repo.dir, link), false);
-  assert.deepEqual([repo.git.commit("HEAD"), linked], [first, []], "the tree does not move while the count reads it");
-  releaseCount();
-  assert.equal(followVerified(repo.git, layout, repo.dir, link), true);
-  assert.deepEqual([repo.git.commit("HEAD"), linked], [second, [second]]);
-  const after = GateResource.tryAcquire(layout.controllerLock);
-  assert.ok(after, "and the controller let it go");
-  after.close();
-});
+for (const interrupt of ["initial", "historical"]) test(`a red core's culprit search replays its ${interrupt} probe after a main switch`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits(), queue = stubQueue();
+  const good = repo.commit({"src.txt": "good"}, "good");
+  assert.equal(await cycle(harness(repo, gate, {units, queue})), "core");
+  repo.commit({"src.txt": "still good"}, "green parent");
+  const red = repo.commit({"RED/tests": ""}, "makes tests red");
+  let moved: string | null = null, held: ReturnType<typeof readState>["measurement"], reachCalls = 0, probes = 0;
+  const options = {units, queue, reachEach: (_good: string, _tip: string, commits: string[]) => {
+    reachCalls++;
+    return commits.map(() => null);
+  }};
+  const old = detached(harness(repo, gate, options), red);
+  old.restartTarget = () => moved;
+  const start = units.start.bind(units);
+  units.start = spec => {
+    const error = start(spec);
+    assert.equal(error, null);
+    const active = readState(repo.layout.state).measurement!;
+    if (typeof active.owner !== "string" && ++probes === (interrupt === "initial" ? 1 : 2)) {
+      held = active;
+      moved = repo.commit({"unrelated.txt": "another landing"}, "moves main during the first probe");
+    } else units.finish(spec.name, () => runMeasurementJob(active, active.request.controller, gate));
+    return null;
+  };
 
-test("a pending restart waits for the controller lock without starting a run or recording a hold", async t => {
-  const repo=repository(t),first=repo.commit({"a.txt":"1\n"},"first"),second=repo.commit({"a.txt":"2\n"},"second");
-  repo.git.run(["branch","verified",second]);
-  repo.git.run(["checkout","-q","--detach",first]);
-  const gate=fakeGate(repo),fx=harness(repo,gate);
-  fx.layout={...repo.layout,controller:repo.dir};
-  fx.restartTarget=()=>controllerTarget(repo.git,fx.layout,repo.dir);
-  const count=GateResource.tryAcquire(fx.layout.controllerLock);
-  assert.ok(count);
-  try {
-    assert.equal(followVerified(repo.git,fx.layout,repo.dir,()=>assert.fail("locked")),false);
-    assert.equal(await cycle(fx),"restart");
-    assert.equal(await cycle(fx),"restart");
-    assert.deepEqual(gate.measured,[]);
-    const state=readState(repo.layout.state);
-    assert.equal(state.core.last_run,undefined);
-    assert.equal(state.wide.last_run,undefined);
-    assert.deepEqual(state.now,{doing:"restarting",commit:second,since:fx.now().toISOString()});
-    const status=fullCheckStatus(state,{main:second,verified:second,unverified:[],landedAt:()=>fx.now().toISOString(),controller:{pid:42,alive:true},count:null,now:fx.now()});
-    assert.ok(statusText(status).includes(`restarting for verified ${second}`));
-    assert.equal(fx.lines.filter(line=>line.startsWith("restarting for verified")).length,1);
-  } finally { count.close(); }
-  assert.equal(followVerified(repo.git,fx.layout,repo.dir,()=>{}),true);
-  assert.equal(controllerTarget(repo.git,fx.layout,repo.dir),null);
-});
-
-for(const part of ["core","wide"] as const)test(`verified moving during ${part} preparation restarts before the gate launch`,async t=>{
-  const repo=repository(t),first=repo.commit({"a.txt":"1\n"},"first"),second=repo.commit({"a.txt":"2\n"},"second");
-  repo.git.run(["branch","verified",first]);
-  repo.git.run(["checkout","-q","--detach",first]);
-  const gate=fakeGate(repo),fx=harness(repo,gate,{idle:part==="wide"});
-  fx.layout={...repo.layout,controller:repo.dir};
-  fx.restartTarget=()=>controllerTarget(repo.git,fx.layout,repo.dir);
-  const steps=gate.steps;
-  gate.steps=commit=>{repo.git.run(["update-ref","refs/heads/verified",second]);return steps(commit);};
-  assert.equal(await cycle(fx),"restart");
-  assert.deepEqual(gate.measured,[]);
-  assert.equal(readState(repo.layout.state)[part].last_run,undefined);
-  assert.equal(readState(repo.layout.state).now?.doing,"restarting");
-});
-
-test("verified moving before a culprit probe restarts without a probe or a false held result",async t=>{
-  const repo=repository(t),first=repo.commit({"a.txt":"1\n"},"first"),gate=fakeGate(repo),fx=harness(repo,gate);
-  assert.equal(await cycle(fx),"core");
-  const red=repo.commit({"RED/tests":"red\n"},"red");
-  repo.git.run(["checkout","-q","--detach",first]);
-  fx.layout={...repo.layout,controller:repo.dir};
-  fx.restartTarget=()=>controllerTarget(repo.git,fx.layout,repo.dir);
-  const steps=gate.steps;let preparations=0;
-  gate.steps=commit=>{if(++preparations===2)repo.git.run(["update-ref","refs/heads/verified",red]);return steps(commit);};
-  assert.equal(await cycle(fx),"restart");
-  assert.deepEqual(gate.measured.map(row=>row.label),["core","core"]);
-  const state=readState(repo.layout.state);
-  assert.equal(state.core.last_run?.verdict,"red","the completed red is preserved");
-  assert.equal(state.core.last_run?.search,undefined,"no held search was fabricated");
-  assert.equal(state.now?.doing,"restarting");
-});
-
-test("an in-flight core finishes normally when verified moves and the next run waits for restart",async t=>{
-  const repo=repository(t),first=repo.commit({"a.txt":"1\n"},"first"),second=repo.commit({"a.txt":"2\n"},"second");
-  repo.git.run(["branch","verified",first]);
-  repo.git.run(["checkout","-q","--detach",first]);
-  const gate=fakeGate(repo),fx=harness(repo,gate);
-  fx.layout={...repo.layout,controller:repo.dir};
-  fx.restartTarget=()=>controllerTarget(repo.git,fx.layout,repo.dir);
-  const run=gate.run;
-  gate.run=(...args)=>{repo.git.run(["update-ref","refs/heads/verified",second]);return run(...args);};
-  assert.equal(await cycle(fx),"core");
-  assert.equal(readState(repo.layout.state).core.last_run?.verdict,"green");
-  assert.equal(await cycle(fx),"restart");
-  assert.equal(gate.measured.length,1);
-  assert.equal(readState(repo.layout.state).core.last_run?.verdict,"green");
+  assert.equal(await cycle(old), "restart");
+  assert.ok(held);
+  if (interrupt === "initial") assert.equal(held.request.commit, red);
+  else assert.ok(reachCalls > 0, "the outgoing controller selected range reach before the handoff");
+  assert.equal(held.request.controller, red);
+  assert.equal(readState(repo.layout.state).searching?.start, red);
+  const next = detached(harness(repo, gate, options), moved!);
+  next.reaches = () => false;
+  assert.equal(await cycle(next), "idle");
+  assert.deepEqual(readState(repo.layout.state).measurement, held);
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(held!, red, gate));
+  assert.equal(await cycle(next), "core");
+  const state = readState(repo.layout.state);
+  assert.equal(state.core.last_run?.search?.result, `culprit ${red.slice(0, 12)}`);
+  assert.equal(state.searching, undefined);
+  assert.equal(reachCalls, 1);
+  assert.ok(next.lines.some(line => line.includes(`valid through ${moved!.slice(0, 12)}; probe`)));
+  assert.equal(gate.measured.filter(row => row.label === "core-probe" && row.commit === red).length, 1);
+  assert.equal(state.core.last_green?.commit, good);
 });
 
 test("a culprit its own part is green after is cleared and its waiting revert withdrawn, though the other part was never green", async t => {

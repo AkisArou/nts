@@ -3,6 +3,7 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 
 export const DISK_CENSUS_UNIT='nts-full-check-disk-census';
+export const MEASUREMENT_UNIT='nts-full-check-gate';
 
 export type Layout = {
   /** ~/.cache/nts-full-check: everything the full check owns. */
@@ -11,14 +12,15 @@ export type Layout = {
   tree: string;
   /** Its cargo target. */
   target: string;
-  /** The worktree the service's own code runs from, at `verified`. */
+  /** The installed entry and supervisor, updated from verified. */
   controller: string;
-  /**
-   * Held shared by a process that reads the controller's tree while the
-   * service runs (the hourly count), and alone by the service to move that
-   * tree to `verified` (service.ts's followVerified).
-   */
+  /** The selected controller child, at main or the verified fallback. */
+  controllerRun: string;
+  /** Shared by the count and legacy gate workers, exclusive during a controller checkout. */
   controllerLock: string;
+  controllerReceipt: string;
+  /** A measurement reads its controller sources here until its unit is gone. */
+  measurementCode: string;
   /**
    * Each part's records tree: its records unit records there at the run's
    * commit, and the controller applies their delta there on main. Each builds
@@ -51,7 +53,10 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     tree: join(home, "tree"),
     target: join(home, "target"),
     controller: join(home, "controller"),
+    controllerRun: join(home, "controller-run"),
     controllerLock: join(home, "controller.lock"),
+    controllerReceipt: join(home, "controller-selection.json"),
+    measurementCode: join(home, "measurement-code"),
     records: { core: join(home, "records", "core"), wide: join(home, "records", "wide") },
     bench: join(home, "bench"),
     runs: join(home, "runs"),

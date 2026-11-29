@@ -18,9 +18,8 @@ import {versionedRecord,withStateWrite} from '../gate/state-file.ts';
 //
 // The work writes its outcome itself, whole, as its last act (writeOutcome),
 // so an outcome is always all of one run's and never half of one. It runs the
-// code of a tree that only it uses while it runs, never the controller's: the
-// controller's tree moves to `verified` under it (service.ts's followVerified),
-// and a process that reads a tree while it moves reads two versions of it. A
+// code of a tree reserved for it while it runs, so a controller handoff can
+// join and update the controller without changing the background job's files. A
 // unit past its hang guard (its RuntimeMaxSec) is stopped, and ends as any
 // stopped unit does: gone, with no outcome, not measured.
 //

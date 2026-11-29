@@ -5456,3 +5456,20 @@ as one assertion inside the tooling suite, became the `test-timing` step,
 owed by the test files and fixture modules it reads and by its own modules;
 its unit cases stay in the suite. A dry run's tree checks run to the end
 (no fail-fast) so one run names every red audit; the landing keeps fail-fast.
+
+## The full-check controller follows landed main (11-29)
+
+The owner chose landed main as the controller's source. Five stalls in two
+days came from requiring verified to contain repairs to the controller
+before it could use them to advance verified. This supersedes the previous
+controller adoption rule. Landings touching the full check already run its
+tests and the services smoke. Culprit reverts still require the separate
+proof.
+
+The installed supervisor joins each controller child before changing its
+checkout. It falls back to a distinct verified revision after three failed
+starts or crashes on the same main SHA. Five minutes of ready uptime clear
+the streak. Status names the fallback and failed main. The next landing
+gives main a fresh trial. The supervisor takes its own updates from
+verified. Measurements, records and benchmarks keep their independent
+unit lifetimes and are adopted by name.

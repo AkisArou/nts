@@ -5,7 +5,7 @@ import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
 import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
@@ -304,15 +304,15 @@ export function newMeasurement(unit: string, runs: string, at: Date, { lastGreen
   return { job: newJob(unit, join(run, OUTCOME), at), request: { version: 1, id, ...work, ...(lastGreen ? { lastGreen } : {}) } };
 }
 
-export function measurementUnit(layout: Layout, controller: string, active: MeasurementJob, node: string): UnitSpec {
+export function measurementUnit(controller: string, active: MeasurementJob, node: string): UnitSpec {
   const dir = dirname(active.job.outcome), file = join(dir, REQUEST);
   versionedRecord(file, 1, active.request);
   return {
     name: active.job.unit,
     rank: active.request.options.rank,
     cwd: controller,
-    command: [hostTool("flock", process.env), "--shared", "--no-fork", layout.controllerLock,
-      node, fileURLToPath(WORKER), file],
+    command: [hostTool("flock", process.env), "--shared", "--no-fork", `${controller}.lock`,
+      node, join(controller, relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(WORKER))), file],
     log: join(dir, "measurement.unit.log"),
   };
 }
@@ -353,8 +353,9 @@ function heldMeasurement(commit: string, run: string, steps: readonly string[], 
 
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
-/** The floor of a run's stall bound; over the machine's width, of its CPU bound; and thrice, of its lifecycle bound. */
+/** The floor of a run's stall bound and, over the machine's width, its CPU bound. */
 export const RUN_BOUND_FLOOR_S = 15 * 60;
+export const RUN_LIFECYCLE_FLOOR_S = 3 * RUN_BOUND_FLOOR_S;
 
 /**
  * A run's bounds (measure-command.ts). Its stall bound is three times the last
@@ -395,7 +396,7 @@ export function fullCheckBound(lastGreen: RunRecord | undefined, steps: readonly
   if (!Number.isSafeInteger(width) || width <= 0) throw new Error(`a full-check CPU bound needs the machine's width, not ${String(width)}`);
   const stall_s = Math.ceil(Math.max(RUN_BOUND_FLOOR_S, 3 * wall));
   return {
-    stall_s, lifecycle_s: Math.max(stall_s, 3 * RUN_BOUND_FLOOR_S),
+    stall_s, lifecycle_s: Math.max(stall_s, RUN_LIFECYCLE_FLOOR_S),
     cpu_s: cpu === undefined ? null : Math.ceil(Math.max(RUN_BOUND_FLOOR_S * width, 3 * cpu)),
   };
 }

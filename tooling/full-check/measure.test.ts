@@ -19,7 +19,8 @@ import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
-import { readState } from "./state.ts";
+import { selectController } from "./controller.ts";
+import { emptyState, readState } from "./state.ts";
 import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry } from "../gate/memory-ledger.ts";
 import { childSlice } from "../gate/tooling-slice.ts";
 import { RANK_SLICES } from "../gate/ranks.ts";
@@ -205,6 +206,20 @@ test("a run whose own request waits behind a never-released higher-ranked one is
     measurement:live,now:new Date(live.progress.updated_at)});
   assert.match(statusText(status),new RegExp(`^measuring: ${run} \\(full-check rank\\): ran 0 cpu-s in 5 s, stalled 0 of 3 s, lost 0 s to higher-ranked CPU work, waited memory 5 s; `
     +`its request gate run of the full check \\(own\\) waits behind a landing that never ends \\(landing, landing\\) since \\S+, 0 min$`,"m"));
+});
+
+for (const lifecycle of [null, 12]) test(`the handoff diagnostic uses the live measurement's ${lifecycle === null ? "stall" : "lifecycle"} bound`, () => {
+  const m = observedMeasurement(9, lifecycle);
+  m.sample(0);
+  const target = "f".repeat(40), bound = lifecycle ?? 9;
+  const selection = {...selectController({main: COMMIT, verified: null}, null),
+    handoff: {target, since: new Date(0).toISOString()}};
+  const render = (age: number) => statusText(fullCheckStatus(emptyState(), {
+    main: target, verified: null, unverified: null, landedAt: () => "", controller: {pid: 1, alive: true},
+    count: null, selection, measurement: {run: "/fixture", progress: m.progress(true)}, now: new Date(age),
+  }));
+  assert.doesNotMatch(render(bound * 1000 - 1), /handoff exceeds/);
+  assert.match(render(bound * 1000), new RegExp(`handoff exceeds the measurement inactivity bound \\(${bound} s\\)`));
 });
 
 for(const slow of [false,true])test(`a run holding memory at no CPU, which a higher-ranked request waits on, is held at its stall bound${slow?", however slowly it came to hold it,":""} and the request then goes ahead`,t=>{

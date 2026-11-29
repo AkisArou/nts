@@ -12,7 +12,7 @@ import {createHash} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Job } from "./background.ts";
-import type { Probe, ProbeVerdict } from "./culprit.ts";
+import type { Probe, ProbeVerdict, Reach } from "./culprit.ts";
 import type { MeasurementJob } from "./measure.ts";
 import type { LandingAnswer } from "./queue.ts";
 
@@ -222,7 +222,8 @@ export type State = {
   probes: ProbeRecord[];
   measurement?: ActiveMeasurement;
   /** An interrupted search can replay its exact probes, including fresh proof runs. */
-  searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe> };
+  searching?: { part: Part; commit: string; run: string; probes: Record<string, Probe>;
+    start?: string; decision?: string; reach?: Record<string, Reach[]> };
   culpritAction?: CulpritAction;
   /**
    * The last nightly benchmark attempt that ran, or the night that ended

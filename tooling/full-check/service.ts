@@ -3,7 +3,7 @@ import {pruneRawCosts,type CostRetention} from './cost-retention.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
 // The full check after landing (docs/workflow.md, "After landing: the full
 // check"): one service, run by the systemd user unit nts-full-check (unit.ts),
-// at low priority in its own tree and target under ~/.cache/nts-full-check.
+// at low priority in its own trees and target under ~/.cache/nts-full-check.
 // What takes hours beside it runs in units of its own (background.ts): each
 // part's records run and the nightly benchmarks, which the controller starts
 // and adopts by name, and the hourly count, which its own timer starts.
@@ -68,10 +68,8 @@ import {declaredRunRoots,readKeep} from './keep.ts';
 //
 // A unit's command line (--record, --benchmarks and their values) and its
 // outcome (RecordsOutcome, MeasureOutcome) are a cross-version contract: the
-// unit runs its tree's code, the commit it works at, while the controller
-// that starts it runs `verified`'s, which is the same or older, and a
-// controller restarted on newer code may start it once more or read what it
-// wrote.
+// unit runs its tree's code. The controller on main or its verified fallback
+// may start it once more or read what an earlier controller left.
 import { spawnSync } from "node:child_process";
 import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
@@ -83,20 +81,20 @@ import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
-import { GateResource } from "../gate/gate-resource.ts";
 import { readLedger, reserveJob, type Priority } from "../gate/memory-ledger.ts";
 import {nodeToolchain} from '../gate/toolchain.ts';
 import { sharedCheckout } from "../landing/git.ts";
-import { linkInputs, Pool, POOL_HOME, pruneLines, type Inputs } from "../landing/pool.ts";
+import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
 import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
+import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
 import { aim, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
-import { FULL_CHECK_RANK, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities,
+import { FULL_CHECK_RANK, measurementResult, measurementUnit, newMeasurement, pinnedGate, readFailureIdentities, RUN_LIFECYCLE_FLOOR_S,
   TOOLING_RAW_LOG, type Gate, type Measurement, type MeasurementRequest } from "./measure.ts";
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
@@ -129,7 +127,7 @@ export type Effects = {
   landedTimes: () => ReadonlyMap<string, string>;
   /** A live higher-priority memory request, or null when none waits. */
   memoryWaiter: () => string | null;
-  /** A newer verified the controller must adopt before starting more work. */
+  /** An authorized handoff requested by the supervisor. */
   restartTarget: () => string | null;
   /** Whether changes between these commits reach any of the failed steps. */
   reaches: (base: string, tip: string, steps: string[]) => boolean;
@@ -138,7 +136,7 @@ export type Effects = {
   /** The units the full check's independent work runs in. */
   units: Units;
   /** The production gate's independent worker. In-process gates supply their own results. */
-  measurement?: { unit: string; code: () => string; wait: () => Promise<void> };
+  measurement?: { unit: string; code: () => string; source: (commit: string) => string; wait: () => Promise<void> };
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
   node: (tree: string) => string;
   /** One of the full check's trees at a commit, set up as pinned.sh sets a gate tree up: checked out, cleaned, its inputs linked. */
@@ -185,31 +183,22 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
-    if (state.now?.doing === "restarting") { delete state.now; writeState(fx.layout.state, state); }
     return await scheduleCycle(fx, state);
   } catch (error) {
     if(error instanceof WideBenchmarkWait){
       state.wide.waiting=error.message;delete state.now;
       fx.log(error.message);writeState(fx.layout.state,state);return "idle";
     }
-    if (!(error instanceof ControllerRestart)) throw error;
-    if (state.now?.doing !== "restarting" || state.now.commit !== error.commit) {
-      state.now = {doing:"restarting",commit:error.commit,since:fx.now().toISOString()};
-      fx.log(`restarting for verified ${error.commit}`);
-    }
-    writeState(fx.layout.state, state);
-    return "restart";
+    if (error instanceof ControllerRestart) return "restart";
+    throw error;
   }
 }
 
-class ControllerRestart extends Error {
-  readonly commit:string;
-  constructor(commit:string) { super(`restarting for verified ${commit}`); this.commit=commit; }
-}
+class ControllerRestart extends Error {}
 
 function beforeRun(fx: Effects):void {
   const target = fx.restartTarget();
-  if (target) throw new ControllerRestart(target);
+  if (target) throw new ControllerRestart(`controller handoff to ${target}`);
 }
 
 class WideBenchmarkWait extends Error{}
@@ -378,7 +367,9 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
     () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
   if (state.measurement || fx.units.running(worker.unit)) throw Error(`measurement unit ${worker.unit} already owns the gate tree`);
   const active = { ...newMeasurement(worker.unit, fx.layout.runs, new Date(at), { ...work, controller: worker.code() }), owner };
-  const spec = measurementUnit(fx.layout, fx.git.cwd, active, fx.node(fx.git.cwd));
+  const source = worker.source(active.request.controller), node = fx.node(source);
+  beforeRun(fx);
+  const spec = measurementUnit(source, active, node);
   const error = start(fx.units, spec, active.job, () => {
     state.measurement = active;
     state.now = { doing: what, commit: work.commit, since: at };
@@ -389,6 +380,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   for (;;) {
     const result = measurementResult(active, fx.units, fx.now());
     if (result) return result;
+    beforeRun(fx);
     await worker.wait();
   }
 }
@@ -434,7 +426,7 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     await writeRecords(fx, state, part, commit, m.run, listed);
     return;
   }
-  if (fx.measurement) state.searching = { part, commit, run: m.run, probes: {} };
+  if (fx.measurement) state.searching = beginSearch(fx, part, record);
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
   fx.log(`${part} RED at ${short(commit)}: ${failed.join(", ")}; logs ${m.run}`);
@@ -542,11 +534,11 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
-  if (fx.measurement && !state.searching) {
-    state.searching = { part, commit: red.commit, run: red.run, probes: {} };
+  if (fx.measurement && !state.searching?.start) {
+    state.searching = {...beginSearch(fx, part, red), ...state.searching};
     writeState(fx.layout.state, state);
   }
-  const result = await searchAndRevert(fx, state, part, red, new Map());
+  const result = await searchAndRevert(fx, state, part, red, state.searching ? state.searching.reach ??= {} : {});
   const probeRuns = result.startsWith('held') ? [...new Set([
     ...(red.search?.probe_runs ?? []), ...Object.values(state.searching?.probes ?? {}).map(probe=>probe.run).filter(Boolean),
   ])] : [];
@@ -556,12 +548,16 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
   await followCulpritAction(fx, state);
 }
 
+function beginSearch(fx: Effects, part: Part, red: RunRecord): NonNullable<State["searching"]> {
+  return {part, commit: red.commit, run: red.run, probes: {}, start: fx.git.commit("refs/heads/main") ?? red.commit};
+}
+
 /**
  * The search and what follows it; returns what it made of the red. `asked`:
  * the range reaches this red run's searches have selected, kept across its
  * stand-downs.
  */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Map<string, Reach[]>): Promise<string> {
+async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Record<string, Reach[]>): Promise<string> {
   const good = state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
@@ -594,13 +590,27 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   // A red file's own history: each probe runs it under its name on the
   // probed line, and a commit owes it under any name it had since good.
-  const newest = fx.git.commit("refs/heads/main") ?? red.commit;
-  const chains = toolingFiles && toolingChains(fx.git, good, red.commit, fx.git.isAncestor(red.commit, newest) ? newest : red.commit, toolingFiles);
+  const newest = state.searching?.start ?? fx.git.commit("refs/heads/main") ?? red.commit;
+  const histories = new Map<string, ToolingChain[]>();
+  const toolingAt = toolingFiles && ((base: string) => {
+    const tip = fx.git.isAncestor(red.commit, base) ? base : red.commit;
+    const through = fx.git.isAncestor(tip, newest) ? newest : tip;
+    let chains = histories.get(through);
+    if (!chains) histories.set(through, chains = toolingChains(fx.git, good, red.commit, through, toolingFiles));
+    return chains;
+  });
+  const chains = toolingAt?.(newest);
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
-    ...(moved.length ? { toolingNames: moved } : {}) },
-    probe(fx, state, part, chains), {
+    ...(moved.length ? { toolingNames: moved } : {}), start: newest, ...(state.searching?.decision ? {decision: state.searching.decision} : {}) },
+    probe(fx, state, part, toolingAt), {
+    rememberDecision: tip => {
+      if (state.searching && state.searching.decision !== tip) {
+        state.searching.decision = tip;
+        writeState(fx.layout.state, state);
+      }
+    },
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("no main for fix-forward probe");
@@ -614,18 +624,20 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     reach: (good, commits) => {
       // One selection per range for this red run, its stand-down searches included.
       const key = JSON.stringify([good, commits.at(-1), commits.length]);
-      const known = asked.get(key);
+      const known = asked[key];
       if (known) return known;
       const started = fx.now().getTime();
+      let reached: Reach[];
       try {
-        const reached = fx.reachEach(good, commits.at(-1)!, commits);
+        reached = fx.reachEach(good, commits.at(-1)!, commits);
         fx.log(`reach of ${commits.length} commit(s) since ${short(good)}: ${reached.filter(one => one === null).length} unknown (${Math.round((fx.now().getTime() - started) / 1000)} s)`);
-        asked.set(key, reached);
-        return reached;
       } catch (error) {
         fx.log(`reach unknown, every commit is searched: ${String(error)}`);
-        throw error;
+        reached = commits.map(() => null);
       }
+      asked[key] = reached;
+      if (state.searching) writeState(fx.layout.state, state);
+      return reached;
     },
   });
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
@@ -900,14 +912,16 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-function probe(fx: Effects, state: State, part: Part, tooling?: readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
+function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string) => readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
   const occurrences = new Map<string, number>();
-  const code = fx.measurement?.code();
   return async (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
+    // A count's verdict belongs to its own verified snapshot.
+    const verified = part === "core" && steps.includes(NATIVE_COUNTS) ? fx.git.commit("refs/heads/verified") : null;
+    const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([code, base, reverts, steps, fresh]);
+    const key = JSON.stringify([base, reverts, steps, fresh, countBase]);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -925,14 +939,11 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
       if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
       commit = composed.commit;
     }
-    const on = tooling?.length && steps.includes("tooling") ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
+    const tooling = steps.includes("tooling") ? toolingAt?.(base) : undefined;
+    const on = tooling?.length ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
-    // A count's verdict is against verified's snapshot: one taken against
-    // another base answers nothing about this one.
-    const verified = part === "core" && steps.includes(NATIVE_COUNTS) ? fx.git.commit("refs/heads/verified") : null;
-    const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
     const owner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}) };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
@@ -1868,29 +1879,34 @@ export function rangeReachEach(git: Git, base: string, tip: string, commits: str
   });
 }
 
-function production(options: { schedule: Schedule }): Effects {
+function production(options: { schedule: Schedule }, selection: ControllerSelection & {commit: string}, handoff: AbortSignal): Effects {
   const layout = defaultLayout();
   mkdirSync(layout.runs, { recursive: true });
   const git = new Git(ROOT);
+  let measurementCode: string | undefined;
   return {
     layout, git,
     gate: pinnedGate(layout, ROOT, stamp),
     queue: landingQueue(),
     landedTimes,
     memoryWaiter: () => wideMemoryWaiter(readLedger().waiting),
-    restartTarget: () => controllerTarget(git, layout),
+    restartTarget: () => handoff.aborted ? String(handoff.reason) : null,
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
     reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
     // The measurement worker gets its own rank. All units exclude the measurement pair.
     units: systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank)),
     measurement: {
       unit: MEASUREMENT_UNIT,
-      code: () => {
-        const head = git.commit("HEAD");
-        if (!head) throw Error("cannot identify the controller code for the measurement worker");
-        return head;
+      code: () => selection.commit,
+      source: commit => {
+        const tree = layout.measurementCode;
+        if (commit !== measurementCode) {
+          prepareMeasurementCode(sharedCheckout(ROOT), tree, commit);
+          measurementCode = commit;
+        }
+        return tree;
       },
-      wait: () => waitForControllerCycle(5_000),
+      wait: () => waitForControllerCycle(5_000, undefined, handoff),
     },
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,
     checkout: (tree, commit) => prepareTree(sharedCheckout(ROOT), tree, commit),
@@ -1959,48 +1975,6 @@ function takeLock(lock: string): void {
   throw new Error(`could not take ${lock}`);
 }
 
-let unfollowed: string | undefined;
-/** A pending move prevents scheduling even while the controller lock is busy. */
-export function controllerTarget(git: Git, layout: Layout, root = ROOT): string | null {
-  if (resolve(root) !== resolve(layout.controller)) return null;
-  const verified = git.commit("refs/heads/verified"), head = git.commit("HEAD");
-  return verified && head && verified !== head && git.isAncestor(head, verified) ? verified : null;
-}
-
-/**
- * The unit runs the service from its controller tree, at `verified`: code
- * that passed the full check runs the full check. When verified moves past it,
- * the tree follows and the service exits, so systemd starts the new code. The
- * new code gets the inputs no commit carries, linked again after the checkout
- * (inputs.sh): without them it cannot even list its steps. A commit whose
- * inputs cannot be linked is not followed; the tree goes back to the code it
- * ran, and says so once. The tree moves only while no other process reads it:
- * the hourly count holds its lock shared while it counts (unit.ts), and the
- * tree follows on a later cycle.
- */
-export function followVerified(git: Git, layout: Layout, root = ROOT, inputs?: Inputs): boolean {
-  const verified = controllerTarget(git, layout, root), head = git.commit("HEAD");
-  if (!verified || !head) return false;
-  if (git.run(["status", "--porcelain", "--untracked-files=no"])) return false;
-  const alone = GateResource.tryAcquire(layout.controllerLock);
-  if (!alone) return false;
-  try {
-    const link = inputs ?? linkInputs(sharedCheckout(layout.controller));
-    git.run(["checkout", "--detach", "-q", verified]);
-    try { link(layout.controller); }
-    catch (error) {
-      git.run(["checkout", "--detach", "-q", head]);
-      let back = "";
-      try { link(layout.controller); } catch (again) { back = `; its own inputs could not be linked again either: ${message(again)}`; }
-      if (unfollowed !== verified) stamp(`the controller stays at ${short(head)}: verified ${short(verified)}'s inputs could not be linked: ${message(error)}${back}`);
-      unfollowed = verified;
-      return false;
-    }
-  } finally { alone.close(); }
-  stamp(`the controller moved to verified ${short(verified)}; restarting on its code`);
-  return true;
-}
-
 /** A part's runs as the status gives them, and its records: what its last green run listed, and the last records commit. */
 type PartStatus = { last_run: RunRecord | null; last_green: RunRecord | null; records: { listed: RunRecord["listed"] | null; last: RecordsRun | null } };
 
@@ -2022,7 +1996,7 @@ type PartStatus = { last_run: RunRecord | null; last_green: RunRecord | null; re
  */
 export type FullCheckStatus = {
   version: 2; kind: "full-check"; at: string;
-  controller: { pid: number | null; running: boolean };
+  controller: { pid: number | null; running: boolean; selection: ControllerSelection | null };
   now: (Doing & { seconds: number }) | null;
   /**
    * The measurement running now, as its run bound measures it
@@ -2055,6 +2029,7 @@ export type StatusInputs = {
   /** When a commit landed, as an ISO time. */
   landedAt: (commit: string) => string;
   controller: { pid: number; alive: boolean } | null;
+  selection?: ControllerSelection | null;
   /** The count's own file, as the last count wrote it. */
   count: CountRecord | null;
   /** The native counts' snapshot store, read for verified and the last core run. */
@@ -2072,7 +2047,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
   const oldest = inputs.unverified?.length ? inputs.unverified.map(inputs.landedAt).sort()[0]! : null;
   return {
     version: 2, kind: "full-check", at: inputs.now.toISOString(),
-    controller: { pid: inputs.controller?.pid ?? null, running },
+    controller: { pid: inputs.controller?.pid ?? null, running, selection: inputs.selection ?? null },
     // What a controller that stopped was doing is not being done.
     now: running && state.now ? { ...state.now, seconds: Math.round((now - Date.parse(state.now.since)) / 1000) } : null,
     measurement: inputs.measurement ? { ...inputs.measurement.progress, run: inputs.measurement.run,
@@ -2126,10 +2101,18 @@ export function statusText(s: FullCheckStatus): string {
   const run = (r: RunRecord | null) => r ? `${r.verdict} at ${short(r.commit)} (${r.at})${r.failed.length ? `: ${r.failed.join(", ")}` : ""}${r.reason ? `: ${r.reason}` : ""}; ${r.run}` : "none";
   const records = (r: PartStatus["records"]) => `${r.listed ? `${r.listed.pending} pending and ${r.listed.accepted} accepted${r.listed.refresh?` and ${r.listed.refresh} refresh requests`:""} listed` : "none listed"}`
     + `; last ${r.last ? `${short(r.last.commit)} ${r.last.outcome ? `${r.last.outcome}: ` : ""}${r.last.result}` : "none"}`;
-  const doing = s.now ? s.now.doing === "restarting" ? `restarting for verified ${s.now.commit} for ${minutes(s.now.seconds)}`
-    : `${s.now.doing} at ${short(s.now.commit)} for ${minutes(s.now.seconds)}` : "between cycles";
+  const doing = s.now ? `${s.now.doing} at ${short(s.now.commit)} for ${minutes(s.now.seconds)}` : "between cycles";
+  const selection = s.controller.selection;
+  const bounds = s.measurement?.bounds;
+  const handoffBound = bounds?.lifecycle_s ?? bounds?.stall_s ?? RUN_LIFECYCLE_FLOOR_S;
+  const code = !selection ? "" : selection.failures >= CONTROLLER_FAILURES
+    ? `; verified fallback ${selection.rescue ?? "unavailable"} after ${selection.failures} failures at main ${selection.main} (${selection.reason})`
+    : `; ${selection.ready ? "following" : "starting"} main ${selection.main}`;
   return [
-    `controller: ${s.controller.running ? `running (pid ${s.controller.pid}); ${doing}` : "not running"}`,
+    `controller: ${s.controller.running ? `running (pid ${s.controller.pid}); ${doing}` : "not running"}${code}`,
+    ...(selection?.handoff ? [`handoff to ${selection.handoff.target} pending since ${selection.handoff.since}${
+      Date.parse(s.at) - Date.parse(selection.handoff.since) >= handoffBound * 1000
+        ? `; controller handoff exceeds the ${bounds ? "measurement inactivity bound" : "measurement lifecycle floor"} (${handoffBound} s)` : ""}`] : []),
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
@@ -2164,6 +2147,7 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
   const state = readState(layout.state);
   return fullCheckStatus(state, {
     main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock), count: readCount(layout.count),
+    selection: readControllerSelection(layout.controllerReceipt),
     nativeCounts: nativeCountsStatus(layout, verified, state.core.last_run?.run || null),
     measurement: liveMeasurement(layout.runs, state.now?.commit), now,
   });
@@ -2252,10 +2236,14 @@ export function parseOptions(argv: readonly string[]): Options {
 export function waitForControllerCycle(milliseconds:number,fx={
   wait:(callback:()=>void,ms:number)=>{const timer=setTimeout(callback,ms);return ()=>clearTimeout(timer);},
   register:registerCommandCloser,
-}):Promise<void>{
+}, signal?: AbortSignal):Promise<void>{
+  if (signal?.aborted) return Promise.resolve();
   return new Promise(resolve=>{
-    const cancel=fx.wait(()=>{unregister();resolve();},milliseconds);
-    const unregister=fx.register('full-check next-cycle wait',{close:cancel});
+    const cancel=fx.wait(complete,milliseconds);
+    const clear = () => { cancel(); signal?.removeEventListener("abort", complete); };
+    const unregister=fx.register('full-check next-cycle wait',{close:clear});
+    function complete() { clear(); unregister(); resolve(); }
+    signal?.addEventListener("abort", complete, {once: true});
   });
 }
 
@@ -2284,35 +2272,53 @@ async function main(argv: readonly string[]): Promise<number> {
   }
   // The hourly count, beside the controller: it takes no lock of the controller's.
   if (options.count) {
+    if (ROOT === layout.controller) {
+      const selected = countWithController(layout);
+      if (selected !== null) return selected;
+    } else if (ROOT !== layout.controllerRun) throw Error("the hourly count runs only in its installed controller trees");
     const job=await reserveJob({key:'full-check-count',what:'hourly full-check count'},
       {env:{...launcherEnvironment(),CARGO_TARGET_DIR:layout.target,NTS_MEMORY_PRIORITY:'full-check'},report:stamp});
     try{countOnce(countEffects(layout));}
     finally{job.release();await job.closed;}
     return 0;
   }
+  if (ROOT === layout.controller && !options.once) {
+    await runSupervisor(layout, ROOT, argv, stamp);
+    return 0;
+  }
+  const selection = admitController(layout, ROOT, new Git(ROOT), process.connected === true);
   mkdirSync(layout.home, { recursive: true });
   takeLock(layout.lock);
-  // A measurement belongs to its own unit and keeps its status across a restart.
   const left = readState(layout.state);
+  const handoff = new AbortController();
+  const onHandoff = (message: {handoff?: unknown}) => {
+    if (typeof message?.handoff === "string") handoff.abort(message.handoff);
+  };
+  process.on("message", onHandoff);
+  registerCommandCloser("full-check handoff channel", {close: () => {
+    process.off("message", onHandoff);
+    if (process.connected) process.disconnect?.();
+  }});
+  const fx = production(options, selection, handoff.signal);
+  // A measurement belongs to its own unit and keeps its status across a restart.
   if (left.now && !left.measurement) { delete left.now; writeState(layout.state, left); }
-  const fx = production(options);
+  process.send!("ready");
+  stamp(`controller code ${selection.commit} from ${selection.commit === selection.main ? "main" : "verified fallback"}`);
   stamp(`full check: core on main, wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
   if (options.ignored.length) stamp(`ignored obsolete options ${options.ignored.join(" ")}: wide follows verified when idle; benchmarks stay due until the next nightly slot; the current unit definition omits these options`);
   for (;;) {
-    const current = readState(layout.state);
-    if (!current.measurement && !current.culpritAction && followVerified(fx.git, layout)) return 0;
+    if (fx.restartTarget()) return 0;
     let did: Awaited<ReturnType<typeof cycle>>;
     try { did = await cycle(fx); }
     catch (error) {
       // A cycle that cannot run says why and waits, rather than restarting in a loop.
       stamp(`cycle failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
       if (options.once) return 1;
-      await waitForControllerCycle(5 * 60_000);
+      await waitForControllerCycle(5 * 60_000, undefined, handoff.signal);
       continue;
     }
-    if (options.once) return 0;
-    if (did === "restart" && followVerified(fx.git, layout)) return 0;
-    if (did === "idle" || did === "restart") await waitForControllerCycle(60_000);
+    if (options.once || did === "restart") return 0;
+    if (did === "idle") await waitForControllerCycle(60_000, undefined, handoff.signal);
   }
 }
 

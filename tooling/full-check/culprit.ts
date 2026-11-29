@@ -58,6 +58,9 @@ type ProbeRequest = Parameters<Measure>;
 type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 
 export type SearchInput = {
+  /** The two main observations chosen before asynchronous probes, for replay after handoff. */
+  start?: string;
+  decision?: string;
   /** The last commit the part was green at. */
   good: string;
   /** The first-parent commits after `good`, oldest first; the last is the red tip. */
@@ -118,9 +121,10 @@ type HistoryResult =
 export type SearchResult = (HistoryResult & { main?: MainProbe; range?: { tip: string; candidates: number }; note?: string })
   | { kind: "fixed-forward"; commit: string; through: string; probes: Probe[]; main: MainProbe };
 
-/** Main is observed at each decision, not frozen when an older run began. */
+/** A search replays its starting observation and consults live main for its decision. */
 export type Main = {
   commit(): string;
+  rememberDecision?(tip: string): void;
   /** The endpoint-union owed rules, including wide reach. Unknown reach throws. */
   reaches(base: string, tip: string, steps: string[]): boolean;
   /** The complete first-parent range and its reverted culprits at this immutable tip. */
@@ -322,7 +326,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   };
   let note: string | undefined;
   let originalRangeOnly = false;
-  const newest = main.commit();
+  const newest = input.start ?? main.commit();
   const current = yield* measure(newest, [], input.steps, true);
   probes.push(current); remember(current, true);
   if (current.verdict === "skip") return held(`newest main ${newest.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
@@ -349,14 +353,15 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
   }
   let deciding = current;
-  let through = main.commit();
+  let through = input.decision ?? main.commit();
   if (through !== newest) {
     let affected: boolean;
-    try { affected = main.reaches(newest, through, input.steps); }
+    try { affected = input.decision !== undefined || main.reaches(newest, through, input.steps); }
     catch (error) { return held(`could not establish owed reach after main probe ${newest.slice(0, 12)}: ${String(error)}`); }
     if (affected) {
       // One newest-tip measurement per historical decision. If affected main
       // moves during it, hold with all observations retained for the next cycle.
+      main.rememberDecision?.(through);
       deciding = yield* measure(through, [], input.steps, true);
       probes.push(deciding); remember(deciding, true);
       if (deciding.verdict === "skip") return held(`newest main ${through.slice(0, 12)} could not be measured: ${deciding.reason ?? "no verdict"}`);

@@ -29,6 +29,9 @@ import {workerPresenceFile,writeWorkerPresence} from '../landing/pool-presence.t
 import {completeBuild} from '../gate/build-completion.ts';
 import {landingLayout} from '../landing/layout.ts';
 import {layout as fullCheckLayout} from './layout.ts';
+import {GateResource} from '../gate/gate-resource.ts';
+import {scratchRepo} from '../landing/scratch-repo.ts';
+import {prepareMeasurementCode} from './controller.ts';
 
 const NOW = Date.parse("2026-11-06T12:00:00Z");
 const DAY = 86_400_000;
@@ -185,6 +188,34 @@ test("plan.md names branches in backticks, prefix globs and pull request numbers
   assert.ok(!named.names.has("not a branch"));
   assert.deepEqual([...named.paths], ["~/Projects/nts-lanes/chromium"], "a path, not a branch, without its trailing slash");
   assert.deepEqual([...named.pulls].sort((a, b) => a - b), [56, 69, 70, 71, 72, 73, 74, 118, 193]);
+});
+
+test("the count names the live measurement source slot and Git reuses it after its unit exits", t => {
+  const repo = scratchRepo(t, "measurement-code-slot"), cache = cacheFixture(t), paths = fullCheckLayout(cache);
+  const first = repo.git(["rev-parse", "HEAD"]);
+  const second = repo.commit({"README.md": "after handoff"}, "later accepted code");
+  repo.git(["worktree", "add", "--detach", paths.controllerRun, second]);
+  prepareMeasurementCode(repo.root, paths.measurementCode, first, repo.env);
+  const tree = paths.measurementCode, stale = join(tree, "interrupted.tmp");
+  writeFileSync(stale, "left by the old unit");
+  const observed = input(t, {cache, worktrees: parseWorktrees(repo.git(["worktree", "list", "--porcelain"]))});
+  const live = GateResource.tryAcquire(`${tree}.lock`);
+  assert.ok(live);
+  try {
+    const counted = count({...observed, measurementUnit: true}, KEEP);
+    assert.ok(counted.notices?.some(line => line.includes(tree) && line.includes("held by nts-full-check-gate")));
+    assert.ok(counted.red.every(line => !line.includes(tree) && !line.includes(paths.controllerRun)));
+    assert.throws(() => prepareMeasurementCode(repo.root, tree, second, repo.env), /measurement code tree is in use/);
+    assert.equal(repo.git(["rev-parse", "HEAD"], tree), first);
+  } finally { live.close(); }
+  const released = count({...observed, measurementUnit: false}, KEEP);
+  assert.ok(released.notices?.some(line => line.includes(tree) && line.includes("available for the next measurement")));
+  assert.ok(released.removable.every(row => row.path !== tree));
+  prepareMeasurementCode(repo.root, tree, second, repo.env);
+  assert.equal(repo.git(["rev-parse", "HEAD"], tree), second);
+  assert.equal(existsSync(stale), false);
+  assert.equal(existsSync(join(tree, "target")), false);
+  assert.equal(parseWorktrees(repo.git(["worktree", "list", "--porcelain"])).filter(row => row.path === tree).length, 1);
 });
 
 test("the count names every branch, worktree and cache folder outside its rules, and why", t => {

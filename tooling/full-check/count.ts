@@ -57,7 +57,7 @@ import { issueOfBranch } from "../tasks/branch.ts";
 import {acceptedRevisionData,acceptedRevision} from "../gate/accepted-revision-data.ts";
 import {workerPresence} from '../landing/pool-presence.ts';
 import {landingLayout} from '../landing/layout.ts';
-import {DISK_CENSUS_UNIT,layout as fullCheckLayout} from './layout.ts';
+import {DISK_CENSUS_UNIT,MEASUREMENT_UNIT,layout as fullCheckLayout} from './layout.ts';
 import {INCREMENTAL_BOUNDS,incrementalUsage,readRetentionState,retainedProfiles,type RetainedProfile,type RetentionOutcome} from '../gate/incremental-retention.ts';
 
 const PLAN=acceptedRevisionData(new URL('../../docs/plan.md',import.meta.url));
@@ -120,6 +120,8 @@ export type CountInput = {
   slices: Slice[] | Unavailable;
   /** The names of the user manager's units whose ActiveState is active. */
   activeUnits: string[];
+  /** Whether the full check's measurement unit still owns its source slot. */
+  measurementUnit?: boolean;
   now: number;
   /** Supplied filesystem observation for deterministic directory-walk controls. */
   folderStat?: FolderStat;
@@ -207,19 +209,27 @@ export function poolWorktree(path: string, cache: string): string | null {
     return null;
   }
   if (inside(p, join(c, "nts-landing"))) return "the landing check's";
-  if (inside(p, join(c, "nts-full-check"))) return "the full check's";
+  const full = fullCheckLayout(c);
+  if ([full.controller, full.controllerRun, full.measurementCode, full.tree, full.bench, ...Object.values(full.records)].includes(p))
+    return "the full check's";
   if (p === join(c, "nts-pins", "tree")) return "pin.ts's build tree";
   if (p === join(c, "nts-gate", "tree")) return "pinned.sh's tree";
   return null;
 }
 
-function worktreeLines(input: CountInput, red: string[]): void {
+function worktreeLines(input: CountInput, red: string[], notices: string[]): void {
   const shared = real(input.shared), home = dirname(input.cache);
+  const full = fullCheckLayout(real(input.cache));
   const named = new Set([...planNames(input.plan).paths].map(path => real(path.startsWith("~/") ? join(home, path.slice(2)) : path)));
   for (const tree of [...input.worktrees].sort((a, b) => a.path.localeCompare(b.path))) {
     const what = tree.branch ? tree.branch.replace(/^refs\/heads\//, "") : tree.head ? `detached at ${tree.head.slice(0, 12)}` : "no HEAD";
     if(poolWorktree(tree.path,input.cache)==='disk reclamation trash (pool.ts status)')continue;
     if (tree.prunable) { red.push(`worktree ${tree.path} (${what}): its folder is gone; \`git worktree prune\` forgets it`); continue; }
+    if (real(tree.path) === full.measurementCode) {
+      const owner = input.measurementUnit === undefined ? "unit ownership unavailable" : input.measurementUnit
+        ? `held by ${MEASUREMENT_UNIT}` : "available for the next measurement to reuse";
+      notices.push(`worktree ${tree.path} (${what}): full-check measurement code, ${owner}`);
+    }
     if(tree.branch&&poolWorktree(tree.path,input.cache)==='the pool'){
       const presence=workerPresence(real(tree.path),tree.branch.replace(/^refs\/heads\//,''));
       if(presence.diagnostic)red.push(`worktree ${tree.path} (${what}): kept as attached; ${presence.diagnostic}`);
@@ -658,7 +668,7 @@ function sliceLines(input: CountInput, red: string[], notes: string[], stoppable
 export function count(input: CountInput, keep: Record<string, Keep> = readKeep()): CountResult {
   const red: string[] = [], notes: string[] = [], notices: string[] = [], removable: Removable[] = [], stoppable: Stoppable[] = [];
   branchLines(input, red, notes);
-  worktreeLines(input, red);
+  worktreeLines(input, red, notices);
   cacheLines(input, keep, red, removable,notes,notices);
   sliceLines(input, red, notes, stoppable);
   if (input.disk) {
@@ -790,13 +800,15 @@ export function parseWorktrees(porcelain: string): Worktree[] {
 }
 
 /** The user manager's slices and its active units' names, or why they could not be read. */
-function readSlices(repo: string): { slices: Slice[]; activeUnits: string[] } | Unavailable {
+function readSlices(repo: string): { slices: Slice[]; activeUnits: string[]; measurementUnit: boolean } | Unavailable {
   try {
     const listed = read("systemctl", ["--user", "list-units", "--all", "--type=slice", "--output=json"], repo);
     if (!listed.ok) return { error: listed.error };
     const units = read("systemctl", ["--user", "list-units", "--all", "--output=json"], repo);
     if (!units.ok) return { error: units.error };
-    const activeUnits = (JSON.parse(units.out) as { unit: string; active: string }[]).filter(unit => unit.active === "active").map(unit => unit.unit);
+    const all = JSON.parse(units.out) as { unit: string; active: string }[];
+    const activeUnits = all.filter(unit => unit.active === "active").map(unit => unit.unit);
+    const measurementUnit = all.some(unit => unit.unit === `${MEASUREMENT_UNIT}.service` && !["inactive", "failed"].includes(unit.active));
     const candidates = (JSON.parse(listed.out) as { unit: string }[]).map(slice => slice.unit).filter(unit => unit.startsWith("nts"));
     const shown = showSlices(candidates);
     // systemd's monotonic timestamps are CLOCK_MONOTONIC microseconds;
@@ -807,7 +819,7 @@ function readSlices(repo: string): { slices: Slice[]; activeUnits: string[] } | 
       const ageMs = slice?.enteredMonotonicUs ? uptimeMs - slice.enteredMonotonicUs / 1000 : null;
       return slice?.loaded ? [{ unit, transient: slice.transient, active: slice.active, populated: slice.group ? populated(slice.group) : false, bindsTo: slice.bindsTo, ageMs: ageMs !== null && Number.isFinite(ageMs) && ageMs >= 0 ? ageMs : null }] : [];
     });
-    return { slices, activeUnits };
+    return { slices, activeUnits, measurementUnit };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -851,6 +863,7 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     legacyGateBin: liveLegacyGateFacts(repo, join(cache, "nts-gate", "bin")),
     slices: unavailable(slices) ? slices : slices.slices,
     activeUnits: unavailable(slices) ? [] : slices.activeUnits,
+    ...(unavailable(slices) ? {} : {measurementUnit: slices.measurementUnit}),
     now,
     disk: {filesystems: () => capacity.filesystems(), census: () => readDiskCensus(fullCheckLayout(cache).diskCensus)},
   };

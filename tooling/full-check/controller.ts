@@ -1,0 +1,332 @@
+// The installed entry selects code. Only the selected child runs the check.
+import {spawn, spawnSync} from "node:child_process";
+import {existsSync, readFileSync} from "node:fs";
+import {join, relative} from "node:path";
+import {fileURLToPath} from "node:url";
+import {nodePin} from "../bootstrap/node.ts";
+import {prepareCommandExec, registerCommandCloser} from "../differential/command-entry/main.ts";
+import {GateResource} from "../gate/gate-resource.ts";
+import {hostObservations} from "../gate/host-observations.ts";
+import {versionedRecord} from "../gate/state-file.ts";
+import {assertStateVersion} from "../gate/state-version.ts";
+import {nodeToolchain} from "../gate/toolchain.ts";
+import {sharedCheckout} from "../landing/git.ts";
+import {prepareTree} from "../landing/service.ts";
+import {Git} from "./git.ts";
+import type {Layout} from "./layout.ts";
+
+export const CONTROLLER_FAILURES = 3;
+export const STABLE_MS = 5 * 60_000;
+const STARTUP_MS = 2 * 60_000;
+const POLL_MS = 5_000;
+const entry = fileURLToPath(new URL("./service.ts", import.meta.url));
+const supervisor = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(import.meta.url));
+const entryIn = (tree: string) => join(tree, relative(fileURLToPath(new URL("../..", import.meta.url)), entry));
+
+type Refs = {main: string; verified: string | null};
+export type ControllerSelection = {
+  version: 1;
+  main: string;
+  rescue: string | null;
+  failures: number;
+  reason: string | null;
+  commit: string | null;
+  ready: boolean;
+  stable: boolean;
+  rejected: readonly string[];
+  prepared?: string;
+  handoff?: {target: string; since: string};
+};
+
+export function readControllerSelection(file: string): ControllerSelection | null {
+  let value: ControllerSelection;
+  try { value = JSON.parse(readFileSync(file, "utf8")); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  assertStateVersion(value, 1, file);
+  if (value?.version !== 1) throw Error(`${file}: invalid controller selection`);
+  return value;
+}
+
+export function admitController(layout: Layout, root: string, git: Git, connected: boolean) {
+  const selected = root === layout.controllerRun && connected ? readControllerSelection(layout.controllerReceipt) : null;
+  if (!selected?.commit || selected.commit !== git.commit("HEAD") || selected.main !== git.commit("refs/heads/main"))
+    throw Error("the full-check controller must be started by its installed supervisor from the selected accepted revision");
+  return {...selected, commit: selected.commit};
+}
+
+export function selectController(refs: Refs, previous: ControllerSelection | null): ControllerSelection {
+  const {main, verified} = refs;
+  const state = previous?.main === main ? previous : {
+    version: 1 as const, main, rescue: previous?.rescue ?? null, failures: 0, reason: null,
+    commit: null, ready: false, stable: false, rejected: previous?.rejected ?? [],
+  };
+  // A working fallback can advance verified onto main even when main's service
+  // fails to start. Keep the last usable verified source in that case.
+  const usable = (sha: string | null) => sha && sha !== main && !state.rejected.includes(sha) ? sha : null;
+  const rescue = usable(verified) ?? usable(state.rescue);
+  return {...state, rescue, commit: state.failures >= CONTROLLER_FAILURES ? rescue : main};
+}
+
+function recordFailure(state: ControllerSelection, reason: string): ControllerSelection {
+  const failures = Math.min(state.failures + 1, CONTROLLER_FAILURES);
+  return {...state, ready: false, stable: false, failures, reason,
+    commit: failures === CONTROLLER_FAILURES ? state.rescue : state.commit,
+    rejected: failures === CONTROLLER_FAILURES ? [...new Set([...state.rejected, state.main])] : state.rejected};
+}
+
+type Running = {closed: Promise<string>; ready: () => number | null; handoff?: (target: string) => Promise<boolean>;
+  stop: () => void; poll: () => Promise<string | null>};
+
+/** One child outlives a launch call. A new start is refused until its close event. */
+export function controllerChild(now: () => number) {
+  let running: Running | null = null;
+  return {
+    start(node: string, entry: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv,
+      legacyReady?: (pid: number) => boolean): Running {
+      if (running) throw Error("a full-check controller child is already alive");
+      const child = spawn(node, [entry, ...args], {cwd, env, stdio: ["ignore", "inherit", "inherit", "ipc"]});
+      let error: string | null = null, ready: number | null = null, result: string | null = null;
+      let wake: ((result: string) => void) | undefined, stopTimer: ReturnType<typeof setTimeout> | undefined;
+      child.on("error", issue => { error = issue.message; });
+      child.on("message", message => { if (message === "ready") ready ??= now(); });
+      const closed = new Promise<string>(resolve => child.once("close", (code, signal) => {
+        if (stopTimer) clearTimeout(stopTimer);
+        running = null;
+        result = error ?? (signal ? `signal ${signal}` : `exit ${code}`);
+        wake?.(result);
+        resolve(result);
+      }));
+      return running = {
+        closed,
+        ...(!legacyReady && {handoff: (target: string) => new Promise<boolean>(resolve => {
+          if (child.connected) child.send({handoff: target}, error => resolve(error === null));
+          else resolve(false);
+        })}),
+        ready: () => {
+          if (ready === null && child.pid && legacyReady?.(child.pid)) ready = now();
+          return ready;
+        },
+        stop: () => {
+          if (result !== null || stopTimer) return;
+          child.kill("SIGTERM");
+          stopTimer = setTimeout(() => child.kill("SIGKILL"), STARTUP_MS);
+        },
+        poll: () => result !== null ? Promise.resolve(result) : new Promise(resolve => {
+          const timer = setTimeout(() => { wake = undefined; resolve(null); }, POLL_MS);
+          wake = why => { clearTimeout(timer); wake = undefined; resolve(why); };
+        }),
+      };
+    },
+  };
+}
+
+type SupervisorEffects = {
+  refs: () => Refs;
+  update: (target: string) => boolean;
+  updateTarget: (state: ControllerSelection, refs: Refs) => string | null;
+  lockTree: () => (() => void) | null;
+  needsCheckout: (commit: string) => boolean;
+  prepare: (commit: string) => void;
+  start: () => Running;
+  save: (selection: ControllerSelection) => void;
+  now: () => number;
+  wallNow: () => number;
+  wait: () => Promise<void>;
+  log: (line: string) => void;
+  stopping: () => boolean;
+};
+
+export async function followMain(fx: SupervisorEffects, state: ControllerSelection | null): Promise<boolean> {
+  let unlock: (() => void) | null = null;
+  try {
+    supervise: while (!fx.stopping()) {
+      const refs = fx.refs();
+      state = {...selectController(refs, state), ready: false};
+      let child: Running | undefined;
+      const {commit} = state;
+      const update = fx.updateTarget(state, refs);
+      const checkout = commit && fx.needsCheckout(commit);
+      if (update || checkout) unlock ??= fx.lockTree();
+      if (checkout && !unlock) { await fx.wait(); continue; }
+      try {
+        if (update && unlock && fx.update(update)) return true;
+        delete state.handoff;
+        if (commit) {
+          try {
+            fx.prepare(commit);
+            if (fx.refs().main !== state.main || fx.stopping()) continue;
+            fx.save(state);
+            child = fx.start();
+          } catch (error) {
+            state = controllerFailed(fx, state, `failed to start: ${String(error)}`);
+          }
+        } else fx.save(state);
+      } finally { unlock?.(); unlock = null; }
+      if (!child) { await fx.wait(); continue; }
+
+      const start = fx.now();
+      let stable = false;
+      for (;;) {
+        const exit = await child.poll();
+        if (fx.stopping()) return false;
+        const current = fx.refs();
+        const update = fx.updateTarget(state, current);
+        const next = selectController(current, state);
+        const target: string | null = current.main !== state.main ? current.main : update;
+        if (target && state.handoff?.target !== target) {
+          const since: string = state.handoff?.since ?? new Date(fx.wallNow()).toISOString();
+          state = {...state, handoff: {target, since}};
+          fx.save(state);
+        }
+        const ready = child.ready();
+        if (exit === null && target && ready !== null && child.handoff) {
+          const needsLock = update || (next.commit && fx.needsCheckout(next.commit));
+          if (!needsLock || (unlock = fx.lockTree())) {
+            if (await child.handoff(target)) {
+              await child.closed;
+              continue supervise;
+            }
+            unlock?.(); unlock = null;
+          }
+        }
+        if (!stable && ready !== null && fx.now() - ready >= STABLE_MS) {
+          stable = true;
+          if (commit === state.main) state = {...state, failures: 0, reason: null, stable: true};
+          fx.save(state);
+        }
+        if (exit !== null) {
+          if (child.handoff || exit !== "exit 0") state = controllerFailed(fx, state, `${ready === null ? "failed to start" : "crashed"}: ${exit}`);
+          break;
+        }
+        if (ready === null && fx.now() - start >= STARTUP_MS) {
+          child.stop();
+          await child.closed;
+          state = controllerFailed(fx, state, "failed to start: readiness timed out");
+          break;
+        }
+        if (!state.ready && ready !== null) fx.save(state = {...state, ready: true});
+      }
+      await fx.wait();
+    }
+    return false;
+  }
+  finally { unlock?.(); }
+}
+
+function controllerFailed(fx: SupervisorEffects, state: ControllerSelection, reason: string): ControllerSelection {
+  fx.log(`controller ${state.commit}: ${reason}`);
+  const failed = state.commit === state.main ? recordFailure(state, reason) : {...state, ready: false};
+  fx.save(failed);
+  return failed;
+}
+
+export function newerSupervisor(git: Git, verified: string | null, blocked: readonly string[]): string | null {
+  const head = git.commit("HEAD");
+  if (!head || !verified || verified === head || blocked.includes(verified) || !git.isAncestor(head, verified)) return null;
+  return git.ok(["cat-file", "-e", `${verified}:${supervisor}`]) ? verified : null;
+}
+
+/** Reuse the sole measurement source slot after its previous unit releases it. */
+export function prepareMeasurementCode(repo: string, tree: string, commit: string, env?: NodeJS.ProcessEnv): void {
+  const alone = GateResource.tryAcquire(`${tree}.lock`);
+  if (!alone) throw Error(`measurement code tree is in use: ${tree}`);
+  try { prepareTree(repo, tree, commit, env); }
+  finally { alone.close(); }
+}
+
+export async function runSupervisor(layout: Layout, root: string, args: readonly string[], log: (line: string) => void): Promise<void> {
+  const git = new Git(root), checkout = sharedCheckout(root), {now, wallNow} = hostObservations(process.env);
+  const child = controllerChild(now);
+  const alone = GateResource.tryAcquire(layout.controllerReceipt + ".owner");
+  if (!alone) throw Error("the full-check supervisor is already running");
+  let running: Running | undefined, stopping = false, refused: string | null = null;
+  let released = false;
+  let command: ReturnType<typeof nodeToolchain> | undefined;
+  let prepared: string | undefined, legacy = false;
+  async function drain(): Promise<void> {
+    try { if (running) { running.stop(); await running.closed; } }
+    finally { if (!released) { released = true; alone!.close(); } }
+  }
+  const unregister = registerCommandCloser("full-check supervisor", {
+    cancel: () => { stopping = true; running?.stop(); },
+    close: drain,
+  });
+  const refs = (): Refs => {
+    const main = git.commit("refs/heads/main");
+    if (!main) throw Error("full-check supervisor cannot resolve refs/heads/main");
+    return {main, verified: git.commit("refs/heads/verified")};
+  };
+  const fx: SupervisorEffects = {
+    refs,
+    updateTarget: (state, current) => {
+      const verified = current.verified;
+      if (verified === refused || (verified === state.main && !state.stable)) return null;
+      return newerSupervisor(git, verified, state.rejected);
+    },
+    update(commit) {
+      const head = git.commit("HEAD")!;
+      try { prepareTree(checkout, root, commit); return true; }
+      catch (error) {
+        refused = commit;
+        prepareTree(checkout, root, head);
+        log(`cannot update the full-check supervisor to ${commit}: ${String(error)}`);
+        return false;
+      }
+    },
+    lockTree: () => {
+      const lock = GateResource.tryAcquire(layout.controllerLock);
+      return lock ? () => lock.close() : null;
+    },
+    needsCheckout: commit => commit !== prepared,
+    prepare(commit) {
+      if (commit !== prepared) {
+        prepared = undefined;
+        prepareTree(checkout, layout.controllerRun, commit);
+        prepared = commit;
+      }
+      legacy = !git.ok(["cat-file", "-e", `${commit}:${supervisor}`]);
+      command = nodeToolchain(nodePin(layout.controllerRun), process.env);
+    },
+    start() {
+      const legacyReady = legacy ? (pid: number) => {
+        try { return Number(readFileSync(join(layout.lock, "pid"), "utf8")) === pid; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      } : undefined;
+      const controllerArgs = legacy ? [...args, "--once"] : args;
+      const started = child.start(command!.node, entryIn(layout.controllerRun), controllerArgs, layout.controllerRun, command!.env, legacyReady);
+      running = started;
+      void started.closed.then(() => { if (running === started) running = undefined; });
+      return started;
+    },
+    save: selection => versionedRecord(layout.controllerReceipt, 1, {...selection, prepared}),
+    now, wallNow, wait: () => new Promise(resolve => setTimeout(resolve, POLL_MS)), log, stopping: () => stopping,
+  };
+  let update: boolean;
+  try {
+    const previous = readControllerSelection(layout.controllerReceipt);
+    if (previous?.prepared && existsSync(join(layout.controllerRun, ".git")) &&
+        new Git(layout.controllerRun).commit("HEAD") === previous.prepared) prepared = previous.prepared;
+    update = await followMain(fx, previous);
+  } finally {
+    await drain();
+    unregister();
+  }
+  if (update && !stopping && process.execve) {
+    const selected = nodeToolchain(nodePin(root), process.env);
+    prepareCommandExec();
+    process.execve(selected.node, [selected.node, entryIn(root), ...args], selected.env);
+  }
+}
+
+/** The count's installed unit already holds the controller-tree lock shared. */
+export function countWithController(layout: Layout): number | null {
+  const state = readControllerSelection(layout.controllerReceipt);
+  if (!state?.ready || !state.commit || new Git(layout.controllerRun).commit("HEAD") !== state.commit) return null;
+  const {node, env} = nodeToolchain(nodePin(layout.controllerRun), process.env);
+  const count = spawnSync(node, [entryIn(layout.controllerRun), "--count"], {cwd: layout.controllerRun, env, stdio: "inherit"});
+  if (count.error || count.status === null) throw Error(`hourly count: ${count.error?.message ?? count.signal}`);
+  return count.status;
+}

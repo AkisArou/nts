@@ -717,12 +717,16 @@ Core, wide, culprit probes and a native-count seeding measure one at a time in
 `nts-full-check-gate`.
 The controller saves the request before starting the unit. The measurement
 scope is bound to that unit, which continues after the controller stops.
-A replacement controller adopts the measurement before moving its own tree
-to newer `verified` or starting work on the gate tree. It waits while the
-unit runs, and applies a completed outcome to the original commit and step
-list when the receipt matches the saved request. A missing or mismatched
-outcome holds the run and is retried through the usual held-run route.
-The unit keeps the controller tree locked shared while reading its code.
+A replacement controller adopts the measurement by name before starting work
+on the gate tree. It waits while the unit runs and applies a completed
+outcome to the original commit and step list when the receipt matches the
+saved request. A missing or mismatched outcome holds the run and is retried
+through the usual held-run route. The measurement holds a shared lock on its
+own source tree, pinned at the controller revision in the request. The hourly
+count names its owner or reports that the slot is available for reuse. The next
+measurement repins the same slot through Git after the previous unit is gone.
+The controller and measurement code trees contain only sources and input links.
+Measurement uses the full check's existing build target.
 
 **Native counts are a core step, compared with verified's snapshot.** The
 `native-counts` step (`tooling/bench/native-counts.ts`) counts every
@@ -785,13 +789,34 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   `native_counts`) names verified's snapshot, the last run's pending rows and
   each red or held row with its band.
 
-When the controller must adopt a newer `verified`, restart takes precedence
-over new scheduling. It checks at the cycle boundary and immediately before
-every core, wide or culprit-probe launch. A busy controller-tree lock leaves
-the status at `restarting for verified <sha>`. A restart request is neither
-a held run nor evidence against a commit. The controller's command lifetime
-owns its timers, and shutdown clears them. Stop the active measurement with
-`systemctl --user stop nts-full-check-gate`.
+The installed supervisor starts the controller child from the landed
+`refs/heads/main` and follows it after each landing. The supervisor joins the
+old child before changing its checkout. The count holds the tree lock shared
+while it reads the selected code. A switch waits to acquire that lock exclusively
+before requesting the child's handoff. A retry in an already prepared checkout
+can start during the count. The child finishes synchronous work and checks for
+the request at cycle and measurement boundaries. Status names the pending target
+and when it was first observed. It warns when the handoff has waited as long as
+the live measurement's lifecycle bound, or its stall bound if it has no
+lifecycle bound. With no live measurement it uses the measurement lifecycle floor.
+The selected child
+holds the controller's existing writer lock. Status readers and historical
+measurement commands do not acquire it.
+
+Three consecutive failed starts or crashes on one main SHA select a distinct
+verified revision as fallback. An exit before the child's readiness signal
+is a failed start. Five minutes of ready uptime clear the failure streak.
+If verified advances onto a rejected SHA, selection retains the last usable
+verified revision.
+The persisted selection names the failed main, the verified fallback and the
+failure in the first line of `service.ts --status` and in its JSON. The next
+main SHA starts a fresh trial. The supervisor can itself take newer verified
+supervisor code after joining the child. A verified revision without the
+supervisor entry leaves the installed supervisor in place. A controller
+handoff leaves the independent units running. An interrupted culprit search
+resumes from the main revision and probes it saved, and still checks whether
+newer landings affect its final decision. Stop the active measurement
+with `systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.
@@ -1783,12 +1808,12 @@ the tooling strict checker owns the source's type checking.
   not keep rounds of it (`-r2`, `-before`, `-fold`).
 - **Where things live:** the pool is `~/.cache/nts-pool/<n>`
   (`node tooling/landing/pool.ts status`); the landing check keeps
-  `~/.cache/nts-landing/{tree,target,runs}`; the full check, its controller
-  `nts-full-check` running from a tree at `verified` beside its records and
-  benchmarks units and the count's timer, keeps `~/.cache/nts-full-check/`: the controller's
-  tree, the gate's tree and target, a records tree for each part, the bench
-  tree, its state, the count's file and the runs. A tree's cargo target is its own: two trees
-  sharing one run each other's compiled crates.
+  `~/.cache/nts-landing/{tree,target,runs}`; the full check keeps
+  `~/.cache/nts-full-check/` for the installed supervisor, the controller
+  child and measurement source trees, the gate's tree and target, the
+  records trees, the bench tree, state, the count's file and the runs.
+  A tree's cargo target is its own: two trees sharing one run each other's
+  compiled crates.
 - **Service targets keep only the incremental state recent builds use.**
   rustc keys a unit's incremental directory by a hash of its `-C metadata` and
   collects sessions only inside it, so a unit whose hash changes leaves its
@@ -2460,11 +2485,9 @@ the tooling strict checker owns the source's type checking.
   [measured cycle basis and historical promotion frequency](records/full-check-stale-verified.md)
   distinguish ordinary completion from stale-backlog recovery. A probe of a
   commit whose own `ranks.ts` predates the rank runs at the full check's, and
-  its log says so. The controller runs `verified`'s code, so the rank orders
-  these runs only once `verified` contains the controller rule. The same
-  eligibility orders a due core before wide, with one postponement per verified
-  until the owed wide starts; launch rechecks the rank against fresh observations.
-  This cycle ordering also takes effect only once `verified` contains it. A ledger entry at the
+  its log says so. The same eligibility orders a due core before wide, with
+  one postponement per verified until the owed wide starts. Each launch
+  rechecks the rank against fresh observations. A ledger entry at the
   `culprit-search` rank is written at version 4, so a reader that predates
   the rank refuses it by its future version rather than ordering it wrongly;
   the reader's operator rebases onto `main`. The current reader's refusal
@@ -2678,8 +2701,7 @@ the first node task.
 - **A stale catch-up core precedes owed wide once per verified.** The cycle
   uses the same eligibility as launch ranking. The postponed wide retains its
   schedule and gets its next eligible turn if verified stays unchanged, across
-  restarts and new red main candidates. In-flight work finishes. Controllers
-  adopt this ordering through verified
+  restarts and new red main candidates. In-flight work finishes
   ([log](records/notebooks/decisions-log.md#stale-core-precedes-wide-with-a-bounded-postponement-11-23)).
 
 - **Gate pin retention follows live ownership.** The pin owner serializes
@@ -3102,12 +3124,13 @@ death; an absent timestamp remains explicit after forced termination.
   and old-format compatibility
   ([log](records/notebooks/decisions-log.md#owner-locks-publish-before-they-can-be-read-11-12)).
 
-- **Controller adoption precedes scheduling.** A pending move to newer verified
-  prevents new runs even while the controller waits for its tree lock. The
-  restarted controller adopts the ranked measurement unit before moving its
-  tree or scheduling work. Completed measurements keep their measured verdicts.
-  Records and benchmarks are also adopted by name
-  ([log](records/notebooks/decisions-log.md#gate-measurements-own-their-service-lifetime-11-29)).
+- **The full-check controller follows landed main.** The installed supervisor
+  tries main's code and falls back to verified after three startup failures
+  or crashes on the same main SHA. Each new main SHA gets a fresh trial.
+  The supervisor takes its own updates from verified. A new controller
+  adopts existing measurements, records and benchmarks by unit name before
+  reusing their trees. Completed measurements keep their measured verdicts
+  ([log](records/notebooks/decisions-log.md#the-full-check-controller-follows-landed-main-11-29)).
 
 - **Verifier setup belongs to the run.** Compiling the driver is shared
   preparation; verification stays isolated by project. A reusable baseline
