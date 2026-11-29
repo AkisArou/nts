@@ -2465,6 +2465,8 @@ export function owed(changes,options,observations=selectorObservations(options))
     const targets = sourceTargets(row.rustSources);
     return targets === "all" || !targets.size ? "all" : [...targets].sort();
   };
+  // A scope fallback names a step's full scope and inherits the calling row's precision.
+  const scopeFallbackMetadata = (/** @type {{precise: boolean}} */ row) => row.precise ? { precise: true } : {};
   // `projects`: the interop projects these steps owe, when the source can
   // say; otherwise every one (see `interopOwed`). `tooling`: the test files
   // its `tooling` step owes, when not those reaching `path` (`toolingOf`).
@@ -2491,15 +2493,13 @@ export function owed(changes,options,observations=selectorObservations(options))
       const files = tooling ?? toolingOf(path);
       r.tooling = files === "all" || r.tooling === "all" ? "all" : [...new Set([...(r.tooling ?? []), ...files])].sort();
       // The fallback names each path that widens the step to every file.
-      if (files === "all" && name !== WHOLE_TOOLING_SUITE) add(WHOLE_TOOLING_SUITE, path, ["tooling"], {}, null, "all");
+      if (files === "all" && name !== WHOLE_TOOLING_SUITE) add(WHOLE_TOOLING_SUITE, path, ["tooling"], scopeFallbackMetadata(r), null, "all");
     }
     if (steps.includes("tests")) {
       const targets = rust ?? rustOf(path);
       r.rust = targets === "all" || r.rust === "all" ? "all" : [...new Set([...(r.rust ?? []), ...targets])].sort();
       // The fallback names each path that widens the step to every target.
-      // It only names the scope: a precise row's fallback stays precise, so
-      // naming it never changes which steps the change owes.
-      if (targets === "all" && name !== ALL_RUST_TARGETS) add(ALL_RUST_TARGETS, path, ["tests"], r.precise ? { precise: true } : {}, null, undefined, "all");
+      if (targets === "all" && name !== ALL_RUST_TARGETS) add(ALL_RUST_TARGETS, path, ["tests"], scopeFallbackMetadata(r), null, undefined, "all");
     }
     return r;
   };

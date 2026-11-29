@@ -26,7 +26,7 @@ import {testScratch} from './test-scratch.ts';
 import {rustSelectorTrust} from './rust-selector-selection.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {discoverToolingTests} from './tooling-discovery.ts';
-import {assertAcceptedDocumentationClosures,documentationReaders,stockSelectorFacts} from './selector-observations-fixture.ts';
+import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
@@ -215,6 +215,27 @@ test('declared byte consumers survive the actual comments-only precision decisio
   assert.equal(preciseChange(change),'comments');
   assert.ok(gateSteps(owed([change])).includes('jvm-members'));
   assert.ok(!gateSteps(owed([{...change,path:'docs/architecture.md'}])).includes('jvm-members'));
+});
+
+test('the whole tooling suite fallback preserves comment-only selection', () => {
+  const path = 'tooling/fixture/input.ts';
+  const entry = 'tooling/fixture/reader.test.ts';
+  const change = { path, before: '// Before\nexport const value = 1;\n', after: '// After\nexport const value = 1;\n', sameMode: true };
+  const observations = selectorFixture();
+  observations.graph.byteReaders.set(path, new Set(['tooling', 'integrity']));
+  const testReach = new Map([[path, new Set([entry])]]);
+  const named = owed([change], undefined, {
+    ...observations,
+    graph: { ...observations.graph, toolingReach: { covering: input => covering(testReach, input) } },
+  });
+  const whole = owed([change], undefined, observations);
+  const expected = [...TREE_CHECKS, 'tooling', 'integrity'];
+
+  assert.deepEqual(policy.toolingOwed(named), [entry]);
+  assert.deepEqual(gateSteps(named), expected);
+  assert.equal(policy.toolingOwed(whole), 'all');
+  assert.ok(whole.some(row => row.name.startsWith('the whole tooling suite') && row.paths.includes(path)));
+  assert.deepEqual(gateSteps(whole), expected);
 });
 
 test('declared byte readers retain exact, future and deleted inputs without borrowing private populations',t=>{
