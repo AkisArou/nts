@@ -1,0 +1,170 @@
+measure	phase	subject_or_order	observed	ledger_counterfactual	coverage
+landing	zero-cache	wall median all/landed/max s	missing / missing / missing	missing	0 / 0 timed/landed
+kernel	zero-cache	memcg events/victims; global events/victims	19 / 27 / 0 / 0	missing	journal
+PSI	zero-cache	host some/full s/max %; landing max %	0.83 / 0.72 / 0.74 / missing	missing	176 / 173.7 / 0 host n/s / landing n
+rank	zero-cache	agent high Δ/some/full s	missing / missing / missing	missing	0 samples
+rank	zero-cache	landing high Δ/some/full s	missing / missing / missing	missing	0 samples
+settle	zero-cache	<4 GiB/PSI ≥5%/max GiB drop	missing / missing / missing	missing	0 pairs
+bounds	zero-cache	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	static-distorted	wall median all/landed/max s	890.0 / 902.0 / 936	missing	7 / 4 timed/landed
+kernel	static-distorted	memcg events/victims; global events/victims	119 / 155 / 0 / 0	missing	journal
+PSI	static-distorted	host some/full s/max %; landing max %	894.44 / 762.96 / 93.84 / missing	missing	5389 / 11778.4 / 0 host n/s / landing n
+rank	static-distorted	agent high Δ/some/full s	2601137.00 / 124.51 / 123.24	missing	145 samples
+rank	static-distorted	landing high Δ/some/full s	297.00 / 21.18 / 8.48	missing	145 samples
+settle	static-distorted	<4 GiB/PSI ≥5%/max GiB drop	0 / 2 / 12.37	missing	83 pairs
+bounds	static-distorted	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	manual-brief	wall median all/landed/max s	missing / missing / missing	missing	0 / 0 timed/landed
+kernel	manual-brief	memcg events/victims; global events/victims	0 / 0 / 0 / 0	missing	journal
+PSI	manual-brief	host some/full s/max %; landing max %	0.60 / 0.23 / 68.54 / missing	missing	84 / 41.7 / 0 host n/s / landing n
+rank	manual-brief	agent high Δ/some/full s	missing / missing / missing	missing	1 samples
+rank	manual-brief	landing high Δ/some/full s	missing / missing / missing	missing	1 samples
+settle	manual-brief	<4 GiB/PSI ≥5%/max GiB drop	missing / missing / missing	missing	0 pairs
+bounds	manual-brief	gate timeout/MemoryHigh s/CPU quota s	missing / missing / missing	missing	gate records
+landing	static-restored	wall median all/landed/max s	644.0 / 644.0 / 1276	missing	3 / 1 timed/landed
+kernel	static-restored	memcg events/victims; global events/victims	93 / 127 / 0 / 0	missing	journal
+PSI	static-restored	host some/full s/max %; landing max %	369.77 / 132.68 / 26.27 / missing	missing	3719 / 3476.4 / 0 host n/s / landing n
+rank	static-restored	agent high Δ/some/full s	2425153.00 / 361.02 / 343.02	missing	42 samples
+rank	static-restored	landing high Δ/some/full s	197.00 / 64.30 / 21.47	missing	42 samples
+settle	static-restored	<4 GiB/PSI ≥5%/max GiB drop	11 / 7 / 12.71	missing	33 pairs
+bounds	static-restored	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	manual-monitor	wall median all/landed/max s	412.0 / 413.0 / 580	missing	9 / 4 timed/landed
+kernel	manual-monitor	memcg events/victims; global events/victims	266 / 359 / 0 / 0	missing	journal
+PSI	manual-monitor	host some/full s/max %; landing max %	50.55 / 25.22 / 5.29 / 0.62	missing	5773 / 8905.2 / 1 host n/s / landing n
+rank	manual-monitor	agent high Δ/some/full s	8422.00 / 7.28 / 4.91	missing	157 samples
+rank	manual-monitor	landing high Δ/some/full s	563.00 / 30.07 / 10.73	missing	157 samples
+settle	manual-monitor	<4 GiB/PSI ≥5%/max GiB drop	0 / 0 / 15.66	missing	116 pairs
+bounds	manual-monitor	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	uncap-transition	wall median all/landed/max s	351.5 / 351.5 / 628	missing	2 / 2 timed/landed
+kernel	uncap-transition	memcg events/victims; global events/victims	24 / 31 / 0 / 0	missing	journal
+PSI	uncap-transition	host some/full s/max %; landing max %	7.88 / 3.07 / 3.96 / missing	missing	587 / 922.7 / 0 host n/s / landing n
+rank	uncap-transition	agent high Δ/some/full s	0.00 / 3.79 / 0.76	missing	22 samples
+rank	uncap-transition	landing high Δ/some/full s	0.00 / 3.21 / 0.83	missing	22 samples
+settle	uncap-transition	<4 GiB/PSI ≥5%/max GiB drop	0 / 0 / 11.77	missing	16 pairs
+bounds	uncap-transition	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	uncap-cache	wall median all/landed/max s	missing / missing / missing	missing	0 / 0 timed/landed
+kernel	uncap-cache	memcg events/victims; global events/victims	0 / 0 / 0 / 0	missing	journal
+PSI	uncap-cache	host some/full s/max %; landing max %	0.02 / 0.01 / 0.00 / 2.41	missing	182 / 175.9 / 1 host n/s / landing n
+rank	uncap-cache	agent high Δ/some/full s	missing / missing / missing	missing	0 samples
+rank	uncap-cache	landing high Δ/some/full s	missing / missing / missing	missing	0 samples
+settle	uncap-cache	<4 GiB/PSI ≥5%/max GiB drop	missing / missing / missing	missing	0 pairs
+bounds	uncap-cache	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	post-merge-first-peak	wall median all/landed/max s	679.0 / 679.0 / 679	missing	1 / 1 timed/landed
+kernel	post-merge-first-peak	memcg events/victims; global events/victims	27 / 34 / 0 / 0	missing	journal
+PSI	post-merge-first-peak	host some/full s/max %; landing max %	4.93 / 2.13 / 2.97 / missing	missing	604 / 562.2 / 0 host n/s / landing n
+rank	post-merge-first-peak	agent high Δ/some/full s	0.00 / 0.84 / 0.62	missing	27 samples
+rank	post-merge-first-peak	landing high Δ/some/full s	56.00 / 2.35 / 0.87	missing	27 samples
+settle	post-merge-first-peak	<4 GiB/PSI ≥5%/max GiB drop	0 / 0 / 9.57	missing	20 pairs
+bounds	post-merge-first-peak	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	uncapped	wall median all/landed/max s	437.5 / 497.0 / 698	missing	24 / 18 timed/landed
+kernel	uncapped	memcg events/victims; global events/victims	442 / 612 / 0 / 0	missing	journal
+PSI	uncapped	host some/full s/max %; landing max %	309.84 / 176.44 / 24.85 / 10.26	missing	18936 / 35772.6 / 24 host n/s / landing n
+rank	uncapped	agent high Δ/some/full s	412.00 / 149.08 / 80.24	missing	581 samples
+rank	uncapped	landing high Δ/some/full s	719.00 / 93.04 / 38.18	missing	581 samples
+settle	uncapped	<4 GiB/PSI ≥5%/max GiB drop	19 / 9 / 15.62	missing	273 pairs
+bounds	uncapped	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	global-oom	wall median all/landed/max s	641.0 / missing / 641	missing	1 / 0 timed/landed
+kernel	global-oom	memcg events/victims; global events/victims	23 / 31 / 1 / 1	missing	journal
+PSI	global-oom	host some/full s/max %; landing max %	219.10 / 198.32 / 96.58 / 71.97	missing	1599 / 659.8 / 1 host n/s / landing n
+rank	global-oom	agent high Δ/some/full s	0.00 / 0.02 / 0.02	missing	5 samples
+rank	global-oom	landing high Δ/some/full s	0.00 / 0.00 / 0.00	missing	5 samples
+settle	global-oom	<4 GiB/PSI ≥5%/max GiB drop	0 / 0 / 8.07	missing	1 pairs
+bounds	global-oom	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+landing	uncapped-after-oom	wall median all/landed/max s	530.0 / 500.0 / 793	missing	15 / 14 timed/landed
+kernel	uncapped-after-oom	memcg events/victims; global events/victims	553 / 739 / 0 / 0	missing	journal
+PSI	uncapped-after-oom	host some/full s/max %; landing max %	373.22 / 158.29 / 13.37 / 14.83	missing	11598 / 18964.8 / 15 host n/s / landing n
+rank	uncapped-after-oom	agent high Δ/some/full s	579.00 / 195.91 / 72.29	missing	372 samples
+rank	uncapped-after-oom	landing high Δ/some/full s	528.00 / 123.94 / 43.96	missing	372 samples
+settle	uncapped-after-oom	<4 GiB/PSI ≥5%/max GiB drop	24 / 14 / 17.09	missing	181 pairs
+bounds	uncapped-after-oom	gate timeout/MemoryHigh s/CPU quota s	0 / missing / missing	missing	gate records
+wait	zero-cache	enforced <1	3 / 85.6 / 74.0	enforced	3 / 0 done/open
+wait	zero-cache	enforced 1–<4	1 / 3.0 / 3.0	enforced	1 / 0 done/open
+wait	zero-cache	shadow 1–<4	missing	4 / missing	unjoined
+wait	static-distorted	live <1	3 / 121.3 / 94.2	9 / missing	63 / 0 done/open
+wait	static-distorted	live 1–<4	3 / 163.5 / 105.5	23 / missing	62 / 0 done/open
+wait	static-distorted	live 4–<8	0 / 0.0 / 0.0	2 / missing	12 / 0 done/open
+wait	static-distorted	live ≥8	1 / 1.0 / 1.0	3 / missing	8 / 0 done/open
+wait	static-distorted	enforced <1	3 / 46.0 / 33.0	enforced	3 / 0 done/open
+wait	static-distorted	enforced 1–<4	2 / 92.0 / 63.0	enforced	2 / 0 done/open
+wait	static-distorted	enforced 4–<8	3 / 622.0 / 579.0	enforced	3 / 0 done/open
+wait	static-distorted	shadow <1	missing	2 / missing	unjoined
+wait	static-distorted	shadow 1–<4	missing	38 / missing	unjoined
+wait	static-distorted	shadow 4–<8	missing	5 / missing	unjoined
+wait	static-distorted	shadow ≥8	missing	2 / missing	unjoined
+wait	manual-brief	live <1	1 / 663.1 / 663.1	1 / missing	1 / 0 done/open
+wait	static-restored	live <1	4 / 2316.5 / 1568.1	0 / missing	7 / 0 done/open
+wait	static-restored	live 1–<4	6 / 2178.7 / 1108.1	19 / missing	30 / 0 done/open
+wait	static-restored	live 4–<8	1 / 209.7 / 209.7	1 / missing	1 / 0 done/open
+wait	static-restored	live ≥8	0 / 0.0 / 0.1	2 / missing	4 / 0 done/open
+wait	static-restored	enforced 4–<8	1 / 5.0 / 5.0	enforced	1 / 0 done/open
+wait	static-restored	shadow <1	missing	1 / missing	unjoined
+wait	static-restored	shadow 1–<4	missing	489 / missing	unjoined
+wait	static-restored	shadow 4–<8	missing	5 / missing	unjoined
+wait	static-restored	shadow ≥8	missing	2 / missing	unjoined
+wait	manual-monitor	live <1	7 / 283.8 / 157.4	10 / missing	44 / 0 done/open
+wait	manual-monitor	live 1–<4	8 / 999.4 / 293.8	40 / missing	99 / 0 done/open
+wait	manual-monitor	live 4–<8	0 / 0.0 / 0.0	0 / missing	2 / 0 done/open
+wait	manual-monitor	live ≥8	0 / 0.0 / 0.0	0 / missing	12 / 0 done/open
+wait	manual-monitor	enforced 1–<4	0 / 0.0 / missing	enforced	0 / 151 done/open
+wait	manual-monitor	shadow <1	missing	21 / missing	unjoined
+wait	manual-monitor	shadow 1–<4	missing	80 / missing	unjoined
+wait	uncap-transition	live <1	1 / 11.1 / 11.1	0 / missing	4 / 0 done/open
+wait	uncap-transition	live 1–<4	3 / 220.2 / 113.4	7 / missing	14 / 0 done/open
+wait	uncap-transition	live 4–<8	2 / 17.2 / 9.1	1 / missing	2 / 0 done/open
+wait	uncap-transition	live ≥8	0 / 0.0 / 0.0	0 / missing	2 / 0 done/open
+wait	uncap-transition	shadow 1–<4	missing	6 / missing	unjoined
+wait	post-merge-first-peak	live <1	0 / 0.0 / 0.1	0 / missing	7 / 0 done/open
+wait	post-merge-first-peak	live 1–<4	1 / 45.2 / 45.2	4 / missing	15 / 0 done/open
+wait	post-merge-first-peak	live 4–<8	0 / 0.0 / 0.0	0 / missing	3 / 0 done/open
+wait	post-merge-first-peak	live ≥8	0 / 0.0 / 0.0	1 / missing	2 / 0 done/open
+wait	post-merge-first-peak	shadow 1–<4	missing	5 / missing	unjoined
+wait	uncapped	live <1	24 / 3487.1 / 1330.6	68 / missing	249 / 0 done/open
+wait	uncapped	live 1–<4	14 / 2182.1 / 706.5	86 / missing	241 / 0 done/open
+wait	uncapped	live 4–<8	8 / 1252.9 / 800.5	27 / missing	47 / 0 done/open
+wait	uncapped	live ≥8	2 / 57.6 / 56.6	13 / missing	25 / 0 done/open
+wait	uncapped	live unknown	7 / 3115.2 / 1259.3	0 / missing	19 / 0 done/open
+wait	uncapped	shadow <1	missing	46 / missing	unjoined
+wait	uncapped	shadow 1–<4	missing	1120 / missing	unjoined
+wait	uncapped	shadow 4–<8	missing	14 / missing	unjoined
+wait	uncapped	shadow ≥8	missing	3 / missing	unjoined
+wait	global-oom	live <1	1 / 980.3 / 980.3	3 / missing	3 / 0 done/open
+wait	global-oom	live 1–<4	0 / 0.0 / 0.0	1 / missing	1 / 0 done/open
+wait	global-oom	live unknown	1 / 39.9 / 39.9	0 / missing	1 / 0 done/open
+wait	global-oom	shadow 1–<4	missing	1 / missing	unjoined
+wait	uncapped-after-oom	live <1	11 / 1280.2 / 687.0	36 / missing	191 / 0 done/open
+wait	uncapped-after-oom	live 1–<4	11 / 2794.2 / 691.9	61 / missing	110 / 0 done/open
+wait	uncapped-after-oom	live 4–<8	3 / 120.1 / 110.5	18 / missing	33 / 0 done/open
+wait	uncapped-after-oom	live ≥8	0 / 0.0 / 0.1	17 / missing	23 / 0 done/open
+wait	uncapped-after-oom	live unknown	2 / 158.0 / 155.9	0 / missing	15 / 0 done/open
+wait	uncapped-after-oom	shadow <1	missing	6 / missing	unjoined
+wait	uncapped-after-oom	shadow 1–<4	missing	289 / missing	unjoined
+wait	uncapped-after-oom	shadow 4–<8	missing	17 / missing	unjoined
+wait	all	live <1	52 / 9143.3 / 1568.1	127 / missing	569 / 0 done/open
+wait	all	live 1–<4	46 / 8583.3 / 1108.1	241 / missing	572 / 0 done/open
+wait	all	live 4–<8	14 / 1599.8 / 800.5	49 / missing	100 / 0 done/open
+wait	all	live ≥8	3 / 58.6 / 56.6	36 / missing	76 / 0 done/open
+wait	all	live unknown	10 / 3313.1 / 1259.3	0 / missing	35 / 0 done/open
+wait	all	enforced <1	6 / 131.6 / 74.0	enforced	6 / 0 done/open
+wait	all	enforced 1–<4	3 / 95.0 / 63.0	enforced	3 / 151 done/open
+wait	all	enforced 4–<8	4 / 627.0 / 579.0	enforced	4 / 0 done/open
+wait	all	shadow <1	missing	76 / missing	unjoined
+wait	all	shadow 1–<4	missing	2032 / missing	unjoined
+wait	all	shadow 4–<8	missing	41 / missing	unjoined
+wait	all	shadow ≥8	missing	7 / missing	unjoined
+cutover	zero-cache	13:22:54.353 first candidate peak / 13:23:06.594 published	17453801472 B	missing	cached basis
+cutover	static-distorted	13:25:16.103 initial static MemoryLow / lower MemoryHigh	17454596096 / 11576279040 B	missing	ancestor effective ceiling 12884901888 B
+wait	static-distorted	initial static before 15:01:04.524	57 starts / 5 waits / 278.7 s	18 matching holds	subset
+cutover	manual-monitor	refused 9823294ac9ee basis record 19:28:25.562	16126390272 B	missing	enters p90 / #1197
+cutover	uncap-transition	20:39:10.866 sampled finite lower cap after uncap	11048845312 B	missing	#1145 cargo-one on b5fc81945e
+cutover	post-merge-first-peak	21:00:03.855 to 21:25:47.181 expected zero	0 zero-p90 samples / 27 nonzero samples	missing	tagged peaks already present / #1197
+fixture timeouts	static-distorted	1140 spinner fixture governed by host PSI	1 at about 121.4 s	missing	e76df289f841 / finished 16:53:22Z
+fixture timeouts	static-restored	1151 three spawnSync budgets during cap outage	3 at about 305–311 s	missing	115821786823 / load 208, coordinator classification
+fixture timeouts	uncapped	spinner lifecycle signatures	2 at about 120–121 s	missing	8965b7087c6b and cf755691aa6b / cause unresolved here
+fixture timeouts	global-oom	934 user-manager connection failures	4 named fixtures	missing	a116144a55be tooling log
+unit timeout	uncapped-after-oom	1108 survey final SIGTERM grace expired	1	missing	08:16:27Z / shutdown, separate from test bounds
+global OOM admission	global-oom	#1108 survey initial / growth UTC	05:35:31.521 / 05:37:46.276	growth held b874fd5d-2668-4dc8-b9c1-5db319dc2eed	initial 18.95 GiB / 0% / growth 17.65 GiB / 0.17%
+global OOM admission	global-oom	#1167 whole-first initial / growth UTC	07:14:20.039 / 07:15:02.139	held both 0a60dc74-4aca-4e6f-9663-47564d01ba09 and e4c696dc-0c29-4b16-b405-123b42cfe2a6	initial 4.47 GiB / 0.43% / growth 4.65 GiB / 0.22%
+global OOM victim	global-oom	07:26:27.130849Z controller PID 1773224	CONSTRAINT_NONE / oom_score_adj +500 / culprit work lost	missing	user unit failed oom-kill / #1181
+sampler CPU	separate check	landing CPU ms/min at 240 calls	13.03	missing	3 batches / range 12.94–14.17
+sampler CPU	separate check	agent CPU ms/min at 240 calls	3.45	missing	3 batches / range 3.34–3.49
+sampler CPU	separate check	snapshot CPU ms/sample	0.51	missing	3 batches / range 0.51–0.52
+sampler CPU	trial	historical worker and memory-clock CPU accounting	missing	missing	logs did not isolate callback CPU
