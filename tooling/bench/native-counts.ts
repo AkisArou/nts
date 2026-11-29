@@ -21,7 +21,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { availableParallelism, homedir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAsCommand } from "../differential/command-entry/main.ts";
@@ -31,6 +31,7 @@ import { reserveJob } from "../gate/memory-ledger.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { durableRecord } from "../gate/durable-record.ts";
+import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readSnapshots, verdictOf, writeSnapshots,
   type CountBackend, type CountComparison, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { benchmarkCases, benchmarkIdentities, runCells } from "./build-records.ts";
@@ -122,10 +123,10 @@ export function readBase(directory: string, root: string): { revision: string; s
 type Measured = { path: string; observations: Map<CountBackend, CountObservation>; wall_s: number };
 
 /** Count one row in a build directory of its own, so rows run at once. */
-async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, pass = ""): Promise<Measured> {
+async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, clock: () => number, pass = ""): Promise<Measured> {
   const name = basename(path), build = join(output, "build", name), rows = join(output, "rows");
   mkdirSync(rows, { recursive: true });
-  const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = Date.now();
+  const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = clock();
   const status = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>((done, fail) => {
     const child = spawn(bench, ["--root", ROOT, "--count", "--out", build, "--counts", counts, name],
       { cwd: ROOT, env: { ...env, NTS_BENCH_LANES: COUNT_BACKENDS.join(",") }, stdio: ["ignore", "pipe", "pipe"], timeout: ROW_WALL_S * 1000 });
@@ -134,7 +135,7 @@ async function countRow(bench: string, path: string, output: string, digest: str
     child.once("error", fail); child.once("close", (code, signal) => done({ code, signal, output: text }));
   });
   durableRecord(log, { code: status.code, signal: status.signal, output: status.output.split("\n") });
-  const wall_s = (Date.now() - started) / 1000;
+  const wall_s = (clock() - started) / 1000;
   try { if (existsSync(join(build, "phases", `${name}.phases.json`))) renameSync(join(build, "phases", `${name}.phases.json`), join(rows, `${name}${pass}.phases.json`)); }
   finally { rmSync(build, { recursive: true, force: true }); }
   if (!existsSync(counts)) {
@@ -168,7 +169,8 @@ export function comparisonLines(one: CountComparison): string[] {
   return kinds.flatMap(([kind, word]) => (one[kind] as { path: string; text: string }[]).map(line => `${COUNT_COLUMNS[one.backend]} ${word}: ${line.path}: ${line.text}`));
 }
 
-export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env): Promise<number> {
+/** `host` supplies the step's clock and width: a test's own observations, else the live host's. */
+export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env, host: HostObservations = hostObservations(env)): Promise<number> {
   let baseFlag: string | undefined, output: string | undefined, bench: string | undefined, jobs: number | undefined;
   const selected: string[] = [];
   while (args.length) {
@@ -205,13 +207,13 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     // started last is the run's whole tail.
     const walls = base?.walls ?? {};
     const order = [...paths].sort((a, b) => (walls[b] ?? Infinity) - (walls[a] ?? Infinity) || (a < b ? -1 : 1));
-    const width = jobs ?? (env.NTS_GATE_JOBS ? Number(env.NTS_GATE_JOBS) : Math.min(8, availableParallelism()));
+    const width = jobs ?? (env.NTS_GATE_JOBS ? Number(env.NTS_GATE_JOBS) : Math.min(8, host.availableWidth()));
     assert.ok(Number.isSafeInteger(width) && width >= 1, `the step's workers are a whole number of at least 1, not ${env.NTS_GATE_JOBS}`);
     const lanes = Math.min(width, order.length);
     console.log(`native counts at ${commit.slice(0, 12)} against ${base ? `base ${base.revision.slice(0, 12)}` : "no base (seeding)"}: ${paths.length} rows, ${lanes} at once; bands ${JSON.stringify(bands)} bp; driver ${driver.slice(0, 12)} (${tools.clang}; ${tools.perf})`);
     reservation = await reserveJob({ key: "native-counts", units: lanes, what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
     const held = reservation, cohort = caseCohort(held, env, new AbortController().signal, line => console.error(line));
-    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env),
+    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => host.now()),
       { outranked: () => held.outranked(), cohort, ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
     const byPath = new Map(measured.map(row => [row.path, row]));
     assert.equal(sourceDigest(ROOT, commit, "nts-bench"), digest, "the count sources changed during the run");
@@ -225,7 +227,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const moved = [...new Set(COUNT_BACKENDS.flatMap(backend => movedRows({ base: baseOf(backend), identities, observations: observed(backend, byPath), band: bands[backend] })))].sort();
     if (moved.length) console.log(`counting again ${moved.length} row(s) that moved past their band: ${moved.join(", ")}`);
     const repeated = new Map((await runCells(moved.map(path => ({ path, backend: "native-counts" })), Math.max(1, Math.min(lanes, moved.length)),
-      cell => countRow(bench!, cell.path, output!, digest, env, ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
+      cell => countRow(bench!, cell.path, output!, digest, env, () => host.now(), ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
       observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend] }));
     const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),

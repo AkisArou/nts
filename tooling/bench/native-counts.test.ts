@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
 import { testEnvironment } from "../gate/test-environment.ts";
+import { gitArguments } from "../gate/git-arguments/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { COUNT_BACKENDS, writeSnapshots } from "../records/native-counts.ts";
 import { chosenBase, comparisonLines, readBands, readBase, rowObservations } from "./native-counts.ts";
@@ -46,7 +47,7 @@ test("without a base the step holds by name; seeding is explicit", () => {
 
 test("a base that names another revision, or holds a row measured off its history, is refused", t => {
   const root = testScratch(t, "native-counts-base"), env = testEnvironment();
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" }).trim();
+  const git = (...args: string[]) => execFileSync("git", gitArguments(args), { cwd: root, env, encoding: "utf8" }).trim();
   git("init", "-q"); git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one");
   const one = git("rev-parse", "HEAD");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two");
