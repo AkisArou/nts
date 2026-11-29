@@ -21,6 +21,6 @@ console.log(typeof caught);
 console.log(caught instanceof Error ? caught.name + ": " + caught.message : "not an Error");
 console.log(caught instanceof TypeError, caught instanceof RangeError);
 const error = caught as Error;
-console.log(error.name, error.message.length, error.cause === undefined);
+console.log(error.name + " " + error.message.length + " " + (error.cause === undefined));
 const made: unknown = new RangeError("control");
 console.log(made instanceof RangeError);
