@@ -153,10 +153,10 @@ const STABLE_READS = 5;
  * step did. Synchronous: the runner calls it on a thread of its own
  * (tree-walker.ts).
  *
- * A directory's entry is the stat that brackets the read of its members: it
- * is stat'ed again after its read, and read again while that moved its mtime,
- * so the listing never holds members newer than its directory's mtime, nor
- * an mtime newer than its members.
+ * A directory's entry is the stat that brackets the read of its members.
+ * If a listed member disappears during the walk, bracket a fresh read and
+ * keep the subtrees of names still present. Under sustained churn, keep
+ * the observed survivors and the last bracket's after-stat.
  */
 /** The file system calls a walk makes; a test supplies its own. */
 export type TreeWalkIo = { lstat: (path: string) => BigIntStats; readdir: (path: string) => string[]; readlink: (path: string) => string };
@@ -165,6 +165,15 @@ const liveIo: TreeWalkIo = { lstat: path => lstatSync(path, { bigint: true }), r
 export function listTree(root: string, excluded: readonly string[], io: TreeWalkIo = liveIo): TreeListing {
   const skip = new Set(excluded);
   const listing: TreeListing = new Map();
+  const directoryNames = new Map<string, string[]>();
+  const childPath = (rel: string, name: string) => rel === "" ? name : `${rel}/${name}`;
+  const forget = (path: string): void => {
+    if (!listing.delete(path)) return;
+    const names = directoryNames.get(path);
+    if (names === undefined) return;
+    directoryNames.delete(path);
+    for (const name of names) forget(childPath(path, name));
+  };
   const entryOf = (stat: BigIntStats): TreeEntry => {
     const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
     return { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino, birthNs: stat.birthtimeNs };
@@ -184,34 +193,56 @@ export function listTree(root: string, excluded: readonly string[], io: TreeWalk
       before = after;
     }
   };
-  const visit = (dir: string, rel: string, stat: BigIntStats): void => {
-    const read = members(dir, rel, stat);
-    if (read === null) { listing.delete(rel); return; }
-    if (read === "unreadable") return;
-    const own = entryOf(read.stat);
-    listing.set(rel === "" ? "." : rel, rel === "" ? own : { ...own, ...(listing.get(rel)?.unreadable ? { unreadable: listing.get(rel)!.unreadable } : {}) });
-    for (const name of read.names) {
-      const path = rel === "" ? name : `${rel}/${name}`;
+  const visitChildren = (dir: string, rel: string, names: string[]): boolean => {
+    let vanished = false;
+    for (const name of names) {
+      const path = childPath(rel, name);
       if (skip.has(path)) continue;
       const full = join(dir, name);
       let child: BigIntStats;
       try { child = io.lstat(full); }
       catch (error) {
-        if (gone(error)) continue;
+        if (gone(error)) { vanished = true; continue; }
         // An entry that may not be stat'ed is the directory's: it lost search permission.
-        if (refused(error) && rel !== "") { listing.get(rel)!.unreadable ??= why(error); return; }
+        if (refused(error) && rel !== "") { listing.get(rel)!.unreadable ??= why(error); return vanished; }
         throw failed(path, error);
       }
       const entry = entryOf(child);
-      listing.set(path, entry);
       if (entry.kind === "link") {
         try { entry.link = io.readlink(full); }
         catch (error) {
-          if (gone(error)) listing.delete(path);
-          else if (refused(error)) entry.unreadable = why(error);
+          if (gone(error)) { vanished = true; continue; }
+          if (refused(error)) entry.unreadable = why(error);
           else throw failed(path, error);
         }
-      } else if (entry.kind === "directory") visit(full, path, child);
+      }
+      listing.set(path, entry);
+      if (entry.kind === "directory" && !visit(full, path, child)) vanished = true;
+    }
+    return vanished;
+  };
+  const visit = (dir: string, rel: string, stat: BigIntStats): boolean => {
+    const key = rel || ".";
+    let previousNames: string[] | undefined;
+    for (let attempt = 1; ; attempt++) {
+      const read = members(dir, rel, stat);
+      if (read === null) { forget(key); return false; }
+      if (read === "unreadable") return true;
+      const own = entryOf(read.stat);
+      const unreadable = listing.get(key)?.unreadable;
+      listing.set(key, unreadable ? { ...own, unreadable } : own);
+      if (previousNames !== undefined) {
+        const current = new Set(read.names);
+        const replaced = read.stat.dev !== stat.dev || read.stat.ino !== stat.ino || read.stat.birthtimeNs !== stat.birthtimeNs;
+        for (const name of previousNames) if (replaced || !current.has(name)) forget(childPath(rel, name));
+      }
+      directoryNames.set(key, read.names);
+      // The last bracket refreshes the stat and prunes departures even when retries are spent.
+      if (unreadable || attempt > STABLE_READS) return true;
+      const pending = previousNames === undefined ? read.names : read.names.filter(name => !listing.has(childPath(rel, name)));
+      if (!visitChildren(dir, rel, pending)) return true;
+      previousNames = read.names;
+      stat = read.stat;
     }
   };
   let top: BigIntStats;

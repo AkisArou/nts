@@ -4,7 +4,7 @@
 // cannot list the tree holds the run's passing steps.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {lstatSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
+import {lstatSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,utimesSync,writeFileSync,chmodSync} from 'node:fs';
 import {startTreeWalker} from './tree-walker.ts';
 import {join} from 'node:path';
 import {KNOWN_WRITERS,TreeAuditError,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing,type TreeWalkIo} from './tree-writes.ts';
@@ -191,6 +191,93 @@ test('a directory\'s entry is the stat that brackets the read of its members',t=
   const again=listTree(root,[],racing);
   assert.ok(again.has('d/later'));
   assert.deepEqual(diffListings(again,listTree(root,[])),[]);
+});
+
+for (const kind of ['file','link','directory'] as const) {
+  test(`the walk refreshes the parent when a listed ${kind} vanishes`,t=>{
+    const root=testScratch(t,'tree-vanish');
+    const dir=join(root,'d'), lock=join(dir,'lock');
+    mkdirSync(dir);writeFileSync(join(dir,'keep'),'');
+    if (kind==='file') writeFileSync(lock,'');
+    else if (kind==='link') symlinkSync('keep',lock);
+    else mkdirSync(lock);
+    utimesSync(dir,1000,1000);
+    const remove=()=>{
+      rmSync(lock,{recursive:kind==='directory'});
+      utimesSync(dir,2000,2000);
+    };
+    const io:TreeWalkIo={
+      lstat:path=>{if (path===lock && kind==='file') remove();return lstatSync(path,{bigint:true});},
+      readlink:path=>{if (path===lock && kind==='link') remove();return readlinkSync(path);},
+      readdir:path=>{if (path===lock && kind==='directory') remove();return readdirSync(path);},
+    };
+    const listing=listTree(root,[],io);
+    assert.ok(listing.has('d/keep'));
+    assert.ok(!listing.has('d/lock'));
+    assert.deepEqual(diffListings(listing,listTree(root,[])),[]);
+  });
+}
+
+test('the walk brackets a refreshed member list and reuses the surviving subtree',t=>{
+  const root=testScratch(t,'tree-refresh');
+  const keep=join(root,'keep'), old=join(root,'old'), lock=join(root,'trigger');
+  mkdirSync(keep);mkdirSync(join(old,'inner'),{recursive:true});
+  writeFileSync(join(keep,'file'),'');writeFileSync(join(old,'inner/file'),'');writeFileSync(lock,'');
+  utimesSync(root,1000,1000);
+  let removed=false, added=false;
+  let keepReads=0, oldReads=0;
+  const io:TreeWalkIo={
+    lstat:path=>{
+      if (path===join(keep,'file')) keepReads++;
+      if (path===join(old,'inner/file')) oldReads++;
+      if (path===lock) {
+        rmSync(lock);rmSync(old,{recursive:true});utimesSync(root,2000,2000);removed=true;
+      }
+      return lstatSync(path,{bigint:true});
+    },
+    readlink:readlinkSync,
+    readdir:path=>{
+      const names=readdirSync(path).sort();
+      if (path===root && removed && !added) {
+        writeFileSync(join(root,'new'),'');utimesSync(root,3000,3000);added=true;
+      }
+      return names;
+    },
+  };
+  const listing=listTree(root,[],io);
+  assert.ok(listing.has('new'));
+  assert.deepEqual(diffListings(listing,listTree(root,[])),[]);
+  assert.equal(oldReads,1,'the departed subtree was visited before it disappeared');
+  assert.equal(keepReads,1,'the refresh reuses the surviving subtree');
+});
+
+test('the walk keeps the observed members and latest parent stat under sustained churn',t=>{
+  const root=testScratch(t,'tree-churn');
+  const dir=join(root,'d'), lock=join(dir,'lock');
+  mkdirSync(dir);writeFileSync(join(dir,'keep'),'');
+  let reads=0, removals=0, stamp=1000;
+  const touchDir=()=>{ stamp++;utimesSync(dir,stamp,stamp); };
+  const io:TreeWalkIo={
+    lstat:path=>{
+      if (path===lock) {
+        removals++;
+        rmSync(lock);touchDir();
+      }
+      return lstatSync(path,{bigint:true});
+    },
+    readlink:readlinkSync,
+    readdir:path=>{
+      if (path===dir) {
+        assert.ok(++reads<40,'the refresh must stop retrying');
+        writeFileSync(lock,'');touchDir();
+      }
+      return readdirSync(path);
+    },
+  };
+  const listing=listTree(root,[],io);
+  assert.ok(removals>1,'each traversal attempt saw the transient member disappear');
+  assert.deepEqual([...listing.keys()].sort(),['.','d','d/keep']);
+  assert.equal(listing.get('d')!.mtimeNs,lstatSync(dir,{bigint:true}).mtimeNs);
 });
 
 test('only a permission refusal is the tree\'s state; any other walk error fails the listing',t=>{
