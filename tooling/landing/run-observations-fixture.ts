@@ -19,6 +19,7 @@ export function testReservation(id: string, overrides: Partial<Reservation> = {}
     active: () => active, release: () => { active = false; }, closed: Promise.resolve(),
     grow: async () => missingCall("reservation growth"), shrink: async () => missingCall("reservation shrink"),
     outranked: () => missingCall("reservation rank probe"), noteOver: async () => missingCall("reservation overage"),
+    toCome: async () => missingCall("reservation growth still to come"),
     ...overrides,
   };
 }

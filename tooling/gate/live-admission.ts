@@ -48,7 +48,12 @@
 // process has gone. A waiter starts only at the head of the line: everyone
 // behind the head is of its rank or lower, so counts at least the growth the
 // head counts against the same floor; a head that cannot start means nobody
-// behind it could.
+// behind it could. A started job the ledger counts keeps its place until its
+// entry is admitted (`holdLive`), and the ledger admits it only after
+// deciding again under its lock, in the same step (`HeldLiveStart.recheck`):
+// admissions are one after the other, and each counts the growth of every
+// entry admitted before it, so two starts in one burst never both miss each
+// other.
 //
 // **The trial log** is `<ledger>/live/<UTC day>.jsonl`, one JSON line per
 // event: each `start` (its wait, the room, growth and pressure it saw, the landing
@@ -437,24 +442,64 @@ export type LiveAdmissionOptions = {
 export type LiveStart = { id: string; waitedMs: number; decision: StartDecision; observation: AdmissionObservation };
 
 /**
+ * A start the line has decided whose job is not counted yet: its waiter
+ * stays in the line, so the head rule holds everyone of its rank or lower
+ * behind it, until its holder has made it count (its ledger entry is
+ * admitted) and calls `started`, which leaves the line and records the start.
+ * `leave` leaves the line without a start (the admission failed, or must be
+ * decided again). `arrived` and `from` re-enter the line in the same place.
+ */
+export type HeldLiveStart = LiveStart & { arrived: number; from: number; started(): void; leave(): void;
+  /**
+   * Decides again, from the line and the machine as they are now: its holder
+   * asks under the ledger's lock, in the step that admits its entry, so two
+   * admissions are one after the other and the later counts the earlier.
+   */
+  recheck(): StartDecision };
+
+/**
  * Waits in `dir`'s line at `rank` until `decideStart` lets this process
  * start; leaves the line on start, abort or failure. Records the start.
+ * For a job whose memory nothing counts but its own slice (the full check's
+ * measured runs, #1201); a job the ledger counts holds its place (`holdLive`).
  */
 export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStart> {
+  const held = await holdLive(options);
+  held.started();
+  return held;
+}
+
+/**
+ * Waits in `dir`'s line at `rank` until `decideStart` lets this process
+ * start, and returns still in the line (`HeldLiveStart`); leaves it on abort
+ * or failure. Each decision reads the line before the growth. The decision
+ * that counts is its holder's `recheck` under the ledger's lock: a job ordered
+ * behind a newer arrival of its own rank (the same millisecond) would not be
+ * seen ahead by it, so only a locked recheck that sees every admitted entry
+ * makes two starts in one burst count each other.
+ */
+export async function holdLive(options: LiveAdmissionOptions & { arrived?: number; from?: number }): Promise<HeldLiveStart> {
   const { rank, what, dir, host } = options;
   const report = options.report ?? console.error;
   const { pid, boot, start } = options.self;
-  const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: host.wallNow(), pid, boot, start, what };
+  const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: options.arrived ?? host.wallNow(), pid, boot, start, what };
   const observe = options.observe ?? (() => liveObservation(host, dir, options.growth));
   const wait = options.wait ?? (()=>pause(options.everyMs ?? ADMISSION_POLL_MS,undefined,{signal:options.signal}));
-  const from = host.now();
-  let file: string | undefined, reportedAt: number | undefined, prepared = false;
+  const from = options.from ?? host.now();
+  let file: string | undefined, reportedAt: number | undefined, prepared = false, heldBy: string | undefined;
   try {
     file = enterLine(dir, waiter);
+    // The line first, then the machine: a job that has left the line was
+    // counted before it left, so one that is not seen ahead is counted.
+    const decideNow = () => {
+      const line = readLine(dir, options.alive);
+      return { line, observation: observe() };
+    };
     for (;;) {
       options.signal?.throwIfAborted();
+      let line: Waiter[];
       let observation: AdmissionObservation;
-      try { observation = observe(); }
+      try { ({ line, observation } = decideNow()); }
       catch (error) {
         if (!(error instanceof HostObservationError)) throw error;
         // A missing observation is named; the job waits for it rather than starting blind.
@@ -463,23 +508,40 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
         continue;
       }
       if (!prepared && options.prepare) { options.prepare(observation); prepared = true; }
-      const decision = decideStart(waiter, readLine(dir, options.alive), observation);
+      const decision = decideStart(waiter, line, observation);
       if (decision.start) {
-        leaveLine(file); file = undefined;
-        const waitedMs = host.now() - from;
-        if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
-        appendTrial(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
-          asked_bytes: options.askedBytes ?? null, waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
-          growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes })),
-          available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
-          landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}), ...(options.sample ? { sample: options.sample() } : {}) }, report);
-        if (options.sample && options.settle !== false) settle(dir, waiter.id, host, report);
-        return { id: waiter.id, waitedMs, decision, observation };
+        const inLine = file;
+        file = undefined;
+        let done = false;
+        const leave = () => { if (!done) { done = true; leaveLine(inLine); } };
+        const started = () => {
+          if (done) return;
+          leave();
+          const waitedMs = host.now() - from;
+          if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
+          appendTrial(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
+            asked_bytes: options.askedBytes ?? null, waited_s: waitedMs / 1000, room_bytes: decision.roomBytes, headroom_bytes: decision.headroomBytes,
+            growth_bytes: decision.growthBytes, growth: countedGrowth(rank, observation.growth).map(job => ({ id: job.id, what: job.what, rank: job.rank, bytes: job.bytes })),
+            available_bytes: observation.availableBytes, memory_full_avg10: observation.memoryFullAvg10, landing_charge_bytes: observation.landingChargeBytes,
+            landing_p90_bytes: observation.landingP90Bytes, ...(observation.landingUnread ? { landing_unread: observation.landingUnread } : {}), ...(options.sample ? { sample: options.sample() } : {}) }, report);
+          if (options.sample && options.settle !== false) settle(dir, waiter.id, host, report);
+        };
+        const recheck = (): StartDecision => {
+          try { const now = decideNow(); return decideStart(waiter, now.line, now.observation); }
+          catch (error) {
+            if (!(error instanceof HostObservationError)) throw error;
+            return { ...decision, start: false, reason: `admission cannot read the machine: ${error.message}` };
+          }
+        };
+        return { id: waiter.id, waitedMs: host.now() - from, decision, observation, arrived: waiter.arrived, from, started, leave, recheck };
       }
       const now = host.now();
-      if (reportedAt === undefined || now - reportedAt >= WAIT_REPORT_MS) {
+      // Said when it starts waiting, when what holds it changes (a job ahead,
+      // the room, the pressure), and every WAIT_REPORT_MS while it lasts.
+      const holds = decision.head !== null ? "ahead" : decision.roomBytes < START_FLOOR_BYTES ? "room" : "pressure";
+      if (reportedAt === undefined || now - reportedAt >= WAIT_REPORT_MS || holds !== heldBy) {
         report(`memory: ${what} ${reportedAt === undefined ? "waits" : `still waits after ${Math.round((now - from) / 1000)} s`} (${rank}): ${decision.reason}`);
-        reportedAt = now;
+        reportedAt = now; heldBy = holds;
       }
       await wait();
     }

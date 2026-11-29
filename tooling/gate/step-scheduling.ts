@@ -356,6 +356,24 @@ export function peakReservation(peaks: readonly number[]): number {
   return Math.max(LEAST_RESERVATION_BYTES, Math.ceil(RESERVATION_PER_PEAK * Math.max(...peaks) / MIB) * MIB);
 }
 
+/**
+ * A run's growth still to come, for the live line (memory-ledger.ts's
+ * LedgerEntry.toCome): of each running part sized from its own measured
+ * peaks, that peak (its grant without RESERVATION_PER_PEAK's margin) less its
+ * charge; of one sized by the largest of its kind or a share of the machine,
+ * only its live use's margin, since such a size is no forecast; and the
+ * measured peak of what the run holds unspent for parts about to start.
+ */
+export function partsToCome(parts: Iterable<{ readonly basis: MemorySizing["basis"]; readonly grant: number; readonly charge: number }>, reservedBytes: number): number {
+  let toCome = 0, granted = 0;
+  for (const { basis, grant, charge } of parts) {
+    const peak = basis === "measured" ? Math.floor(grant / RESERVATION_PER_PEAK) : peakReservation([Math.max(1, charge)]);
+    toCome += Math.max(0, peak - charge);
+    granted += grant;
+  }
+  return toCome + Math.floor(Math.max(0, reservedBytes - granted) / RESERVATION_PER_PEAK);
+}
+
 /** Both test shapes use the shared fixed units and exactly the selected replays. */
 export function rustTestForecast(history:CostHistory,targets:readonly string[],grants:number,stageShare:number,binaryShare:number){
   const saved=history.rustTests;

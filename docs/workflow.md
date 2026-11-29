@@ -2476,18 +2476,26 @@ the tooling strict checker owns the source's type checking.
     measured peaks less what the landing's slice holds.
   - An admitted job's growth still to come is the measured peak its forecast
     was sized from (step-scheduling.ts's `peakReservation` without its
-    margin, since the start floor is the one margin; a gate run's grows and
-    shrinks with its steps) less what it holds now, read from the ledger's
-    accounts (`ledgerGrowth` in `memory-ledger.ts`), so a job drawing on
-    another's reservation counts once. A job with no history, and one whose
-    size its caller declared (`admit.ts --bytes`), count only their live use's
-    margin. It is zero once a job holds that peak and goes when the job
+    margin, since the start floor is the one margin) less what it holds now,
+    read from the ledger's accounts (`ledgerGrowth` in `memory-ledger.ts`),
+    so a job drawing on another's reservation counts once. A job with no
+    history, and one whose size its caller declared (`admit.ts --bytes`),
+    count only their live use's margin. A gate run publishes its own figure
+    from its running steps (`partsToCome`): a measured step's peak less its
+    charge, a step sized by the largest of its kind or a share of the machine
+    only its live margin, and the peak of what it holds unspent. It is zero once a job holds that peak and goes when the job
     ends; sizing it by each key's measured forecast error is #1202. A
     landing's admitted entry is not counted again: its headroom is its
     growth. A lower rank's growth is not counted, since the kernel reclaims
     and kills it first. The starting job's own size is never charged, and
     nothing is held for it. A job inside another's reservation, a takeover
     and a draining growth start at once.
+  - A started job keeps its place in the line until its ledger entry is
+    admitted, and the ledger admits it only after the line, asked again
+    under the ledger's lock, still lets it start. Admissions are therefore
+    one after the other, and each counts every entry admitted before it. A
+    measurement that also takes CPUs 4–5 waits for them outside the line,
+    keeping its arrival, so a CPU wait holds nobody behind it.
   - The full check's measured runs reserve in a ledger in their own run
     folder, which the machine's line does not read, so their growth is not
     counted (#1201).

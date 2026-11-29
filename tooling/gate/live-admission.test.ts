@@ -12,13 +12,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, liveObservation, readLine, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler,
-  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, countedGrowth, type AdmissionObservation, type AdmittedGrowth, type Waiter,
+  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, countedGrowth, holdLive, type AdmissionObservation, type AdmittedGrowth, type Waiter,
 } from "./live-admission.ts";
 import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservations } from "./host-observations.ts";
-import { RESERVATION_PER_PEAK } from "./step-scheduling.ts";
-import { alive, ledgerGrowth, processIdentity, reserve, type Reservation } from "./memory-ledger.ts";
+import { partsToCome, RESERVATION_PER_PEAK } from "./step-scheduling.ts";
+import { alive, ledgerGrowth, lockLedger, processIdentity, readLedger, reserve, type JointAdmission, type Reservation } from "./memory-ledger.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -266,12 +266,12 @@ test("in the trial the machine's ledger admits at once and records that it would
   assert.equal(reservation.active(), true, "admitted without waiting for the ledger's room");
   const days = readdirSync(join(dir, TRIAL_LOG_DIR));
   const log = days.flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
-  assert.deepEqual(log.map(record => record.kind), ["start", "counterfactual"]);
-  assert.equal(log[0].id, reservation.id, "a start's id is the entry it admits, which its follow names");
-  assert.equal(log[1].ledger, "would wait");
-  assert.equal(log[1].request.bytes, 12 * GiB);
-  assert.equal(log[1].request.fits, false, "the ledger's own reading: it could not fit even were every admitted job to end");
-  assert.equal(log[1].machine.available_bytes, 6 * GiB);
+  assert.deepEqual(log.map(record => record.kind), ["counterfactual", "start"], "a start is recorded once its entry is admitted");
+  assert.equal(log[1].id, reservation.id, "a start's id is the entry it admits, which its follow names");
+  assert.equal(log[0].ledger, "would wait");
+  assert.equal(log[0].request.bytes, 12 * GiB);
+  assert.equal(log[0].request.fits, false, "the ledger's own reading: it could not fit even were every admitted job to end");
+  assert.equal(log[0].machine.available_bytes, 6 * GiB);
 });
 
 test("a ledger in a test's own directory keeps its queue unless the trial is asked for", async t => {
@@ -519,8 +519,8 @@ test("the growth is the forecast's measured peak, not its reservation margin: wh
 test("a job that holds its measured peak stops counting, and one that ends counts nothing", async t => {
   const root = testScratch(t, "live-admission-at-forecast"), memory = join(root, "memory");
   const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const survey = AT_07_14[1]!, bench = AT_07_14[0]!;
-  const { env, dir, held } = await admitAll(t, memory, used, [survey, bench]);
+  const survey = AT_07_14[1]!, native = AT_07_14[0]!;
+  const { env, dir, held } = await admitAll(t, memory, used, [survey, native]);
   const host = hostObservations(env);
   ownMemory(memory, reading(4802867200, 0.43));
   const what = "gate run 1167/runs/whole-first";
@@ -555,4 +555,114 @@ test("a job with no history, or a declared size, counts only its live use's marg
   assert.equal(growth.get("drawing"), peakOf(4 * GiB) - GiB, "the peak of the 4 GiB drawn on the owner, less the 1 GiB held");
   assert.equal(growth.get("owner"), peakOf(6 * GiB) - 2 * GiB, "the peak of 10 GiB less the 4 GiB it lent, less the 2 GiB it holds");
   assert.ok(Math.abs(growth.get("owner")! + growth.get("drawing")! - (peakOf(10 * GiB) - 3 * GiB)) <= 1, "together: the owner's peak less all they hold, once");
+});
+
+test("a started job keeps its place in the line until its entry is admitted: a burst's second heavy start sees it ahead, then counts it", async t => {
+  const root = testScratch(t, "live-admission-burst"), memory = join(root, "memory");
+  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const env = ownMemory(memory, reading(15 * GiB)), dir = env.NTS_MEMORY_LEDGER;
+  const options = { env, dir, admission: "live" as const, used: charge, everyMs: 5 };
+  // The ledger's lock held: A's line lets it start, and its entry cannot be admitted yet.
+  const lock = lockLedger(dir)!;
+  const a = reserve({ bytes: 16 * GiB, what: "first heavy run", priority: "agent" }, { ...options, report: () => {} });
+  await waitFor("A in the line", () => readLine(dir, alive).some(waiter => waiter.what === "first heavy run"));
+  // B arrives a second later by the owned wall clock, so it is behind A in the line.
+  ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } });
+  const abort = new AbortController(), lines: string[] = [];
+  const b = reserve({ bytes: 16 * GiB, what: "second heavy run", priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal });
+  const outcome = b.then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
+  await waitFor("B to wait behind A", () => lines.some(line => line.includes("1 ahead of it, first first heavy run")));
+  assert.equal(readLedger(dir).admitted.length, 0, "A has started in the line but is not counted yet; it holds its place");
+  lock.release();
+  const first = await a;
+  t.after(() => first.release());
+  assert.equal(readLine(dir, alive).some(waiter => waiter.what === "first heavy run"), false, "admitted, A has left the line");
+  await waitFor("B to count A's growth", () => lines.some(line => /still to come for 1 started job, most for first heavy run \(12\.8 GiB\)/.test(line)));
+  abort.abort(new Error("seen"));
+  assert.equal(await outcome, "withdrawn", "B never started into A's memory");
+  const starts = trialRecords(dir).filter(row => row.kind === "start");
+  assert.deepEqual(starts.map(row => row.what), ["first heavy run"], "A's start is recorded once it is admitted, B's never");
+});
+
+test("a measurement waits for its CPUs outside the line, keeping its place, and holds nobody behind it while it does", async t => {
+  const root = testScratch(t, "live-admission-joint"), memory = join(root, "memory");
+  const env = ownMemory(memory, reading(30 * GiB)), dir = env.NTS_MEMORY_LEDGER;
+  const options = { env, dir, admission: "live" as const, report: () => {}, used: () => 0, everyMs: 5 };
+  let ready = false, free = false, tries = 0;
+  const joint: JointAdmission = { ready: () => ready, acquire: () => { tries++; return free; } };
+  const measured = reserve({ bytes: GiB, what: "a measurement", priority: "agent" }, { ...options, joint });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(readLine(dir, alive).length, 0, "while its CPUs are not ready it is not in the line");
+  const behind = await reserve({ bytes: GiB, what: "a full check's records", priority: "full-check" }, options);
+  t.after(() => behind.release());
+  assert.equal(behind.active(), true, "a lower rank starts while the measurement waits for CPUs");
+  ready = true;
+  const arrivals = new Set<number>();
+  await waitFor("its CPUs taken again after the line let it start", () => {
+    for (const waiter of readLine(dir, alive)) if (waiter.what === "a measurement") arrivals.add(waiter.arrived);
+    return tries >= 3;
+  });
+  assert.ok(arrivals.size <= 1, "each time it enters the line again, it keeps its first arrival");
+  free = true;
+  const held = await measured;
+  t.after(() => held.release());
+  assert.equal(held.active(), true);
+  assert.equal(trialRecords(dir).filter(row => row.kind === "start" && row.what === "a measurement").length, 1, "one start, recorded once admitted");
+});
+
+test("a gate run's growth still to come is what it publishes from its steps: a share-sized step counts only its margin", async t => {
+  // The rule, over a run's parts (step-scheduling.ts's partsToCome).
+  assert.equal(partsToCome([{ basis: "share", grant: 14 * GiB, charge: GiB }], 14 * GiB), GiB / 4, "a share of the machine is no forecast: its live margin");
+  assert.equal(partsToCome([{ basis: "largest", grant: 6 * GiB, charge: 2 * GiB }], 6 * GiB), GiB / 2);
+  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 3 * GiB }], 10 * GiB), peakOf(10 * GiB) - 3 * GiB, "a measured step: its peak less its charge");
+  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 11 * GiB }], 10 * GiB), 0, "past its peak, nothing");
+  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 3 * GiB }, { basis: "share", grant: 14 * GiB, charge: GiB }], 26 * GiB),
+    peakOf(10 * GiB) - 3 * GiB + GiB / 4 + peakOf(2 * GiB), "and the peak of what it holds unspent for steps about to start");
+  // The ledger counts the run's own figure, not its share-sized bytes.
+  const root = testScratch(t, "live-admission-run-to-come"), memory = join(root, "memory");
+  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
+  const used = new Map([["gate run with a new step", GiB]]), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
+  const run = await reserve({ bytes: 14 * GiB, what: "gate run with a new step", priority: "agent", toCome: GiB / 4 }, options);
+  t.after(() => run.release());
+  assert.deepEqual(ledgerGrowth(dir, host, charge).map(job => job.bytes), [GiB / 4]);
+  ownMemory(memory, reading(5 * GiB));
+  const beside = await reserve({ bytes: GiB, what: "an agent's tests", priority: "agent" }, options);
+  t.after(() => beside.release());
+  assert.equal(beside.active(), true, "14 GiB of share does not hold a start at 5 GiB available");
+  ownMemory(memory, reading(64 * GiB));
+  await run.grow(4 * GiB);
+  assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, GiB / 4 + peakOf(4 * GiB), "an admitted growth counts its peak until the run publishes again");
+  await run.toCome(3 * GiB);
+  assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, 3 * GiB);
+});
+
+test("a newer arrival ordered ahead of a started job (the same rank, an earlier stamp) still counts it: the line decides again under the ledger's lock", async t => {
+  const root = testScratch(t, "live-admission-ordered-ahead"), memory = join(root, "memory");
+  const env = ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } }), dir = env.NTS_MEMORY_LEDGER;
+  const options = { env, dir, admission: "live" as const, used: () => 0, everyMs: 5 };
+  const lock = lockLedger(dir)!;
+  const ask = (what: string) => {
+    const lines: string[] = [], abort = new AbortController();
+    const held = reserve({ bytes: 16 * GiB, what, priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal });
+    const outcome = held.then(reservation => { t.after(() => reservation.release()); return "admitted" as const; }, () => "withdrawn" as const);
+    return { what, lines, abort, outcome };
+  };
+  // A alone is the head: its line lets it start, and its admission waits for the lock.
+  const a = ask("first heavy run");
+  await waitFor("A in the line", () => readLine(dir, alive).some(waiter => waiter.what === "first heavy run"));
+  // B arrives later with an earlier stamp: it sorts ahead of A, so its line does not see A ahead, and A is not counted yet.
+  ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 0 } });
+  const b = ask("second heavy run");
+  await waitFor("B in the line, ahead of A", () => readLine(dir, alive)[0]?.what === "second heavy run");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(![a, b].some(job => job.lines.some(line => line.includes(" waits "))), "outside the lock both lines let them start");
+  lock.release();
+  await waitFor("one of them admitted", () => readLedger(dir).admitted.length === 1);
+  const admitted = readLedger(dir).admitted[0]!.what, other = admitted === a.what ? b : a;
+  await waitFor("the other to count the admitted one's growth", () => other.lines.some(line => line.includes(`most for ${admitted} (12.8 GiB)`)));
+  assert.equal(readLedger(dir).admitted.length, 1, "decided again under the lock, the other never starts into its memory");
+  other.abort.abort(new Error("seen"));
+  assert.equal(await other.outcome, "withdrawn");
+  assert.equal(await (other === a ? b : a).outcome, "admitted");
 });

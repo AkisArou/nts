@@ -106,7 +106,7 @@ import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInst
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {RESERVATION_PER_PEAK, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {RESERVATION_PER_PEAK, partsToCome, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
@@ -1293,9 +1293,27 @@ function watchMemory() {
     if (r.charge >= grant - nearGrant(grant)) r.want = Math.max(r.want, Math.ceil((Math.max(0, r.charge - grant) + growthOf(grant)) / MIB) * MIB);
   }
   feedSteps();
+  publishToCome();
   for (const [name, r] of running) if (!r.draining && !r.phase?.next) applyBound(name, r);
   if ([...running.values()].some(r => r.phase?.next)) schedule();
   else if (idleReturned||[...running.values()].some(r => r.want > 0)) adjustMemory();
+}
+// The run's growth still to come, for the live line, from its running steps
+// (step-scheduling.ts's partsToCome).
+const stepsToCome = () => partsToCome([...running].map(([name, r]) => ({ grant: grantOf(name, r), charge: r.charge ?? 0,
+  basis: r.phase?.current.basis ?? sizing(BY_NAME.get(name)).basis })), reserved());
+// What it published last, and when. A rise is published at once, a fall of
+// more than a few blocks at most once a second; one write at a time.
+let toComePublished = Math.floor(BLOCK / RESERVATION_PER_PEAK), toComeAt = 0, toComeWriting = false;
+const TO_COME_STEP = 64 * MIB;
+function publishToCome() {
+  if (!reservation || toComeWriting || stopping || summaryWritten) return;
+  const now = stepsToCome(), at = host.now(), change = now - toComePublished;
+  if (!(change >= TO_COME_STEP || (-change >= 4 * TO_COME_STEP && at - toComeAt >= 1000))) return;
+  toComeWriting = true;
+  reservation.toCome(now).then(() => { toComePublished = now; toComeAt = at; },
+    error => process.stderr.write(`run.mjs: the memory ledger kept the run's last growth still to come: ${error.message}\n`))
+    .finally(() => { toComeWriting = false; });
 }
 // What running steps want beyond their grants, from the reservation's slack.
 function feedSteps() {
@@ -1393,6 +1411,7 @@ async function reserveMemory() {
   // it: the runner holds its broker, samplers and reports where no step's
   // cgroup counts them.
   reservation = await reserve({ bytes: BLOCK, what: `gate run ${RUN_DIR}`, priority: PRIORITY, owner: { cgroup: scopes.group, tree: true }, unmeasured: unmeasured(), replaces,
+    toCome: Math.floor(BLOCK / RESERVATION_PER_PEAK),
     drawsOn: LAUNCHER_RESERVATION },
     { env: own, signal: startupAbort.signal, report: (line) => process.stdout.write(`  ${line}\n`) });
   memoryRecord.waited_s += (Date.now() - asked) / 1000;

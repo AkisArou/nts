@@ -158,7 +158,7 @@ import { historyFile, KEY, TOOLING_ROOT, peakReservation, RESERVATION_PER_PEAK, 
 import {caseIdentity} from "./case-memory.ts";
 import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./memory-holders.ts";
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
-import {admitLive,appendTrial,readLine,trialSample,TrialFollow,type AdmissionObservation,type AdmittedGrowth} from "./live-admission.ts";
+import {appendTrial,holdLive,readLine,trialSample,TrialFollow,type AdmissionObservation,type AdmittedGrowth,type HeldLiveStart} from "./live-admission.ts";
 import {keepRankSlices} from "./rank-slices.ts";
 export type {HeldPart} from "./memory-holders.ts";
 
@@ -467,6 +467,14 @@ export type LedgerEntry = {
    * margin as its growth still to come (`ledgerGrowth`).
    */
   declared?: boolean;
+  /**
+   * The growth still to come its holder computes from its parts' own
+   * measures (a gate run, over its running steps: run.mjs), which the live
+   * line counts in place of the ledger's own reading (`ledgerGrowth`). A
+   * growth admitted into the entry adds its measured peak until the holder
+   * publishes again (`Reservation.toCome`).
+   */
+  toCome?: number;
   /** Largest live sample observed by this job's peak watcher. */
   sampledPeak?: number;
   /** The steps or jobs of this reservation that held more than they reserved. */
@@ -527,6 +535,7 @@ function parseEntry(text: string, file: string): LedgerEntry {
       || !keyList(entry.unmeasured) || !keyList(entry.over)
       || (entry.liveUse !== undefined && typeof entry.liveUse !== "boolean")
       || (entry.declared !== undefined && typeof entry.declared !== "boolean")
+      || (entry.toCome !== undefined && (!Number.isSafeInteger(entry.toCome) || entry.toCome < 0))
       || (entry.sampledPeak !== undefined && (!Number.isSafeInteger(entry.sampledPeak) || entry.sampledPeak <= 0))
       || (entry.replaces !== undefined && (typeof entry.replaces !== "string" || !ID.test(entry.replaces)))
       || (entry.drawsOn !== undefined && (typeof entry.drawsOn !== "string" || !ID.test(entry.drawsOn)))
@@ -679,6 +688,8 @@ export type ReserveRequest = {
   liveUse?: boolean;
   /** `bytes` is a size the caller states rather than a forecast from measured peaks (LedgerEntry.declared). */
   declared?: boolean;
+  /** The holder computes its growth still to come from its parts and publishes it (LedgerEntry.toCome); this is its first figure. */
+  toCome?: number;
   /** An admitted reservation this one takes over: the decision that admits it ends that one, under the same lock. */
   replaces?: string;
   /**
@@ -803,6 +814,12 @@ export type Reservation = {
    * the parent measures what runs inside it.
    */
   noteOver(key: string): Promise<void>;
+  /**
+   * Publishes the growth still to come its holder computes from its parts
+   * (LedgerEntry.toCome), for the live line. Inside a parent's reservation it
+   * says nothing: the parent's own measure counts what runs inside it.
+   */
+  toCome(bytes: number): Promise<void>;
   /** Ends the reservation, withdrawing a growth that waits; a second call does nothing. */
   release(): void;
   /** Release has finished its locked deletion, and any sampler has exited. */
@@ -1005,6 +1022,7 @@ function inside(parent: string | undefined, dir: string, pid: number, what: stri
     },
     outranked: () => outrankedIn(dir, entry),
     noteOver: async () => {},
+    toCome: async () => {},
     release: () => {},
   };
 }
@@ -1073,8 +1091,11 @@ const slicesFailed = new Set<string>();
  * own ledger it first sets the rank slices' properties for the landing
  * headroom it reads (rank-slices.ts; a failure is said once, and the slices
  * keep their last values), and samples the machine for the trial's log.
+ * It returns still in the line (live-admission.ts's `HeldLiveStart`): the
+ * caller admits its entry, then calls `started`.
  */
-async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal: AbortSignal | undefined, id: string, settle: boolean): Promise<void> {
+async function waitInLine(context: Context, priority: Priority, what: string, askedBytes: number, signal: AbortSignal | undefined, id: string, settle: boolean,
+  place: { arrived?: number; from?: number } = {}): Promise<HeldLiveStart> {
   const { dir, host, report } = context;
   const prepare = (observation: AdmissionObservation) => {
     try { keepRankSlices(observation.landingP90Bytes, host.now()); }
@@ -1087,8 +1108,48 @@ async function waitInLine(context: Context, priority: Priority, what: string, as
   const self = processIdentity(process.pid);
   if (self === null) throw new Error("this process has no identity in /proc");
   const growth = () => growthOf(dir, host, context.measure);
-  await admitLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, id, settle, growth, ...(signal ? { signal } : {}),
+  return holdLive({ rank: priority, what, dir, host, askedBytes, report, everyMs: context.every, self, alive, id, settle, growth, ...place, ...(signal ? { signal } : {}),
     ...(context.machine ? { prepare, sample: () => trialSample(host) } : {}) });
+}
+
+/**
+ * A request's live admission: the line decides, and its waiter keeps its
+ * place until the ledger has admitted its entry, which it does only once the
+ * line, asked again under the ledger's lock, still lets it start; otherwise it
+ * decides again in the line, in the same place. A request that also takes the measurement CPUs (`joint`) waits
+ * for them outside the line, so a CPU wait never holds anyone behind it; it
+ * enters the line once they are ready, and if they are taken again before
+ * its admission it leaves and waits for them again, in the same place.
+ */
+async function admitInLine(context: Context, self: LedgerEntry, line: { priority: Priority; what: string; askedBytes: number; settle: boolean },
+  signal: AbortSignal | undefined, admit: (recheck: () => boolean) => Promise<WaitOutcome | null>, joint?: JointAdmission): Promise<WaitOutcome> {
+  const place: { arrived?: number; from?: number } = {};
+  for (;;) {
+    if (joint !== undefined) await jointReady(context, joint, signal);
+    const held = await waitInLine(context, line.priority, line.what, line.askedBytes, signal, self.id, line.settle, place);
+    place.arrived = held.arrived; place.from = held.from;
+    let outcome: WaitOutcome | null;
+    try { outcome = await admit(() => held.recheck().start); }
+    catch (error) { held.leave(); throw error; }
+    if (outcome !== null) { held.started(); return outcome; }
+    held.leave();
+    // Not admitted (its CPUs taken, or the line refused it under the lock): decide again after a poll.
+    await pause(context.every, undefined, { signal });
+  }
+}
+
+/** Waits, outside the line, until `joint` is ready: its ticket at the head of its queue and its CPUs quiet. Asked under the ledger's lock, as `wait` asks it. */
+async function jointReady(context: Context, joint: JointAdmission, signal: AbortSignal | undefined): Promise<void> {
+  for (;;) {
+    signal?.throwIfAborted();
+    const lock = lockLedger(context.dir);
+    if (lock !== null) {
+      let ready: boolean;
+      try { ready = joint.ready(); } finally { lock.release(); }
+      if (ready) return;
+    }
+    await pause(lock === null ? LOCK_RETRY_MS : context.every, undefined, { signal });
+  }
 }
 
 /** Repeats the holders census while a request still waits, by the run's monotonic clock. */
@@ -1185,13 +1246,20 @@ function drawnOn(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>)
  * its charge now, and zero once it holds that peak. The reservation's margin
  * is left out: the live line's start floor is the one margin every start
  * shares. A job with no history (`liveUse`) and one whose size was declared
- * count only their live use's margin. Sizing the growth by each key's own
- * measured forecast error, rather than the forecast's peak, is #1202. Read
- * without the lock, as a status reader reads the ledger; nothing is held.
+ * count only their live use's margin. A holder that knows its parts (a gate
+ * run, whose steps are sized measured or by a share) publishes its own figure
+ * (LedgerEntry.toCome), which is counted instead. Sizing the growth by each
+ * key's own measured forecast error, rather than the forecast's peak, is
+ * #1202. Read without the lock, as a status reader reads the ledger; nothing
+ * is held.
  */
-export function ledgerGrowth(dir: string, host: HostObservations = hostObservations(), used?: ReserveOptions["used"]): AdmittedGrowth[] {
+export function ledgerGrowth(dir: string, host: HostObservations, used?: ReserveOptions["used"]): AdmittedGrowth[] {
   return growthOf(dir, host, used ? suppliedMeasure(used) : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where));
 }
+
+/** The most an entry is expected to hold: its forecast's measured peak, or for no forecast its live use and margin. */
+const expectedPeak = (entry: Pick<LedgerEntry, "bytes" | "liveUse" | "declared">, used: number, lent = 0) =>
+  entry.liveUse || entry.declared ? peakReservation([Math.max(1, used)]) : Math.floor(Math.max(0, entry.bytes - lent) / RESERVATION_PER_PEAK);
 
 function growthOf(dir: string, host: HostObservations, measure: Context["measure"]): AdmittedGrowth[] {
   const live = liveReservations(dir);
@@ -1199,9 +1267,10 @@ function growthOf(dir: string, host: HostObservations, measure: Context["measure
   const read = () => table ??= processTable();
   const accounts = accountsOf(live, (entry, exclude) => measure(entry, read, exclude, false), read, host);
   return [...live.values()].map(entry => {
+    const rank = reservationOrder(entry, live).priority;
+    if (entry.toCome !== undefined) return { id: entry.id, what: entry.what, rank, bytes: entry.toCome };
     const { used, lent } = accounts.get(entry.id)!;
-    const expected = entry.liveUse || entry.declared ? peakReservation([Math.max(1, used)]) : Math.floor(Math.max(0, entry.bytes - lent) / RESERVATION_PER_PEAK);
-    return { id: entry.id, what: entry.what, rank: reservationOrder(entry, live).priority, bytes: Math.max(0, expected - used) };
+    return { id: entry.id, what: entry.what, rank, bytes: Math.max(0, expectedPeak(entry, used, lent) - used) };
   });
 }
 
@@ -1266,7 +1335,7 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
 /** What a history record says of one decision, apart from its kind, time and wait (ledger-history-record.ts). */
 type DecisionState = Omit<LedgerHistoryRecord, "version" | "kind" | "at" | "waited_s">;
 
-function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission): { decision: Decision; registered: boolean; state: () => DecisionState; counterfactual: boolean } {
+function decide(context: Context, self: LedgerEntry, registered: boolean, joint?: JointAdmission, recheck?: () => boolean): { decision: Decision; registered: boolean; state: () => DecisionState; counterfactual: boolean } {
   const { dir, report } = context;
   for (const state of ["waiting", "admitted"] as const) mkdirSync(join(dir, state), { recursive: true });
   // What a writer left between its write and its rename: none writes without the lock.
@@ -1311,13 +1380,18 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   const drawnBytes = draws.get(self.id) ?? 0;
   // Live, the line has already let it start: the ledger admits it, and what
   // it would have decided instead is the trial's counterfactual.
-  const admits = memoryFits || context.live;
+  // Live, the line decides again under this lock (live-admission.ts's
+  // HeldLiveStart.recheck): one admitted since it last decided is counted now.
+  const lineRefused = context.live && recheck !== undefined && !recheck();
+  const admits = (memoryFits || context.live) && !lineRefused;
   const resourceBusy = admits && joint !== undefined && !joint.acquire();
   const go = admits && !resourceBusy;
   const backfilled = go && plan.backfilled.has(self.id);
   if (go && grown !== undefined) {
     // The growth joins its reservation: one entry, and one measure, per job.
     writeEntry(dir, "admitted", { ...grown, bytes: grown.bytes + self.bytes,
+      // Its holder's growth figure counts the growth's own peak until the holder publishes again.
+      ...(grown.toCome === undefined ? {} : { toCome: grown.toCome + Math.floor(self.bytes / RESERVATION_PER_PEAK) }),
       ...((grown.drained ?? 0) || backfilled ? {drained: (grown.drained ?? 0) + (backfilled ? self.bytes : 0)} : {}),
       ...(drawnBytes ? { drawn: (grown.drawn ?? 0) + drawnBytes } : {}) });
     if (listed) removeQuietly(entryPath(dir, "waiting", self.id));
@@ -1330,7 +1404,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
       renameSync(entryPath(dir, "waiting", self.id), entryPath(dir, "admitted", self.id));
     } else writeEntry(dir, "admitted", entry);
     if (on !== undefined && drawnBytes) report(`memory: ${self.what} drew ${gib(drawnBytes)} of its ${gib(self.bytes)} on ${admitted.get(on)!.what}'s unused reservation`);
-  } else if (resourceBusy) {
+  } else if (resourceBusy || lineRefused) {
     if (listed) removeQuietly(entryPath(dir, "waiting", self.id));
   } else if (!listed || self.fits !== fits) {
     // Waiting, it says whether it could fit, which `outranked` reads.
@@ -1360,7 +1434,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   });
   return {
     decision: { id: self.id, what: self.what, admitted: go, backfilled, grows: self.grows, availableBytes, pendingBytes, roomBytes, ahead, fits, drawnBytes },
-    registered: !go && !resourceBusy, state, counterfactual: context.live && !memoryFits,
+    registered: !go && !resourceBusy && !lineRefused, state, counterfactual: go && context.live && !memoryFits,
   };
 }
 
@@ -1395,7 +1469,24 @@ function holdersLine(context: Context): string {
  * anything else. Returns that decision, and how long the request waited
  * (null when it did not).
  */
-async function wait(context: Context, self: LedgerEntry, signal: AbortSignal | undefined, waits: () => string, admitted: (decision:Decision) => void = () => {}, joint?: JointAdmission): Promise<{ decision: Decision; waitedMs: number | null }> {
+/** The ledger's own wait for `self`'s admission (`waitOrYield` without its yield). */
+async function wait(context: Context, self: LedgerEntry, signal: AbortSignal | undefined, waits: () => string, admitted: (decision:Decision) => void = () => {}, joint?: JointAdmission): Promise<WaitOutcome> {
+  const outcome = await waitOrYield(context, self, signal, waits, admitted, joint, false);
+  if (outcome === null) throw new Error(`memory: ${self.what}'s wait returned without an admission`);
+  return outcome;
+}
+
+type WaitOutcome = { decision: Decision; waitedMs: number | null };
+
+/**
+ * The ledger's own wait for `self`'s admission. `once`: a live request whose
+ * line has already let it start, and whose joint resource was not ready or
+ * was taken, or whose line `recheck` under the lock no longer lets it start,
+ * gets null back rather than waiting here, so it decides again in the line
+ * (`admitInLine`).
+ */
+async function waitOrYield(context: Context, self: LedgerEntry, signal: AbortSignal | undefined, waits: () => string, admitted: (decision:Decision) => void, joint: JointAdmission | undefined, once: boolean,
+  recheck?: () => boolean): Promise<WaitOutcome | null> {
   let registered = false;
   let waitedFrom: number | undefined, censusAt: number | undefined;
   // A decision holds the lock for milliseconds, so a busy lock is tried again
@@ -1416,10 +1507,10 @@ async function wait(context: Context, self: LedgerEntry, signal: AbortSignal | u
         if (joint !== undefined && !joint.ready()) {
           if (registered) removeQuietly(entryPath(context.dir, "waiting", self.id));
           registered = false;
-        } else outcome = decide(context, self, registered, joint);
+        } else outcome = decide(context, self, registered, joint, recheck);
       }
       finally { lock.release(); }
-      if (outcome === undefined) { await pause(context.every, undefined, { signal }); continue; }
+      if (outcome === undefined) { if (once) return null; await pause(context.every, undefined, { signal }); continue; }
       registered = outcome.registered;
       const { decision, state: decided } = outcome;
       if (outcome.counterfactual) appendTrial(context.dir, { kind: "counterfactual", ledger: "would wait", ...decided() }, context.report);
@@ -1430,6 +1521,7 @@ async function wait(context: Context, self: LedgerEntry, signal: AbortSignal | u
         if (waitedFrom !== undefined) record("admitted");
         return { decision, waitedMs: waitedFrom === undefined ? null : context.host.now() - waitedFrom };
       }
+      if (once && !registered) return null;
       context.observe(decision);
       const state = () => `(${self.priority}): ${gib(decision.availableBytes)} available, `
         + `${gib(decision.pendingBytes)} of it promised to running jobs, ${gib(SYSTEM_FLOOR_BYTES)} kept for the system`
@@ -1500,12 +1592,15 @@ function holding(self: LedgerEntry, context: Context): Reservation {
         // Live, an ordinary growth starts new work and waits in the line; a
         // draining one completes work already started. A release while it
         // waits there withdraws it, as it withdraws one waiting in the queue.
-        if (context.live && !draining) await waitInLine(context, reservationOrder(self, liveReservations(dir)).priority, `${self.what} (growth)`, more, withdrawn, request.id, true);
-        outcome = await wait(context, request, withdrawn,
-          () => `waits to grow by ${gib(more)} to ${gib(bytes + more)}`,
-          // With the entry's own write, so no shrink in between can write the
-          // entry without these bytes.
-          decision => { bytes += more; if(decision.backfilled)drained += more; });
+        const waits = () => `waits to grow by ${gib(more)} to ${gib(bytes + more)}`;
+        // With the entry's own write, so no shrink in between can write the
+        // entry without these bytes.
+        const joined = (decision: Decision) => { bytes += more; if(decision.backfilled)drained += more; };
+        // It keeps its place in the line until the growth has joined its entry.
+        outcome = context.live && !draining
+          ? await admitInLine(context, request, { priority: reservationOrder(self, liveReservations(dir)).priority, what: `${self.what} (growth)`, askedBytes: more, settle: true },
+            withdrawn, recheck => waitOrYield(context, request, withdrawn, waits, joined, undefined, true, recheck))
+          : await wait(context, request, withdrawn, waits, joined);
       } catch (error) {
         throw withdraw.signal.aborted ? withdraw.signal.reason : error;
       } finally { growing = null; }
@@ -1514,6 +1609,11 @@ function holding(self: LedgerEntry, context: Context): Reservation {
     },
     outranked: () => !released && outrankedIn(dir, self),
     noteOver: async key => { if (!released) await noteOver(dir, self.id, key); },
+    async toCome(more) {
+      if (!Number.isSafeInteger(more) || more < 0) throw new RangeError(`memory: ${self.what}'s growth still to come is a whole number of bytes, not ${more}`);
+      if (released) return;
+      await rewriteEntry(dir, self.id, entry => released ? null : { ...entry, toCome: more }, context.every);
+    },
     async shrink(less) {
       amount(less, self.what, "gives back");
       if (released) return;
@@ -1591,6 +1691,7 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
     ...(unmeasured.length ? { unmeasured } : {}),
     ...(request.liveUse ? { liveUse: true } : {}),
     ...(request.declared ? { declared: true } : {}),
+    ...(request.toCome !== undefined ? { toCome: request.toCome } : {}),
     ...(request.replaces !== undefined ? { replaces: request.replaces } : {}),
     ...(drawsOn !== undefined ? { drawsOn } : {}),
   };
@@ -1601,11 +1702,15 @@ export async function reserve(request: ReserveRequest, options: ReserveOptions =
     live: (options.admission ?? (machine ? "live" : "ledger")) === "live", machine,
     measure: used ? suppliedMeasure(used) : (entry, table, exclude, where) => measuredParts(entry, table, exclude, host, where),
   };
-  // A job of its own waits in the live line. One drawing on another job's
-  // reservation runs inside that job, and one taking a reservation over
-  // continues its job: neither starts anything new.
-  if (context.live && drawsOn === undefined && request.replaces === undefined) await waitInLine(context, priority, what, bytes, options.signal, self.id, options.followed !== true);
-  const { decision, waitedMs } = await wait(context, self, options.signal, () => `waits for ${gib(bytes)}`, undefined, options.joint);
+  // A job of its own waits in the live line, and keeps its place there until
+  // its entry is admitted. One drawing on another job's reservation runs
+  // inside that job, and one taking a reservation over continues its job:
+  // neither starts anything new.
+  const waits = () => `waits for ${gib(bytes)}`;
+  const { decision, waitedMs } = context.live && drawsOn === undefined && request.replaces === undefined
+    ? await admitInLine(context, self, { priority, what, askedBytes: bytes, settle: options.followed !== true }, options.signal,
+      recheck => waitOrYield(context, self, options.signal, waits, () => {}, options.joint, true, recheck), options.joint)
+    : await wait(context, self, options.signal, waits, undefined, options.joint);
   const reservation = holding(self, context);
   try { context.observe(decision); }
   catch (error) { reservation.release(); throw error; }
@@ -1863,6 +1968,7 @@ export async function reserveJob(request: JobRequest,
     shrink: bytes => held.shrink(bytes),
     outranked: () => held.outranked(),
     noteOver: key => held.noteOver(key),
+    toCome: bytes => held.toCome(bytes),
     release,
   };
 }
