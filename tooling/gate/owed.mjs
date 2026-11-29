@@ -2372,7 +2372,9 @@ export function owed(changes,options) {
       const targets = rust ?? rustOf(path);
       r.rust = targets === "all" || r.rust === "all" ? "all" : [...new Set([...(r.rust ?? []), ...targets])].sort();
       // The fallback names each path that widens the step to every target.
-      if (targets === "all" && name !== ALL_RUST_TARGETS) add(ALL_RUST_TARGETS, path, ["tests"], {}, null, undefined, "all");
+      // It only names the scope: a precise row's fallback stays precise, so
+      // naming it never changes which steps the change owes.
+      if (targets === "all" && name !== ALL_RUST_TARGETS) add(ALL_RUST_TARGETS, path, ["tests"], r.precise ? { precise: true } : {}, null, undefined, "all");
     }
     return r;
   };
