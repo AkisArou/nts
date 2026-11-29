@@ -2039,15 +2039,13 @@ fn validate_absences(measured: &Measurements) -> Result<()> {
     Ok(())
 }
 
-/// A lane that must run, unless a filter deliberately excluded it. Under
-/// `NTS_BENCH_LANES` the C lanes are absent on purpose and their cells
-/// render `--`; without one, an absent `nts` column is a failure, because
-/// every ratio in the table divides by it.
-/// Three ways our column can be absent, and only one of them is a defect.
-/// A filter excluded it deliberately; this compiler refused the program, and
-/// `--` is what the README's legend already calls that; or it should have run
-/// and did not, which is the bug this `bail!` has always been for and which
-/// the other two must not be allowed to look like.
+/// A lane that must run: our column can be absent three ways, and only one
+/// of them is a defect. `NTS_BENCH_LANES` excluded it deliberately, and its
+/// cell renders `--`; this compiler refused the program, and `--` is what the
+/// README's legend already calls that; or it should have run and did not,
+/// which is the bug this `bail!` has always been for and which the other two
+/// must not be allowed to look like, because every ratio in the table
+/// divides by our column.
 fn required(measured: &Measurements, filtered: bool, at: usize) -> Result<Option<f64>> {
     match measured.results.get(at).and_then(Option::as_ref) {
         Some(result) => Ok(Some(result.ns_per_op)),
@@ -2123,10 +2121,13 @@ fn assemble(measured: &Measurements, filtered: bool) -> Result<Row> {
 }
 
 /// A counted case's checks: every column agrees with node's uncounted
-/// oracle run, and the lanes that must run did. Node's own count is
+/// oracle run, and the lanes that must run did. A host column's count is
 /// informational: one the count driver could not take under load never
-/// decides the row, but one that counted a different answer from node's own
-/// oracle run says the oracle is not the counted program, and fails it.
+/// decides the row. One that counted a different answer from the oracle,
+/// which ran the same entry on the same input, means two different programs
+/// are being counted, and fails it. `host-columns.ts` has already turned
+/// such a count into an INVALID cell, so the host cells are read here
+/// directly rather than through the OK cells `host_measured` keeps.
 /// Count mode proves equal work through checksums and the captured input
 /// contract, so loaded wall times cannot invalidate an instruction count.
 fn verify_counted(measured: &Measurements, filtered: bool) -> Result<()> {
@@ -2136,15 +2137,22 @@ fn verify_counted(measured: &Measurements, filtered: bool) -> Result<()> {
         .as_ref()
         .context("node oracle did not complete: no host observations")?;
     let oracle = results::host_oracle(hosts)?;
-    if let Some(counted) = hosts["cells"]["node"]["details"]["counted"]["checksum"].as_str()
-        && counted != oracle
-    {
-        bail!(
-            "node's count computed {counted} but its uncounted oracle run computed {oracle} — \
-             the oracle is not the counted program"
-        );
+    for (column, cell) in hosts["cells"].as_object().into_iter().flatten() {
+        let counted = if cell["status"] == "OK" {
+            cell["checksum"].as_str()
+        } else {
+            cell["details"]["counted"]["checksum"].as_str()
+        };
+        if let Some(counted) = counted
+            && counted != oracle
+        {
+            bail!(
+                "{column}'s count computed {counted} but node's uncounted oracle run computed \
+                 {oracle} — the benchmark is measuring two different programs"
+            );
+        }
     }
-    agreed(&measured.results, measured.bun.as_ref(), oracle)?;
+    agreed(&measured.results, None, oracle)?;
     required(measured, filtered, 1)?;
     required(measured, filtered, 0)?;
     note_absences(&measured.shown, &measured.absences);
@@ -3690,30 +3698,44 @@ mod tests {
                 format!("{error:#}").contains("computed different but node computed same"),
                 "{error:#}"
             );
-            let mut observation = counted_observation(&oracle_ok(), &node_counted());
-            observation.bun.as_mut().expect("counted Bun").checksum = "different".to_owned();
-            assert!(super::verify_counted(&observation, true).is_err());
         }
     }
 
-    /// Node's count is informational, but a count that computed another
-    /// answer than node's own uncounted run says the oracle is not the
-    /// counted program: the row fails, filtered or not.
+    /// A host column's count is informational, but one that computed another
+    /// answer than node's uncounted oracle run is two programs: the row
+    /// fails, filtered or not. The cell is what `countedCell` makes of such
+    /// a count, INVALID, so `host_measured` keeps no Bun observation of it.
     #[test]
-    fn a_node_count_that_disagrees_with_its_oracle_fails_the_row() {
+    fn a_host_count_that_disagrees_with_the_oracle_fails_the_row() {
         let disagreeing = serde_json::json!({"status": "INVALID", "checksum": null,
             "reason": "Checksum disagreement; no count accepted",
             "details": {"expected": "same", "counted": {"checksum": "other", "n": 1}}});
-        for filtered in [false, true] {
-            let observation = counted_observation(&oracle_ok(), &disagreeing);
-            let error = super::verify_counted(&observation, filtered).expect_err("a disagreement");
-            assert!(
-                format!("{error:#}").contains(
-                    "node's count computed other but its uncounted oracle run computed same"
-                ),
-                "{error:#}"
-            );
+        for column in ["node", "Bun JIT", "ScriptC"] {
+            for filtered in [false, true] {
+                let mut observation = counted_observation(&oracle_ok(), &node_counted());
+                observation.hosts.as_mut().expect("a host frame")["cells"][column] =
+                    disagreeing.clone();
+                observation.bun = None;
+                observation.node = super::results::host_measured(
+                    observation.hosts.as_ref().expect("hosts"),
+                    "node",
+                )
+                .expect("a host cell");
+                let error =
+                    super::verify_counted(&observation, filtered).expect_err("a disagreement");
+                assert!(
+                    format!("{error:#}").contains(&format!(
+                        "{column}'s count computed other but node's uncounted oracle run computed same"
+                    )),
+                    "{error:#}"
+                );
+            }
         }
+        // A host count the driver could not take is informational: no answer, no disagreement.
+        let mut observation = counted_observation(&oracle_ok(), &node_count_failed());
+        observation.hosts.as_mut().expect("a host frame")["cells"]["Bun AOT"] = node_count_failed();
+        observation.bun = None;
+        super::verify_counted(&observation, false).expect("informational host cells");
     }
 
     /// Node crashed: no oracle, and the row fails by name, even when every
