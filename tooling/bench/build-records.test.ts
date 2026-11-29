@@ -1,4 +1,6 @@
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {assertFramedSearch} from "../full-check/culprit-history-fixture.ts";
+import {framedFailureIdentity} from "../gate/failure-identity.ts";
 import {fixtureInput} from '../gate/reader-inputs/main.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
@@ -116,7 +118,7 @@ if (!config.include[0].endsWith('.ts') && fs.existsSync(path.join(config.include
   console.error('NTS4001: unimported case sibling refused'); process.exit(0);
 }
 if (config.include[0].includes('/subject/') && testMode !== 'fixed') {
-  console.error('NTS4001: unsupported benchmark shape'); process.exit(0);
+  console.error(testMode === 'different-refusal' ? 'NTS4001: different shape' : 'NTS4001: unsupported benchmark shape'); process.exit(0);
 }
 const output = args[args.indexOf('--out') + 1]; fs.mkdirSync(output, {recursive:true});
 fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'emit-llvm' ? 'program.ll' : 'Program.class'),
@@ -166,22 +168,23 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
   assert.equal(scope.rows.find(row => row.path.endsWith("/root-coverage"))!.outcome.kind, "refused",
     "the compile scope retains benches.sh's whole-directory roots, including an unimported sibling");
   const reproduced = invoke("--check", first); assert.equal(reproduced.status, 0, reproduced.stdout + reproduced.stderr);
-  function changedCompiler(mode: "fixed" | "kill" | "abort") {
+  function changedCompiler(mode: "fixed" | "kill" | "abort" | "different-refusal") {
     const source = join(scratch, `${mode}-compiler`); writeFileSync(source, readFileSync(binary, "utf8").replace("const testMode = 'normal';", `const testMode = '${mode}';`)); chmodSync(source, 0o755);
     return publishPin(source, join(scratch, `${mode}-pin`), { sha: git(["rev-parse", "HEAD"]), clean: true, applied: null });
   }
   const fixedPin = changedCompiler("fixed");
   const moved = invoke("--check", first, {}, fixedPin); assert.equal(moved.status, 0, moved.stdout + moved.stderr);
   assert.match(moved.stdout, /^c improved, record pending: benchmarks\/cases\/subject in \S+: \{"kind":"refused".*\} -> \{"kind":"pass"\}$/m, "an improvement passes and is listed");
+  assert.doesNotMatch(moved.stdout, /nts failure identity/);
   const fixedRecord = join(scratch, "fixed-record");
   assert.equal(invoke("--record", fixedRecord, {}, fixedPin).status, 0);
   const regressed = invoke("--check", fixedRecord); assert.equal(regressed.status, 1, regressed.stdout + regressed.stderr);
   assert.match(regressed.stdout, /^c REGRESSED benchmarks\/cases\/subject: /m, "a regression still fails");
   // A copy of a record with one line changed, to hold pending and stale cases.
-  const variant = (name: string, edit: (backend: string, text: string) => string) => {
+  const variant = (name: string, edit: (backend: string, text: string) => string, base = first) => {
     for (const backend of ["c", "llvm", "jvm"]) {
       mkdirSync(join(scratch, name, backend), { recursive: true });
-      writeFileSync(join(scratch, name, backend, "outcomes.tsv"), edit(backend, readFileSync(join(first, backend, "outcomes.tsv"), "utf8")));
+      writeFileSync(join(scratch, name, backend, "outcomes.tsv"), edit(backend, readFileSync(join(base, backend, "outcomes.tsv"), "utf8")));
     }
     return join(scratch, name);
   };
@@ -191,6 +194,22 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
   assert.match(waiting.stdout, /^c pending: benchmarks\/cases\/subject is not recorded in \S*pending\/c\/outcomes\.tsv yet$/m);
   assert.doesNotMatch(waiting.stdout, /^c benchmarks\/cases\/subject: /m, "a pending case is not measured at landing");
   assert.match(waiting.stdout, /^llvm benchmarks\/cases\/subject: refused$/m, "a recorded case is");
+  const sameRed = invoke("--check", variant("regression-with-pending", without("benchmarks/cases/control"), fixedRecord));
+  assert.equal(sameRed.status, 1, sameRed.stdout + sameRed.stderr);
+  assert.match(sameRed.stdout, /^c pending: benchmarks\/cases\/control /m);
+  const differentRed = invoke("--check", fixedRecord, {}, changedCompiler("different-refusal"));
+  assert.equal(differentRed.status, 1, differentRed.stdout + differentRed.stderr);
+  const killPin = changedCompiler("kill");
+  const incompleteRed = invoke("--check", fixedRecord, {}, killPin);
+  assert.equal(incompleteRed.status, 124, incompleteRed.stdout + incompleteRed.stderr);
+  assert.doesNotMatch(incompleteRed.stdout, /nts failure identity/);
+  const regressionRows = (diagnostic: string) => ["c", "llvm", "jvm"].map(backend => [
+    "REGRESSED", backend, "benchmarks/cases/subject", '{"kind":"pass"}', JSON.stringify({kind: "refused", diagnostic}),
+  ]);
+  assert.deepEqual(framedFailureIdentity("benches", differentRed.stdout),
+    regressionRows("NTS4001: different shape").map(row => JSON.stringify(row)).sort());
+  assertFramedSearch("benches", regressed.stdout, sameRed.stdout, differentRed.stdout, incompleteRed.stdout,
+    regressionRows("NTS4001: unsupported benchmark shape"));
   // A recorded compile timeout is not measured by a check: compiling only, it
   // cannot get worse, and it would cost its whole bound on every run.
   const timedOut = (backend: string, text: string) => backend === "c" ? text.split("\n").map(line => line.startsWith("benchmarks/cases/control\t")
@@ -218,6 +237,7 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
   const untouched = readFileSync(join(fixedRecord, "c/outcomes.tsv"), "utf8");
   const blocked = invoke("--record-pending", fixedRecord); assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
   assert.match(blocked.stdout, /not recorded: 3 recorded outcome\(s\) changed/, "a regression blocks every write");
+  assert.doesNotMatch(blocked.stdout, /nts failure identity/);
   assert.equal(readFileSync(join(fixedRecord, "c/outcomes.tsv"), "utf8"), untouched);
   const recorded = invoke("--record-pending", writer, {}, fixedPin); assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
   for (const backend of ["c", "llvm", "jvm"]) {
@@ -231,7 +251,7 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
   const written = Object.fromEntries(["c", "llvm", "jvm"].map(backend => [backend, readFileSync(join(writer, backend, "outcomes.tsv"), "utf8")]));
   const again = invoke("--record-pending", writer, {}, fixedPin); assert.equal(again.status, 0, again.stdout + again.stderr);
   for (const backend of ["c", "llvm", "jvm"]) assert.equal(readFileSync(join(writer, backend, "outcomes.tsv"), "utf8"), written[backend], "nothing pending changes nothing");
-  const killed = invoke("--record", join(scratch, "killed"), {}, changedCompiler("kill"));
+  const killed = invoke("--record", join(scratch, "killed"), {}, killPin);
   assert.equal(killed.status, 124, killed.stdout + killed.stderr); assert.match(killed.stderr, /NOT MEASURED/);
   assert.equal(existsSync(join(scratch, "killed/c/outcomes.tsv")), false, "a killed emitter publishes no record");
   const aborted = invoke("--record", join(scratch, "aborted"), {}, changedCompiler("abort"));

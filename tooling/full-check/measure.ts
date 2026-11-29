@@ -204,7 +204,7 @@ function profileFailureIdentity(text: string): string[] | undefined {
   return rows.length ? rows.sort() : undefined;
 }
 
-const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals"]);
+const FRAMED_FAILURE_STEPS = new Set(["format", "rustfmt", "reformat", "example-refusals", "benches"]);
 
 export function readFailureIdentities(run: string, steps: readonly string[], read: RunText = runText): Record<string, string[]> {
   const failures: Record<string, string[]> = {};

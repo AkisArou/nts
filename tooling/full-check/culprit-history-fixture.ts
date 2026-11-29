@@ -5,7 +5,10 @@
 // another forward. Main advances through a schedule; a landed revert joins
 // the history after the tip it was made on. Every verdict is computed from
 // the history itself, never from the machine.
-import type { Probe } from "./culprit.ts";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { search, type Probe } from "./culprit.ts";
+import { readFailureIdentities } from "./measure.ts";
 
 export type FixtureCommit = {
   name: string;
@@ -122,6 +125,44 @@ export class History {
     this.measured++;
     const failures = this.failures(base, out, steps), failed = steps.filter(step => failures[step]);
     return { base, reverts: [...out], steps: [...steps], verdict: failed.length ? "red" : "green", failed, failures, run: `run-${this.measured}` };
+  }
+}
+
+export function assertFramedSearch(step: string, red: string, same: string, changed: string, incomplete: string, rows: string[][]) {
+  const read = (log: string) => readFailureIdentities("fixture", [step], file => {
+    assert.equal(file, join("fixture", `${step}.log`));
+    return log;
+  });
+  const original = read(red);
+  assert.deepEqual(original, {[step]: rows.map(row => JSON.stringify(row)).sort()});
+  for (const [mode, log] of [["same", same], ["changed", changed], ["incomplete", incomplete]] as const) {
+    const commits = Array.from({length: 10}, (_, i) => ({
+      name: `c${i}`, touches: [`file-${i}`], reaches: [step], breaks: i === 2 ? original : {},
+    }));
+    const history = new History(commits);
+    history.advanceTo("c7");
+    const result = search({
+      good: GOOD, candidates: history.firstParents(GOOD, "c7"), steps: [step], failures: original,
+      pending: [], reverted: new Map(),
+    }, (base, out, steps, fresh) => {
+      const p = history.measure(base, out, steps);
+      if (base === "c2" && fresh && history.tip() === "c7") history.advanceTo("c9");
+      return p.failed.length ? {...p, failures: read(base === "c9" ? log : red)} : p;
+    }, {
+      commit: () => history.tip(),
+      reaches: () => true,
+      reach: (_good, commits) => commits.map(() => null),
+      range: (good, tip) => ({candidates: history.firstParents(good, tip), reverted: new Map()}),
+    });
+    if (mode === "same") {
+      assert.equal(result.kind, "culprit");
+      assert.equal(result.commit, "c2");
+      assert.deepEqual(result.failures, original);
+      assert.deepEqual(result.range, {tip: "c9", candidates: 10});
+    } else {
+      assert.equal(result.kind, "held");
+      assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
+    }
   }
 }
 

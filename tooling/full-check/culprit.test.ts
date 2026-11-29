@@ -17,7 +17,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
 import { aim, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
-import { elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
+import { assertFramedSearch, elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 
 /** Existing histories keep main at their tip unless a control moves it. */
 function search(input: SearchInput, measure: Measure, main: Omit<Main, "range" | "reach"> & Partial<Pick<Main, "range" | "reach">> = {
@@ -457,36 +457,6 @@ test("initial range extension uses identities carried by the real C census filte
   assert.equal(extensions, 1, "the C record's preserved original identity authorizes the extension");
   assert.deepEqual("range" in result && result.range, {tip: m.candidates[15], candidates: 16});
 });
-
-function assertFramedSearch(step: string, red: string, same: string, changed: string, incomplete: string, rows: string[][]) {
-  const read = (log: string) => readFailureIdentities("fixture", [step], file => {
-    assert.equal(file, join("fixture", `${step}.log`));
-    return log;
-  });
-  const original = read(red);
-  assert.deepEqual(original, {[step]: rows.map(row => JSON.stringify(row)).sort()});
-  for (const [mode, log] of [["same", same], ["changed", changed], ["incomplete", incomplete]] as const) {
-    const m = model(10, {2: [step]});
-    const input = {...m.input([step]), candidates: m.candidates.slice(0, 8), failures: original};
-    let tip = m.candidates[7]!;
-    const result = search(input, (...args) => {
-      const p = m.measure(...args);
-      if (p.base === m.candidates[2] && args[3]) tip = m.candidates[9]!;
-      return p.failed.length ? {...p, failures: read(p.base === m.candidates[9] ? log : red)} : p;
-    }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
-      candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
-    })});
-    if (mode === "same") {
-      assert.equal(result.kind, "culprit");
-      assert.equal(result.commit, m.candidates[2]);
-      assert.deepEqual(result.failures, original);
-      assert.deepEqual(result.range, {tip, candidates: 10});
-    } else {
-      assert.equal(result.kind, "held");
-      assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
-    }
-  }
-}
 
 for (const [step, path] of [
   ["format", "runtime/c/nts_runtime.c"],

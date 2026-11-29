@@ -19,11 +19,12 @@ import { createFeed, type CaseToken } from "../gate/admission.ts";
 import { reserveJob, type JobRequest } from "../gate/memory-ledger.ts";
 import { acquireToken,runWithToken,releaseToken } from "../gate/tokens.mjs";
 import { CommandNotMeasuredError } from "../gate/active-command.ts";
+import { failureIdentityFrame } from "../gate/failure-identity.ts";
 import { ToolingInstrumentError, publishToolingFailure } from "../gate/step-result.ts";
-import { acceptedChange } from "../conformance/outcome-transition.ts";
+import { acceptedChange, type TransitionWord } from "../conformance/outcome-transition.ts";
 import { acceptedLine, pendingLine } from "../records/pending.ts";
 import { compileEnvironment, compileKey, observeCompile, projectFor, regularFiles } from "./compile-producer.ts";
-import { benchmarkInventory, benchmarkKey, compareBenchmarkOutcome, mergeBenchmarkRecord, parseBenchmarkRecord, requireBenchmarkScopes,
+import { benchmarkInventory, benchmarkKey, compareBenchmarkOutcome, mergeBenchmarkRecord, parseBenchmarkOutcome, parseBenchmarkRecord, requireBenchmarkScopes,
   serializeBenchmarkRecord, type BenchmarkOutcome, type BenchmarkRecord, type BenchmarkRow } from "./outcomes.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -47,7 +48,14 @@ export const DEFAULT_LANES = Math.min(8, availableParallelism());
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 /** Measured compile cells against their rows: what the ratchet does not accept fails; what it accepts is listed. */
-export interface CompileComparison { changed: string[]; accepted: { row: BenchmarkRow; line: string }[] }
+interface CompileChange {
+  backend: Backend;
+  path: string;
+  word: TransitionWord;
+  before: BenchmarkOutcome;
+  after: BenchmarkOutcome;
+}
+export interface CompileComparison { changed: CompileChange[]; accepted: { row: BenchmarkRow; line: string }[] }
 
 /** Hold measured cells to their recorded rows, in `file`. A cell with no row yet is pending: not compared here. */
 export function checkCompileRecord(record: BenchmarkRecord, actual: BenchmarkRow[], file: string): CompileComparison {
@@ -59,7 +67,8 @@ export function checkCompileRecord(record: BenchmarkRecord, actual: BenchmarkRow
   for (const row of actual) {
     if (pending.has(benchmarkKey(row))) continue;
     const before = byKey.get(benchmarkKey(row))!.outcome, change = compareBenchmarkOutcome(before, row.outcome);
-    if (!change.ok) result.changed.push(`${change.word} ${row.path}: ${JSON.stringify(before)} -> ${JSON.stringify(row.outcome)}; re-record this outcome`);
+    if (!change.ok) result.changed.push({ backend: record.metadata.backend, path: row.path, word: change.word,
+      before: parseBenchmarkOutcome(before), after: parseBenchmarkOutcome(row.outcome) });
     else if (acceptedChange(change)) result.accepted.push({ row, line: acceptedLine(change, row.path, file, JSON.stringify(before), JSON.stringify(row.outcome)) });
   }
   return result;
@@ -274,6 +283,7 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
   const base = process.env.TMPDIR ?? join(homedir(), ".cache/nts/benchmark-records"); mkdirSync(base, { recursive: true });
   const scratch = mkdtempSync(join(base, "compile-"));
   let reservation: Awaited<ReturnType<typeof reserveJob>> | undefined;
+  const changes: CompileChange[] = [];
   try {
     // Every compile under COMPILE_CAP_BYTES, in the benches step as in the
     // records writer, whatever the step's own census cap: so a check
@@ -335,7 +345,7 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
     assert.equal(hash(readFileSync(binary)), compiler, "compiler bytes changed during recording");
     assert.equal(compileKey(ROOT), driver, "benchmark compile producer changed during recording");
     assert.deepEqual(await benchmarkIdentities(ROOT, all, scratch), identities, "benchmark sources changed during recording");
-    let changed = 0, accepted = 0, waiting = 0;
+    let accepted = 0, waiting = 0;
     const updates = new Map<Backend, BenchmarkRow[]>();
     for (const backend of backends) {
       const rows = actual.get(backend)!;
@@ -346,25 +356,32 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
       }
       const record = records.get(backend)!, unrecorded = pending.get(backend)!;
       const comparison = checkCompileRecord({ ...record, rows: record.rows.filter(row => paths.includes(row.path)) }, rows.filter(row => !unrecorded.has(row.path)), shown(recordFile(backend)));
-      for (const message of comparison.changed) console.log(`${backend} ${message}`);
+      for (const {backend, word, path, before, after} of comparison.changed) {
+        console.log(`${backend} ${word} ${path}: ${JSON.stringify(before)} -> ${JSON.stringify(after)}; re-record this outcome`);
+      }
       for (const { line } of comparison.accepted) console.log(`${backend} ${line}`);
       const waits = paths.filter(path => unrecorded.has(path));
       for (const path of waits) console.log(`${backend} ${pendingLine(path, shown(recordFile(backend)))}`);
-      changed += comparison.changed.length; accepted += comparison.accepted.length; waiting += waits.length;
+      changes.push(...comparison.changed);
+      accepted += comparison.accepted.length; waiting += waits.length;
       updates.set(backend, [...rows.filter(row => unrecorded.has(row.path)), ...comparison.accepted.map(({ row }) => row)]);
     }
-    if (mode === "--record-pending" && changed) console.log(`not recorded: ${changed} recorded outcome(s) changed; records are written only from a clean comparison`);
+    if (mode === "--record-pending" && changes.length) console.log(`not recorded: ${changes.length} recorded outcome(s) changed; records are written only from a clean comparison`);
     else if (mode === "--record-pending") for (const [backend, rows] of updates) {
       if (!rows.length) continue;
       publish(recordFile(backend), mergeBenchmarkRecord(readFileSync(recordFile(backend), "utf8"), rows));
       console.log(`${backend} recorded ${rows.length} row(s) into ${shown(recordFile(backend))}`);
     }
-    console.log(`${paths.length} benchmark cases, ${backends.length} backends, compile-only coverage; ${changed} changed outcomes, ${accepted} accepted, ${waiting} pending`);
-    return changed ? 1 : 0;
+    console.log(`${paths.length} benchmark cases, ${backends.length} backends, compile-only coverage; ${changes.length} changed outcomes, ${accepted} accepted, ${waiting} pending`);
   } finally {
     try { await closeMemoryRun(); }
     finally { reservation?.release(); try { await reservation?.closed; } finally { rmSync(scratch, { recursive: true, force: true }); } }
   }
+  if (mode === "--check" && changes.length) {
+    process.stdout.write(failureIdentityFrame("benches", changes.map(({backend, path, word, before, after}) =>
+      [word, backend, path, JSON.stringify(before), JSON.stringify(after)])));
+  }
+  return changes.length ? 1 : 0;
 }
 
 runAsCommand(import.meta.url,async()=>{
