@@ -342,6 +342,9 @@ export const LANDING = {
   dex: { form: "after" },
   "on-device": { form: "after" },
   "bench-agree": { form: "after" },
+  // Compared with the snapshot the full check accepted at verified, which no
+  // landing has: the full check's core runs it after landing.
+  "native-counts": { form: "after" },
   // The launch rows' whole programs on every backend: a few small programs.
   "launch-agree": { form: "fixtures", corpora: ["the bench cases"] },
   addons: { form: "after" },
@@ -402,6 +405,7 @@ export const ASKS = {
   "c-compiles": ["valid", "does every runtime project's emitted C compile, including web-platform"],
   types: ["valid", "is the snapshot's type table consistent"],
   "bench-agree": ["answers", "does every backend build and agree on the benchmarks"],
+  "native-counts": ["whether", "did any benchmark row's nts C or nts LLVM instruction count per op rise past its band of verified's"],
   "launch-agree": ["answers", "does each launch row's whole program print what node prints and end as node ends, on C, LLVM and the JVM"],
   memory: ["answers", "does counting leak or free twice, measured by live objects"],
   "example-refusals": ["valid", "is every example's recorded refusal row still exactly what lowering prints"],
@@ -648,7 +652,7 @@ export const RULES = [
     // written for a lowering that got slower: a lowering change reaches every
     // program the gate compiles, so addons, profile, assembles, memory,
     // bench-agree, corpus and dex read its output as much as examples does.
-    steps: ["expect-ir", "examples", "llvm", "llvm-rc", "jvm", "rc", "outcomes", "integrity", "integrity-runtime", "definitions", "example-refusals", "blockers", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "benches", "jvm-verifies", "compile-time", "addons", "profile", "assembles", "memory", "bench-agree", "corpus", "dex"],
+    steps: ["expect-ir", "examples", "llvm", "llvm-rc", "jvm", "rc", "outcomes", "integrity", "integrity-runtime", "definitions", "example-refusals", "blockers", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "benches", "jvm-verifies", "compile-time", "addons", "profile", "assembles", "memory", "bench-agree", "corpus", "dex", "native-counts"],
     arms: [
       ...COMPARE,
       { if: "a type rule", kind: "answers", asks: "a generic class with two live instantiations appears in the corpus, never in a hand-written fixture", run: "the emitted-diff --axis above, and a full census per-case diff (conformance262.ts --rows, both binaries)" },
@@ -704,7 +708,7 @@ export const RULES = [
     name: "benchmark comparator harnesses",
     when: (/** @type {string} */ p) => p.startsWith("benchmarks/common/"),
     settled: true,
-    steps: ["benches", "bench-agree"],
+    steps: ["benches", "bench-agree", "native-counts"],
     arms: [],
   },
   {
@@ -764,7 +768,7 @@ export const RULES = [
     // memory/run.sh emits C with --rc and runs it through clang, and does
     // the same for LLVM (`emit-llvm --count-operations`): both backends' rules
     // list it.
-    steps: ["examples", "rc", "memory", "outcomes", "c-compiles", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "typescript-c", "benches"],
+    steps: ["examples", "rc", "memory", "outcomes", "c-compiles", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "typescript-c", "benches", "native-counts"],
     arms: [COMPARE[0], COMPARE[2]],
   },
   {
@@ -781,7 +785,7 @@ export const RULES = [
     // the differential runs, the IR check, benches.sh's emit-llvm, the interop
     // projects built with `backend: "llvm"`, outcomes marked `// backend: llvm`,
     // and memory/run.sh's counting LLVM column (`emit-llvm --count-operations`).
-    steps: ["llvm", "llvm-rc", "assembles", "benches", "interop", "outcomes", "memory", "test262-llvm", "typescript-llvm"],
+    steps: ["llvm", "llvm-rc", "assembles", "benches", "interop", "outcomes", "memory", "test262-llvm", "typescript-llvm", "native-counts"],
     arms: [{ kind: "answers", asks: "which code is emitted, on LLVM", run: "NTS_BACKEND=llvm node tooling/differential/agree.mjs <before> <after>; NTS_RC=1 ..." }],
   },
   {
@@ -801,7 +805,7 @@ export const RULES = [
   {
     name: "the frontend or the snapshot schema",
     when: (p) => /^compiler\/(frontend-ts|semantic-schema)\//.test(p),
-    steps: ["types", "examples", "expect-ir", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"],
+    steps: ["types", "examples", "expect-ir", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "native-counts"],
     arms: [
       { kind: "hygiene", asks: "does a cache written by the old schema get rejected", run: "bump SCHEMA_VERSION if a semantic-schema struct changed" },
       { kind: "valid", asks: "the examples' type tables too, not only the runtime's", run: "NTS_BIN=<after> node tooling/conformance/types-check.mjs --examples" },
@@ -819,7 +823,7 @@ export const RULES = [
   {
     name: "the C runtime",
     when: (p) => /^runtime\/c\//.test(p),
-    steps: ["format", "examples", "rc", "llvm", "llvm-rc", "memory", "assembles"],
+    steps: ["format", "examples", "rc", "llvm", "llvm-rc", "memory", "assembles", "native-counts"],
     arms: [
       { kind: "hygiene", asks: "is the binary testing the new runtime", run: "rebuild nts: runtime/c is include_str!-ed, so an old binary tests the old runtime" },
       COMPARE[0],
@@ -945,7 +949,7 @@ export const RULES = [
   {
     name: "the backends' common code",
     when: (p) => /^compiler\/codegen\/common\//.test(p),
-    steps: ["examples", "llvm", "jvm", "rc", "llvm-rc", "assembles", "jvm-verifies", "dex", "bench-agree", "benches", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"],
+    steps: ["examples", "llvm", "jvm", "rc", "llvm-rc", "assembles", "jvm-verifies", "dex", "bench-agree", "benches", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "native-counts"],
     arms: [],
   },
   {
@@ -1114,7 +1118,7 @@ export const RULES = [
   {
     name: "the bench driver",
     when: (p) => /^tooling\/bench\//.test(p),
-    steps: ["benches", "bench-agree", "on-device"],
+    steps: ["benches", "bench-agree", "on-device", "native-counts"],
     arms: [],
   },
   {
@@ -2846,13 +2850,14 @@ export function selfTest(options) {
   if (ordinaryOrder.slice(0, ordinaryPrefixLength).join(" ") !== expectedOrdinaryPrefix || !order.includes("corpus") || order.includes("bench-agree")) return `the LLVM backend's steps: ${order.join(" ")}`;
   if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??selectorTree()).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')
     return `the LLVM backend does not owe benches immediately after its ordinary prefix with a current catalog: ${order.join(" ")}`;
-  // #546 adds production reach for benches and benchmark-identities.
+  // #546 adds production reach for benches and benchmark-identities, and
+  // #1083 for native-counts, which reads the cases through the same recorder.
   // tooling is reached through the tests' imports of the shared recorder.
   if(trust.dependencyCatalog===null)for(const project of ['benchmarks/cases/node-buffer-alloc-small/tsconfig.json','benchmarks/cases/node-buffer-string-small/tsconfig.json']){
     const inputs=[...graph.unavailableInputs.values()].filter(row=>row.kind==='installed-package-reach'&&row.reader==='tooling/bench/build-records.ts'
       &&row.context.entry==='<entry>'&&row.project===project&&row.reason==='installation catalog is missing');
     const steps=[...new Set(inputs.flatMap(row=>[...row.steps]))].sort();
-    if(steps.join(' ')!=='benches benchmark-identities tooling')return `missing-catalog unavailable input ${project} read by tooling/bench/build-records.ts forces ${steps.join(' ')||'(nothing)'}; expected exactly #546's added production steps benches and benchmark-identities, and tooling reached through the tests' imports of the shared recorder`;
+    if(steps.join(' ')!=='benches benchmark-identities native-counts tooling')return `missing-catalog unavailable input ${project} read by tooling/bench/build-records.ts forces ${steps.join(' ')||'(nothing)'}; expected exactly the production steps benches and benchmark-identities (#546) and native-counts (#1083), and tooling reached through the tests' imports of the shared recorder`;
   }
   // A step without its question could not say what it asks.
   for (const r of [...RULES, ALWAYS]) for (const st of r.steps) if (!ASKS[st]) return `rule "${r.name}" names gate step "${st}", which ASKS does not describe`;

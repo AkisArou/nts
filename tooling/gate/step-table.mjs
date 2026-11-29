@@ -142,6 +142,10 @@ export const STEPS = [
   // its rows were recorded under (build-records.ts): as wide as the other
   // compile-per-case steps.
   { name: "benches", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "bench cases emit and compile on C, LLVM, JVM" },
+  // Each benchmark row's count holds a token: one nts-bench --count of its
+  // own build directory (native-counts.ts). Its bound is stated until a
+  // committed baseline derives one.
+  { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
   { name: "example-refusals", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "per-example refusal counts match the table" },
   { name: "config", slots: 1, treeOnly: true, doc: "nts.config.ts files coherent" },
   { name: "react-sources", slots: 1, doc: "vendored React sources match the manifest" },

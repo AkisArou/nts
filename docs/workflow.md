@@ -695,7 +695,8 @@ they cannot poison the reusable baseline for unchanged artifacts.
   while the unit runs, lands what it made once it ends, and starts it once
   more, never beside a running one, when it ended without saying how.
 
-Core, wide and culprit probes measure one at a time in `nts-full-check-gate`.
+Core, wide, culprit probes and a native-count seeding measure one at a time in
+`nts-full-check-gate`.
 The controller saves the request before starting the unit. The measurement
 scope is bound to that unit, which continues after the controller stops.
 A replacement controller adopts the measurement before moving its own tree
@@ -704,6 +705,55 @@ unit runs, and applies a completed outcome to the original commit and step
 list when the receipt matches the saved request. A missing or mismatched
 outcome holds the run and is retried through the usual held-run route.
 The unit keeps the controller tree locked shared while reading its code.
+
+**Native counts are a core step, compared with verified's snapshot.** The
+`native-counts` step (`tooling/bench/native-counts.ts`) counts every
+benchmark row on nts C and nts LLVM at the measured commit, one
+`nts-bench --count` per row in a build directory of its own, each holding a
+gate token. Its record is owned by `tooling/records/native-counts.ts`:
+
+- **Where it lives.** The full check keeps one snapshot per accepted
+  revision in `~/.cache/nts-full-check/counts/<revision>/` (`c.tsv`,
+  `llvm.tsv`, and the accepting run's `verdict.json`), written atomically,
+  never in a commit: a commit describing the previous main would double
+  main's commits and the landing queue. The store keeps verified's snapshot
+  and the one before it; nothing else can be a base.
+- **What a row binds.** Its benchmark case; its source identity, the
+  case's resolved compile inputs (`build-records.ts`'s
+  `benchmarkIdentities`); the count driver's identity, the committed harness
+  and drivers with the host's clang and perf versions; the commit it was
+  measured at; and its net instructions with the repetitions they bracket.
+  A count binary not built from the measured commit's sources is refused.
+- **The base rule.** The controller names the step's base in
+  `NTS_COUNT_BASE`: verified's snapshot, for the core and for every culprit
+  probe, whose cached verdicts are keyed by that verified too. A base whose
+  files name another revision, or whose rows were measured off its history,
+  is refused. Verified with no usable snapshot (never accepted, lost or
+  unreadable) is measured again first, explicitly seeded, never compared
+  with a neighbour; the seeding is a measurement in `nts-full-check-gate`
+  like the core's, adopted the same way after a restart; before anything is verified, the first core seeds its
+  own commit. Without a base the step holds.
+- **Comparison.** Counts compare per operation, as integers, against the
+  column's band in `results/benchmarks/count-bands.json`. A count that
+  moves past its band is counted again, and the move decides only when that
+  repeat agrees with it inside the band; one that does not is unsteady,
+  named with both counts and the band, and keeps its base row, and one whose
+  repeat fails holds. Every run says how many rows were unsteady, zero
+  included, and a row unsteady on three consecutive accepted revisions is
+  red by name ("unsteady for 3 mains"). The known unsteady row is
+  symbol-keyed-map, whose symbol keys hash by address (#1178). A reproduced
+  rise past the band is red, and the bisect and revert route applies to it. A comparable
+  count that disappears is red when the row ran and produced none (refused,
+  failed to build, aborted, disagreed), and holds when the count instrument
+  failed or the row named no result. A drop past the band, a new row and a
+  row whose source or driver identity changed are written at acceptance; a
+  row inside its band keeps the base's row and its measured commit, so rises
+  inside the band never accumulate. A case that is gone leaves the snapshot.
+- **Acceptance.** A green step leaves the snapshot of its commit in its run;
+  the controller accepts it only when the whole core run is green and its
+  commit becomes verified. `service.ts --status` (and `--json`'s
+  `native_counts`) names verified's snapshot, the last run's pending rows and
+  each red or held row with its band.
 
 When the controller must adopt a newer `verified`, restart takes precedence
 over new scheduling. It checks at the cycle boundary and immediately before
@@ -1013,7 +1063,10 @@ slows another in its group is seen in the same sitting.
 
 **Counting compares before and after without the lock.**
 `nts-bench --count [case ...]` (also `--count --group <name>`) prints each
-selected row's net instruction counts per column. One shared count driver
+selected row's net instruction counts per column; `--out <dir>` builds in a
+directory of its own, so rows count at once, and `--counts <file>` writes
+each row's structured counts, one JSON line a row, for the full check's
+`native-counts` step. One shared count driver
 chooses fixed work from an instruction-count probe that grows until its net
 is ten times its own empty bracket, warms the empty and work processes by
 that same count, and subtracts the matching empty bracket.
@@ -3517,10 +3570,13 @@ death; an absent timestamp remains explicit after forced termination.
   its exact original and replacement Git blobs in the migrations ledger;
   every other byte change remains forbidden.
   The benchmark JSON summary uses this same model, in version 2.
-- **The full check's later additions** (10-28): native instruction counts
-  gated per benchmark row against the noise band; a sanitized,
+- **The full check's later additions** (10-28): a sanitized,
   reference-counted differential run over the corpus; the compile-time guard
-  extended to code generation and link time. Not built yet.
+  extended to code generation and link time. Not built yet. Native
+  instruction counts gated per benchmark row against the noise band are
+  built, as a core step against verified's snapshot in the full check's own
+  storage
+  ([log](records/notebooks/decisions-log.md#native-counts-against-verifieds-snapshot-11-29)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

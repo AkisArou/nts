@@ -2617,6 +2617,12 @@ step "benchmark-identities" node tooling/bench/build-records.ts --check-identiti
 # there arrived through a twenty-five minute benchmark run instead of here. One
 # did: see the header of the script.
 step "benches"  ./tooling/gate/benches.sh
+# Every benchmark row counted on nts C and nts LLVM, each against the snapshot
+# the full check accepted at verified, which it names in NTS_COUNT_BASE: a rise
+# past the row's band (results/benchmarks/count-bands.json) is red. Counts,
+# not times: no lock, never CPUs 4-5. Only the full check runs it; without a
+# base it holds.
+step "native-counts" node tooling/bench/native-counts.ts
 step "example-refusals" example_refusals
 
 # `nts.config.ts` against the type package that defines it, plus the fixture's

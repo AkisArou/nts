@@ -55,6 +55,8 @@ import { systemdUnits } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
+import {snapshotOf} from './counts.ts';
+import {readSnapshots,storedRevisions} from '../records/native-counts.ts';
 
 type Harness = Effects & {
   lines: string[]; queue: StubQueue; submitted: StubQueue["submitted"]; withdrawn: string[]; told: { n: number; comment: string }[]; units: StubUnits;
@@ -3430,4 +3432,95 @@ test("status says when the last night predates its coverage reading", () => {
   assert.match(statusText(status), /own-best coverage \(minimum 80%\): not recorded for the last night/);
   state.bench.coverage = null;
   assert.match(statusText(fullCheckStatus(state, { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT })), /own-best coverage \(minimum 80%\): unavailable/);
+});
+
+test("native counts: the first core seeds its own snapshot, and each green core's snapshot becomes verified's base", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
+  const fx = harness(repo, gate);
+  const first = repo.commit({ "src.txt": "first\n" }, "first");
+  await cycle(fx);
+  // Nothing is verified: no base to compare with, so the core seeds explicitly.
+  assert.deepEqual(gate.measured.map(m => [m.label, m.commit, m.countBase]), [["core", first, "seed"]]);
+  assert.equal(verified(repo), first);
+  assert.deepEqual(storedRevisions(repo.layout.counts), [first]);
+  const second = repo.commit({ "src.txt": "second\n" }, "second");
+  await cycle(fx);
+  assert.deepEqual(gate.measured.at(-1), { commit: second, steps: ["build", "native-counts"], label: "core", rank: "full-check", countBase: snapshotOf(repo.layout, first) });
+  assert.deepEqual(storedRevisions(repo.layout.counts), [first, second].sort(), "verified's and the one before it");
+  const third = repo.commit({ "src.txt": "third\n" }, "third");
+  await cycle(fx);
+  assert.deepEqual(storedRevisions(repo.layout.counts), [second, third].sort(), "older snapshots go");
+  assert.equal(readSnapshots(snapshotOf(repo.layout, third)).revision, third);
+});
+
+test("native counts: a verified with no usable snapshot is measured again and seeded first, never compared with a neighbour", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
+  const fx = harness(repo, gate);
+  const first = repo.commit({ "src.txt": "first\n" }, "first");
+  repo.git.run(["update-ref", "refs/heads/verified", first]);
+  const next = repo.commit({ "src.txt": "next\n" }, "next");
+  await cycle(fx);
+  assert.deepEqual(gate.measured.map(m => [m.label, m.commit, m.steps.join(" "), m.countBase]),
+    [["count-seed", first, "native-counts", "seed"], ["core", next, "build native-counts", snapshotOf(repo.layout, first)]]);
+  assert.ok(fx.lines.some(line => line.includes(`no snapshot accepted at ${first.slice(0, 12)}; measuring verified`)), fx.lines.join("\n"));
+  assert.deepEqual(storedRevisions(repo.layout.counts), [first, next].sort());
+  // A corrupt snapshot is the same as none: verified is measured again.
+  writeFileSync(join(snapshotOf(repo.layout, next), "c.tsv"), "not a record\n");
+  const after = repo.commit({ "src.txt": "after\n" }, "after");
+  await cycle(fx);
+  assert.deepEqual(gate.measured.slice(-2).map(m => [m.label, m.commit, m.countBase]),
+    [["count-seed", next, "seed"], ["core", after, snapshotOf(repo.layout, next)]]);
+});
+
+test("native counts: a seeding in the gate unit is adopted after a restart, accepted, and then the core compares with it", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] }), units = stubUnits();
+  const first = repo.commit({ "src.txt": "first\n" }, "first");
+  repo.git.run(["update-ref", "refs/heads/verified", first]);
+  const next = repo.commit({ "src.txt": "next\n" }, "next");
+  const now = new Date("2026-11-06T12:00:00Z");
+  const abandoned = cycle(detached(harness(repo, gate, { units, now }), first));
+  await waitFor("the seeding unit to have started", () => units.running(TEST_MEASUREMENT));
+  const seeding = readState(repo.layout.state).measurement!;
+  assert.equal(seeding.owner, "count-seed");
+  assert.deepEqual([seeding.request.commit, seeding.request.steps, seeding.request.options.countBase], [first, ["native-counts"], "seed"]);
+  const restarted = detached(harness(repo, gate, { units, now }), first);
+  assert.equal(await cycle(restarted), "idle", "a running seeding is waited for, never started beside");
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(seeding, first, gate));
+  assert.equal(await cycle(restarted), "core");
+  assert.deepEqual(storedRevisions(repo.layout.counts), [first]);
+  assert.equal(readState(repo.layout.state).measurement, undefined);
+  const core = cycle(restarted);
+  await waitFor("the core unit to have started", () => units.running(TEST_MEASUREMENT));
+  const measuring = readState(repo.layout.state).measurement!;
+  assert.deepEqual([measuring.owner, measuring.request.commit, measuring.request.options.countBase], ["core", next, snapshotOf(repo.layout, first)]);
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(measuring, first, gate));
+  assert.equal(await cycle(detached(harness(repo, gate, { units, now }), first)), "core");
+  assert.equal(verified(repo), next);
+  assert.deepEqual(storedRevisions(repo.layout.counts), [first, next].sort());
+  // The waiting controllers stand for processes killed while waiting.
+  void abandoned;
+  void core;
+});
+
+test("native counts: a red count reds the core, accepts nothing, and every probe compares with verified's snapshot", async t => {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
+  const fx = harness(repo, gate);
+  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  await cycle(fx);
+  const bad = repo.commit({ "RED/native-counts": "rose\n" }, "a count rises\n\nFixes #9");
+  repo.commit({ "x.txt": "x\n" }, "harmless");
+  await cycle(fx);
+  const state = readState(repo.layout.state);
+  assert.equal(state.core.last_run?.verdict, "red");
+  assert.deepEqual(state.core.last_run?.failed, ["native-counts"]);
+  assert.equal(verified(repo), good);
+  assert.deepEqual(storedRevisions(repo.layout.counts), [good], "a red run's snapshot is never accepted");
+  assert.deepEqual(state.culprits.map(c => c.commit), [bad]);
+  const probes = gate.measured.filter(m => m.label === "core-probe");
+  assert.ok(probes.length > 0);
+  assert.deepEqual([...new Set(probes.map(m => m.countBase))], [snapshotOf(repo.layout, good)]);
+  assert.ok(state.probes.filter(p => p.step === "native-counts").every(p => p.key.endsWith(` counts:${snapshotOf(repo.layout, good)}`)), JSON.stringify(state.probes));
 });

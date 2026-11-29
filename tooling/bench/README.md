@@ -273,6 +273,15 @@ column and of the host columns. Timing reads only the clock and `getrusage`
 around those runs; the counted bracket is unchanged. Each counting run
 starts that folder afresh, so it holds exactly the rows the run attempted.
 
+`--out <dir>` builds a counting run in that directory instead of the tree's
+`target/bench`, so rows count at once in processes of their own, and
+`--counts <file>` writes the run's structured counts: a header naming the
+binary's source digest, then one JSON line per attempted row, with each
+column's net instructions and repetitions or why it has none, and whether a
+failed row stopped in its own code or in the count instrument. The full
+check's `native-counts` step (`native-counts.ts`) reads them; its record and
+base rule are in docs/workflow.md, "After landing: the full check".
+
 # Optional C++ reference libraries
 
 A case may put library names in `ref.link` beside `ref.cpp`, in link order:

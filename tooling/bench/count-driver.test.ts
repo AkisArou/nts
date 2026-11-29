@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_INSTRUMENT,COUNT_TARGET_INSTRUCTIONS,CountFailure,instructionCount,netCount} from './count-driver.ts';
+import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,instructionCount,netCount} from './count-driver.ts';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {testScratch} from '../gate/test-scratch.ts';
+import {testEnvironment} from '../gate/test-environment.ts';
 
 test('the active pinned PMU must measure the whole instruction bracket',()=>{
   assert.equal(instructionCount('<not counted>,,cpu_atom/instructions/u,0,0.00,,\n319719383,,cpu_core/instructions/u,20645101,100.00,,\n'),319719383);
@@ -56,4 +60,11 @@ test('a changed checksum or work request and nonpositive net counts refuse',asyn
     instructions:mode==='net'?2000:2000+n*6_000_000,
     value:{n:mode==='work'?n+1:n,warmup,checksum:mode==='checksum'&&arm==='work'?'changed':'same',nsPerOp:1},
   })),/count driver:/);
+});
+
+test('the driver exits with its own status when its instrument fails, so the row is held, not lost',t=>{
+  const folder=testScratch(t,'count-driver-exit');
+  const ran=spawnSync(process.execPath,[fileURLToPath(new URL('./count-driver.ts',import.meta.url)),'4',folder,'--','true'],{encoding:'utf8',env:testEnvironment()});
+  assert.equal(ran.status,COUNT_INSTRUMENT_EXIT,ran.stderr);
+  assert.match(ran.stderr,/count instrument failed: .*CPU must be outside 4-5/);
 });

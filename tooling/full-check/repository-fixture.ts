@@ -21,6 +21,8 @@ import type { Priority } from "../gate/ranks.ts";
 import type { LandingAnswer } from "./queue.ts";
 import type { Applier, Recorder } from "./records.ts";
 import { layout, type Layout } from "./state.ts";
+import { COUNT_BACKENDS, writeSnapshots } from "../records/native-counts.ts";
+import { NATIVE_COUNTS, runCounts } from "./counts.ts";
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 
 export type Repository = {
@@ -59,7 +61,7 @@ export function repository(t: TestContext): Repository {
   return { root, dir, origin, git, layout: layout(join(root, "cache")), commit };
 }
 
-export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[] }[] };
+export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string }[] };
 
 /**
  * The stand-in gate. Like pinned.sh it checks the measured commit out in the
@@ -67,7 +69,9 @@ export type FakeGate = Gate & { measured: { commit: string; steps: string[]; lab
  * nts-bench beside it. `flaky` names steps that FAIL only the first time they
  * are measured. A commit's LOG/<step> is that step's log, and LOG/tooling-raw
  * the tooling runner's raw log; a failed step's identity is read from them as
- * the real gate's summary reader does.
+ * the real gate's summary reader does. A green `native-counts` leaves the
+ * snapshot of its commit the real step would (empty rows), for the controller
+ * to accept.
  */
 export function fakeGate(repo: Repository, options: { all?: string[]; wide?: string[]; flaky?: string[] } = {}): FakeGate {
   const all = options.all ?? ["build", "tests", "typescript-c", "integrity"];
@@ -80,7 +84,8 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
     measured,
     steps: () => ({ all, wide }),
     run(commit, steps, label, _lastGreen, options): Measurement {
-      measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}) });
+      measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}),
+        ...(options?.countBase ? { countBase: options.countBase } : {}) });
       const tree = repo.layout.tree;
       if (repo.git.ok(["-C", tree, "rev-parse", "--git-dir"])) new Git(tree, repo.git.env).run(["checkout", "--detach", "-q", "--force", commit]);
       else repo.git.run(["worktree", "add", "--detach", "-q", tree, commit]);
@@ -98,6 +103,10 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
         if (results[step] !== "PASS") reasons[step] = results[step] === "HELD" ? "INSTRUMENT: held" : "exit 1";
         const log = repo.git.try(["show", `${commit}:LOG/${step}`]);
         writeFileSync(join(run, `${step}.log`), log.status === 0 ? log.stdout : `${step}\n`);
+      }
+      if (results[NATIVE_COUNTS] === "PASS") {
+        const verdict = { version: 1 as const, revision: commit, base: options?.countBase === "seed" ? null : basename(options?.countBase ?? "") || null, verdict: "pass" as const, backends: [], walls: {} };
+        writeSnapshots(join(runCounts(run), "snapshot"), COUNT_BACKENDS.map(backend => ({ metadata: { version: 1 as const, backend, revision: commit }, rows: [] })), verdict);
       }
       const raw = repo.git.try(["show", `${commit}:LOG/tooling-raw`]);
       if (steps.includes("tooling") && raw.status === 0) writeFileSync(join(run, TOOLING_RAW_LOG), raw.stdout);

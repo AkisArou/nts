@@ -36,6 +36,11 @@ export type Layout = {
   count: string;
   /** Latest daily holder sizes, published atomically for the hourly count. */
   diskCensus: string;
+  /**
+   * The native-count snapshots, one directory per accepted revision
+   * (counts.ts): what the `native-counts` step compares each new main with.
+   */
+  counts: string;
   lock: string;
 };
 
@@ -53,6 +58,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     state: join(home, "state-v2.json"),
     count: join(home, "count.json"),
     diskCensus: join(home, "disk-census.json"),
+    counts: join(home, "counts"),
     lock: join(home, "service.lock"),
   };
 }

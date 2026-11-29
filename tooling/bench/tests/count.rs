@@ -337,3 +337,78 @@ fn a_c_lane_count_captures_once_and_does_only_the_c_lanes_work() -> Result<()> {
     );
     Ok(())
 }
+
+/// The full check's route (tooling/bench/native-counts.ts): a row counted on
+/// C and LLVM in a build directory of its own, its structured counts one
+/// JSON line a row after a header naming the binary's sources, and the
+/// tree's `target/bench` left alone.
+#[test]
+fn a_structured_count_writes_its_rows_and_builds_in_its_own_directory() -> Result<()> {
+    if !perf_counts() {
+        return Ok(());
+    }
+    let scratch = crate::scratch::ScratchDir::in_target("structured-count");
+    let (out, counts) = (scratch.join("build"), scratch.join("fib.jsonl"));
+    let output = count_lanes(
+        Some("c,llvm"),
+        &[
+            "--count",
+            "--out",
+            out.as_str(),
+            "--counts",
+            counts.as_str(),
+            "fib",
+        ],
+    )?;
+    ensure!(
+        output.status.success(),
+        "a structured count of fib failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout)?;
+    let printed: Vec<&str> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("fib\t"))
+        .context("no counted fib row")?
+        .split('\t')
+        .collect();
+    ensure!(
+        text.contains(&format!("phase records: {out}/phases/<row>.phases.json")),
+        "the phase records are in the row's own directory: {text}"
+    );
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&counts)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    ensure!(lines.len() == 2, "a header and one row: {lines:?}");
+    ensure!(
+        lines[0]["status"] == "header"
+            && lines[0]["source_digest"]
+                .as_str()
+                .is_some_and(|digest| digest.len() == 64),
+        "the header names the binary's source digest: {}",
+        lines[0]
+    );
+    let row = &lines[1];
+    ensure!(
+        row["row"] == "fib" && row["status"] == "counted",
+        "fib counted: {row}"
+    );
+    for (column, at) in [("nts C", 0), ("nts LLVM", 1)] {
+        let cell = &row["cells"][column];
+        let (instructions, reps) = (
+            cell["instructions"].as_u64().context("instructions")?,
+            cell["reps"].as_u64().context("repetitions")?,
+        );
+        ensure!(
+            ((instructions + reps / 2) / reps).to_string() == printed[at],
+            "{column}'s structured count is the printed one: {cell} against {}",
+            printed[at]
+        );
+    }
+    ensure!(
+        row["cells"]["C++"]["absent"].is_string(),
+        "an unselected column says why it has no count: {row}"
+    );
+    Ok(())
+}

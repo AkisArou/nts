@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {compileCells} from './build-records.ts';
+import {runCells} from './build-records.ts';
 import type {BenchmarkOutcome} from './outcomes.ts';
 import {caseCohort} from '../gate/case-cohort.ts';
 import type {Reservation} from '../gate/memory-ledger.ts';
@@ -13,7 +13,7 @@ test('compile lanes quiesce before yielding and pending cells wait for normal re
  const owner={inherited:true,shrink:async()=>{changed++;},grow:async()=>{changed++;}} as unknown as Reservation;
  const shared=caseCohort(owner,{},new AbortController().signal,line=>events.push(line));
  const cohort={...shared,pause:()=>{paused.resolve();return shared.pause();}};
- const running=compileCells(cells,2,async (cell):Promise<BenchmarkOutcome>=>{
+ const running=runCells(cells,2,async (cell):Promise<BenchmarkOutcome>=>{
   started.push(cell.path);const index=cells.findIndex(one=>one.path===cell.path);
   return index<2?answers[index]!.promise:{kind:'pass'};
  },{cohort,outranked:()=>outranked,token:async()=>{grants++;return()=>{releases++;};}});

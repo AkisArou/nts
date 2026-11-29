@@ -112,6 +112,7 @@ import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRow
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
+import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 /** Logs are evidence for three days (docs/workflow.md, The machine). */
@@ -175,11 +176,15 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
       const active = state.measurement;
       const m = measurementResult(active, fx.units, fx.now());
       if (!m) return "idle";
+      if (active.owner === "count-seed") {
+        finishSeed(fx, state, active.request.commit, m);
+        return "core";
+      }
       if (typeof active.owner === "string") {
-        await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m);
+        await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m, active.request.options.countBase);
         return active.owner;
       }
-      finishProbe(fx, state, active.owner, active.request.steps, active.request.options.tooling, m);
+      finishProbe(fx, state, active.owner, active.request.steps, active.request.options.tooling, active.request.options.countBase, m);
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
@@ -354,6 +359,7 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
     held(fx, state, part, { commit, run: "", verdict: "held", at, failed: [], reason: `${commit.slice(0, 12)} lists no ${part} steps` });
     return;
   }
+  const countBase = part === "core" && steps.includes(NATIVE_COUNTS) ? await countBaseFor(fx, state, at) : undefined;
   fx.log(`${part}: ${steps.length} step(s) at ${short(commit)} (${fx.git.subject(commit)})`);
   beforeRun(fx);
   if(part==="wide")beforeWideMeasurement(fx,state);
@@ -363,8 +369,8 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
     writeState(fx.layout.state, state);
   }
   const m = await measureGate(fx, state, part, at, { commit, steps, label: part,
-    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank } });
-  await finishPart(fx, state, part, steps, at, m);
+    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank, ...(countBase ? { countBase } : {}) } });
+  await finishPart(fx, state, part, steps, at, m, countBase);
 }
 
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
@@ -397,7 +403,12 @@ function consumeMeasurement(state: State): void {
   }
 }
 
-async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement): Promise<void> {
+/**
+ * Finish a part's measurement. `countBase` is the snapshot its
+ * `native-counts` step compared with (its request's): a green core's own
+ * snapshot is accepted only when it had one.
+ */
+async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement, countBase: string | undefined): Promise<void> {
   const { commit } = m;
   const end = part === "wide" ? state.measurement?.job.ended ?? fx.now().toISOString() : undefined;
   const failed = steps.filter(step => m.steps[step] === "FAIL");
@@ -416,7 +427,11 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     state[part].last_green = record;
     fx.log(`${part} green at ${short(commit)}; logs ${m.run}`);
     clearCulprits(fx, state, part, commit);
-    if (part === "core") moveVerified(fx, state, commit);
+    if (part === "core") {
+      const previous = fx.git.commit("refs/heads/verified");
+      moveVerified(fx, state, commit);
+      if (countBase) acceptVerifiedCounts(fx, commit, m.run, previous);
+    }
     consumeMeasurement(state);
     writeState(fx.layout.state, state);
     await writeRecords(fx, state, part, commit, m.run, listed);
@@ -428,6 +443,48 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
   fx.log(`${part} RED at ${short(commit)}: ${failed.join(", ")}; logs ${m.run}`);
   await findCulprit(fx, state, part, record);
   writeState(fx.layout.state, state);
+}
+
+/**
+ * The snapshot the core's `native-counts` step compares with: verified's.
+ * Before anything is verified, the first core seeds its own commit. A
+ * verified with no usable snapshot (never accepted, lost or unreadable) is
+ * measured again first, by itself and explicitly seeded, never compared with
+ * a neighbour's; if that seeding is not green, the core's step holds on the
+ * missing base and names it.
+ */
+async function countBaseFor(fx: Effects, state: State, at: string): Promise<string> {
+  const verified = fx.git.commit("refs/heads/verified");
+  if (!verified) return "seed";
+  const unusable = unusableBase(fx.layout, verified);
+  if (!unusable) return snapshotOf(fx.layout, verified);
+  fx.log(`native counts: ${unusable}; measuring verified ${short(verified)} to seed it`);
+  beforeRun(fx);
+  const m = await measureGate(fx, state, "count-seed", at, { commit: verified, steps: [NATIVE_COUNTS], label: "count-seed",
+    options: { rank: coreRank(fx, verified), countBase: "seed" } });
+  finishSeed(fx, state, verified, m);
+  return snapshotOf(fx.layout, verified);
+}
+
+/** A seeding's green snapshot becomes verified's; any other verdict leaves the core's step to hold on the missing base. */
+function finishSeed(fx: Effects, state: State, verified: string, m: Measurement): void {
+  if (m.verdict === "green") {
+    try { fx.log(acceptCounts(fx.layout, verified, m.run, [])); }
+    catch (error) { fx.log(`native counts not seeded at ${short(verified)}: ${message(error)}`); }
+  } else fx.log(`native counts: seeding verified ${short(verified)} was ${m.verdict} (${m.reasons[NATIVE_COUNTS] ?? "no reason"}); logs ${m.run}`);
+  consumeMeasurement(state);
+  writeState(fx.layout.state, state);
+}
+
+/**
+ * A green core's snapshot becomes its commit's, now verified. The store keeps
+ * it and the verified before it: every core run and culprit probe compares
+ * with verified's, and nothing else can name a base.
+ */
+function acceptVerifiedCounts(fx: Effects, commit: string, run: string, previous: string | null): void {
+  if (fx.git.commit("refs/heads/verified") !== commit) return;
+  try { fx.log(acceptCounts(fx.layout, commit, run, previous ? [previous] : [])); }
+  catch (error) { fx.log(`native counts not accepted at ${short(commit)}: ${error instanceof Error ? error.message : String(error)}; the next core seeds verified again`); }
 }
 
 function held(fx: Effects, state: State, part: Part, record: RunRecord): void {
@@ -871,10 +928,14 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
+    // A count's verdict is against verified's snapshot: one taken against
+    // another base answers nothing about this one.
+    const verified = part === "core" && steps.includes(NATIVE_COUNTS) ? fx.git.commit("refs/heads/verified") : null;
+    const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
     const owner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}) };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
-        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files) && p.step === step));
+        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, countBase) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
@@ -896,14 +957,16 @@ function probe(fx: Effects, state: State, part: Part, tooling?: readonly Tooling
     if(part==="wide")beforeWideMeasurement(fx,state);
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options: { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-        ...(files?.length ? { tooling: files } : {}) } });
-    return finishProbe(fx, state, owner, present, files, m);
+        ...(files?.length ? { tooling: files } : {}), ...(countBase ? { countBase } : {}) } });
+    return finishProbe(fx, state, owner, present, files, countBase, m);
   };
 }
 
-function probeCacheKey(base: string, reverts: string[], step: string, files: readonly string[] | undefined): string {
+/** A cached probe verdict's key: a count's is also keyed by the snapshot it compared with. */
+function probeCacheKey(base: string, reverts: string[], step: string, files: readonly string[] | undefined, countBase: string | undefined): string {
   const composition = probeKey(base, reverts);
-  return step === "tooling" && files ? `${composition} tooling:${files.join(",")}` : composition;
+  return step === "tooling" && files ? `${composition} tooling:${files.join(",")}`
+    : step === NATIVE_COUNTS && countBase ? `${composition} counts:${countBase}` : composition;
 }
 
 function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {
@@ -913,11 +976,11 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
   return { ...failures, tooling: [...new Set(failures.tooling.map(file => redNames.get(file) ?? file))].sort() };
 }
 
-function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], files: readonly string[] | undefined, m: Measurement): Probe {
+function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], files: readonly string[] | undefined, countBase: string | undefined, m: Measurement): Probe {
   const { base, reverts, steps, slot } = owner;
   const at = fx.now().toISOString();
   for (const step of present) {
-    const key = probeCacheKey(base, reverts, step, files);
+    const key = probeCacheKey(base, reverts, step, files, countBase);
     // Imported observations are revalidated against the candidate's contract
     // on the next search, so they cannot become unqualified cached probes.
     const reused = m.reused?.includes(step);
@@ -1995,6 +2058,8 @@ export type FullCheckStatus = {
   benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null };
   /** What the hourly count last found, from the count's own file. */
   count: CountRecord | null;
+  /** The native counts: verified's accepted snapshot, and what the last core run's step found (counts.ts); null when unread. */
+  native_counts: NativeCountsStatus | null;
   tasks: State["tasks"];
 };
 
@@ -2007,6 +2072,8 @@ export type StatusInputs = {
   controller: { pid: number; alive: boolean } | null;
   /** The count's own file, as the last count wrote it. */
   count: CountRecord | null;
+  /** The native counts' snapshot store, read for verified and the last core run. */
+  nativeCounts?: NativeCountsStatus | null;
   /** The live measurement's progress receipt and its run folder. */
   measurement?: { run: string; progress: MeasurementProgress } | null;
   now: Date;
@@ -2034,6 +2101,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     culprits: state.culprits,
     benchmarks: { last: state.bench ?? null, slower: state.bench?.slower ?? [], coverage: state.bench?.coverage ?? null, due: state.benchmarks_due ?? null, slot: state.nightly ?? null },
     count: inputs.count,
+    native_counts: inputs.nativeCounts ?? null,
     tasks: state.tasks.filter(task => !task.answer),
   };
 }
@@ -2094,6 +2162,7 @@ export function statusText(s: FullCheckStatus): string {
           : s.benchmarks.due.waiting ? `, waiting: ${s.benchmarks.due.waiting}` : ""}` : ""}`,
     `own-best coverage (minimum 80%): ${s.benchmarks.coverage ? coverageText(s.benchmarks.coverage)
       : s.benchmarks.last && s.benchmarks.last.coverage === undefined ? "not recorded for the last night" : "unavailable"}`,
+    ...(s.native_counts ? nativeCountsText(s.native_counts) : []),
     `count: ${s.count ? `${s.count.verdict} at ${s.count.at}, ${s.count.lines.length} line(s)` : "never"}`,
     ...s.count?.lines.map(line => `  ${line}`) ?? [],
     "tasks for an issue:", ...s.tasks.map(t => `  ${t.id} ${t.at} ${t.line}`),
@@ -2110,6 +2179,7 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
   const state = readState(layout.state);
   return fullCheckStatus(state, {
     main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock), count: readCount(layout.count),
+    nativeCounts: nativeCountsStatus(layout, verified, state.core.last_run?.run || null),
     measurement: liveMeasurement(layout.runs, state.now?.commit), now,
   });
 }

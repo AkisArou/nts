@@ -39,7 +39,7 @@ export type RunRecord = {
 };
 
 /** What the controller is doing now, written before it starts and removed when it ends. */
-export type Doing = { doing: Part | "probe" | "records" | "benchmarks" | "restarting"; commit: string; since: string };
+export type Doing = { doing: Part | "probe" | "count-seed" | "records" | "benchmarks" | "restarting"; commit: string; since: string };
 
 /** A commit the culprit search found, and what the service did about it. */
 export type Culprit = {
@@ -184,7 +184,8 @@ export type BenchmarksDue = {
 export type PartState = { last_run?: RunRecord; last_green?: RunRecord; records?: RecordsRun; waiting?: string; since?: string };
 
 /** One gate-tree user across controller restarts. The request owns the original commit and steps. */
-export type ActiveMeasurement = MeasurementJob & { owner: Part | ProbeMeasurement };
+/** `count-seed`: the explicit seeding of verified's native-count snapshot before a core run (service.ts `countBaseFor`). */
+export type ActiveMeasurement = MeasurementJob & { owner: Part | "count-seed" | ProbeMeasurement };
 export type ProbeMeasurement = {
   slot: string;
   base: string;

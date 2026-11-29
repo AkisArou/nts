@@ -18,6 +18,15 @@ const MAX_REPETITIONS=50_000_000;
 // resolved probe's estimate is off by a bounded share, not by its sign.
 export const PROBE_RESOLUTION=10;
 const PROBE_GROWTH=16;
+/**
+ * The driver's exit status when the count instrument failed, not the counted
+ * program: an unusable calibration, a counter that did not count, an answer
+ * outside the driver contract. nts-bench (count_driver_failed) holds such a
+ * row as the instrument's; the program's own failure keeps its outcome.
+ */
+export const COUNT_INSTRUMENT_EXIT=3;
+/** The counted program itself failed: its outcome, never the instrument's. */
+export class CountedProgramFailed extends Error {}
 type Value={checksum:string;n:number;warmup:number;nsPerOp:number;[key:string]:unknown};
 type Bracket={instructions:number;value:Value;receipt?:unknown};
 type Sample=(n:number,warmup:number,arm:string)=>Promise<Bracket>;
@@ -95,7 +104,7 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
       const event=cpu<16?'cpu_core/instructions/u':'instructions:u';
       const receipt=await capture(['timeout','-k','5','120','perf','stat','-D','-1','--control',`fifo:${control},${ack}`,'-x,','-o',csv,
         '-e',event,'--','taskset','-c',String(cpu),program,...args],cwd,env);
-      assert.equal(receipt.status,0,'count driver: counted run failed: '+(receipt.stderr||receipt.signal));
+      if(receipt.status!==0)throw new CountedProgramFailed('count driver: counted run failed: '+(receipt.stderr||receipt.signal));
       const line=receipt.stdout.trim().split('\n').at(-1);assert.ok(line,'count driver: driver printed nothing');
       const value=JSON.parse(line) as Value;
       return {instructions:instructionCount(readFileSync(csv,'utf8')),value,receipt};
@@ -110,5 +119,10 @@ runAsCommand(import.meta.url,async()=>{
   // These are benchmark programs, not tooling children: only declared host
   // tools, fixed ambient values and this counter's own temporary cross over.
   const env={...hostEnvironment(process.env),...FIXED_AMBIENT,TMPDIR:folder};
-  console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env})));
+  try{console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env})));return 0;}
+  catch(error){
+    if(error instanceof CountedProgramFailed)throw error;
+    console.error(`count instrument failed: ${error instanceof Error?error.stack??error.message:String(error)}`);
+    return COUNT_INSTRUMENT_EXIT;
+  }
 });

@@ -339,7 +339,7 @@ test("case identities cover resolved options, roots, sources and data independen
 });
 
 test("compile cells run on their lanes at once, come back in their order, and stop at the first that throws", async () => {
-  const { compileCells } = await import("./build-records.ts");
+  const { runCells } = await import("./build-records.ts");
   type Outcome = import("./outcomes.ts").BenchmarkOutcome;
   const cells = ["a", "b", "c", "d"].map(name => ({ path: `benchmarks/cases/${name}`, backend: "c" as const }));
   const name = (cell: { path: string }) => cell.path.slice("benchmarks/cases/".length);
@@ -350,7 +350,7 @@ test("compile cells run on their lanes at once, come back in their order, and st
   const started: string[] = [], ended: string[] = [];
   const bEnded = Promise.withResolvers<void>(), cStarted = Promise.withResolvers<void>();
   let running = 0, most = 0;
-  const outcomes = await compileCells(cells, 2, async (cell, lane) => {
+  const outcomes = await runCells(cells, 2, async (cell, lane) => {
     started.push(`${name(cell)} on lane ${lane}`); running += 1; most = Math.max(most, running);
     try {
       if (name(cell) === "a") await Promise.all([bEnded.promise, cStarted.promise]);
@@ -364,7 +364,7 @@ test("compile cells run on their lanes at once, come back in their order, and st
   assert.ok(ended.indexOf("b") < ended.indexOf("a"), `the timeout is recorded while a still compiles: ${ended.join(", ")}`);
   // A compile that throws stops the feed: the one running beside it ends, and nothing after them starts.
   const tried: string[] = [], bThrown = Promise.withResolvers<void>();
-  await assert.rejects(compileCells(cells, 2, async cell => {
+  await assert.rejects(runCells(cells, 2, async cell => {
     tried.push(name(cell));
     if (name(cell) === "a") await bThrown.promise;
     if (name(cell) === "b") { bThrown.resolve(); throw new Error("benchmark NOT MEASURED: b"); }

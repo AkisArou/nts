@@ -374,7 +374,10 @@ fn run() -> Result<()> {
         return Err(NotAdmitted(warning).into());
     }
 
-    let out = root.join("target/bench");
+    let out = args
+        .out
+        .as_deref()
+        .map_or_else(|| root.join("target/bench"), Utf8PathBuf::from);
     std::fs::create_dir_all(&out).context("creating the build directory")?;
     // Written once; every case compiles against them.
     //
@@ -401,7 +404,14 @@ fn run() -> Result<()> {
             out: out.clone(),
             driver: root.join("tooling/bench/count-driver.ts"),
         };
-        return count_cases(&root, &out, &cases, &counting);
+        let mut counts = CountsFile::create(args.counts.as_deref())?;
+        // The sources this binary was built from: a reader holds them to the
+        // commit it says the counts are of.
+        counts.write(&serde_json::json!({
+            "version": 1, "status": "header",
+            "source_digest": env!("NTS_BENCH_SOURCE_DIGEST")
+        }))?;
+        return count_cases(&root, &out, &cases, &counting, &mut counts);
     }
 
     println!("{}", results::command(&root, "header", &[])?);
@@ -484,27 +494,27 @@ fn note_uncounted_hosts(measured: &Measurements) {
     }
 }
 
-/// Count every selected case and print its row: fixed work per column,
-/// counted off the measurement CPUs with no lock and no run record. A
-/// counted row keeps the timed row's validity bar — every column must
-/// agree on the checksum before any count is printed.
-fn count_cases(
-    root: &Utf8Path,
-    out: &Utf8Path,
-    cases: &[Utf8PathBuf],
-    counting: &Counting,
-) -> Result<()> {
-    let columns = [
-        ("nts C", Some(0), None, true),
-        ("nts LLVM", Some(3), None, true),
-        ("nts JVM", Some(4), None, false),
-        ("C++", Some(2), None, true),
-        ("Java", Some(5), None, false),
-        ("node", None, Some("node"), false),
-        ("Bun JIT", None, Some("Bun JIT"), false),
-        ("Bun AOT", None, Some("Bun AOT"), false),
-        ("ScriptC", None, Some("ScriptC"), true),
-    ];
+/// A counted table's column: its name, its index into a case's variant
+/// results where it is one, else its host cell, and whether it is native
+/// (repeatability-checked).
+type CountColumn = (&'static str, Option<usize>, Option<&'static str>, bool);
+
+const COUNT_COLUMNS: [CountColumn; 9] = [
+    ("nts C", Some(0), None, true),
+    ("nts LLVM", Some(3), None, true),
+    ("nts JVM", Some(4), None, false),
+    ("C++", Some(2), None, true),
+    ("Java", Some(5), None, false),
+    ("node", None, Some("node"), false),
+    ("Bun JIT", None, Some("Bun JIT"), false),
+    ("Bun AOT", None, Some("Bun AOT"), false),
+    ("ScriptC", None, Some("ScriptC"), true),
+];
+
+/// The counted table's header: the instrument, the bands it is read
+/// against and their cohort, from count-bands.json.
+fn print_count_header(root: &Utf8Path, counting: &Counting) -> Result<()> {
+    let columns = COUNT_COLUMNS;
     let noise = count_noise::read(root, &columns.map(|(name, _, _, _)| name))?;
     let bands = &noise.values;
     for (name, _, _, native) in columns {
@@ -548,6 +558,22 @@ fn count_cases(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    Ok(())
+}
+
+/// Count every selected case and print its row: fixed work per column,
+/// counted off the measurement CPUs with no lock and no run record. A
+/// counted row keeps the timed row's validity bar — every column must
+/// agree on the checksum before any count is printed.
+fn count_cases(
+    root: &Utf8Path,
+    out: &Utf8Path,
+    cases: &[Utf8PathBuf],
+    counting: &Counting,
+    counts: &mut CountsFile,
+) -> Result<()> {
+    let columns = COUNT_COLUMNS;
+    print_count_header(root, counting)?;
     fresh_phases_directory(out)?;
     println!("phase records: {}", counted_phases_path(out, "<row>"));
     let lanes = wanted_lanes();
@@ -568,6 +594,7 @@ fn count_cases(
         let name = case.file_name().unwrap_or("?");
         if is_launch_case(case) {
             println!("{name}\tlaunch row: timed under the measurement lock, never counted");
+            counts.write(&serde_json::json!({"version": 1, "row": name, "status": "launch"}))?;
             continue;
         }
         let mut recorder = build::Recorder::new(&build_session);
@@ -578,23 +605,116 @@ fn count_cases(
         );
         let computed = run_case(root, case, out, Some(counting), None, &mut recorder);
         write_counted_phases(out, name, computed.is_ok(), started, recorder)?;
+        if let Err(error) = &computed
+            && !error.is::<build::NotMeasured>()
+        {
+            counts.failed(name, error)?;
+        }
         let Some(measured) = accept_build(name, computed, &mut row_failures, &mut failed)? else {
             continue;
         };
-        if accept_result(
-            &measured.shown,
-            verify_counted(&measured, lanes.is_some()),
-            &mut failed,
-        )
-        .is_none()
-        {
+        let verified = verify_counted(&measured, lanes.is_some());
+        if let Err(error) = &verified {
+            counts.failed(name, error)?;
+        }
+        if accept_result(&measured.shown, verified, &mut failed).is_none() {
             continue;
         }
         note_uncounted_hosts(&measured);
         let cells = columns.map(|(_, variant, host, _)| count_cell(&measured, variant, host));
         println!("{}\t{}", measured.shown, cells.join("\t").as_str());
+        counts.counted(name, &measured)?;
     }
     require_valid_rows(&failed)
+}
+
+/// A counted row's failure in the count instrument itself: the count
+/// driver could not run, or answered in a form it does not define, or the
+/// uncounted checksum oracle failed. A row whose program refused, failed to
+/// build, aborted or disagreed is the measured code's outcome instead.
+#[derive(Debug)]
+struct CountInstrument;
+
+/// count-driver.ts's exit status when its instrument, not the counted
+/// program, failed (`COUNT_INSTRUMENT_EXIT` there).
+const COUNT_INSTRUMENT_EXIT: i32 = 3;
+
+impl std::fmt::Display for CountInstrument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("count instrument failed")
+    }
+}
+
+/// `--counts`: one JSON line per attempted row, written as each row ends,
+/// so a reader sees exactly the rows this run reached. Without the option
+/// it writes nothing.
+struct CountsFile(Option<std::fs::File>);
+
+impl CountsFile {
+    fn create(path: Option<&str>) -> Result<Self> {
+        path.map(|path| std::fs::File::create(path).with_context(|| format!("creating {path}")))
+            .transpose()
+            .map(Self)
+    }
+
+    fn write(&mut self, row: &serde_json::Value) -> Result<()> {
+        use std::io::Write as _;
+        if let Some(file) = &mut self.0 {
+            let mut line = serde_json::to_vec(row)?;
+            line.push(b'\n');
+            file.write_all(&line)
+                .and_then(|()| file.sync_data())
+                .context("writing a structured count row")?;
+        }
+        Ok(())
+    }
+
+    /// A counted row: each generated column's count, or why it has none.
+    fn counted(&mut self, row: &str, measured: &Measurements) -> Result<()> {
+        let cells: serde_json::Map<String, serde_json::Value> = COUNT_COLUMNS
+            .iter()
+            .filter_map(|(column, variant, _, _)| {
+                variant.map(|at| ((*column).to_owned(), counted_cell(measured, at)))
+            })
+            .collect();
+        self.write(&serde_json::json!({
+            "version": 1, "row": row, "status": "counted", "cells": cells
+        }))
+    }
+
+    /// A row that produced no counts, and whether the code or the instrument
+    /// stopped it (`CountInstrument`).
+    fn failed(&mut self, row: &str, error: &anyhow::Error) -> Result<()> {
+        let stage = if error.downcast_ref::<CountInstrument>().is_some() {
+            "instrument"
+        } else {
+            "row"
+        };
+        self.write(&serde_json::json!({
+            "version": 1, "row": row, "status": "failed", "stage": stage,
+            "reason": format!("{error:#}")
+        }))
+    }
+}
+
+/// A generated column's structured count: its net instructions and the
+/// repetitions they bracket, or why it has none.
+fn counted_cell(measured: &Measurements, at: usize) -> serde_json::Value {
+    if let Some(cell) = measured.results.get(at).and_then(Option::as_ref)
+        && let (Some(instructions), Some(reps)) = (cell.instructions, cell.counted_reps)
+        && reps > 0
+    {
+        return serde_json::json!({"instructions": instructions, "reps": reps});
+    }
+    let reason = measured
+        .absences
+        .outcomes
+        .iter()
+        .find(|(column, _)| column.index() == at)
+        .map(|(_, outcome)| outcome.to_string())
+        .or_else(|| (!measured.lowers).then(|| "refused".to_owned()))
+        .unwrap_or_else(|| "not counted".to_owned());
+    serde_json::json!({"absent": reason})
 }
 
 /// What a counted row cost, by phase, beside its counts: the row's wall
@@ -1973,10 +2093,16 @@ fn host_columns(
         );
     }
     if !output.status.success() {
-        bail!(
+        let failed = anyhow::anyhow!(
             "host instrument failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // Counted, node is the uncounted checksum oracle: part of the
+        // instrument, never the measured program.
+        return Err(match counting {
+            Some(_) => failed.context(CountInstrument),
+            None => failed,
+        });
     }
     serde_json::from_slice(&output.stdout).context("invalid host observation frame")
 }
@@ -3321,8 +3447,30 @@ fn count(
     if let Some(directory) = command.get_current_dir() {
         owner.current_dir(directory);
     }
-    let output = owner.output().context("running the shared count driver")?;
-    let value = driver_json(&output)?;
+    let output = owner
+        .output()
+        .context("running the shared count driver")
+        .context(CountInstrument)?;
+    // The driver's own termination is the column's outcome, as a timed run's
+    // is, unless it says its instrument failed; anything else it answers
+    // outside its contract is the instrument's too.
+    if output.status.code() == Some(COUNT_INSTRUMENT_EXIT) {
+        return Err(
+            anyhow::anyhow!("{}", String::from_utf8_lossy(&output.stderr).trim())
+                .context(CountInstrument),
+        );
+    }
+    let value = match driver_json(&output) {
+        Err(error) if error.downcast_ref::<execution::Outcome>().is_none() => {
+            return Err(error.context(CountInstrument));
+        }
+        other => other?,
+    };
+    counted_measurement(&value).context(CountInstrument)
+}
+
+/// The driver's one JSON line, as a column's measurement.
+fn counted_measurement(value: &serde_json::Value) -> Result<Measured> {
     ensure!(
         value["instrument"] == "instruction-calibrated-empty-subtracted-v1",
         "unsupported count instrument"
@@ -3862,6 +4010,51 @@ mod tests {
     /// refusal: no f64 or LLVM file is written, a stale one is removed, and
     /// the refusal note still names the entry. The control differs only in
     /// the entry being lowerable, and writes both.
+    /// The count driver's exit decides whose failure a column's is: its
+    /// instrument status (count-driver.ts `COUNT_INSTRUMENT_EXIT`) is the
+    /// instrument's, which the full check holds; any other failure is the
+    /// counted program's outcome, which a recorded count makes red.
+    #[test]
+    fn a_count_drivers_instrument_failure_is_held_and_a_program_abort_is_its_outcome()
+    -> anyhow::Result<()> {
+        let dir = super::scratch::ScratchDir::in_target("count-driver-exit");
+        for (code, instrument) in [(super::COUNT_INSTRUMENT_EXIT, true), (1, false)] {
+            let driver = dir.join(format!("driver-{code}.mjs"));
+            std::fs::write(
+                &driver,
+                format!("process.stderr.write('stopped {code}\\n'); process.exit({code});\n"),
+            )?;
+            let counting = super::Counting {
+                cpu: 0,
+                out: dir.join(format!("out-{code}")),
+                driver,
+            };
+            let Err(error) = super::count(
+                &mut std::process::Command::new("true"),
+                &counting,
+                "row",
+                "nts C",
+            ) else {
+                panic!("a failed driver counts nothing");
+            };
+            assert_eq!(
+                error.downcast_ref::<super::CountInstrument>().is_some(),
+                instrument,
+                "exit {code}: {error:#}"
+            );
+            assert_eq!(
+                error.downcast_ref::<super::execution::Outcome>().is_some(),
+                !instrument,
+                "exit {code} is the program's outcome only when the instrument did not fail: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains(&format!("stopped {code}")),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_refused_row_writes_no_f64_or_llvm_program_and_keeps_its_note() -> anyhow::Result<()> {
         let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))

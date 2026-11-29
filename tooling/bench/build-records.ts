@@ -189,23 +189,24 @@ export function recordsJob(lanes: number, what: string): JobRequest {
 }
 
 /**
- * Compile `cells` on up to `lanes` at once, taken in their order: each holds
- * one of the gate's tokens while it compiles (`token`, tokens.mjs's; none
- * outside a gate), and none starts while the job's reservation is outranked
- * (admission.ts's feed). The outcomes come back in the cells' order, whatever
- * order the compiles ended in, and `ended` hears each as it ends. The first
- * compile that throws stops the feed: the ones running then end, and it is
- * thrown, so nothing is measured past it, as one at a time.
+ * Run `cells` (a benchmark case's compile on a backend, or its count) on up
+ * to `lanes` at once, taken in their order: each holds one of the gate's
+ * tokens while it runs (`token`, tokens.mjs's; none outside a gate), and none
+ * starts while the job's reservation is outranked (admission.ts's feed). The
+ * outcomes come back in the cells' order, whatever order the cells ended in,
+ * and `ended` hears each as it ends. The first cell that throws stops the
+ * feed: the ones running then end, and it is thrown, so nothing is measured
+ * past it, as one at a time.
  */
-export async function compileCells(cells: readonly CompileCell[], lanes: number, compile: (cell: CompileCell, lane: number) => Promise<BenchmarkOutcome>,
+export async function runCells<Cell extends { path: string; backend: string }, Outcome>(cells: readonly Cell[], lanes: number, compile: (cell: Cell, lane: number) => Promise<Outcome>,
   { token = (cell, signal) => acquireToken({ project: cell.path, backend: cell.backend }, signal), outranked = () => false, ended = () => {},cohort }: {
-    token?: (cell: CompileCell, signal: AbortSignal) => Promise<(() => void) | null>;
+    token?: (cell: Cell, signal: AbortSignal) => Promise<(() => void) | null>;
     outranked?: () => boolean;
-    ended?: (cell: CompileCell, outcome: BenchmarkOutcome) => void;
+    ended?: (cell: Cell, outcome: Outcome) => void;
     cohort?:ReturnType<typeof caseCohort>;
-  } = {}): Promise<BenchmarkOutcome[]> {
+  } = {}): Promise<Outcome[]> {
   assert.ok(Number.isSafeInteger(lanes) && lanes >= 1, `compile lanes are a whole number of at least 1, not ${lanes}`);
-  const outcomes: BenchmarkOutcome[] = new Array(cells.length), stop = new AbortController();
+  const outcomes: Outcome[] = new Array(cells.length), stop = new AbortController();
   let failure: { error: unknown } | undefined;
   const cellToken: CaseToken = (entry, signal) => token(cells[Number(entry)]!, signal);
   const feed = createFeed(cells.map((_, index) => String(index)), { token: cellToken, outranked,pause:cohort?.pause,resume:cohort?.resume });
@@ -319,7 +320,7 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
       // COMPILE_CAP_BYTES, under an aggregate that holds every lane's cap: a
       // compile meets no limit but its own, as it would alone.
       memoryRun(lanes * COMPILE_CAP_BYTES);
-      const outcomes = await compileCells(order, lanes, (one, lane) => observeCompile({ backend: one.backend, project: projects.get(one.path)!, output: join(scratch, `output-${lane}`),
+      const outcomes = await runCells(order, lanes, (one, lane) => observeCompile({ backend: one.backend, project: projects.get(one.path)!, output: join(scratch, `output-${lane}`),
         binary, root: ROOT, env: environment }), { outranked: () => held.outranked(),cohort, ended: (one, outcome) => console.log(`${one.backend} ${one.path}: ${outcome.kind}`) });
       for (const [index, one] of order.entries()) measured.set(cell(one.path, one.backend), outcomes[index]!);
     }

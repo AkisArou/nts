@@ -33,6 +33,7 @@ import { runAsCommand } from "../differential/command-entry/main.ts";
 import { look, newJob, writeOutcome, type Job, type Units, type UnitSpec } from "./background.ts";
 import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
+import { NATIVE_COUNTS } from "./counts.ts";
 
 /**
  * The ledger a measured candidate's own code reserves in, an owned value
@@ -272,8 +273,10 @@ export type Gate = {
 /**
  * `tooling`: the test files the `tooling` step runs, passed as the code-owned
  * NTS_TOOLING_FILES; a candidate whose collector takes no list runs every file.
+ * `countBase`: the snapshot the `native-counts` step compares with, or `seed`
+ * for an explicit seeding, passed as the code-owned NTS_COUNT_BASE.
  */
-export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[] };
+export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string };
 
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */
 export const FULL_CHECK_RANK: Priority = "full-check";
@@ -405,7 +408,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   const pinned = join(controller, "tooling/gate/pinned.sh");
   const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
   const pin=options.pin??nodePin;
-  const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[]) => {
+  const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
@@ -511,7 +514,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       log(`full check run bounds: stalled ${bounds.stall_s} s, ${bounds.lifecycle_s === null ? "no lifecycle bound (the runner publishes none)" : `no step progress ${bounds.lifecycle_s} s`}, `
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
       return candidateCommand(selected.node, {
-        tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}) }, standalone: true,
+        tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
+          ...(countBase && steps.includes(NATIVE_COUNTS) ? { NTS_COUNT_BASE: countBase } : {}) }, standalone: true,
         command: ['sh', pinned, '--environment-ready', commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed] });
@@ -525,7 +529,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       finally { if (out !== undefined) closeSync(out); lock.close(); }
     }
   };
-  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[]): Measurement => {
+  const measure = (commit: string, steps: readonly string[], label: string, lastGreen?: RunRecord, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string): Measurement => {
     if (!steps.length) throw new Error("no steps to run: an empty NTS_GATE_STEPS is every step");
     const run = join(layout.runs, `${label}-${commit.slice(0, 12)}-${stamp()}`);
     log(`measuring ${steps.join(" ")} at ${commit.slice(0, 12)}; logs ${run}`);
@@ -533,7 +537,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     try {
       const file = join(controller, "tooling/gate/times.tsv");
       const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
-      result = launch(commit, run, steps, bounds, false, rank, tooling);
+      result = launch(commit, run, steps, bounds, false, rank, tooling, countBase);
     }
     catch(error) {
       const reason=String(error);log(reason);
@@ -566,7 +570,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     },
     run(commit, steps, label, lastGreen, reuse) {
       const rank = reuse?.rank ?? FULL_CHECK_RANK;
-      if (!reuse?.reuseLanding) return measure(commit, steps, label, lastGreen, rank, reuse?.tooling);
+      if (!reuse?.reuseLanding) return measure(commit, steps, label, lastGreen, rank, reuse?.tooling, reuse?.countBase);
       const evidenceRun = join(layout.runs, `${label}-evidence-${commit.slice(0, 12)}-${stamp()}`);
       let contract: VerdictContract, tree: string;
       try {
@@ -578,12 +582,12 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         tree = treeOf({ root: layout.tree, env: options.env }, commit);
       } catch (error) {
         log(`core landing reuse unavailable: ${String(error)}`);
-        return measure(commit, steps, label, lastGreen, rank, reuse.tooling);
+        return measure(commit, steps, label, lastGreen, rank, reuse.tooling, reuse.countBase);
       }
       return measureWithLanding({
         home: options.landingHome ?? LANDING_HOME, commit, tree, contract,
         requested: steps, evidenceRun, lastGreen, log,
-        measure: (execute, previous) => measure(commit, execute, label, previous, rank, reuse.tooling),
+        measure: (execute, previous) => measure(commit, execute, label, previous, rank, reuse.tooling, reuse.countBase),
       });
     },
   };

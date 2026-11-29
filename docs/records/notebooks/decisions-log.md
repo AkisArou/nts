@@ -5387,3 +5387,20 @@ unknown keeps every folder. In review the coordinator added: only real
 directories of this user at exactly `bin/<64 hex>` (no link, realpath equal),
 a pre-move runner counts alive before it opens anything under the root, and
 each removal's line names its size and the facts seen at removal.
+
+## Native counts against verified's snapshot (11-29)
+For #1083, the coordinator approved per-row native instruction counts as a
+full-check core step, `native-counts`, compared with a snapshot accepted at
+`verified` rather than with a committed `results/benchmarks/counts/` record
+(the card's first shape). A committed snapshot per main revision would add a
+main commit, and a landing, just to describe the previous revision, and each
+comparison needs that exact base anyway. The snapshots live in the full
+check's own storage, one directory per accepted revision; the store keeps
+verified's and the one before it. `results/benchmarks/count-bands.json`
+stays the band owner. Conditions of the approval: one owner of the record
+and the contract in docs/workflow.md; a lost or corrupt base is measured
+again explicitly, never compared with a neighbour; `--status` names the
+accepted revision, pending rows and red rows with their band; a rise past the
+band reds the core and takes the bisect and revert route; a lost count is red
+when the row ran, held when the instrument failed; the C plus LLVM cost per
+main is measured, and LLVM's place decided from it.

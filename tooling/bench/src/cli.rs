@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 
 pub(super) const USAGE: &str = "Usage: nts-bench [--root <tree>] [--sitting <dir>] [case ...]
        nts-bench [--root <tree>] --group <name>
-       nts-bench [--root <tree>] --count [case ...]
+       nts-bench [--root <tree>] --count [--out <dir>] [--counts <file>] [case ...]
        nts-bench [--root <tree>] --render [run.json]
        nts-bench --help
 
@@ -10,7 +10,10 @@ With no case names, measures every benchmark case. Explicit case names select
 only those rows. `--group <name>` measures exactly the rows the foundation
 page naming that group declares, and combines with `--count`. --count prints
 each selected row's instruction counts per column instead of timing it: fixed
-work counted on any CPU outside 4-5, with no measurement lock. --render
+work counted on any CPU outside 4-5, with no measurement lock. With --count,
+--out builds in that directory instead of the tree's target/bench, so counts of
+different rows can run at once, and --counts writes each row's structured
+native counts there, one JSON line per row. --render
 renders a saved run without measuring workloads. --sitting writes a sealed
 review sitting and full.md to a fresh scratch directory outside the tree,
 without publishing or committing results. It combines with --group.";
@@ -29,6 +32,10 @@ pub(super) struct Arguments {
     pub(super) journal: Option<String>,
     pub(super) sitting: Option<String>,
     pub(super) group: Option<String>,
+    /// `--count` only: the build directory, instead of the tree's `target/bench`.
+    pub(super) out: Option<String>,
+    /// `--count` only: where each row's structured counts go, one JSON line a row.
+    pub(super) counts: Option<String>,
     pub(super) command: Command,
 }
 
@@ -38,44 +45,19 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
     let mut journal = None;
     let mut sitting = None;
     let mut group = None;
+    let mut out = None;
+    let mut counts = None;
     let mut command = None;
     let mut cases = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--root" => {
-                let path = args.next().filter(|next| !next.starts_with('-'));
-                let Some(path) = path else {
-                    bail!("`--root` needs a path after it");
-                };
-                if root.replace(path).is_some() {
-                    bail!("`--root` was supplied more than once");
-                }
-            }
+            "--root" => value(&mut args, "--root", "a path", &mut root)?,
             "--help" | "-h" => set_command(&mut command, Command::Help)?,
-            "--sitting" => {
-                let Some(path) = args.next().filter(|next| !next.starts_with('-')) else {
-                    bail!("`--sitting` needs a path after it");
-                };
-                if sitting.replace(path).is_some() {
-                    bail!("`--sitting` was supplied more than once");
-                }
-            }
-            "--journal" => {
-                let Some(path) = args.next().filter(|next| !next.starts_with('-')) else {
-                    bail!("`--journal` needs a path after it");
-                };
-                if journal.replace(path).is_some() {
-                    bail!("`--journal` was supplied more than once");
-                }
-            }
-            "--group" => {
-                let Some(name) = args.next().filter(|next| !next.starts_with('-')) else {
-                    bail!("`--group` needs a name after it");
-                };
-                if group.replace(name).is_some() {
-                    bail!("`--group` was supplied more than once");
-                }
-            }
+            "--sitting" => value(&mut args, "--sitting", "a path", &mut sitting)?,
+            "--journal" => value(&mut args, "--journal", "a path", &mut journal)?,
+            "--group" => value(&mut args, "--group", "a name", &mut group)?,
+            "--out" => value(&mut args, "--out", "a path", &mut out)?,
+            "--counts" => value(&mut args, "--counts", "a path", &mut counts)?,
             "--render" => {
                 let path = args.peek().is_some_and(|next| !next.starts_with('-'));
                 let path = path.then(|| args.next().expect("peeked render path"));
@@ -99,6 +81,9 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
     if matches!(command, Some(Command::Count(_))) && journal.is_some() {
         bail!("`--count` records no run to journal");
     }
+    if (out.is_some() || counts.is_some()) && !matches!(command, Some(Command::Count(_))) {
+        bail!("`--out` and `--counts` belong to --count");
+    }
     if sitting.is_some() && (command.is_some() || journal.is_some()) {
         bail!(
             "`--sitting` combines only with measurement; not --count, --render, --help or --journal"
@@ -109,11 +94,29 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Arguments>
         journal,
         sitting,
         group,
+        out,
+        counts,
         command: match command {
             Some(Command::Count(_)) => Command::Count(cases),
             command => command.unwrap_or(Command::Measure(cases)),
         },
     })
+}
+
+/// An option's one value, which must follow it and be given once.
+fn value(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    what: &str,
+    slot: &mut Option<String>,
+) -> Result<()> {
+    let Some(given) = args.next().filter(|next| !next.starts_with('-')) else {
+        bail!("`{flag}` needs {what} after it");
+    };
+    if slot.replace(given).is_some() {
+        bail!("`{flag}` was supplied more than once");
+    }
+    Ok(())
 }
 
 fn set_command(selected: &mut Option<Command>, command: Command) -> Result<()> {
@@ -239,5 +242,24 @@ mod tests {
         assert!(parse(argv(&["--count", "--journal", "run.log"])).is_err());
         assert!(parse(argv(&["--count", "--count"])).is_err());
         assert!(parse(argv(&["--count", "--render"])).is_err());
+    }
+
+    #[test]
+    fn a_count_alone_takes_its_own_build_directory_and_counts_file() {
+        let args = parse(argv(&[
+            "--count", "--out", "/o", "--counts", "/c.jsonl", "fib",
+        ]))
+        .expect("valid count arguments");
+        assert_eq!(args.out.as_deref(), Some("/o"));
+        assert_eq!(args.counts.as_deref(), Some("/c.jsonl"));
+        assert_eq!(args.command, Command::Count(vec!["fib".into()]));
+        for case in [
+            &["--out", "/o", "fib"][..],
+            &["--counts", "/c", "--render"],
+            &["--count", "--out"],
+            &["--count", "--counts", "a", "--counts", "b"],
+        ] {
+            assert!(parse(argv(case)).is_err(), "{case:?}");
+        }
     }
 }
