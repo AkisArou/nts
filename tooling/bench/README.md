@@ -390,14 +390,15 @@ rejects altered summaries, signatures or populations before publishing.
 
 # Native link plans
 
-The native adapter relinks matched native counted-driver inputs into seeded
-function orders. It supports Linux x86-64 ELF native C and LLVM outputs. It
-relinks immutable object inputs with lld's `--symbol-ordering-file`. It does
-not change optimization flags, recompile with different optimization options,
-or pick a winning seed. When shipping uses a different linker, compare the
-unshuffled lld reference's hot instructions and resolved constants/switch
-targets against the shipping binary before measuring. Retain that comparison
-with the experiment; matching output alone does not prove matching code.
+`layouts-link.ts` relinks matched native counted-driver inputs into seeded
+function orders for `layouts-interval-run.ts`. It supports Linux x86-64 ELF
+native C and LLVM outputs. It relinks immutable object inputs with lld's
+`--symbol-ordering-file`. It does not change optimization flags, recompile
+with different optimization options, or pick a winning seed. When shipping
+uses a different linker, compare the unshuffled lld reference's hot
+instructions and resolved constants/switch targets against the shipping binary
+before measuring. Retain that comparison with the experiment; matching output
+alone does not prove matching code.
 
 ## Input
 
@@ -431,7 +432,7 @@ native counted driver (`benchmarks/common/main.cpp`), with the same opaque seed,
 checksum and hot call count. Backends of one case must use identical work.
 Keep compiler pins, original compile/link argv, driver, objects and emitted
 sources with the experiment. The mode accepts extra provenance fields in its
-input and preserves the whole input in `experiment.json`.
+input and preserves the whole input in the build directory's `plan.json`.
 
 Run builds in a named bounded user scope, with swap disabled, core dumps
 disabled, nice 19, and orchestration pinned off CPUs 4–5, as required by

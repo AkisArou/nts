@@ -353,8 +353,8 @@ function act(kind: string, id: string, args: string[], object: GObject | null, w
 
 /**
  * The id of the UI's first object, which Workbench previews: the first
- * `<object` line of the compiled UI, where new-port.sh names one Blueprint
- * leaves unnamed.
+ * `<object` line of the compiled UI. Every port's non-template UI names that
+ * object; an unnamed one yields the empty id, which previews nothing.
  */
 function rootId(path: string): string {
   const stream = g_data_input_stream_new(g_file_new_for_path(path).read(null));
