@@ -2160,8 +2160,8 @@ function recordTimes() {
 }
 
 // **One gate per tree.** Steps write fixed paths under the tree's `target/`
-// (`gate-profile`, `node`, `memory`, `sweep-jvm`, `suite-report.txt`, the
-// interop outputs), so two runs in one tree overwrite each other's evidence --
+// (`gate-profile`, `node`, `memory`, `sweep-jvm`, the interop outputs), so
+// two runs in one tree overwrite each other's evidence --
 // `addons` rebuilding `target/node/*.node` under another run's `divergence`.
 // The lock names the run holding it; a lock whose process is gone is stale and
 // taken over.

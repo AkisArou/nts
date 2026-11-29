@@ -304,9 +304,9 @@ fn reserved_note(cpu: u32, when: &str) -> String {
 /// pinned for the measurement, and the only reason a publish lands in the
 /// pinned tree is that whoever ran it also built it there.
 ///
-/// `nts-suite` has the same shape and it is not hypothetical there -- a gate
-/// step run from a sealed tree edited the live checkout's outcome table, and
-/// three sessions spent an exchange working out whose change it was.
+/// `nts-suite` does not share it: a gate step run from a sealed tree once edited
+/// the live checkout's outcome table that way, so `nts-suite` takes `--root`
+/// and `--report` and has no destination of its own.
 ///
 /// Kept as the default rather than replaced, because building where you measure
 /// is the right discipline and this makes it explicit rather than accidental.
