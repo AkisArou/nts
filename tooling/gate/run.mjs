@@ -2326,9 +2326,12 @@ if (stopping) {
   done();
 } else {
   // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
-  const tracked = spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  // A tree that is no checkout of its own tracks nothing; a checkout that cannot
+  // list its files fails the audit.
+  const tracked = existsSync(join(ROOT, ".git"))
+    ? spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }) : null;
   treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
-    tracked: tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
+    tracked: tracked === null ? new Set() : tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
       : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
   treeAudit.begin();
   schedule();
