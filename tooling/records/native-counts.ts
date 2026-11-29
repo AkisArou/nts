@@ -109,7 +109,7 @@ export interface CountComparison {
   gone: CountLine[]; unmeasured: CountLine[];
   /** A move past the band its own repeat did not reproduce: the base row stays, and the row is named. */
   unsteady: CountLine[];
-  /** Red: a row unsteady on UNSTEADY_LIMIT consecutive accepted revisions, which the gate cannot stay blind on. */
+  /** Red: a row unsteady on UNSTEADY_LIMIT consecutive accepted revisions, which the gate cannot stay blind on, unless it is declared with its issue. */
   stuck: CountLine[];
   /** Each unsteady row's consecutive accepted revisions unsteady, this one included: the snapshot carries it on. */
   streaks: Record<string, number>;
@@ -117,6 +117,9 @@ export interface CountComparison {
   /** The snapshot this comparison accepts at the measured revision, when nothing is red or held. */
   snapshot: CountSnapshot;
 }
+
+/** A row declared unsteady: its count is known not to be a function of the binary alone, until its open issue is fixed. */
+export interface KnownUnsteady { issue: number; why: string }
 
 /** The consecutive accepted revisions a row may be unsteady on before it is red (#1083's approval). */
 export const UNSTEADY_LIMIT = 3;
@@ -147,12 +150,20 @@ export function movedRows({ base, identities, observations, band }: {
  * A moved row with no repeat holds. `streaks` are the base's own (its
  * accepting run's): a row unsteady on UNSTEADY_LIMIT consecutive accepted
  * revisions, this one included, is red by name.
+ *
+ * An agreeing repeat proves nothing of a row already shown to take more than
+ * one value: both counts can land in the same mode that is not the base's.
+ * So a moved row is unsteady again, never a decided rise or drop, while the
+ * base's history shows it unsteady (its streak is above zero), and always
+ * when `known` declares it (KNOWN_UNSTEADY, each with its open issue). A
+ * declared row is named in every run with its issue and is never red by
+ * streak: the issue already says the gate is blind to it until fixed.
  */
-export function compareCounts({ backend, base, revision, identities, observations, repeats = new Map(), streaks = {}, band }: {
+export function compareCounts({ backend, base, revision, identities, observations, repeats = new Map(), streaks = {}, known = new Map(), band }: {
   backend: CountBackend; base: CountSnapshot | null; revision: string;
   identities: ReadonlyMap<string, { source: string; driver: string }>;
   observations: ReadonlyMap<string, CountObservation>; repeats?: ReadonlyMap<string, CountObservation>;
-  streaks?: Readonly<Record<string, number>>; band: number;
+  streaks?: Readonly<Record<string, number>>; known?: ReadonlyMap<string, KnownUnsteady>; band: number;
 }): CountComparison {
   hex(revision, 40, "the measured revision");
   assert.ok(Number.isSafeInteger(band) && band >= 0, `native counts: band ${band} is not a whole number of basis points`);
@@ -183,11 +194,15 @@ export function compareCounts({ backend, base, revision, identities, observation
           result.held.push({ path, text: `${text}; its repeat ${again ? `failed: ${again.kind === "launch" ? "a launch row" : again.reason}` : "was not taken"}` });
           continue;
         }
-        const spread = changeBasisPoints(observed, again);
-        if (spread.exceeds(band) !== 0) {
-          const streak = (streaks[path] ?? 0) + 1, line = `${text}, but its repeat counted ${perOp(again)} per op (${spread.shown >= 0 ? "+" : ""}${spread.shown} bp from the first); the base row stays; unsteady for ${streak} accepted revision(s) running`;
+        const spread = changeBasisPoints(observed, again), declared = known.get(path), shown = streaks[path] ?? 0;
+        const disagrees = spread.exceeds(band) !== 0;
+        if (disagrees || declared || shown > 0) {
+          const streak = shown + 1;
+          const why = disagrees ? `but its repeat counted ${perOp(again)} per op (${spread.shown >= 0 ? "+" : ""}${spread.shown} bp from the first)`
+            : `and its repeat agrees (${perOp(again)} per op), but ${declared ? `the row is known unsteady (#${declared.issue}: ${declared.why})` : `the row was unsteady on the base's last ${shown} accepted revision(s)`}, so an agreeing pair proves nothing`;
+          const line = `${text}, ${why}; the base row stays; unsteady for ${streak} accepted revision(s) running`;
           result.streaks[path] = streak;
-          if (streak >= UNSTEADY_LIMIT) result.stuck.push({ path, text: `unsteady for ${streak} mains: ${line}` });
+          if (streak >= UNSTEADY_LIMIT && !declared) result.stuck.push({ path, text: `unsteady for ${streak} mains: ${line}` });
           else result.unsteady.push({ path, text: line });
           result.snapshot.rows.push({ path, value: before });
           continue;

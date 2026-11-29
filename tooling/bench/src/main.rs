@@ -4006,10 +4006,6 @@ mod tests {
         Ok(())
     }
 
-    /// A refused row emits nothing of ours past the C program that shows the
-    /// refusal: no f64 or LLVM file is written, a stale one is removed, and
-    /// the refusal note still names the entry. The control differs only in
-    /// the entry being lowerable, and writes both.
     /// The count driver's exit decides whose failure a column's is: its
     /// instrument status (count-driver.ts `COUNT_INSTRUMENT_EXIT`) is the
     /// instrument's, which the full check holds; any other failure is the
@@ -4055,6 +4051,10 @@ mod tests {
         Ok(())
     }
 
+    /// A refused row emits nothing of ours past the C program that shows the
+    /// refusal: no f64 or LLVM file is written, a stale one is removed, and
+    /// the refusal note still names the entry. The control differs only in
+    /// the entry being lowerable, and writes both.
     #[test]
     fn a_refused_row_writes_no_f64_or_llvm_program_and_keeps_its_note() -> anyhow::Result<()> {
         let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))

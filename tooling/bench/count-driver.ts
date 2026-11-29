@@ -2,7 +2,7 @@
 // subtraction consults elapsed time: raw brackets remain beside the net count.
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
-import {closeSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:fs';
+import {closeSync,existsSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {durableRecord} from '../gate/durable-record.ts';
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
@@ -36,11 +36,30 @@ export class CountFailure extends Error{}
 function positive(value:number,what:string):number{
   assert.ok(Number.isSafeInteger(value)&&value>0,'count driver: invalid '+what);return value;
 }
+const COUNTER_EVENT=/^(?:cpu_(?:core|atom)\/instructions\/u|instructions:u)$/;
 export function instructionCount(csv:string):number{
   const counters=csv.split('\n').map(line=>line.split(',').map(field=>field.trim()))
-    .filter(fields=>/^(?:cpu_(?:core|atom)\/instructions\/u|instructions:u)$/.test(fields[2]??'')&&fields[0]!=='<not counted>');
+    .filter(fields=>COUNTER_EVENT.test(fields[2]??'')&&fields[0]!=='<not counted>');
   assert.ok(counters.length===1&&/^\d+$/.test(counters[0]![0]!)&&Number(counters[0]![4])>=99,'count driver: instructions must run on one pinned PMU');
   return positive(Number(counters[0]![0]),'raw instructions');
+}
+/**
+ * Whose failure a counted run's nonzero status is. The run is
+ * `timeout ... perf stat ... -- taskset -c N program`, and only a status perf
+ * passed through from a program it counted is the program's own outcome.
+ * Every other one is the instrument's or the host's, and holds: timeout's
+ * expiry (124) or its failure to run a command (125-127); a wrapper ended by
+ * a signal; a SIGKILL (137), which a program never sends itself, so the
+ * kernel's OOM killer or timeout's -k sent it; and a perf that wrote no
+ * counter line, which never ran the program to its end (an event it could
+ * not open, a busy counter, a usage error). perf writes its counter line,
+ * `<not counted>` included, whenever the program it ran has ended.
+ */
+export function countedRunFailure(receipt:{status:number|null;signal:NodeJS.Signals|null},csv:string|null):'program'|'instrument'{
+  if(receipt.signal!==null||receipt.status===null)return 'instrument';
+  if(receipt.status>=124&&receipt.status<=127||receipt.status===128+9)return 'instrument';
+  const ran=csv?.split('\n').some(line=>COUNTER_EVENT.test(line.split(',')[2]?.trim()??''))??false;
+  return ran?'program':'instrument';
 }
 export async function netCount(sample:Sample){
   const brackets:Record<string,Bracket>={};
@@ -94,7 +113,7 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
   const result=await netCount(async(n,warmup,arm)=>{
     const directory=join(folder,arm);mkdirSync(directory,{recursive:true});
     const control=join(directory,'control'),ack=join(directory,'ack'),csv=join(directory,'perf.csv');
-    for(const path of [control,ack])rmSync(path,{force:true});
+    for(const path of [control,ack,csv])rmSync(path,{force:true});
     const made=spawnSync('mkfifo',[control,ack],{env:environment,encoding:'utf8',timeout:120_000});
     assert.equal(made.status,0,'count driver: mkfifo failed: '+(made.error?.message??made.stderr));
     const held=[openSync(control,'r+'),openSync(ack,'r+')];
@@ -104,7 +123,10 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
       const event=cpu<16?'cpu_core/instructions/u':'instructions:u';
       const receipt=await capture(['timeout','-k','5','120','perf','stat','-D','-1','--control',`fifo:${control},${ack}`,'-x,','-o',csv,
         '-e',event,'--','taskset','-c',String(cpu),program,...args],cwd,env);
-      if(receipt.status!==0)throw new CountedProgramFailed('count driver: counted run failed: '+(receipt.stderr||receipt.signal));
+      if(receipt.status!==0){
+        const why=`count driver: counted run failed (status ${receipt.status}${receipt.signal?`, signal ${receipt.signal}`:''}): ${receipt.stderr||receipt.signal}`;
+        throw countedRunFailure(receipt,existsSync(csv)?readFileSync(csv,'utf8'):null)==='program'?new CountedProgramFailed(why):new CountFailure(why);
+      }
       const line=receipt.stdout.trim().split('\n').at(-1);assert.ok(line,'count driver: driver printed nothing');
       const value=JSON.parse(line) as Value;
       return {instructions:instructionCount(readFileSync(csv,'utf8')),value,receipt};

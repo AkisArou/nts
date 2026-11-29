@@ -740,12 +740,22 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   named with both counts and the band, and keeps its base row, and one whose
   repeat fails holds. Every run says how many rows were unsteady, zero
   included, and a row unsteady on three consecutive accepted revisions is
-  red by name ("unsteady for 3 mains"). The known unsteady row is
+  red by name ("unsteady for 3 mains"). An agreeing repeat proves nothing
+  of a row already shown to take more than one value, since both counts can
+  land in one mode that is not the base's. So a moved row is unsteady again
+  while the base's history shows it unsteady, and always when
+  `tooling/bench/known-unsteady.ts` declares it with its open issue. A
+  declared row is named with that issue in every run and is never red by
+  streak; the issue's fix removes the entry. The declared row is
   symbol-keyed-map, whose symbol keys hash by address (#1178). A reproduced
   rise past the band is red, and the bisect and revert route applies to it. A comparable
   count that disappears is red when the row ran and produced none (refused,
   failed to build, aborted, disagreed), and holds when the count instrument
-  failed or the row named no result. A drop past the band, a new row and a
+  failed or the row named no result. A counted run's failure is the
+  program's only when perf ran it to its end and passed its status through
+  (`count-driver.ts`'s `countedRunFailure`). timeout's bound, a wrapper
+  that could not run, perf writing no counter line, and a SIGKILL (the OOM
+  killer's) are the instrument's. A drop past the band, a new row and a
   row whose source or driver identity changed are written at acceptance; a
   row inside its band keeps the base's row and its measured commit, so rises
   inside the band never accumulate. A case that is gone leaves the snapshot.

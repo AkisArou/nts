@@ -176,3 +176,36 @@ test("a row unsteady on three consecutive accepted revisions is red by name", ()
   const steady = compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib), observations: new Map([[fib, counted(10_000_000)]]), streaks, band: 1 });
   assert.deepEqual(steady.streaks, {});
 });
+
+test("an agreeing repeat decides nothing for a row already shown unsteady, or declared so", () => {
+  // symbol-keyed-map's own C counts (docs/records/native-counts-proof-1083.md):
+  // base at one mode, and a first count and repeat that agree at another.
+  const was = base({ [fib]: { instructions: 472069, reps: 1 }, [loop]: { instructions: 472069, reps: 1 } });
+  const observations = new Map([[fib, counted(512047, 1)], [loop, counted(512047, 1)]]);
+  const repeats = new Map([[fib, counted(512042, 1)], [loop, counted(512042, 1)]]);
+  const run = (streaks: Record<string, number>, known: ReadonlyMap<string, { issue: number; why: string }> = new Map()) =>
+    compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib, loop), observations, repeats, streaks, known, band: 1 });
+  // Control: with no history and no declaration, the agreeing pair is a rise.
+  const plain = run({});
+  assert.deepEqual(plain.rose.map(line => line.path).sort(), [fib, loop].sort());
+  // Unsteady on the base's last revision: unsteady again, and the base row stays.
+  const shown = run({ [fib]: 1 });
+  assert.deepEqual(shown.rose.map(line => line.path), [loop]);
+  assert.match(shown.unsteady[0]!.text, /its repeat agrees \(512042 per op\), but the row was unsteady on the base's last 1 accepted revision.*unsteady for 2 accepted revision/);
+  assert.equal(shown.snapshot.rows.find(row => row.path === fib)!.value.instructions, 472069);
+  assert.equal(shown.streaks[fib], 2);
+  // Its streak still reds it on the third revision running.
+  assert.equal(run({ [fib]: UNSTEADY_LIMIT - 1 }).stuck[0]?.path, fib);
+  // Declared with its issue: unsteady on every run, never red by streak, and an agreeing drop moves no base either.
+  const known = new Map([[fib, { issue: 1178, why: "address-keyed hashing" }]]);
+  const declared = run({ [fib]: UNSTEADY_LIMIT + 4 }, known);
+  assert.deepEqual([declared.rose.map(line => line.path), declared.stuck.length, declared.unsteady.map(line => line.path)], [[loop], 0, [fib]]);
+  assert.match(declared.unsteady[0]!.text, /known unsteady \(#1178: address-keyed hashing\)/);
+  const dropped = compareCounts({ backend: "c", base: base({ [fib]: { instructions: 512047, reps: 1 } }), revision: NOW, identities: identities(fib),
+    observations: new Map([[fib, counted(472069, 1)]]), repeats: new Map([[fib, counted(472066, 1)]]), known, band: 1 });
+  assert.deepEqual([dropped.dropped.length, dropped.unsteady.length, dropped.snapshot.rows[0]!.value.instructions], [0, 1, 512047]);
+  // Inside its band, a declared row is kept like any other, and its streak ends.
+  const steady = compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib), observations: new Map([[fib, counted(472069, 1)]]),
+    streaks: { [fib]: 2 }, known, band: 1 });
+  assert.deepEqual([steady.kept, steady.streaks], [1, {}]);
+});

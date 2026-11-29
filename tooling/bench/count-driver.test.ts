@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,instructionCount,netCount} from './count-driver.ts';
+import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedRunFailure,instructionCount,netCount} from './count-driver.ts';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
@@ -67,4 +67,26 @@ test('the driver exits with its own status when its instrument fails, so the row
   const ran=spawnSync(process.execPath,[fileURLToPath(new URL('./count-driver.ts',import.meta.url)),'4',folder,'--','true'],{encoding:'utf8',env:testEnvironment()});
   assert.equal(ran.status,COUNT_INSTRUMENT_EXIT,ran.stderr);
   assert.match(ran.stderr,/count instrument failed: .*CPU must be outside 4-5/);
+});
+
+test('a counted run that fails is the program\'s only when perf ran it to its end and passed its status through',()=>{
+  // perf's own CSV after a program it ran ended, as perf 6.x writes it on a hybrid CPU.
+  const ran='\n<not counted>,,cpu_atom/instructions/u,0,0.00,,\n2293106,,cpu_core/instructions/u,1293660,100.00,,\n';
+  const header='# started on Sun Nov 29 15:00:00 2026\n\n';
+  const status=(code:number|null,signal:NodeJS.Signals|null=null)=>({status:code,signal});
+  // Controls: the program's own exit and its own crash are its outcome.
+  assert.equal(countedRunFailure(status(3),ran),'program');
+  assert.equal(countedRunFailure(status(128+11),ran),'program');
+  assert.equal(countedRunFailure(status(128+6),ran),'program');
+  // perf failed its own setup (an event it could not open, a busy counter) and never ran the program.
+  assert.equal(countedRunFailure(status(255),null),'instrument');
+  assert.equal(countedRunFailure(status(255),header),'instrument');
+  assert.equal(countedRunFailure(status(129),''),'instrument');
+  // timeout's bound on a loaded machine, or its failure to run perf.
+  assert.equal(countedRunFailure(status(124),ran),'instrument');
+  assert.equal(countedRunFailure(status(127),null),'instrument');
+  // The OOM killer's SIGKILL of the counted program, which perf reports as 137 with its counter line.
+  assert.equal(countedRunFailure(status(128+9),ran),'instrument');
+  // A wrapper ended by a signal says nothing of the program.
+  assert.equal(countedRunFailure(status(null,'SIGKILL'),ran),'instrument');
 });

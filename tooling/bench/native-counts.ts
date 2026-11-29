@@ -34,6 +34,7 @@ import { durableRecord } from "../gate/durable-record.ts";
 import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readSnapshots, verdictOf, writeSnapshots,
   type CountBackend, type CountComparison, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { benchmarkCases, benchmarkIdentities, runCells } from "./build-records.ts";
+import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
 import { sourceDigest } from "./source-identity.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -194,6 +195,9 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
   try {
     const all = benchmarkCases(ROOT);
     for (const path of selected) assert.ok(all.includes(path), `unknown benchmark case: ${path}`);
+    // A declaration for a case that no longer exists would hide nothing and
+    // mean nothing: it goes with its case (known-unsteady.ts).
+    for (const [path, { issue }] of KNOWN_UNSTEADY) assert.ok(all.includes(path), `known-unsteady.ts declares ${path} (#${issue}), which is not a benchmark case`);
     const paths = selected.length ? all.filter(path => selected.includes(path)) : all;
     const sources = await benchmarkIdentities(ROOT, paths, scratch);
     const identities = new Map(paths.map(path => [path, { source: sources.get(path)!, driver }]));
@@ -223,7 +227,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const repeated = new Map((await runCells(moved.map(path => ({ path, backend: "native-counts" })), Math.max(1, Math.min(lanes, moved.length)),
       cell => countRow(bench!, cell.path, output!, digest, env, ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
-      observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, band: bands[backend] }));
+      observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend] }));
     const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),
       backends: comparisons.map(({ snapshot: _, ...rest }) => rest), walls: Object.fromEntries(measured.map(row => [row.path, Math.round(row.wall_s)])) };
     for (const one of comparisons) for (const line of comparisonLines(one)) console.log(line);
