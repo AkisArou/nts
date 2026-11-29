@@ -1,6 +1,9 @@
 // The stable landing sample has zero compiler and output failures.
 // The full upstream selection remains a separate survey until its own ratchet.
-// An explicit root gives tests and independent runs private worker/report paths.
+// The tree is only read. Every file this step writes goes into the `--out`
+// directory its caller names (the gate's run directory): the suite's console
+// report, its rows and its page, `corpus.md`. The tracked results/suite/ of the
+// tree under check is never a destination (#1182).
 import { spawnSync } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,17 +35,18 @@ export function verificationStops(rows: string) {
 }
 
 export function main(args: readonly string[]): number {
-  const [root, mode] = args;
-  if (!root || mode !== "core") {
-    console.error("usage: corpus.ts root core");
+  const [root, mode, flag, out] = args;
+  if (!root || mode !== "core" || flag !== "--out" || !out || args.length !== 4) {
+    console.error("usage: corpus.ts root core --out dir");
     return 2;
   }
-  const report = join(root, "target", "suite-report.txt");
-  mkdirSync(join(root, "target"), { recursive: true });
-  const rows=join(root,'target','suite-rows.jsonl');writeFileSync(rows,'');
+  mkdirSync(out, { recursive: true });
+  const report = join(out, "suite-report.txt");
+  const rows=join(out,'rows.jsonl');writeFileSync(rows,'');
+  const page = join(out, "corpus.md");
   const fd = openSync(report, "w");
   const result = spawnSync(process.env.NTS_SUITE_BIN ?? join(root, "target/release/nts-suite"),
-    ["--root", root, "--rows", rows],
+    ["--root", root, "--rows", rows, "--report", page],
     { stdio: ["ignore", fd, fd], env: process.env });
   closeSync(fd);
   const text = readFileSync(report, "utf8");
@@ -87,6 +91,7 @@ export function main(args: readonly string[]): number {
       return 1;
     }
   }
+  console.log(`  page: ${page}`);
   return 0;
 }
 

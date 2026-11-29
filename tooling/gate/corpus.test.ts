@@ -1,7 +1,7 @@
 import {testEnvironment} from "./test-environment.ts";
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFileSync,readFileSync,rmSync,chmodSync} from 'node:fs';
+import {writeFileSync,readFileSync,rmSync,chmodSync,mkdirSync,existsSync,readdirSync,statSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
@@ -17,6 +17,7 @@ function fixture(body:(root:string,suite:string)=>void){
     "fs.writeFileSync(process.env.MOCK_TRACE,JSON.stringify(process.argv.slice(2)));",
     "if(process.env.MOCK_STOP)fs.writeFileSync(process.argv[process.argv.indexOf('--rows')+1],JSON.stringify({examined:{outcome:process.env.MOCK_WRONG?{Failed:'known failure'}:'Lowered',uncompilable:false,unverifiable:false,incomplete:[{kind:process.env.MOCK_STOP,reason:'verifier incomplete',case_index:null}]}})+'\\n');",
     "if(process.env.MOCK_EXIT==='1'){console.log('suite failed deliberately');process.exit(1)}",
+    "fs.writeFileSync(process.argv[process.argv.indexOf('--report')+1],'# mock page\\n');",
     "console.log((process.env.MOCK_CASES??'1')+' single-file cases');",
     "console.log('  frontend failed '+(process.env.MOCK_FRONTEND_FAILURES??'0'));",
     "console.log('  invalid HIR 0');",
@@ -26,16 +27,38 @@ function fixture(body:(root:string,suite:string)=>void){
   ].join(String.fromCharCode(10)));chmodSync(suite,0o755);
   try{body(root,suite)}finally{rmSync(root,{recursive:true,force:true})}
 }
-function run(root:string,suite:string,mode:string,extra:Record<string,string>={}){
-  return spawnSync(process.execPath,[helper,root,mode],{encoding:'utf8',env:{...testEnvironment(),NTS_SUITE_BIN:suite,MOCK_TRACE:join(root,'trace'),...extra}});
+const outOf=(root:string)=>join(root,'run','corpus');
+function run(root:string,suite:string,mode:string,extra:Record<string,string>={},out:readonly string[]=['--out',outOf(root)]){
+  return spawnSync(process.execPath,[helper,root,mode,...out],{encoding:'utf8',env:{...testEnvironment(),NTS_SUITE_BIN:suite,MOCK_TRACE:join(root,'trace'),...extra}});
 }
 
-test('the gate selects the stable population and a private report',()=>fixture((root,suite)=>{
-  for(const mode of ['core']){
-    const result=run(root,suite,mode);assert.equal(result.status,0,result.stderr+result.stdout);
-    const args=JSON.parse(readFileSync(join(root,'trace'),'utf8'));
-    assert.deepEqual(args,['--root',root,'--rows',join(root,'target','suite-rows.jsonl')]);
-    assert.match(readFileSync(join(root,'target','suite-report.txt'),'utf8'),/invalid HIR 0/);
+test('the gate selects the stable population and writes only into its named directory',()=>fixture((root,suite)=>{
+  const out=outOf(root);
+  const result=run(root,suite,'core');assert.equal(result.status,0,result.stderr+result.stdout);
+  const args=JSON.parse(readFileSync(join(root,'trace'),'utf8'));
+  assert.deepEqual(args,['--root',root,'--rows',join(out,'rows.jsonl'),'--report',join(out,'corpus.md')]);
+  assert.match(readFileSync(join(out,'suite-report.txt'),'utf8'),/invalid HIR 0/);
+  assert.equal(readFileSync(join(out,'corpus.md'),'utf8'),'# mock page\n');
+  assert.match(result.stdout,new RegExp(`page: ${join(out,'corpus.md')}`));
+  // Nothing beside the suite's own trace and the named directory: no target/, no results/.
+  assert.deepEqual(readdirSync(root).sort(),['run','suite.cjs','trace']);
+}));
+test('the tracked page of the tree under check is left byte for byte as it was',()=>fixture((root,suite)=>{
+  const tracked=join(root,'results','suite','corpus.md');
+  mkdirSync(join(root,'results','suite'),{recursive:true});writeFileSync(tracked,'# committed page\n');
+  const before=statSync(tracked,{bigint:true});
+  const result=run(root,suite,'core');assert.equal(result.status,0,result.stderr+result.stdout);
+  const after=statSync(tracked,{bigint:true});
+  assert.equal(readFileSync(tracked,'utf8'),'# committed page\n');
+  assert.equal(after.mtimeNs,before.mtimeNs);assert.equal(after.ino,before.ino);
+  assert.deepEqual(readdirSync(join(root,'results','suite')),['corpus.md']);
+  assert.ok(existsSync(join(outOf(root),'corpus.md')));
+}));
+test('a run without a named output directory refuses before the suite starts',()=>fixture((root,suite)=>{
+  for(const out of [[],['--out'],['--report',join(root,'x')],['--out',outOf(root),'extra']]){
+    const result=run(root,suite,'core',{},out);assert.equal(result.status,2,JSON.stringify(out));
+    assert.match(result.stderr,/usage: corpus\.ts root core --out dir/);
+    assert.ok(!existsSync(join(root,'trace')),'the suite never ran');
   }
 }));
 test('frontend failures cannot pass because HIR remains zero',()=>fixture((root,suite)=>{

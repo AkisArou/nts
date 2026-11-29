@@ -112,45 +112,50 @@ struct Totals {
     blocked: Vec<(String, Vec<String>)>,
 }
 
-/// The tree this run reads its corpus from and writes its tables into.
+/// Where a run reads and where it writes, both named by its caller.
 ///
-/// `--root` when given, and otherwise the tree this binary was *compiled* in.
-///
-/// The default is baked in by `env!("CARGO_MANIFEST_DIR")`, so a binary built
-/// in the main checkout writes the main checkout's `results/suite/` however it
-/// is invoked -- from a pinned worktree included. `tooling/gate/pinned.sh` seals
-/// the sources a gate reads and cannot seal this, because the destination was
-/// decided when the binary was compiled rather than when it ran. `all.sh`
-/// compounds it by invoking `./target/release/nts-suite` relatively, so *which
-/// binary answers* depends on the working directory while *which tables it
-/// writes* does not, and the two can disagree without saying so.
-///
-/// Not hypothetical. A `corpus` step run from a tree its operator believed was
-/// sealed moved `lowered completely` from 52 to 53 in the live checkout, and
-/// three sessions spent an exchange establishing whose uncommitted edit it was
-/// before anyone asked whether a *program* had written it. Nobody had touched
-/// the file by hand.
-///
-/// The instrument was made worktree-proof in the dimension someone thought
-/// about, and the write went out through the one nobody did.
-fn repository_root() -> Result<Utf8PathBuf> {
-    let mut args = std::env::args();
-    while let Some(arg) = args.next() {
-        if arg == "--root" {
-            let given = args.next().context("`--root` needs a path after it")?;
-            return Utf8PathBuf::from(given)
-                .canonicalize_utf8()
-                .context("locating the repository root named by `--root`");
+/// `--root` is the tree the run *reads*: its vendored corpus and the scratch
+/// under its `target/`. `--report` is the one file it *writes* outside that
+/// scratch. Neither has a default. The destination used to be baked in by
+/// `env!("CARGO_MANIFEST_DIR")`, so a binary rewrote the tracked
+/// `results/suite/corpus.md` of the tree it was built in, or the tree the gate
+/// checked, on every run: a write into the change under test that concurrent
+/// steps read (#1182). A worker writes no report and needs only `--root`.
+#[derive(Debug, PartialEq, Eq)]
+struct Paths {
+    root: Utf8PathBuf,
+    report: Option<Utf8PathBuf>,
+}
+
+impl Paths {
+    fn from_args(args: &[String]) -> Result<Self> {
+        let named = |flag: &str| -> Result<Option<Utf8PathBuf>> {
+            match args.iter().position(|arg| arg == flag) {
+                None => Ok(None),
+                Some(at) => args
+                    .get(at + 1)
+                    .map(|value| Some(Utf8PathBuf::from(value)))
+                    .with_context(|| format!("`{flag}` needs a path after it")),
+            }
+        };
+        let root = named("--root")?
+            .context("`--root <tree>` is required: the tree whose corpus this run reads")?;
+        let report = named("--report")?;
+        let worker = args.iter().any(|arg| arg == "--corpus-worker");
+        if report.is_none() && !worker {
+            bail!("`--report <file>` is required: the one file this run writes its table to");
         }
+        Ok(Self { root, report })
     }
-    Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize_utf8()
-        .context("locating the repository root")
 }
 
 fn main() -> Result<()> {
-    let root = repository_root()?;
+    let args: Vec<String> = std::env::args().collect();
+    let paths = Paths::from_args(&args)?;
+    let root = paths
+        .root
+        .canonicalize_utf8()
+        .with_context(|| format!("locating the tree named by `--root` ({})", paths.root))?;
     if let Some(worker) = std::env::args()
         .skip_while(|arg| arg != "--corpus-worker")
         .nth(1)
@@ -165,8 +170,11 @@ fn main() -> Result<()> {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
 
+    let page = paths
+        .report
+        .expect("from_args requires a report outside a worker");
     if std::env::args().any(|arg| arg == "test262") {
-        return numeric(&root);
+        return numeric(&root, &page);
     }
 
     let corpus = root.join("third_party/typescript/tsc/testdata/tests/cases");
@@ -208,7 +216,7 @@ fn main() -> Result<()> {
             totals.incomplete.len()
         );
     }
-    let written = write_corpus_result(&root, &totals)?;
+    let written = write_corpus_result(&page, &totals)?;
     println!("\nwrote {written}");
     if totals.crashed != 0 {
         bail!("{} corpus case(s) crashed", totals.crashed);
@@ -217,7 +225,7 @@ fn main() -> Result<()> {
 }
 
 /// The numeric slice of test262, compared against node.
-fn numeric(root: &Utf8Path) -> Result<()> {
+fn numeric(root: &Utf8Path, report: &Utf8Path) -> Result<()> {
     let corpus = root.join("third_party/test262/test");
     if !corpus.is_dir() {
         bail!("no test262 at {corpus}; see the clone command in .gitignore");
@@ -233,12 +241,12 @@ fn numeric(root: &Utf8Path) -> Result<()> {
         println!("    nts  {native}");
         println!("    node {engine}");
     }
-    let written = write_test262_result(root, &findings)?;
+    let written = write_test262_result(report, &findings)?;
     println!("\nwrote {written}");
     Ok(())
 }
 
-fn write_test262_result(root: &Utf8Path, findings: &test262::Findings) -> Result<Utf8PathBuf> {
+fn write_test262_result(report: &Utf8Path, findings: &test262::Findings) -> Result<Utf8PathBuf> {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -274,26 +282,20 @@ fn write_test262_result(root: &Utf8Path, findings: &test262::Findings) -> Result
          in the folder and the runtime both.\n",
     );
 
-    write_result(
-        root,
-        "test262-expressions",
-        "test262 expressions against node",
-        &out,
-    )
+    write_result(report, "test262 expressions against node", &out)
 }
 
-/// One of this tool's tables, written whole as `results/suite/<name>.md`.
+/// One of this tool's tables, written whole to the file its caller named.
 ///
-/// They were sections of the README between markers until 2026-10-23, when the
-/// README became a short description of the project and every number a tool
-/// measures moved under `results/` (`results/README.md` lists who writes what).
-fn write_result(root: &Utf8Path, name: &str, title: &str, body: &str) -> Result<Utf8PathBuf> {
-    let dir = root.join("results/suite");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {dir}"))?;
-    let path = dir.join(format!("{name}.md"));
-    std::fs::write(&path, format!("# {title}\n\n{body}"))
+/// The gate names a file in its run directory; the committed
+/// `results/suite/test262-expressions.md` is written by naming it by hand.
+fn write_result(path: &Utf8Path, title: &str, body: &str) -> Result<Utf8PathBuf> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+    }
+    std::fs::write(path, format!("# {title}\n\n{body}"))
         .with_context(|| format!("writing {path}"))?;
-    Ok(path)
+    Ok(path.to_owned())
 }
 
 /// Every `.ts` and `.tsx` beneath a directory.
@@ -747,7 +749,7 @@ fn report(totals: &Totals) {
     }
 }
 
-fn write_corpus_result(root: &Utf8Path, totals: &Totals) -> Result<Utf8PathBuf> {
+fn write_corpus_result(report: &Utf8Path, totals: &Totals) -> Result<Utf8PathBuf> {
     let attempted = totals.lowered
         + totals.refused
         + totals.rejected
@@ -760,23 +762,10 @@ fn write_corpus_result(root: &Utf8Path, totals: &Totals) -> Result<Utf8PathBuf> 
     let share = (totals.lowered * 100).checked_div(considered).unwrap_or(0);
 
     let mut out = String::new();
-    // **Who wrote this, and from where.** Nothing else in the repository
-    // answers that, and the question is asked by the *reader* of a surprising
-    // diff rather than by whoever ran the tool -- so a comment beside the
-    // writer cannot reach them. Two sessions have now spent an exchange
-    // establishing whose uncommitted edit this block was, the second one after
-    // a session had read the warning above the same afternoon, for a different
-    // question. The recognisable moment is "a file changed and I do not know
-    // who changed it", and this is the first line such a reader sees.
     let _ = writeln!(
         out,
-        "<sub>Written by `nts-suite`, compiled in `{}`. It writes that tree's \
-         `results/suite/corpus.md` wherever it is run from, including a sealed \
-         worktree — the destination is chosen when the binary is built, not when \
-         it runs. Regenerate with `cargo run --release -p nts-suite`.</sub>\n",
-        env!("CARGO_MANIFEST_DIR")
-            .rsplit_once("/tooling/")
-            .map_or("?", |(root, _)| root)
+        "<sub>Written by `nts-suite --root <tree> --report <file>`, which reads \
+         the tree's vendored corpus and writes only the file it is given.</sub>\n"
     );
     let _ = writeln!(
         out,
@@ -843,12 +832,89 @@ fn write_corpus_result(root: &Utf8Path, totals: &Totals) -> Result<Utf8PathBuf> 
          is most of why it exists.\n",
     );
 
-    write_result(
-        root,
-        "corpus",
-        "TypeScript's own tests, compiled as programs",
-        &out,
-    )
+    write_result(report, "TypeScript's own tests, compiled as programs", &out)
+}
+
+#[cfg(test)]
+mod paths_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("nts-suite")
+            .chain(list.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_run_without_a_named_tree_or_report_refuses_to_start() {
+        let missing = |list: &[&str]| {
+            Paths::from_args(&args(list))
+                .expect_err("no default destination")
+                .to_string()
+        };
+        assert!(missing(&[]).contains("`--root <tree>` is required"));
+        assert!(missing(&["--report", "out.md"]).contains("`--root <tree>` is required"));
+        assert!(missing(&["--root", "tree"]).contains("`--report <file>` is required"));
+        assert!(missing(&["--root", "tree", "test262"]).contains("`--report <file>` is required"));
+        assert!(missing(&["--root"]).contains("`--root` needs a path"));
+        assert!(missing(&["--root", "tree", "--report"]).contains("`--report` needs a path"));
+    }
+
+    #[test]
+    fn the_report_is_exactly_the_named_file() {
+        assert_eq!(
+            Paths::from_args(&args(&[
+                "--root",
+                "tree",
+                "--rows",
+                "r",
+                "--report",
+                "run/corpus.md"
+            ]))
+            .expect("named"),
+            Paths {
+                root: "tree".into(),
+                report: Some("run/corpus.md".into()),
+            }
+        );
+        // A worker reads the tree and reports through its parent only.
+        assert_eq!(
+            Paths::from_args(&args(&["--root", "tree", "--corpus-worker", "0"])).expect("worker"),
+            Paths {
+                root: "tree".into(),
+                report: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_table_is_written_only_where_it_is_named() {
+        let scratch = corpus_input_tests::Scratch::open();
+        let report = scratch.0.join("run/corpus.md");
+        let written = write_result(&report, "title", "body\n").expect("report");
+        assert_eq!(written, report);
+        assert_eq!(
+            std::fs::read_to_string(&report).expect("written"),
+            "# title\n\nbody\n"
+        );
+        let mut entries: Vec<String> = std::fs::read_dir(&*scratch.0)
+            .expect("scratch")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["run"],
+            "nothing besides the named file's directory"
+        );
+    }
 }
 
 #[cfg(test)]

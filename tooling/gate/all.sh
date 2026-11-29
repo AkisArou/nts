@@ -1723,8 +1723,10 @@ jvm() { ( NTS_BACKEND=jvm; export NTS_BACKEND
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/jvm.log.
   backend_examples 676 "through the JVM backend" exact 23 ); }
+# Everything it writes goes into the run's folder, or the tree's own target/
+# for a run by hand: the tree under check is only read (#1182).
 corpus() {
-  node tooling/gate/corpus.ts "$root" core
+  node tooling/gate/corpus.ts "$root" core --out "${NTS_GATE_RUN_DIR:-$root/target}/corpus"
 }
 
 # Nothing sits or points where the corpora used to be (`tooling/migrate/table.ts`

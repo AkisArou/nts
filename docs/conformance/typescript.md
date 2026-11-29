@@ -481,15 +481,17 @@ does not lower when one of them is fixed.
 
 ### The report and the gate
 
-`nts-suite` writes its report, with the refusal table, to
-[`results/suite/corpus.md`](../../results/suite/corpus.md). The
-gate's `corpus` step, a core step, runs the landing population and fails if
+`nts-suite` reads the tree named by `--root` and writes its report, with the
+refusal table, only to the file named by `--report`; neither has a default.
+The gate's `corpus` step, a core step, writes it as `corpus/corpus.md` in its
+run directory (the tree's own `target/` for a run by hand), so a run never
+changes the tree it checks. The step runs the landing population and fails if
 the run does not finish, if any of the five rows is not zero, or if it
 measured no case.
 
 ```sh
-cargo run --release -p nts-suite              # the landing population
-cargo run --release -p nts-suite -- --full    # the full survey
+cargo run --release -p nts-suite -- --root . --report target/corpus.md            # the landing population
+cargo run --release -p nts-suite -- --root . --report target/corpus.md --full     # the full survey
 ```
 
 ## Probing one construct
