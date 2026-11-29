@@ -223,7 +223,7 @@ The whole protocol is decided, as phase 3 work ([async.md](async.md#decisions)).
 |---|---|
 | [`results/typescript/`](../../results/typescript) `<backend>/cases.tsv` | the TypeScript conformance cases (`tests/typescript/`, indexed by concept in `tests/typescript/FEATURES.md`) that ran on each backend, and what each did |
 | [`results/test262/`](../../results/test262) `<backend>/<slice>.tsv` | the test262 cases that ran on each backend ([conformance/test262.md](../conformance/test262.md)) |
-| [`results/suite/corpus.md`](../../results/suite/corpus.md) | TypeScript's own tests compiled as programs: how many lower or refuse, and the refusals that stop the most |
+| `corpus/corpus.md` in the full check's last green core run (`node tooling/full-check/service.ts --status` names it on its `core:` line) | TypeScript's own tests compiled as programs: how many lower or refuse, and the refusals that stop the most |
 | `tests/refusals/` | each refusal, with the message it must give |
 | `tests/outcomes/` | each known wrong answer or crash, until it is fixed |
 

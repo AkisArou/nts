@@ -8,7 +8,7 @@ runs, or landing a change the gate checks against one.
 | standard | what runs | how it is counted | numbers |
 |---|---|---|---|
 | [test262](test262.md), for ECMA-262 | test262 at its pin: one strict variant of each ECMA-262 file, on every backend | five outcomes per case; cases under a boundary leave the in-scope denominator; the gate re-runs the recorded cases | [`results/test262/`](../../results/test262) |
-| [TypeScript](typescript.md) | nts's TypeScript conformance suite, `tests/typescript/`, with node as its oracle, on every backend; and TypeScript's own compiler tests | the suite as test262 is, with nothing excluded; the compiler tests by whether each lowers, and by failure rows held at zero | [`results/typescript/`](../../results/typescript), [`results/suite/corpus.md`](../../results/suite/corpus.md) |
+| [TypeScript](typescript.md) | nts's TypeScript conformance suite, `tests/typescript/`, with node as its oracle, on every backend; and TypeScript's own compiler tests | the suite as test262 is, with nothing excluded; the compiler tests by whether each lowers, and by failure rows held at zero | [`results/typescript/`](../../results/typescript), and the compiler tests' page in the full check's last green core run |
 | [node](node.md), for `node:*` | node's own tests for each `runtime/node` module, run on node and against the compiled addon | per file: pass, fail, skip or not applicable; a module passes when no file fails; a compiled pass counts only if it measures the module | printed per run; each module's compiled passes in [`compiled-axis.floor`](../../tooling/conformance/compiled-axis.floor) |
 
 Scope is the same for all three: what nts declines on principle is

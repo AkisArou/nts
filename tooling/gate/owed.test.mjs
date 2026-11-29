@@ -1171,7 +1171,7 @@ test("the hand-run JVM backend instruments are placed by name, and only those tw
 
 test("tool-written result outputs owe tree checks while recorded baselines retain their readers", () => {
   const tree = new Set(["rustfmt","format","reformat","records","old-paths","primitives","config","licenses","audit","test-host","tooling-types","benchmark-identities"]);
-  for (const path of ["results/benchmarks/cells.tsv","results/typed-release/cells.tsv","results/suite/corpus.md","results/a-new-tool/measurements.json"]) {
+  for (const path of ["results/benchmarks/cells.tsv","results/typed-release/cells.tsv","results/suite/test262-expressions.md","results/a-new-tool/measurements.json"]) {
     const got=stepsFor(path);
     assert.ok(got.length>0);
     for(const step of got) assert.ok(tree.has(step), `${path}: ${got.join(" ")}`);
