@@ -25,14 +25,35 @@ fn root() -> Result<camino::Utf8PathBuf> {
 }
 
 fn count(args: &[&str]) -> Result<std::process::Output> {
+    count_lanes(None, args)
+}
+
+fn count_lanes(lanes: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
     let root = root()?;
-    std::process::Command::new(env!("CARGO_BIN_EXE_nts-bench"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nts-bench"));
+    command
         .arg("--root")
         .arg(root.as_str())
         .args(args)
         .current_dir(&root)
-        .output()
-        .context("running nts-bench --count")
+        .env_remove("NTS_BENCH_LANES");
+    if let Some(lanes) = lanes {
+        command.env("NTS_BENCH_LANES", lanes);
+    }
+    command.output().context("running nts-bench --count")
+}
+
+/// perf is the instrument; where it cannot count, there is nothing to
+/// agree about, and the compile-time gate step says so on its own.
+fn perf_counts() -> bool {
+    let probe = std::process::Command::new("perf")
+        .args(["stat", "-e", "instructions:u", "--", "true"])
+        .output();
+    let counts = probe.is_ok_and(|out| out.status.success());
+    if !counts {
+        eprintln!("perf cannot count here; counted agreement unmeasured");
+    }
+    counts
 }
 
 fn counted_row() -> Result<Row> {
@@ -120,13 +141,7 @@ fn an_unknown_group_refuses_before_setup() -> Result<()> {
 
 #[test]
 fn real_count_wiring_checks_every_column_and_only_native_repeatability() -> Result<()> {
-    // perf is the instrument; where it cannot count, there is nothing to
-    // agree about, and the compile-time gate step says so on its own.
-    let probe = std::process::Command::new("perf")
-        .args(["stat", "-e", "instructions:u", "--", "true"])
-        .output();
-    if probe.as_ref().is_err_and(|_| true) || probe.is_ok_and(|out| !out.status.success()) {
-        eprintln!("perf cannot count here; counted agreement unmeasured");
+    if !perf_counts() {
         return Ok(());
     }
     let first = counted_row()?;
@@ -178,6 +193,10 @@ fn phases_cover_the_counted_row(names: &[String], phases: &serde_json::Value) ->
         .as_array()
         .context("build stages")?;
     ensure!(
+        captures(stages) == 1,
+        "the row's program is captured once and shared by every emission: {stages:?}"
+    );
+    ensure!(
         stages.iter().any(|stage| stage["kind"] == "thread")
             && stages.iter().any(|stage| stage["kind"] == "external"),
         "the row's emission and its native builds are both recorded"
@@ -208,5 +227,100 @@ fn phases_cover_the_counted_row(names: &[String], phases: &serde_json::Value) ->
             "no counted {column} run: {counted:?}"
         );
     }
+    Ok(())
+}
+
+/// How many times a row's phase record says its program was captured.
+fn captures(stages: &[serde_json::Value]) -> usize {
+    stages
+        .iter()
+        .filter(|stage| stage["kind"] == "thread" && stage["phase"] == "capture")
+        .count()
+}
+
+/// The columns of a phase record's stages or runs, as `(kind, column, phase)`.
+fn columns(entries: &serde_json::Value) -> Result<Vec<(String, String, String)>> {
+    entries
+        .as_array()
+        .context("phase entries")?
+        .iter()
+        .map(|entry| {
+            let field = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+            Ok((field("kind"), field("column"), field("phase")))
+        })
+        .collect()
+}
+
+/// A count narrowed to the C lane does that lane's work alone: one capture,
+/// the C emission, the C build and count, and node as the checksum oracle --
+/// no f64 or LLVM emission, no C++ reference, no other engine.
+#[test]
+fn a_c_lane_count_captures_once_and_does_only_the_c_lanes_work() -> Result<()> {
+    if !perf_counts() {
+        return Ok(());
+    }
+    let output = count_lanes(Some("c"), &["--count", "fib"])?;
+    ensure!(
+        output.status.success(),
+        "NTS_BENCH_LANES=c nts-bench --count fib failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout)?;
+    ensure!(
+        text.lines().any(|line| line.starts_with("lane filter c: ")
+            && line.contains("node: checksum oracle, uncounted under a lane filter")),
+        "the header says why node's cell is empty: {text}"
+    );
+    let names: Vec<&str> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("case\t"))
+        .context("no column names")?
+        .split('\t')
+        .collect();
+    let cells: Vec<&str> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("fib\t"))
+        .context("no counted fib row")?
+        .split('\t')
+        .collect();
+    for (name, cell) in names.iter().zip(&cells) {
+        if *name == "nts C" {
+            ensure!(
+                cell.parse::<u64>().is_ok_and(|count| count > 0),
+                "nts C counted: {cell}"
+            );
+        } else {
+            ensure!(
+                *cell == "--",
+                "{name} was not asked for, yet printed {cell}"
+            );
+        }
+    }
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("phase records: "))
+        .context("no phase record location")?
+        .replace("<row>", "fib");
+    let phases: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {path}"))?)?;
+    let stages = phases["builds"]["stages"]
+        .as_array()
+        .context("build stages")?;
+    ensure!(captures(stages) == 1, "one capture: {stages:?}");
+    for (kind, column, phase) in columns(&phases["builds"]["stages"])? {
+        ensure!(
+            column == "nts C" || (column == "program" && phase == "capture"),
+            "a stage outside the C lane ran: {kind} {column}: {phase}"
+        );
+    }
+    let observed = columns(&phases["observed"])?;
+    let runs: Vec<(&str, &str)> = observed
+        .iter()
+        .map(|(_, column, phase)| (column.as_str(), phase.as_str()))
+        .collect();
+    ensure!(
+        runs == [("nts C", "count"), ("hosts", "count")],
+        "the C lane's count and the node oracle, and nothing else: {runs:?}"
+    );
     Ok(())
 }

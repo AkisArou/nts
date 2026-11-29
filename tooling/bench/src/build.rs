@@ -606,8 +606,6 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
             &case,
             &out,
             "awfy-bounce",
-            &case.join("tsconfig.json"),
-            nts_core::hir::Memory::ReferenceCounting,
             &[],
             &out.join("unused.c"),
             &out.join("unused-plain.c"),
@@ -618,7 +616,9 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
                 links: crate::Links::default(),
                 refused: Some("work"),
             },
+            None,
             &workload,
+            None,
             None,
             &mut recorder,
         )?;

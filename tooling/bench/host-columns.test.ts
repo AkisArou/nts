@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { parse } from "acorn";
 import { typedTimer } from "./typed-timer.ts";
-import { parseMeasurement, buildCommand, buildFailure, coldStartup, launchCpu, ntsIdentity } from "./host-columns.ts";
+import { parseMeasurement, buildCommand, buildFailure, coldStartup, launchCpu, ntsIdentity, oracleRun } from "./host-columns.ts";
 import { chmodSync, rmSync, utimesSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -74,6 +74,18 @@ test("host observations distinguish checksum, CPU budget, abort and hang", () =>
   }
 });
 
+test("a lane-filtered count's node oracle is one startup-protocol call, checked and never counted", async t => {
+  const cwd = testScratch(t, "node-oracle");
+  const body = `if (process.env.NTS_BENCH_STARTUP !== "1") process.exit(3); process.stdout.write("17 00000000000000ab\\n");`;
+  const oracle = await oracleRun(process.execPath, ["-e", body], cwd);
+  assert.equal(oracle.status, "OK");
+  assert.equal(oracle.checksum, "00000000000000ab");
+  assert.equal(oracle.nanoseconds, 17);
+  assert.equal("instructions" in oracle, false, "the oracle is not a counted column");
+  const failed = await oracleRun(process.execPath, ["-e", "process.exit(2)"], cwd);
+  assert.equal(failed.status, "ABORTED");
+  assert.equal(failed.checksum, null);
+});
 test("comparator builds share the compile bound and record a spinning child without blocking the next build", async t => {
   const root=testScratch(t,"comparator-build-bound");
   const supervise:typeof activeCommand=async(command,args,options)=>{

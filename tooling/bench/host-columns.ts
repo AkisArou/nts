@@ -245,6 +245,26 @@ async function measure(
     },
   };
 }
+/**
+ * The checksum oracle a lane-filtered count asks of node: the body once, by
+ * the startup protocol, uncounted. A filtered count compares only nts's own
+ * columns, so node is needed for its checksum alone; counting it would spend
+ * most of the row's host work on a column nobody reads.
+ */
+export async function oracleRun(program: string, args: string[], cwd: string): Promise<Cell> {
+  const receipt = await execute(program, args, cwd, true, { NTS_BENCH_STARTUP: "1" });
+  const measured = parseMeasurement(receipt, null);
+  if ("status" in measured) return measured;
+  return {
+    status: "OK",
+    nanoseconds: measured.ns,
+    spread: 1,
+    checksum: measured.checksum,
+    verified: true,
+    reason: null,
+    details: { oracle: "startup-protocol single call, uncounted", attempts: [receipt] as unknown as Json },
+  };
+}
 /** Where a throughput cell's cold-startup arm launches: the one launch timer, one launch, the row's cwd. */
 export type Cold = { launcher: Launcher; directory: string; cwd: string };
 /**
@@ -398,7 +418,9 @@ export async function hostColumns(
     for (const column of ["Bun JIT", "Bun AOT", "ScriptC"] as const)
       cells[column] = absent("NOT_RUN", "Filtered native run requests the node oracle only");
   const cold: Cold = { launcher: buildLauncher(join(directory, "launcher"), affinity(false)), directory: join(directory, "cold"), cwd: root };
-  cells.node = await measure(process.execPath, [entry, ...input], root, null, null, `${name}-node`, cold);
+  cells.node = COUNTING && process.env.NTS_BENCH_LANES
+    ? await oracleRun(process.execPath, [entry, ...input], root)
+    : await measure(process.execPath, [entry, ...input], root, null, null, `${name}-node`, cold);
   const expected = cells.node.status === "OK" ? cells.node.checksum : null;
   if (pins.bun && !process.env.NTS_BENCH_LANES) {
     cells["Bun JIT"] = await measure(pins.bun, [entry, ...input], root, expected, null, `${name}-bun-jit`, cold);

@@ -527,8 +527,17 @@ fn count_cases(
     );
     fresh_phases_directory(out)?;
     println!("phase records: {}", counted_phases_path(out, "<row>"));
-    println!("case\t{}", columns.map(|(name, _, _, _)| name).join("\t"));
     let lanes = wanted_lanes();
+    if let Some(lanes) = &lanes {
+        // A filtered count prints `--` for every column it did not count, and
+        // node's `--` is not one of those: node ran, as the checksum oracle.
+        println!(
+            "lane filter {}: only this compiler's selected columns are counted; \
+             node: checksum oracle, uncounted under a lane filter",
+            lanes.join(",")
+        );
+    }
+    println!("case\t{}", columns.map(|(name, _, _, _)| name).join("\t"));
     let mut failed: Vec<String> = Vec::new();
     let mut row_failures = std::collections::BTreeMap::new();
     let build_session = build::Session::new(root)?;
@@ -958,86 +967,52 @@ fn run_workload_case(
     let specialized = out.join(format!("{name}.specialized.c"));
     let plain = out.join(format!("{name}.plain.c"));
     let rendered = out.join(format!("{name}.specialized.ll"));
-    // Capture once for both the source contract and the first compilation.
-    // Drop the checker snapshot before any timed child runs.
-    let (workload, source_capture, specialized_text) =
-        builds.thread("nts C", "capture/prepare/emit", || {
-            let snapshot = capture_snapshot(&tsconfig)?;
-            let custom = ["driver.cpp", "driver.java", "driver.mjs"]
-                .iter()
-                .all(|driver| case.join(driver).exists());
-            let workload =
-                workload::Workload::from_source(&snapshot, &case.join("case.ts"), custom)?;
-            let program = prepare_snapshot(
-                &snapshot,
-                &workload.roots,
-                true,
-                provider,
-                nts_codegen_common::Backend::C,
-            )?;
-            let text = emit_program(&program, false);
-            let source_capture = capture::Capture::of(&snapshot, root, case)?;
-            Ok((workload, source_capture, text))
-        })?;
-    let entry = &workload.roots;
+    let mode = counting.map_or(MeasurementMode::Timed, |_| MeasurementMode::Counted);
+    let selection = Selection::new(wanted_lanes(), mode);
+    let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
+    let workload = emitted.workload;
     if let Ok(numeric) = workload.numeric() {
         println!("workload: {shown}: {}({})", numeric.callee, numeric.input());
     }
-    let links = Links::of(&specialized_text);
-    // Whether the program has top-level code to evaluate. `module__init` is
-    // emitted only when it does, and calling a function that was never emitted
-    // is a link error -- which is `standalone_main`'s own rule, applied here.
-    let initializes = specialized_text.contains("void module__init(void)");
-    // Whether this compiler kept the function the driver calls. When it did not,
-    // every lane of *ours* is absent for one reason -- the program was refused --
-    // and the references and the engines still measure, so the row is a real row
-    // with `--` in four cells rather than a case that vanished.
-    let refused = missing_entry(&specialized_text, &driver_entries(entry));
-    if let Some(ref name) = refused {
+    if let Some(ref name) = emitted.refused {
         eprintln!(
             "note: {shown:<16} this compiler refuses `{name}`, so its four columns \
              are `--`; the references and the engines still ran"
         );
     }
-    let lowers = refused.is_none();
-    std::fs::write(&specialized, &specialized_text)
+    let lowers = emitted.refused.is_none();
+    std::fs::write(&specialized, &emitted.specialized)
         .with_context(|| format!("writing {specialized}"))?;
-    std::fs::write(
-        &plain,
-        builds.thread("nts f64", "capture/prepare/emit", || {
-            emit(&tsconfig, entry, false, provider, false)
-        })?,
-    )
-    .with_context(|| format!("writing {plain}"))?;
+    // A column that was not emitted leaves no file behind from an earlier
+    // run, so nothing in the build directory claims to be this run's output.
+    written_or_absent(&plain, emitted.plain.as_deref())?;
     // The second backend is allowed to fail here and further down. Anything it
     // cannot render leaves its column empty rather than taking the row with it.
-    let renderable = match builds.thread("nts LLVM", "capture/prepare/emit", || {
-        emit(&tsconfig, entry, true, provider, true)
-    }) {
-        Ok(text) => std::fs::write(&rendered, text).is_ok(),
-        Err(_) => false,
+    let renderable = match &emitted.rendered {
+        Some(text) => std::fs::write(&rendered, text).is_ok(),
+        None => written_or_absent(&rendered, None).map(|()| false)?,
     };
 
     let emission = Emission {
         renderable,
-        initializes,
-        links,
-        refused: refused.as_deref(),
+        initializes: emitted.specialized.contains("void module__init(void)"),
+        links: Links::of(&emitted.specialized),
+        refused: emitted.refused.as_deref(),
     };
     let (results, absences) = variants(
         root,
         case,
         out,
         name,
-        &tsconfig,
-        provider,
         defines,
         &specialized,
         &plain,
         &rendered,
         emission,
+        emitted.jvm,
         &workload,
         counting,
+        selection.as_ref(),
         builds,
     )?;
     let hosts = measure_hosts(root, case, out, name, &workload, counting, builds)?;
@@ -1045,7 +1020,7 @@ fn run_workload_case(
     let bun = results::host_measured(&hosts, "Bun JIT")?;
     Ok(Measurements {
         workload: Some(workload),
-        source_capture: Some(source_capture),
+        source_capture: Some(emitted.source_capture),
         hosts: Some(hosts),
         shown,
         results,
@@ -1055,6 +1030,185 @@ fn run_workload_case(
         bun,
         launch: None,
     })
+}
+
+/// What this compiler made of one row, every column's program from one
+/// capture.
+struct Emissions {
+    /// The one source-derived call every generated column receives.
+    workload: workload::Workload,
+    /// The sources the capture read, which identify the workload.
+    source_capture: capture::Capture,
+    /// The specialized C program. It is emitted for every row, whichever
+    /// lanes run, because its text is the row's facts: the entry lowering
+    /// refused, the runtime units it links, and whether `module__init` exists.
+    specialized: String,
+    /// The entry point lowering refused, if it refused one.
+    refused: Option<String>,
+    /// The unspecialized control, when its column runs.
+    plain: Option<String>,
+    /// The LLVM text, when its column runs and the backend rendered it.
+    rendered: Option<String>,
+    /// The class files, or the decline that left the column empty, when the
+    /// JVM column runs.
+    jvm: Option<Result<JvmProgram>>,
+}
+
+/// What the JVM backend made of a row.
+struct JvmProgram {
+    emitted: nts_codegen_jvm::Emitted,
+    /// The program has top-level code, which the driver's static initialiser
+    /// runs before anything is timed.
+    initializes: bool,
+}
+
+/// Capture a row's program once and emit, from that one snapshot, every
+/// column the selection runs.
+///
+/// A prepared program is a function of the snapshot and its backend's
+/// options, so each column is `prepare_snapshot` of the same snapshot; a
+/// second capture would typecheck the same sources again to produce the same
+/// snapshot. The snapshot lives only in this call: taken once for this row,
+/// used for this row's preparations, never kept across rows or runs, never
+/// keyed or looked up, and dropped on return -- before any child is built or
+/// timed. It is the row's input, not a cache of the compiler's work.
+fn emit_row(
+    root: &Utf8Path,
+    case: &Utf8Path,
+    tsconfig: &Utf8Path,
+    provider: hir::Memory,
+    selection: Option<&Selection>,
+    builds: &mut build::Recorder<'_>,
+) -> Result<Emissions> {
+    let (snapshot, workload, source_capture) = builds.thread("program", "capture", || {
+        let snapshot = capture_snapshot(tsconfig)?;
+        let custom = ["driver.cpp", "driver.java", "driver.mjs"]
+            .iter()
+            .all(|driver| case.join(driver).exists());
+        let workload = workload::Workload::from_source(&snapshot, &case.join("case.ts"), custom)?;
+        let source_capture = capture::Capture::of(&snapshot, root, case)?;
+        Ok((snapshot, workload, source_capture))
+    })?;
+    let entry = &workload.roots;
+    let native = |specialize: bool, backend| {
+        prepare_snapshot(&snapshot, entry, specialize, provider, backend)
+            .map(|program| emit_program(&program, backend == nts_codegen_common::Backend::Llvm))
+    };
+    let specialized = builds.thread("nts C", "prepare/emit", || {
+        native(true, nts_codegen_common::Backend::C)
+    })?;
+    // Whether this compiler kept the function the driver calls. When it did not,
+    // every lane of *ours* is absent for one reason -- the program was refused --
+    // and the references and the engines still measure, so the row is a real row
+    // with `--` in four cells rather than a case that vanished. Nothing more of
+    // ours is emitted for it: every backend loses the same function.
+    let refused = missing_entry(&specialized, &driver_entries(entry));
+    let wants = |generated| refused.is_none() && runs(selection, variant(generated));
+    let plain = wants(Generated::Unspecialized)
+        .then(|| {
+            builds.thread("nts f64", "prepare/emit", || {
+                native(false, nts_codegen_common::Backend::C)
+            })
+        })
+        .transpose()?;
+    let rendered = wants(Generated::Llvm)
+        .then(|| {
+            builds.thread("nts LLVM", "prepare/emit", || {
+                native(true, nts_codegen_common::Backend::Llvm)
+            })
+        })
+        .and_then(Result::ok);
+    // `Bench.java` has no promise join, so a promised workload's JVM cell is
+    // absent without anything to emit (`variants`).
+    let promised = workload
+        .numeric()
+        .is_ok_and(|numeric| numeric.answer == workload::Answer::Promised);
+    let jvm = (wants(Generated::Jvm) && !promised).then(|| {
+        builds.thread("nts JVM", "prepare/emit", || {
+            jvm_program(&snapshot, entry, provider)
+        })
+    });
+    drop(snapshot);
+    Ok(Emissions {
+        workload,
+        source_capture,
+        specialized,
+        refused,
+        plain,
+        rendered,
+        jvm,
+    })
+}
+
+/// The JVM backend's program for a row, or the decline that empties its
+/// column (`DECLINED`).
+fn jvm_program(
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+    entry: &[String],
+    provider: hir::Memory,
+) -> Result<JvmProgram> {
+    // A case declares `rc` because the *native* lane needs it: `NoGc` never
+    // frees, so a run calibrated to a hundred milliseconds of work would
+    // measure page faults rather than code. This lane has a tracing collector
+    // underneath it and needs no such declaration -- and must not receive one,
+    // because a `Retain` reaching a host-collected object would be a second
+    // collector inside the platform's, which this backend refuses by name.
+    //
+    // Inheriting it meant six cases -- `map-and-set`, `pipeline`,
+    // `case-convert`, `node-utf8`, `array-mutations`, `array-predicates` --
+    // reported `refused` and were never timed here at all. That is not a
+    // missing feature; it is the harness asking for a configuration this lane
+    // is defined not to have, and then recording the refusal as the
+    // compiler's. `NtsMap` had no timing on this backend for that reason.
+    //
+    // The workload's native allocation budget is independent of this target's
+    // host-managed provider. Every native workload choice uses `HostGc` here.
+    let provider = match provider {
+        hir::Memory::ReferenceCounting | hir::Memory::NoGc | hir::Memory::HostGc => {
+            hir::Memory::HostGc
+        }
+    };
+    let program = prepare_snapshot(
+        snapshot,
+        entry,
+        true,
+        provider,
+        nts_codegen_common::Backend::Jvm,
+    )?;
+    let mismatches = nts_codegen_common::provider::host_gc_diagnostics(&program, "jvm");
+    if !mismatches.is_empty() {
+        let messages = mismatches
+            .iter()
+            .map(|d| format!("{} {}", d.code, d.message))
+            .collect::<Vec<_>>();
+        bail!("{DECLINED}{}", messages.join("; "));
+    }
+    let emitted = nts_codegen_jvm::emit(&program);
+    if !emitted.is_complete() {
+        bail!("{DECLINED}{} function(s)", emitted.diagnostics.len());
+    }
+    let initializes = program
+        .funcs
+        .iter()
+        .any(|func| func.name == hir::lower::MODULE_INIT);
+    Ok(JvmProgram {
+        emitted,
+        initializes,
+    })
+}
+
+/// Write a column's emitted program, or remove an earlier run's when this
+/// run emitted none.
+fn written_or_absent(path: &Utf8Path, text: Option<&str>) -> Result<()> {
+    match text {
+        Some(text) => std::fs::write(path, text).with_context(|| format!("writing {path}")),
+        None => match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("removing {path}"))
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 /// The file that makes a case a launch row: its `case.ts` is a whole program,
@@ -1165,15 +1319,15 @@ fn variants(
     case: &Utf8Path,
     out: &Utf8Path,
     name: &str,
-    tsconfig: &Utf8Path,
-    provider: hir::Memory,
     defines: &[&str],
     specialized: &Utf8Path,
     plain: &Utf8Path,
     rendered: &Utf8Path,
     emission: Emission<'_>,
+    mut jvm: Option<Result<JvmProgram>>,
     workload: &workload::Workload,
     counting: Option<&Counting>,
+    selection: Option<&Selection>,
     builds: &mut build::Recorder<'_>,
 ) -> Result<(Vec<Option<Measured>>, Absences)> {
     let mut results: Vec<Option<Measured>> = Vec::new();
@@ -1190,11 +1344,8 @@ fn variants(
     // run that answers in seconds and one that answers in minutes, and the
     // published table is the *unfiltered* run -- `wanted_lanes` returning
     // `None` is the default and changes nothing.
-    let lanes = wanted_lanes();
     for variant in VARIANTS {
-        if let Some(ref only) = lanes
-            && !only.iter().any(|want| lane_matches(want, variant.label))
-        {
+        if !runs(selection, variant) {
             if matches!(variant.generated, Generated::Jvm) {
                 absences.jvm = Some(JvmAbsence::NotRun);
             }
@@ -1252,9 +1403,10 @@ fn variants(
                 let (measured, absence) = if promised {
                     (None, Some(JvmAbsence::NoDriver))
                 } else {
-                    let run = jvm_case(
-                        root, case, out, name, tsconfig, provider, workload, counting, builds,
-                    );
+                    let program = jvm
+                        .take()
+                        .context("the JVM column runs, so its program was emitted")?;
+                    let run = jvm_case(root, case, out, name, program, workload, counting, builds);
                     jvm_observed(run, &mut absences.outcomes)?
                 };
                 absences.jvm = absence;
@@ -1482,9 +1634,60 @@ fn work_agrees(row: &Row) -> Result<()> {
     Ok(())
 }
 
+/// The variants a filtered run asks for: `NTS_BENCH_LANES`, read by the
+/// measurement it filters. No selection is the unfiltered run, which runs
+/// every variant.
+///
+/// One answer, asked before anything of a row is emitted, built or run, so
+/// a lane left out costs nothing: no preparation, no emission, no build.
+struct Selection {
+    lanes: Vec<String>,
+    mode: MeasurementMode,
+}
+
+impl Selection {
+    fn new(lanes: Option<Vec<String>>, mode: MeasurementMode) -> Option<Self> {
+        lanes.map(|lanes| Self { lanes, mode })
+    }
+
+    /// Whether this selection runs `variant`.
+    ///
+    /// A timed lane keeps its reference, because a timed row's ratio needs
+    /// both halves (`lane_matches`). A counted lane is this compiler's column
+    /// alone: a reference's count is fixed by its hand-written source, so it
+    /// cannot move with any change a lane-filtered count is asked to judge,
+    /// and building it would spend the run on an answer known in advance.
+    fn runs(&self, variant: &Variant) -> bool {
+        let reference = matches!(
+            variant.generated,
+            Generated::None | Generated::JavaReference
+        );
+        if reference && matches!(self.mode, MeasurementMode::Counted) {
+            return false;
+        }
+        self.lanes
+            .iter()
+            .any(|want| lane_matches(want, variant.label))
+    }
+}
+
+/// Whether a row runs `variant`: every variant when nothing is selected.
+fn runs(selection: Option<&Selection>, variant: &Variant) -> bool {
+    selection.is_none_or(|selection| selection.runs(variant))
+}
+
+/// The variant this compiler's emission of kind `generated` is built into.
+fn variant(generated: Generated) -> &'static Variant {
+    VARIANTS
+        .iter()
+        .find(|variant| variant.generated == generated)
+        .expect("every generated kind is one variant")
+}
+
 /// Which lanes to run, from `NTS_BENCH_LANES`, or every one.
 ///
-/// `NTS_BENCH_LANES=jvm` runs the JVM backend, the Java reference and node.
+/// `NTS_BENCH_LANES=jvm` runs the JVM backend, the Java reference and node;
+/// under `--count`, the JVM backend and node (`Selection::runs`).
 /// Anything filtered out renders `--`, the same as a lane that refused, so a
 /// filtered run is never mistaken for a published one -- and `publish`
 /// refuses to write the full table from a filtered run for the same reason a
@@ -2144,35 +2347,12 @@ fn jvm_case(
     case: &Utf8Path,
     out: &Utf8Path,
     name: &str,
-    tsconfig: &Utf8Path,
-    provider: hir::Memory,
+    program: Result<JvmProgram>,
     workload: &workload::Workload,
     counting: Option<&Counting>,
     builds: &mut build::Recorder<'_>,
 ) -> Result<Measured> {
     use std::fmt::Write as _;
-
-    // A case declares `rc` because the *native* lane needs it: `NoGc` never
-    // frees, so a run calibrated to a hundred milliseconds of work would
-    // measure page faults rather than code. This lane has a tracing collector
-    // underneath it and needs no such declaration -- and must not receive one,
-    // because a `Retain` reaching a host-collected object would be a second
-    // collector inside the platform's, which this backend refuses by name.
-    //
-    // Inheriting it meant six cases -- `map-and-set`, `pipeline`,
-    // `case-convert`, `node-utf8`, `array-mutations`, `array-predicates` --
-    // reported `refused` and were never timed here at all. That is not a
-    // missing feature; it is the harness asking for a configuration this lane
-    // is defined not to have, and then recording the refusal as the
-    // compiler's. `NtsMap` had no timing on this backend for that reason.
-    //
-    // The workload's native allocation budget is independent of this target's
-    // host-managed provider. Every native workload choice uses `HostGc` here.
-    let provider = match provider {
-        hir::Memory::ReferenceCounting | hir::Memory::NoGc | hir::Memory::HostGc => {
-            hir::Memory::HostGc
-        }
-    };
 
     let supplied = case.join("driver.java");
     let numeric = if supplied.exists() {
@@ -2180,28 +2360,10 @@ fn jvm_case(
     } else {
         Some(workload.numeric()?)
     };
-    let (program, emitted) = builds.thread("nts JVM", "capture/prepare/emit", || {
-        let program = prepared_program(
-            tsconfig,
-            &workload.roots,
-            true,
-            provider,
-            nts_codegen_common::Backend::Jvm,
-        )?;
-        let mismatches = nts_codegen_common::provider::host_gc_diagnostics(&program, "jvm");
-        if !mismatches.is_empty() {
-            let messages = mismatches
-                .iter()
-                .map(|d| format!("{} {}", d.code, d.message))
-                .collect::<Vec<_>>();
-            bail!("{DECLINED}{}", messages.join("; "));
-        }
-        let emitted = nts_codegen_jvm::emit(&program);
-        if !emitted.is_complete() {
-            bail!("{DECLINED}{} function(s)", emitted.diagnostics.len());
-        }
-        Ok((program, emitted))
-    })?;
+    let JvmProgram {
+        emitted,
+        initializes,
+    } = program?;
     let dir = out.join(format!("{name}.jvm"));
     std::fs::create_dir_all(&dir)?;
     for class in &emitted.classes {
@@ -2258,11 +2420,7 @@ fn jvm_case(
     // A static initialiser rather than the native lane's `if (!ready)`: class
     // initialisation runs once, before `main`, and outside the measured region
     // entirely.
-    if program
-        .funcs
-        .iter()
-        .any(|func| func.name == hir::lower::MODULE_INIT)
-    {
+    if initializes {
         let _ = writeln!(
             driver,
             "    static {{ nts.gen.Program.{}(); }}",
@@ -2604,22 +2762,6 @@ fn defines(line: &str, name: &str) -> bool {
     false
 }
 
-fn emit(
-    tsconfig: &Utf8Path,
-    entry: &[String],
-    specialize: bool,
-    provider: hir::Memory,
-    llvm: bool,
-) -> Result<String> {
-    let backend = if llvm {
-        nts_codegen_common::Backend::Llvm
-    } else {
-        nts_codegen_common::Backend::C
-    };
-    let program = prepared_program(tsconfig, entry, specialize, provider, backend)?;
-    Ok(emit_program(&program, llvm))
-}
-
 fn emit_program(program: &hir::Program, llvm: bool) -> String {
     if llvm {
         let emitted = nts_codegen_llvm::emit(program, nts_codegen_llvm::Platform::SYSV_X86_64);
@@ -2640,27 +2782,6 @@ fn emit_program(program: &hir::Program, llvm: bool) -> String {
         eprintln!("  {} {}", diagnostic.code, diagnostic.message);
     }
     emitted.writer.text().to_owned()
-}
-
-/// The middle end, run once and shared by every lane.
-///
-/// Split out of [`emit`] so the JVM backend gets the same program the C and
-/// LLVM columns do -- including the `Roots::Entry` argument the comment below
-/// exists to justify, which is the difference between measuring a benchmark and
-/// measuring a library.
-/// The program one backend's column measures, prepared as that backend's
-/// driver prepares it: the provider, and whether its tables answer a key's
-/// entry (`Backend::table_entries`), since this links the compiler directly
-/// and a choice the CLI makes and this did not would be measured as nobody's.
-fn prepared_program(
-    tsconfig: &Utf8Path,
-    entry: &[String],
-    specialize: bool,
-    provider: hir::Memory,
-    backend: nts_codegen_common::Backend,
-) -> Result<hir::Program> {
-    let snapshot = capture_snapshot(tsconfig)?;
-    prepare_snapshot(&snapshot, entry, specialize, provider, backend)
 }
 
 fn capture_snapshot(tsconfig: &Utf8Path) -> Result<nts_semantic_schema::SemanticSnapshot> {
@@ -2692,6 +2813,11 @@ fn capture_snapshot(tsconfig: &Utf8Path) -> Result<nts_semantic_schema::Semantic
     Ok(snapshot)
 }
 
+/// The program one backend's column measures, prepared from the row's one
+/// snapshot (`emit_row`) as that backend's driver prepares it: the provider,
+/// and whether its tables answer a key's entry (`Backend::table_entries`),
+/// since this links the compiler directly and a choice the CLI makes and this
+/// did not would be measured as nobody's.
 fn prepare_snapshot(
     snapshot: &nts_semantic_schema::SemanticSnapshot,
     entry: &[String],
@@ -3457,6 +3583,72 @@ mod tests {
         ));
     }
 
+    /// The labels of the variants a selection runs, in the table's order.
+    fn selected(lanes: Option<&str>, mode: super::MeasurementMode) -> Vec<&'static str> {
+        let selection = super::Selection::new(
+            lanes.map(|lanes| lanes.split(',').map(str::to_owned).collect()),
+            mode,
+        );
+        super::VARIANTS
+            .iter()
+            .filter(|variant| super::runs(selection.as_ref(), variant))
+            .map(|variant| variant.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_counted_lane_runs_this_compilers_column_alone_and_a_timed_lane_keeps_its_reference() {
+        use super::MeasurementMode::{Counted, Timed};
+        let every = ["nts", "nts f64", "C++", "nts (llvm)", "nts (jvm)", "Java"];
+        assert_eq!(selected(None, Timed), every, "an unfiltered timed run");
+        assert_eq!(selected(None, Counted), every, "an unfiltered count");
+        assert_eq!(selected(Some("c"), Timed), ["nts", "C++"]);
+        assert_eq!(selected(Some("jvm"), Timed), ["nts (jvm)", "Java"]);
+        assert_eq!(selected(Some("c"), Counted), ["nts"]);
+        assert_eq!(selected(Some("llvm"), Counted), ["nts (llvm)"]);
+        assert_eq!(selected(Some("f64"), Counted), ["nts f64"]);
+        assert_eq!(selected(Some("jvm"), Counted), ["nts (jvm)"]);
+        assert_eq!(selected(Some("c,llvm"), Counted), ["nts", "nts (llvm)"]);
+    }
+
+    #[test]
+    fn a_jvm_decline_reaches_its_column_as_a_refusal() -> anyhow::Result<()> {
+        use std::fmt::Write as _;
+        let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize_utf8()?;
+        let dir = super::scratch::ScratchDir::in_target("jvm-decline");
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            format!(r#"{{"extends":"{root}/tsconfig.fixtures.json","files":["main.ts"]}}"#),
+        )?;
+        // One method past the class file's 64 KiB code limit, which the JVM
+        // backend declines rather than splits.
+        let mut source = String::from("export function work(n:number):number {let x=n;\n");
+        for at in 0..12_000 {
+            let _ = writeln!(source, "x=(x*31+{at})%1000003;");
+        }
+        source.push_str("return x;}\n");
+        std::fs::write(dir.join("main.ts"), source)?;
+        let snapshot = super::capture_snapshot(&dir.join("tsconfig.json"))?;
+        let declined = super::jvm_program(
+            &snapshot,
+            &["work".to_owned()],
+            nts_core::hir::Memory::ReferenceCounting,
+        )
+        .err()
+        .context("an over-long method is declined")?;
+        assert!(
+            declined.to_string().starts_with(super::DECLINED),
+            "{declined:#}"
+        );
+        let (measured, absence) =
+            super::jvm_observed(Err(declined), &mut std::collections::BTreeMap::new())?;
+        assert!(measured.is_none());
+        assert!(matches!(absence, Some(super::JvmAbsence::Refused)));
+        Ok(())
+    }
+
     #[test]
     fn published_entries_survive_private_symbol_names() {
         let root = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3471,14 +3663,16 @@ mod tests {
         .expect("config");
         std::fs::write(dir.join("main.ts"),
             "function helper(n:number):number {let x=n; for(let i=0;i<3;i++) x+=i; return x;} export function work(n:number):number {return helper(n);}").expect("source");
-        let text = super::emit(
-            &dir.join("tsconfig.json"),
+        let snapshot = super::capture_snapshot(&dir.join("tsconfig.json")).expect("capture");
+        let program = super::prepare_snapshot(
+            &snapshot,
             &["work".to_owned()],
             true,
             nts_core::hir::Memory::NoGc,
-            false,
+            nts_codegen_common::Backend::C,
         )
-        .expect("benchmark emission");
+        .expect("benchmark preparation");
+        let text = super::emit_program(&program, false);
         assert!(text.contains("__nts_fn_helper_"), "{text}");
         assert_eq!(missing_entry(&text, &["work".to_owned()]), None);
         let changed = text.replace(" work(", " renamed_work(");
