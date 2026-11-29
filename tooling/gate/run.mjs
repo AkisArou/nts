@@ -1310,9 +1310,8 @@ function advancePhases() {
 // The charge leaves out file pages and reclaimable slab, as the ledger's
 // does. Yielding keeps this already-started cohort able to finish; pending
 // steps remain forbidden by schedule's start check.
-// The same clock samples what the run holds for the landing p90
-// (live-admission.ts's RunPeakSampler): evidence and sizing, apart from the
-// growth policy.
+// The same clock samples what the gate run holds on the landing p90's basis
+// (live-admission.ts's RunPeakSampler), for the trial log.
 const memoryClock = setInterval(() => { runPeaks?.sample(); watchMemory(); }, SAMPLE_MS);
 memoryClock.unref();
 function watchMemory() {
@@ -2238,10 +2237,9 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     }
     try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
     try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    // The run's whole peak, for the trial's log: a landing run's, on the
-    // sampler's basis, sizes the landing headroom (live-admission.ts); the
-    // cgroup's memory.peak, cache included, goes beside it as evidence.
-    // Evidence only; it never fails the run.
+    // The gate run's peak and its cache-inclusive cgroup memory.peak are
+    // evidence for the trial log. The landing owner (landing/run.ts) writes
+    // the whole-landing peak that can size landing headroom.
     if(scopes&&reservation){
       /** @type {number | null} */
       let peak=null;

@@ -30,6 +30,7 @@ export function observedRun(root = "/observed") {
   const files: RunFiles = observedFiles();
   const trace: Launch[] = [];
   let time = 0;
+  let landingPeakTick: (() => void) | undefined;
   for (const dir of [tree, target, run, "/usr/bin"]) files.mkdirSync(dir, { recursive: true });
   files.writeFileSync("/usr/bin/time", "observed executable");
   const candidate = {
@@ -60,6 +61,11 @@ export function observedRun(root = "/observed") {
   };
   const effects: LandingRunEffects = {
     host: () => ({ wallNow: () => time }),
+    scheduleLandingPeak(sample) {
+      assert.equal(landingPeakTick, undefined, "one peak clock per landing");
+      landingPeakTick = sample;
+      return () => { landingPeakTick = undefined; };
+    },
     machineWidth: () => 32,
     files,
     toolchain: (_tree, launcher) => ({ node: "/observed-node", env: launcher }),
@@ -83,6 +89,10 @@ export function observedRun(root = "/observed") {
   return {
     root, tree, target, run, commit, files, candidate, effects, trace, options,
     advance: (milliseconds: number) => { time += milliseconds; return time; },
+    tickLandingPeak() {
+      if (!landingPeakTick) missingCall("landing peak tick");
+      landingPeakTick();
+    },
     get building() { return trace.filter(call => call.command[0] === "/usr/bin/time"); },
     get runners() { return trace.filter(call => call.command[0] === "sh"); },
     execute: (steps: string[], overrides?: Partial<RunOptions>) => runLanding(options(steps, overrides), effects),

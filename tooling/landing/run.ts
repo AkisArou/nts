@@ -73,7 +73,8 @@ import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
 import {userManagerAnswers} from '../gate/user-manager.ts';
-import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
+import {hostObservations,parseUnreclaimed,type HostObservations} from '../gate/host-observations.ts';
+import {rankGroup,recordRunPeak} from '../gate/live-admission.ts';
 import { STANDING_GATE_POLICY } from "../gate/verdict-policy.ts";
 import { cpus } from "node:os";
 import { machineBudget } from "./selection.ts";
@@ -83,7 +84,7 @@ import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommandAsync,certifyCandidateGroups } from "./candidate-environment.ts";
 import { STEPS } from "../gate/step-table.mjs";
 import { isListedLine, isRefreshLine } from "../records/pending.ts";
-import { reserveJob, type Priority, type Reservation } from "../gate/memory-ledger.ts";
+import { LEDGER_DIR, LEDGER_ENV, reserveJob, type Priority, type Reservation } from "../gate/memory-ledger.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import {readRustRecordDecisions,type RustRecordDecisionAtRevision} from '../gate/rust-selector-decision.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
@@ -288,7 +289,9 @@ type RunFiles = {
 
 /** The observations and effects of a landing attempt, acquired by the entry point. */
 export type LandingRunEffects = {
-  host(env: NodeJS.ProcessEnv): Pick<HostObservations, "wallNow">;
+  host(env: NodeJS.ProcessEnv): Pick<HostObservations, "wallNow"> & Partial<Pick<HostObservations, "ownCgroup" | "cgroupText">>;
+  /** Start the landing peak clock and return its stop function. */
+  scheduleLandingPeak(sample: () => void): () => void;
   machineWidth(): number;
   files: RunFiles;
   toolchain(tree: string, launcher: NodeJS.ProcessEnv, installations?: string): ReturnType<typeof nodeToolchain>;
@@ -306,6 +309,13 @@ export type LandingRunEffects = {
 const runFiles: RunFiles = { mkdirSync, existsSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync };
 export const liveLandingRunEffects: LandingRunEffects = {
   host: hostObservations,
+  scheduleLandingPeak(sample) {
+    // The gate runner samples every 250 ms as well. This clock spans
+    // preparation, the gate and all retries.
+    const clock = setInterval(sample, 250);
+    clock.unref();
+    return () => clearInterval(clock);
+  },
   machineWidth: () => cpus().length,
   files: runFiles,
   toolchain: (tree, launcher, installations) => nodeToolchain(nodePin(tree), launcher, installations),
@@ -319,14 +329,57 @@ export const liveLandingRunEffects: LandingRunEffects = {
   certifyGateDrain,
 };
 
-export async function runLanding(options: RunOptions, effects: LandingRunEffects = liveLandingRunEffects): Promise<Ran> {
-  const lifetime=new RunLifetime(options.signal);
-  try{return await runLandingOwned({...options,signal:lifetime.signal},lifetime,effects);}
-  finally{lifetime.complete();}
+function measuredWholeLanding(steps: readonly string[], ran: Ran): boolean {
+  if (ran.state !== "green" && ran.state !== "red") return false;
+  const rows = new Map(ran.steps.map(row => [row.name, row]));
+  return steps.every(name => {
+    const row = rows.get(name);
+    // For a doctests-only preparation failure the row names doctests, but
+    // the selected gate step itself never ran.
+    if (name === "doctests" && !rows.has("build") && row?.preparation?.verdict !== "PASS") return false;
+    return row?.verdict === "PASS" || row?.verdict === "FAIL" || (row?.verdict === "SKIPPED" && row.accepted === true);
+  });
 }
-async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:LandingRunEffects):Promise<Ran>{
+
+export async function runLanding(options: RunOptions, effects: LandingRunEffects = liveLandingRunEffects): Promise<Ran> {
+  const env = { ...options.env ?? process.env, ...options.owned };
+  const host = effects.host(env);
+  const lifetime=new RunLifetime(options.signal);
+  let ran: Ran | undefined;
+  let peak = 0;
+  let missedSamples = 0;
+  let firstSampleError: string | undefined;
+  const { ownCgroup, cgroupText } = host;
+  const sample = runRank(options) === "landing" && options.steps.length && ownCgroup && cgroupText ? () => {
+    try { peak = Math.max(peak, parseUnreclaimed(cgroupText(rankGroup({ ownCgroup }, "landing"), "memory.stat"))); }
+    catch (error) {
+      missedSamples++;
+      firstSampleError ??= error instanceof Error ? error.message : String(error);
+    }
+  } : undefined;
+  let stopSampling: (() => void) | undefined;
+  try {
+    sample?.();
+    if (sample) stopSampling = effects.scheduleLandingPeak(sample);
+    ran = await runLandingOwned({ ...options, signal: lifetime.signal }, lifetime, effects, host);
+    return ran;
+  } finally {
+    try {
+      stopSampling?.();
+      sample?.();
+      if (firstSampleError !== undefined) {
+        const log = join(options.run, "landing-peak.log");
+        const diagnostic = `landing peak sampler failed (${missedSamples} missed, first error ${firstSampleError})`;
+        try { effects.files.appendFileSync(log, `${diagnostic}\n`); }
+        catch (error) { console.error(`${diagnostic}. Cannot write ${log} (${String(error)})`); }
+      }
+      if (peak > 0) recordRunPeak(env[LEDGER_ENV] ?? options.handover?.ledger ?? LEDGER_DIR, "landing", `landing ${options.run}`, peak, null,
+        undefined, ran !== undefined && !lifetime.signal.aborted && measuredWholeLanding(options.steps, ran));
+    } finally { lifetime.complete(); }
+  }
+}
+async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:LandingRunEffects,clock:Pick<HostObservations,"wallNow">):Promise<Ran>{
   const {mkdirSync,existsSync,readFileSync,appendFileSync,writeFileSync}=effects.files;
-  const clock=effects.host({...options.env??process.env,...options.owned});
   const started = clock.wallNow();
   const { tree, target, run } = options;
   const rustRecords=options.rustRecords===undefined?undefined:readRustRecordDecisions(options.rustRecords);

@@ -2503,8 +2503,17 @@ the tooling strict checker owns the source's type checking.
     dropped. The head starts when MemAvailable, less the headroom of a running
     or waiting landing and less the growth still to come of admitted jobs at
     its rank or higher, is at least the start floor, and memory PSI `full`
-    avg10 is under its threshold. That headroom is the p90 of landing runs'
-    measured peaks less what the landing's slice holds.
+    avg10 is under its threshold. That headroom is the landing p90 less what
+    the landing slice holds.
+  - The landing owner (`tooling/landing/run.ts`) records one peak across
+    preparation, checks and retries. The landing p90 uses the latest 20
+    whole-landing peaks. Every selected step must reach a completed verdict.
+    That includes an accepted skip or a failure at the last step. Early
+    refusals, holds and cancellations leave evidence only. Until five whole
+    peaks have been recorded, the live line and `MemoryLow` use the larger of
+    the whole-landing p90 and the legacy p90 from unmarked rows. Sampling
+    failures are reported in `landing-peak.log`. A landing without a usable
+    reading leaves the cut-over sample count as it was.
   - An admitted job's growth still to come is the measured peak its forecast
     was sized from (step-scheduling.ts's `peakReservation` without its
     margin, since the start floor is the one margin) less what it holds now,

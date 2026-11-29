@@ -18,7 +18,9 @@ import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, s
 import { mkdirSync } from "node:fs";
 import type { HostObservations } from "./host-observations.ts";
 import { partsToCome, RESERVATION_PER_PEAK } from "./step-scheduling.ts";
-import { alive, ledgerGrowth, lockLedger, processIdentity, readLedger, reserve, type JointAdmission, type Reservation } from "./memory-ledger.ts";
+import { alive, ledgerGrowth, LEDGER_ENV, lockLedger, processIdentity, readLedger, reserve, type JointAdmission, type Reservation } from "./memory-ledger.ts";
+import { observedRun } from "../landing/run-observations-fixture.ts";
+import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -150,20 +152,24 @@ test("a withdrawn waiter leaves the line", async t => {
 test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
   const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, TRIAL_LOG_DIR);
   mkdirSync(log, { recursive: true });
-  const peak = (bytes: number, rank = "landing") => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", basis: RUN_PEAK_BASIS, peak_bytes: bytes, at: "x" });
+  const peak = (bytes: number, rank = "landing", whole = true) => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", basis: RUN_PEAK_BASIS, peak_bytes: bytes, whole_landing: whole, at: "x" });
   writeFileSync(join(log, "2026-11-20.jsonl"), [peak(5 * GiB), peak(6 * GiB)].join("\n") + "\n");
   writeFileSync(join(log, "2026-11-26.jsonl"), JSON.stringify({ version: 1, kind: "start", id: "a" }) + "\n");
   writeFileSync(join(log, "2026-11-27.jsonl"), peak(9 * GiB, "agent") + "\n");
   assert.deepEqual(landingPeaks(dir), [5 * GiB, 6 * GiB], "two days with no landing keep the older peaks");
   writeFileSync(join(log, "2026-11-28.jsonl"), Array.from({ length: 25 }, (_, i) => peak((i + 1) * GiB)).join("\n") + "\n");
-  assert.deepEqual(landingPeaks(dir), Array.from({ length: 20 }, (_, i) => (i + 6) * GiB), "only the newest twenty");
+  const whole = Array.from({ length: 20 }, (_, i) => (i + 6) * GiB);
+  assert.deepEqual(landingPeaks(dir), whole, "only the newest twenty");
+  writeFileSync(join(log, "2026-11-29.jsonl"), Array(20).fill(peak(GiB, "landing", false)).join("\n") + "\n");
+  assert.deepEqual(landingPeaks(dir), whole, "twenty more recent partial peaks cannot evict a whole peak");
+  assert.equal(landingP90(landingPeaks(dir)), 23 * GiB);
 });
 
 test("the landing's run peaks in the trial log size its headroom; other ranks' do not", t => {
   const dir = testScratch(t, "live-admission-peaks");
-  recordRunPeak(dir, "landing", "landing run", 9 * GiB, 11 * GiB, () => {});
-  recordRunPeak(dir, "agent", "agent run", 20 * GiB, null, () => {});
-  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {});
+  recordRunPeak(dir, "landing", "landing run", 9 * GiB, 11 * GiB, () => {}, true);
+  recordRunPeak(dir, "agent", "agent run", 20 * GiB, null, () => {}, true);
+  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {}, true);
   assert.deepEqual(landingPeaks(dir), [9 * GiB, 7 * GiB], "the basis's peaks, never the cache-inclusive memory.peak beside them");
   assert.equal(landingP90(landingPeaks(dir)), 9 * GiB);
 });
@@ -172,11 +178,11 @@ test("a landing peak on any other basis is excluded by its basis: the trial's fi
   const dir = testScratch(t, "live-admission-basis"), log = join(dir, TRIAL_LOG_DIR);
   mkdirSync(log, { recursive: true });
   // As the trial's first landing wrote it (2026-11-28, 13:22:54Z): memory.peak, no basis.
-  const first = { version: 1, kind: "run-peak", rank: "landing", what: "gate run first", peak_bytes: 17_453_801_472, at: "2026-11-28T13:22:54.000Z" };
+  const first = { version: 1, kind: "run-peak", rank: "landing", what: "gate run first", peak_bytes: 17_453_801_472, whole_landing: true, at: "2026-11-28T13:22:54.000Z" };
   writeFileSync(join(log, "2026-11-28.jsonl"), [JSON.stringify(first), JSON.stringify({ ...first, basis: "memory.peak" })].join("\n") + "\n");
   assert.deepEqual(landingPeaks(dir), [], "no peak on the basis yet");
   assert.equal(landingP90(landingPeaks(dir)), 0);
-  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {});
+  recordRunPeak(dir, "landing", "landing run", 7 * GiB, 17 * GiB, () => {}, true);
   assert.deepEqual(landingPeaks(dir), [7 * GiB]);
   const records = readFileSync(join(log, readdirSync(log).sort().at(-1)!), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(records.filter(r => r.basis === RUN_PEAK_BASIS).map(r => [r.peak_bytes, r.cgroup_peak_bytes]), [[7 * GiB, 17 * GiB]]);
@@ -213,10 +219,86 @@ function landingHost(state: { stat: string; full: number; machineFull: number; f
 
 test("a running landing's holding is subtracted on the p90's own basis", t => {
   const dir = testScratch(t, "live-admission-held-basis");
-  recordRunPeak(dir, "landing", "landing run", 10 * GiB, 18 * GiB, () => {});
+  recordRunPeak(dir, "landing", "landing run", 10 * GiB, 18 * GiB, () => {}, true);
   const observation = liveObservation(landingHost({ stat: STAT(3 * GiB, GiB / 2, GiB / 2, 8 * GiB), full: 0, machineFull: 0 }), dir, () => []);
   assert.equal(observation.landingChargeBytes, 4 * GiB, "anon + kernel + shmem, not memory.current");
   assert.equal(landingHeadroom(observation, []), 6 * GiB);
+});
+
+test("legacy protection stays in force until five whole landings can size it", async t => {
+  const dir = testScratch(t, "live-admission-peak-cutover"), log = join(dir, TRIAL_LOG_DIR);
+  const host = landingHost({ stat: STAT(GiB, 0, 0), full: 0, machineFull: 0 });
+  const protection = () => liveObservation(host, dir, () => []).landingP90Bytes;
+  const sample = (bytes: number, whole: boolean) => recordRunPeak(dir, "landing", "landing run", bytes, null, undefined, whole);
+  mkdirSync(log, { recursive: true });
+  writeFileSync(join(log, "2026-11-28.jsonl"), [12, 11, 10, 9, 8].map(gib => JSON.stringify({
+    version: 1, kind: "run-peak", rank: "landing", basis: RUN_PEAK_BASIS, peak_bytes: gib * GiB, at: "2026-11-28T13:22:54.000Z",
+  })).join("\n") + "\n");
+  sample(40 * GiB, false);
+  assert.deepEqual(landingPeaks(dir), []);
+  assert.equal(protection(), 12 * GiB, "zero whole landings use the previous rule for the legacy rows");
+  for (const gib of [7, 8, 9, 10]) sample(gib * GiB, true);
+  assert.equal(protection(), 12 * GiB, "four whole landings preserve the transition floor");
+  const f = observedRun(join(dir, "missing-reading"));
+  f.effects.host = () => ({
+    wallNow: () => 0, ownCgroup: host.ownCgroup,
+    cgroupText: () => { throw new Error("landing slice memory.stat unavailable"); },
+  });
+  const ran = await f.execute(["clippy"], { owned: { [LEDGER_ENV]: dir } });
+  assert.equal(ran.state, "green");
+  assert.match(f.files.readFileSync(join(f.run, "landing-peak.log"), "utf8"), /landing peak sampler failed \(\d+ missed, first error landing slice memory\.stat unavailable\)/);
+  assert.equal(landingPeaks(dir).length, 4, "a landing without a reading does not advance the cut-over");
+  assert.equal(protection(), 12 * GiB, "a sampling failure preserves the transition floor");
+  sample(11 * GiB, true);
+  assert.equal(protection(), 11 * GiB, "five whole landings size protection on their own");
+});
+
+test("the landing owner records complete and partial peaks, with one max across retries", async t => {
+  const dir = testScratch(t, "live-admission-landing-owner");
+  const state = { stat: STAT(0, 0, 0), full: 0, machineFull: 0 };
+  const host = landingHost(state), group = rankGroup(host, "landing");
+  for (const [name, verdict, gib] of [["green", "green", 9], ["early", "red", 2], ["last", "red", 8], ["retried", "green", 10], ["held", "held", 12]] as const) {
+    const f = observedRun(join(dir, name));
+    f.effects.host = () => ({
+      wallNow: () => 0, ownCgroup: host.ownCgroup,
+      cgroupText: (path, file) => { assert.equal(path, group); return host.cgroupText(path, file); },
+    });
+    let attempts = 0;
+    f.effects.candidate = async (_node, request) => {
+      if (request.command[0] !== "sh") {
+        if (name === "green") {
+          state.stat = STAT(8 * GiB, GiB / 2, GiB / 2);
+          f.tickLandingPeak();
+          state.stat = STAT(0, 0, 0);
+        }
+        return f.candidate.build(request);
+      }
+      attempts++;
+      state.stat = STAT((attempts === 1 && name !== "green" ? gib : 1) * GiB, 0, 0);
+      f.tickLandingPeak();
+      state.stat = STAT(0, 0, 0);
+      if (name === "early" || name === "last") return f.candidate.runner(request, [
+        { name: "clippy", verdict: name === "early" ? "FAIL" : "PASS" },
+        name === "early" ? { name: "outcomes", verdict: "NOT RUN", stopped: true } : { name: "outcomes", verdict: "FAIL" },
+      ], { interrupted: FAIL_FAST_STOP, fail_fast: true });
+      if ((name === "retried" && attempts === 1) || name === "held") return f.candidate.runner(request, [
+        { name: "clippy", verdict: "PASS" },
+        { name: "outcomes", verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } },
+      ]);
+      return f.candidate.runner(request);
+    };
+    const steps = name === "green" ? ["build", "clippy", "outcomes"] : ["clippy", "outcomes"];
+    const ran = await f.execute(steps, { attempts: 2, owned: { [LEDGER_ENV]: dir } });
+    assert.equal(ran.state, verdict, name);
+    assert.equal(attempts, name === "retried" || name === "held" ? 2 : 1, name);
+    assert.throws(f.tickLandingPeak, /unexpected effect: landing peak tick/);
+  }
+  const log = join(dir, TRIAL_LOG_DIR);
+  const rows = readdirSync(log).flatMap(day => readFileSync(join(log, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+  assert.deepEqual(rows.map(row => [row.whole_landing, row.peak_bytes]), [
+    [true, 9 * GiB], [false, 2 * GiB], [true, 8 * GiB], [true, 10 * GiB], [false, 12 * GiB],
+  ]);
+  assert.deepEqual(landingPeaks(dir), [9 * GiB, 8 * GiB, 10 * GiB]);
 });
 
 test("a landing run samples its rank slice's most held and most stalled, and writes landing-pressure at its start and end; another rank's samples its own group and writes none", t => {

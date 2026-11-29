@@ -17,8 +17,8 @@
 // lower ranks' slices are reclaimed first; the OOM scores (ranks.ts) order kills.
 //
 // **The landing headroom** is what a landing is expected to take that it does
-// not hold yet: the p90 of its runs' measured peaks (`run-peak` records,
-// written by the gate runner at a landing run's end), less what the landing's
+// not hold yet: the p90 of its whole landings' measured peaks (`run-peak`
+// records written by the landing owner), less what the landing's
 // slice holds now while it holds any process, or the whole p90 while a landing
 // only waits. With fewer than LANDING_MIN_SAMPLES peaks it is the largest so
 // far, and zero before the first. The peak and what is held are one basis
@@ -26,6 +26,8 @@
 // which the kernel can drop for anyone. A peak recorded on any other basis
 // (the first trial records were cgroup memory.peak, cache included) is not a
 // landing peak and is never counted.
+// Until there are enough whole samples for a p90, the unmarked trial history
+// supplies a transition floor. Known partial peaks never size protection.
 //
 // **The growth still to come** is, for each job the ledger has admitted, what
 // it is still expected to take beyond what it holds (`AdmittedGrowth`, read by
@@ -260,39 +262,48 @@ export function appendTrial(dir: string, record: Omit<TrialRecord, "version" | "
   }
 }
 
-/**
- * The newest LANDING_PEAK_SAMPLES landing runs' peaks on RUN_PEAK_BASIS the
- * trial log holds, oldest first, however old: day files are read newest first
- * until there are enough.
- */
-export function landingPeaks(dir: string): number[] {
+function landingPeakHistory(dir: string): { whole: number[]; legacy: number[] } {
+  const whole: number[] = [], legacy: number[] = [];
   const log = join(dir, TRIAL_LOG_DIR);
   let days: string[];
   try { days = readdirSync(log).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort().reverse(); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  const peaks: number[] = [];
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { whole, legacy }; throw error; }
   for (const day of days) {
-    const found: number[] = [];
-    for (const line of readFileSync(join(log, day), "utf8").split("\n")) {
+    for (const line of readFileSync(join(log, day), "utf8").split("\n").reverse()) {
       if (!line.includes('"run-peak"')) continue;
       try {
         const record = JSON.parse(line) as TrialRecord;
-        if (record.kind === "run-peak" && record.rank === "landing" && record.basis === RUN_PEAK_BASIS && Number.isSafeInteger(record.peak_bytes) && (record.peak_bytes as number) > 0) found.push(record.peak_bytes as number);
+        const peak = record.peak_bytes;
+        if (record.kind !== "run-peak" || record.rank !== "landing" || record.basis !== RUN_PEAK_BASIS ||
+            typeof peak !== "number" || !Number.isSafeInteger(peak) || peak <= 0) continue;
+        if (record.whole_landing === true) whole.push(peak);
+        else if (record.whole_landing === undefined && whole.length < LANDING_MIN_SAMPLES && legacy.length < LANDING_PEAK_SAMPLES) legacy.push(peak);
       } catch { /* a torn line from a crashed writer */ }
+      if (whole.length === LANDING_PEAK_SAMPLES) break;
     }
-    peaks.unshift(...found);
-    if (peaks.length >= LANDING_PEAK_SAMPLES) break;
+    if (whole.length === LANDING_PEAK_SAMPLES) break;
   }
-  return peaks.slice(-LANDING_PEAK_SAMPLES);
+  return { whole: whole.reverse(), legacy: legacy.reverse() };
+}
+
+/** The newest whole-landing peaks on RUN_PEAK_BASIS, oldest first, however old. */
+export function landingPeaks(dir: string): number[] {
+  return landingPeakHistory(dir).whole;
+}
+
+function landingProtection(dir: string): number {
+  const { whole, legacy } = landingPeakHistory(dir), p90 = landingP90(whole);
+  // Switch when the whole sample set first meets the existing p90 minimum.
+  return whole.length < LANDING_MIN_SAMPLES ? Math.max(p90, landingP90(legacy)) : p90;
 }
 
 /**
  * Records a run's peak at its end on RUN_PEAK_BASIS, and its cgroup's
- * memory.peak (cache included) beside it as evidence; a landing run's peak
- * sizes the landing headroom.
+ * memory.peak (cache included) beside it as evidence. Only the landing owner
+ * can mark the peak as covering a whole landing.
  */
-export function recordRunPeak(dir: string, rank: Priority, what: string, peakBytes: number, cgroupPeakBytes: number | null, report?: (line: string) => void): void {
-  appendTrial(dir, { kind: "run-peak", rank, what, basis: RUN_PEAK_BASIS, peak_bytes: peakBytes, cgroup_peak_bytes: cgroupPeakBytes }, report);
+export function recordRunPeak(dir: string, rank: Priority, what: string, peakBytes: number, cgroupPeakBytes: number | null, report?: (line: string) => void, wholeLanding = false): void {
+  appendTrial(dir, { kind: "run-peak", rank, what, basis: RUN_PEAK_BASIS, peak_bytes: peakBytes, cgroup_peak_bytes: cgroupPeakBytes, whole_landing: wholeLanding }, report);
 }
 
 /**
@@ -373,7 +384,7 @@ export function liveObservation(host: HostObservations, dir: string, growth: () 
     if (!(error instanceof HostObservationError)) throw error;
     landingUnread = error.message;
   }
-  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingP90(landingPeaks(dir)), ...(landingUnread ? { landingUnread } : {}), growth: growth() };
+  return { availableBytes, memoryFullAvg10, landingChargeBytes, landingP90Bytes: landingProtection(dir), ...(landingUnread ? { landingUnread } : {}), growth: growth() };
 }
 
 /**
