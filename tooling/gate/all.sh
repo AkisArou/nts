@@ -896,72 +896,6 @@ jobs=${NTS_GATE_JOBS:-$( [ "$cores" -lt "$crowded" ] && echo "$cores" || echo "$
 # the floor could not see it. Three other instruments went the same way the same
 # night, each found by forcing the answer rather than by reading the fixture.
 #
-# `nts hir` rather than `nts check`: a refusal is a property of the lowering, and
-# this way the step needs no clang and no node and runs in the time the other
-# steps take to start.
-#
-# A count that has gone *down* prints a note and passes -- that is somebody's
-# progress and the file should be edited to match. A count that has gone up, or a
-# name absent from the file, fails: it is a fixture measuring less than it says.
-example_refusals() {
-  table="$root/tooling/gate/example-refusals"
-  results=$(mktemp)
-  ls tests/programs/*/tsconfig.json | xargs -P "$jobs" -n 1 "$root/tooling/gate/token.sh" --case-last --backend c -- sh -c '
-    d=$1
-    n=$(basename "$(dirname "$d")")
-    case "$n" in invalid|unsupported) exit 0 ;; esac
-    out=$("${NTS_BIN:-./target/release/nts}" hir "$d" 2>&1)
-    st=$?
-    # A crash prints no refusal, so it counted 0 and read as "refuses nothing
-    # now" -- a note, and a pass. 101 is a Rust panic; above 128 a signal.
-    if [ "$st" -ge 101 ] || printf "%s" "$out" | grep -q "panicked at"; then
-      printf "%s CRASHED\n" "$n"
-      exit 0
-    fi
-    count=$(printf "%s\n" "$out" | grep -c "NTS100[0-9]")
-    [ "$count" -gt 0 ] && printf "%s %s
-" "$n" "$count"
-    exit 0
-  ' _ > "$results"
-  bad=""
-  note=""
-  crashed=$(awk '$2 == "CRASHED" { printf " %s", $1 }' "$results")
-  if [ -n "$crashed" ]; then
-    bad="$bad
-    nts hir crashed on:$crashed"
-    awk '$2 != "CRASHED"' "$results" > "$results.ok" && mv -f "$results.ok" "$results"
-  fi
-  while read -r name count; do
-    [ -z "$name" ] && continue
-    want=$(awk -v n="$name" '$1 == n { print $2 }' "$table")
-    if [ -z "$want" ]; then
-      bad="$bad
-    $name refuses $count and is not in tooling/gate/example-refusals"
-    elif [ "$count" -gt "$want" ]; then
-      bad="$bad
-    $name refuses $count, up from $want"
-    elif [ "$count" -lt "$want" ]; then
-      note="$note
-    $name refuses $count, down from $want -- edit the table"
-    fi
-  done < "$results"
-  # And the other direction: a name in the table that refuses nothing any more.
-  while read -r name want _rest; do
-    case "$name" in ""|"#"*) continue ;; esac
-    grep -q "^$name " "$results" || note="$note
-    $name refuses nothing now, was $want -- remove it from the table"
-  done < "$table"
-  listed=$(grep -c . "$results")
-  rm -f "$results"
-  printf '  %s example(s) carry a refusal, all accounted for\n' "$listed"
-  [ -n "$note" ] && printf '  progress, and the table is stale:%s\n' "$note"
-  if [ -n "$bad" ]; then
-    printf '  a fixture is measuring less than it says:%s\n' "$bad"
-    return 1
-  fi
-  return 0
-}
-
 backend_examples() {
   floor=$1
   said=$2
@@ -2563,7 +2497,7 @@ step "benches"  ./tooling/gate/benches.sh
 # NTS_COUNT_PROTOCOL=1. A controller that predates it gets an accepted,
 # visible skip. A declaration without a base holds.
 step "native-counts" node tooling/bench/native-counts.ts
-step "example-refusals" example_refusals
+step "example-refusals" node tooling/gate/example-refusals.ts "$jobs"
 
 # `nts.config.ts` against the type package that defines it, plus the fixture's
 # own program.
@@ -2618,7 +2552,7 @@ step "frontend-tsrs" frontend_tsrs
 # fixed is the outcome this lane wants, and it should be loud rather than red" --
 # and that reasoning is right about a *fix* and wrong about the other two
 # outcomes. So the split is made here rather than there, on the same rule
-# `example_refusals` uses one step above: **progress prints a note and passes, a
+# the example-refusals step uses: **progress prints a note and passes, a
 # change fails.**
 #
 #   FIXED       a fixture that no longer refuses. Someone should convert it to a

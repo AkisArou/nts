@@ -458,46 +458,101 @@ test("initial range extension uses identities carried by the real C census filte
   assert.deepEqual("range" in result && result.range, {tip: m.candidates[15], candidates: 16});
 });
 
+function assertFramedSearch(step: string, red: string, same: string, changed: string, incomplete: string, rows: string[][]) {
+  const read = (log: string) => readFailureIdentities("fixture", [step], file => {
+    assert.equal(file, join("fixture", `${step}.log`));
+    return log;
+  });
+  const original = read(red);
+  assert.deepEqual(original, {[step]: rows.map(row => JSON.stringify(row)).sort()});
+  for (const [mode, log] of [["same", same], ["changed", changed], ["incomplete", incomplete]] as const) {
+    const m = model(10, {2: [step]});
+    const input = {...m.input([step]), candidates: m.candidates.slice(0, 8), failures: original};
+    let tip = m.candidates[7]!;
+    const result = search(input, (...args) => {
+      const p = m.measure(...args);
+      if (p.base === m.candidates[2] && args[3]) tip = m.candidates[9]!;
+      return p.failed.length ? {...p, failures: read(p.base === m.candidates[9] ? log : red)} : p;
+    }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
+      candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
+    })});
+    if (mode === "same") {
+      assert.equal(result.kind, "culprit");
+      assert.equal(result.commit, m.candidates[2]);
+      assert.deepEqual(result.failures, original);
+      assert.deepEqual(result.range, {tip, candidates: 10});
+    } else {
+      assert.equal(result.kind, "held");
+      assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
+    }
+  }
+}
+
 for (const [step, path] of [
   ["format", "runtime/c/nts_runtime.c"],
   ["rustfmt", "compiler/core/src/lib.rs"],
   ["reformat", "tooling/gate/owed.mjs"],
 ] as const) {
   test(`${step} attributes the first red and compares its frame when main moves`, () => {
-    const read = (log: string) => readFailureIdentities("fixture", [step], file => {
-      assert.equal(file, join("fixture", `${step}.log`));
-      return log;
-    });
     const frame = failureIdentityFrame(step, [["path", path]]);
-    const original = read(`first diagnostic\n${frame}`);
-    assert.deepEqual(original, {[step]: [JSON.stringify(["path", path])]});
-    for (const [mode, log] of [
-      ["same", `different noise and run path\n${frame}`],
-      ["changed", failureIdentityFrame(step, [["path", "other/file"]])],
-      ["incomplete", frame.slice(0, -1)],
-    ] as const) {
-      const m = model(10, {2: [step]});
-      const input = {...m.input([step]), candidates: m.candidates.slice(0, 8), failures: original};
-      let tip = m.candidates[7]!;
-      const result = search(input, (...args) => {
-        const p = m.measure(...args);
-        if (p.base === m.candidates[2] && args[3]) tip = m.candidates[9]!;
-        return p.failed.length ? {...p, failures: read(p.base === m.candidates[9] ? log : frame)} : p;
-      }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
-        candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
-      })});
-      if (mode === "same") {
-        assert.equal(result.kind, "culprit");
-        assert.equal(result.commit, m.candidates[2]);
-        assert.deepEqual(result.failures, original);
-        assert.deepEqual(result.range, {tip, candidates: 10});
-      } else {
-        assert.equal(result.kind, "held");
-        assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
-      }
-    }
+    assertFramedSearch(step, `first diagnostic\n${frame}`, `different noise and run path\n${frame}`,
+      failureIdentityFrame(step, [["path", "other/file"]]), frame.slice(0, -1), [["path", path]]);
   });
 }
+
+test("example-refusals attributes a new refusal across changes to passing projects", t => {
+  const step = "example-refusals", root = testScratch(t, step);
+  const entry = fixtureInput(new URL("../gate/example-refusals.ts", import.meta.url), {
+    dataNamespaces: {"tests/programs": "example refusal cases"},
+  });
+  for (const name of ["known", "subject", "invalid", "unsupported"]) {
+    const project = join(root, "tests/programs", name);
+    mkdirSync(project, {recursive: true});
+    writeFileSync(join(project, "tsconfig.json"), "{}");
+  }
+  copyModuleClosure([entry], root);
+  writeFileSync(join(root, "tooling/gate/example-refusals"), "# fixture limits\nknown 2 accepted refusals\n");
+  const bin = join(root, "compiler");
+  writeFileSync(bin, `#!/bin/sh
+case "$1:$2" in
+  hir:tests/programs/known/tsconfig.json)
+    case "$KNOWN" in
+      panic) printf "\nthread 'main' (15) panicked at /source/compile.rs:41:3:\ninvalid layout\n" >&2; exit 101 ;;
+      killed) kill -KILL "$$" ;;
+      rejected) exit 75 ;;
+    esac
+    count=${'$'}{KNOWN:-2} ;;
+  hir:tests/programs/subject/tsconfig.json) count=${'$'}{SUBJECT:-0} ;;
+  *) exit 2 ;;
+esac
+while [ "$count" -gt 0 ]; do
+  printf '  -- /fixture/source.ts:12:1 NTS1001 a refusal\n'
+  count=$((count - 1))
+done
+`, {mode: 0o755});
+  const env = fixtureEnvironment(t, {NTS_BIN: bin});
+  const run = (subject: number, known: string, status: number) => {
+    const result = spawnTest(process.execPath, [join(root, "tooling/gate/example-refusals.ts"), "2"], {
+      cwd: root, encoding: "utf8", env: {...env, SUBJECT: String(subject), KNOWN: known},
+    });
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    return result.stdout;
+  };
+  assert.doesNotMatch(run(0, "2", 0), /nts failure identity/);
+  const red = run(1, "2", 1), same = run(1, "0", 1), changed = run(0, "3", 1);
+  assert.match(same, /known refuses nothing now, was 2/);
+  assert.match(changed, /known refuses 3, up from 2/);
+  assert.deepEqual(readFailureIdentities("fixture", [step], () => changed), {
+    [step]: ['["above-refusal-limit","known","2","3"]'],
+  });
+  assert.deepEqual(readFailureIdentities("fixture", [step], () => run(0, "panic", 1)), {
+    [step]: [JSON.stringify(["compiler-panic", "known", "thread 'main' panicked: invalid layout"])],
+  });
+  const incomplete = run(1, "killed", 1);
+  assert.match(incomplete, /known: nts hir NOT MEASURED/);
+  assert.doesNotMatch(run(1, "rejected", 1), /nts failure identity/);
+  assertFramedSearch(step, red, same, changed, incomplete, [["unlisted-refusal", "subject", "1"]]);
+});
 
 const profileBaseline = fileInput(new URL("../../results/profile/node-refusal-pairs.tsv", import.meta.url));
 
