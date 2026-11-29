@@ -63,8 +63,6 @@ export type KnownWriter = { issue: number; steps: readonly string[]; paths: read
 export const KNOWN_WRITERS: readonly KnownWriter[] = [
   // nts-suite writes the corpus page of the tree it was built in.
   { issue: 1182, steps: ["corpus"], paths: ["results/suite/corpus.md"] },
-  // Each refusal fixture is compiled in place, publishing its GI packages there.
-  { issue: 1183, steps: ["blockers"], paths: ["tests/refusals/*/node_modules/@nts/**", "tests/refusals/*/.nts-publication-lock"] },
   // Each interop project is built in place: its cache, published packages and build output.
   { issue: 1184, steps: ["interop"], paths: [
     "tests/interop/**/.nts/**",
