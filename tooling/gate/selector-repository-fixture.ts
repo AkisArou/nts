@@ -17,7 +17,7 @@ import {RUST_SELECTOR_RECORD} from './rust-selector-record.ts';
 import {toolingStepNames} from './tooling-discovery.ts';
 
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
-const RECORD_COMMAND=fileURLToPath(new URL('./rust-selector-write.ts',import.meta.url));
+const RECORD_COMMAND=relative(ROOT,fileURLToPath(new URL('./rust-selector-write.ts',import.meta.url)));
 type Fixture=Parameters<typeof oracleWorkspaceFixture>[0];
 
 /** The real selector and installer, with one independent Rust input owner. */

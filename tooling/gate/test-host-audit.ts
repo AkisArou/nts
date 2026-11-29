@@ -48,6 +48,15 @@ export function unitOwnershipScopeProblems(facts:SourceFacts):string[]{
   }).map(call=>`${facts.file}:${facts.line(call.pos)}: production unit ownership must inspect every non-inactive unit`);
 }
 
+export function dependencyCacheProblems(facts:SourceFacts,offset=0):string[]{
+  if(!/\.test\.[cm]?[jt]s$/.test(facts.file))return [];
+  return facts.calls.filter(call=>{
+    if(!/(?:^|\/)dependency-inputs\.ts\.dependencyCache$/.test(facts.name(call.expression)))return false;
+    const env=call.arguments[1];
+    return !env||['undefined','process.env'].includes(facts.ambientName(env));
+  }).map(call=>`${facts.file}:${offset+facts.line(call.pos)}: dependencyCache requires a privateDependencyCache environment in tooling tests`);
+}
+
 /** Accepted-main descriptors are opaque. A const alias preserves that fact;
  * the only consuming expressions are this owner's show/grep/files/within/matches methods. */
 export function acceptedRevisionDataProblems(facts:SourceFacts):string[]{
@@ -198,6 +207,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     signals.push(...inspectCommandSignals(node));
     signals.push(...inspectCommandForwarders(node));
     signals.push(...unitOwnershipScopeProblems(node));
+    signals.push(...dependencyCacheProblems(node));
     signals.push(...acceptedRevisionDataProblems(node));
     signals.push(...movedEnvironmentImportProblems(node));
     gitInvocations.push(...inspectGitInvocations(node));
@@ -206,7 +216,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     moduleFacts.set(file,inspectModuleAsync(root,file,source,node));
     copies.push(...inspectFixtureCopies(root,file,source,node));
     publications.push(...inspectRecordPublications(file,source,api,node,
-      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset));},generated));
+      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset));},generated));
     gitInvocations.push(...inspectGeneratedGitShells(generated.shells));
   }};
   try {

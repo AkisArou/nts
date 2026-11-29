@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,readFileSync,readdirSync,writeFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {test} from 'node:test';
@@ -11,7 +11,8 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {spawnTest} from './test-wait.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {withPackageManager} from '../inputs/package-manager.ts';
-import {dependencyCache,installDependencies,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {installDependencies,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 import {runtimeRepositoryClaims} from './rust-input-claims.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
@@ -123,9 +124,8 @@ test('Cargo metadata inputs follow the existing tracked population as a crate is
 
 test('verified installation pins acquire a new workspace manifest without a declaration edit',async t=>{
   const parent=testScratch(t,'installation-population'),shared=join(parent,'shared'),root=join(parent,'source');
-  mkdirSync(shared);mkdirSync(root);
-  const cache=dependencyCache(shared);
-  t.after(()=>rmSync(cache,{recursive:true,force:true}));
+  mkdirSync(join(shared,'.git'),{recursive:true});mkdirSync(root);
+  const env=oracleWorkspaceEnvironment(t,privateDependencyCache(t,shared));
   const put=(path:string,value:string)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),value);};
   const git=(...args:string[])=>{const result=spawnTest('git',gitArguments(args),{cwd:root,encoding:'utf8'});assert.equal(result.status,0,result.stderr);};
   put('package.json',JSON.stringify({name:'owned-pins',private:true,packageManager:'pnpm@10.15.0'}));
@@ -143,8 +143,8 @@ step "proof" node tooling/private/pins.ts
   git('init','-q');git('add','.');
   const refresh=async()=>{
     await withPackageManager(root,{},manager=>manager.run(['install','--offline','--lockfile-only','--ignore-scripts']));
-    git('add','.');await installDependencies(shared,root);
-    const trust=installationCatalogTrust(shared,root);assert.ok(trust);return trust;
+    git('add','.');await installDependencies(shared,root,{env});
+    const trust=installationCatalogTrust(shared,root,env);assert.ok(trust);return trust;
   };
   const entry=installationInputs(pathToFileURL(root+'/'));
   const describe=(trust:ReturnType<typeof installationCatalogTrust>,selection=false)=>{

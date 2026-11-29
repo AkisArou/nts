@@ -17,7 +17,8 @@ import {liveRustSelectorTargets} from './rust-selector-live.ts';
 import {selectRange,withCommittedSelectorSource,withSelectorSources} from './owed-range.ts';
 import type {RustRuntimeManifest,RustRuntimeTarget} from './rust-runtime-declarations.ts';
 import {readRustRecordDecision,reportRustRecordDecisions} from './rust-selector-decision.ts';
-import {installationCatalogPath,installationCatalogTrust,dependencyCache} from '../inputs/dependency-inputs.ts';
+import {installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 import {durableRecord} from './durable-record.ts';
 
 function fixture(t:Parameters<typeof testScratch>[0],project=false){
@@ -217,11 +218,11 @@ test('explicit blob trust hashes Git bytes independently of a dirty working reco
 
 test('real private endpoints reuse only the accepted blob and their prepared base catalog',t=>{
   const f=fixture(t),url=(path:string)=>JSON.stringify(new URL(path,import.meta.url).href);
+  const cache=privateDependencyCache(t,f.root),env=oracleWorkspaceEnvironment(t,cache);
   // Supplied catalog bytes exercise only the process handoff here; package
   // membership and producer authentication have their own owner controls.
-  durableRecord(installationCatalogPath(f.root,f.root),{fixture:'source catalog handoff'});
-  const cache=dependencyCache(f.root);t.after(()=>rmSync(cache,{recursive:true,force:true}));
-  const sourceCatalog=installationCatalogTrust(f.root,f.root);assert.ok(sourceCatalog);
+  durableRecord(cache.catalog,{fixture:'source catalog handoff'});
+  const sourceCatalog=installationCatalogTrust(f.root,f.root,env);assert.ok(sourceCatalog);
   mkdirSync(join(f.root,'tooling/inputs'),{recursive:true});
   writeFileSync(join(f.root,'pnpm-lock.yaml'),'supplied linker control; no package authority');
   writeFileSync(join(f.root,'publish-catalog'),'yes');
@@ -264,7 +265,7 @@ export function owed(changes,trust){
   const commit=(message:string)=>{f.git(['add','.']);f.git(['-c','user.name=selector control','-c','user.email=control@example.invalid','commit','-qm',message]);return f.git(['rev-parse','HEAD']).trim();};
   writeFileSync(join(f.root,'live-mode'),'refuse');const base=commit('endpoint policy');
   f.git(['switch','-c','candidate']);writeFileSync(join(f.root,'unread.md'),'unread');const candidate=commit('unread candidate');
-  const matched=selectRange(f.root,base+'..'+candidate);assert.ok(matched.views.every(row=>row.rules[0]!.name==='record'));
+  const matched=selectRange(f.root,base+'..'+candidate,env);assert.ok(matched.views.every(row=>row.rules[0]!.name==='record'));
   const preparedCatalog=JSON.parse(matched.views[0]!.rules[0]!.arms[0]!.asks) as typeof sourceCatalog;
   assert.ok(preparedCatalog);assert.notEqual(preparedCatalog.catalogPath,sourceCatalog.catalogPath,'the real source checkout is not the installation owner');
   assert.ok(matched.views.every(row=>row.rules[0]!.arms[0]!.asks===JSON.stringify(preparedCatalog)),'both private endpoints receive the one prepared base catalog');
@@ -273,23 +274,23 @@ export function owed(changes,trust){
   assert.equal(matched.rustRecords!.length,2);assert.ok(matched.rustRecords!.every(row=>row.decision.record==='trusted'&&row.decision.blob===matched.acceptedRustRecord!.blob));
   writeFileSync(join(f.root,'live-mode'),'allow');const allowed=commit('allow named live controls');f.git(['update-ref','refs/heads/main',allowed]);
   writeFileSync(join(f.root,'dirty-body-trigger.md'),'trigger');const dirty=commit('dirty working-body control');
-  const dirtyResult=selectRange(f.root,allowed+'..'+dirty);
+  const dirtyResult=selectRange(f.root,allowed+'..'+dirty,env);
   assert.ok(dirtyResult.views.every(row=>row.rules[0]!.name==='live unverified-record'),'unchanged endpoint HEAD cannot authenticate a modified working body');
   assert.ok(dirtyResult.rustRecords!.every(row=>row.decision.record==='absent-live'&&row.decision.reason.includes('unverified-record')));
   rmSync(join(f.root,'dirty-body-trigger.md'));const clean=commit('end dirty working-body control');f.git(['update-ref','refs/heads/main',clean]);
   writeFileSync(join(f.root,'another-unread.md'),'unread');const unchanged=commit('unchanged record candidate');
   const mutant=structuredClone(f.record);mutant.targets[0]!.files=[];Object.assign(mutant,rustSelectorRecordHashes(mutant));
   writeFileSync(f.path,JSON.stringify(mutant)+'\n');const edited=commit('self-consistent edited candidate');
-  const narrowed=selectRange(f.root,clean+'..'+edited);assert.deepEqual(narrowed.views.map(row=>row.rules[0]!.name),['record','live unverified-record']);
+  const narrowed=selectRange(f.root,clean+'..'+edited,env);assert.deepEqual(narrowed.views.map(row=>row.rules[0]!.name),['record','live unverified-record']);
   // Main advances without moving this tree back: the older endpoints now
   // differ from the one accepted blob acquired at the source owner.
   writeFileSync(f.path,JSON.stringify(f.record,null,2)+'\n');const advanced=commit('advanced accepted record');f.git(['update-ref','refs/heads/main',advanced]);
-  const moved=selectRange(f.root,clean+'..'+unchanged);assert.ok(moved.views.every(row=>row.rules[0]!.name==='live unverified-record'));
+  const moved=selectRange(f.root,clean+'..'+unchanged,env);assert.ok(moved.views.every(row=>row.rules[0]!.name==='live unverified-record'));
   assert.equal(moved.acceptedRustRecord!.revision,advanced);
-  f.git(['update-ref','-d','refs/heads/main']);rmSync(installationCatalogPath(f.root,f.root));
+  f.git(['update-ref','-d','refs/heads/main']);rmSync(cache.catalog);
   rmSync(join(f.root,'publish-catalog'));const missingBase=commit('prepared linker has no catalog');
   writeFileSync(join(f.root,'missing-catalog-unread.md'),'unread');const missingTip=commit('missing catalog candidate');
-  const absent=selectRange(f.root,missingBase+'..'+missingTip);
+  const absent=selectRange(f.root,missingBase+'..'+missingTip,env);
   assert.equal(absent.acceptedRustRecord,null);assert.ok(absent.views.every(row=>row.rules[0]!.name==='live unverified-record'));
   assert.ok(absent.rustRecords!.every(row=>row.decision.record==='absent-live'&&row.decision.blob===null));
   assert.ok(absent.views.every(row=>row.rules[0]!.arms[0]!.asks==='null'),'missing source catalog remains explicit in each endpoint');

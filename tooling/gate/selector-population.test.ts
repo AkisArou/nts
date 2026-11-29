@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {basename,dirname,isAbsolute,join,relative,sep} from 'node:path';
+import {basename,isAbsolute,join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gitArguments} from './git-arguments/main.ts';
 import {fixtureEnvironment} from './test-environment.ts';
@@ -25,8 +25,6 @@ test('the complete Cargo population is selected through private range endpoints 
   assert.equal(dependencyCache(repo,installation.env),installation.cache);
   const within=(root:string,path:string)=>{const rest=relative(realpathSync(root),path);return rest!=='..'&&!rest.startsWith('..'+sep)&&!isAbsolute(rest);};
   const source=fileURLToPath(new URL('../..',import.meta.url));
-  const shared=dirname(dependencyCache(dirname(git('-C',source,'rev-parse','--path-format=absolute','--git-common-dir'))));
-  assert.equal(within(shared,installation.cache),false,'the private cache is outside the shared dependency cache');
   assert.equal(within(directory,installation.cache),true,'and inside the test directory its cleanup removes');
   const actual=cargoRuntimeTargets(repo),expected=cargoRuntimeTargets(source);
   assert.deepEqual(actual,expected);assert.ok(actual.length>1,'this control must retain the actual complete population');

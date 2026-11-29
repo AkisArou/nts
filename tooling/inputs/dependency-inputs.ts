@@ -28,6 +28,12 @@ import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 
 const digest=(data:string|Buffer)=>createHash("sha256").update(data).digest("hex");
 const fixtureCachePath=(root:string)=>join(root,'.git','nts-dependencies');
+function fixtureContext(env:NodeJS.ProcessEnv):Context|undefined{
+  if(env[FIXTURE_ENVIRONMENT]!=='1')return undefined;
+  const context:Context|null=JSON.parse(env[ENVIRONMENT_CONTEXT]??'null');
+  if(context?.report?.version===1&&typeof context.report.canonical==='boolean'&&context.owned?.[FIXTURE_ENVIRONMENT]==='1')return context;
+  return undefined;
+}
 
 /** The grant names the staged checkout. The cache stays inside its own Git
  * directory. An in-process caller passes the same environment a linker child
@@ -40,14 +46,19 @@ export function dependencyCache(root:string,env:NodeJS.ProcessEnv=process.env):s
     if(existsSync(path))throw Error(`${FIXTURE_DEPENDENCY_CACHE} is missing for checkout ${root}`);
     return join(userInfo().homedir,".cache/nts-dependencies",digest(root));
   }
-  const context:Context|null=JSON.parse(env[ENVIRONMENT_CONTEXT]??'null');
-  if(context?.report?.version!==1||typeof context.report.canonical!=='boolean'||
-    context.owned?.[FIXTURE_DEPENDENCY_CACHE]!==raw||context.owned[FIXTURE_ENVIRONMENT]!=='1'||env[FIXTURE_ENVIRONMENT]!=='1')
+  if(fixtureContext(env)?.owned[FIXTURE_DEPENDENCY_CACHE]!==raw)
     throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires an owned fixture environment`);
   if(raw!==root)throw Error(`${FIXTURE_DEPENDENCY_CACHE} belongs to ${raw}; requested checkout ${root}`);
   if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)
     throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires a private directory at ${path}`);
   return path;
+}
+/** Fixtures may read dependencies acquired by the real checkout. Every write
+ * in an owned test environment needs the fixture checkout's cache grant. */
+function writableDependencyCache(root:string,env:NodeJS.ProcessEnv):string{
+  if(env[FIXTURE_DEPENDENCY_CACHE]===undefined&&(fixtureContext(env)||(env!==process.env&&fixtureContext(process.env))))
+    throw Error(`${FIXTURE_DEPENDENCY_CACHE} is missing for checkout ${realpathSync(root)}`);
+  return dependencyCache(root,env);
 }
 const receiptBase=(cache:string,canonicalTree:string)=>join(cache,'trees',digest(canonicalTree));
 const identityPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.json';
@@ -202,8 +213,8 @@ function removeModules(tree:string,importers:string[]):void {
 }
 
 /** The only online path, run on an immutable archive, never main or a caller's tree. */
-export async function acquireRevision(root:string,repo:string,revision:string,env?:NodeJS.ProcessEnv):Promise<string|undefined> {
-  const cache=dependencyCache(root,env),parent=join(cache,"acquiring");mkdirSync(parent,{recursive:true});
+export async function acquireRevision(root:string,repo:string,revision:string,env=process.env):Promise<string|undefined> {
+  const cache=writableDependencyCache(root,env),parent=join(cache,"acquiring");mkdirSync(parent,{recursive:true});
   const scratch=mkdtempSync(join(parent,"revision-")),tree=join(scratch,"tree"),archive=join(scratch,"source.tar");mkdirSync(tree);
   try {
     const sha=git(repo,"rev-parse","--verify",`${revision}^{commit}`);
@@ -234,21 +245,21 @@ export async function acquireRevision(root:string,repo:string,revision:string,en
 }
 
 /** Prepare all preflight endpoints before a selector or the gate reads them. */
-export async function acquireSubmission(root:string,tree:string,sha:string):Promise<void> {
+export async function acquireSubmission(root:string,tree:string,sha:string,env=process.env):Promise<void> {
   try {
     if(!hasDependencies(tree))return;
-    await acquireRevision(root,tree,sha);
+    await acquireRevision(root,tree,sha,env);
     const base=git(root,"merge-base","main",sha),main=git(root,"rev-parse","main");
-    for(const revision of new Set([base,main]))if(revision!==sha)await acquireRevision(root,root,revision);
+    for(const revision of new Set([base,main]))if(revision!==sha)await acquireRevision(root,root,revision,env);
   }catch(error){throw error instanceof ToolingInstrumentError?error:failure(String(error));}
 }
 
 /** A composed lock may be new; its acquired content union must resolve offline. */
-export async function installDependencies(root:string,tree:string,options:{managerWorkers?:1;packageImportMethod?:'copy';expectedIdentityKey?:string}={}):Promise<string|undefined> {
+export async function installDependencies(root:string,tree:string,options:{managerWorkers?:1;packageImportMethod?:'copy';expectedIdentityKey?:string;env?:NodeJS.ProcessEnv}={}):Promise<string|undefined> {
   tree=realpathSync(tree);
   if(!hasDependencies(tree))return;
   assertPrivate(root,tree);
-  const cache=dependencyCache(root);
+  const cache=writableDependencyCache(root,options.env??process.env);
   const source=realpathSync(fileURLToPath(new URL('../..',import.meta.url))),sameSource=source===tree;
   // A fresh tree has no parser until installation finishes. Bind its source
   // state first; derive executable membership after the verified install.

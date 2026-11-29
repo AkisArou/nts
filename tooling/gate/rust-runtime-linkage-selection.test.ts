@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdirSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {spawnTest} from './test-wait.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {withPackageManager} from '../inputs/package-manager.ts';
-import {dependencyCache,installDependencies,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {installDependencies,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 
 test('final selection retains library, own-library, dev and launched-bin declared bytes through a real Cargo workspace',async t=>{
   const root=testScratch(t,'rust-linked-final-selection'),env=fixtureEnvironment(t);
   const shared=testScratch(t,'rust-linked-install-store');
-  const cache=dependencyCache(shared);
-  t.after(()=>rmSync(cache,{recursive:true,force:true}));
+  mkdirSync(join(shared,'.git'));
+  const dependencyEnv=oracleWorkspaceEnvironment(t,privateDependencyCache(t,shared),env);
   const put=(path:string,body:string)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
   put('Cargo.toml','[workspace]\nmembers=["app","normal","dev"]\nresolver="3"\n');
   const packageText=(name:string)=>'[package]\nname="'+name+'"\nversion="0.0.0"\nedition="2021"\nautotests=false\n[lib]\npath="lib.rs"\ntest=false\ndoctest=false\n';
@@ -42,8 +43,8 @@ step "tooling" node tooling/empty.test.ts
   put('.gitignore','node_modules/\n');
   git(['init','-q','-b','main']);git(['add','.']);
   await withPackageManager(root,{},manager=>manager.run(['install','--offline','--lockfile-only','--ignore-scripts']));
-  await installDependencies(shared,root);
-  const catalog=installationCatalogTrust(shared,root);assert.ok(catalog);
+  await installDependencies(shared,root,{env:dependencyEnv});
+  const catalog=installationCatalogTrust(shared,root,dependencyEnv);assert.ok(catalog);
   // Cargo may create a lockfile: acquire it once through its owner and track it.
   node(`import {cargoRuntimeTargets} from ${url('./cargo-inputs.ts')};cargoRuntimeTargets(process.cwd());`);git(['add','.']);
   git(['commit','-qm','declared inherited readers']);

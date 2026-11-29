@@ -3,7 +3,7 @@ import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,unitOwnershipScopeProblems,acceptedRevisionDataProblems} from './test-host-audit.ts';
+import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,unitOwnershipScopeProblems,acceptedRevisionDataProblems,dependencyCacheProblems} from './test-host-audit.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
@@ -45,6 +45,18 @@ test('every tooling test dependency closure obeys module ownership',()=>{
   const result=auditTestHost(fileURLToPath(new URL('../..',import.meta.url)));
   assert.deepEqual(result.problems,[],result.problems.join('\n'));
   assert.ok(result.closures.length>200);
+});
+
+test('a tooling test must pass a private dependency cache environment explicitly',()=>{
+  const inspect=(args:string)=>{
+    const problems:string[]=[];
+    inspectHostSource('tooling/gate/cache.test.ts',
+      `import {dependencyCache as cache} from '../inputs/dependency-inputs.ts';const lookup=cache;lookup(${args});`,
+      undefined,(_file,_source,facts)=>problems.push(...dependencyCacheProblems(facts)));
+    return problems;
+  };
+  for(const args of ['tree','tree, undefined','tree, process.env'])assert.match(inspect(args).join('\n'),/dependencyCache requires a privateDependencyCache environment/);
+  assert.deepEqual(inspect('tree, installation.env'),[]);
 });
 
 test('accepted revision data cannot escape its captured-revision reader',()=>{

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {spawnTest} from './test-wait.ts';
 import {gitArguments} from './git-arguments/main.ts';
-import {dependencyCache} from '../inputs/dependency-inputs.ts';
+import {oracleWorkspaceEnvironment,privateDependencyCache} from '../differential/oracle-workspace-fixture.ts';
 import {installationCatalog,dependencyHash} from '../inputs/dependency-catalog.ts';
 import {durableRecord} from './durable-record.ts';
 
@@ -47,7 +47,6 @@ console.log(JSON.stringify({declared:choose('declared.txt'),module:choose('share
 
 test('final owed composition retains declared exact and conservative bytes through precision and handover',t=>{
   const root=testScratch(t,'rust-selector-owed'),env=fixtureEnvironment(t);
-  const cache=dependencyCache(root);t.after(()=>rmSync(cache,{recursive:true,force:true}));
   const put=(path:string,text:string)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),text);};
   put('Cargo.toml','[package]\nname="selector-bytes"\nversion="0.0.0"\nedition="2021"\n');put('src/lib.rs','');
   put('pnpm-lock.yaml','supplied lock input\n');
@@ -65,6 +64,7 @@ step "tooling" node tooling/empty.test.ts
   const target={source:'src/lib.rs',name:'selector_bytes',kind:['lib']};
   put('tooling/gate/rust-runtime-inputs.json',JSON.stringify({version:1,targets:[{target,declarations:{imports:[],assets:[{kind:'file',path:'../docs/bytes.ts'},{kind:'conservative',path:'../docs/broad/'},{kind:'conservative',path:'../tooling/unowned/'}]}}]}));
   for(const args of [['init','-q','-b','main'],['add','.'],['-c','user.name=selector control','-c','user.email=control@example.invalid','commit','-qm','declared roles']]){const result=spawnTest('git',gitArguments(args),{cwd:root,env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
+  const dependencyEnv=oracleWorkspaceEnvironment(t,privateDependencyCache(t,root),env);
   const url=(file:string)=>JSON.stringify(new URL(file,import.meta.url).href);
   const select=(catalog:string)=>`import {owed,gateSteps,inputDirectoryDeclarations,owingByReach} from ${url('./owed.mjs')};
 import {installationCatalogTrust} from ${url('../inputs/dependency-inputs.ts')};
@@ -78,7 +78,7 @@ reach:{bytes:owingByReach([{path:'docs/bytes.ts',added:false}],'tests',trust),un
   // A missing installation catalog no longer owes every Rust target: what a
   // change owes the tests is what the declarations reach, either way.
   for(const catalog of ['installationCatalogTrust(process.cwd(),process.cwd())','null']){
-    const selected=spawnTest(process.execPath,['--input-type=module','-e',select(catalog)],{cwd:root,env,encoding:'utf8'});assert.equal(selected.status,0,selected.stdout+selected.stderr);
+    const selected=spawnTest(process.execPath,['--input-type=module','-e',select(catalog)],{cwd:root,env:dependencyEnv,encoding:'utf8'});assert.equal(selected.status,0,selected.stdout+selected.stderr);
     const result=JSON.parse(selected.stdout) as {reach:{bytes:string[];unread:string[];leastBytes:string[]};file:string[];unread:string[];conservative:string[];added:string[];deleted:string[];unplaced:boolean;directories:{kind:string;directory:string;steps:string[];context?:{entry:string}}[]};
     for(const step of ['tests','addons'])assert.ok(result.file.includes(step),'declared bytes retain '+step+' '+catalog);
     for(const step of ['tests','doctests','addons'])assert.ok(!result.unread.includes(step),'unread prose keeps precision: '+step+' '+catalog);

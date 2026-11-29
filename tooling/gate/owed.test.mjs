@@ -1,5 +1,5 @@
 import {gitArguments} from "./git-arguments/main.ts";
-import {testEnvironment,fixtureEnvironment} from "./test-environment.ts";
+import {assignTestValues,testEnvironment,fixtureEnvironment} from "./test-environment.ts";
 // What owed.mjs maps a changed path to, on this tree:
 //
 //   node --test tooling/gate/owed.test.mjs
@@ -27,6 +27,9 @@ import {rustSelectorTrust} from './rust-selector-selection.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {discoverToolingTests} from './tooling-discovery.ts';
 import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
+import {fullSelectorRepository} from './selector-repository-fixture.ts';
+import {withCommittedSelectorSource} from './owed-range.ts';
+import {linkTree} from '../inputs/linker.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
@@ -166,6 +169,18 @@ test("input ancestry queries retain declaration order after replacement and rein
 const stepsFor = (...paths) => gateSteps(owed(paths.map((path) => ({ path, added: false }))));
 const changeOwes = (changes) => gateSteps(owed(changes));
 
+/**
+ * @template T
+ * @param {import("node:test").TestContext} t
+ * @param {(options:ReturnType<typeof rustSelectorTrust>&{projectBase:import("./owed-range.ts").CommittedSelectorSource})=>T} operation
+ */
+function withPrivateProjectBase(t, operation) {
+  const repo = join(testScratch(t, "owed-project-base"), "repo");
+  const {env} = fullSelectorRepository(t, repo, fixtureEnvironment(t));
+  const trust = rustSelectorTrust(fileURLToPath(new URL("../..",import.meta.url)));
+  return withCommittedSelectorSource(repo, projectBase=>operation({...trust,projectBase}), env);
+}
+
 test('stock selector fixture facts match the live reader graph',()=>{
   const observations=selectorObservations(),{reach,byteReaders,toolingReach,tracked}=observations.graph;
   const root=fileURLToPath(new URL('../..',import.meta.url));
@@ -195,15 +210,19 @@ test('stock selector fixture facts match the live reader graph',()=>{
   }
 });
 
-test('the JVM member audit owns its actual source roots and stays outside documentation',()=>{
+test('the JVM member audit owns its actual source roots and stays outside documentation',t=>{
   for(const path of ['compiler/core/src/lib.rs','runtime/jvm/NtsRuntime.java','tooling/full-check/keep.json'])
     assert.ok([...covering(stepInputs(),path)].includes('jvm-members'),path);
   assert.ok(![...covering(stepInputs(),'docs/architecture.md')].includes('jvm-members'));
   assert.ok(!stepsFor('docs/architecture.md').includes('jvm-members'));
   const directories=policy.inputDirectoryDeclarations().filter(row=>row.reader==='tooling/jvm/members.ts');
   assert.deepEqual(directories.map(row=>[row.directory,row.kind]),[['compiler','inspection'],['runtime/jvm','inspection'],['tooling','inspection']]);
-  for(const change of [{path:'tooling/jvm/new-input.data',added:true},{path:'runtime/jvm/removed-input.java',deleted:true}])
-    assert.ok(changeOwes([change]).includes('jvm-members'),change.path);
+  const added = {path:'tooling/jvm/new-input.data',added:true};
+  const removed = {path:'runtime/jvm/removed-input.java',deleted:true};
+  assert.ok(changeOwes([added]).includes('jvm-members'),added.path);
+  withPrivateProjectBase(t,options=>{
+    assert.ok(gateSteps(owed([removed],options)).includes('jvm-members'),removed.path);
+  });
   for(const path of ['tooling/jvm/members.ts','tooling/jvm/member-catalogue.ts','tooling/jvm/member-grammar.ts'])
     assert.ok(stepsFor(path).includes('jvm-members'),path);
 });
@@ -1041,15 +1060,19 @@ test("bundled native dependencies owe their executed ELF and algorithm guards", 
 });
 
 test("a failed Cargo metadata prerequisite is named instead of losing crate reach", t => {
-  const directory = mkdtempSync(join(tmpdir(), "owed-cargo-failure-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const directory = testScratch(t, "owed-cargo-failure"), repo = join(directory, "repo"), tree = join(directory, "tree");
   const bin = join(directory, "bin");
   mkdirSync(bin);
   const cargo = join(bin, "cargo");
   writeFileSync(cargo, "#!/bin/sh\nprintf '%s\\n' 'metadata prerequisite control: offline input unavailable' >&2\nexit 73\n");
   chmodSync(cargo, 0o755);
+  const {env} = fullSelectorRepository(t, repo, fixtureEnvironment(t));
+  const prepared = spawnSync("git", gitArguments(["worktree","add","--quiet","--detach",tree,"HEAD"]), {cwd:repo,encoding:"utf8",env});
+  assert.equal(prepared.status,0,prepared.stderr);
+  linkTree(tree,"work",repo,{env});
+  assignTestValues(env,{PATH:`${bin}:${env.PATH}`});
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("./owed.mjs", import.meta.url)), "--self-test"], {
-    encoding: "utf8", env: { ...fixtureEnvironment(t), PATH: `${bin}:${process.env.PATH}` },
+    cwd:tree, encoding:"utf8", env,
   });
   assert.notEqual(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stderr, /cargo metadata --format-version 1 --offline/);
@@ -1648,12 +1671,15 @@ test("a crate owes its own rule and its production consumers' rules", () => {
   assert.ok(!build.includes("corpus"), "build's dev-only JVM edge should not select corpus");
 });
 
-test("a deleted example still owes every step that compiles the examples", () => {
-  const got = changeReach([{ path: "tests/programs/an-example-that-was-removed/src/main.ts", added: false, deleted: true }]);
-  superset(got, ["examples", "llvm", "llvm-rc", "jvm", "rc", "integrity", "example-refusals", "dex"], "a deleted example");
+test("a deleted example still owes every step that compiles the examples", t => {
+  const changes = [{ path: "tests/programs/an-example-that-was-removed/src/main.ts", added: false, deleted: true }];
+  withPrivateProjectBase(t,options=>{
+    const got = reachOf(owed(changes,options));
+    superset(got, ["examples", "llvm", "llvm-rc", "jvm", "rc", "integrity", "example-refusals", "dex"], "a deleted example");
+  });
 });
 
-test("a rename is both paths: a blocker moved out still owes blockers, and moved into examples is a new example", () => {
+test("a rename is both paths: a blocker moved out still owes blockers, and moved into examples is a new example", t => {
   const changes = parseNameStatus("R100\ttests/refusals/old-fixture/src/main.ts\ttests/programs/old-fixture/src/main.ts\nR100\ttests/refusals/old-fixture/tsconfig.json\ttests/programs/old-fixture/tsconfig.json\n");
   assert.deepEqual(changes.map((c) => [c.path, c.added, c.deleted]), [
     ["tests/refusals/old-fixture/src/main.ts", false, true],
@@ -1661,9 +1687,12 @@ test("a rename is both paths: a blocker moved out still owes blockers, and moved
     ["tests/refusals/old-fixture/tsconfig.json", false, true],
     ["tests/programs/old-fixture/tsconfig.json", true, false],
   ]);
-  const rules = owed(changes).map((r) => r.name);
-  assert.ok(rules.includes("a new example"), rules.join(", "));
-  superset(changeReach(changes), ["blockers", "integrity", "examples", "llvm", "jvm", "rc"], "a renamed blocker");
+  withPrivateProjectBase(t,options=>{
+    const owedRules = owed(changes,options);
+    const rules = owedRules.map((r) => r.name);
+    assert.ok(rules.includes("a new example"), rules.join(", "));
+    superset(reachOf(owedRules), ["blockers", "integrity", "examples", "llvm", "jvm", "rc"], "a renamed blocker");
+  });
 });
 
 test("the census files a tool runs or reads beside itself owe the test262 steps", () => {
