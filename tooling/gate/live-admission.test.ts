@@ -22,6 +22,7 @@ import { alive, ledgerGrowth, lockLedger, processIdentity, readLedger, reserve, 
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
+import { declareOwnMembers } from "./test-cgroup-members.ts";
 import { testScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
 import { RANK_SLICE, RANK_SLICES } from "./ranks.ts";
@@ -542,6 +543,8 @@ test("a job with no history, or a declared size, counts only its live use's marg
   const root = testScratch(t, "live-admission-growth-kinds"), memory = join(root, "memory");
   const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
   const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
+  // The owner's measure is this process's cgroup: the owned observations say it holds this process.
+  declareOwnMembers(env, [process.pid]);
   const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
   used.set("live job", 4 * GiB); used.set("declared job", 4 * GiB); used.set("owner", 2 * GiB); used.set("drawing", GiB);
   const live = await reserve({ bytes: 0, what: "live job", liveUse: true }, options);
@@ -588,10 +591,10 @@ test("a measurement waits for its CPUs outside the line, keeping its place, and 
   const root = testScratch(t, "live-admission-joint"), memory = join(root, "memory");
   const env = ownMemory(memory, reading(30 * GiB)), dir = env.NTS_MEMORY_LEDGER;
   const options = { env, dir, admission: "live" as const, report: () => {}, used: () => 0, everyMs: 5 };
-  let ready = false, free = false, tries = 0;
-  const joint: JointAdmission = { ready: () => ready, acquire: () => { tries++; return free; } };
+  let ready = false, free = false, tries = 0, asked = 0;
+  const joint: JointAdmission = { ready: () => { asked++; return ready; }, acquire: () => { tries++; return free; } };
   const measured = reserve({ bytes: GiB, what: "a measurement", priority: "agent" }, { ...options, joint });
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await waitFor("its CPUs asked about more than once", () => asked >= 3);
   assert.equal(readLine(dir, alive).length, 0, "while its CPUs are not ready it is not in the line");
   const behind = await reserve({ bytes: GiB, what: "a full check's records", priority: "full-check" }, options);
   t.after(() => behind.release());
@@ -685,7 +688,8 @@ test("a newer arrival ordered ahead of a started job (the same rank, an earlier 
   ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 0 } });
   const b = ask("second heavy run");
   await waitFor("B in the line, ahead of A", () => readLine(dir, alive)[0]?.what === "second heavy run");
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // A line's first decision runs in the same turn that writes its waiter's file,
+  // and a wait is reported in that turn: seen in the line, each has decided.
   assert.ok(![a, b].some(job => job.lines.some(line => line.includes(" waits "))), "outside the lock both lines let them start");
   lock.release();
   await waitFor("one of them admitted", () => readLedger(dir).admitted.length === 1);
