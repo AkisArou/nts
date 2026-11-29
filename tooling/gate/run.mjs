@@ -147,6 +147,7 @@ import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {prepareGateDoctests} from './doctest-preparation.ts';
+import {TreeWriteAudit,describeWrite,sanctionedOutputs,sharedWriteLines,soleWriteReason} from './tree-writes.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -526,8 +527,20 @@ let diagnostics;
 let lifecycle;
 /** @type {string|undefined} */
 let diagnosticsFailure;
+/** What the steps wrote inside the checked tree (tree-writes.ts); listed before the first step starts. @type {TreeWriteAudit|undefined} */
+let treeAudit;
 function finish(name, verdict, reason, extra = {}) {
   results.set(name, { verdict, reason, ...extra });
+}
+
+/** Writes pinned on `name` alone fail it, whatever it ended as: the tree is the change under test, read by concurrent steps. */
+function failTreeWrites(name) {
+  const writes = treeAudit?.takeSole(name) ?? [];
+  if (!writes.length) return;
+  const r = results.get(name) ?? { verdict: "NOT RUN", reason: "never scheduled" };
+  if (r.log) { try { appendFileSync(r.log, `\n${writes.map(write => `tree write: ${describeWrite(write)}`).join("\n")}\n`); } catch (error) { if (isCommandExit(error)) throw error; } }
+  const also = r.verdict === "PASS" ? "" : `; it also ended ${r.verdict}${r.reason ? `: ${r.reason}` : ""}`;
+  results.set(name, { ...r, verdict: "FAIL", reason: soleWriteReason(writes) + also, tree_writes: writes });
 }
 
 function report(name) {
@@ -1627,6 +1640,8 @@ function start(step, slots, rider = false) {
   if (existsSync("/usr/bin/time")) cmd = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", timeFile, ...cmd];
   if (!step.favoured && FAVOURED_PLANNED()) cmd = ["nice", "-n", "5", ...cmd];
   const launch = scope.command(cmd[0], cmd.slice(1));
+  // Its window opens before its first process can write.
+  treeAudit?.started(step.name);
   const child = spawn(launch.command, launch.args, {
     cwd: ROOT,
     env: stepEnv(step, slots, scope, phaseDispatch?.handoff),
@@ -1725,6 +1740,9 @@ function start(step, slots, rider = false) {
     let stepDiagnostics;
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
+    // Drained: nothing of it can write the tree any more.
+    treeAudit?.ended(step.name);
+    treeAudit?.scan();
     lifecycle?.finished(step.name);
     const wall = (Date.now() - started) / 1000;
     let gnuTime,measurement;
@@ -1821,6 +1839,7 @@ function start(step, slots, rider = false) {
       const {verdict,reason,instrument:outcome}=completedStep(code,signal,text,instrument);
       finish(step.name,verdict,reason,outcome?{...extra,instrument:outcome}:extra);
     }
+    failTreeWrites(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
     if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
@@ -1931,7 +1950,7 @@ function done(){
  * @param {unknown[]} failures
  */
 function runIsGreen(failures=[]) {
-  return !failures.length&&!interrupted&&!diagnosticsFailure&&scopeCleanup.state==='complete'&&
+  return !failures.length&&!interrupted&&!diagnosticsFailure&&scopeCleanup.state==='complete'&&(treeAudit?.clean??true)&&
     (!TIME_STRICT||!slower().some(s=>results.get(s.name)?.verdict==='PASS'))&&
     plan.every(name=>{const row=results.get(name);return row?.verdict==='PASS'||row?.verdict==='SKIPPED'&&ACCEPT_SKIP.has(name);});
 }
@@ -1941,6 +1960,8 @@ async function writeSummary() {
   if (!identities.nts) identify(false);
   identities.node = process.version;
   for (const name of plan) if (!results.has(name)) finish(name, "NOT RUN", interrupted ?? "never scheduled", interrupted ? { stopped: true } : {});
+  treeAudit?.scan();
+  for (const name of treeAudit?.unclaimed() ?? []) failTreeWrites(name);
 
   const slow = slower();
   if (TIME_STRICT) {
@@ -1997,6 +2018,7 @@ async function writeSummary() {
     if (r.verdict === "FAIL") lines.push(`${color(31, "FAILED")}: ${name}`);
     else lines.push(`${color(31, r.verdict)}: ${name} -- ${r.reason}`);
   }
+  for (const line of treeAudit ? sharedWriteLines(treeAudit) : []) lines.push(color(31, line));
   lines.push(green ? `\n${color(32, "green")}` : `\n${color(31, "red")}`);
   process.stdout.write(lines.join("\n") + "\n");
 
@@ -2016,6 +2038,9 @@ async function writeSummary() {
     started: new Date(startedAt).toISOString(),
     wall_s: wall,
     root: ROOT,
+    // What the steps wrote inside the tree that no single step is proved to
+    // have written, and how long each listing took (tree-writes.ts).
+    tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs } : null,
     identities,
     budget: { slots: SLOTS, frontends: FRONTENDS },
     // The run's reservation in the machine's memory ledger: its largest size,
@@ -2299,6 +2324,8 @@ if (stopping) {
   for (const name of plan) finish(name,verdict,reason,{instrument});
   done();
 } else {
+  treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target) });
+  treeAudit.begin();
   schedule();
 }
 await runClosed;
