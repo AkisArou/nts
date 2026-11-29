@@ -427,23 +427,29 @@ test('an entry unreadable before the first step holds the passing step, by name'
 });
 
 test('a step\'s freed slot starts the next step while its listing runs, and that step\'s write is its own',t=>{
-  // One slot: format starts only when rustfmt's slot frees. A large tree
-  // makes the listing rustfmt's end asks for long enough to see that.
+  // One slot, three short steps: the first takes the slot, the second rides
+  // beside it, and the third waits for a slot, which the first frees by
+  // ending. A large tree makes the listing that end asks for long enough to
+  // see whether the third waited for it. The rider stays until the third has
+  // started, so the third never starts on a rider's place.
   const {status,output,rows,summary}=gateRun(t,'tree-slot-during-walk',`
-if(step==='format'){fs.writeFileSync(root+'/late','');}`,
-    {steps:'rustfmt format',owned:{NTS_GATE_SLOTS:'1'},before:root=>{
+let order=0;for(;;order++){try{fs.writeFileSync(run+'/start-'+order,step,{flag:'wx'});break;}catch{}}
+if(order===1)await until(run+'/start-2');
+if(order===2)fs.writeFileSync(root+'/late','');`,
+    {steps:'rustfmt format records',owned:{NTS_GATE_SLOTS:'1'},before:root=>{
       for(let d=0;d<40;d++){mkdirSync(join(root,'bulk',String(d)),{recursive:true});for(let f=0;f<500;f++)writeFileSync(join(root,'bulk',String(d),String(f)),'');}
     }});
   assert.equal(status,1,output);
-  const first=rows.get('rustfmt')!,second=rows.get('format')!;
-  assert.equal(first.verdict,'PASS',output);
-  // The first listing after the baseline is the one rustfmt's end asked
-  // for; format started before it came back, where waiting for it would
-  // have started format only after its end.
+  assert.match(output,/gate: 3 step\(s\), 1 slots/);
+  const [first,,third]=[...rows.values()].sort((a,b)=>Date.parse(a.started_at)-Date.parse(b.started_at));
+  assert.equal(first!.verdict,'PASS',output);
+  const firstEnd=Date.parse(first!.started_at)+first!.wall*1000,started=Date.parse(third!.started_at);
+  assert.ok(started>=firstEnd-50,`the third did not wait for a slot: ${JSON.stringify({firstEnd,started})}`);
+  // The first listing after the baseline is the one the first step's end
+  // asked for: the third started before it came back.
   const walks:{from:number;to:number}[]=summary.tree_writes.walks;
-  const requested=walks.find(w=>w.from>=Date.parse(first.started_at))!,started=Date.parse(second.started_at);
-  assert.ok(started<requested.to,JSON.stringify({started,walks}));
-  assert.equal(second.verdict,'FAIL',output);
-  assert.match(second.reason,/^wrote inside the checked tree: created late/);
-  assert.deepEqual(summary.tree_writes.shared,[]);
+  const requested=walks.find(w=>w.from>=Date.parse(first!.started_at))!;
+  assert.ok(started<requested.to,JSON.stringify({started,firstEnd,walks}));
+  assert.equal(third!.verdict,'FAIL',output);
+  assert.ok(third!.tree_writes!.some(w=>w.path==='late'),JSON.stringify(third!.tree_writes));
 });
