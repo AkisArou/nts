@@ -18,7 +18,8 @@ import {testScratch} from '../gate/test-scratch.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {treeProcessFixture} from '../landing/tree-users-fixture.ts';
 
-const RUNNER='process.stdin.resume();process.stdout.write("ready\\n");process.stdin.on("end",()=>process.exit(0));\n';
+// As the real runner does, it moves to its tree's root as it starts.
+const RUNNER='process.chdir(new URL("../..",import.meta.url).pathname);process.stdin.resume();process.stdout.write("ready\\n");process.stdin.on("end",()=>process.exit(0));\n';
 const hex=(n:number)=>n.toString(16).padStart(64,'0');
 
 function fixture(t:TestContext){
@@ -33,8 +34,8 @@ function fixture(t:TestContext){
   const children:{end():Promise<void>}[]=[];
   t.after(async()=>{for(const child of children)await child.end();});
   /** A node process running `tree`'s run.mjs from `tree`, until the test ends. */
-  const runner=async(tree:string)=>{
-    const child=spawn(process.execPath,[join(tree,'tooling/gate/run.mjs')],{env:testEnvironment(),cwd:tree,stdio:['pipe','pipe','ignore']});
+  const runner=async(tree:string,from=tree,script=join(tree,'tooling/gate/run.mjs'))=>{
+    const child=spawn(process.execPath,[script],{env:testEnvironment(),cwd:from,stdio:['pipe','pipe','ignore']});
     await once(child.stdout,'data');
     pids.push(child.pid!);
     const end=async()=>{if(child.exitCode===null){child.stdin.end();await once(child,'exit');}};
@@ -209,4 +210,21 @@ test('a task tree past the move with its own committed run.mjs is proved by its 
   f.repo.commit({'tooling/gate/run.mjs':'// a task from before the move\n'+RUNNER},'an old task',older);
   const stale=await f.runner(older);
   assert.match(named(f.counted(f.facts()).notices,/kept:/).join('\n'),new RegExp(`pid ${stale.pid} runs a pre-#907 run\\.mjs in \\S+: its tree's HEAD predates #907's move`));
+});
+
+test('a gate started by a relative path is unproved, since run.mjs leaves the directory it started in',async t=>{
+  const f=fixture(t);f.verified(f.move);
+  const tree=f.checkout(f.old),gate=await f.runner(tree,join(tree,'tooling/gate'),'run.mjs');
+  const result=f.counted(f.facts());
+  assert.deepEqual(result.removable,[]);
+  assert.match(named(result.notices,/kept:/).join('\n'),new RegExp(`pid ${gate.pid} runs a pre-#907 run\\.mjs in \\S+: it was started by the relative path run\\.mjs, from an unknown directory`));
+});
+
+test('a gate started through a link is unproved',async t=>{
+  const f=fixture(t);f.verified(f.move);
+  const tree=f.checkout(f.move),link=join(f.cache,'linked-tree');symlinkSync(tree,link);
+  const gate=await f.runner(tree,tree,join(link,'tooling/gate/run.mjs'));
+  const result=f.counted(f.facts());
+  assert.deepEqual(result.removable,[]);
+  assert.match(named(result.notices,/kept:/).join('\n'),new RegExp(`pid ${gate.pid} runs a pre-#907 run\\.mjs in \\S+: its \\S+ is reached through a link`));
 });

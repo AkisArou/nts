@@ -17,7 +17,7 @@
 // never a candidate: only real folders at exactly <root>/<64 hex> are.
 import {spawnSync} from 'node:child_process';
 import {lstatSync,readdirSync,realpathSync} from 'node:fs';
-import {basename,dirname,join,resolve,sep} from 'node:path';
+import {basename,dirname,isAbsolute,join,resolve,sep} from 'node:path';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {describeUsers,observeExecutables,observeTreeProcesses} from '../landing/tree-users.ts';
 import {hostObservations} from '../gate/host-observations.ts';
@@ -126,11 +126,17 @@ export function observeRunners({pids,proc,self=process.pid,wallNow=()=>hostObser
     const startedAgoMs=reading.uptimeMs-user.started*1000/frequency;
     for(const arg of user.argv.slice(1)){
       if(basename(arg)!=='run.mjs')continue;
-      const named=resolve(user.cwd,arg);
-      if(!named.endsWith(sep+RUNNER))continue;
+      const unproved=(script:string,why:string)=>runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),old:why});
+      // run.mjs changes its working directory to its tree as it starts, so
+      // the cwd read now is not the one a relative path was started from.
+      if(!isAbsolute(arg)){unproved(resolve(user.cwd,arg),`it was started by the relative path ${arg}, from an unknown directory`);continue;}
+      const named=resolve(arg);
       let script:string;
       try{script=realpathSync(named);}
-      catch(error){runners.push({pid:user.pid,script:named,tree:dirname(dirname(dirname(named))),old:`its ${named} is gone: ${(error as Error).message}`});continue;}
+      catch(error){if(named.endsWith(sep+RUNNER))unproved(named,`its ${named} is gone: ${(error as Error).message}`);continue;}
+      if(!named.endsWith(sep+RUNNER)&&!script.endsWith(sep+RUNNER))continue;
+      // A link may have pointed elsewhere when the process started.
+      if(script!==named){unproved(script,`its ${named} is reached through a link (${script})`);continue;}
       runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),old:oldRunner(script,startedAgoMs,now,move,git,history)});
     }
   }

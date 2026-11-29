@@ -131,6 +131,17 @@ function ownedRun(group:string,{proc=PROC,runTrees=[],cgroups,files=liveTreeProc
   return [...owners.keys()][0];
 }
 
+/** A process's one unified cgroup path; anything else is an observation failure. */
+function unifiedGroup(pid:number,proc:string,files:TreeProcessFiles):string{
+  const lines=processCgroup(pid,proc,files).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
+  if(!group||group.split('/').some(part=>part==='.'||part==='..'))throw new OwnershipObservationFailure('invalid unified cgroup identity');
+  return group;
+}
+const deniedRead=(error:unknown)=>['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'');
+/** The rule both observers share: a process denied to us outside every nts
+ * cgroup (a non-dumpable desktop tool) is no tool's, so it is ignored; one
+ * inside an nts cgroup is a tool's, and its unread state is unknown. */
+const ntsGroup=(group:string)=>group.split('/').some(part=>/^nts(?:[.-]|$)/.test(part));
 /** This user's processes and their stat records, by the rule every observer
  * here shares; each process that could not be read is named in `unreadable`. */
 function ownProcessStats({proc=PROC,self,pids,cgroups,files=liveTreeProcessFiles}:TreeProcessOptions,unreadable:Error[]){
@@ -188,10 +199,8 @@ export function observeTreeProcesses(roots:readonly string[],{proc=PROC,self,own
       observation(error,{proc,cgroups});
       try{
         if(!processStillLive(number,proc,files,birth))continue;
-        const lines=processCgroup(Number(pid),proc,files).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
-        if(!group||group.split('/').some(part=>part==='.'||part==='..'))throw new OwnershipObservationFailure('invalid unified cgroup identity');
-        const denied=['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'');
-        if(denied&&!group.split('/').some(part=>/^nts(?:[.-]|$)/.test(part))){
+        const group=unifiedGroup(number,proc,files),denied=deniedRead(error);
+        if(denied&&!ntsGroup(group)){
           const command=procText(join(dir,'comm'),files).trim();
           if(!processStillLive(number,proc,files,birth))continue;
           reading.ignored.push({pid:Number(pid),birth,command,group});continue;
@@ -254,10 +263,7 @@ export function observeExecutables(name:string,{proc=PROC,self,pids,cgroups,file
       observation(error,{proc,cgroups});
       try{
         if(!processStillLive(number,proc,files,birth))continue;
-        if(['EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??'')){
-          const lines=processCgroup(number,proc,files).trim().split('\n'),group=lines.length===1&&/^0::(\/.*)$/.exec(lines[0]!)?.[1];
-          if(group&&!group.split('/').some(part=>part==='.'||part==='..'||/^nts(?:[.-]|$)/.test(part)))continue;
-        }
+        if(deniedRead(error)&&!ntsGroup(unifiedGroup(number,proc,files)))continue;
         unreadable.push(Error('unreadable process '+number+': '+errorText(error),{cause:error}));
       }catch(reason){
         observation(reason,{proc,cgroups});

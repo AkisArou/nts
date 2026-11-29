@@ -1743,8 +1743,10 @@ the tooling strict checker owns the source's type checking.
   `main` held only after the move or one in a tree whose HEAD contains the
   move and against which it is clean; and no process has its working
   directory, executable or an open file under the legacy root (the pool's
-  tree-users rule). An unreadable process in an nts cgroup, an unread
-  ancestry or any other unknown keeps every folder; the count names why. The
+  tree-users rule). A runner started by a relative path (`run.mjs` changes
+  its working directory as it starts) or through a link is unproved. An
+  unreadable process in an nts cgroup, an unread ancestry or any other
+  unknown keeps every folder; the count names why. The
   sweep reads both facts again before each removal and keeps a folder that
   is not a real directory of this user at exactly `bin/<64 hex>`. Its line
   names the folder's size and the facts it saw. `bin-v2` is never a candidate.

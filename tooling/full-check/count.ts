@@ -634,9 +634,10 @@ export function sweep(removable: readonly Removable[], cache: string): string[] 
       if (!part || part.startsWith("..") || isAbsolute(part)) throw new Error("outside ~/.cache");
       const info = lstatSync(path);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("not a real folder");
+      // Sized first, so the removal follows its facts' recheck at once.
+      const size = recheck === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       const observed = recheck?.();
       makeRemovable(path);
-      const size = observed === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       rmSync(path, { recursive: true });
       return `swept ${shown}${size}: ${why}${observed === undefined ? "" : `; at removal: ${observed}`}`;
     } catch (error) {
