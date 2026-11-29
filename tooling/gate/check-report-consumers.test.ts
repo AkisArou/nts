@@ -2,11 +2,10 @@ import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {basename,dirname} from 'node:path';
 import {runBatch} from '../differential/check-consumers.ts';
-import {projectedCheck,runCheck,runConsumer} from '../differential/check-command.ts';
+import {projectedCheck,runConsumer} from '../differential/check-command.ts';
 import {COMPARED_NOTHING,compiledAnswersVerdict,declineLine,declineSubject,reportCheckFailure} from '../differential/check-report.ts';
 import type {CheckRunner} from '../differential/check-report-types.ts';
 import {updatedRunRecord} from '../bench/run-recording.ts';
-import {packageVerdict} from '../npm-survey/verdict.ts';
 import type {InstrumentResult} from './step-result.ts';
 import {commandSample,scriptedCommand} from './command-observations-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
@@ -77,9 +76,6 @@ function report(mutation:string,name:string,backend?:string):{status:number;stdo
   } else if (mutation === 'mixed' && name === 'control') {
     report.status='disagrees'; report.counts.disagreements=1;
     report.disagreements=[{compiled:'control at 0 wrong',node:'control at 0 right'}]; status=1;
-  } else if (mutation === 'lowering-refusal') {
-    report.status='all_unavailable'; report.counts.compared=0; report.counts.unavailable=2;
-    report.refusals=[{stage:'lowering',code:'NTS1001',message:'source construct from a field'}];
   } else if (mutation === 'typecheck') {
     report.status='error'; report.counts=null; report.oracle=null;
     report.refusals=[{stage:'typecheck',code:'TS2304',message:'source type error from a field'}];
@@ -150,13 +146,6 @@ function batch(t:TestContext){
       return {status,stdout,stderr,commands,receipt:receipt===undefined?undefined:JSON.parse(receipt) as InstrumentResult};
     },
   };
-}
-
-function checked(mutation:string,backend?:string){
-  const options=checkOptions();
-  return runCheck(binary,'/virtual/control/tsconfig.json',{
-    ...options,run:command(mutation),env:{...options.env,NTS_BACKEND:backend},
-  });
 }
 
 test('a named program disagreement stays loud and cannot accept another fixture or failure kind',async t=>{
@@ -301,17 +290,6 @@ test('gate.sh lists a program with no oracle record as pending, and fails one wi
   const contradicted=await run('programs','pending',['control','second'],{recordedProgram:true});
   assert.equal(contradicted.status,1);
   assert.match(contradicted.stdout,/DIS  control: reported pending, but results\/oracle-counts\/tests\/programs\/control\.json exists/);
-});
-
-test('the npm survey reads diagnostic fields and refuses a broken report',async t=>{
-  rejectLiveTestEffects(t);
-  for(const [mutation,outcome,code] of [['lowering-refusal','refused',''],['typecheck','typecheck-failed','TS2304']] as const){
-    const row=packageVerdict('example',1,(await checked(mutation)).record);
-    assert.equal(row.outcome,outcome);assert.doesNotMatch(JSON.stringify(row),/decoy/);
-    if(code)assert.deepEqual(row.tsErrors,[code]);
-    else assert.deepEqual(row.refusals,['source construct from a field']);
-  }
-  for(const mutation of ['legacy-text','contradiction'])await assert.rejects(()=>checked(mutation));
 });
 
 test('the sweep requires structured completed comparisons',async t=>{

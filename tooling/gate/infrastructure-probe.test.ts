@@ -8,8 +8,6 @@ import {testScratch} from './test-scratch.ts';
 import {gateCapabilities} from './environment.ts';
 import {commentsOnly} from './comment-changes.ts';
 import {toolIdentity,artifactShadow} from './artifact-shadow.ts';
-import {typecheck,precheckProgram} from '../census/generate/precheck.ts';
-import type {FunctionSpec} from '../census/generate/model.ts';
 
 const result=(change:Partial<ProbeResult>={}):ProbeResult=>({pid:71,output:['','',''],stdout:'answer',stderr:'',status:0,signal:null,...change});
 const timeout=()=>result({error:Object.assign(Error('controlled timeout'),{code:'ETIMEDOUT'})});
@@ -84,22 +82,6 @@ test('tool location and version use the owner and a failed identity is not a mis
   const identity=toolIdentity('declared-tool',{},probe) as {version:string};assert.equal(identity.version,'fixture version\n');assert.deepEqual(calls,['sh',tool]);
   const bad=infrastructureProbes(timeout),env={NTS_GATE_SHADOW_DIR:root,NTS_GATE_CASE_COSTS_DIR:root,NTS_GATE_STEP:'tooling'};
   named(()=>artifactShadow('probe',()=>({files:[],values:toolIdentity('absent-tool',{},bad)}),env),'locate tool');
-});
-
-test('prechecks classify completed source errors but never turn a probe failure into waste',()=>{
-  assert.equal(typecheck('/owned/program',infrastructureProbes(()=>result({status:2,stdout:'source type error'}))).ok,false);
-  named(()=>typecheck('/owned/program',infrastructureProbes(timeout)),'typecheck a generated program');
-  const functions:FunctionSpec[]=[{name:'subject',role:'subject',parameters:[],inputs:[[]],counterpart:'control'},
-    {name:'control',role:'control',parameters:[],inputs:[[]]}];
-  const observations=functions.map((fn,index)=>({name:fn.name,inputs:fn.inputs,values:[{kind:'number',value:index===0?1:0}]}));
-  let calls=0;
-  const success=infrastructureProbes((_command,args,options)=>{
-    calls++;if(args.includes('--project'))return result({stdout:''});
-    assert.equal(options.input,JSON.stringify(functions));return result({stdout:JSON.stringify({version:1,runs:[observations,observations]})});
-  });
-  assert.equal(precheckProgram('/owned/program',functions,success).ok,true);assert.equal(calls,3);
-  const noAnswer=infrastructureProbes((_command,args)=>args.includes('--project')?result({stdout:''}):timeout());
-  named(()=>precheckProgram('/owned/program',functions,noAnswer),'observe a generated program');
 });
 
 test('the wedged-probe guard stops a child that ignores SIGTERM',()=>{

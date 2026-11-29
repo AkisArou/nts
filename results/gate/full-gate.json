@@ -32,10 +32,7 @@
     "tooling/jvm/arrays-vs-ref.sh",
     "tooling/jvm/sabotage.sh",
     "tooling/linux/build-libuv.sh",
-    "tooling/linux/cc-musl.sh",
-    "tooling/npm-survey/.gitignore",
-    "tooling/npm-survey/roots.json",
-    "tooling/npm-survey/run.sh"
+    "tooling/linux/cc-musl.sh"
   ],
   "policy": [
     {
