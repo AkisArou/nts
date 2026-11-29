@@ -36,7 +36,7 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
   void closed.promise.catch(()=>{});
   const state={
     stopping:false,summaryWritten:false,yielding:false,outrankedNow:false,drainReturn:null as Promise<void>|null,withholdBytes:0,memoryWanted:21*GiB,phaseReturnBytes:0,
-    capacity:32*GiB,BLOCK:GiB,running:new Map<string,{draining:boolean;want:number}>(),growth:null as null|{bytes:number;draining:boolean;controller:AbortController;withdrawn:boolean},
+    capacity:32*GiB,BLOCK:GiB,running:new Map<string,{draining:boolean;want:number}>(),auditPending:new Set<string>(),growth:null as null|{bytes:number;draining:boolean;controller:AbortController;withdrawn:boolean},
     memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
     used:()=>({bytes:0}),outranked:():boolean=>state.yielding,reserved:()=>allocated,tokenShort:()=>0,
     tokenDemand:(u:{bytes:number})=>u.bytes,
@@ -82,6 +82,17 @@ test('an excessive ticket settles before its replacement can request the current
   assert.deepEqual(run.calls,[11*GiB,GiB]);assert.deepEqual(run.cancelled,[11*GiB]);
   assert.equal(run.allocated(),11*GiB);assert.equal(run.maximumActive(),1);assert.equal(run.state.growth,null);
   assert.equal(run.state.memoryRecord.withdrawn,1);assert.deepEqual(run.reports,[]);
+});
+
+test('a step whose tree listing is out keeps the run\'s memory until it is back',()=>{
+  // Nothing runs or waits for memory: without the listing, all but the
+  // slack is returned. A step that may yet pass and start what needs it
+  // keeps the run's memory, and so its admission place, until it is back.
+  const run=controlledGrowth();run.state.memoryWanted=0;
+  run.state.auditPending.add('format');run.adjust();
+  assert.equal(run.allocated(),10*GiB);assert.equal(run.state.memoryRecord.shrinks,0);assert.deepEqual(run.calls,[]);
+  run.state.auditPending.delete('format');run.adjust();
+  assert.ok(run.allocated()<10*GiB,String(run.allocated()));assert.equal(run.state.memoryRecord.shrinks,1);
 });
 
 test('a grant racing cancellation is retained once and excess memory is returned',async()=>{

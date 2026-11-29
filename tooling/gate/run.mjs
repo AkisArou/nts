@@ -1478,7 +1478,10 @@ async function reserveMemory() {
 // the already-started cohort's demand and may grow only to let it drain.
 function adjustMemory() {
   if (stopping || summaryWritten || !reservation || drainReturn) return;
-  if (running.size === 0 && reservation.drained > 0) {
+  // A step whose listing is out may still pass and start what needs it:
+  // the run keeps its memory, and its place in the ledger, until it is back.
+  const listing = auditPending.size > 0;
+  if (!listing && running.size === 0 && reservation.drained > 0) {
     // Nothing in the finishing cohort remains. Return its protected grant
     // before a pending step can become new draining work; re-enter next turn.
     memoryRecord.shrinks++;
@@ -1506,7 +1509,7 @@ function adjustMemory() {
     reserved() - Math.max(1, memoryWanted, drainTarget + withholdBytes));
   const back = Math.max(normalBack, phaseBack);
   phaseReturnBytes = 0;
-  if (back > 0) {
+  if (back > 0 && !listing) {
     memoryRecord.shrinks++;
     reservation.shrink(back).catch(error => process.stderr.write(`run.mjs: the memory ledger kept the ${gib(back)} the run gave back: ${error.message}\n`));
   }
@@ -1773,15 +1776,18 @@ function start(step, slots, rider = false) {
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
     // Drained: nothing of it can write the tree any more. The listing runs
-    // while the rest of its end is recorded; its verdict waits for it, and
-    // its slot does not: a step started meanwhile is one of that interval's
-    // candidates, and fail-fast still stops it if this verdict turns FAIL.
+    // while the rest of its end is recorded, and its verdict waits for it.
+    // A step that exited cleanly gives its slot away at once: only the
+    // listing can still turn it red, a step started meanwhile is one of that
+    // interval's candidates, and fail-fast stops it if the verdict turns
+    // FAIL. A step that failed by itself keeps its slot until its verdict, so
+    // fail-fast stops pending work before any of it starts.
     treeAudit?.ended(step.name);
     const scanned = treeAudit?.scan();
     if (scanned) auditPending.add(step.name);
     lifecycle?.finished(step.name);
-    if (!stopping) schedule();
     const wall = (Date.now() - started) / 1000;
+    if (scanned && !stopping && code === 0 && !signal && !spawnError) schedule();
     let gnuTime,measurement;
     try { gnuTime=parseGnuTime(readFileSync(timeFile,'utf8')); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
     if(drained){
