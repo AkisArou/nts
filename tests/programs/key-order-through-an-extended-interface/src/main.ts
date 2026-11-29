@@ -38,9 +38,8 @@
 // **Done on 2026-09-23, and it did not move this file.** The allocation site is
 // the literal, and the literal is in hand at the `Object.keys` use, so
 // `own_names` asks it instead of the layout (record 0342). This file stays at
-// 116 of 116 because its literals and its layout already agreed. What changed
-// is the pair that did not -- `agreements/key-order-of-an-extended-interface`,
-// which now agrees too.
+// 116 of 116 because its literals and its layout already agreed. The case
+// with the other literal order also agrees after `own_names` uses the literal.
 //
 // It still does not free the layout to be inherited-first, and this file is
 // still what would say so: where no literal is in hand the layout's order is
@@ -53,8 +52,7 @@
 // layout is one order, and a literal can be written in any of them: with the
 // layout as it stands, `{ c, a, b }` agrees with node and `{ a, b, c }` of the
 // same type does not -- which was true of *both* until the order stopped being
-// read off the layout. `tests/agreements/key-order-of-an-extended-
-// interface` holds that second case and agrees as of record 0342.
+// read off the layout. Record 0342 shows the second order agreeing.
 //
 // So what this file guards is narrower and worth stating plainly: **the layout
 // of an extended interface is derived-first, and changing it costs more than it

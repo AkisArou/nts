@@ -14,8 +14,8 @@
 //
 // Worth keeping because the failure was invisible from the pass count. The
 // module was green on both its tests with a name missing from its surface, so
-// `sweep.mjs` annotates a green row with whatever its `shape.mjs` needs and the
-// addon does not publish. That annotation existed for this.
+// the addon sweep compared the shim's requirements with the exports directly.
+// That comparison found the missing name.
 export const version = "2.1.0";
 
 export function decode(input: string): string {

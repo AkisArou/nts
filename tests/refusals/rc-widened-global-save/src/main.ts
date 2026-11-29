@@ -36,7 +36,7 @@
 // this time they are. (`process` is the sixth and fails on something else: two
 // globals colliding with C header names.)
 //
-// It surfaced because `counted-lane.sh` had never run over more than nine
+// It surfaced because the reference-counted addon lane had never run over more than nine
 // modules. Eleven more started building and the set moved under it; the lane
 // covered all twenty for the first time on 2026-09-08 and these came out.
 

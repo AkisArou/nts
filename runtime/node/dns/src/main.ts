@@ -164,7 +164,7 @@ function validateStringWithoutNullBytes(value: unknown, name: string): void {
  * Declared fields rather than four assignments through a
  * `Record<string, unknown>` cast. The cast version was correct on the
  * interpreted lane and refused on the compiled one -- "`errno`, which `Error`
- * does not declare" -- and `cascade-reach.mjs` put three functions behind it.
+ * does not declare" -- and a refusal reach probe put three functions behind it.
  * An object with a fixed layout is what the backend can carry, and it is the
  * better TypeScript either way: the cast erased every one of these names from
  * the checker.
@@ -475,9 +475,8 @@ export const CANCELLED = "ECANCELLED";
 // The platform's own `AI_*`, because `dns.c` assigns `hints` straight to
 // `ai_flags`. These were 1024 and 256, which are `AI_NUMERICSERV` and `AI_IDN` --
 // so `lookup(host, { hints: dns.ADDRCONFIG })` asked for a numeric service and
-// `dns.ALL` asked for IDN. Found by `surface-diff.mjs`, which compares published
-// values against node and had never been run on this module; node publishes 32,
-// 16 and 8, and node is right because these are the host's numbers.
+// `dns.ALL` asked for IDN. A comparison found that Node publishes the host's
+// values of 32, 16 and 8.
 export const ADDRCONFIG = 32;
 export const ALL = 16;
 export const V4MAPPED = 8;

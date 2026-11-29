@@ -25,9 +25,7 @@
 //
 // `lacks-c nts_array_element` — that the view read below is not routed. It
 // guards the *decision*, not the defect, because a fixture cannot assert an
-// abort: the process is gone before anything can read the result. The
-// answer-level record for what these two do belongs in `agreements/`, which is
-// the Node lane's directory and built for exactly that.
+// abort: the process is gone before anything can read the result.
 //
 // **Controlled when written**, by adding the routed read from the example to
 // this file and re-running:

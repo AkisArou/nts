@@ -3950,8 +3950,7 @@ fn declare_value_exports(
 ///
 /// A field whose type cannot cross is skipped rather than refusing the class:
 /// the alternative loses the methods too, and a class with most of its data is
-/// worth more than no class. `Skipped` records each one, so `sweep.mjs` can
-/// still say what is missing.
+/// worth more than no class. `Skipped` records each omitted field.
 fn field_accessors(
     layout: &hir::Layout,
     instance: &str,

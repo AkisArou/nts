@@ -8,13 +8,13 @@
 // directory**, because the caller sets `NTS_ADDON_OUT` in the environment and
 // nothing says it was ignored.
 //
-// That happened. `unusable-exports.mjs` reported ten published functions whose
+// That happened. An export usability probe reported ten published functions whose
 // `length` disagrees with their own arity check -- `os.getPriority` length 0
 // demanding 1, all of punycode, `url.isURL` -- and it was written up as a
 // direct consequence of the wrapper's new length rule, three sentences from
 // being sent to the compiler lane as evidence their fix was wrong. Rebuilding
 // one module into a private directory made every row vanish. Three other
-// instruments had the same defect, and `sweep.mjs` was additionally *writing*
+// instruments had the same defect, and the addon sweep was additionally *writing*
 // `$module.gap` into the shared directory.
 //
 // The general form is worth more than the four fixes: **an output-directory

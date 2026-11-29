@@ -1,8 +1,5 @@
 # `tooling/conformance`
 
-Sixty-three scripts, 129 fixtures and 23 agreement cases, and a new session needs about six of the
-scripts. This says which six, and what the rest are for when you reach them.
-
 ## Two lanes, and they answer different questions
 
     check.sh <module> --ts            the TypeScript on node, no compiler needed
@@ -22,54 +19,25 @@ score zero there. As of 2026-09-09 the two read:
 so every remaining difference between them is the compiler, and a new failure in
 the first column is the more urgent of the two by a distance.
 
-**A test that passes on one lane and fails on the other is a finding**, and the
-direction matters. Passing interpreted and failing compiled is the ordinary gap;
-`prize.mjs` counts it. Passing *compiled* and failing *interpreted* cannot be a
-compiled capability the TypeScript lacks -- the compiled lane is built from that
-TypeScript -- so it is an assertion holding for a reason other than the one it
-states. `prize.mjs` calls that `INVERTED` and it has been right twice.
-
-## The instruments, and what each exists because of
-
-Every one of these was written after something was reported wrongly. The reason
-is in the file's own header; the summary is here so you know what to reach for.
+## Instruments
 
 | script | question it answers |
 | --- | --- |
 | `blockers-check.mjs` | do the filed compiler blockers still reproduce? |
 | `build-floor.sh` | did a module that used to compile stop, or start? |
-| `cascade-reach.mjs` | which single refusal, if fixed, unblocks the most? |
 | `c-tests.sh` | does the hand-written C behave, without its module compiling? |
 | `self-oracle.mjs` | is a test comparing the module under test with itself? |
 | `shape-blindspot.mjs` | does a `shape.mjs` supply a value it should pass through? |
 | `honours-addon-out.mjs` | which instruments measure the shared artifact directory by accident? |
 | `refusal-census.mjs` | which lowering roots are worth the most, counted by cause? |
-| `arity-agreement.mjs` | does a published function's `length` match the arity it demands? |
-| `native-half.mjs` | which declared bindings have no C anywhere? |
 | `next-pass.mjs` | what stands in front of the next compiled pass in each module? |
-| `agreement.mjs` | does a compiled program answer what node answers? |
-| `standin-blindspot.mjs` | which bindings can no lane disagree with node about? |
-| `binding-abi-audit.mjs` | does every `declare function` match its C prototype? |
-| `counted-lane.sh` | does reference counting change any answer? |
-| `pinned-tree.sh` | a worktree pinned at one commit, for a measurement that must not move |
-| `sweep.mjs` | all of the above, plus the per-module compiled result |
 | `interpreted-lane.sh` | does the implementation still pass everything it runs? |
-| `axis-controls.mjs` | is a compiled pass behaviour, shape-only, or hollow? |
-| `hidden-exports.mjs` | does the shim drop a name the addon publishes? |
-| `surface-diff.mjs` | is a published value node's value, and does the function have node's arity? |
-| `unusable-exports.mjs` | can a published name be called with anything? |
-| `reference-boundary.sh` | which references cross the wrapper, in each direction? |
-| `blocking-files.mjs` | which files' refusals sit on the most modules' paths? |
-| `last-mile.mjs` | where does each module's chain of refusals currently end? |
-| `prize.mjs` | which files pass interpreted and fail compiled, and on what name? |
 
-## Four things this directory has learned the hard way
+## Interpreting results
 
 **A check with no demonstrated failure is a claim.** Every instrument here
 should be run once against a deliberately broken input before its result is
-believed. `counted-lane.sh` carried a guard for nine months that *could not
-fire*: `$(grep -c ... || echo 0)` yields `"0\n0"`, the `-eq` test errors, and
-the `if` falls through — in exactly the case the guard existed for.
+believed.
 
 **A result must distinguish absence-of-problem from absence-of-measurement.**
 Five instruments here have failed that way, each by a different mechanism: a
@@ -86,11 +54,6 @@ examined.** The two zeros are otherwise the same sentence.
 module under test for both spellings, so a test that requires both is comparing
 one thing with itself. One did, and passed for it. Use a child `node -p` when
 you need node's own answer; `self-oracle.mjs` checks for the rest.
-
-**A pinned worktree costs 0.07 seconds.** Not a `node_modules` install — 256K of
-`.tsbuild` directories. Three sessions commit into this checkout continuously,
-and a sweep that reads source as it goes will read two different trees and say
-nothing about it.
 
 ## Filing a compiler blocker
 

@@ -61,9 +61,9 @@
 // `could not gather the rest arguments`. The same substitution still happens for
 // an ordinary scalar parameter, which is the far more common shape.
 //
-// # Why this is not in `agreements/`
+// # Why the test calls the addon from Node
 //
-// It was written there first and could not be expressed. An agreement case runs
+// The initial comparison could not express this. A compiled-only case runs
 // inside the compiled program, and reading the message means catching the throw
 // -- and **an exception does not cross a call frame**, so the `try` never
 // catches and the case reports the exception defect instead of this one.

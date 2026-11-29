@@ -1129,7 +1129,7 @@ impl FuncBuilder<'_> {
         // lower to a lookup that missed; it did not lower to a lookup.
         //
         // The absent case agreed, which is why nothing caught it -- `false` is
-        // the right answer there. The Node lane's `agreement.mjs` found it with
+        // the right answer there. The original Node comparison found it with
         // `Object.hasOwn`, `o["a"]` and `Object.keys` as controls, all of which
         // were already right: the object was correct and only `in` was not.
         //

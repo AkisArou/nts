@@ -69,7 +69,7 @@ FLOOR="assert async_hooks buffer child_process console crypto dgram diagnostics_
 # reads 0 passed and `--sabotage` reads the same. A hollow lane, named here rather
 # than counted as a green zero.
 #
-# `cascade-reach.mjs dns` names the three, and the build's own NTS1001 lines say
+# A refusal reach probe named the three, and the build's own NTS1001 lines say
 # why. All three are lowering gaps and **two of them are the same gap**:
 #
 #   lookup         `nextTick`, refused at `internal/tick.ts:57` --
@@ -84,7 +84,7 @@ FLOOR="assert async_hooks buffer child_process console crypto dgram diagnostics_
 #
 # An earlier version of this comment blamed the module-scope `WeakMap` in
 # `internal/async-hooks.ts` for `lookup`. That was wrong, and the mistake is worth
-# recording: `cascade-reach.mjs` listed `trackPromise` (cone 11, and that one *is*
+# recording: the reach probe listed `trackPromise` (cone 11, and that one *is*
 # the WeakMap) and `nextTick` as two separate primary refusals, and I read the
 # larger cone as the cause of the smaller. The instrument said "could not attribute
 # a shape to this one by line range" for `nextTick` and I supplied a shape from the

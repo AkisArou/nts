@@ -15,7 +15,7 @@
 // reasonable behaviour and the wrong one, and being self-consistent is exactly what hid it: every
 // internal check agreed with every other.
 //
-// Found by `differential-ts.mjs` the first run after it could await a spec -- 719 of 4,024
+// An asynchronous comparison against Node found it on 719 of 4,024
 // generated paths diverged here and nowhere else. Node's own suite does not reach it, because a
 // trailing slash on a file through `fs.promises.realpath` is not a case anyone wrote down.
 "use strict";

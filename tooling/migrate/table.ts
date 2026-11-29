@@ -20,7 +20,6 @@ export const MOVES: Move[] = [
   { from: "examples", to: "tests/programs", each: true, except: ["interop", "gjs-corpus", "workspace"] },
   { from: "tooling/conformance/blockers", to: "tests/refusals" },
   { from: "tooling/conformance/outcomes", to: "tests/outcomes" },
-  { from: "tooling/conformance/agreements", to: "tests/agreements" },
   { from: "tooling/memory/cases", to: "tests/memory" },
   { from: "tooling/wasm/fixtures", to: "tests/wasm" },
   { from: "tooling/wasm/bench", to: "benchmarks/wasm" },

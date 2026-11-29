@@ -1,11 +1,8 @@
 // Every name node has on these prototypes is still on ours.
 //
-// **This is the direction an export diff does not check.** `sweep.mjs` audits
-// names that are *absent from the shape* — what the module fails to export. It
-// has never once asked whether a name that should be on a **prototype** still
-// is. Those are different surfaces: a class can be exported, constructed,
-// `instanceof`-correct and answer every value correctly while a method has
-// quietly moved off its prototype.
+// The export surface and the prototype surface need independent checks.
+// A class can be exported, constructed, `instanceof`-correct and answer every
+// value correctly while a method has quietly moved off its prototype.
 //
 // The web-platform lane hit exactly this from the other side today. Their suite
 // checked that no *extra* names appear on a cleared prototype and never that

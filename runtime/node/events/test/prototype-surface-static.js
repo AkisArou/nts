@@ -1,10 +1,9 @@
 // Every name node has on `EventEmitter.prototype` is still on ours.
 //
-// The direction an export diff does not check. `sweep.mjs` audits names absent
-// from the *shape* — what a module fails to export — and has never asked whether
-// a name that should be on a **prototype** still is. A class can be exported,
-// constructed, `instanceof`-correct and answer every value correctly while a
-// method has quietly moved off its prototype, and nothing upstream would notice:
+// The export surface and the prototype surface need independent checks.
+// A class can be exported, constructed, `instanceof`-correct and answer
+// every value correctly while a method has quietly moved off its prototype.
+// The upstream suite can miss that:
 // node's tests call `emitter.on(...)`, which works identically whether `on` is
 // on the prototype or an own property of every instance.
 //

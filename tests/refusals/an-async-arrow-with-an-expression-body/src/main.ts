@@ -43,7 +43,7 @@
 //
 // # How it was found, which is the part worth keeping
 //
-// Not by looking for it. `agreements/async-and-array-seams` is a sweep of eight
+// The original comparison swept eight
 // ordering and method questions -- does a statement after an `await` run later,
 // do two awaits resume in order, does `indexOf` fail to find `NaN` -- and the
 // whole case file reported **DID NOT LINK**. The sweep found a compiler defect

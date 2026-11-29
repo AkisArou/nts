@@ -34,11 +34,8 @@
 //
 // A file that writes one type `{ a, b, c }` in one function and `{ c, a, b }` in
 // another has no single layout that satisfies both. Those types are left in the
-// checker's order and the divergence is
-// `tests/agreements/key-order-of-an-extended-interface`, which
-// runs and disagrees on purpose. That is a fact about JavaScript rather than
-// about this compiler: insertion order is per *object*, and a layout is per
-// type.
+// checker's order. In JavaScript, insertion order belongs to each object.
+// The layout is shared across the type.
 //
 // The information was never lost, which is what made this cheap. The JVM lane
 // read its own bytecode and found the field sets at an allocation site already

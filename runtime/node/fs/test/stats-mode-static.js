@@ -89,7 +89,7 @@ const carried = new fs.Stats(...VALUES);
 //     compiled       14 -- a `Date` is a reference and cannot cross outward
 //
 // Asserting exactly fourteen passed compiled and failed interpreted, which is
-// the direction `prize.mjs` calls INVERTED: right answer, wrong reason. Node's
+// the reverse of the usual gap. Node's
 // own `test-fs-stat-date.mjs` asserts only that `Object.keys` *includes*
 // `atime` and `mtime`, after reading them -- so the eager assignment is the
 // closer approximation of what node's suite observes, and a plain getter that

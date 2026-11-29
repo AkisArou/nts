@@ -21,10 +21,8 @@ export function shape(exports) {
   // one message, at load, for tests that never touch `constants`. **A shape that
   // throws on a missing export reports one fact about the addon and hides seven.**
   //
-  // Absence is not being swallowed here: `sweep.mjs` computes the names a
-  // module's shape needs against the names its addon publishes and reports the
-  // difference, so a missing `constants` is already named by the instrument
-  // whose job that is. What this stops is one absence masquerading as total
+  // Comparing the shape's requirements with the addon's exports can identify
+  // a missing `constants` independently. This keeps one absence from masquerading as total
   // failure.
   const rawConstants = exports.constants;
   const constants = rawConstants === undefined

@@ -70,7 +70,7 @@ const ours = new Set(Object.keys(mod));
 // **Three left this list on 2026-09-14 and the reasons they carried are worth keeping.**
 //
 //   _extend      read "deprecated in node since v6; nothing needs it yet". Something did:
-//                `differential-ts.mjs` calls it and read `absent` against node's answer on
+//                A Node comparison called it and read `absent` against node's answer on
 //                every input.
 //
 //                **It does not reach a backend, and the note that said otherwise was wrong.**

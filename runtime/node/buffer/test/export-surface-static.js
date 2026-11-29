@@ -19,8 +19,8 @@
 // `shape.mjs` cannot build a surface from three exports. That is the module's
 // state and not a defect in the test, but it is worth saying plainly -- a test
 // cannot report what a module is missing if the module is missing too much to
-// load. The count that works today is `sweep.mjs`'s `absent:` line, which reads
-// the addon's keys directly and needs no shim.
+// load. Comparing the addon's keys directly can measure missing exports even
+// when the shim cannot load.
 //
 // It becomes the useful check the moment `buffer` publishes enough to be
 // shaped, and it fails under `--sabotage` today, naming all fourteen.

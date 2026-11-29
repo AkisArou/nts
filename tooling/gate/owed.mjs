@@ -541,7 +541,7 @@ export const RULES = [
   },
   {
     name: "standalone native conformance probes",
-    when: p => /^tooling\/conformance\/(?:agreement\.mjs|binding-probe\.sh|fuzz-runtime\.mjs|reference-boundary\.sh|native-link\.mjs)$/.test(p),
+    when: p => /^tooling\/conformance\/(?:binding-probe\.sh|fuzz-runtime\.mjs|native-link\.ts)$/.test(p),
     settled: true,
     steps: ["tooling"],
     arms: [{ kind: "answers", asks: "does the affected probe still build and run through the shared native plan", run: "run its focused fixture or module mode from the committed tree; retain its status and stdout" }],
@@ -693,13 +693,6 @@ export const RULES = [
     settled: true,
     steps: [],
     arms: [{ kind: "valid", asks: "the provider's standalone tests, ICU witnesses and data generators, outside the gate", run: "runtime/ecmascript/tests; runtime/ecmascript/tools/icu.ts; runtime/ecmascript/tools/generate-lunisolar-data.ts" }],
-  },
-  {
-    name: "standalone agreement fixtures",
-    when: (/** @type {string} */ p) => p.startsWith("tests/agreements/"),
-    settled: true,
-    steps: [],
-    arms: [{ kind: "answers", asks: "the standalone agreement reader, outside the gate; migrate/table.ts names destinations only", run: "node tooling/conformance/agreement.mjs" }],
   },
   {
     name: "benchmark comparator harnesses",

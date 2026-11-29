@@ -608,7 +608,7 @@ try {
   // `internals()` and `testBindings()` each received the **real** exports, so a
   // test reaching `internal/async_hooks` saw a fully working module while the
   // public surface was empty -- and passed, and was counted hollow by
-  // `axis-controls.mjs` for it. Found by writing a file that exercises the
+  // a compiled-lane control for it. Found by writing a file that exercises the
   // async id stack and having the hollow check flag my own test.
   //
   // The claim this control makes is "a file that passes under this passes

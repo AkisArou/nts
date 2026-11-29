@@ -7,9 +7,8 @@
 #
 # `tooling/conformance` holds nine instruments that compare this profile with node, or
 # audit the lists that decide what gets compared. On 2026-09-14 **not one of them was
-# invoked by anything** -- not by the gate, not by another script. `blockers-check.mjs`
-# is in `tooling/gate/all.sh` and `differential-addon.mjs` is reached from
-# `counted-lane.sh`; the rest ran only when a person remembered them.
+# invoked automatically**. The checks below give the gate a regular way to
+# catch these divergences and audit its test selections.
 #
 # Running them once that day found a real correctness bug that node's whole suite does
 # not reach -- `isDeepStrictEqual` never compared symbol keys, so `{ [s]: 1 }` and
@@ -37,9 +36,6 @@
 # It runs 150 programs here rather than its default 300, which is **20 seconds against the
 # other four checks' one**. That is the whole cost of this step and it buys the only
 # regression check on scheduling order; run it with no argument for the wider sweep.
-#
-# `differential-ts.mjs --all` is excluded for cost rather than doubt -- it is minutes,
-# not seconds, and it is clean over 22 modules.
 #
 # `fuzz-statements` joined on 2026-09-21, and it is the expensive one at ~40 seconds
 # for 40 cases. It is here because `fuzz-expressions` beside it had gone quiet in the

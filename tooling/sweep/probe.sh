@@ -112,7 +112,7 @@ fi
 #
 # A hardcoded list is a second derivation of "what does the emitter produce",
 # and the emitter is the one that knows. `*.c` asks it.
-( cd "$D/out" && node "$root/tooling/conformance/native-link.mjs" "$compiler" cc \
+( cd "$D/out" && node "$root/tooling/conformance/native-link.ts" "$compiler" cc \
   -std=c11 -O2 -I. *.c -lm -o program ) 2>/dev/null || true
 if [ ! -f "$D/out/program.c" ]; then
   printf '  %-34s node=%s  NO C WAS WRITTEN\n' "$label" "$ns"

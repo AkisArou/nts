@@ -45,10 +45,6 @@
 // `util/src/types.ts` there is not one `value.`, `value[` or `value(`: they
 // classify and never dereference. `buffer.isUtf8`, `buffer.isAscii` and
 // `url.isURL` are the same wall.
-//
-// `tooling/conformance/reference-boundary.sh` is the standing version of this,
-// with the outward direction beside it and a guard that stops the run if
-// `unknown` and `object` ever disagree.
 
 // Control: a Map built here, held erased, and brand-checked here.
 export function classifyInternal(): boolean {

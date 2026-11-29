@@ -6,10 +6,9 @@
  * for a reason that no longer holds -- which is indistinguishable, in every
  * count this profile keeps, from a test that does not exist.
  *
- * Nothing re-examines them. `sweep.mjs` checks that every entry has a reason
- * and names a file the suite has; neither question is whether the reason is
- * still true. Twelve of the 429 entries are conditional on something being
- * absent, and an absence is exactly the kind of fact that stops being one.
+ * Checking that each entry names an existing test and gives a reason leaves
+ * open whether that reason still holds. Twelve of the 429 entries still rely
+ * on a particular export being absent.
  *
  * **Controlled rather than trusted.** Pointed at a synthetic line reading
  * "skipped because `hostname` is absent" against `os`, which publishes
@@ -54,7 +53,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 // `target/node` is shared with the other sessions in this tree, so a run that
 // names it reads whatever they last wrote. `NTS_ADDON_OUT` is the variable
-// `build.sh`, `loads.sh` and `axis-controls.mjs` take; the default is unchanged.
+// `build.sh` and `loads.sh` take; the default is unchanged.
 const ADDON_DIR = process.env.NTS_ADDON_OUT ?? resolve(ROOT, "target/node");
 const require = createRequire(import.meta.url);
 // `has no ... module` earns its place the hard way: added as an `UNIMPLEMENTED` pattern first,

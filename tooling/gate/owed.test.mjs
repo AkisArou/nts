@@ -1092,7 +1092,7 @@ test("bundled native dependencies owe their executed ELF and algorithm guards", 
     assert.ok(!rules.some(rule => rule.full), `${path} has an explicit dependency rule`);
   }
   assert.ok(!owed([{path:"tooling/conformance/node-deps.mjs",added:true}]).some(rule => rule.full), "shared plan has actual gate readers");
-  const standalone = owed([{path:"tooling/conformance/native-link.mjs",added:true}]);
+  const standalone = owed([{path:"tooling/conformance/native-link.ts",added:true}]);
   assert.ok(!standalone.some(rule => rule.full), "standalone link wrapper has a focused witness obligation");
   assert.ok(standalone.some(rule => rule.name === "standalone native conformance probes"));
 });

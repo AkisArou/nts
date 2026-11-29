@@ -21,7 +21,7 @@ export function shape(exports) {
   // `env` was published as a *name* and its value was `undefined`. The sentence
   // that stood here -- "105 keys, all matching node" -- is a claim about the
   // value, and nothing had ever read the value: `Object.keys(require(...))`
-  // answers `["env"]` either way, and `hidden-exports.mjs` asks about presence.
+  // answers `["env"]` either way, as do other presence checks.
   // So every test reading `process.env.PATH` got a `TypeError` on `undefined`
   // rather than a missing export it could report, which is the
   // present-and-throwing failure `querystring/shape.mjs` records four

@@ -15,7 +15,7 @@ export function shape(exports) {
   // compiled `querystring` publishes `escape`, which is node's and answers
   // exactly what node answers -- `a b` to `a%20b`, `a+b` to `a%2Bb`, the emoji
   // to `%F0%9F%98%80` -- and the shape discarded it because `QueryString` is
-  // absent. `hidden-exports.mjs` reported it as `NOT PUBLIC escape: function`.
+  // absent. An export audit found the shim dropping an addon export.
   //
   // Third time for this shape: `stream` and `process` carry the same
   // correction, and `os/shape.mjs` records the throwing version of it. The

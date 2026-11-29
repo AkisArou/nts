@@ -29,7 +29,7 @@ cd "$root"
 
 # `target/node` is shared with the other sessions in this tree, so a run that
 # names it reads whatever they last wrote. `NTS_ADDON_OUT` is the variable
-# `build.sh` and `axis-controls.mjs` take; the default is unchanged.
+# `build.sh` also takes; the default is unchanged.
 #
 # This check is the one that has contradicted a wrong table before -- it caught
 # thirteen false `did not build` rows from a deleted pin -- so it is worth it

@@ -7,7 +7,7 @@
 import { quoteJSONString } from "../../../../runtime/ecmascript/src/json/text.ts";
 
 // The lone surrogate is made, not written: a literal holding one does not
-// reach the compiler as written (tests/agreements/a-lone-surrogate-in-a-string).
+// reach the compiler as written.
 const KEYS = [
   "id",
   "name",

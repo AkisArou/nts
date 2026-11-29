@@ -46,7 +46,7 @@
 // checks, which makes it a rewrite of correct source to hide a refusal rather
 // than a fix.
 //
-// Reach, measured with `tooling/conformance/cascade-reach.mjs` on 2026-09-08:
+// Refusal reach measured on 2026-09-08:
 // this is `uvException` in `runtime/node/internal/uv.ts`, whose cone is **30
 // functions** in the `fs` program.
 

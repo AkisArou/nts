@@ -14,7 +14,7 @@ mkdir -p "$c_output" "$compiler_tmp"
   cargo run -q -p nts-cli -- emit-c "$project" --out "$c_output"
 )
 
-TMPDIR="$compiler_tmp" node "$workspace_root/tooling/conformance/native-link.mjs" \
+TMPDIR="$compiler_tmp" node "$workspace_root/tooling/conformance/native-link.ts" \
   "${NTS_BIN:-$workspace_root/target/debug/nts}" cc -std=c11 -O3 -fno-lto -Wno-attributes -I"$c_output" \
   "$c_output/program.c" \
   "$c_output/nts_runtime.c" \

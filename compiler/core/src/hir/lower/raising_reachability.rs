@@ -146,7 +146,7 @@ impl Reached {
 /// `try { f() } catch` then saw a callee that cannot raise, compiled, and threw
 /// where node answers 5.
 ///
-/// Measured: `agreements/a-throw-across-a-call`'s `throwAcrossAnArrow` was a
+/// Measured: the `throwAcrossAnArrow` comparison against Node was a
 /// **wrong answer** rather than a refusal, on every binary before 2026-09-23,
 /// while its two siblings spelled `function` were correctly refused. Three
 /// spellings of one program and two of them right, which is the shape

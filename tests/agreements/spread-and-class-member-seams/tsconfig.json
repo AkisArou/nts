@@ -1,4 +1,0 @@
-{
-  "extends": "../../refusals/tsconfig.base.json",
-  "compilerOptions": { "rootDir": "." }
-}

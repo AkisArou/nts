@@ -81,7 +81,7 @@
 // The wrongness only appears when the **host** passes a value the parameter's
 // type does not admit, so it cannot be written inside the compiled program:
 // TypeScript will not let a `string` reach a `number | undefined` parameter, and
-// an `agreements/` case runs entirely inside. The `calls` form is the host, which
+// a compiled-only comparison runs entirely inside. The `calls` form is the host, which
 // is where the bad argument has to come from.
 //
 // The expectation asserts what is true now -- a number that is neither the
