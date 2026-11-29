@@ -106,17 +106,10 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
 /// whichever function first needs it and the set is not complete until every
 /// function has been lowered.
 ///
-/// **And not until the stack checks are placed.** Preparation runs it after
-/// `hir::stack_checks`, which on a native backend lays out the `RangeError`
-/// a stack overflow throws when no source `new` made one. Pruned at the end of
-/// lowering, `e instanceof RangeError` on the caught value of an overflowing
-/// recursion was `false`, and `e as Error` failed its class assertion
-/// (`tests/outcomes/a-caught-stack-overflow-is-a-range-error-no-source-made`).
-///
 /// The operand is left where it is. It is an already-computed value in the same
 /// block, and the ops that produced it keep whatever effects they had; only the
 /// test itself goes.
-pub(in crate::hir) fn prune_class_tests(program: &mut Program) {
+pub(super) fn prune_class_tests(program: &mut Program) {
     // A class extending a typed array has a descriptor and no layout.
     let laid_out: std::collections::HashSet<TypeId> = program
         .layouts

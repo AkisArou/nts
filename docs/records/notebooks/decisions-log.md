@@ -5631,12 +5631,23 @@ to the classes laid out by its end, and the stack checks lay out `RangeError`
 later, so `e instanceof RangeError` was `false` and `e as Error` failed its
 assertion. That held for a named recursion, one through a `sort` callback and
 one caught at module scope alike, so lowering's raisers could not decide it:
-only the prepared program's cycles know where a check goes. The prune now runs
-in preparation, after the stack checks
+only the prepared program's cycles know where a check goes. The prune moved
+to preparation, after the stack checks
 (`tests/outcomes/a-caught-stack-overflow-is-a-range-error-no-source-made`).
-The limit keeps the default TLS model, as the approval asked. `initial-exec`
-in a library node `dlopen`s draws on glibc's static TLS surplus, and a load
-fails once that is spent. An addon pays for it: a `-fPIC -shared` fib calls
+The second review found that this fixed one decision and left the cause:
+`String(e)` of the same caught value refused, because lowering decides each
+class's printer, like its tests, identity and record parent, from the layouts
+at its end. So lowering now lays out the provided `RangeError` in every program,
+through the same `provided_class` path `"x".repeat(-1)`'s error takes. Every
+one of those decisions sees it, the prune is back where it was, and the stack
+checks look the class up (`tests/outcomes/a-caught-stack-overflow-prints-as-node-prints-it-no-source-made`).
+Whether something can catch the overflow depends on the backend and product,
+which a lowered program does not know, so the class is in every program.
+The limit keeps the default TLS model, a change from the approval, which
+named `initial-exec`. `initial-exec` puts a library's whole thread-local
+block in glibc's static TLS surplus: a C host failed its fourth load of a
+544-byte block, while node loaded sixty, so the risk is shown for a C host
+and not for node. An addon pays for the default: a `-fPIC -shared` fib calls
 `__tls_get_addr` on every check, 2.05x main's instructions where an executable
 pays 1.03x, and TLS descriptors would make it 1.32x (#1174). And a recursive
 builder's tree is now held for the builder's own raise, not for its caller's

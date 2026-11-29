@@ -1,8 +1,9 @@
 //! Build supplied Error values and emit the guards that raise them at builtin use sites.
 
 use super::{
-    Absent, BinOp, Branch, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId, OpKind,
-    Origin, SemanticSnapshot, Terminator, TypeId, ValueId, provided, syntax, type_bases,
+    Absent, BinOp, Branch, Diagnostic, FuncBuilder, HirType, Layout, LayoutCollector, ManagedType,
+    NodeId, OpKind, Origin, Program, SemanticSnapshot, Terminator, TypeId, ValueId, provided,
+    syntax, type_bases,
 };
 
 /// The runtime-provided errors by checker identity and by synthesized one, each
@@ -275,23 +276,11 @@ impl FuncBuilder<'_> {
         // Where both exist they are one class: `collect_layouts` merges two
         // error layouts of the same name, and refuses only two of different
         // names.
-        let found = self
-            .type_named(class)
-            .and_then(|ty| self.provided_layout(ty).map(|layout| (ty, layout)));
-        let (ty, layout) = if let Some(found) = found {
-            found
-        } else {
-            {
-                let Some(index) = crate::hir::builtin::error_index(class) else {
-                    return Err(self.unsupported(
-                        id,
-                        &format!("a thrown `{class}`, which this compiler does not provide"),
-                    ));
-                };
-                let ty = crate::hir::provided_error_type(index);
-                let layout = self.layout_for_provided_error(ty, class);
-                (ty, layout)
-            }
+        let Some((ty, layout)) = self.provided_class(class) else {
+            return Err(self.unsupported(
+                id,
+                &format!("a thrown `{class}`, which this compiler does not provide"),
+            ));
         };
         let origin = self.origin(id);
         let object = HirType::Managed(ManagedType::Object(ty));
@@ -304,6 +293,19 @@ impl FuncBuilder<'_> {
             self.field_set(error, at, value, &origin);
         }
         Ok(error)
+    }
+
+    /// The type and layout of the provided error class `class`: the snapshot's
+    /// where the program named it, the synthetic one where it did not. `None`
+    /// for a class this compiler does not provide.
+    pub(super) fn provided_class(&mut self, class: &str) -> Option<(TypeId, Layout)> {
+        let found = self
+            .type_named(class)
+            .and_then(|ty| self.provided_layout(ty).map(|layout| (ty, layout)));
+        found.or_else(|| {
+            let ty = crate::hir::provided_error_type(crate::hir::builtin::error_index(class)?);
+            Some((ty, self.layout_for_provided_error(ty, class)))
+        })
     }
 
     /// The layout of a class this compiler provides, if `ty` names one.
@@ -810,4 +812,31 @@ impl FuncBuilder<'_> {
         self.terminate(Terminator::Unreachable);
         self.switch_to(carry_on);
     }
+}
+
+/// Lay out the `RangeError` a native stack check throws, in every program.
+///
+/// **Here, with every other class, and not where the check is placed.** The
+/// checks go where the prepared program's calls close a cycle, which only
+/// preparation knows: lowering's graph has no node for a callback a builtin
+/// runs. But what a program does with a class -- how it prints, which tests
+/// it passes, its identity, its record parent -- is decided from the layouts
+/// as lowering ends. A class first laid out during preparation had none of
+/// that: `String(e)` of a caught overflow refused, and `e instanceof
+/// RangeError` folded to `false` (`tests/outcomes/a-caught-stack-overflow-is-
+/// a-range-error-no-source-made`, `...-printed-no-source-made`).
+///
+/// In every program, because a lowered program is prepared for any backend
+/// and product, and whether something can catch the overflow is a fact of
+/// those. A program that never throws one carries its layout unused, as a
+/// program that never calls `"x".repeat` carries nothing less.
+pub(super) fn lay_out_stack_overflow_error(
+    layout_collector: &mut LayoutCollector,
+    builder: &mut FuncBuilder,
+    program: &mut Program,
+) {
+    builder
+        .provided_class(crate::hir::builtin::STACK_OVERFLOW_ERROR)
+        .expect("RangeError is a provided error class");
+    layout_collector.collect(program, std::mem::take(&mut builder.layouts).into_layouts());
 }

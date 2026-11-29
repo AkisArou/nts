@@ -119,6 +119,10 @@ pub(super) fn is_error(name: &str) -> bool {
     ERRORS.contains(&name)
 }
 
+/// The class a native stack check throws when the stack is exhausted, as node
+/// throws it. Every program lays it out (`lower::provided_errors`).
+pub(super) const STACK_OVERFLOW_ERROR: &str = "RangeError";
+
 /// Which provided error class a name is, by position in [`ERRORS`].
 ///
 /// The position is the class's identity as a *value*: it picks the token type

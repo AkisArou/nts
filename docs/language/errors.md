@@ -213,9 +213,11 @@ from them on demand ([Decisions](#decisions)).
     recursion's prologue onto its frameless base case.
   - **One compare and one branch** against a `_Thread_local` limit, which an
     executable addresses as directly as a global. An addon reaches it through
-    the default TLS model, a `__tls_get_addr` call per check, because
-    `initial-exec` in a library node `dlopen`s takes glibc's static TLS
-    surplus and fails the load once that is spent (#1174). A limit per thread, because
+    the default TLS model, a `__tls_get_addr` call per check.
+    `initial-exec` would put the library's whole thread-local block in
+    glibc's fixed static TLS surplus, and a host that `dlopen`s several such
+    libraries fails a load once that is spent. Whether an addon, which only
+    node loads, takes `initial-exec` is #1174. A limit per thread, because
     an addon runs on node's main thread and its workers' own stacks; set on
     each thread's first check from that thread's stack. The cold half keeps
     every register its caller holds (`preserve_most`), so the frame saves
@@ -234,10 +236,13 @@ from them on demand ([Decisions](#decisions)).
   - **The check keeps every borrow:** it and the uncaught stop store nothing
     and run no program code (`runtime::READS_THE_STACK`), so a field passed
     to the next call (`sum(tree.left)`) is not retained across the check.
-  - **The thrown error is a class the program has:** the stack checks lay
-    out `RangeError` where no source made one, and the program's class tests
-    are pruned after them, so a caught overflow is `instanceof RangeError`
-    and `Error`, and a cast to either holds.
+  - **The thrown error is a class the program has:** lowering lays out the
+    provided `RangeError` in every program, through the path a builtin's
+    thrown error takes, because a lowered program is prepared for any backend
+    and only preparation knows where a check goes. Every decision lowering
+    makes of a class therefore covers it: a caught overflow prints as node
+    prints it, is `instanceof RangeError` and `Error`, and a cast to either
+    holds. The stack checks only look it up.
   - **The thrown error leaves any call region whole:** it is built from
     immortal strings and moved to the heap by `nts_region_detach` when a
     region made it, so a recursive allocator keeps its region. The region

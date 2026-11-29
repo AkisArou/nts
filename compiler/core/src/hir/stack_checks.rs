@@ -48,7 +48,7 @@ use super::{
     runtime::STACK_CHECK_OR_EXIT, runtime::STACK_EXHAUSTED, zero_of,
 };
 
-const ERROR: &str = "RangeError";
+const ERROR: &str = builtin::STACK_OVERFLOW_ERROR;
 const MESSAGE: &str = "Maximum call stack size exceeded";
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
@@ -257,32 +257,11 @@ fn provided_type(program: &Program, name: &str) -> Option<TypeId> {
     })
 }
 
-fn range_error(program: &mut Program) -> ErrorLayout {
-    let ty = provided_type(program, ERROR).unwrap_or_else(|| {
-        let index = builtin::error_index(ERROR).expect("RangeError is a provided error class");
-        let ty = provided_error_type(index);
-        let base = provided_type(program, "Error");
-        let name = if program.layouts.iter().any(|layout| layout.name == ERROR) {
-            format!("{ERROR}{}", ty.0)
-        } else {
-            ERROR.to_owned()
-        };
-        program.layouts.push(Layout {
-            types: vec![ty],
-            interfaces: Vec::new(),
-            fields: builtin::error_fields(ERROR),
-            methods: Vec::new(),
-            base,
-            name,
-        });
-        program.classes.push(ClassIdentity {
-            symbol: provided_error_symbol(index),
-            name: ERROR.to_owned(),
-            source: None,
-            types: vec![ty],
-        });
-        ty
-    });
+/// The `RangeError` lowering lays out in every program
+/// (`lower::provided_errors::lay_out_stack_overflow_error`), with what it
+/// decides of every class: how it prints, which tests it passes.
+fn range_error(program: &Program) -> ErrorLayout {
+    let ty = provided_type(program, ERROR).expect("lowering lays out the stack overflow's error");
     let layout = program.layout(ty).expect("the provided error's layout");
     let fields = [("message", MESSAGE), ("name", ERROR)]
         .into_iter()

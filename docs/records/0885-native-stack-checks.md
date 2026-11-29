@@ -218,7 +218,7 @@ The review of `56b01b855a` asked for six changes. They are in `8b60e4fa06`.
 | --- | --- |
 | A test of a caught value folded to `false` | Class tests are pruned after the stack checks, in preparation, not at the end of lowering |
 | The fixture cited as matching node was a probe | Two outcome guards on C and LLVM, and the probe relabelled (above) |
-| The addon's thread-local model was not stated | The default model kept, stated in `errors.md` with its counts, and #1174 filed |
+| The addon's thread-local model was not stated | The default model kept, stated in `errors.md` with its counts, and #1174 filed; the second review's ask for a failing load is answered below |
 | The memory test was weakened | The carried case's exact assertion restored; the gap it met filed as #1173 and pinned by a test of its own |
 | A stale `outcome.json` | Deleted |
 | Tail calls that loop forever | Left to the coordinator: `errors.md` keeps a tail call a loop |
@@ -263,10 +263,27 @@ call; the candidate's check keeps each of its ten calls.
 Evidence: `review/tls/counts.csv` (`22570fbb9b511cc3825943b196bd7bbd0603c088df59c57cbde286c1cf23c413`) and `review/tls/counts2.csv` (`dd7886aaa7f1f0b865e4a9976ba6f6365d3821fb308ba113f5513031c3e63164`).
 
 `initial-exec` would make the addon's read as cheap as the executable's.
-But a library that node `dlopen`s takes it from glibc's static TLS surplus,
-and the load fails once that is spent. The addon therefore keeps the default
-model and pays a `__tls_get_addr` call per check. #1174 reads the limit
-without that call.
+The approved design named it. Shipping the default model instead is a change
+from the approval, made for a risk, which the second review asked to see
+shown:
+
+- An `initial-exec` variable marks the whole library `STATIC_TLS`, so its
+  entire thread-local block, not the one variable, must fit glibc's fixed
+  static TLS surplus. The fib library built from the runtime without LTO
+  (`nts_stack_limit` made `initial-exec`) has a 544-byte block (`0x220`).
+- A C host that `dlopen`s copies of it, with glibc 2.44, loads three. The
+  fourth fails with `cannot allocate memory in static TLS block`
+  (`review/tls-ie/c-load.out`, `9e18fcb2bc81f6a2048a2baa4a344cb177e4fdfc24dcc8fea3334b77d1eb6b0f`).
+- node 26.13.1's `process.dlopen` loads sixty copies. Each one fails only
+  at `did not self-register`, after the load succeeded
+  (`review/tls-ie/node-load60.out`, `e8725f219369a688456779dd82810c9138ee333e643bb7ec2a1ffa504d3bc72f`).
+  Why node has room the C host lacks is not established.
+
+The risk is therefore shown for a library that a C host loads, and not seen
+in node, the only host of an addon. Whether an addon takes `initial-exec`
+(1.03× on this row, against 2.05×) while a shared library keeps the default
+is #1174's decision. It is the coordinator's to weigh. Library:
+`review/tls-ie/libie.so` (`bfc6da3a49c540568bc6673c48ba14a55f2fe7c46653bca594a0907c089d3553`).
 
 ### Proof at `8b60e4fa06`
 
@@ -311,5 +328,5 @@ tsconfig in the copy.
 | A check inside a call region | Only the stack-overflow error is detached from the region (`nts_region_detach`, emitted by stack checks alone) | Treating the raise as an escape that gives up the region | clbg-binary-trees keeps its tree in one region; the test `regions::only_the_stack_overflow_error_is_detached_past_a_region` holds the rule. |
 | The limit | The stack's end plus 256 KiB of headroom, per thread | A guard page and a fault handler | A fault handler cannot start a catchable raise. |
 | When class tests are pruned | In preparation, after the stack checks | At the end of lowering | The checks lay out `RangeError`; a test decided earlier answered `false` for the error they throw. |
-| An addon's thread-local model | The default (`__tls_get_addr`) | `initial-exec` | `initial-exec` in a `dlopen`ed library spends glibc's static TLS surplus and fails the load; #1174 removes the call. |
+| An addon's thread-local model | The default (`__tls_get_addr`), a change from the approval | `initial-exec`, as approved | `initial-exec` puts a library's whole TLS block in glibc's static surplus: a C host failed its fourth load, node loaded sixty. Whether addons take it is #1174. |
 | Which bodies wait | 2a/2c elision as a held task; C runtime helpers that recurse (2d) as its own task | Both in this change | Each needs its own proofs and wrong-accept fixtures. |
