@@ -6,22 +6,23 @@ import {test,type TestContext} from 'node:test';
 import {testScratch} from '../gate/test-scratch.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {count,countLines,sweep,type CountInput,type Keep} from './count.ts';
-import {liveIssueScratch,parseStates,stateQuery,type IssueScratchObservations,type IssueState} from './issue-scratch.ts';
+import {liveIssueScratch,parseStates,stateQuery,type Closer,type IssueScratchObservations,type IssueState,type Verified} from './issue-scratch.ts';
 import {scratchMentions} from './keep.ts';
 import {readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 
 const NOW=Date.parse('2026-11-29T12:00:00Z'),DAY=86_400_000;
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const KEEP:Record<string,Keep>={'nts-scratch':{kind:'issue-scratch',why:'issues',folders:{agent:{kind:'kept',why:'non-issue exception'}}}};
-const closed=(days:number,kind:'issue'|'pull request'='issue'):IssueState=>({kind,open:false,closedAt:NOW-days*DAY});
+const closed=(days:number,kind:'issue'|'pull request'='issue',closer:Closer=null):IssueState=>({kind,open:false,closedAt:NOW-days*DAY,closer});
+const LANDED='c'.repeat(40);
 const opened=(kind:'issue'|'pull request'='issue'):IssueState=>({kind,open:true});
 const at=(path:string,days:number)=>{const when=new Date(NOW-days*DAY);utimesSync(path,when,when);};
 
 type Facts={main:Map<string,string>;branches:Map<string,string>;states:Map<number,IssueState>;texts:OpenIssueText[];
-  inUse:Set<string>;fail:{main?:string;branches?:string;states?:string;texts?:string}};
+  inUse:Set<string>;verified:Map<string,Verified>;fail:{main?:string;branches?:string;states?:string;texts?:string;verified?:string}};
 function fixture(t:TestContext,open:number[]|{error:string}=[]){
   const cache=testScratch(t,'issue-scratch');
-  const facts:Facts={main:new Map(),branches:new Map(),states:new Map(),texts:[],inUse:new Set(),fail:{}};
+  const facts:Facts={main:new Map(),branches:new Map(),states:new Map(),texts:[],inUse:new Set(),verified:new Map(),fail:{}};
   const reads={texts:0,states:0};
   const folder=(name:string,contentDays=10,days=contentDays)=>{
     const path=join(cache,name),file=join(path,'raw.json');
@@ -32,6 +33,7 @@ function fixture(t:TestContext,open:number[]|{error:string}=[]){
     branches:()=>{if(facts.fail.branches)throw Error(facts.fail.branches);return facts.branches;},
     states:numbers=>{reads.states++;if(facts.fail.states)throw Error(facts.fail.states);
       return new Map(numbers.map(n=>[n,facts.states.get(n)??{error:`no issue or pull request #${n}`}]));},
+    verified:commit=>{if(facts.fail.verified)throw Error(facts.fail.verified);return facts.verified.get(commit)??{contained:false};},
     assertUnused:path=>{if(facts.inUse.has(path))throw Error('process 42 owns cwd');},
   };
   const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:open,worktrees:[],shared:ROOT,cache,root:ROOT,main:null,verified:null,
@@ -80,7 +82,7 @@ test('every kept issue folder is named with its reason',t=>{
   assert.ok((counted.notices??[]).some(line=>line.includes('whose issue is open: nts-scratch/90710')),all);
   for(const [n,reason] of [[90711,'cited on main by tests/refusals/x/src/main.ts:2'],[90712,'cited by branch 91200-trial of open issue #91200'],
     [90713,'mentioned by open issue #91175'],[90714,'mentioned by open issue #91176'],[90715,'issue #90715 is open'],
-    [90716,'issue #90716 closed 1.0 days ago; removed once closed 3 days'],[90717,'pull request #90717 is open'],
+    [90716,'issue #90716 closed 1.0 days ago; removed 3 days after the close'],[90717,'pull request #90717 is open'],
     [90718,'state of #90718 unknown (no issue or pull request #90718)'],[90719,'an entry changed within 3 days'],[90720,'process 42 owns cwd'],
     [90721,'state of #90721 unknown']] as const)assert.ok(named(counted,`nts-scratch/${n}`,reason),`${n}: ${reason}\n${all}`);
   assert.equal(counted.verdict,'INSTRUMENT','an unknown state is a note');
@@ -93,7 +95,7 @@ test('the three-day window is strict on the close and on the folder\'s own time'
   f.facts.states.set(90730,closed(3));f.facts.states.set(90731,closed(9));
   const counted=f.count();
   assert.deepEqual(counted.removable,[]);
-  assert.ok(named(counted,'nts-scratch/90730','closed 3.0 days ago'));
+  assert.ok(named(counted,'nts-scratch/90730','closed 3.0 days ago; removed 3 days after the close'));
   assert.ok(named(counted,'nts-scratch/90731','an entry changed within 3 days'));
   assert.ok(existsSync(edge)&&existsSync(fresh));
 });
@@ -132,7 +134,8 @@ test('a citation keeps exactly the folder it names, by either form',t=>{
 });
 
 test('the sweep reads every guard again just before each removal',t=>{
-  const changes=['reopened','reopened by text','reclosed','unknown','main','branch','issue text','texts unreadable','nested write','in use','replaced'] as const;
+  const changes=['reopened','reopened by text','reclosed','unknown','main','branch','issue text','texts unreadable','nested write','in use','replaced',
+    'landed, not verified','verified unreadable'] as const;
   for(const change of changes){
     const f=fixture(t),path=f.folder('nts-scratch/90750');
     f.facts.states.set(90750,closed(9));
@@ -150,6 +153,8 @@ test('the sweep reads every guard again just before each removal',t=>{
       case 'nested write': at(join(path,'raw.json'),0);break;
       case 'in use': f.facts.inUse.add(path);break;
       case 'replaced': renameSync(path,join(f.cache,'original'));f.folder('nts-scratch/90750');break;
+      case 'landed, not verified': f.facts.states.set(90750,closed(9,'issue',LANDED));break;
+      case 'verified unreadable': f.facts.states.set(90750,closed(9,'issue',LANDED));f.facts.verified.set(LANDED,{contained:true,since:NOW-9*DAY});f.facts.fail.verified='git rev-parse: verified is gone';break;
     }
     const [line]=sweep(counted.removable,f.cache);
     assert.match(line!,/^kept ~\/\.cache\/nts-scratch\/90750: /,change);
@@ -202,19 +207,70 @@ test('a closed, aged folder cited only by an open issue\'s branch is kept, and t
   assert.deepEqual(f.count().removable.map(row=>row.path),[other,path],'the branch cites only while its issue is open');
 });
 
+test('an issue a landed commit closed waits for verified, and its three days start when verified first contained it',t=>{
+  const f=fixture(t),sha=LANDED.slice(0,12);
+  const unverified=f.folder('nts-scratch/90770'),aged=f.folder('nts-scratch/90771'),recent=f.folder('nts-scratch/90772'),byHand=f.folder('nts-scratch/90773');
+  const later='d'.repeat(40),unresolved=f.folder('nts-scratch/90774');
+  f.facts.states.set(90770,closed(5,'issue',LANDED));
+  f.facts.states.set(90771,closed(9,'issue',later));f.facts.verified.set(later,{contained:true,since:NOW-4*DAY});
+  f.facts.states.set(90772,closed(9,'issue','e'.repeat(40)));f.facts.verified.set('e'.repeat(40),{contained:true,since:NOW-DAY});
+  f.facts.states.set(90773,closed(5));
+  f.facts.states.set(90774,closed(9,'issue',{error:'closer ProjectV2 names no commit'}));
+  const counted=f.count();
+  assert.deepEqual(counted.removable.map(row=>row.path).sort(),[aged,byHand].sort());
+  assert.ok(named(counted,'nts-scratch/90770',`issue #90770 closed 5.0 days ago; landed as ${sha}, not yet verified`),text(counted));
+  assert.ok(named(counted,'nts-scratch/90772','verified 1.0 days ago; removed 3 days after verified contained it'),text(counted));
+  assert.ok(named(counted,'nts-scratch/90774','closer of #90774 unresolved (closer ProjectV2 names no commit)'),text(counted));
+  assert.ok(counted.red.some(line=>line.includes('nts-scratch/90771: issue #90771 closed 9.0 days ago; landed as dddddddddddd, verified 4.0 days ago')),text(counted));
+  assert.equal(counted.verdict,'FAIL');
+  f.facts.verified.set(LANDED,{contained:true,since:NOW-4*DAY});
+  assert.ok(f.count().removable.some(row=>row.path===unverified),'the same commit, verified for over three days, frees its folder');
+  f.facts.fail.verified='git rev-parse: verified is gone';
+  const blind=f.count();
+  assert.deepEqual(blind.removable.map(row=>row.path),[byHand],'only a close by hand is decided without verified');
+  assert.equal(blind.verdict,'FAIL');
+  for(const n of [90770,90771,90772])assert.ok(blind.notes.some(line=>line.includes(`nts-scratch/${n}: #${n} landed as`)&&line.includes('verified containment unknown (git rev-parse: verified is gone)')),blind.notes.join('\n'));
+  delete f.facts.fail.verified;f.facts.states.delete(90773);
+  const notes=f.count().notes.join('\n');
+  assert.match(notes,/nts-scratch\/90774: closer of #90774 unresolved/,'an unresolved closer is a note');
+  for(const path of [unverified,aged,recent,byHand,unresolved])assert.ok(existsSync(path));
+});
+
+test('verified containment is read from the verified ref\'s reflog, the full check\'s record of each advance',t=>{
+  const repo=scratchRepo(t,'issue-scratch-verified'),live=liveIssueScratch(repo.root);
+  const first=repo.commit({'a.txt':'a\n'},'first'),landed=repo.commit({'b.txt':'b\n'},'landing of #90780'),after=repo.commit({'c.txt':'c\n'},'after');
+  assert.throws(()=>live.verified(landed),/git rev-parse/,'no verified ref is unreadable, never unverified');
+  const advance=(commit:string,day:number)=>{
+    repo.env.GIT_COMMITTER_DATE=`${Math.floor((NOW-day*DAY)/1000)} +0000`;
+    repo.git(['update-ref','-m','full check: the core is green','refs/heads/verified',commit]);
+  };
+  advance(first,6);
+  assert.deepEqual(live.verified(landed),{contained:false});
+  advance(landed,4);advance(after,2);
+  assert.deepEqual(live.verified(landed),{contained:true,since:NOW-4*DAY});
+  assert.deepEqual(live.verified(first),{contained:true,since:NOW-6*DAY},'a reflog that ends still containing it gives its oldest entry');
+  assert.throws(()=>live.verified('f'.repeat(40)),/git merge-base/,'a closer Git cannot resolve is unknown');
+  repo.git(['reflog','expire','--expire=all','refs/heads/verified']);
+  assert.throws(()=>live.verified(landed),/verified reflog does not end at verified/);
+});
+
 test('GitHub states: issues and pull requests by their last closing event, unknown only by name',()=>{
   const event=(type:string,day:number)=>({nodes:[{__typename:type,createdAt:new Date(NOW-day*DAY).toISOString()}]});
   const body=JSON.stringify({data:{repository:{
-    n1:{__typename:'Issue',state:'CLOSED',timelineItems:event('ClosedEvent',5)},
+    n1:{__typename:'Issue',state:'CLOSED',timelineItems:{nodes:[{...event('ClosedEvent',5).nodes[0],closer:null}]}},
+    n8:{__typename:'Issue',state:'CLOSED',timelineItems:{nodes:[{...event('ClosedEvent',5).nodes[0],closer:{__typename:'Commit',oid:LANDED}}]}},
+    n9:{__typename:'Issue',state:'CLOSED',timelineItems:{nodes:[{...event('ClosedEvent',5).nodes[0],closer:{__typename:'PullRequest',mergeCommit:{oid:LANDED}}}]}},
+    n10:{__typename:'Issue',state:'CLOSED',timelineItems:event('ClosedEvent',5)},
     n2:{__typename:'Issue',state:'OPEN',timelineItems:event('ReopenedEvent',1)},
     n3:{__typename:'Issue',state:'CLOSED',timelineItems:event('ReopenedEvent',1)},
-    n4:{__typename:'PullRequest',state:'MERGED',timelineItems:event('MergedEvent',4)},
+    n4:{__typename:'PullRequest',state:'MERGED',mergeCommit:{oid:LANDED},timelineItems:event('MergedEvent',4)},
     n5:{__typename:'PullRequest',state:'CLOSED',timelineItems:event('ClosedEvent',6)},
     n6:{__typename:'PullRequest',state:'OPEN',timelineItems:{nodes:[]}},
     n7:null}},errors:[{type:'NOT_FOUND',path:['repository','n7'],message:'Could not resolve'}]});
-  assert.deepEqual([...parseStates([1,2,3,4,5,6,7],body)],[
-    [1,closed(5)],[2,opened()],[3,{error:'issue state CLOSED without its closing event'}],[4,closed(4,'pull request')],
-    [5,closed(6,'pull request')],[6,opened('pull request')],[7,{error:'no issue or pull request #7'}]]);
+  assert.deepEqual([...parseStates([1,2,3,4,5,6,7,8,9,10],body)],[
+    [1,closed(5)],[2,opened()],[3,{error:'issue state CLOSED without its closing event'}],[4,closed(4,'pull request',LANDED)],
+    [5,closed(6,'pull request')],[6,opened('pull request')],[7,{error:'no issue or pull request #7'}],
+    [8,closed(5,'issue',LANDED)],[9,closed(5,'issue',LANDED)],[10,closed(5,'issue',{error:'close event without its closer'})]]);
   assert.throws(()=>parseStates([1],JSON.stringify({data:{repository:{n1:null}},errors:[{type:'RATE_LIMITED',path:['repository','n1']}]})),/GitHub error/);
   assert.throws(()=>parseStates([1],JSON.stringify({errors:[{type:'FORBIDDEN'}]})),/incomplete GitHub response/);
   const query=stateQuery([925]);
