@@ -53,7 +53,7 @@ function fixture(t:TestContext){
     const dir=join(cache,'copy-'+sha.slice(0,8));mkdirSync(join(dir,'tooling/gate'),{recursive:true});
     writeFileSync(join(dir,'tooling/gate/run.mjs'),repo.git(['show',sha+':tooling/gate/run.mjs'])+'\n');return dir;
   };
-  const checkout=(sha:string)=>{const dir=join(repo.dir,'checkout-'+sha.slice(0,8));repo.git(['worktree','add','-q','--detach',dir,sha]);return realpathSync(dir);};
+  const checkout=(sha:string,dir=join(repo.dir,'checkout-'+sha.slice(0,8)))=>{repo.git(['worktree','add','-q','--detach',dir,sha]);return realpathSync(dir);};
   const verified=(sha:string)=>repo.git(['branch','-f','verified',sha]);
   // Runners' files were written just before they started; the supplied wall
   // clock reads a minute later, so each file is older than its process by
@@ -217,7 +217,7 @@ test('a gate started by a relative path is unproved, since run.mjs leaves the di
   const tree=f.checkout(f.old),gate=await f.runner(tree,join(tree,'tooling/gate'),'run.mjs');
   const result=f.counted(f.facts());
   assert.deepEqual(result.removable,[]);
-  assert.match(named(result.notices,/kept:/).join('\n'),new RegExp(`pid ${gate.pid} runs a pre-#907 run\\.mjs in \\S+: it was started by the relative path run\\.mjs, from an unknown directory`));
+  assert.deepEqual(named(result.notices,/kept:/),[`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${tree}): it was started by the relative path run.mjs, from an unknown directory`]);
 });
 
 test('a gate started through a link is unproved',async t=>{
@@ -227,4 +227,23 @@ test('a gate started through a link is unproved',async t=>{
   const result=f.counted(f.facts());
   assert.deepEqual(result.removable,[]);
   assert.match(named(result.notices,/kept:/).join('\n'),new RegExp(`pid ${gate.pid} runs a pre-#907 run\\.mjs in \\S+: its \\S+ is reached through a link`));
+});
+
+test('a path not in normal form is unproved: the kernel and the runtime may read it as different files',async t=>{
+  const f=fixture(t);f.verified(f.move);
+  // Through the kernel the typed path reaches the pre-move tree's file
+  // (the link first, then its ..); with its .. dropped as text, as node
+  // resolves a main module, it names the post-move tree's. The guard proves
+  // neither, whichever the runtime loads.
+  const base=join(f.cache,'paths'),hop=join(base,'b','c');
+  mkdirSync(hop,{recursive:true});
+  f.checkout(f.move,join(base,'t'));symlinkSync(f.checkout(f.old),join(base,'b','t'));symlinkSync(hop,join(base,'link'));
+  const typed=join(base,'link')+'/../t/tooling/gate/run.mjs';
+  assert.equal(realpathSync.native(typed),realpathSync(join(base,'b','t','tooling/gate/run.mjs')),'the kernel reaches the pre-move file');
+  assert.equal(realpathSync(typed),realpathSync(join(base,'t','tooling/gate/run.mjs')),'the text\'s normal form names the post-move file');
+  const gate=await f.runner(base,base,typed);
+  const result=f.counted(f.facts());
+  assert.deepEqual(result.removable,[]);
+  const cwd=realpathSync(join(base,'t'));
+  assert.deepEqual(named(result.notices,/kept:/),[`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${cwd}): it was started by the path ${typed}, which is not in normal form`]);
 });

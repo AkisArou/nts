@@ -80,7 +80,8 @@ export function runnerHistory(repo:string,{move=LEGACY_PIN_MOVE,ref='main',git=l
   catch(error){return {error:(error as Error).message};}
 }
 /** One live run.mjs and why its loaded code may write the legacy root, or null when its tree proves it does not. */
-export type Runner={pid:number;script:string;tree:string;old:string|null};
+/** `tree` is null when the path the process was started by names no file for certain; `cwd` is its working directory as read. */
+export type Runner={pid:number;script:string|null;tree:string|null;cwd:string;old:string|null};
 
 /** Why the run.mjs a process loaded `startedAgoMs` ago may write the legacy
  * root, or null when main's history or its tree proves it does not. */
@@ -126,18 +127,22 @@ export function observeRunners({pids,proc,self=process.pid,wallNow=()=>hostObser
     const startedAgoMs=reading.uptimeMs-user.started*1000/frequency;
     for(const arg of user.argv.slice(1)){
       if(basename(arg)!=='run.mjs')continue;
-      const unproved=(script:string,why:string)=>runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),old:why});
+      const unproved=(script:string|null,why:string)=>runners.push({pid:user.pid,script,tree:script&&dirname(dirname(dirname(script))),cwd:user.cwd,old:why});
       // run.mjs changes its working directory to its tree as it starts, so
       // the cwd read now is not the one a relative path was started from.
-      if(!isAbsolute(arg)){unproved(resolve(user.cwd,arg),`it was started by the relative path ${arg}, from an unknown directory`);continue;}
-      const named=resolve(arg);
+      if(!isAbsolute(arg)){unproved(null,`it was started by the relative path ${arg}, from an unknown directory`);continue;}
+      // The kernel follows a link before a `..`; resolve() drops the `..` as
+      // text, so a path not in normal form may name another file than its
+      // normal form does.
+      if(resolve(arg)!==arg){unproved(null,`it was started by the path ${arg}, which is not in normal form`);continue;}
+      const named=arg;
       let script:string;
       try{script=realpathSync(named);}
       catch(error){if(named.endsWith(sep+RUNNER))unproved(named,`its ${named} is gone: ${(error as Error).message}`);continue;}
       if(!named.endsWith(sep+RUNNER)&&!script.endsWith(sep+RUNNER))continue;
       // A link may have pointed elsewhere when the process started.
       if(script!==named){unproved(script,`its ${named} is reached through a link (${script})`);continue;}
-      runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),old:oldRunner(script,startedAgoMs,now,move,git,history)});
+      runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),cwd:user.cwd,old:oldRunner(script,startedAgoMs,now,move,git,history)});
     }
   }
   return {runners,unknown:reading.unreadable.map(error=>error.message)};
@@ -146,7 +151,8 @@ export function observeRunners({pids,proc,self=process.pid,wallNow=()=>hostObser
 /** Fact 2: no pre-move runner is alive and no process uses `root`. */
 export function goneFact(root:string,options:RunnerOptions={}):Fact{
   const {runners,unknown}=observeRunners(options);
-  const reasons=runners.flatMap(runner=>runner.old?[`pid ${runner.pid} runs a pre-#907 run.mjs in ${runner.tree}: ${runner.old}`]:[]);
+  const reasons=runners.flatMap(runner=>!runner.old?[]:runner.tree===null?[`pid ${runner.pid} runs an unproved run.mjs (cwd ${runner.cwd}): ${runner.old}`]
+    :[`pid ${runner.pid} runs a pre-#907 run.mjs in ${runner.tree}: ${runner.old}`]);
   reasons.push(...unknown);
   let physical:string|null;
   try{physical=realpathSync(root);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;physical=null;}
