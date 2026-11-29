@@ -43,6 +43,17 @@ fn count_lanes(lanes: Option<&str>, args: &[&str]) -> Result<std::process::Outpu
     command.output().context("running nts-bench --count")
 }
 
+/// The tree's `target/bench` that every counted run here writes: a row's
+/// config, programs and phase record are files named by the row, so two
+/// counts of `fib` at once (this harness runs its cases in parallel) read
+/// each other's half-written files. A test holds this for its runs and for
+/// reading what they wrote.
+fn bench_tree() -> std::sync::MutexGuard<'static, ()> {
+    static TREE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TREE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// perf is the instrument; where it cannot count, there is nothing to
 /// agree about, and the compile-time gate step says so on its own.
 fn perf_counts() -> bool {
@@ -144,6 +155,7 @@ fn real_count_wiring_checks_every_column_and_only_native_repeatability() -> Resu
     if !perf_counts() {
         return Ok(());
     }
+    let _tree = bench_tree();
     let first = counted_row()?;
     let second = counted_row()?;
     assert_eq!(
@@ -259,6 +271,7 @@ fn a_c_lane_count_captures_once_and_does_only_the_c_lanes_work() -> Result<()> {
     if !perf_counts() {
         return Ok(());
     }
+    let _tree = bench_tree();
     let output = count_lanes(Some("c"), &["--count", "fib"])?;
     ensure!(
         output.status.success(),
