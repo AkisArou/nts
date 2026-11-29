@@ -12,6 +12,13 @@ impl Scratch {
         std::fs::create_dir_all(&root).expect("scratch directory");
         Self(root)
     }
+    fn commonjs() -> Self {
+        let scratch = Self::new();
+        // Give NodeNext's extensionless imports a CommonJS package scope,
+        // even when the scratch directory is under the repository's ESM scope.
+        scratch.write("package.json", r#"{"type":"commonjs"}"#);
+        scratch
+    }
     fn options(&self) -> SessionOptions {
         let mut options = SessionOptions::new(self.0.clone());
         options.checker_count = NonZeroU16::new(1);
@@ -31,7 +38,7 @@ impl Scratch {
 
 #[test]
 fn a_previously_missing_module_index_invalidates_native_inputs() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::commonjs();
     std::fs::create_dir(scratch.0.join("lib")).expect("module directory");
     let project = scratch.project(r#"{"compilerOptions":{"noLib":true,"module":"NodeNext","moduleResolution":"NodeNext"},"files":["main.ts"]}"#, "export { value } from './lib';");
     run(scratch.options(), |session| {
@@ -220,7 +227,7 @@ fn non_unicode_observations_remain_permanently_absent_on_replay() {
 
 #[test]
 fn a_missing_sibling_module_outside_the_config_directory_invalidates_reuse() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::commonjs();
     scratch.write("app/tsconfig.json", r#"{"compilerOptions":{"noLib":true,"module":"NodeNext","moduleResolution":"NodeNext"},"files":["main.ts"]}"#);
     scratch.write("app/main.ts", "export { value } from '../shared';");
     std::fs::create_dir(scratch.0.join("shared")).expect("sibling directory");
@@ -260,7 +267,7 @@ fn a_missing_sibling_module_outside_the_config_directory_invalidates_reuse() {
 
 #[test]
 fn a_new_file_takes_precedence_over_a_directory_from_a_sibling_importer() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::commonjs();
     scratch.write("app/tsconfig.json", r#"{"compilerOptions":{"noLib":true,"module":"NodeNext","moduleResolution":"NodeNext"},"files":["main.ts"]}"#);
     scratch.write("app/main.ts", "export { value } from '../shared/importer';");
     scratch.write("shared/importer.ts", "export { value } from './x';");
