@@ -200,7 +200,8 @@ use self::table_methods::{table_fill, table_key_within, walks_pairs};
 use self::thenable_jobs::Thenable;
 use self::thenable_jobs::{Then, Thenables, module_job_fields, thenables};
 use self::tuples::tuple_representation;
-use self::type_tests::{expand_layout_tests, prune_class_tests};
+use self::type_tests::expand_layout_tests;
+pub(in crate::hir) use self::type_tests::prune_class_tests;
 use self::typed_arrays::{
     declares_storage, inherited_typed_array, numeric_array_method, property_branded,
 };
@@ -1365,7 +1366,8 @@ pub fn lower_with(
         &lowered.arrivals,
         &mut lowered.program,
     );
-    prune_class_tests(&mut lowered.program);
+    // The class tests are pruned in preparation, after the stack checks: a
+    // native backend's stack overflow adds a class (`hir::stack_checks`).
     report_unaccounted(
         snapshot,
         &mut lowered,

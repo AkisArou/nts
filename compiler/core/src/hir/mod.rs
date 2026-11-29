@@ -8605,6 +8605,10 @@ fn prepare_lowered(
     // the reader that comes next. See `Program::foreign`.
     lowered.program.foreign = foreign;
     stack_checks::prepare(&mut lowered.program, options.backend);
+    // After the stack checks, which can make `RangeError` a class the program
+    // has: a test of a caught value decided before then answered `false` for
+    // the error a stack overflow throws.
+    lower::prune_class_tests(&mut lowered.program);
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
     let mut program = lowered.program;

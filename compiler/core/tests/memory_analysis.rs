@@ -1281,31 +1281,41 @@ export async function work(n: number): Promise<number> {{
     );
 }
 
-/// A callee that throws after building ends its arrival at the unwinding.
-/// Where the thrown value carries the tree into the caller's handler, the
-/// tree is not claimed to die within the call's interval: the handler reads
-/// it after the call. Where it does not, the tree dies on the throw path; it
-/// is still held for an unknown outcome, because the recursive builder can
-/// raise a stack overflow and the report does not yet read liveness on a raise
-/// edge.
-#[test]
-fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
-    for (name, thrown, handler) in [
-        (
-            "thrown-builder-dropped",
-            "new Error(\"deep\")",
-            "total = total + 1;",
-        ),
-        (
-            "thrown-builder-carried",
-            "new Thrown(tree)",
-            "if (e instanceof Thrown) total = total + sum(e.tree);",
-        ),
-    ] {
-        let report = inline(
-            name,
-            &format!(
-                "{TREE}
+/// A tree a builder makes without recursing, and walks without recursing:
+/// nothing in it can exhaust the stack, so no call of it raises.
+const SPINE: &str = "class Tree {
+  value: number;
+  left: Tree | null;
+  right: Tree | null;
+  constructor(value: number, left: Tree | null, right: Tree | null) {
+    this.value = value;
+    this.left = left;
+    this.right = right;
+  }
+}
+
+function build(depth: number): Tree {
+  let tree = new Tree(0, null, null);
+  for (let at = 1; at <= depth; at++) tree = new Tree(at, tree, null);
+  return tree;
+}
+
+function sum(tree: Tree): number {
+  let total = 0;
+  let at: Tree | null = tree;
+  while (at !== null) {
+    total = total + at.value;
+    at = at.left;
+  }
+  return total;
+}
+";
+
+/// `risky`, which builds a tree and throws once it is deep, and the loop
+/// that catches it: the handler is `handler`, the thrown value `thrown`.
+fn thrown_builder(tree: &str, thrown: &str, handler: &str) -> String {
+    format!(
+        "{tree}
 class Thrown {{
   tree: Tree;
   constructor(tree: Tree) {{
@@ -1331,35 +1341,104 @@ export function work(n: number): number {{
   return total;
 }}
 "
-            ),
-        );
-        // `build` recurses, so it can exhaust the stack and raise: inside
-        // `risky`'s raising copy it is called through its own.
+    )
+}
+
+/// A callee that throws after building ends its arrival at the unwinding.
+/// Where the thrown value carries the tree into the caller's handler, the
+/// tree is not claimed to die within the call's interval: the handler reads
+/// it after the call. Where it does not, the tree dies on the throw path and
+/// is held for the call's interval. The builder does not recurse, so its
+/// calls raise nothing of their own (a recursive one, below, can raise a
+/// stack overflow).
+#[test]
+fn a_tree_thrown_into_the_callers_handler_is_not_held_for_the_call() {
+    for (name, thrown, handler) in [
+        (
+            "thrown-builder-dropped",
+            "new Error(\"deep\")",
+            "total = total + 1;",
+        ),
+        (
+            "thrown-builder-carried",
+            "new Thrown(tree)",
+            "if (e instanceof Thrown) total = total + sum(e.tree);",
+        ),
+    ] {
+        let report = inline(name, &thrown_builder(SPINE, thrown, handler));
         let sites: Vec<_> = report
             .sites
             .iter()
-            .filter(|site| site.id.function == "build@raises")
+            .filter(|site| site.id.function == "build")
             .collect();
         assert!(!sites.is_empty(), "{name}");
         for site in sites {
-            assert!(
-                site.context.contains("/risky@raises:"),
-                "{name}: risky's arrival: {site:?}"
-            );
-            // Carried, the raise is an unsealed outcome that carries the tree:
-            // no scope is proved at all. Dropped, the tree is dead on
-            // `risky`'s throw path, but the builder's own recursive call can
-            // raise a stack overflow, and the report does not yet see that a
-            // value live across a raising call is dead on its raise edge: what
-            // that call keeps live is held for an unknown outcome, where it was
-            // held for one arrival of `risky`'s call before builders raised.
-            // The overflow's own error and its heap copy are sites of the
-            // builder too, and raised.
-            assert!(
-                site.retention_frontier.starts_with("unknown frontier: "),
-                "{name}: {site:?}"
-            );
+            let caller = site
+                .context
+                .rsplit_once("/risky@raises:")
+                .expect("risky's arrival")
+                .0;
+            if name.ends_with("carried") {
+                // The raise is an unsealed outcome that carries the tree: no
+                // scope is proved at all.
+                assert!(
+                    site.retention_frontier
+                        .starts_with("unknown frontier: MissingOutcome("),
+                    "{name}: {site:?}"
+                );
+            } else {
+                // The tree is dead on the throw path, so `risky`'s returning
+                // path alone keeps it, for one arrival of its call.
+                let call = site
+                    .context
+                    .rsplit_once("/risky@raises:%")
+                    .and_then(|(_, rest)| rest.split('/').next())
+                    .expect("risky's call");
+                assert_eq!(
+                    site.retention_frontier,
+                    format!("interval {caller}:%{call}"),
+                    "{name}: {site:?}"
+                );
+            }
         }
+    }
+}
+
+/// The same dropped tree from a builder that recurses, which can raise a
+/// stack overflow: its recursive call is a raising call. The tree is dead on
+/// that call's raise edge as it is on `risky`'s throw, but the report does
+/// not read liveness on a raise edge, so each node is held for the builder's
+/// own unsealed outcome rather than for one arrival of `risky`'s call. A
+/// precision gap, #1173: when the report reads it, this frontier is the
+/// interval the test above proves.
+#[test]
+fn a_recursive_builders_tree_is_held_for_its_own_raise() {
+    let source = thrown_builder(TREE, "new Error(\"deep\")", "total = total + 1;");
+    let report = inline("thrown-recursive-builder-dropped", &source);
+    // The nodes, not the overflow's own error, which is a site of the builder
+    // too.
+    let trees: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|site| site.id.function == "build@raises")
+        .filter(|site| {
+            let span = site.origin.location.span;
+            source
+                .get(span.start as usize..span.end as usize)
+                .is_some_and(|text| text.starts_with("new Tree("))
+        })
+        .collect();
+    assert!(!trees.is_empty(), "{:?}", report.sites);
+    for site in trees {
+        assert!(site.context.contains("/risky@raises:"), "{site:?}");
+        let frontier = &site.retention_frontier;
+        assert!(
+            frontier.starts_with(&format!(
+                "unknown frontier: MissingOutcome(\"{}:%",
+                site.context
+            )) && frontier.ends_with(": unsealed body outcome: build@raises\")"),
+            "{site:?}"
+        );
     }
 }
 

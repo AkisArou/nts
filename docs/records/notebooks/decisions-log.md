@@ -5624,3 +5624,21 @@ one closure was read as its whole slot, and every closure of one signature
 shared a cycle. The cycle graph now resolves such a call the way
 devirtualization does (`fields::resolved_closure_calls`). The per-row costs
 and the elision work they leave are in `docs/records/0885-native-stack-checks.md`.
+
+The review found three more. A caught overflow's class tests were wrong where
+the program made no `RangeError` of its own: lowering pruned each class test
+to the classes laid out by its end, and the stack checks lay out `RangeError`
+later, so `e instanceof RangeError` was `false` and `e as Error` failed its
+assertion. That held for a named recursion, one through a `sort` callback and
+one caught at module scope alike, so lowering's raisers could not decide it:
+only the prepared program's cycles know where a check goes. The prune now runs
+in preparation, after the stack checks
+(`tests/outcomes/a-caught-stack-overflow-is-a-range-error-no-source-made`).
+The limit keeps the default TLS model, as the approval asked. `initial-exec`
+in a library node `dlopen`s draws on glibc's static TLS surplus, and a load
+fails once that is spent. An addon pays for it: a `-fPIC -shared` fib calls
+`__tls_get_addr` on every check, 2.05x main's instructions where an executable
+pays 1.03x, and TLS descriptors would make it 1.32x (#1174). And a recursive
+builder's tree is now held for the builder's own raise, not for its caller's
+interval, because the memory report does not read liveness on a raise edge: a
+precision gap of the report, #1173, with a test pinning it.

@@ -212,7 +212,10 @@ from them on demand ([Decisions](#decisions)).
     use of the frame to LLVM's shrink-wrapping, so an entry check moved every
     recursion's prologue onto its frameless base case.
   - **One compare and one branch** against a `_Thread_local` limit, which an
-    executable addresses as directly as a global. A limit per thread, because
+    executable addresses as directly as a global. An addon reaches it through
+    the default TLS model, a `__tls_get_addr` call per check, because
+    `initial-exec` in a library node `dlopen`s takes glibc's static TLS
+    surplus and fails the load once that is spent (#1174). A limit per thread, because
     an addon runs on node's main thread and its workers' own stacks; set on
     each thread's first check from that thread's stack. The cold half keeps
     every register its caller holds (`preserve_most`), so the frame saves
@@ -231,6 +234,10 @@ from them on demand ([Decisions](#decisions)).
   - **The check keeps every borrow:** it and the uncaught stop store nothing
     and run no program code (`runtime::READS_THE_STACK`), so a field passed
     to the next call (`sum(tree.left)`) is not retained across the check.
+  - **The thrown error is a class the program has:** the stack checks lay
+    out `RangeError` where no source made one, and the program's class tests
+    are pruned after them, so a caught overflow is `instanceof RangeError`
+    and `Error`, and a cast to either holds.
   - **The thrown error leaves any call region whole:** it is built from
     immortal strings and moved to the heap by `nts_region_detach` when a
     region made it, so a recursive allocator keeps its region. The region
