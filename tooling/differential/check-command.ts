@@ -5,7 +5,7 @@ import {activeCommand,CommandNotMeasuredError,COMPILE_CPU_BOUND_SECONDS} from '.
 import {oracleToolchainLocation} from '../gate/host-environment.ts';
 import {PressureError,ToolingInstrumentError,CaseBudgetError,instrumentPolicy} from '../gate/step-result.ts';
 import {OracleBudgetError} from './oracle-budget.ts';
-import {formatFromHelp,checkArguments,decodeCheck,Outcome,checkFailure,completedCompilationRefusal,consumerExit} from './check-report.ts';
+import {formatFromHelp,checkArguments,decodeCheck,Outcome,checkFailure,completedCompilationRefusal,consumerExit,projectCheck} from './check-report.ts';
 import type {CheckFormat,CheckRunOptions,CaseTimeout,DecodedCheck,CheckConsumer,CheckCommandResult} from './check-report-types.ts';
 const capabilities=new Map<string,CheckFormat>();
 function compilerIdentity(binary:string):string|undefined{
@@ -45,14 +45,15 @@ export async function runCheck(binary: string, project: string, options: CheckRu
       const policy = instrumentPolicy(chosen.kind, failures);
       assert.ok(policy, 'invalid completed check failures');
       record.first += `; ${stops.map(stop => `${stop.kind}: ${stop.reason}`).join('; ')}`;
+      const stopped = chosen.kind === 'tooling-setup' ? new ToolingInstrumentError('tooling-setup', chosen.reason) : new CommandNotMeasuredError({...result, [chosen.kind]: chosen.reason});
       // A completed wrong answer remains an ordinary red result with its
       // structured liveness detail. Only a pure liveness observation holds.
-      if (policy.disposition === 'verdict') return {record, result, format, incomplete: undefined};
+      if (policy.disposition === 'verdict') return {record, result, format, incomplete: undefined, stopped};
       // A compiled call past its allowance timed out: the case's outcome.
       if (timeoutOutcome && chosen.kind === 'runaway') {
-        return {record: {...record, outcome: Outcome.TIMEOUT, timeout: {stage: 'run' as const, reason: chosen.reason}}, result, format, incomplete: undefined};
+        return {record: {...record, outcome: Outcome.TIMEOUT, timeout: {stage: 'run' as const, reason: chosen.reason}}, result, format, incomplete: undefined, stopped};
       }
-      return {record, result, format, incomplete: chosen.kind === 'tooling-setup' ? new ToolingInstrumentError('tooling-setup', chosen.reason) : new CommandNotMeasuredError({...result, [chosen.kind]: chosen.reason})};
+      return {record, result, format, incomplete: stopped, stopped};
     }
     if(record.report?.error?.kind==='oracle_pressure')throw new PressureError(record.report.error.message);
     if(record.budget&&!record.budget.recorded)throw new OracleBudgetError(record.budget.value);
@@ -80,6 +81,23 @@ export async function runConsumer(binary: string, project: string, consumer: Che
     if (observation.incomplete && !compilationRefused) throw observation.incomplete;
     return {...observation, incomplete: compilationRefused ? undefined : observation.incomplete,
       exitCode: consumerExit(observation.record, consumer)};
+  }
+  catch (error) { throw checkFailure(error, options.env); }
+}
+
+/**
+ * A manual instrument's projection of one check. A run that stopped before it
+ * finished (a hung call, a supervisor whose cleanup failed) keeps its typed
+ * kind, so the command's exit says not measured rather than a setup fault.
+ * Compiled answers are a whole population: any stop leaves it incomplete,
+ * even after a completed wrong answer the gate would read as a verdict.
+ */
+export async function projectedCheck(binary: string, project: string, projection: 'compiled-answers' | 'backend-refusals', options: CheckRunOptions = {}) {
+  const {record, incomplete, stopped} = await runCheck(binary, project, options);
+  try {
+    const stop = incomplete ?? (projection === 'compiled-answers' ? stopped : undefined);
+    if (stop) throw stop;
+    return projectCheck(record, projection);
   }
   catch (error) { throw checkFailure(error, options.env); }
 }

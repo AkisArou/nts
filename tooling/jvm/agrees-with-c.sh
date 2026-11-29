@@ -83,43 +83,17 @@ fi
 
 # The compiled half of every disagreement, which is this compiler's own answer.
 # The node half is deliberately dropped: it is the same on both runs by
-# construction, so including it would make the diff pass for a reason that has
-# nothing to do with the backends.
+# construction, so including it would make the comparison pass for a reason that
+# has nothing to do with the backends. A run that was not measured stops here
+# with its own exit.
 for backend in c jvm; do
   NTS_BACKEND=$backend NTS_CHECKERS=1 node "$root/tooling/differential/check-report/main.ts" \
-    project compiled-answers "$nts" "$config" > "$work/$backend.out"
-  sort "$work/$backend.out" > "$work/$backend.answers"
+    project compiled-answers "$nts" "$config" > "$work/$backend.answers"
 done
 
-comparison=0
-node "$root/tooling/differential/check-report/main.ts" compare "$work/c.answers" "$work/jvm.answers" || comparison=$?
-
-# **Zero on both sides is not a pass.** It means node agreed with everything, so
-# the two backends were never compared here and this run measured nothing --
-# which is the failure mode the rest of this lane has a record about.
-if [ "$comparison" -eq 3 ]; then
-  echo "no case reached the uncovered space -- this run compared nothing" >&2
-  exit 1
-fi
-
-if [ "$comparison" -eq 0 ]; then
-  echo "the two backends answer identically where node does not"
-else
-  [ "$comparison" -eq 1 ] || exit "$comparison"
-  diff -u "$work/c.answers" "$work/jvm.answers" > "$work/diff" 2>&1 || [ "$?" -eq 1 ]
-  # **Bounded, and it says so.** `head -20` alone would print twenty lines of a
-  # two-hundred-line disagreement and give a reader no way to know which it was.
-  # The failure mode is not a wrong number -- it is a *ranking* that is right
-  # about a sample nobody chose, and the only defence is for the cap to name
-  # itself. `NTS_AGREE_ROWS=0` prints all of them.
-  differing=$(grep -cE '^[-+][^-+]' "$work/diff" || true)
-  rows=${NTS_AGREE_ROWS-20}
-  echo "the two backends disagree with each other on $differing line(s):" >&2
-  if [ "$rows" = 0 ]; then
-    grep -E '^[-+][^-+]' "$work/diff" >&2
-  else
-    grep -E '^[-+][^-+]' "$work/diff" | head -"$rows" >&2
-    [ "$differing" -gt "$rows" ] && echo "... $((differing - rows)) more (NTS_AGREE_ROWS=0 for all)" >&2
-  fi
-  exit 1
-fi
+# The verdict and its exit are compare's (`compiledAnswersVerdict` in
+# tooling/differential/check-report.ts, under pure tests): agreement, a
+# disagreement bounded to NTS_AGREE_ROWS lines (default 20, 0 for all), and
+# "compared nothing" when node agreed with everything.
+node "$root/tooling/differential/check-report/main.ts" compare "$work/c.answers" "$work/jvm.answers" \
+  ${NTS_AGREE_ROWS:+--rows "$NTS_AGREE_ROWS"}

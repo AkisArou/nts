@@ -33,15 +33,7 @@ for config in tests/programs/*/tsconfig.json target/bench/*.tsconfig.json; do
   [ ! -f "$config" ] || printf "%s\n" "$config"
 done |
   xargs -r -P 8 -n 1 sh -c '
-    bin=$1
-    root=$2
-    d=$3
-    case "$d" in *"/invalid/"*|*"/unsupported/"*) exit 0 ;; esac
-    n=$(basename "$d" .tsconfig.json)
-    [ "$n" = tsconfig.json ] && n=$(basename "$(dirname "$d")")
-    # Backend-stage fields exclude runtime declines without reading sentences.
-    hit=$(NTS_CHECKERS=1 NTS_BACKEND=jvm node "$root/tooling/differential/check-report/main.ts" project backend-refusals "$bin" "$d") || exit $?
-    if [ -n "$hit" ]; then
-      printf "%-26s %s\n" "$n" "$(printf "%s\n" "$hit" | head -n 1)"
-    fi
+    # One line for a declining config, nothing otherwise. Which configs are
+    # asked and how a line reads belong to the declines command, under tests.
+    NTS_CHECKERS=1 NTS_BACKEND=jvm node "$2/tooling/differential/check-report/main.ts" declines "$1" "$3"
   ' _ "$bin" "$root"

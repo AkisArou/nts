@@ -519,12 +519,13 @@ export const RULES = [
   },
   {
     // Hand-run JVM backend instruments: no gate step runs either script, and
-    // since #1152 no test does. Their decisions live in check-report.ts, whose
-    // pure tests run when it changes; the shell glue around them is untested --
-    // agrees-with-c.sh's mapping of compare's exit 3 to "compared nothing" and
-    // exit 1, and its bounded diff -- until that mapping moves into
-    // check-report/main.ts's compare with pure tests (#1188). A change to
-    // either script is proved by running it by hand.
+    // no test runs the scripts themselves. They are argument glue: every
+    // decision -- which configs declines.sh asks and how a decline reads,
+    // agrees-with-c.sh's comparison, its "compared nothing" failure, its
+    // bounded diff and every exit -- is check-report/main.ts's, in
+    // check-report.ts and check-command.ts, whose pure tests
+    // (check-report-consumers.test.ts) run when those modules change (#1188).
+    // A change to either script is proved by running it by hand.
     name: "the standalone JVM backend instruments",
     when: p => p === "tooling/gate/declines.sh" || p === "tooling/jvm/agrees-with-c.sh",
     settled: true, // No gate step and no test runs them.
@@ -532,7 +533,7 @@ export const RULES = [
     arms: [
       { kind: "answers", asks: "which examples and bench cases does the JVM backend decline", run: "NTS_BIN=<jvm-built nts> sh tooling/gate/declines.sh   # silence, or only the standing declines the script names" },
       { kind: "answers", asks: "do the C and JVM backends answer identically where node is not the oracle", run: "NTS_BIN=<nts> sh tooling/jvm/agrees-with-c.sh   # ~5 min; must not end in \"compared nothing\"" },
-      { kind: "valid", asks: "does the script's shell glue still read compare's exit codes (0 agree, 1 differ, 3 nothing compared) and bound its diff (untested until #1188)", run: "read it against compareCompiledAnswers in tooling/differential/check-report.ts, then one hand run of each mode it has" },
+      { kind: "valid", asks: "does each script still only pass its arguments to check-report/main.ts and its exit through, with no decision of its own", run: "read it against the declines, project and compare commands in tooling/differential/check-report/main.ts, then one hand run of each" },
     ],
   },
   {

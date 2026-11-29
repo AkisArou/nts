@@ -453,12 +453,58 @@ export function projectCheck(record: DecodedCheck, projection: 'compiled-answers
   return refusals.map(one => `${one.code} ${one.message}`);
 }
 
-/** Both inputs have been sorted by the shell's shared locale. */
-export function compareCompiledAnswers(c:string,jvm:string):{status:0|1|3;summary:string}{
-  const lines=(text:string)=>text===''?0:text.split('\n').length-Number(text.endsWith('\n'));
-  const cLines=lines(c),jvmLines=lines(jvm);
-  return {status:cLines===0&&jvmLines===0?3:c===jvm?0:1,
-    summary:`C answered ${cLines} case(s) node called wrong, the JVM ${jvmLines}`};
+/** What a hand-run instrument prints and exits with. */
+export interface InstrumentVerdict { status: 0 | 1; stdout: string[]; stderr: string[]; }
+
+/** The message agrees-with-c.sh's readers rely on when neither side was compared. */
+export const COMPARED_NOTHING = 'no case reached the uncovered space -- this run compared nothing';
+
+/**
+ * Do the C and JVM compiled answers agree where node is not the oracle? Each
+ * side is one projected answer per line, in any order: the lines are compared
+ * as multisets in code-unit order, never by a shell locale. `rows` bounds the
+ * differing lines printed (0 prints all), and the bound names itself.
+ */
+export function compiledAnswersVerdict(c: string, jvm: string, rows = 20): InstrumentVerdict {
+  assert.ok(Number.isSafeInteger(rows) && rows >= 0, 'invalid row bound');
+  const lines = (text: string) => text === '' ? [] : (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
+  const cLines = lines(c), jvmLines = lines(jvm);
+  const summary = `C answered ${cLines.length} case(s) node called wrong, the JVM ${jvmLines.length}`;
+  // **Zero on both sides is not a pass.** Node agreed with everything, so the
+  // two backends were never compared here and this run measured nothing.
+  if (cLines.length === 0 && jvmLines.length === 0) return {status: 1, stdout: [summary], stderr: [COMPARED_NOTHING]};
+  const counts = new Map<string, number>();
+  for (const line of cLines) counts.set(line, (counts.get(line) ?? 0) + 1);
+  for (const line of jvmLines) counts.set(line, (counts.get(line) ?? 0) - 1);
+  const differing: string[] = [];
+  for (const line of [...counts.keys()].sort()) {
+    const surplus = counts.get(line)!;
+    for (let one = 0; one < Math.abs(surplus); one += 1) differing.push((surplus > 0 ? '-' : '+') + line);
+  }
+  if (differing.length === 0) return {status: 0, stdout: [summary, 'the two backends answer identically where node does not'], stderr: []};
+  // **Bounded, and it says so.** A cap that does not name itself shows a
+  // sample nobody chose as if it were the whole disagreement.
+  const shown = rows === 0 ? differing : differing.slice(0, rows);
+  return {status: 1, stdout: [summary], stderr: [
+    `the two backends disagree with each other on ${differing.length} line(s):`, ...shown,
+    ...(shown.length < differing.length ? [`... ${differing.length - shown.length} more (NTS_AGREE_ROWS=0 for all)`] : []),
+  ]};
+}
+
+/**
+ * The name declines.sh reports a config under, or undefined for a fixture
+ * that is meant to be refused (invalid/, unsupported/) and is not asked.
+ */
+export function declineSubject(config: string): string | undefined {
+  if (/\/(?:invalid|unsupported)\//.test(config)) return undefined;
+  const parts = config.split('/').filter(Boolean), file = parts.at(-1) ?? '';
+  if (file === 'tsconfig.json') return parts.at(-2) ?? file;
+  return file.endsWith('.tsconfig.json') && file !== '.tsconfig.json' ? file.slice(0, -'.tsconfig.json'.length) : file;
+}
+
+/** One line per declining config: its name and its first backend refusal. */
+export function declineLine(subject: string, refusals: readonly string[]): string | undefined {
+  return refusals.length === 0 ? undefined : `${subject.padEnd(26)} ${refusals[0]!.split('\n')[0]}`;
 }
 
 export const Outcome = Object.freeze({

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {basename,dirname} from 'node:path';
 import {runBatch} from '../differential/check-consumers.ts';
-import {runCheck,runConsumer} from '../differential/check-command.ts';
-import {compareCompiledAnswers,projectCheck} from '../differential/check-report.ts';
+import {projectedCheck,runCheck,runConsumer} from '../differential/check-command.ts';
+import {COMPARED_NOTHING,compiledAnswersVerdict,declineLine,declineSubject,reportCheckFailure} from '../differential/check-report.ts';
 import type {CheckRunner} from '../differential/check-report-types.ts';
 import {updatedRunRecord} from '../bench/run-recording.ts';
 import {packageVerdict} from '../npm-survey/verdict.ts';
@@ -171,25 +171,84 @@ test('a named program disagreement stays loud and cannot accept another fixture 
   }
 });
 
+function projected(mutation:string,projection:'compiled-answers'|'backend-refusals',backend?:string){
+  const options=checkOptions();
+  return projectedCheck(binary,'/virtual/control/tsconfig.json',projection,{
+    ...options,run:command(mutation),env:{...options.env,NTS_BACKEND:backend},
+  });
+}
+
 test('declines.sh reads backend-stage fields and keeps runtime declines separate',async t=>{
   rejectLiveTestEffects(t);
-  const project=async (mutation:string)=>projectCheck((await checked(mutation)).record,'backend-refusals');
-  assert.deepEqual(await project('backend-refusal'),['NTS4009 reason from the structured field']);
+  const project=(mutation:string)=>projected(mutation,'backend-refusals');
+  const refusals=await project('backend-refusal');
+  assert.deepEqual(refusals,['NTS4009 reason from the structured field']);
+  assert.equal(declineLine('control',refusals),'control                    NTS4009 reason from the structured field');
   assert.deepEqual(await project('runtime-decline'),[]);
+  assert.equal(declineLine('control',[]),undefined,'silence when nothing declines');
+  assert.equal(declineLine('two',['NTS4009 first\nwrapped','NTS4010 second']),`${'two'.padEnd(26)} NTS4009 first`);
   for(const mutation of ['legacy-text','contradiction'])await assert.rejects(()=>project(mutation));
 });
 
-test('agrees-with-c.sh compares structured compiled answers and rejects answer mutations',async t=>{
+test('declines.sh asks every example and bench config by name, and never the refusal fixtures',()=>{
+  assert.equal(declineSubject('tests/programs/closures/tsconfig.json'),'closures');
+  assert.equal(declineSubject('target/bench/fannkuch.tsconfig.json'),'fannkuch');
+  for(const config of ['tests/programs/invalid/tsconfig.json','tests/programs/unsupported/tsconfig.json'])
+    assert.equal(declineSubject(config),undefined,config);
+  // Control: a name merely containing the word is asked.
+  assert.equal(declineSubject('tests/programs/invalid-dates/tsconfig.json'),'invalid-dates');
+});
+
+test('agrees-with-c.sh maps each comparison to its exit and message',async t=>{
   rejectLiveTestEffects(t);
-  const compare=async (mutation:string)=>{
-    const answers=async (backend:string)=>projectCheck((await checked(mutation,backend)).record,'compiled-answers').sort().map(line=>line+'\n').join('');
-    return compareCompiledAnswers(await answers('c'),await answers('jvm'));
-  };
-  const control=await compare('wrong');
-  assert.equal(control.status,0);assert.match(control.summary,/C answered 1 case\(s\).*JVM 1/);
-  assert.equal((await compare('wrong-jvm')).status,1);
-  assert.equal((await compare('')).status,3);
+  const answers=async (mutation:string,backend:string)=>(await projected(mutation,'compiled-answers',backend)).map(line=>line+'\n').join('');
+  const compare=async (mutation:string,rows?:number)=>compiledAnswersVerdict(await answers(mutation,'c'),await answers(mutation,'jvm'),rows);
+  // Agreed: both backends answer the same wrong-by-node line.
+  const agreed=await compare('wrong');
+  assert.deepEqual(agreed,{status:0,stdout:['C answered 1 case(s) node called wrong, the JVM 1',
+    'the two backends answer identically where node does not'],stderr:[]});
+  // Disagreed: the C-only line is -, the JVM-only line +.
+  const disagreed=await compare('wrong-jvm');
+  assert.deepEqual(disagreed,{status:1,stdout:['C answered 1 case(s) node called wrong, the JVM 1'],stderr:[
+    'the two backends disagree with each other on 2 line(s):','+"control at 0 different"','-"control at 0 same"']});
+  // Compared nothing: zero answers on both sides is a failure, never a pass.
+  const nothing=await compare('');
+  assert.deepEqual(nothing,{status:1,stdout:['C answered 0 case(s) node called wrong, the JVM 0'],stderr:[COMPARED_NOTHING]});
+  assert.equal(COMPARED_NOTHING,'no case reached the uncovered space -- this run compared nothing');
   for(const mutation of ['legacy-text','contradiction'])await assert.rejects(()=>compare(mutation));
+});
+
+test('a compiled-answers run whose cleanup failed keeps its not-measured kind and exit',async t=>{
+  rejectLiveTestEffects(t);
+  const failure=(mutation:string,projection:'compiled-answers'|'backend-refusals'='compiled-answers')=>
+    projected(mutation,projection,'c').then(()=>assert.fail(mutation),(error:Error&{kind?:string})=>error);
+  // A supervisor whose cleanup failed after every answer, a hung call, and a
+  // hung call after a completed wrong answer: each leaves the compiled answers
+  // incomplete, so each is hung and exits 124, not a tooling-setup fault.
+  for(const mutation of ['supervisor-cleanup','supervisor-hung','supervisor-wrong-hung']){
+    const error=await failure(mutation);
+    assert.deepEqual([error.constructor.name,error.kind,reportCheckFailure(error,{})],['CommandNotMeasuredError','hung',124],mutation);
+  }
+  // Control: a malformed report is the instrument's own setup fault.
+  const malformed=await failure('legacy-text');
+  assert.deepEqual([malformed.kind,reportCheckFailure(malformed,{})],['tooling-setup',124]);
+  // Control: backend availability after a completed wrong answer is measured.
+  assert.deepEqual(await projected('supervisor-wrong-hung','backend-refusals','jvm'),[]);
+});
+
+test('compiled answers compare as multisets in code-unit order, with a bound that names itself',()=>{
+  // Order of arrival does not decide agreement, nor does a shell locale.
+  assert.equal(compiledAnswersVerdict('"b"\n"a"\n','"a"\n"b"\n').status,0);
+  assert.deepEqual(compiledAnswersVerdict('"B"\n"a"\n','"a"\n').stderr,['the two backends disagree with each other on 1 line(s):','-"B"']);
+  // A line twice on one side and once on the other is a difference.
+  const duplicated=compiledAnswersVerdict('"x"\n"x"\n','"x"\n');
+  assert.deepEqual([duplicated.status,duplicated.stderr],[1,['the two backends disagree with each other on 1 line(s):','-"x"']]);
+  const c='"1"\n"2"\n"3"\n';
+  assert.deepEqual(compiledAnswersVerdict(c,'',1).stderr,['the two backends disagree with each other on 3 line(s):','-"1"',
+    '... 2 more (NTS_AGREE_ROWS=0 for all)']);
+  assert.deepEqual(compiledAnswersVerdict(c,'',0).stderr.slice(1),['-"1"','-"2"','-"3"']);
+  assert.equal(compiledAnswersVerdict(c,'').stderr.length,4,'twenty rows by default');
+  assert.throws(()=>compiledAnswersVerdict(c,'',-1),/row bound/);
 });
 
 for(const [mode,script] of [['programs','gate.sh'],['rc','rc.sh']] as const){
