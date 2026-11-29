@@ -14,8 +14,8 @@ import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
-import {spawnTestUnit} from "./test-unit.ts";
-import {spawn, spawnSync} from "node:child_process";
+import {spawnTestUnit, testUserManager } from "./test-unit.ts";
+import { spawn } from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
 import {once} from "node:events";
@@ -343,7 +343,7 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
   const own = newTestScratch("step-scheduling-memory");
   const inherited = toolingSlice(), unit = `nts-test-step-memory-${randomUUID()}`, slice = inherited ?? newToolingSlice(true);
   t.after(() => {
-    spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
     if (!inherited) stopToolingSlice(slice);
     removable(own); rmSync(own, { recursive: true, force: true });
   });

@@ -1,3 +1,4 @@
+import { testUserManager } from "../gate/test-unit.ts";
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // node --test tooling/full-check/background.test.ts
@@ -8,7 +9,6 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 // and the same against real units of the user manager, each in this tooling
 // run's slice, stopped by its name.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -88,7 +88,7 @@ test("an outcome that cannot be read is lost, and not started again: the work en
 /** A unit of the user manager this test owns: its name is unique, and it is stopped by that name when the test ends. */
 function ownedUnit(t: TestContext, what: string): string {
   const name = `nts-test-background-${what}-${randomUUID().slice(0, 8)}`;
-  t.after(() => { spawnSync("systemctl", ["--user", "stop", `${name}.service`], {env:fixtureEnvironment(t), stdio: "ignore" }); });
+  t.after(() => { testUserManager("systemctl", ["stop", `${name}.service`], { env:fixtureEnvironment(t) }); });
   return name;
 }
 
@@ -124,7 +124,7 @@ test("a real unit that runs on is running, refuses a second of its name, and onc
   assert.equal(units.running(name), true);
   assert.deepEqual(look(job, units, LATER), { state: "running" });
   assert.match(start(units, spec, job, () => {}) ?? "", /systemd-run exited 1/, "never a second unit of one name");
-  assert.equal(spawnSync("systemctl", ["--user", "stop", `${name}.service`], {env:fixtureEnvironment(t)}).status, 0);
+  assert.equal(testUserManager("systemctl", ["stop", `${name}.service`], { env:fixtureEnvironment(t) }).status, 0);
   await waitFor(`${name} to be gone`, () => !units.running(name));
   assert.deepEqual(look(job, units, LATER), { state: "lost", why: `${name} is gone and wrote no outcome`, again: true });
   assert.equal(units.running(`nts-test-background-never-${randomUUID().slice(0, 8)}`), false, "a name no unit has is not running");

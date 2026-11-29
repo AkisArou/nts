@@ -1,3 +1,4 @@
+import { testUserManager } from "../gate/test-unit.ts";
 import { coverage, type OwnBestCoverage } from "../bench/own-best-coverage.ts";
 import {pruneRawCosts} from './cost-retention.ts';
 import {suppliedHost} from '../gate/reject-live-test-effects.ts';
@@ -44,7 +45,7 @@ import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {admissible,queueOrder,type Queued} from '../gate/memory-ledger.ts';
-import { spawnTest, waitFor } from "../gate/test-wait.ts";
+import { waitFor } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
@@ -255,7 +256,7 @@ for (const independent of [true, false]) test(independent
   const log = join(repo.dir, "controller.log");
   const env = { ...repo.env, NTS_TOOLING_SLICE: slice };
   const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank), env);
-  const ctl = (verb: string, ...args: string[]) => spawnTest("systemctl", ["--user", verb, ...args], { env, encoding: "utf8" });
+  const ctl = (verb: string, ...args: string[]) => testUserManager("systemctl", [verb, ...args], { env });
   const stop = (unit: string) => { ctl("stop", unit + ".service"); };
   t.after(() => { stop(controller); stop(worker); });
   const memory = ownMemory(join(repo.dir, "observations"));

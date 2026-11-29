@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager, spawnTestUnit } from "./test-unit.ts";
 import {declareOwnMembers,fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {testEnvironmentHandoff,fixtureEnvironment} from "./test-environment.ts";
 // Joint CPU/memory admission (with-lock.sh): waiting for either holds neither,
@@ -11,16 +12,14 @@ import {testEnvironmentHandoff,fixtureEnvironment} from "./test-environment.ts";
 // quiet-core wait (--no-quiet-wait): what is tested is the order of the
 // reservation and the lock, not the CPUs' quiet.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, readdirSync, mkdirSync, writeFileSync, readFileSync, unlinkSync, rmdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {historyFile,writeCostHistory} from "./step-scheduling.ts";
 import { readLedger, reserve } from "./memory-ledger.ts";
-import { spawnTest, waitFor } from "./test-wait.ts";
+import { waitFor } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { ownMemory } from "./test-memory.ts";
 import {gateEnvironment} from './canonical-environment.ts';
@@ -45,7 +44,7 @@ function fixture(t: TestContext, availableKiB = 20 * GiB_KIB) {
   const env = gateEnvironment(hostEnvironment(source), { run: join(root, "canonical"), standalone: true,
     owned: { ...contentCacheEnvironment(source), [FIXTURE_ENVIRONMENT]: "1", ...memory, NTS_MEASUREMENT_LOCK: lock } }).env;
   t.after(() => {
-    for (const unit of units) spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    for (const unit of units) testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
     removable(root); rmSync(root, { recursive: true, force: true });
   });
   const unitArgs = (command: string[], extra: NodeJS.ProcessEnv = {}) => {
@@ -56,7 +55,7 @@ function fixture(t: TestContext, availableKiB = 20 * GiB_KIB) {
       "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=300s", ...setenv, ...fixedMembersUnitCommand(command)];
   };
   const withLock = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
-    spawnTest("systemd-run", unitArgs(["sh", WITH_LOCK, ...args], extra), { encoding: "utf8" }, `with-lock.sh ${args.join(" ")}`);
+    spawnTestUnit(unitArgs(["sh", WITH_LOCK, ...args], extra).slice(1), {}, `with-lock.sh ${args.join(" ")}`);
   return { root, memory, lock, env, withLock, unitArgs };
 }
 
@@ -95,13 +94,9 @@ test("a session waits for its memory in the ledger without holding the lock: ano
   mkdirSync(f.memory.NTS_GATE_COSTS_DIR, { recursive: true });
   assert.equal(writeCostHistory(historyFile(f.memory),{jobs:[{key:"perf-waiting",basis:"job",width:1,peak:2 ** 30}]}),undefined);
   const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-waiting", "sh", "-c", `: > ${JSON.stringify(first)}`]);
-  const session = spawn("systemd-run", args, {env:fixtureEnvironment(t), stdio: ["ignore", "ignore", "pipe"] });
-  let err = "";
-  session.stderr!.setEncoding("utf8").on("data", (data: string) => { err += data; });
-  const closed = once(session, "close") as Promise<[number | null, NodeJS.Signals | null]>;
-  t.after(async () => { if (session.exitCode === null && session.signalCode === null) { spawnSync("systemctl", ["--user", "stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], {env:fixtureEnvironment(t), stdio: "ignore" }); await closed; } });
-  const ended = () => session.exitCode !== null || session.signalCode !== null ? `the session exited ${session.exitCode ?? session.signalCode}: ${err}` : undefined;
-  await waitFor("the session to wait in the ledger", () => existsSync(waiting) && readdirSync(waiting).some(name => name.endsWith(".json")), { stopped: ended });
+  const {child:session,ended:closed,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
+  t.after(async () => { if (session.exitCode === null && session.signalCode === null) { testUserManager("systemctl", ["stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) }); await closed; } });
+  await waitFor("the session to wait in the ledger", () => existsSync(waiting) && readdirSync(waiting).some(name => name.endsWith(".json")), { stopped });
   assert.match(readLedger(f.memory.NTS_MEMORY_LEDGER).waiting[0]?.what ?? "", /^measurement perf-waiting: sh -c /);
   assert.equal(existsSync(f.lock), false, "the session holds no lock while it waits");
   // Another measurement, inside a reservation of its own -- at the landing
@@ -114,8 +109,8 @@ test("a session waits for its memory in the ledger without holding the lock: ano
   assert.deepEqual([existsSync(second), existsSync(first), existsSync(f.lock)], [true, false, false], "it measured while the session still waited");
   // Memory frees: the session is admitted, takes the lock and measures.
   ownMemory(join(f.root, "memory"), { availableKiB: 20 * GiB_KIB, totalKiB: 32 * GiB_KIB });
-  assert.deepEqual(await closed, [0, null], err);
-  assert.match(err, /memory: measurement perf-waiting: .* admitted with /);
+  const result=await closed;assert.equal(result.status,0,result.stderr);
+  assert.match(result.stderr, /memory: measurement perf-waiting: .* admitted with /);
   assert.deepEqual([existsSync(first), existsSync(f.lock)], [true, false]);
 });
 
@@ -149,7 +144,7 @@ test("what a session starts runs inside its reservation: its cases ask the ledge
 
 test("an outer same-process admission is refused: a measurement must join both queues before it reserves", t => {
   const f = fixture(t);
-  const ran = spawnTest("systemd-run", f.unitArgs([process.execPath, ADMIT, "--key", "bench-session", "--", "sh", WITH_LOCK, "--no-quiet-wait", "true"]), { encoding: "utf8" });
+  const ran = spawnTestUnit(f.unitArgs([process.execPath, ADMIT, "--key", "bench-session", "--", "sh", WITH_LOCK, "--no-quiet-wait", "true"]).slice(1));
   assert.equal(ran.status, 125, ran.stderr);
   assert.match(ran.stderr, /without an outer admit.ts reservation/);
   assert.equal(existsSync(f.lock), false);
@@ -159,15 +154,15 @@ test("a CPU waiter holds no memory promise, so ordinary work uses all room; canc
   const f = fixture(t), ran = join(f.root, "ran");
   mkdirSync(f.lock); writeFileSync(join(f.lock, "pid"), String(process.pid));
   const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-held", "touch", ran]);
-  const child = spawn("systemd-run", args, {env:fixtureEnvironment(t), stdio: "ignore" }), done = once(child, "close");
+  const {ended:done,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
   const tickets = measurementQueue(f.lock, f.memory.NTS_MEMORY_LEDGER);
   await waitFor("CPU ticket", () => existsSync(tickets) && readdirSync(tickets).some(name => name.endsWith(".json")),
-    { stopped: () => child.exitCode !== null ? `unit exited ${child.exitCode}` : undefined });
+    { stopped });
   assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
   const ordinary = await reserve({ bytes: 17 * 2 ** 30, what: "ordinary work behind a CPU waiter" }, { env: f.memory });
   ordinary.release();
   assert.equal(existsSync(ran), false);
-  spawnSync("systemctl", ["--user", "stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], {env:fixtureEnvironment(t), stdio: "ignore" });
+  testUserManager("systemctl", ["stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) });
   await done;
   assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
   unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
@@ -177,20 +172,20 @@ test("a CPU waiter holds no memory promise, so ordinary work uses all room; canc
 });
 
 test("CPU tickets retain arrival order within ledger priority", async t => {
-  const f = fixture(t), order = join(f.root, "order"), children: Promise<unknown>[] = [];
+  const f = fixture(t), order = join(f.root, "order"), children: ReturnType<typeof startTestUnit>["ended"][] = [];
   mkdirSync(f.lock); writeFileSync(join(f.lock, "pid"), String(process.pid));
   const entries = [["agent-first", "agent"], ["nightly", "full-check"], ["agent-second", "agent"], ["landing", "landing"]];
   for (const [name, priority] of entries) {
     const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-order", process.execPath, "-e",
       "require('node:fs').appendFileSync(process.argv[1],process.argv[2]+'\\n')", order, name], { NTS_MEMORY_PRIORITY: priority });
-    const child = spawn("systemd-run", args, {env:fixtureEnvironment(t), stdio: "ignore" }); children.push(once(child, "close"));
+    const {ended,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});children.push(ended);
     const tickets = measurementQueue(f.lock, f.memory.NTS_MEMORY_LEDGER);
     await waitFor(`ticket ${name}`, () => existsSync(tickets) && readdirSync(tickets).filter(name => name.endsWith(".json")).length === children.length,
-      { stopped: () => child.exitCode !== null ? `unit exited ${child.exitCode}` : undefined });
+      { stopped });
   }
   assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
   unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
-  for (const child of children) assert.deepEqual(await child, [0, null]);
+  for (const child of children) assert.equal((await child).status,0);
   assert.deepEqual(readFileSync(order, "utf8").trim().split("\n"), ["landing", "agent-first", "agent-second", "nightly"]);
 });
 
@@ -198,20 +193,20 @@ test("a full ledger leaves the CPU mutex available to a landing, then admits the
   const f = fixture(t), marker = join(f.root, "holder"), ran = join(f.root, "ran");
   const holderArgs = f.unitArgs([process.execPath, ADMIT, "--bytes", "18G", "--", process.execPath, "-e",
     "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'held');fs.watch(process.argv[1],()=>{});", marker]);
-  const holder = spawn("systemd-run", holderArgs, {env:fixtureEnvironment(t), stdio: "ignore" }), holderDone = once(holder, "close");
-  await waitFor("full ledger holder", () => existsSync(marker), { stopped: () => holder.exitCode !== null ? `holder ended ${holder.exitCode}` : undefined });
+  const {ended:holderDone,stopped:holderStopped}=startTestUnit(holderArgs.slice(1),{env:fixtureEnvironment(t)});
+  await waitFor("full ledger holder", () => existsSync(marker), { stopped:holderStopped });
   const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-full", "touch", ran]);
-  const child = spawn("systemd-run", args, {env:fixtureEnvironment(t), stdio: "ignore" }), done = once(child, "close");
+  const {ended:done,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
   await waitFor("memory wait behind full ledger", () => readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length === 1,
-    { stopped: () => child.exitCode !== null ? `measurement ended ${child.exitCode}` : undefined });
+    { stopped });
   assert.equal(existsSync(f.lock), false);
   const landing = f.withLock(["--no-quiet-wait", "--key", "perf-landing", "true"], { NTS_MEMORY_PRIORITY: "landing" });
   assert.equal(landing.status, 0, landing.stderr);
   assert.equal(existsSync(ran), false);
   assert.equal(existsSync(f.lock), false);
-  spawnSync("systemctl", ["--user", "stop", holderArgs.find(arg => arg.startsWith("--unit="))!.slice(7)], {env:fixtureEnvironment(t), stdio: "ignore" });
+  testUserManager("systemctl", ["stop", holderArgs.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) });
   await holderDone;
-  assert.deepEqual(await done, [0, null]);
+  assert.equal((await done).status,0);
   assert.equal(existsSync(ran), true);
 });
 
@@ -222,7 +217,7 @@ const {spawnSync} = await import('node:child_process');
 const held = await reserve({bytes:2**20,what:'parent job'});
 const run = spawnSync('sh',[process.argv[2],'--no-quiet-wait',process.execPath,'--input-type=module','-e',process.argv[3],process.argv[1]], {env:{...${testEnvironmentHandoff()},...held.env,NTS_MEASUREMENT_LOCK:process.argv[4]},encoding:'utf8'});
 held.release(); process.stdout.write(run.stdout);process.stderr.write(run.stderr);process.exit(run.status??1);`;
-  const run = () => spawnTest("systemd-run", f.unitArgs([process.execPath, "--input-type=module", "-e", body, LEDGER, WITH_LOCK, CASES, f.lock]), { encoding: "utf8" });
+  const run = () => spawnTestUnit(f.unitArgs([process.execPath, "--input-type=module", "-e", body, LEDGER, WITH_LOCK, CASES, f.lock]).slice(1));
   mkdirSync(f.lock); writeFileSync(join(f.lock, "pid"), String(process.pid));
   const busy = run();
   assert.equal(busy.status, 75, busy.stderr);

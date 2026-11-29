@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // node --test tooling/full-check/count.test.ts
 //
@@ -13,9 +14,8 @@ import { test, type TestContext } from "node:test";
 import {CARGO_PROFILE_LOCKS,retainIncremental} from '../gate/incremental-retention.ts';
 import { count, declaredTargets, targetInventory, poolWorktree, populated, parseWorktrees, planNames, readKeep, stopSlices, sweep, writerNames, type CountInput, type Keep, type Slice } from "./count.ts";
 import {scratchRecordCitations} from './keep.ts';
-import { spawnTest, waitFor } from "../gate/test-wait.ts";
+import { waitFor } from "../gate/test-wait.ts";
 import { bindsToProperties } from "../gate/scopes/bound-slice.ts";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { OWNER_MARK } from "../conformance/node-environment.ts";
@@ -409,23 +409,23 @@ test("the count names an empty nts slice bound to no active unit, and only that"
 test("the sweep stops an empty unbound slice by name, and keeps a populated one and one bound to a live unit", async t => {
   const id = randomUUID().slice(0, 8);
   const empty = `ntscount${id}empty.slice`, held = `ntscount${id}held.slice`, bound = `ntscount${id}bound.slice`, scope = `ntscount${id}.scope`;
-  const ctl = (...args: string[]) => spawnTest("systemctl", ["--user", ...args], { encoding: "utf8" });
+  const ctl = (...args: string[]) => testUserManager("systemctl", [...args]);
   const stop = (unit: string) => { try { ctl("stop", unit); } catch { /* already gone */ } };
   t.after(() => { stop(scope); stop(bound); stop(held); stop(empty); });
   const startSlice = (unit: string, bindsTo?: string) => {
     const binds = bindsToProperties(bindsTo);
-    const started = spawnTest("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+    const started = testUserManager("busctl", ["call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
       "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", String(3 + binds.length / 4),
-      "Description", "s", "nts count sweep test", "StopWhenUnneeded", "b", "false", "CollectMode", "s", "inactive-or-failed", ...binds, "0"], { encoding: "utf8" });
+      "Description", "s", "nts count sweep test", "StopWhenUnneeded", "b", "false", "CollectMode", "s", "inactive-or-failed", ...binds, "0"], { once: true });
     assert.equal(started.status, 0, started.stderr);
     assert.equal(ctl("start", unit).status, 0);
   };
   startSlice(empty);
   startSlice(held);
-  const sleeper = spawn("systemd-run", ["--user", "--scope", "--collect", "--quiet", `--unit=${scope}`, `--slice=${held}`, "sleep", "60"], {env:fixtureEnvironment(t), stdio: "ignore" });
-  t.after(() => sleeper.kill("SIGKILL"));
+  const sleeper=startTestUnit(["--scope","--collect","--quiet",`--unit=${scope}`,`--slice=${held}`,"sleep","60"],{env:fixtureEnvironment(t)});
+  t.after(async()=>{ctl("stop",scope);await sleeper.ended;});
   const group = ctl("show", held, "--property=ControlGroup", "--value").stdout.trim();
-  await waitFor("the held slice populated by its scope", () => /^populated 1$/m.test(readFileSync(`/sys/fs/cgroup${group}/cgroup.events`, "utf8")));
+  await waitFor("the held slice populated by its scope", () => /^populated 1$/m.test(readFileSync(`/sys/fs/cgroup${group}/cgroup.events`, "utf8")),{stopped:sleeper.stopped});
   startSlice(bound, scope);
 
   const why = "empty and bound to no active unit";

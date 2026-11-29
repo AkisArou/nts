@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import {fixedMembersUnitCommand} from '../gate/test-cgroup-members.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // node --test tooling/full-check/bench.test.ts
@@ -48,10 +49,10 @@ function inUnit(t: TestContext, root: string, body: (unit: string) => string) {
   const memory = ownMemory(join(root, "own-memory")), { slice } = fixtureToolingSlice(t);
   const env = gateEnvironment(hostEnvironment(process.env), { run: join(root, "canonical"), standalone: true, owned: { ...memory, NTS_TOOLING_SLICE: slice } }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
-  t.after(() => { spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" }); });
-  const ran = spawnSync("systemd-run", ["--user", `--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+  t.after(() => { testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) }); });
+  const ran = spawnTestUnit([`--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=RuntimeMaxSec=300s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
-    ...setenv, ...fixedMembersUnitCommand([process.execPath, script])], {env:fixtureEnvironment(t), encoding: "utf8" });
+    ...setenv, ...fixedMembersUnitCommand([process.execPath, script])], { env:fixtureEnvironment(t) });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);
   return memory;
 }
@@ -351,7 +352,7 @@ console.log(process.argv[3] + "/results/benchmarks/runs/x.json");
       if (receipt) {
         const token = receipt.slice("temporary-owner-".length, -".json".length);
         closeRunTemporary(join(publish, receipt), token, repo.root, true, hostObservations(owned));
-        const stopped = spawnSync("systemctl", ["--user", "stop", `nts-tmp${token.replaceAll("-", "")}.service`], { env: fixtureEnvironment(t), encoding: "utf8" });
+        const stopped = testUserManager("systemctl", ["stop", `nts-tmp${token.replaceAll("-", "")}.service`], { env: fixtureEnvironment(t) });
         assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
       }
     }

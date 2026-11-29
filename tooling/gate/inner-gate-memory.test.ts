@@ -19,7 +19,6 @@ import {fixtureEnvironment} from "./test-environment.ts";
 // test stops that unit by name: whatever the run started dies with its
 // cgroup, so no waiting runner can outlive the test.
 import assert from "node:assert/strict";
-import {spawnSync} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
 import {join} from "node:path";
@@ -33,7 +32,7 @@ import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
-import {startTestUnit} from "./test-unit.ts";
+import {startTestUnit, testUserManager } from "./test-unit.ts";
 import {userManager} from "./user-manager.ts";
 import {newTestScratch} from "./test-scratch.ts";
 import {readLedger} from "./memory-ledger.ts";
@@ -89,7 +88,7 @@ test("an inner gate run whose reading has no room for it waits in its own ledger
   // 2.5 GiB available, 2 of them kept for the system: not one block.
   const f = fixture(t), { env, memory } = f.planned("low", 2.5 * 2 ** 20);
   const unit = `nts-test-inner-gate-memory-${randomUUID().slice(0, 8)}`;
-  t.after(() => { spawnSync("systemctl", ["--user", "stop", `${unit}.service`], {env:fixtureEnvironment(t), stdio: "ignore" }); });
+  t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env:fixtureEnvironment(t) }); });
   const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`);
   // Should the run not end on SIGTERM, systemd escalates to SIGKILL after five
   // seconds rather than its default ninety.
@@ -114,7 +113,7 @@ test("an inner gate run whose reading has no room for it waits in its own ledger
   const stopped = userManager("systemctl", ["stop", `${unit}.service`], { phase: "tooling-cleanup" });
   assert.equal(stopped.status, 0, stopped.stderr);
   await ended;
-  const state = spawnSync("systemctl", ["--user", "is-active", `${unit}.service`], {env:fixtureEnvironment(t), encoding: "utf8" }).stdout.trim();
+  const state = testUserManager("systemctl", ["is-active", `${unit}.service`], { env:fixtureEnvironment(t) }).stdout.trim();
   assert.notEqual(state, "active", "nothing of the run outlives its unit");
   assert.equal(existsSync(f.started), false, "the held case never ran");
 });
@@ -134,7 +133,7 @@ test("a holder at an agent's priority starts a gate run that needs more than the
     // 14.5 GiB available of 30.5: the holder's 12 leave 0.5 beside it, less than the run's first block.
     const f = fixture(t), { env, memory } = f.planned("holder", 14.5 * 2 ** 20), ledger = memory.NTS_MEMORY_LEDGER;
     const unit = `nts-test-inner-gate-holder-${randomUUID().slice(0, 8)}`;
-    t.after(() => { spawnSync("systemctl", ["--user", "stop", `${unit}.service`], {env:fixtureEnvironment(t), stdio: "ignore" }); });
+    t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env:fixtureEnvironment(t) }); });
     const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`);
     const { child, ended } = startTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--pipe", "-p", "LimitCORE=0", "-p", "TimeoutStopSec=5s",
       `--working-directory=${f.root}`, ...setenv, process.execPath, ADMIT, "--bytes", "12G", "--what", "holder", "--",

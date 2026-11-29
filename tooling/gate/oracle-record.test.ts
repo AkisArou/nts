@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import {fixtureEnvironment} from "./test-environment.ts";
 import { after, test } from "node:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -474,8 +475,8 @@ test("the records pass holds each planner as a worker does: past its bound after
   const unit=`nts-oracle-plan-control-${randomUUID()}`;
   let sliceReceipt:string|undefined;
   t.after(()=>{
-    spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});
-    if(sliceReceipt&&existsSync(sliceReceipt))spawnTest('systemctl',['--user','stop',readFileSync(sliceReceipt,'utf8')],{encoding:'utf8'});
+    testUserManager('systemctl', ['stop',unit]);
+    if(sliceReceipt&&existsSync(sliceReceipt))testUserManager('systemctl', ['stop',readFileSync(sliceReceipt,'utf8')]);
   });
   const root=testScratch(t,'oracle-plan-bound'),evidence=join(root,'evidence'),planner=join(root,'oracle-plan');
   // The test's own step frame: the hold a silent planner publishes reaches no gate step.
@@ -540,10 +541,10 @@ finally{closeMemoryRun();}
   const planned=gateEnvironment(hostEnvironment(process.env),{run:join(root,'run'),owned:{...frame,...ownMemory(join(root,'memory')),
     ...(inherited?{NTS_TOOLING_SLICE:inherited}:{}),
   }});
-  const actual=spawnTest('systemd-run',['--user',...toolingSliceArgs(process.env,"agent"),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',
+  const actual=spawnTestUnit([...toolingSliceArgs(process.env,"agent"),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=180s','-p','TimeoutStopSec=5s',
     ...Object.entries(planned.env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
-    process.execPath,'--experimental-test-module-mocks',control],{encoding:'utf8'});
+    process.execPath,'--experimental-test-module-mocks',control]);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
   const lines=actual.stdout.split('\n');
   const manifest=JSON.parse(readFileSync(join(evidence,'plans.json'),'utf8'));

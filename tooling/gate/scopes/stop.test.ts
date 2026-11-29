@@ -35,7 +35,7 @@ function cancellationScope(gate: string, source: string, own: string, corrupt: b
   const actual = new URL("./step-scope.ts", import.meta.url).href;
   writeFileSync(join(scopes, "step-scope.ts"), `
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {testUserManager} from ${JSON.stringify(new URL('../test-unit.ts',import.meta.url).href)};
 import {createHash} from 'node:crypto';
 import {appendFileSync, chmodSync, readFileSync, writeFileSync} from 'node:fs';
 import {isAbsolute, relative, sep} from 'node:path';
@@ -67,7 +67,7 @@ export class GateScopes extends ActualGateScopes {
       }
       const after=hash(readFileSync(cap.seal.record));
       durableRecord(${JSON.stringify(join(own, "cancellation.json"))},{slice:scope.slice,signal:'SIGTERM',record:cap.seal.record,before,after,isolated:true});
-      const result=spawnSync('systemctl',['--user','kill','--kill-whom=all','--signal=SIGTERM',scope.slice],{encoding:'utf8'});
+      const result=testUserManager('systemctl',['kill','--kill-whom=all','--signal=SIGTERM',scope.slice]);
       assert.equal(result.status,0,result.stderr);
     };
     return scope;

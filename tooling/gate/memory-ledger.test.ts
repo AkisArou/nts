@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import {declareOwnMembers} from './test-cgroup-members.ts';
 import {testEnvironment,fixtureEnvironment} from "./test-environment.ts";
 // The machine's memory ledger: its rule and its queue as functions, then
@@ -1676,17 +1677,16 @@ console.log('release finished');
 `));
   const env=fixtureEnvironment(t,f.env);env.PATH=bin+':'+env.PATH;
   const unit='nts-test-ledger-release-'+randomUUID()+'.service';
-  const child=spawn('systemd-run',['--user',...toolingSliceArgs(env,"agent"),'--unit='+unit,'--collect','--quiet','--wait','--pipe',
+  const {ended,stopped}=startTestUnit([...toolingSliceArgs(env,"agent"),'--unit='+unit,'--collect','--quiet','--wait','--pipe',
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
     ...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
-    process.execPath,script],{env:fixtureEnvironment(t),stdio:['ignore','pipe','pipe']});
-  const closed=once(child,'close');let output='';
-  child.stdout!.on('data',bytes=>{output+=bytes;});child.stderr!.on('data',bytes=>{output+=bytes;});
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
-  await waitFor('cleanup flock to reach its acquisition barrier',()=>existsSync(ready),{stopped:()=>child.exitCode!==null?output:undefined});
+    process.execPath,script],{env:fixtureEnvironment(t)});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
+  await waitFor('cleanup flock to reach its acquisition barrier',()=>existsSync(ready),{stopped});
   const free=lockLedger(f.dir);assert.ok(free,'the directory lock is free at the barrier');free.release();
-  const killed=spawnTest('systemctl',['--user','kill','--signal=SIGTERM',unit],{encoding:'utf8'});assert.equal(killed.status,0,killed.stderr);
-  assert.deepEqual(await closed,[0,null],output);
+  const killed=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit]);assert.equal(killed.status,0,killed.stderr);
+  const result=await ended,output=result.stdout+result.stderr;
+  assert.deepEqual([result.status,result.signal],[0,null],output);
   assert.match(output,/signal release control release cleanup failed; remaining entries left for dead-owner reclamation:.*flock ended SIGTERM/);
   assert.match(output,/release finished/);
   const abandoned=readLedger(f.dir).admitted;assert.equal(abandoned.length,1);assert.equal(abandoned[0]!.live,false);
@@ -1822,13 +1822,15 @@ test("kernel wiring: a run's measure counts its owner tree outside its cgroup on
 import {reserve,readLedger,entryParts} from ${JSON.stringify(LEDGER)};
 import {hostObservations} from ${JSON.stringify(new URL("./host-observations.ts", import.meta.url).href)};
 import {userManager} from ${JSON.stringify(new URL("./memory-holders.ts", import.meta.url).href)};
-import {spawn} from 'node:child_process';
+import {startTestUnit,testUserManager} from ${JSON.stringify(new URL("./test-unit.ts",import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("./test-wait.ts",import.meta.url).href)};
 const host=hostObservations(),own=host.ownCgroup(),parent=userManager(own).manager+'/app.slice';
 // An allocation in a transient scope of its own, bound to this unit, inside this
 // process's tree. It lives while its stdin stays open.
-const alloc=spawn('systemd-run',['--user','--scope','--quiet','--collect','--unit=${scope}','-p','BindsTo=${unit}','-p','RuntimeMaxSec=120s',
-  process.execPath,'-e','const b=Buffer.alloc(64*2**20,1);console.log("ready");process.stdin.on("data",()=>{b[0]++;})'],{stdio:['pipe','pipe','inherit']});
-await new Promise(ready=>alloc.stdout.once('data',ready));
+const {child:alloc,ended,stopped}=startTestUnit(['--scope','--quiet','--collect','--unit=${scope}','-p','BindsTo=${unit}','-p','RuntimeMaxSec=120s',
+  process.execPath,'-e','const b=Buffer.alloc(64*2**20,1);console.log("ready");process.stdin.on("data",()=>{b[0]++;})'],{stdin:'pipe'});
+let ready=false;alloc.stdout.once('data',()=>{ready=true;});
+await waitFor('the allocation scope to start',()=>ready,{stopped});
 // The live listing finds the scope by its unit name: the observation under test.
 const scope=host.cgroupChildren(parent).find(group=>group.endsWith('/${scope}'));
 const out={own,scope:scope??null,listed:scope!==undefined,charge:scope===undefined?0:host.cgroupCharge(scope)};
@@ -1837,18 +1839,18 @@ for(const [name,cgroup] of [['inside',own],['outside',scope]]){
   out[name]=entryParts(readLedger().admitted.find(entry=>entry.id===held.id));
   held.release();await held.closed;
 }
-alloc.kill('SIGKILL');
+testUserManager('systemctl',['stop','${scope}']);
+await ended;
 console.log('RESULT '+JSON.stringify(out));
 process.exit(0);
 `));
-  const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
+  const {ended} = startTestUnit([...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
     "-p", "LimitCORE=0", "-p", "Nice=19", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=120s",
     ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`),
-    process.execPath, script], { env: fixtureEnvironment(t), stdio: ["ignore", "pipe", "pipe"] });
-  t.after(() => { for (const name of [unit, scope]) spawnTest("systemctl", ["--user", "stop", name], { encoding: "utf8" }); });
-  let output = "";
-  child.stdout!.on("data", bytes => { output += bytes; }); child.stderr!.on("data", bytes => { output += bytes; });
-  assert.deepEqual(await once(child, "close"), [0, null], output);
+    process.execPath, script], { env: fixtureEnvironment(t) });
+  t.after(() => { for (const name of [unit, scope]) testUserManager("systemctl", ["stop", name]); });
+  const terminal=await ended,output=terminal.stdout+terminal.stderr;
+  assert.deepEqual([terminal.status,terminal.signal],[0,null],output);
   const result = JSON.parse(/^RESULT (.*)$/m.exec(output)?.[1] ?? "null") as
     { own: string; scope: string; listed: boolean; charge: number; inside: { group: string | null; bytes: number }[]; outside: { group: string | null; bytes: number }[] };
   assert.ok(result, output);

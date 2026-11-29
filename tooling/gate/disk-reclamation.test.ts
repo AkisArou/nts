@@ -1,3 +1,4 @@
+import { spawnTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {chmodSync,existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
@@ -827,18 +828,18 @@ test('an activating start-pre unit owns its future executable before PID zero st
   const alias=join(outside,'entry-alias');symlinkSync(entry,alias);
   for(const executable of [entry,alias]){
     const unit='nts-agent-709-unit-entry-'+randomUUID()+'.service';
-    const started=spawnTest('systemd-run',['--user','--collect','--quiet','--no-block','--unit='+unit,'--working-directory='+outside,
-      '-p','LimitCORE=0','-p','Nice=19','-p','ExecStartPre='+process.execPath+' '+prelude,'--',executable],{env:f.s.env,encoding:'utf8'});
+    const started=spawnTestUnit(['--collect','--quiet','--no-block','--unit='+unit,'--working-directory='+outside,
+      '-p','LimitCORE=0','-p','Nice=19','-p','ExecStartPre='+process.execPath+' '+prelude,'--',executable], { env:f.s.env });
     assert.equal(started.status,0,started.stderr);
     try{
       await waitFor('owned pre-exec barrier',()=>existsSync(ready));
-      const state=spawnTest('systemctl',['--user','show',unit,'--property=ActiveState,SubState,ExecMainPID'],{env:f.s.env,encoding:'utf8'});
+      const state=testUserManager('systemctl', ['show',unit,'--property=ActiveState,SubState,ExecMainPID'], { env:f.s.env });
       assert.equal(state.status,0,state.stderr);assert.match(state.stdout,/^ActiveState=activating$/m);
       assert.match(state.stdout,/^SubState=start-pre$/m);assert.match(state.stdout,/^ExecMainPID=0$/m);
       assert.throws(()=>assertNoUnitUsers([tree],[unit]),error=>error instanceof Error&&error.message.includes('unit '+unit+' owns ExecStart path '+executable));
       assert.ok(existsSync(entry));
     }finally{
-      const stop=spawnTest('systemctl',['--user','stop',unit],{env:f.s.env,encoding:'utf8'});assert.equal(stop.status,0,stop.stderr);
+      const stop=testUserManager('systemctl', ['stop',unit], { env:f.s.env });assert.equal(stop.status,0,stop.stderr);
       rmSync(ready,{force:true});
     }
   }

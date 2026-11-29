@@ -18,6 +18,8 @@ const EXECUTION_INPUTS=[
   new URL('./oracle-batch.ts',import.meta.url),
   new URL('./command-entry/main.ts',import.meta.url),
   new URL('./command-entry/instrument.ts',import.meta.url),
+  new URL('./command-entry/host-state.ts',import.meta.url),
+  new URL('./command-entry/host-state-receipt.ts',import.meta.url),
   new URL('./oracle-seal/main.ts',import.meta.url),
   new URL('./runtime-paths/main.ts',import.meta.url),
   new URL('./process-stat/main.ts',import.meta.url),

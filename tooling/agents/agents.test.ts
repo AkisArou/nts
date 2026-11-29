@@ -1,3 +1,4 @@
+import { testUserManager } from "../gate/test-unit.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
@@ -68,7 +69,7 @@ test("an agent starts in its own unit, lists, and stops by name", async t => {
   const unit = agentUnit(name);
   const env = ownMemoryEnv(join(directory, "memory"), { ...fixtureEnvironment(t), TMPDIR: directory });
   const run = (...args: string[]) => spawnTest(process.execPath, [LAUNCHER, ...args], { encoding: "utf8", env }, `agents ${args[0]}`);
-  const ctl = (...args: string[]) => spawnTest("systemctl", ["--user", ...args], { encoding: "utf8" });
+  const ctl = (...args: string[]) => testUserManager("systemctl", [...args]);
   const show = (property: string) => ctl("show", unit, `--property=${property}`, "--value").stdout.trim();
   t.after(() => { try { ctl("stop", unit); } catch { /* already gone */ } });
 

@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 // One gate process proves canonical handoff, owned observations, summary and drain.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -66,11 +67,11 @@ fi
   handoff.report.host.NTS_ORACLE_DEPENDENCIES=cap;
   const env={...planned.env,[ENVIRONMENT_CONTEXT]:JSON.stringify(handoff),NTS_ORACLE_DEPENDENCIES:cap};
   const unit='nts-1152-canonical-canary-'+run.split('/').pop()!+'.service';
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
-  const actual=spawnTest('systemd-run',['--user','--quiet','--pipe','--wait','--collect','--unit='+unit,
+  t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
+  const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=90s','--working-directory='+root,
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
-    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t),encoding:'utf8'});
+    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')], { env:fixtureEnvironment(t) });
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));
   assert.equal(summary.environment.canonical,true);assert.equal(summary.environment.host.JAVA_HOME,planned.report.host.JAVA_HOME);

@@ -3,11 +3,16 @@ import {realpathSync,writeSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {DiskFullError,ToolingInstrumentError,diskFull,publishToolingFailure} from './instrument.ts';
+import {UserManagerError} from './host-state.ts';
+import {publishUserManagerFault,takeHostStateGrant} from './host-state-receipt.ts';
 
 function reportFailure(error:unknown):unknown{
   // An ENOSPC that reaches the entry is the disk's, not the command's verdict.
   if(!(error instanceof ToolingInstrumentError)&&diskFull(error))error=new DiskFullError(error);
-  if(error instanceof ToolingInstrumentError)try{publishToolingFailure(error);}
+  if(error instanceof ToolingInstrumentError)try{
+    if(error instanceof UserManagerError)publishUserManagerFault(error);
+    publishToolingFailure(error);
+  }
   catch(publication){return new AggregateError([error,publication],'command instrumentation publication failed');}
   return error;
 }
@@ -163,6 +168,7 @@ export function exitAfterOutput(code:number):void{
 export function runAsCommand(url:string,main:Command,{realpath=false}:{realpath?:boolean}={}):void{
   const entry=process.argv[1];
   if(!entry||pathToFileURL(realpath?realpathSync(entry):resolve(entry)).href!==url)return;
+  takeHostStateGrant();
   const state=processOwner();state.pendingMain=true;
   const unsettled=()=>{
     if(!state.pendingMain||state.signal)return;

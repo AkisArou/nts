@@ -77,6 +77,14 @@ pub(super) const EXECUTION_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../command-entry/instrument.ts"),
     ),
     (
+        "command-entry/host-state.ts",
+        include_bytes!("../command-entry/host-state.ts"),
+    ),
+    (
+        "command-entry/host-state-receipt.ts",
+        include_bytes!("../command-entry/host-state-receipt.ts"),
+    ),
+    (
         "oracle-seal/main.ts",
         include_bytes!("../oracle-seal/main.ts"),
     ),

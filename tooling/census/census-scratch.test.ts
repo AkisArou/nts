@@ -1,6 +1,6 @@
+import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import assert from 'node:assert/strict';
-import { spawn,spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,15 +37,13 @@ else owner.cleanup();
   const temporary=join(root,'tmp');mkdirSync(temporary);
   if(mode==='SIGTERM'){
     const unit=toolingSlicePrefix('census-cleanup-'+randomUUID());
-    t.after(()=>spawnSync('systemctl',['--user','stop',unit],{env:fixtureEnvironment(t),stdio:'ignore'}));
-    const child=spawn('systemd-run',['--user','--wait','--pipe','--collect',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0',
-      '--setenv=TMPDIR='+temporary,'taskset','-c','0-3,6-31',process.execPath,helper],{env:fixtureEnvironment(t),stdio:['pipe','pipe','pipe']});
-    let output='';child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
-    const ended=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});
-    await waitFor('census scratch ready',()=>existsSync(ready));
-    const killed=spawnTest('systemctl',['--user','kill','--signal=SIGTERM',unit],{encoding:'utf8'});
+    t.after(()=>testUserManager('systemctl', ['stop',unit], { env:fixtureEnvironment(t) }));
+    const {ended,stopped}=startTestUnit(['--wait','--pipe','--collect',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0',
+      '--setenv=TMPDIR='+temporary,'taskset','-c','0-3,6-31',process.execPath,helper],{env:fixtureEnvironment(t),stdin:'pipe'});
+    await waitFor('census scratch ready',()=>existsSync(ready),{stopped});
+    const killed=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit]);
     assert.equal(killed.status,0,killed.stderr);
-    assert.equal(await ended,143,output);
+    const result=await ended;assert.equal(result.status,143,result.stdout+result.stderr);
   }else{
     const result=spawnTest(process.execPath,[helper],{encoding:'utf8',env:{...fixtureEnvironment(t),TMPDIR:temporary,NTS_CENSUS_DIR:undefined}});
     assert.equal(result.status,mode==='success'?0:1,result.stderr);

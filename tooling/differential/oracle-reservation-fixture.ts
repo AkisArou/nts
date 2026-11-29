@@ -4,6 +4,7 @@ import {gateFixtureMemory,writeGateFixtureScript} from '../gate/fixed-members-fi
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {fixtureInput,fileInput} from '../gate/reader-inputs/main.ts';
 import {testEnvironment} from '../gate/test-environment.ts';
+import {spawnTestUnit,testUserManager} from '../gate/test-unit.ts';
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -131,7 +132,7 @@ fi
     // run.mjs owns the cold preparation in its reservation, before this step
     // sees the intentionally empty host. The step consumes that exact seal.
     const planned=gateEnvironment(base,{run,standalone:true,oracleRoot:source,owned:{NTS_GATE_RUN_DIR:run,NTS_GATE_STEPS:'tests',...memory,...cache.owned,NTS_BIN:fake,NTS_SUITE_BIN:fake,NTS_CHECKERS:'1'}});
-    const result=spawnTest('systemd-run',['--user','--scope','--unit='+unit,'--collect','--quiet','prlimit','--core=0',...fixedMembersUnitCommand([process.execPath,fileURLToPath(GATE_RUN)])],{cwd:source,env:planned.env,encoding:'utf8',maxBuffer:16*2**20},'owned producer preparation before a zero-memory consuming test');
+    const result=spawnTestUnit(['--scope','--unit='+unit,'--collect','--quiet','prlimit','--core=0',...fixedMembersUnitCommand([process.execPath,fileURLToPath(GATE_RUN)])],{cwd:source,env:planned.env,maxBuffer:16*2**20},'owned producer preparation before a zero-memory consuming test');
     const stepLog=join(run,'tests.log');
     const log=existsSync(stepLog)?readFileSync(stepLog,'utf8'):'';
     assert.equal(result.status,0,result.stdout+result.stderr+log);
@@ -144,7 +145,7 @@ fi
     assert.equal(acquisitions.filter(row=>row.mode==='cold').length,1);
     assert.ok(acquisitions.some(row=>row.mode==='hit'&&row.sealed===true&&row.helperProcess===false));
     console.log(JSON.stringify({step:step.verdict,zeroMemoryConsumed:true,producerSource:source,counts}));
-  }finally{spawnSync('systemctl',['--user','stop',unit],{env:testEnvironment(),stdio:'ignore'});}
+  }finally{testUserManager('systemctl',['stop',unit],{env:testEnvironment()});}
 }else{
   assert.equal(mode,undefined,'only the owned producer fixture command is supported');
   const own=newTestScratch('oracle-reservation'),tree=join(own,'tree'),cleanup:(()=>void)[]=[];

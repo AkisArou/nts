@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,readdirSync,symlinkSync} from 'node:fs';
@@ -7,7 +8,7 @@ import {fixture} from '../landing/run-fixture.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {ownMemory} from './test-memory.ts';
-import {spawnTest,TEST_HANG_MS} from './test-wait.ts';
+import { TEST_HANG_MS } from './test-wait.ts';
 import {canonicalLocation,outsideSource} from './source-containment.ts';
 
 function inventory(root:string):string[] {
@@ -43,15 +44,14 @@ for(const kind of ['root','target','alias-root','alias-target','outside','siblin
     const prepared=gateEnvironment(f.options([]).env??{}, {run:join(f.own,'launcher'),oracleRoot:f.tree,owned});
     const env={...prepared.env,NTS_GATE_RUN_DIR:requested};
     const before=inventory(f.tree),unit='nts-731-'+randomUUID().slice(0,8),manager=fixtureEnvironment(t);
-    const stop=()=>spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8',env:manager});
+    const stop=()=>testUserManager('systemctl', ['stop',unit], { env:manager });
     t.after(stop);
     let result;
     try{
-      result=spawnTest('systemd-run',['--user','--unit='+unit,'--collect','--wait','--quiet','--pipe',
+      result=spawnTestUnit(['--unit='+unit,'--collect','--wait','--quiet','--pipe',
         '-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec='+Math.ceil(TEST_HANG_MS/1000),
         '--working-directory='+f.tree,...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
-        process.execPath,join(f.tree,'tooling/gate/run.mjs'),'731-unknown-step'],
-        {encoding:'utf8',env:manager},'owned gate run directory control');
+        process.execPath,join(f.tree,'tooling/gate/run.mjs'),'731-unknown-step'], { env:manager }, 'owned gate run directory control');
     }finally{stop();}
     const said=result.stdout+result.stderr;
     assert.equal(result.status,2,said);

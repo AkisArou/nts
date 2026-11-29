@@ -1,5 +1,6 @@
+import { spawnTestUnit, startTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
-import {spawn,spawnSync} from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {once} from 'node:events';
 import {existsSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -27,7 +28,7 @@ test('the verifier environment alone cannot start a user scope; infrastructure i
   assert.deepEqual(hostInfrastructure({}),{});
   assert.deepEqual(hostInfrastructure({XDG_RUNTIME_DIR:'/owned',DBUS_SESSION_BUS_ADDRESS:'unix:path=/owned/bus',BASH_ENV:'/not-an-input'}),
     {XDG_RUNTIME_DIR:'/owned',DBUS_SESSION_BUS_ADDRESS:'unix:path=/owned/bus'});
-  const result=spawnSync('systemd-run',['--user','--scope','--quiet','--unit=nts-verifier-no-bus-'+process.pid,'/usr/bin/true'],{env:runtime,encoding:'utf8'});
+  const result=spawnTestUnit(['--scope','--quiet','--unit=nts-verifier-no-bus-'+process.pid,'/usr/bin/true'], { env:runtime });
   assert.notEqual(result.status,0);
   assert.match(result.stderr,/DBUS_SESSION_BUS_ADDRESS.*XDG_RUNTIME_DIR|XDG_RUNTIME_DIR.*DBUS_SESSION_BUS_ADDRESS/);
 });
@@ -40,9 +41,9 @@ test('the common worker handoff adds only declared infrastructure to a filtered 
     const transport:NodeJS.ProcessEnv={...scope.env};
     for(const name of ['NTS_CENSUS_WORKER_GROUP','NTS_CENSUS_WORKER_MAX_BYTES','NTS_CENSUS_RUN_GROUP','NTS_CENSUS_RUN_MAX_BYTES'])delete transport[name];
     assert.deepEqual(transport,{...supplied,...hostInfrastructure(process.env)});
-    const child=spawn('systemd-run',scope.argv,{env:scope.env,stdio:['ignore','pipe','pipe']});
-    let out='',error='';child.stdout.on('data',part=>{out+=part;});child.stderr.on('data',part=>{error+=part;});
-    assert.deepEqual(await once(child,'close'),[0,null],error);assert.equal(out,'retained');
+    const {ended}=startTestUnit(scope.argv.slice(1),{env:scope.env});
+    const result=await ended;
+    assert.deepEqual([result.status,result.signal],[0,null],result.stderr);assert.equal(result.stdout,'retained');
   }finally{worker.close();run.close();}
 });
 

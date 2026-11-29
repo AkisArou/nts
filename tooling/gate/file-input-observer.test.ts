@@ -224,7 +224,7 @@ for(int i=0;i<3;i++){int status;if(waitpid(children[i],&status,0)!=children[i]||
   const raw=join(root,'raw.gz'),index=join(root,'index.gz'),target=realpathSync('/usr/bin/printf');
   const session=observerImageSession(prepared,observer.receipt,join(root,'reader.log'),env);
   let ran;
-  try{ran=spawnTest(observer.executable,session.arguments(raw,program,[first,second,target]),{env,encoding:'utf8',stdio:['ignore','pipe','pipe',session.input,session.output]});}
+  try{ran=spawnTest(observer.executable,session.arguments(raw,program,[first,second,target]),{env,encoding:'utf8',hostStateReceipt:false,stdio:['ignore','pipe','pipe',session.input,session.output]});}
   finally{await session.finish();}
   assert.equal(ran.status,0,ran.stderr);assert.equal(ran.stdout,'childchildchild');
   await publishInputTrace({raw,output:index,cwd:root,root:repository,observer:session.receipt,target:{package:'fixture',name:'loaders',kind:['test'],source:'fixture.rs'}});

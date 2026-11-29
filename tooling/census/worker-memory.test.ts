@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import {declareOwnMembers} from '../gate/test-cgroup-members.ts';
 import {testEnvironment,testEnvironmentHandoff,fixtureEnvironment} from "../gate/test-environment.ts";
 import { hangDeadline, type HangDeadline, spawnTest, testProcessResult, TEST_HANG_MS, waitFor } from "../gate/test-wait.ts";
@@ -122,13 +123,13 @@ test("a real step records its aggregate memory.peak before the cgroup is removed
   const module = new URL("./worker-memory.ts", import.meta.url).href;
   const code = `import { MemoryRun } from ${JSON.stringify(module)};
 import { readFileSync } from 'node:fs';
-import {spawnTest} from ${JSON.stringify(new URL("../gate/test-wait.ts",import.meta.url).href)};
+import {spawnTestUnit} from ${JSON.stringify(new URL("../gate/test-unit.ts",import.meta.url).href)};
 const run = new MemoryRun({ budgetBytes: 128 * 2 ** 20 });
 let peak;
 try {
  const worker = run.worker(0, 128 * 2 ** 20);
  const scope = worker.scope('python3', ['-c', 'held=bytearray(24*1024**2); print(len(held))']);
- const child = spawnTest('systemd-run', scope.argv, { env: scope.env, encoding: 'utf8',});
+ const child = spawnTestUnit(scope.argv.slice(1),{env:scope.env});
  if (child.status !== 0) throw new Error(child.stderr);
  peak = Number(readFileSync('/sys/fs/cgroup' + run.group + '/memory.peak', 'utf8'));
 } finally { run.close(); }
@@ -156,12 +157,12 @@ test(`aggregate peak ${failure} still drains its run slice`,async t=>{
 import {existsSync} from 'node:fs';
 import {MemoryRun} from ${JSON.stringify(new URL('./worker-memory.ts',import.meta.url).href)};
 import {hostObservations,HostObservationError,CgroupDeparted} from ${JSON.stringify(new URL('../gate/host-observations.ts',import.meta.url).href)};
-import {spawnTest} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+import {testUserManager} from ${JSON.stringify(new URL('../gate/test-unit.ts',import.meta.url).href)};
 const failure=${JSON.stringify(failure)},observations=hostObservations();
 const host=failure==='departed'?observations:{...observations,cgroupMemoryPeak:()=>{throw new HostObservationError('host observation memory.peak failed: '+failure,{cause:Object.assign(Error(failure),{code:failure})});}};
 const run=new MemoryRun({budgetBytes:128*2**20,host}),ref=observations.acquireCgroup(run.group);
 if(failure==='departed'){
- const stopped=spawnTest('systemctl',['--user','stop',run.slice],{encoding:'utf8'});assert.equal(stopped.status,0,stopped.stderr);
+ const stopped=testUserManager('systemctl',['stop',run.slice]);assert.equal(stopped.status,0,stopped.stderr);
  run.close();await run.closed;
 }else{
  assert.throws(()=>run.close(),error=>error.cause instanceof HostObservationError&&error.cause.message.includes(failure));
@@ -949,13 +950,13 @@ test("slice start realizes empty worker groups under ready-signalled CPU load", 
     resident: { kind: "live" }, scopePeak: { kind: "live" }, cpu: { kind: "live" }, clock: { kind: "live" }, pressure: { kind: "live" },
   }));
   const unit = `nts-test-880-realization-${randomUUID()}.service`;
-  t.after(() => spawnTest("systemctl", ["--user", "stop", unit], { encoding: "utf8", env }));
+  t.after(() => testUserManager("systemctl", ["stop", unit], { env }));
   const member = `import {hostObservations} from ${JSON.stringify(new URL("../gate/host-observations.ts", import.meta.url).href)};
 process.stdout.write(hostObservations().ownCgroup());`;
   const code = `import assert from 'node:assert/strict';
 import {MemoryRun} from ${JSON.stringify(new URL("./worker-memory.ts", import.meta.url).href)};
 import {startCpuLoad} from ${JSON.stringify(new URL("../gate/cpu-load.ts", import.meta.url).href)};
-import {spawnTest} from ${JSON.stringify(new URL("../gate/test-wait.ts", import.meta.url).href)};
+import {spawnTestUnit} from ${JSON.stringify(new URL("../gate/test-unit.ts", import.meta.url).href)};
 import {hostObservations,CgroupDeparted} from ${JSON.stringify(new URL("../gate/host-observations.ts", import.meta.url).href)};
 const load=await startCpuLoad(4);
 const host=hostObservations();
@@ -972,7 +973,7 @@ try {
   assert.equal(host.cgroupText(worker.group,'cgroup.events').includes('populated 0'),true,'the empty slice was realized before its first member');
   assert.ok(host.cgroupCpu(worker.group).usageUsec>=0);
   const scope=worker.scope(process.execPath,['--input-type=module','-e',${JSON.stringify(member)}]);
-  const child=spawnTest('systemd-run',scope.argv,{env:scope.env,encoding:'utf8'});
+  const child=spawnTestUnit(scope.argv.slice(1),{env:scope.env});
   assert.equal(child.status,0,child.stderr);assert.ok(child.stdout.trim().startsWith(worker.group+'/'));
   assert.ok(worker.ready(scope));worker.stop(scope);worker.close();await worker.closed;
  }
@@ -982,11 +983,11 @@ try {
 }finally{try{if(run){run.close();await run.closed;}}finally{await load.close();}}`;
   const script = join(directory, "realization.mjs");
   writeFileSync(script, code);
-  const result = spawnTest("systemd-run", ["--user", "--collect", "--wait", "--pipe", "--quiet", `--unit=${unit}`,
+  const result = spawnTestUnit(["--collect", "--wait", "--pipe", "--quiet", `--unit=${unit}`,
     ...toolingSliceArgs(env, "agent"), ...systemdEnvironment(env),
     ...Object.entries(env).filter(([, value]) => value !== undefined).map(([key, value]) => `--setenv=${key}=${value}`),
     "-p", "Nice=19", "-p", "CPUWeight=20", "-p", "RuntimeMaxSec=300", "-p", "LimitCORE=0",
-    "taskset", "-c", "0-3,6-31", process.execPath, script], { env, encoding: "utf8" });
+    "taskset", "-c", "0-3,6-31", process.execPath, script], { env });
   assert.equal(result.status, 0, result.stderr);
   const actual = JSON.parse(result.stdout);
   assert.equal(actual.groups, 5);
@@ -1068,7 +1069,7 @@ for (const family of [false, true]) test(`inside a gate step's bounded worker su
   t.after(async () => { await slice.drain(); owner.close(); });
   const allocation = "const held = Buffer.alloc(400 * 2 ** 20, 1); console.log(held.length)";
   const census = `import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import {spawnTestUnit} from ${JSON.stringify(new URL("../gate/test-unit.ts",import.meta.url).href)};
 const { MemoryRun, memoryCause } = await import(${JSON.stringify(new URL("./worker-memory.ts", import.meta.url).href)});
 const memory = new MemoryRun({ id: "capped-step" });
 const own = readFileSync("/sys/fs/cgroup" + memory.group + "/memory.max", "utf8").trim(), effective = memory.effectiveBudgetBytes();
@@ -1081,7 +1082,7 @@ const group = fs.readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/
 console.log("oom_group " + fs.readFileSync("/sys/fs/cgroup" + group + "/memory.oom.group", "utf8").trim());
 ${family ? 'require("node:child_process").spawnSync(process.execPath, ["-e", ' + JSON.stringify(allocation) + '], {stdio: "inherit"}); console.log("worker family survived");' : allocation}\`;
 const scope = worker.scope(process.execPath, ["-e", work]);
-const killed = spawnSync("systemd-run", scope.argv, { env: scope.env, encoding: "utf8" });
+const killed = spawnTestUnit(scope.argv.slice(1),{env:scope.env});
 let cause;
 try { cause = memoryCause(before, worker.counters(), aggregateBefore, memory.aggregateOoms()); }
 catch (error) { if (!String(error).includes("resident ancestor-cap:")) throw error; cause = error.message; }
@@ -1122,7 +1123,7 @@ test("a census killed inside its unit leaves none of its slices once that unit s
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const unit = `nts-test-633-killed-${process.pid}-${Math.floor(Math.random() * 1e9)}.service`;
   const ready = join(directory, "ready.json");
-  const ctl = (...args: string[]) => spawnTest("systemctl", ["--user", ...args], { encoding: "utf8" });
+  const ctl = (...args: string[]) => testUserManager("systemctl", [...args]);
   const show = (name: string, property: string) => ctl("show", name, `--property=${property}`, "--value").stdout.trim();
   let slices: string[] = [];
   t.after(() => {
@@ -1136,8 +1137,8 @@ durableRecord(${JSON.stringify(ready)}, { slice: run.slice, worker: worker.slice
 setInterval(() => {}, 60_000);`;
   // The enclosing test slice stops this service if its test process aborts.
   // The runtime bound also covers a plain node --test without a slice owner.
-  const started = spawnTest("systemd-run", ["--user", ...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet",
-    "-p", "RuntimeMaxSec=300s", "-p", "LimitCORE=0", process.execPath, "--input-type=module", "-e", census], { encoding: "utf8" }, "the killed census's unit");
+  const started = spawnTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet",
+    "-p", "RuntimeMaxSec=300s", "-p", "LimitCORE=0", process.execPath, "--input-type=module", "-e", census], {}, "the killed census's unit");
   assert.equal(started.status, 0, started.stderr);
   const parentSlice=toolingSlice();
   if(parentSlice)assert.equal(show(unit,"Slice"),parentSlice,"the run owns the fixture even if its test aborts");

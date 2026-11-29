@@ -1,6 +1,7 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn,spawnSync} from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync,symlinkSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {join,relative} from 'node:path';
@@ -25,6 +26,19 @@ test('sealed execution owns the exact command-entry module closure',()=>{
  }).sort();
  const declared=ORACLE_EXECUTION_FILES.filter(file=>file.startsWith('command-entry/')).slice().sort();
  assert.deepEqual(declared,actual,'every command-entry import must be a sealed execution asset');
+});
+
+test('the native executable embeds the same ordered inputs the oracle seals',()=>{
+ const source=readFileSync(new URL('../differential/src/oracle_run.rs',import.meta.url),'utf8');
+ const inventory=/^pub\(super\) const EXECUTION_FILES:[^=]+?=\s*&\[([\s\S]*?)^\];/m.exec(source)?.[1];
+ assert.ok(inventory,'the native execution asset table is declared');
+ const entry=/\(\s*"([^"]+)"\s*,\s*include_bytes!\("\.\.\/([^"]+)"\)\s*,?\s*\)\s*,/g;
+ const embedded=[...inventory.matchAll(entry)].map(([,name,input])=>{
+  assert.equal(name,input,'each execution asset embeds the source it names');
+  return name;
+ });
+ assert.equal(inventory.replace(entry,'').trim(),'','every native execution asset is a literal include');
+ assert.deepEqual(embedded,ORACLE_EXECUTION_FILES,'both execution identities hash their inputs in the same order');
 });
 
 test('the shared entry accepts sync and async statuses and preserves a command-owned status',t=>{
@@ -207,24 +221,22 @@ const result=spawnSync(process.execPath,['-e',${JSON.stringify(barrier)}],{stdio
 if(result.status!==0)throw Error('synchronous barrier failed: '+result.status);
 `);
   const env=testEnvironment(),unit='nts-command-final-sync-'+randomUUID();
-  const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--',
-   'taskset','-c','0-3,6-31',process.execPath,file],{env,stdio:['pipe','pipe','pipe']});
-  let output='',errors='',ended=false;
+  const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--',
+   'taskset','-c','0-3,6-31',process.execPath,file],{env,stdin:'pipe'});
+  let output='',errors='';
   child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>errors+=bytes);
-  const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',error=>{ended=true;reject(error);});child.once('close',code=>{ended=true;resolve(code);});});
   try{
-   await waitFor('the final spawnSync barrier',()=>output.includes('blocked\n'),{stopped:()=>ended?'subject ended: '+errors:undefined});
+   await waitFor('the final spawnSync barrier',()=>output.includes('blocked\n'),{stopped});
    if(signal){
-    const sent=spawnSync('systemctl',['--user','kill','--kill-whom=main','--signal='+signal,unit],{env,encoding:'utf8'});
+    const sent=testUserManager('systemctl', ['kill','--kill-whom=main','--signal='+signal,unit], { env });
     assert.equal(sent.status,0,sent.stderr);
    }
-   child.stdin.end('release\n');
-   await waitFor('the final synchronous command to exit',()=>ended);
-   const code=await closed;
+   child.stdin!.end('release\n');
+   const {status:code}=await ended;
    assert.equal(output,'blocked\nclosed\n','the closer runs exactly once');
    assert.equal(code,status,errors);
   }finally{
-   child.stdin.end();spawnSync('systemctl',['--user','stop',unit],{env,stdio:'ignore'});await closed;
+   child.stdin!.end();testUserManager('systemctl', ['stop',unit], { env });await ended;
   }
  });
 }
@@ -280,13 +292,11 @@ runAsCommand(import.meta.url,async()=>{
  durableRecord(${JSON.stringify(ready)},{ready:true});await stop;
 });`);
  const unit='nts-command-retirement-'+randomUUID();
- t.after(()=>spawnSync('systemctl',['--user','stop',unit],{env:testEnvironment(),stdio:'ignore'}));
- const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--','taskset','-c','0-3,6-31',process.execPath,file],{env:testEnvironment(),stdio:['ignore','pipe','pipe']});
- let output='',ended=false;child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
- const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',error=>{ended=true;reject(error);});child.once('close',code=>{ended=true;resolve(code);});});
- await waitFor('the retirement command to be ready',()=>existsSync(ready),{stopped:()=>ended?'subject ended: '+output:undefined});
- const sent=spawnSync('systemctl',['--user','kill','--signal=SIGTERM',unit],{env:testEnvironment(),encoding:'utf8'});assert.equal(sent.status,0,sent.stderr);
- assert.equal(await closed,143,output);assert.deepEqual(JSON.parse(readFileSync(done,'utf8')),{retired:true});
+ t.after(()=>testUserManager('systemctl', ['stop',unit], { env:testEnvironment() }));
+ const {ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--','taskset','-c','0-3,6-31',process.execPath,file],{env:testEnvironment()});
+ await waitFor('the retirement command to be ready',()=>existsSync(ready),{stopped});
+ const sent=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit], { env:testEnvironment() });assert.equal(sent.status,0,sent.stderr);
+ const result=await ended;assert.equal(result.status,143,result.stdout+result.stderr);assert.deepEqual(JSON.parse(readFileSync(done,'utf8')),{retired:true});
 });
 
 test('browser cancellation after profile acquisition drains startup without launching a child',async t=>{
@@ -308,22 +318,21 @@ runAsCommand(import.meta.url,async()=>{
  await openPage('/must-not-launch-before-cancellation','about:blank',{temporary:${JSON.stringify(root)}});
 });`);
  const env=testEnvironment(),unit='nts-command-browser-'+randomUUID();
- const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--',
-  'taskset','-c','0-3,6-31',process.execPath,subject],{env,stdio:['pipe','pipe','pipe']});
- let output='',errors='',ended=false;
+ const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,'-p','LimitCORE=0','--',
+  'taskset','-c','0-3,6-31',process.execPath,subject],{env,stdin:'pipe'});
+ let output='',errors='';
  child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>errors+=bytes);
- const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',error=>{ended=true;reject(error);});child.once('close',code=>{ended=true;resolve(code);});});
  try{
-  await waitFor('the browser profile acquisition',()=>output.includes('"profile"'),{stopped:()=>ended?errors:undefined});
+  await waitFor('the browser profile acquisition',()=>output.includes('"profile"'),{stopped});
   const profile=(JSON.parse(output.trim()) as {profile:string}).profile;assert.ok(existsSync(profile));
-  const sent=spawnSync('systemctl',['--user','kill','--signal=SIGTERM',unit],{env,encoding:'utf8'});assert.equal(sent.status,0,sent.stderr);
-  await waitFor('the installed command signal handler',()=>output.includes('signal observed'),{stopped:()=>ended?errors:undefined});
-  assert.equal(ended,false,'startup remains owned while its private barrier is held');
-  child.stdin.end('release\n');
-  assert.equal(await closed,143,errors);assert.equal(existsSync(profile),false);
+  const sent=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit], { env });assert.equal(sent.status,0,sent.stderr);
+  await waitFor('the installed command signal handler',()=>output.includes('signal observed'),{stopped});
+  assert.equal(stopped(),undefined,'startup remains owned while its private barrier is held');
+  child.stdin!.end('release\n');
+  assert.equal((await ended).status,143,errors);assert.equal(existsSync(profile),false);
   assert.match(errors,/Chromium launch cancelled before entry/);
   assert.doesNotMatch(errors,/must-not-launch-before-cancellation/);
  }finally{
-  child.stdin.end();spawnSync('systemctl',['--user','stop',unit],{env,stdio:'ignore'});await closed;
+  child.stdin!.end();testUserManager('systemctl', ['stop',unit], { env });await ended;
  }
 });

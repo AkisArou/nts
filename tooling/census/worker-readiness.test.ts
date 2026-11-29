@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {startTestUnit} from '../gate/test-unit.ts';
 import {constants,closeSync,existsSync,openSync,readFileSync,rmSync,writeSync} from 'node:fs';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -25,13 +25,9 @@ test('bounded entry publishes readiness only after its complete cgroup path',asy
   // Redirection opens the publication's target before this printf function
   // enters. Holding it here exposes exactly the old empty-file window.
   scope.argv[at]='printf() { case "$2" in 0::*) : > "$READY_PAUSED"; IFS= read -r released < "$READY_RELEASE" ;; esac; builtin printf "$@"; }\n'+scope.argv[at];
-  const child=spawn('systemd-run',scope.argv,{env:scope.env,stdio:['ignore','pipe','pipe']});
-  let output='',ended=false;
-  child.stdout.on('data',part=>{output+=part;});child.stderr.on('data',part=>{output+=part;});
-  const done=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{ended=true;resolve(code);});});
-  void done.catch(()=>{});
+  const {ended,stopped}=startTestUnit(scope.argv.slice(1),{env:scope.env});
   try{
-    await waitFor('the publication writer paused before its first byte',()=>existsSync(paused),{stopped:()=>ended?output||'scope exited':undefined});
+    await waitFor('the publication writer paused before its first byte',()=>existsSync(paused),{stopped});
     assert.equal(worker.ready(scope),false,'an opened publication target is not ready');
     assert.equal(existsSync(scope.ready),false);
     assert.equal(readFileSync(scope.ready+'.pending','utf8'),'');
@@ -39,13 +35,13 @@ test('bounded entry publishes readiness only after its complete cgroup path',asy
     await waitFor('the publication writer to read its release',()=>{
       try{fd=openSync(release,constants.O_WRONLY|constants.O_NONBLOCK);return true;}
       catch(error){if((error as NodeJS.ErrnoException).code==='ENXIO')return false;throw error;}
-    },{stopped:()=>ended?output||'scope exited':undefined});
+    },{stopped});
     try{writeSync(fd!,'resume\n');}finally{closeSync(fd!);}
-    assert.equal(await done,0,output);
+    const result=await ended;assert.equal(result.status,0,result.stdout+result.stderr);
     assert.equal(worker.ready(scope),true);
     assert.match(readFileSync(scope.ready,'utf8'),new RegExp('^0::'+worker.group+'/[^\\n]+\\n$'));
     assert.equal(existsSync(scope.ready+'.pending'),false);
-  }finally{worker.close();await done;}
+  }finally{worker.close();await ended;}
 });
 
 test('registration distinguishes incomplete data from a missing lease owner',async t=>{

@@ -1,8 +1,8 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 // The live ledger scheduling and shutdown controls are removed with #1147.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,readdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
-import {spawn} from 'node:child_process';
 import {dirname,join} from 'node:path';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
@@ -95,15 +95,15 @@ child.release();
     ...(oracle==='priority'?{NTS_MEMORY_PRIORITY:'full-check'}:{}),
   }});
   const unit='nts-startup-wait-'+run.split('/').pop()!+'.service';
-  const child=spawn('systemd-run',['--user','--slice='+slice,'--quiet','--pipe','--wait','--collect','--unit='+unit,'-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=120s','-p','TimeoutStopSec=2',
+  const {child,ended,stopped}=startTestUnit(['--slice='+slice,'--quiet','--pipe','--wait','--collect','--unit='+unit,'-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=120s','-p','TimeoutStopSec=2',
     ...Object.entries(planned.env).filter((pair):pair is [string,string]=>typeof pair[1]==='string').map(([key,value])=>'--setenv='+key+'='+value),
-    '-p','WorkingDirectory='+root,...fixedMembersUnitCommand(['taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')])],{env:fixtureEnvironment(t),stdio:['ignore','pipe','pipe']});
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
+    '-p','WorkingDirectory='+root,...fixedMembersUnitCommand(['taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')])],{env:fixtureEnvironment(t)});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
   const phases=phaseTrace(group,join(run,'trace'));phases.mark('unit started');
   let output='',terminal:{code:number|null;signal:NodeJS.Signals|null}|undefined;
   child.stdout.on('data',bytes=>{output+=bytes;});child.stderr.on('data',bytes=>{output+=bytes;});
-  child.on('close',(code,signal)=>{terminal={code,signal};});
-  return {root,directory,memory,looked,unit,group,phases,child,pins:join(base.HOME,'.cache/nts-gate/bin-v2'),output:()=>output,terminal:()=>terminal};
+  void ended.then(({status,signal})=>{terminal={code:status,signal};},()=>{});
+  return {root,directory,memory,looked,unit,group,phases,child,pins:join(base.HOME,'.cache/nts-gate/bin-v2'),output:()=>output,terminal:()=>{stopped();return terminal;}};
 }
 /**
  * Where a startup case's wall time went: each phase's arrival, with what the
@@ -175,7 +175,7 @@ test("a running oracle step reports the loss of its gate reservation and drains"
 });
 
 /** What a unit's processes have used of the CPU, in seconds, as systemd counts it; NaN once the unit has gone. */
-const cpuSeconds=(unit:string)=>Number(spawnTest('systemctl',['--user','show',unit,'-p','CPUUsageNSec','--value'],{encoding:'utf8'}).stdout.trim()||NaN)/1e9;
+const cpuSeconds=(unit:string)=>Number(testUserManager('systemctl', ['show',unit,'-p','CPUUsageNSec','--value']).stdout.trim()||NaN)/1e9;
 
 // Two waits come before a run's first step, both in the memory ledger: the
 // run's own reservation, and its startup capture's. No room for the run's
@@ -188,7 +188,7 @@ for (const [where,availableKiB,state,waiting] of [['in the memory ledger',0,'wai
   assert.equal(existsSync(join(directory,'summary.json')),false,'the runner is still preparing, not dispatching');
   assert.equal(pinLeases(pins).length,1,'the waiting gate holds its compiler');
   assert.equal(readLedger(memory.NTS_MEMORY_LEDGER)[state].length,1,`the run's reservation is ${state} in the test's own ledger`);
-  const signaled=spawnTest('systemctl',['--user','kill','--signal=SIGTERM',unit],{encoding:'utf8'});
+  const signaled=testUserManager('systemctl', ['kill','--signal=SIGTERM',unit]);
   assert.equal(signaled.status,0,signaled.stderr);
   await waitFor('the run to end on SIGTERM',()=>!!terminal());
   assert.equal(terminal()!.code,143,output());

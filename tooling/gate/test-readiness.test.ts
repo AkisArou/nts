@@ -1,4 +1,4 @@
-import {spawn,spawnSync} from 'node:child_process';
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {fixtureEnvironment} from './test-environment.ts';
@@ -97,7 +97,7 @@ test('the host audit can lend its root without another source parse',()=>{
 test('a paused half-write stays private until the owner publishes the whole record',async t=>{
   const root=newTestScratch('record-half-write'),target=join(root,'record.json'),ready=join(root,'half-ready');
   const unit=toolingSlicePrefix('record-publication-'+randomUUID()),env=fixtureEnvironment(t);
-  t.after(()=>{spawnSync('systemctl',['--user','stop',unit],{env,stdio:'ignore'});rmSync(root,{recursive:true,force:true});});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit], { env });rmSync(root,{recursive:true,force:true});});
   const source=`import * as fs from 'node:fs';
 import {mock} from 'node:test';
 const [target,ready]=process.argv.slice(1);
@@ -111,17 +111,15 @@ if('module.exports' in exports)exports['module.exports']=facade;
 mock.module('node:fs',{exports});
 const {durableRecord}=await import(${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)});
 durableRecord(target,{ready:true,payload:'complete bytes'});`;
-  const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--quiet',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0','-p','RuntimeMaxSec=300s',
+  const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--quiet',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0','-p','RuntimeMaxSec=300s',
     ...Object.entries(env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
-    process.execPath,'--experimental-test-module-mocks','--input-type=module','-e',source,target,ready],{env,stdio:['pipe','pipe','pipe']});
-  let output='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>output+=data);
-  let ended=false;
-  const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',status=>{ended=true;resolve(status);});});
-  await waitFor('the owner to pause after writing half its temporary',()=>existsSync(ready),{stopped:()=>ended?output||'publisher exited before readiness':undefined});
+    process.execPath,'--experimental-test-module-mocks','--input-type=module','-e',source,target,ready],{env,stdin:'pipe'});
+  await waitFor('the owner to pause after writing half its temporary',()=>existsSync(ready),{stopped});
   assert.equal(existsSync(target),false,'the reader cannot see the unfinished record');
   const pending=readdirSync(root).filter(name=>name.startsWith('record.json.'));assert.equal(pending.length,1);
   assert.throws(()=>JSON.parse(readFileSync(join(root,pending[0]!), 'utf8')),'the control really stopped halfway through JSON');
-  child.stdin.end('finish publication');assert.equal(await closed,0,output);
+  child.stdin!.end('finish publication');
+  const result=await ended;assert.equal(result.status,0,result.stdout+result.stderr);
   assert.deepEqual(JSON.parse(readFileSync(target,'utf8')),{ready:true,payload:'complete bytes'});
   assert.deepEqual(readdirSync(root).filter(name=>name.startsWith('record.json.')),[]);
 });

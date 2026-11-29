@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {CaseMemoryLease,caseIdentity,type CaseMemoryEffects} from './case-memory.ts';
 import {caseMemoryKey,peakReservation,type CaseObservation} from './step-scheduling.ts';
 import {CgroupDeparted} from './host-observations.ts';
-import {spawn} from 'node:child_process';
+import {startTestUnit} from './test-unit.ts';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {hostObservations} from './host-observations.ts';
@@ -82,13 +82,11 @@ test('a real worker cgroup removed between samples keeps its case peak without f
   const code=`import {watch} from 'node:fs';import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
 globalThis.bytes=Buffer.alloc(32*1024**2,7);watch(${JSON.stringify(root)},()=>{});durableRecord(${JSON.stringify(ready)},{allocated:globalThis.bytes.length});`;
   const scope=worker.scope(process.execPath,['--input-type=module','-e',code],env);
-  const child=spawn('systemd-run',scope.argv,{env:scope.env,stdio:['ignore','pipe','pipe']});
-  let output='',ended=false;child.stdout.on('data',part=>{output+=part;});child.stderr.on('data',part=>{output+=part;});
-  const closed=new Promise<void>((resolve,reject)=>{child.once('error',reject);child.once('close',()=>{ended=true;resolve();});});
+  const {ended,stopped}=startTestUnit(scope.argv.slice(1),{env:scope.env});
   try{
-    await waitFor('the owned worker allocation',()=>existsSync(ready),{stopped:()=>ended?output||'worker exited':undefined});
+    await waitFor('the owned worker allocation',()=>existsSync(ready),{stopped});
     lease.attach(worker.group,256*MiB);assert.ok(lease.peak>=32*MiB);
-    const peak=lease.peak;worker.close();await closed;
+    const peak=lease.peak;worker.close();await ended;
     await waitFor('the owned worker cgroup removal',()=>{
       try{host.cgroupCharge(worker.group);return false;}
       catch(error){if(error instanceof CgroupDeparted&&error.group===worker.group)return true;throw error;}
@@ -98,7 +96,7 @@ globalThis.bytes=Buffer.alloc(32*1024**2,7);watch(${JSON.stringify(root)},()=>{}
     assert.throws(()=>host.scopeMemoryPeak(worker.group),CgroupDeparted,'a previously observed group stays departed when reopened');
     host.cgroupCharge(run.group);
     run.close();assert.throws(()=>host.cgroupCharge(run.group),CgroupDeparted,'a missing step boundary remains fatal');
-  }finally{worker.close();run.close();await closed;lease.close(false);}
+  }finally{worker.close();run.close();try{await ended;}finally{lease.close(false);}}
 });
 
 test('a known case asks for its own peak, including when it exceeds the entire initial grant',()=>{

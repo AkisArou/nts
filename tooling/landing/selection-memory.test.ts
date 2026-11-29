@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
 // The memory a landing selection holds (selection-memory.ts): its key and
 // rank per caller, its place in the ledger's queue among every rank's work,
 // and, in a unit of its own, its measured peak charged to its reservation and
@@ -6,7 +7,7 @@
 //   node --test tooling/landing/selection-memory.test.ts
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -134,7 +135,7 @@ test("a selection's peak is charged to its reservation while it runs and written
   const env = gateEnvironment(fixtureEnvironment(t, { NTS_MEMORY_RESERVATION: undefined }), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
   const scopes = new GateScopes(env, { rank: SELECTION_RANK["dry-run"] }); assignTestValues(env, { NTS_TOOLING_SLICE: scopes.slice });
   t.after(() => {
-    for (const unit of units) spawnSync("systemctl", ["--user", "stop", unit], { env: fixtureEnvironment(t), stdio: "ignore" });
+    for (const unit of units) testUserManager("systemctl", ["stop", unit], { env: fixtureEnvironment(t) });
     stopToolingSlice(scopes.slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
@@ -152,13 +153,9 @@ await closeSelection(hold);
 process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.status,what:entry?.what,priority:entry?.priority}));`;
   const unit = `nts-test-selection-memory-${randomUUID()}`; units.push(unit);
   const setenv = Object.entries(env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
-  const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(env, SELECTION_RANK["dry-run"]), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
+  const {ended,stopped} = startTestUnit([...toolingSliceArgs(env, SELECTION_RANK["dry-run"]), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
     "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=200s",
-    ...setenv, ...fixedMembersUnitCommand([process.execPath, "--input-type=module", "-e", body])], { env: fixtureEnvironment(t), stdio: ["ignore", "pipe", "pipe"] });
-  let out = "", err = "";
-  child.stdout.setEncoding("utf8").on("data", data => { out += data; }); child.stderr.setEncoding("utf8").on("data", data => { err += data; });
-  const done = once(child, "close");
-  const stopped = () => child.exitCode !== null ? `unit exited ${child.exitCode}: ${err}` : undefined;
+    ...setenv, ...fixedMembersUnitCommand([process.execPath, "--input-type=module", "-e", body])], { env: fixtureEnvironment(t) });
   await waitFor("the selector child to hold its memory", () => existsSync(ready), { stopped });
   // While it runs, the admission view charges the selection's reservation for it.
   let charged: ReturnType<typeof ledgerStatus>["admitted"][number] | undefined;
@@ -173,7 +170,7 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
     return entry?.liveUse === true && (entry.sampledPeak ?? 0) >= 192 * MiB;
   }, { stopped });
   writeFileSync(release, "go");
-  const [code] = await done;
+  const {status:code,stdout:out,stderr:err} = await ended;
   assert.equal(code, 0, err);
   const result = JSON.parse(out);
   assert.deepEqual([result.held, result.status, result.priority], [192 * MiB, 0, "agent"], err);

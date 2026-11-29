@@ -1,3 +1,4 @@
+import { testUserManager } from "./test-unit.ts";
 import {commandObservationFixture} from './command-observations-fixture.ts';
 import {testEnvironment,testEnvironmentHandoff,fixtureEnvironment} from "./test-environment.ts";
 import assert from "node:assert/strict";
@@ -161,8 +162,8 @@ test("a live memory.high and busy-state observation releases its kernel control"
   // The pure busy-state sequence covers any stall length. This live control
   // releases on the kernel's memory.high/D-state readiness, never after time.
   const {root,env}=fixture(t),unit=`nts-test-memory-held-${randomUUID().slice(0,8)}`,live=liveCommandObservations(env);
-  t.after(()=>{spawnSync('systemctl',['--user','stop',`${unit}.scope`],{env:fixtureEnvironment(t),stdio:'ignore'});});
-  const control=(...args:string[])=>{const r=spawnSync('systemctl',['--user',...args],{env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+  t.after(()=>{testUserManager('systemctl', ['stop',`${unit}.scope`], { env:fixtureEnvironment(t) });});
+  const control=(...args:string[])=>{const r=testUserManager('systemctl', [...args], { env:fixtureEnvironment(t) });assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
   let lifted=false,high=0;
   const observations={...live,watch:watch=>live.watch({...watch,sample:(cpu,own,busy,processOwn)=>{
     watch.sample(cpu,own,busy,processOwn);if(lifted)return;

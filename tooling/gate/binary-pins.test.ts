@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {chmodSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,statSync,utimesSync,writeFileSync} from 'node:fs';
@@ -11,9 +12,8 @@ import {pathToFileURL} from 'node:url';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {lockChild} from '../landing/lock-fixture.ts';
-import {spawn} from 'node:child_process';
 import {fixtureEnvironment} from './test-environment.ts';
-import {spawnTest,waitFor} from './test-wait.ts';
+import { waitFor } from './test-wait.ts';
 import {toolingSliceArgs} from './tooling-slice.ts';
 
 function fixture(t:TestContext){
@@ -238,26 +238,23 @@ for(const point of ['created','copied'] as const)test('a publisher killed after 
   const barrier=generatedJavaScript("process.stdout.write('staged:'+staging+'\\n');__pauseRead(0,Buffer.alloc(1),0,1,null);");
   writeFileSync(file,"import {readSync as __pauseRead} from 'node:fs';\n"+source.replace(anchor,anchor+'\n'+barrier));
   const env=fixtureEnvironment(t),unit='nts-907-pin-killed-'+randomUUID();
-  const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,...toolingSliceArgs(env,'agent'),
+  const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,...toolingSliceArgs(env,'agent'),
     '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=300','-p','KillSignal=SIGKILL',
     ...Object.entries(env).filter((pair):pair is [string,string]=>typeof pair[1]==='string').map(([name,value])=>'--setenv='+name+'='+value),
     '--','taskset','-c','0-3,6-31',process.execPath,'--input-type=module','-e',PAUSED_PIN_CHILD,
-    pathToFileURL(file).href,f.root,f.hash,join(f.cache,'run'),f.source],{env,stdio:['pipe','pipe','pipe']});
-  let output='',errors='',ended=false;
-  child.stdout.on('data',part=>output+=String(part));child.stderr.on('data',part=>errors+=String(part));
-  const closed=new Promise<number|null>((resolve,reject)=>{
-    child.once('error',error=>{ended=true;reject(error);});child.once('close',code=>{ended=true;resolve(code);});
-  });
+    pathToFileURL(file).href,f.root,f.hash,join(f.cache,'run'),f.source],{env,stdin:'pipe'});
+  let output='';
+  child.stdout.on('data',part=>output+=String(part));
   try{
-    await waitFor('publisher staged its owned directory',()=>output.includes('staged:'),{stopped:()=>ended?errors:undefined});
+    await waitFor('publisher staged its owned directory',()=>output.includes('staged:'),{stopped});
     const path=output.split('\n').find(line=>line.startsWith('staged:'))!.slice('staged:'.length);
     assert.equal(existsSync(path),true);
     const held=f.acquire();assert.ok(binaryPinDiagnostics(f.root).notices.some(line=>line.includes(path)&&line.includes('live staging')));
-    const stopped=spawnTest('systemctl',['--user','stop',unit],{env,encoding:'utf8'});assert.equal(stopped.status,0,stopped.stderr);
-    assert.notEqual(await closed,0,errors);assert.equal(existsSync(path),true,'SIGKILL bypassed finally');
+    const stoppedUnit=testUserManager('systemctl', ['stop',unit], { env });assert.equal(stoppedUnit.status,0,stoppedUnit.stderr);
+    const result=await ended;assert.notEqual(result.status,0,result.stderr);assert.equal(existsSync(path),true,'SIGKILL bypassed finally');
     const later=f.acquire();assert.equal(existsSync(path),false,'the next locked prune reclaimed the exact dead owner');
     later.release();held.release();
-  }finally{child.stdin.end();spawnTest('systemctl',['--user','stop',unit],{env,encoding:'utf8'});await closed;}
+  }finally{child.stdin!.end();testUserManager('systemctl', ['stop',unit], { env });await ended;}
 });
 
 const PIN_CHILD=generatedJavaScript(`import {readSync,readFileSync} from 'node:fs';

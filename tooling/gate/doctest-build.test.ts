@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
@@ -9,7 +10,6 @@ import {TEST_PROFILE_MANIFEST,testInvocation} from './test-profile.ts';
 import {assertDoctestPreparation} from './doctest-preparation-receipt.ts';
 import {ownMemory} from './test-memory.ts';
 import {randomUUID} from 'node:crypto';
-import {spawnTest} from './test-wait.ts';
 import {durableRecord} from './durable-record.ts';
 import {whileWaitingForDisk} from './disk-wait-fixture.ts';
 
@@ -101,10 +101,10 @@ child.once('message',()=>console.log(JSON.stringify({reason:'compiler-artifact',
   durableRecord(env.NTS_DOCTEST_PREPARATION,{version:2,status:0,buildFinished:true,artifacts:[{}],buildNamespace:target,
     invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args}});
   const unit='nts-test-doctest-stop-'+randomUUID();
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{env:base,stdio:'ignore',encoding:'utf8'});});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit], { env:base });});
   const setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
-  const ran=spawnTest('systemd-run',['--user','--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','RuntimeMaxSec=30s','-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31',
-    '--working-directory='+root,...setenv,process.execPath,new URL('./doctests.ts',import.meta.url).pathname],{env:base,encoding:'utf8'});
+  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','RuntimeMaxSec=30s','-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31',
+    '--working-directory='+root,...setenv,process.execPath,new URL('./doctests.ts',import.meta.url).pathname], { env:base });
   assert.equal(ran.status,2,ran.stdout+ran.stderr);
   assert.match(ran.stderr,/compiled an artifact instead of reusing its build preparation/);
 });

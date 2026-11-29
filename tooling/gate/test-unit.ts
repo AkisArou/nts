@@ -4,9 +4,17 @@
 // about systemd-run's exit status. What the unit's payload did stays the
 // test's to judge.
 import {spawnSync,type SpawnOptions,type SpawnSyncOptionsWithStringEncoding} from 'node:child_process';
-import {startTransientUnit,transientUnit,type TransientUnitResult} from './user-manager.ts';
+import {startTransientUnit,transientUnit,userManager,type TransientUnitResult,type UserManagerCommand,type UserManagerPhase,type UserManagerResult} from './user-manager.ts';
 import {TEST_HANG_MS,testProcessResult} from './test-wait.ts';
 import {testEnvironment} from './test-environment.ts';
+
+/** Capture the manager's answer, including when the test only needs its status. */
+export function testUserManager(command:UserManagerCommand,args:readonly string[],
+  options:{env?:NodeJS.ProcessEnv;phase?:UserManagerPhase;once?:boolean}={}):UserManagerResult{
+  const {env=testEnvironment(),phase=args[0]==='stop'||args[0]==='kill'?'tooling-cleanup':'tooling-setup',once}=options;
+  return userManager(command,args,{phase,timeoutMs:TEST_HANG_MS,once},(file,argv,spawnOptions)=>
+    testProcessResult(spawnSync(file,argv,{...spawnOptions,env}),[file,...argv].join(' ')));
+}
 
 /** `systemd-run --user args`, waited for under the shared test hang guard. */
 export function spawnTestUnit(args:readonly string[],options:Omit<SpawnSyncOptionsWithStringEncoding,'encoding'|'timeout'>={},
@@ -17,6 +25,20 @@ export function spawnTestUnit(args:readonly string[],options:Omit<SpawnSyncOptio
 
 /** `systemd-run --user args` as a child whose output the test reads as it
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
-export function startTestUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>={}):ReturnType<typeof startTransientUnit>{
-  return startTransientUnit(args,{...options,env:options.env??testEnvironment()});
+export function startTestUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>&{stdin?:'pipe'}={}):
+  ReturnType<typeof startTransientUnit>&{stopped():string|undefined}{
+  const {child,ended:result}=startTransientUnit(args,{...options,env:options.env??testEnvironment()});
+  let terminal:TransientUnitResult|undefined,fault:unknown;
+  const ended=result.then(answer=>{
+    if(answer.error)throw answer.error;
+    terminal=answer;
+    return answer;
+  });
+  void ended.catch(error=>{fault=error;});
+  const stopped=()=>{
+    if(fault!==undefined)throw fault;
+    if(terminal)return terminal.stderr.trim()||terminal.stdout.trim()||`unit exited ${terminal.status??terminal.signal}`;
+    return undefined;
+  };
+  return {child,ended,stopped};
 }

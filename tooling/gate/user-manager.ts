@@ -6,10 +6,11 @@
 // transport errnos only as its clients' text, so this owner, and nothing
 // downstream of it, reads those lines.
 import {execFile,spawn as spawnChild,spawnSync,type ChildProcessByStdio,type SpawnOptions,type SpawnSyncOptionsWithStringEncoding,type SpawnSyncReturns} from 'node:child_process';
-import type {Readable} from 'node:stream';
+import type {Readable,Writable} from 'node:stream';
 import {setTimeout as delay} from 'node:timers/promises';
-import {HostStateError} from './host-state.ts';
+import {UserBusUnreachableError,UserManagerSignalError,type UserManagerPhase} from '../differential/command-entry/host-state.ts';
 import {hostObservations} from './host-observations.ts';
+export {UserBusUnreachableError,UserManagerSignalError,UserManagerError,type UserManagerPhase} from '../differential/command-entry/host-state.ts';
 
 /** sd-bus's transport errnos, as its clients print them. A missing socket or
  * runtime directory ("Failed to connect to bus: No such file or directory")
@@ -19,32 +20,10 @@ const TRANSPORT_ERRNO='(?:Transport endpoint is not connected|Connection timed o
 const TRANSPORT=new RegExp(`^(?:Failed to [^:\\n]+|Call failed): ${TRANSPORT_ERRNO}$`,'m');
 
 export type UserManagerCommand='systemctl'|'busctl';
-export type UserManagerPhase='tooling-setup'|'tooling-cleanup';
 export type UserManagerResult={status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;error?:Error;
   /** This answer followed one bus-unreachable attempt. */
   retried:boolean};
 export type UserManagerSpawn=(command:string,args:string[],options:{encoding:'utf8';timeout?:number})=>SpawnSyncReturns<string>;
-
-/** A manager call that ended without the manager's answer. Its instrument
- * kind is user-manager whatever it was doing; `phase` says which. */
-export abstract class UserManagerError extends HostStateError{
-  declare readonly kind:'user-manager';
-  readonly phase:UserManagerPhase;
-  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super('user-manager',reason,options);this.phase=phase;}
-  /** The same fault, with its caller's context and this instance as its cause. */
-  within(context:string):UserManagerError{
-    const Same=this.constructor as new(phase:UserManagerPhase,reason:string,options?:ErrorOptions)=>UserManagerError;
-    return new Same(this.phase,`${context}: ${this.message}`,{cause:this});
-  }
-}
-/** The user manager was unreachable over its bus. */
-export class UserBusUnreachableError extends UserManagerError{
-  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super(phase,reason,options);this.name='UserBusUnreachableError';}
-}
-/** The call itself was ended by a signal (an OOM kill, say): that is all it shows. */
-export class UserManagerSignalError extends UserManagerError{
-  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super(phase,reason,options);this.name='UserManagerSignalError';}
-}
 
 /** How a call ended, never 'undefined': its exit status or signal, or its spawn error. */
 export function userManagerExit(result:Pick<UserManagerResult,'status'|'signal'|'error'>):string{
@@ -142,8 +121,11 @@ export function transientUnit(args:readonly string[],options:Omit<SpawnSyncOptio
 /** `systemd-run --user args` as a child whose output its caller also reads:
  * `ended` settles with its result, or rejects with the
  * UserBusUnreachableError its own output shows (transientUnitFault). */
-export function startTransientUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>={}):{child:ChildProcessByStdio<null,Readable,Readable>;ended:Promise<TransientUnitResult>}{
-  const child=spawnChild('systemd-run',['--user',...args],{...options,stdio:['ignore','pipe','pipe']});
+export function startTransientUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>&{stdin?:'pipe'}={}):{child:ChildProcessByStdio<null|Writable,Readable,Readable>;ended:Promise<TransientUnitResult>}{
+  const {stdin,...spawnOptions}=options,argv=['--user',...args];
+  const child=stdin==='pipe'
+    ?spawnChild('systemd-run',argv,{...spawnOptions,stdio:['pipe','pipe','pipe']})
+    :spawnChild('systemd-run',argv,{...spawnOptions,stdio:['ignore','pipe','pipe']});
   let stdout='',stderr='';
   child.stdout.setEncoding('utf8').on('data',(text:string)=>{stdout+=text;});
   child.stderr.setEncoding('utf8').on('data',(text:string)=>{stderr+=text;});

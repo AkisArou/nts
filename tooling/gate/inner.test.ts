@@ -26,7 +26,7 @@ import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import { ownMemory } from "./test-memory.ts";
 import { readLedger } from "./memory-ledger.ts";
-import { startTestUnit } from "./test-unit.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import { hangDeadline, waitFor, type HangDeadline } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
@@ -93,7 +93,7 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
   const unit = `nts-test-inner-compiler-${randomUUID()}`, slice = newToolingSlice(true);
   t.after(() => {
-    spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    testUserManager("systemctl", ["stop", unit], {env:fixtureEnvironment(t)});
     stopToolingSlice(slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
@@ -156,7 +156,7 @@ process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1)
     { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH }, standalone: true }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
   // A run that ignores its stop is killed by its unit five seconds later, not ninety.
-  const unitArgs = (args: readonly string[]) => ["--user", ...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+  const unitArgs = (args: readonly string[]) => [...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s", "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script, ...args])];
   const cargoCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
@@ -166,7 +166,7 @@ process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1)
 for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", false, false], ["stale", true, false], ["stale", true, true]] as const) {
   test(`--no-agree builds before tests: ${initial}, build fails=${fails}, keep-going=${keepGoing}`, t => {
     const f = innerTree(t, { initial, fails });
-    const ran = spawnSync("systemd-run", f.unitArgs(["--no-agree", ...(keepGoing ? ["--keep-going"] : [])]), {env:fixtureEnvironment(t), encoding: "utf8" });
+    const ran = spawnTestUnit(f.unitArgs(["--no-agree", ...(keepGoing ? ["--keep-going"] : [])]), {env:fixtureEnvironment(t)});
     assert.equal(ran.status, fails ? 1 : 0, ran.stdout + ran.stderr);
     assert.ok(existsSync(f.calls), ran.stdout + ran.stderr);
     assert.equal(readFileSync(f.calls+'.metadata-environment','utf8'),'canonical inner environment');
@@ -187,8 +187,8 @@ const STOPPED_WITHIN_MS = 20_000;
 /** Sends the stop the way `how` says: to inner.ts alone (`systemctl kill
  * --kill-whom=main`, so nothing else of the unit hears it), or as the unit's stop. */
 function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): HangDeadline {
-  const args = how === "main" ? ["--user", "kill", "--kill-whom=main", "--signal=SIGTERM", unit] : ["--user", "stop", "--no-block", unit];
-  const sent = spawnSync("systemctl", args, {env:fixtureEnvironment(t), encoding: "utf8" });
+  const args = how === "main" ? ["kill", "--kill-whom=main", "--signal=SIGTERM", unit] : ["stop", "--no-block", unit];
+  const sent = testUserManager("systemctl", args, {env:fixtureEnvironment(t), once: how === "main"});
   assert.equal(sent.status, 0, sent.stderr);
   return hangDeadline(STOPPED_WITHIN_MS);
 }
@@ -202,12 +202,8 @@ for (const how of ["main", "unit"] as const) {
   process.on('SIGTERM',()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},'SIGTERM');process.exit(0);});
   const {MessageChannel}=await import('node:worker_threads');new MessageChannel().port1.on('message',()=>{});
   writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));` });
-    const { child, ended } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]).slice(1), {env:fixtureEnvironment(t)});
-    ended.catch(() => {});
-    let output = "";
-    child.stdout.on("data", (part: string) => { output += part; });
-    child.stderr.on("data", (part: string) => { output += part; });
-    await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped: () => child.exitCode === null ? undefined : "the run ended: " + output });
+    const { ended, stopped } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
+    await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped });
     const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
@@ -223,11 +219,10 @@ for (const how of ["main", "unit"] as const) {
 for (const how of ["main", "unit"] as const) {
   test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} while an admission waits, with --keep-going, withdraws it, releases nothing and starts nothing`, async t => {
     const f = innerTree(t, { admit: "real", holdFmt: true });
-    const { child, ended } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]).slice(1), {env:fixtureEnvironment(t)});
-    ended.catch(() => {});
+    const { child, ended, stopped } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
     // The run's own oracle seal reserves first; then, with 2 GiB available,
     // all of it kept for the system, clippy's admission waits.
-    await waitFor("fmt to start", () => existsSync(f.calls + ".fmt-started"), { stopped: () => child.exitCode === null ? undefined : "the run ended" });
+    await waitFor("fmt to start", () => existsSync(f.calls + ".fmt-started"), { stopped });
     ownMemory(f.memory, { availableKiB: 2 * 2 ** 20, totalKiB: 64_000_000 });
     writeFileSync(f.calls + ".fmt-go", "");
     const waiting = await new Promise<boolean>(resolve => {

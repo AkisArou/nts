@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 
 import {isDeepStrictEqual} from 'node:util';
+import {UserManagerError} from './command-entry/host-state.ts';
+import {publishUserManagerFault} from './command-entry/host-state-receipt.ts';
 
 import {CHECK_STATUSES, FAILURE_KINDS, COUNT_NAMES} from "./check-report-types.ts";
 import type { CheckConsumer, CheckCounts, CheckFormat, CheckObservation, CheckRefusal, CheckReport,
@@ -404,6 +406,7 @@ export function checkFailurePolicy(error: unknown, completedFailures: number) {
 
 export function reportCheckFailure(error: unknown, env = process.env, completedFailures = 0): number {
   const failure = checkFailure(error, env, completedFailures);
+  if(completedFailures===0&&failure instanceof UserManagerError)publishUserManagerFault(failure);
   return checkFailurePolicy(failure, completedFailures).disposition === 'verdict' ? 1 : 124;
 }
 

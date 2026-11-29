@@ -2,7 +2,11 @@
 // prove that a child started, completed, released a token, or produced output.
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { setTimeout as poll } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { closeSync, rmSync } from "node:fs";
+import { openHostStateGrant, readUserManagerFault } from "../differential/command-entry/host-state-receipt.ts";
 import {testEnvironment} from './test-environment.ts';
+import {newTestScratch} from './test-scratch.ts';
 
 export const TEST_HANG_MS = 5 * 60_000;
 
@@ -45,8 +49,25 @@ export function testProcessResult<T>(result: SpawnSyncReturns<T>, what: string):
 export function spawnTest(
   command: string,
   args: readonly string[],
-  options: Omit<SpawnSyncOptionsWithStringEncoding, "timeout">,
+  options: Omit<SpawnSyncOptionsWithStringEncoding, "timeout"> & {hostStateReceipt?: false},
   what = [command, ...args.slice(0, 2)].join(" "),
 ): SpawnSyncReturns<string> {
-  return testProcessResult(spawnSync(command, args, {...options,env:options.env??testEnvironment(),timeout: TEST_HANG_MS}), what);
+  const {hostStateReceipt, ...spawnOptions}=options;
+  const env=spawnOptions.env??testEnvironment();
+  const run=(stdio=spawnOptions.stdio)=>testProcessResult(spawnSync(command,args,{...spawnOptions,env,stdio,timeout:TEST_HANG_MS}),what);
+  if(hostStateReceipt===false)return run();
+  const {stdio='pipe'}=spawnOptions;
+  const [stdin,stdout,stderr,handoff,...extra]=Array.isArray(stdio)?stdio:[stdio,stdio,stdio];
+  if(handoff!=null&&handoff!=='ignore')throw Error('spawnTest fd 3 is reserved for the host-state receipt; pass hostStateReceipt: false to use fd 3');
+  const grant={directory:newTestScratch('host-state'),nonce:randomUUID(),parent:process.pid};
+  try{
+    const fd=openHostStateGrant(grant);
+    let result:SpawnSyncReturns<string>;
+    try{
+      result=run([stdin,stdout,stderr,fd,...extra]);
+    }finally{closeSync(fd);}
+    const fault=readUserManagerFault(grant,result.status);
+    if(fault)throw fault;
+    return result;
+  }finally{rmSync(grant.directory,{recursive:true,force:true});}
 }

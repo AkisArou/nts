@@ -1,9 +1,9 @@
+import { startTestUnit, testUserManager } from "../test-unit.ts";
 import {fixedMembersUnitCommand} from '../test-cgroup-members.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from '../fixed-members-fixture.ts';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
-import {spawn} from 'node:child_process';
 import {createWriteStream,existsSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -57,18 +57,21 @@ else exit 0; fi
   const name='root-departure-'+randomUUID(),unit='nts-agent-'+name+'.service',parent=ownUnit();assert.ok(parent);
   const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),...fixedMembersUnitCommand([process.execPath,entry])];
   const args=startArgs(name,command,env,repo);args.splice(args.indexOf('--'),0,'--wait','--pipe','-p','PartOf='+parent);
-  const output=createWriteStream(join(own,'runner.log')),child=spawn('systemd-run',args,{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+  const output=createWriteStream(join(own,'runner.log'));
+  const {child,ended,stopped}=startTestUnit(args.slice(1),{cwd:repo,env});
   child.stdout.pipe(output,{end:false});child.stderr.pipe(output,{end:false});
   let result:{code:number|null;signal:NodeJS.Signals|null}|undefined;
   const closed=new Promise<NonNullable<typeof result>>((done,reject)=>{
-    child.once('error',reject);output.once('error',reject);
-    child.once('close',(code,signal)=>output.end(()=>{result={code,signal};done(result);}));
+    output.once('error',reject);
+    void ended.then(({status,signal})=>output.end(()=>{result={code:status,signal};done(result);}),
+      error=>output.end(()=>reject(error)));
   });
-  const stop=()=>{const answer=spawnTest('systemctl',['--user','stop',unit],{env,encoding:'utf8'});assert.equal(answer.status,0,answer.stderr);};
+  void closed.catch(()=>{});
+  const stop=()=>{const answer=testUserManager('systemctl', ['stop',unit], { env });assert.equal(answer.status,0,answer.stderr);};
   t.after(async()=>{if(!result)stop();await closed;});
   try{
   await waitFor('the actual runner to acquire its worker endpoint before any step',()=>existsSync(join(own,'ready.json')),
-    {stopped:()=>result?JSON.stringify(result):undefined});
+    {stopped});
   const ready=JSON.parse(readFileSync(join(own,'ready.json'),'utf8')) as {pressure:{departedAt:string|null}};
   assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
   if(arm==='normal')writeFileSync(join(own,'release'),'release');else stop();
@@ -117,37 +120,33 @@ const setupFailure=false,scopes={group:'owned-group',departed:()=>true},diagnost
  const name='departure-publication-'+randomUUID(),unit='nts-agent-'+name+'.service',parent=ownUnit();assert.ok(parent);
  const args=startArgs(name,[process.execPath,'--experimental-test-module-mocks',entry],env,repo);
  args.splice(args.indexOf('--'),0,'--wait','--pipe','-p','PartOf='+parent);
- const child=spawn('systemd-run',args,{cwd:repo,env,stdio:['pipe','pipe','pipe']});
- let output='',ended=false;const opened:number[]=[];
- child.stderr.on('data',bytes=>output+=String(bytes));
+ const {child,ended,stopped}=startTestUnit(args.slice(1),{cwd:repo,env,stdin:'pipe'});
+ const opened:number[]=[];
  createInterface({input:child.stdout}).on('line',line=>{opened.push((JSON.parse(line) as {opened:number}).opened);});
- const closed=new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
-  child.once('error',reject);child.once('close',(code,signal)=>{ended=true;resolve({code,signal});});
- });
- const ctl=(verb:string)=>{const result=spawnTest('systemctl',['--user',verb,...(verb==='kill'?['--signal=SIGTERM']:[]),unit],{env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);};
+ const ctl=(verb:string)=>{const result=testUserManager('systemctl', [verb,...(verb==='kill'?['--signal=SIGTERM']:[]),unit], { env });assert.equal(result.status,0,result.stderr);};
  try{
   for(const [index,name]of ['ready.json','signal.json'].entries()){
-   await waitFor('departure publisher opened '+name,()=>opened.length>index,{stopped:()=>ended?output||'publisher exited':undefined});
+   await waitFor('departure publisher opened '+name,()=>opened.length>index,{stopped});
    assert.equal(opened[index],index+1);const target=join(own,name);
    assert.equal(existsSync(target),false,'the final departure record is absent while its payload is incomplete');
    const pending=readdirSync(own).filter(file=>file.startsWith(name+'.'));assert.equal(pending.length,1);
    assert.equal(readFileSync(join(own,pending[0]!)).length,0,'the producer is paused before any payload byte');
-   child.stdin.write('x');
-   await waitFor('complete departure publication '+name,()=>existsSync(target),{stopped:()=>ended?output||'publisher exited':undefined});
+   child.stdin!.write('x');
+   await waitFor('complete departure publication '+name,()=>existsSync(target),{stopped});
    const value=JSON.parse(readFileSync(target,'utf8'));
    assert.deepEqual(value,index===0?{group:'owned-group',pressure:{departedAt:null}}:{ownedRootDeparted:true});
    if(index===0)ctl('kill');
   }
-  assert.deepEqual(await closed,{code:0,signal:null},output);
+  const result=await ended;assert.deepEqual([result.status,result.signal],[0,null],result.stderr);
   assert.deepEqual(readdirSync(own).filter(file=>/^((ready|signal)\.json)\./.test(file)),[]);
  }finally{
   const teardownStarted=observations.now();
-  if(!ended){
+  if(child.exitCode===null&&child.signalCode===null){
    // Deliver EOF to the paused publisher before a synchronous unit-stop wait.
-   await new Promise<void>(resolve=>child.stdin.end(resolve));
-   if(!ended)ctl('stop');
+   await new Promise<void>(resolve=>child.stdin!.end(resolve));
+   if(child.exitCode===null&&child.signalCode===null)ctl('stop');
   }
-  await closed;
-  t.diagnostic(JSON.stringify({publicationTeardownMs:observations.now()-teardownStarted,child:await closed}));
+  const result=await ended;
+  t.diagnostic(JSON.stringify({publicationTeardownMs:observations.now()-teardownStarted,child:{code:result.status,signal:result.signal}}));
  }
 });

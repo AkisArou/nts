@@ -25,15 +25,15 @@ test("nested census scopes belong to one step and another run remains live when 
       const childSource = `import {readFileSync,watch,existsSync} from 'node:fs';import {durableRecord} from ${publish};
 durableRecord(${JSON.stringify(workerReady)},{group:readFileSync('/proc/self/cgroup','utf8'),cpus:/^Cpus_allowed_list:\\s+(.+)$/m.exec(readFileSync('/proc/self/status','utf8'))[1]});
 watch(${JSON.stringify(own)},()=>{if(existsSync(${JSON.stringify(release)}))process.exit(0);});`;
-      const source = `import {readFileSync,existsSync,watch} from 'node:fs';import {spawn} from 'node:child_process';import {durableRecord} from ${publish};
+      const source = `import {readFileSync,existsSync,watch} from 'node:fs';import {durableRecord} from ${publish};
+import {startTestUnit} from ${JSON.stringify(new URL('../test-unit.ts',import.meta.url).href)};
 import {MemoryRun} from ${JSON.stringify(new URL("../../census/worker-memory.ts", import.meta.url).href)};
 const memory=new MemoryRun({budgetBytes:128*2**20,id:'nested-scope-control'});
 durableRecord(${JSON.stringify(metadata)},{directory:memory.directory});
 const until=path=>existsSync(path)?Promise.resolve():new Promise(resolve=>{const w=watch(${JSON.stringify(own)},()=>{if(existsSync(path)){w.close();resolve();}});if(existsSync(path)){w.close();resolve();}});
 try{const worker=memory.worker(0,64*2**20),bound=worker.scope(process.execPath,['--input-type=module','-e',${JSON.stringify(childSource)}]);
-const child=spawn('systemd-run',bound.argv,{env:bound.env,stdio:['ignore','ignore','inherit']});
-const ended=new Promise((_,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>reject(new Error('nested worker ended before ready: '+code+' '+signal)));});
-await Promise.race([until(${JSON.stringify(workerReady)}),ended]);
+const {ended}=startTestUnit(bound.argv.slice(1),{env:bound.env});
+await Promise.race([until(${JSON.stringify(workerReady)}),ended.then(result=>{throw Error('nested worker ended before ready: '+result.status+' '+result.signal+' '+result.stderr);})]);
 durableRecord(${JSON.stringify(ready)},{census:memory.group,worker:JSON.parse(readFileSync(${JSON.stringify(workerReady)},'utf8')),lang:process.env.LANG,limits:readFileSync('/proc/self/limits','utf8')});
 await until(${JSON.stringify(release)});
 }finally{memory.close();}`;
@@ -85,7 +85,7 @@ test("active, compiled, shell-case and counted commands enter sibling group-OOM 
   const probe = 'const fs=require("node:fs"); const group=fs.readFileSync("/proc/self/cgroup","utf8").trim().replace(/^0::/,""); console.log(JSON.stringify({group,oom:fs.readFileSync("/sys/fs/cgroup"+group+"/memory.oom.group","utf8").trim()}));';
   const script = `
 import {readFileSync} from "node:fs";
-import {spawnSync} from "node:child_process";
+import {spawnTestUnit} from ${JSON.stringify(new URL("../test-unit.ts",import.meta.url).href)};
 import {activeCommand} from ${JSON.stringify(new URL("../active-command.ts", import.meta.url).href)};
 import {MemoryRun,compileSync,compileActive,closeMemoryRun} from ${JSON.stringify(new URL("../../census/worker-memory.ts", import.meta.url).href)};
 import {runCaseBound} from ${JSON.stringify(new URL("../case-bound.ts", import.meta.url).href)};
@@ -111,20 +111,20 @@ if(counted.status!==0||counted.counter_error)throw Error(counted.stderr+" "+coun
 rows.push({kind:"counted",...JSON.parse(counted.stdout)});
 const outer=new MemoryRun({budgetBytes:256*2**20,id:"outer-case"}),worker=outer.worker("nested",128*2**20);
 const nestedSource=${JSON.stringify(`
-import {spawnSync} from "node:child_process";
+import {spawnTestUnit} from ${JSON.stringify(new URL("../test-unit.ts",import.meta.url).href)};
 import {MemoryRun} from ${JSON.stringify(new URL("../../census/worker-memory.ts", import.meta.url).href)};
 for(const name of Object.keys(process.env))if(name.startsWith("NTS_CENSUS_"))delete process.env[name];
 const inner=new MemoryRun({budgetBytes:256*2**20,id:"nested-case"}),worker=inner.worker(0,256*2**20);
 try {
   const scope=worker.scope(process.execPath,["-e",${JSON.stringify(probe)}]);
-  const result=spawnSync("systemd-run",scope.argv,{env:scope.env,encoding:"utf8"});
+  const result=spawnTestUnit(scope.argv.slice(1),{env:scope.env});
   if(result.status!==0)throw Error(result.stderr);
   console.log(JSON.stringify({...JSON.parse(result.stdout),effective:inner.effectiveBudgetBytes()}));
 }finally{inner.close();}
 `)};
 try {
   const scope=worker.scope(process.execPath,["--input-type=module","-e",nestedSource]);
-  const result=spawnSync("systemd-run",scope.argv,{env:scope.env,encoding:"utf8"});
+  const result=spawnTestUnit(scope.argv.slice(1),{env:scope.env});
   if(result.status!==0)throw Error(result.stderr);
   const nested=JSON.parse(result.stdout);
   if(!nested.group.startsWith(worker.group+"/")||nested.effective!==128*2**20)throw Error("nested command escaped its enclosing case cap");

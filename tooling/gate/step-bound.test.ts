@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 // The step bound (step-bound.ts), the committed table it reads, and the runner
 // that applies it (run.mjs): a step past its bound is stopped through its own
@@ -389,7 +390,8 @@ if (process.env.NTS_GATE_STEP === "format" && advance) {
     await new Promise(resolve => setTimeout(resolve, 1500)); // three of the runner's bound ticks
   }
   // The step's slice, the one its runner gave it, as the user manager names its cgroup.
-  const shown = spawnSync("systemctl", ["--user", "show", process.env.NTS_TOOLING_SLICE, "-p", "ControlGroup", "--value"], { encoding: "utf8" }), group = shown.stdout.trim();
+  const {testUserManager}=await import(${JSON.stringify(new URL("./test-unit.ts",import.meta.url).href)});
+  const shown=testUserManager("systemctl",["show",process.env.NTS_TOOLING_SLICE,"-p","ControlGroup","--value"]),group=shown.stdout.trim();
   if (shown.status !== 0 || !group.endsWith("/" + process.env.NTS_TOOLING_SLICE)) throw new Error("the step's slice " + process.env.NTS_TOOLING_SLICE + " has no cgroup: " + shown.stderr);
   const us = seconds => Math.round(seconds * 1e6), value = JSON.parse(readFileSync(observations, "utf8"));
   value.clock = { kind: "fixed", now: value.clock.now + advance.clockS * 1000 };
@@ -431,11 +433,11 @@ fi
     ...(slice ? { NTS_TOOLING_SLICE: slice } : {}), ...(rank ? { NTS_MEMORY_PRIORITY: rank } : {}), ...owned,
   } });
   const unit = `nts-test-step-bound-${randomUUID()}`;
-  t.after(() => { spawnTest("systemctl", ["--user", "stop", unit], { encoding: "utf8" }); });
-  const result = spawnTest("systemd-run", ["--user", `--unit=${unit}`, ...(slice ? [`--slice=${slice}`] : toolingSliceArgs({}, rank!)),
+  t.after(() => { testUserManager("systemctl", ["stop", unit]); });
+  const result = spawnTestUnit([`--unit=${unit}`, ...(slice ? [`--slice=${slice}`] : toolingSliceArgs({}, rank!)),
     "--collect", "--wait", "--pipe", "--quiet", `--working-directory=${root}`, "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=300s",
     ...Object.entries(planned.env).filter(([, value]) => value !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
-    process.execPath, join(gate, "run.mjs")], { encoding: "utf8" });
+    process.execPath, join(gate, "run.mjs")]);
   type Row = { name: string; verdict: string; reason: string; log: string; bound_s: number; bound_basis: string; wall: number; bound_cpu_s: number;
     disk?: { attempts: number; waited_s: number };
     memory: { phases?: {name:string;phase_sized:boolean;reserved_bytes:number;grant_bytes:number;killed:number;over:boolean}[] };
@@ -740,7 +742,7 @@ test("a task alone in its cgroup and always runnable on one CPU is either runnin
   const observe = (unit: string): LoopPlacement => {
     let reading: LoopPlacement = { group: "", pids: [] };
     try {
-      const shown = spawnTest("systemctl", ["--user", "show", unit, "-p", "ControlGroup", "--value"], { encoding: "utf8" });
+      const shown = testUserManager("systemctl", ["show", unit, "-p", "ControlGroup", "--value"]);
       if (shown.status !== 0) throw Error(shown.stderr);
       const group = shown.stdout.trim();
       if (!/^\/.+\.service$/.test(group)) return reading;
@@ -762,8 +764,8 @@ test("a task alone in its cgroup and always runnable on one CPU is either runnin
     // simple reports the fork, while its '(sh)' child still has the
     // manager's mask. exec reports successful execution setup instead.
     try {
-      const started = spawnTest("systemd-run", ["--user", `--unit=${unit}`, ...toolingSliceArgs({}, rank), "--collect", "--quiet",
-        "-p", "Type=exec", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=120s", "-p", `CPUAffinity=${cpu}`, "sh", "-c", "while :; do :; done"], { encoding: "utf8" });
+      const started = spawnTestUnit([`--unit=${unit}`, ...toolingSliceArgs({}, rank), "--collect", "--quiet",
+        "-p", "Type=exec", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=120s", "-p", `CPUAffinity=${cpu}`, "sh", "-c", "while :; do :; done"]);
       if (started.status !== 0) throw Error(started.stderr || String(started.error));
     } catch (error) {
       let reading: LoopPlacement = { group: "", pids: [] };
@@ -790,7 +792,7 @@ test("a task alone in its cgroup and always runnable on one CPU is either runnin
     assert.ok(ran + waited >= 0.95 * interval, `every moment is run or excused as lost: ${seen}`);
     assert.ok(waited > 0, `the spinner took some of the CPU, excused as lost: ${seen}`);
   } finally {
-    for (const unit of [looper, spinner]) spawnTest("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
+    for (const unit of [looper, spinner]) testUserManager("systemctl", ["stop", unit]);
   }
 });
 

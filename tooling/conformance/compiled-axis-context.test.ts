@@ -1,8 +1,8 @@
+import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 // The actual axis and runner, with one small compiled C addon. Only the build
 // command is a fixture: context, dependency preparation and both test arms run.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
@@ -28,7 +28,7 @@ function fixture(t: TestContext) {
   const out = join(root, "runtime/node/subject/addons");
   const write = (name: string, text: string) => { const path = join(root, name); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
   t.after(() => {
-    for (const unit of units) spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    for (const unit of units) testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
     if (!inherited) stopToolingSlice(slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
@@ -102,9 +102,9 @@ process.exitCode=status;
     const env = { ...hostEnvironment(process.env), HOME: home, TMPDIR: join(home, ".cache/unit") };
     mkdirSync(env.TMPDIR, { recursive: true });
     const setenv = Object.entries(env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`);
-    return spawnTest("systemd-run", ["--user", `--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+    return spawnTestUnit([`--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
       "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
-      `--working-directory=${root}`, ...setenv, process.execPath, join(root, "unit.mjs"), mode], { encoding: "utf8" });
+      `--working-directory=${root}`, ...setenv, process.execPath, join(root, "unit.mjs"), mode]);
   };
   return { root, out, observation, run };
 }

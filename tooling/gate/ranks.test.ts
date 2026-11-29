@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import {fixtureEnvironment} from "./test-environment.ts";
 // The CPU ranks (ranks.ts): what each placement owner asks systemd for, and
 // what the kernel then holds. The kernel controls run inside this test's own
@@ -10,9 +11,7 @@ import {fixtureEnvironment} from "./test-environment.ts";
 // service's properties), moved only into this test's slice; the root slice's
 // own property list (`rankProperties`) and its refusal are checked purely.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -124,7 +123,7 @@ function fixture(t: TestContext) {
   const env = gateEnvironment(fixtureEnvironment(t, { NTS_MEMORY_RESERVATION: undefined }), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
   const scopes = new GateScopes(env,{rank:"agent"});
   t.after(() => {
-    for (const unit of units) spawnSync("systemctl", ["--user", "stop", unit], { env: fixtureEnvironment(t), stdio: "ignore" });
+    for (const unit of units) testUserManager("systemctl", ["stop", unit], { env: fixtureEnvironment(t) });
     stopToolingSlice(scopes.slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
@@ -133,12 +132,12 @@ function fixture(t: TestContext) {
     const unit = `nts-test-ranks-${randomUUID()}`; units.push(`${unit}.${options.service ? "service" : "scope"}`);
     const local = placement.map(arg => arg.startsWith("--slice=") ? `--slice=${scopes.slice}` : arg);
     const setenv = Object.entries({ ...env, ...options.owned }).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
-    const child = spawn("systemd-run", ["--user", ...(options.service ? [] : ["--scope"]), `--unit=${unit}`, "--collect", "--quiet",
+    const {child,ended:done,stopped}=startTestUnit([...(options.service ? [] : ["--scope"]), `--unit=${unit}`, "--collect", "--quiet",
       ...(options.service ? ["--wait", "--pipe", "--property=LimitCORE=0", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=300s", ...setenv] : []),
-      ...local, "--", ...command], { env: { ...env, ...options.owned }, stdio: ["ignore", "pipe", "pipe"] });
+      ...local, "--", ...command], { env: { ...env, ...options.owned }});
     let out = "", err = "";
     child.stdout.setEncoding("utf8").on("data", data => { out += data; }); child.stderr.setEncoding("utf8").on("data", data => { err += data; });
-    return { unit, done: once(child, "close"), ended: () => child.exitCode !== null ? `unit exited ${child.exitCode}: ${err}` : undefined,
+    return { unit, done, ended:stopped,
       get stdout() { return out; }, get stderr() { return err; } };
   };
   return { root, memory, env, slice: scopes.slice, group: scopes.group, start };
@@ -146,7 +145,7 @@ function fixture(t: TestContext) {
 
 /** The cpu.weight the kernel holds a unit's cgroup at, once the unit has one (cpu-limits.ts's identity-fenced reader). */
 const weightOf = (unit: string): number | undefined => {
-  const group = spawnSync("systemctl", ["--user", "show", unit, "--property=ControlGroup", "--value"], { encoding: "utf8" }).stdout.trim();
+  const group = testUserManager("systemctl", ["show", unit, "--property=ControlGroup", "--value"]).stdout.trim();
   return group ? cpuControls(group).read().weight : undefined;
 };
 const IDLE = ["tail", "-f", "/dev/null"];
@@ -181,10 +180,10 @@ test("an admitted job moved into its own scope keeps its pid, its cap and its ac
     { service: true, owned: { NTS_TOOLING_SLICE: f.slice } });
   await waitFor("the job and its watcher to observe its allocation", () => existsSync(report + ".ready")
     && (readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.find(entry => entry.live)?.sampledPeak ?? 0) >= 256 * MiB, { stopped: job.ended });
-  const mainPid = spawnSync("systemctl", ["--user", "show", `${job.unit}.service`, "--property=MainPID", "--value"], { encoding: "utf8" }).stdout.trim();
+  const mainPid = testUserManager("systemctl", ["show", `${job.unit}.service`, "--property=MainPID", "--value"]).stdout.trim();
   assert.equal(readFileSync(report + ".ready", "utf8"), mainPid, "the command is admit.ts's own process, after systemd-run's move");
   writeFileSync(release, "finish");
-  assert.deepEqual(await job.done, [0, null], job.stderr);
+  assert.equal((await job.done).status,0,job.stderr);
   const seen = JSON.parse(readFileSync(report, "utf8")) as { pid: number; group: string; limits: { max: number; swap: number }; peak: number; held: number };
   assert.match(seen.group, new RegExp(`/${f.slice.replaceAll(".", "\\.")}/run-[^/]+\\.scope$`), "a scope of its own, inside its run's slice");
   assert.deepEqual([seen.limits.max, seen.limits.swap], [2 ** 30, 0]);

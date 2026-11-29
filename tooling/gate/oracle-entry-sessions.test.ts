@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 // Real command entries share image content, never completed resolver sessions.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -8,7 +9,6 @@ import {fileURLToPath} from 'node:url';
 import {fixtureEnvironment} from './test-environment.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
-import {spawnTest} from './test-wait.ts';
 import {toolingSliceArgs} from './tooling-slice.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {fixtureInput} from './reader-inputs/main.ts';
@@ -19,7 +19,7 @@ import {systemdEnvironment} from './environment.ts';
 for(const sealed of [false,true])test((sealed?'sealed siblings borrow one parent session':'unsealed sibling commands acquire distinct sessions')+' through the real CLI',t=>{
  if(process.platform!=='linux'){t.skip('Linux executable holders');return;}
  const root=testScratch(t,'oracle-entry-siblings'),env=fixtureEnvironment(t),unit='nts-oracle-siblings-'+randomUUID();
- t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{env,encoding:'utf8'});});
+ t.after(()=>{testUserManager('systemctl', ['stop',unit], { env });});
  const binary=process.env.NTS_BIN;
  assert.ok(binary,'the tooling gate supplies the compiler and its companion planner');
  const planner=join(dirname(resolve(binary)),'oracle-plan');
@@ -100,7 +100,7 @@ runAsCommand(import.meta.url,async()=>{
  passed=true;
 });
 `));
- const result=spawnTest('systemd-run',['--user','--unit='+unit,'--collect','--wait','--pipe','-p','LimitCORE=0',...toolingSliceArgs(env,"agent"),...systemdEnvironment(env),'--',process.execPath,controller],{env,encoding:'utf8',maxBuffer:16*1024**2});
+ const result=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','-p','LimitCORE=0',...toolingSliceArgs(env,"agent"),...systemdEnvironment(env),'--',process.execPath,controller], { env, maxBuffer:16*1024**2 });
  assert.equal(result.status,0,result.stdout+result.stderr);assert.equal(result.signal,null);
  const receipt=JSON.parse(readFileSync(join(root,'drained.json'),'utf8'));
  assert.equal(receipt.drained,true);assert.equal(receipt.sealed,sealed);assert.equal(receipt.sessions.length,2);

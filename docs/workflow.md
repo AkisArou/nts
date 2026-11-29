@@ -1618,13 +1618,19 @@ the tooling strict checker owns the source's type checking.
   transport-errno lines, since sd-bus reports them in no other form. The
   launchers that go through it are the resident census and tooling slices
   (`tooling/census/worker-memory.ts`, `tooling/gate/scopes/bound-slice.ts`)
-  and tests' units (`tooling/gate/test-unit.ts`). Other call sites still
-  spawn the clients directly, and their failures stay ordinary. A
+  and tests' units and manager calls (`tooling/gate/test-unit.ts`). A
   manager that did not answer is a `UserManagerError`, whose instrument kind
   is `user-manager`. A manager that answered and refused is the caller's
   failure. A call the manager cannot repeat safely (a transient unit's
   start: its payload may already have run) is asked once. Other calls are
-  retried once. A tooling test file whose only failure is that error is
+  retried once. A test that launches a command with `spawnTest` supplies a
+  fresh receipt grant on its direct child's descriptor 3. The command
+  closes the grant descriptor before running and publishes only a typed
+  owner fault. Unrelated descriptors stay open. The test verifies the nonce,
+  uniqueness and failed exit, removes the grant directory and raises the typed
+  error. Tests that inspect an injected fault's exit or own descriptor 3 can
+  decline the grant.
+  A tooling test file whose only failure is that error is
   held, and a step whose only problems are such holds publishes a
   `user-manager` instrument. A completed failure anywhere in the step keeps
   it FAIL, and any other problem beside the hold makes it `tooling-setup`.
@@ -2367,7 +2373,9 @@ the tooling strict checker owns the source's type checking.
   Existing reads outside those owners have a module-and-kind migration count
   that can only fall (`node tooling/gate/test-host-audit.ts --record` writes
   improvements and refuses rises); a fixture environment copy is forbidden regardless of
-  that count. Test entry workers start with a complete synthetic
+  that count. Raw `systemd-run`, `systemctl` and `busctl` launches have a
+  per-file count held to accepted main, including calls in generated commands.
+  Test entry workers start with a complete synthetic
   resource packet. Poisoned launcher inputs pass through the allowlist before
   grants enter the worker; canonical execution flags keep their identity. Child environments must
   come from the allowlist owner. A fixture missing its resource packet fails

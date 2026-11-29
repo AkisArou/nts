@@ -1,6 +1,7 @@
+import { testUserManager } from "../test-unit.ts";
 import {testEnvironmentHandoff,fixtureEnvironment} from "../test-environment.ts";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readProcessStat } from "../../differential/process-stat/main.ts";
 import { join } from "node:path";
@@ -30,7 +31,7 @@ for (const beforeCheckout of [false, true]) test(`the next runner reaps a dead r
   t.after(() => {
     if (existsSync(info)) {
       const { slice } = JSON.parse(readFileSync(info, "utf8")) as { slice: string };
-      const stopped = spawnSync("systemctl", ["--user", "stop", slice], {env:fixtureEnvironment(t), encoding: "utf8" });
+      const stopped = testUserManager("systemctl", ["stop", slice], { env:fixtureEnvironment(t) });
       assert.equal(stopped.status, 0, stopped.stderr);
     }
     rmSync(own, { recursive: true, force: true });

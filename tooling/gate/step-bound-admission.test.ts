@@ -1,10 +1,10 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
 // A real tokened step waits past its execution allowance without spending
 // it. The control holds a token forever and still reaches its own bound.
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -120,15 +120,13 @@ ${mode==="active"
   }});
   // Setup and payload readiness use named event waits. The service follows
   // its owner if the test process is stopped before it can run teardown.
-  const child=spawn("systemd-run",["--user",`--unit=${unit}`,`--slice=${slice}`,"--collect","--quiet","--wait","--pipe",
+  const {child,ended,stopped}=startTestUnit([`--unit=${unit}`,`--slice=${slice}`,"--collect","--quiet","--wait","--pipe",
     "-p","LimitCORE=0","-p","Nice=19","-p","CPUAffinity=0-3 6-31","-p",`BindsTo=${owner}`,"-p",`After=${owner}`,
     `--working-directory=${root}`,...Object.entries(planned.env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>`--setenv=${key}=${value}`),
-    ...fixedMembersUnitCommand([process.execPath,'--import',join(gate,"entry.mjs"),join(gate,'run.mjs')])],{env:launcherEnv,stdio:["ignore","pipe","pipe"]});
+    ...fixedMembersUnitCommand([process.execPath,'--import',join(gate,"entry.mjs"),join(gate,'run.mjs')])],{env:launcherEnv});
   let output="";child.stdout.on("data",b=>{output+=b;});child.stderr.on("data",b=>{output+=b;});
-  let closed:[number|null,NodeJS.Signals|null]|undefined,launchError:Error|undefined;
-  child.once("close",(code,signal)=>{closed=[code,signal];});
-  child.once("error",error=>{launchError=error;});
-  const stopped=()=>launchError?.message??(closed?`runner exited ${closed[0]??closed[1]}`:undefined);
+  let closed:[number|null,NodeJS.Signals|null]|undefined;
+  void ended.then(({status,signal})=>{closed=[status,signal];},()=>{});
   const observation=():Observation|undefined=>existsSync(observed)?JSON.parse(readFileSync(observed,"utf8")):undefined;
   const evidence=()=>{
     const log=join(run,`${STEP}.log`);
@@ -138,14 +136,17 @@ ${mode==="active"
   };
   const wait=async(what:string,event:()=>boolean)=>{
     try { await waitFor(what,event,{stopped}); }
-    catch(error) { throw new Error(`${(error as Error).message}\n${evidence()}`,{cause:error}); }
+    catch(error) {
+      stopped(); // Propagate a classified launch fault with its type.
+      throw new Error(`${(error as Error).message}\n${evidence()}`,{cause:error});
+    }
   };
   const finish=async()=>{
     await wait("the inner runner to close",()=>closed!==undefined);
     return closed!;
   };
   stopRunner=async()=>{
-    const stop=spawnTest("systemctl",["--user","stop",unit],{env:launcherEnv,encoding:"utf8"});
+    const stop=testUserManager("systemctl", ["stop",unit], { env:launcherEnv });
     assert.ok(stop.status===0||stop.stderr.includes(`Unit ${unit} not loaded.`),stop.stderr);
     await finish();
   };

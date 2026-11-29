@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
@@ -92,9 +93,9 @@ test('a candidate runner adopts the current service prepared tmp, runs a step an
   assert.deepEqual(Object.keys(JSON.parse(planned.env.NTS_GATE_ENV_CONTEXT!).temporary).sort(),['dev','ino','parent','path','uid']);
   durableRecord(join(home,'environment.json'),planned.env);
   const unit=`nts-841-prepared-${randomUUID()}.service`;
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
-  const actual=spawnTest('systemd-run',['--user','--collect','--wait','--pipe',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',...systemdEnvironment(),
-    'taskset','-c','0-3,6-31',process.execPath,fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,'prepared-runner',join(home,'unused-ready')],{encoding:'utf8'});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
+  const actual=spawnTestUnit(['--collect','--wait','--pipe',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',...systemdEnvironment(),
+    'taskset','-c','0-3,6-31',process.execPath,fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,'prepared-runner',join(home,'unused-ready')]);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);assert.equal(readFileSync(join(run,'step-ran'),'utf8'),'ran');
   const summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8'));
   assert.equal(summary.verdict,'green');assert.equal(summary.steps[0].verdict,'PASS');assert.equal(summary.temporary.state,'removed after green');
@@ -300,22 +301,22 @@ for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`
     const pause=openSync(join(home,'pause'),constants.O_RDWR|constants.O_NONBLOCK);t.after(()=>closeSync(pause));
   }
   const unit=`nts-841-tmp-${randomUUID()}.service`;
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8',env});});
-  const start=spawnTest('systemd-run',['--user','--collect',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',
+  t.after(()=>{testUserManager('systemctl', ['stop',unit], { env });});
+  const start=spawnTestUnit(['--collect',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',
     ...(['forced','force-copy'].includes(mode)?['-p','KillSignal=SIGKILL']:[]),...systemdEnvironment(env),process.execPath,
-    fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,mode,ready],{encoding:'utf8',env});
+    fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,mode,ready], { env });
   assert.equal(start.status,0,start.stderr);
   await waitFor('temporary owner readiness',()=>existsSync(ready));
   const row=JSON.parse(readFileSync(ready,'utf8')) as {run:string;receipt:string};
   if(['signal','forced','force-copy'].includes(mode)){
     const backstop=JSON.parse(readFileSync(row.receipt,'utf8')).backstop as string;
-    const armed=spawnTest('systemctl',['--user','show',backstop,'--property=ActiveState','--value'],{encoding:'utf8',env});
+    const armed=testUserManager('systemctl', ['show',backstop,'--property=ActiveState','--value'], { env });
     assert.equal(armed.stdout.trim(),'active','the cleanup unit must finish activation before payload readiness');
-    const stopped=spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8',env});assert.equal(stopped.status,0,stopped.stderr);
+    const stopped=testUserManager('systemctl', ['stop',unit], { env });assert.equal(stopped.status,0,stopped.stderr);
   }
   await waitFor('authenticated temporary disposal',()=>Boolean(JSON.parse(readFileSync(row.receipt,'utf8')).closed));
   const backstop=JSON.parse(readFileSync(row.receipt,'utf8')).backstop as string;
-  for(const name of [unit,backstop])await waitFor('unit completion '+name,()=>{const state=spawnTest('systemctl',['--user','show',name,'--property=ActiveState','--value'],{encoding:'utf8',env});return /^(inactive|failed)\s*$/.test(state.stdout);});
+  for(const name of [unit,backstop])await waitFor('unit completion '+name,()=>{const state=testUserManager('systemctl', ['show',name,'--property=ActiveState','--value'], { env });return /^(inactive|failed)\s*$/.test(state.stdout);});
   const closed=JSON.parse(readFileSync(row.receipt,'utf8')).closed;
   assert.equal(existsSync(join(row.run,'tmp')),false);assert.ok(closed.bytes>0);
   if(mode==='green')assert.equal(closed.diagnostics,undefined);

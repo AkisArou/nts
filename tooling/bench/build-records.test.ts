@@ -14,6 +14,8 @@ import {FIXED_AMBIENT} from '../gate/host-environment.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { testScratch } from "../gate/test-scratch.ts";
 import { ownMemory, withoutHanded } from "../gate/test-memory.ts";
+import { spawnTest } from "../gate/test-wait.ts";
+import { UserBusUnreachableError } from "../gate/user-manager.ts";
 
 /** The record the compile checks name in their lines; the comparison itself never reads it. */
 const RECORD_FILE = "results/benchmarks/c/outcomes.tsv";
@@ -131,9 +133,9 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
     delete selected[ENVIRONMENT_CONTEXT]; delete selected.NTS_GATE_RUN_DIR;
     return selected;
   };
-  const invoke = (mode: string, output: string, env: NodeJS.ProcessEnv = {}, bin = pinned, extra: string[] = []) => spawnSync(process.execPath,
+  const invoke = (mode: string, output: string, env: NodeJS.ProcessEnv = {}, bin = pinned, extra: string[] = [], hostStateReceipt?: false) => spawnTest(process.execPath,
     ["tooling/bench/build-records.ts", mode, "--output", output, ...extra], { cwd: root, encoding: "utf8", maxBuffer: 8 << 20,
-      env: environment(env, bin) });
+      env: environment(env, bin), hostStateReceipt });
   const bare = invoke("--record", join(scratch, "bare"), {}, binary);
   assert.equal(bare.status, 124, bare.stdout + bare.stderr); assert.match(bare.stderr, /clean, unpatched pin/);
   assert.equal(existsSync(join(scratch, "bare/c/outcomes.tsv")), false);
@@ -147,6 +149,16 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
     const held = invoke("--check", record, {}, pinned, ["--jobs", jobs]); assert.equal(held.status, 0, held.stdout + held.stderr);
     assert.match(held.stdout, /; 0 changed outcomes, 0 accepted, 0 pending$/m);
   }
+  const unreachable = join(scratch, "unreachable");
+  mkdirSync(unreachable);
+  writeFileSync(join(unreachable, "busctl"), "#!/bin/sh\nprintf '%s\\n' 'Call failed: Connection timed out' >&2\nexit 1\n", { mode: 0o755 });
+  const missingBus = { PATH: unreachable + ":" + process.env.PATH };
+  const options = ["--backend", "c"];
+  assert.throws(() => invoke("--record", join(scratch, "bus-held"), missingBus, pinned, options),
+    (error: unknown) => error instanceof UserBusUnreachableError && /busctl --user call .*StartTransientUnit/.test(error.message));
+  const observedBus = invoke("--record", join(scratch, "bus-opt-out"), missingBus, pinned, options, false);
+  assert.equal(observedBus.status, 124, observedBus.stdout + observedBus.stderr);
+  assert.match(observedBus.stderr, /benchmark NOT MEASURED: .*systemd user bus unreachable/);
   const { parseBenchmarkRecord } = await import("./outcomes.ts");
   const scope = parseBenchmarkRecord(readFileSync(join(first, "c/outcomes.tsv"), "utf8"));
   const control = scope.rows.find(row => row.path.endsWith("/control"))!;

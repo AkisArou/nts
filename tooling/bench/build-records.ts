@@ -1,6 +1,8 @@
 import {caseCohort} from '../gate/case-cohort.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {runAsCommand} from "../differential/command-entry/main.ts";
+import {publishUserManagerFault} from "../differential/command-entry/host-state-receipt.ts";
+import {UserManagerError} from "../gate/user-manager.ts";
 /** Compile-only benchmark observations. This command never executes a workload. */
 import assert,{AssertionError} from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -369,6 +371,7 @@ runAsCommand(import.meta.url,async()=>{
   try { process.exitCode = await runBuildRecords(); }
   catch (error) {
     console.error(`benchmark NOT MEASURED: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof UserManagerError) publishUserManagerFault(error);
     if (!(error instanceof CommandNotMeasuredError)) publishToolingFailure(error instanceof ToolingInstrumentError ? error : new ToolingInstrumentError("tooling-setup", String(error)));
     process.exitCode = 124;
   }

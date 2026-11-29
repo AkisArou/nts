@@ -130,3 +130,25 @@ test('a file whose transient unit start a stand-in bus refused is a user-manager
   assert.match(red.observationFailure?.reason??'',/Failed to start transient service unit: Connection timed out/);
   assert.equal(red.observationFailure?.kind,'user-manager');
 });
+
+test('an unanswered manager in a child command holds its parent file by name',async t=>{
+  const f=fixture(t),bin=join(f.root,'bus'),command=join(f.root,'command.mjs');
+  mkdirSync(bin);
+  writeFileSync(join(bin,'systemctl'),"#!/bin/sh\necho 'Failed to stop fixture.service: Connection timed out' >&2\nexit 1\n",{mode:0o755});
+  const owner=JSON.stringify(new URL('./user-manager.ts',import.meta.url).href);
+  const entry=JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href);
+  const wait=JSON.stringify(new URL('./test-wait.ts',import.meta.url).href);
+  const environment=JSON.stringify(new URL('./test-environment.ts',import.meta.url).href);
+  writeFileSync(command,`import {runAsCommand} from ${entry};import {userManager} from ${owner};
+runAsCommand(import.meta.url,()=>{userManager('systemctl',['stop','fixture.service'],{phase:'tooling-cleanup'});});`);
+  const file=f.write('child-hold',`import {test} from 'node:test';import assert from 'node:assert/strict';
+import {spawnTest} from ${wait};import {fixtureEnvironment} from ${environment};
+test('the command must finish',t=>{
+  const env=fixtureEnvironment(t,{PATH:${JSON.stringify(bin)}+':'+process.env.PATH});
+  const result=spawnTest(process.execPath,[${JSON.stringify(command)}],{env,encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+});`);
+  await assert.rejects(runScopedTooling([file],{fixture:true,memoryMax:512*2**20,output:f.output}),
+    (error:unknown)=>error instanceof ToolingInstrumentError&&error.kind==='user-manager'
+      &&/systemctl --user stop fixture.service \(2 attempts\)/.test(error.message),f.text());
+});

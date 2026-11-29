@@ -16,6 +16,7 @@ import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {spawnTest} from './test-wait.ts';
+import {spawnTestUnit,testUserManager} from './test-unit.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
@@ -356,11 +357,11 @@ fi
   const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{...owned,NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
   before?.(root);
   const unit='nts-1108-tree-writes-'+run.split('/').pop()!+'.service';
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
-  const actual=spawnTest('systemd-run',['--user','--quiet','--pipe','--wait','--collect','--unit='+unit,
+  t.after(()=>{testUserManager('systemctl',['stop',unit]);});
+  const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=90s','--working-directory='+root,
     ...Object.entries(planned.env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
-    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t),encoding:'utf8'});
+    'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t)});
   const summary=JSON.parse(readFileSync(join(directory,'summary.json'),'utf8'));
   const rows=new Map<string,StepRow>(summary.steps.map((row:StepRow)=>[row.name,row]));
   return {status:actual.status,output:actual.stdout+actual.stderr,summary,step:summary.steps[0] as StepRow,rows};

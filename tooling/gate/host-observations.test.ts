@@ -1,7 +1,8 @@
 import {declareOwnMembers} from './test-cgroup-members.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
 import assert from 'node:assert/strict';
-import {spawn,spawnSync} from 'node:child_process';
+import {spawnSync} from 'node:child_process';
+import {startTestUnit} from './test-unit.ts';
 import {existsSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -424,21 +425,20 @@ import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',impor
 const stop=()=>{if(existsSync(${JSON.stringify(release)})){watcher.close();}};
 const watcher=watch(${JSON.stringify(root)},stop);durableRecord(${JSON.stringify(ready)},{pid:process.pid});stop();
 `],env);
-  const child=spawn('systemd-run',scope.argv,{env:scope.env,stdio:['ignore','pipe','pipe']});
-  let output='',ended=false;
-  child.stdout.on('data',part=>{output+=part;});child.stderr.on('data',part=>{output+=part;});
-  const closed=new Promise<[number|null,NodeJS.Signals|null]>((resolve,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>{ended=true;resolve([code,signal]);});});
+  const {ended,stopped}=startTestUnit(scope.argv.slice(1),{env:scope.env});
   try{
-    await waitFor('the live scope readiness',()=>existsSync(ready),{stopped:()=>ended?output||'worker exited':undefined});
+    await waitFor('the live scope readiness',()=>existsSync(ready),{stopped});
     const pid=(JSON.parse(readFileSync(ready,'utf8')) as {pid:number}).pid;
     assert.ok(host.cgroupMembers(run.group).includes(pid));host.cgroupCharge(worker.group);
-    writeFileSync(release,'');assert.deepEqual(await closed,[0,null],output);
+    writeFileSync(release,'');
+    const result=await ended;
+    assert.deepEqual([result.status,result.signal],[0,null],result.stdout+result.stderr);
     worker.close();
     assert.throws(()=>host.cgroupCharge(worker.group),CgroupDeparted);
     assert.throws(()=>host.cgroupMembers(worker.group),CgroupDeparted);
     assert.ok(!host.cgroupMembers(run.group).includes(pid));assert.ok(host.cgroupCharge(run.group)>=0);
     assert.throws(()=>host.cgroupMembers(run.group+'/never-created'),error=>error instanceof HostObservationError&&!(error instanceof CgroupDeparted));
-  }finally{worker.close();run.close();await closed;}
+  }finally{worker.close();run.close();await ended;}
 });
 
 

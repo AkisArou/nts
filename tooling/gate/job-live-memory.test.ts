@@ -1,11 +1,10 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
 // First-run job accounting, through the real CLI in owned units. The watcher
 // publishes its observed peak, which is the event releasing the held command.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -32,19 +31,19 @@ function fixture(t: TestContext,resident:HostObservationFixture["resident"]={kin
   const env = gateEnvironment(fixtureEnvironment(t,{NTS_MEMORY_RESERVATION:undefined}), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
   const scopes=new GateScopes(env,{rank:"agent"});assignTestValues(env,{NTS_TOOLING_SLICE:scopes.slice});
   t.after(() => {
-    for (const unit of units) spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    for (const unit of units) testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
     stopToolingSlice(scopes.slice);
     removable(root); rmSync(root, { recursive: true, force: true });
   });
   const start = (body: string, args: string[] = [],options:{properties?:string[];owned?:NodeJS.ProcessEnv}={}) => {
     const unit = `nts-test-live-job-${randomUUID()}`; units.push(unit);
     const setenv = Object.entries({...env,...options.owned}).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
-    const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
+    const {child,ended:done,stopped}=startTestUnit([...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
       "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=300s",
-      ...(options.properties??[]),...setenv, ...fixedMembersUnitCommand([process.execPath, ADMIT, "--key", "perf-count", "--", process.execPath, "-e", body, ...args])], {env:fixtureEnvironment(t), stdio: ["ignore", "pipe", "pipe"] });
+      ...(options.properties??[]),...setenv, ...fixedMembersUnitCommand([process.execPath, ADMIT, "--key", "perf-count", "--", process.execPath, "-e", body, ...args])], {env:fixtureEnvironment(t)});
     let out = "", err = "";
     child.stdout.setEncoding("utf8").on("data", data => { out += data; }); child.stderr.setEncoding("utf8").on("data", data => { err += data; });
-    return { unit,done: once(child, "close"), ended: () => child.exitCode !== null ? `unit exited ${child.exitCode}: ${err}` : undefined,
+    return { unit,done, ended:stopped,
       get stdout() { return out; }, get stderr() { return err; } };
   };
   return { root, memory, start,env,slice:scopes.slice };
@@ -66,13 +65,13 @@ test("an unknown CLI job starts beside a large unrelated history, is charged liv
   assert.equal(status.pending_bytes, entry.bytes - entry.used_bytes);
   assert.ok(entry.bytes < 512 * MiB, "the unrelated 12GiB peak was never reserved");
   writeFileSync(release, "finish");
-  assert.deepEqual(await first.done, [0, null], first.stderr);
+  assert.equal((await first.done).status,0,first.stderr);
   const measured = readCostHistory(history).jobs.get("perf-count")!;
   assert.ok(measured?.observations.at(-1)!.peak >= 160 * MiB, "unit exit flushes the observed peak");
   assert.equal(first.stdout, String(160 * MiB));
   assert.deepEqual([jobSizing({ key: "perf-count" }, f.memory).basis, jobSizing({ key: "perf-count" }, f.memory).bytes], ["measured", peakReservation(measured.observations.map(row=>row.peak))]);
   const second = f.start("const fs=require('node:fs'),path=require('node:path');const entry=JSON.parse(fs.readFileSync(path.join(process.env.NTS_MEMORY_LEDGER,'admitted',process.env.NTS_MEMORY_RESERVATION+'.json'),'utf8'));process.stdout.write(JSON.stringify({live:entry.liveUse??false,bytes:entry.bytes}));");
-  assert.deepEqual(await second.done, [0, null], second.stderr);
+  assert.equal((await second.done).status,0,second.stderr);
   assert.deepEqual(JSON.parse(second.stdout), { live: false, bytes: peakReservation(measured.observations.map(row=>row.peak)) });
 });
 
@@ -111,21 +110,21 @@ test('stopping a command during its exit write keeps the peak in a fresh bounded
   const id=await observeOwnedPeak(f,ready,run.ended);writeFileSync(release,'finish');
   await waitFor('the exit writer owns its history lock',()=>existsSync(lock.locked),{stopped:run.ended});
   const flush=peakWatcherFlushScope(peakWatcherScope(id));
-  const scope=spawnSync('systemctl',['--user','show',flush,'--property=Slice','--property=ControlGroup','--property=RuntimeMaxUSec'],{env:fixtureEnvironment(t),encoding:'utf8'});
+  const scope=testUserManager('systemctl', ['show',flush,'--property=Slice','--property=ControlGroup','--property=RuntimeMaxUSec'], { env:fixtureEnvironment(t) });
   assert.equal(scope.status,0,scope.stderr);assert.ok(scope.stdout.includes('Slice='+f.slice),scope.stdout);
   assert.ok(scope.stdout.includes('/'+flush),scope.stdout);assert.match(scope.stdout,/RuntimeMaxUSec=1min/);
-  const stop=spawnSync('systemctl',['--user','stop',run.unit],{env:fixtureEnvironment(t),encoding:'utf8'});assert.equal(stop.status,0,stop.stderr);
-  assert.equal(spawnSync('systemctl',['--user','is-active','--quiet',flush],{env:fixtureEnvironment(t)}).status,0,'the command stop cannot reach its flush');
-  writeFileSync(lock.unlock,'continue');assert.deepEqual(await run.done,[0,null],run.stderr);
+  const stop=testUserManager('systemctl', ['stop',run.unit], { env:fixtureEnvironment(t) });assert.equal(stop.status,0,stop.stderr);
+  assert.equal(testUserManager('systemctl', ['is-active','--quiet',flush], { env:fixtureEnvironment(t) }).status,0,'the command stop cannot reach its flush');
+  writeFileSync(lock.unlock,'continue');assert.equal((await run.done).status,0,run.stderr);
   const history=historyFile(f.memory);assert.equal(readCostHistory(history).jobs.get('perf-count')?.observations.at(-1)?.peak,160*MiB);
-  await waitFor('the drained flush collects',()=>spawnSync('systemctl',['--user','is-active','--quiet',flush],{env:fixtureEnvironment(t)}).status!==0);
+  await waitFor('the drained flush collects',()=>testUserManager('systemctl', ['is-active','--quiet',flush], { env:fixtureEnvironment(t) }).status!==0);
  }finally{writeFileSync(lock.unlock,'continue');}
 });
 
 test('a CLI peak history write failure is reported by key and cause',async t=>{
  const f=fixture(t,{kind:'fixed',defaultBytes:0}),lock=historyLock(t,f,'fail'),release=join(f.root,'release'),ready=join(f.root,'ready');writeFileSync(release,'');
  const run=f.start(HELD_COMMAND,[release,ready],{owned:lock.owned});
- await observeOwnedPeak(f,ready,run.ended);writeFileSync(release,'finish');assert.deepEqual(await run.done,[0,null],run.stderr);
+ await observeOwnedPeak(f,ready,run.ended);writeFileSync(release,'finish');assert.equal((await run.done).status,0,run.stderr);
  assert.match(run.stderr,/memory: perf-count's peak is not in its history:.*fixture history lock failure/);
  assert.equal(readCostHistory(historyFile(f.memory)).jobs.get('perf-count')?.observations.length,0);
 });
@@ -136,6 +135,6 @@ test('an unavailable watcher scope refuses admission before executing the comman
 process.stderr.write('fixture refused watcher scope');process.exit(69);
 `,{mode:0o755});
  const run=f.start("require('node:fs').writeFileSync(process.argv[1],'entered')",[entered],{owned:{PATH:bin+':'+fixtureEnvironment(t).PATH}});
- assert.deepEqual(await run.done,[125,null],run.stderr);assert.match(run.stderr,/memory: perf-count's peak watcher scope .* could not start/);
+ assert.equal((await run.done).status,125,run.stderr);assert.match(run.stderr,/memory: perf-count's peak watcher scope .* could not start/);
  assert.equal(existsSync(entered),false);assert.equal(readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.length,0,'refused setup releases its reservation');
 });

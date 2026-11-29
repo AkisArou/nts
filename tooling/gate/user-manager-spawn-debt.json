@@ -1,0 +1,83 @@
+{
+  "tooling/agents/agents.ts": {
+    "user-manager": 2
+  },
+  "tooling/census/worker-memory.ts": {
+    "user-manager": 1
+  },
+  "tooling/census/worker-pool.ts": {
+    "user-manager": 1
+  },
+  "tooling/chromium/browser.ts": {
+    "user-manager": 3
+  },
+  "tooling/differential/oracle-batch.ts": {
+    "user-manager": 1
+  },
+  "tooling/differential/oracle-dependencies.ts": {
+    "user-manager": 1
+  },
+  "tooling/differential/oracle-execution.ts": {
+    "user-manager": 1
+  },
+  "tooling/full-check/background.ts": {
+    "user-manager": 2
+  },
+  "tooling/full-check/bench-session.ts": {
+    "user-manager": 3
+  },
+  "tooling/full-check/bench.test.ts": {
+    "user-manager": 1
+  },
+  "tooling/full-check/count.ts": {
+    "user-manager": 3
+  },
+  "tooling/full-check/measure-command.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/active-command.test.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/active-command.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/affinity/main.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/bounded-entry.test.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/case-memory-broker.ts": {
+    "user-manager": 2
+  },
+  "tooling/gate/memory-ledger.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/memory-watch-scope.ts": {
+    "user-manager": 2
+  },
+  "tooling/gate/rank-slices.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/scopes/step-scope.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/scopes/stop.test.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/token-command.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/tooling-load.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/tooling-runner.ts": {
+    "user-manager": 1
+  },
+  "tooling/gate/tooling-slice.ts": {
+    "user-manager": 1
+  },
+  "tooling/landing/queue.ts": {
+    "user-manager": 2
+  }
+}

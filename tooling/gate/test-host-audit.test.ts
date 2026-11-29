@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,unitOwnershipScopeProblems,acceptedRevisionDataProblems,dependencyCacheProblems} from './test-host-audit.ts';
+import {inspectHostSource,hostReadProblems,auditTestHost,recordHostDebt,userManagerDebtProblems,unitOwnershipScopeProblems,acceptedRevisionDataProblems,dependencyCacheProblems} from './test-host-audit.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
 import {fixtureEnvironment} from './test-environment.ts';
@@ -45,6 +45,39 @@ test('every tooling test dependency closure obeys module ownership',()=>{
   const result=auditTestHost(fileURLToPath(new URL('../..',import.meta.url)));
   assert.deepEqual(result.problems,[],result.problems.join('\n'));
   assert.ok(result.closures.length>200);
+});
+
+test('raw manager calls in test commands and generated payloads spend per-file debt',t=>{
+  const root=testScratch(t,'manager-launch-audit');
+  for(const directory of ['tooling','compiler','runtime'])mkdirSync(join(root,directory));
+  const file='tooling/example.test.ts',path=join(root,file),kind='user-manager';
+  const source=`import * as child from 'node:child_process';
+const command='/usr/bin/systemd-run', run=child.spawnSync;
+run(command,['--user','true']);
+child.execSync('command systemctl --user show');
+child.spawn(process.execPath,['-e',\`require('node:child_process').execFileSync('busctl',['--user','list']);\`]);
+child.spawn('bash',['-c','exec /usr/bin/systemctl --user list-units']);
+console.error('systemd-run --user is command data here');
+const example = "spawn('systemctl',['--user','show'])";
+import {userManager} from './gate/user-manager.ts';
+userManager('systemctl',['show'],{phase:'tooling-setup'});
+`;
+  writeFileSync(path,source);
+  const result=auditTestHost(root,{});
+  const reads=result.reads.filter(row=>row.kind===kind);
+  assert.equal(reads.length,4,JSON.stringify(reads));
+  assert.equal(reads.filter(row=>row.generated).length,2);
+  assert.equal(result.problems.filter(problem=>problem.includes('user-manager read outside its owner')).length,4);
+  const ceiling={[file]:{[kind]:reads.length}};
+  assert.deepEqual(hostReadProblems(reads,ceiling),[]);
+  assert.match(hostReadProblems([...reads,reads[0]!],ceiling).join('\n'),/user-manager read outside its owner/);
+  const record=join(root,'debt.json');
+  recordHostDebt(record,reads.slice(1),ceiling);
+  const reduced=JSON.parse(readFileSync(record,'utf8'));
+  assert.deepEqual(reduced,{[file]:{[kind]:3}});
+  assert.throws(()=>recordHostDebt(record,reads,reduced),/user-manager read outside its owner/);
+  assert.deepEqual(userManagerDebtProblems(reduced,ceiling),[]);
+  assert.match(userManagerDebtProblems(ceiling,reduced).join('\n'),/user-manager spawn debt may only shrink/);
 });
 
 test('a tooling test must pass a private dependency cache environment explicitly',()=>{

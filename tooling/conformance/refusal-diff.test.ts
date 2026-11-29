@@ -1,3 +1,4 @@
+import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
 // refusal-diff.ts holds memory one project at a time: each project is its own
 // `admit.ts --key hir-compare --case <project>` admission, sized by that
 // project's own peaks, and its report is the one an unleased comparison of
@@ -6,9 +7,7 @@
 import {fixedMembersUnitCommand} from '../gate/test-cgroup-members.ts';
 import {fixtureEnvironment,assignTestValues} from '../gate/test-environment.ts';
 import assert from 'node:assert/strict';
-import {spawn,spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {once} from 'node:events';
 import {mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test,type TestContext} from 'node:test';
@@ -48,7 +47,7 @@ function fixture(t:TestContext){
   const env=gateEnvironment(fixtureEnvironment(t,{NTS_MEMORY_RESERVATION:undefined}),{run:join(root,'canonical'),standalone:true,owned:memory}).env;
   const scopes=new GateScopes(env,{rank:'agent'});assignTestValues(env,{NTS_TOOLING_SLICE:scopes.slice});
   t.after(()=>{
-    for(const unit of units)spawnSync('systemctl',['--user','stop',unit],{env:fixtureEnvironment(t),stdio:'ignore'});
+    for(const unit of units)testUserManager('systemctl', ['stop',unit], { env:fixtureEnvironment(t) });
     stopToolingSlice(scopes.slice);
     removable(root);rmSync(root,{recursive:true,force:true});
   });
@@ -78,12 +77,12 @@ else{
   const start=(command:string[])=>{
     const unit=`nts-test-refusal-diff-${randomUUID()}`;units.push(unit);
     const setenv=Object.entries(env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>`--setenv=${key}=${value}`);
-    const child=spawn('systemd-run',['--user',...toolingSliceArgs(env,'agent'),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--working-directory=${ROOT}`,
+    const {child,ended:done,stopped}=startTestUnit([...toolingSliceArgs(env,'agent'),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--working-directory=${ROOT}`,
       '--property=LimitCORE=0','--property=Nice=19','--property=CPUAffinity=0-3 6-31','--property=TimeoutStopSec=5s','--property=RuntimeMaxSec=300s',
-      ...setenv,...fixedMembersUnitCommand(command)],{env:fixtureEnvironment(t),stdio:['ignore','pipe','pipe']});
+      ...setenv,...fixedMembersUnitCommand(command)],{env:fixtureEnvironment(t)});
     let out='',err='';
     child.stdout.setEncoding('utf8').on('data',data=>{out+=data;});child.stderr.setEncoding('utf8').on('data',data=>{err+=data;});
-    return {done:once(child,'close'),get stdout(){return out;},get stderr(){return err;}};
+    return {done,stopped,get stdout(){return out;},get stderr(){return err;}};
   };
   const seenRows=()=>readFileSync(seen,'utf8').trim().split('\n').map(line=>JSON.parse(line) as Seen);
   return {root,memory,env,start,seen,seenRows,before:join(bins,'before'),after:join(bins,'after')};
@@ -93,7 +92,7 @@ test('each project is one case admitted at its own forecast, its peak recorded u
   const f=fixture(t),cases=caseHistoryFile(CASE_KEY,f.memory);
   assert.equal(writeCaseHistory(cases,[{key:caseKey(MEASURED),peak:400*MiB}]),undefined);
   const run=f.start([process.execPath,DIFF,f.before,f.after,MEASURED,UNMEASURED]);
-  assert.deepEqual(await run.done,[1,null],run.stderr);
+  assert.equal((await run.done).status,1,run.stderr);
   const rows=f.seenRows(),of=(project:string)=>rows.filter(row=>row.project===project);
   // Both arms' four processes of a project ran inside that project's one reservation.
   for(const project of [MEASURED,UNMEASURED]){
@@ -122,7 +121,7 @@ test('each project is one case admitted at its own forecast, its peak recorded u
 test('a case that cannot run is not measured, and its neighbour still compares',async t=>{
   const f=fixture(t),outside=join(f.root,'project');
   const run=f.start([process.execPath,DIFF,f.before,f.after,MEASURED,outside]);
-  assert.deepEqual(await run.done,[2,null],run.stderr);
+  assert.equal((await run.done).status,2,run.stderr);
   assert.match(run.stderr,/outside its source tree/);
   assert.ok(run.stdout.includes(`  NOT MEASURED  ${outside}: its ${CASE_KEY} case ended 125\n`),run.stdout);
   assert.match(run.stdout,/1 of 2 project\(s\) compared/);
@@ -134,7 +133,7 @@ test('two first case admissions drop a whole-job row once, under the history loc
   const row={basis:'job',observations:[{peak:8*2**30,width:1},{peak:13*2**30,width:1}]},kept={'perf-count':{basis:'job',observations:[{peak:MiB*300,width:1}]}};
   writeFileSync(file,JSON.stringify({version:5,cpu_measure:STEP_CPU_MEASURE,steps:{},jobs:{[CASE_KEY]:row,...kept}})+'\n');
   const runs=[1,2].map(()=>f.start([process.execPath,ADMIT,'--key',CASE_KEY,'--case',MEASURED,'--',process.execPath,'-e',HELD_UNTIL_SAMPLED]));
-  for(const run of runs){assert.deepEqual(await run.done,[0,null],run.stderr);assert.equal(run.stdout,'ran');}
+  for(const run of runs){assert.equal((await run.done).status,0,run.stderr);assert.equal(run.stdout,'ran');}
   const reports=runs.filter(run=>/hir-compare is sized per case \(cases-v2\/hir-compare\.json\); dropped its 2 job sample\(s\)/.test(run.stderr));
   assert.equal(reports.length,1,runs.map(run=>run.stderr).join('\n---\n'));
   const history=readCostHistory(file);

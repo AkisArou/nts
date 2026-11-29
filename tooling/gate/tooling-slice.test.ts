@@ -1,5 +1,5 @@
+import { startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -8,7 +8,7 @@ import {killedScopedToolingOwner} from './tooling-slice-fixture.ts';
 import {requireOwnUnit} from './scopes/bound-slice.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
-import {spawnTest,waitFor} from './test-wait.ts';
+import { waitFor } from './test-wait.ts';
 import {stopToolingSlice,toolingSliceArgs,unitComponent} from './tooling-slice.ts';
 
 const BOUND=new URL('./scopes/bound-slice.ts',import.meta.url),NAMING=new URL('./tooling-slice.ts',import.meta.url),ENTRY=new URL('../differential/command-entry/main.ts',import.meta.url),PUBLISH=new URL('./durable-record.ts',import.meta.url);
@@ -32,7 +32,8 @@ for(const ownerKind of ['service','scope'] as const)for(const end of ['return','
     const root=testScratch(t,'slice-owner'),helper=join(root,'owner.mjs'),created=join(root,'created.json'),ready=join(root,'ready'),closedMarker=join(root,'closed');
     const unit='nts-test-slice-owner-'+unitComponent('t')+'.'+ownerKind,env=fixtureEnvironment(t);
     writeFileSync(helper,generatedJavaScript(`import {existsSync,watch,writeFileSync} from 'node:fs';
-import {join} from 'node:path';import {spawnSync} from 'node:child_process';
+import {join} from 'node:path';
+import {spawnTestUnit} from ${JSON.stringify(new URL('./test-unit.ts',import.meta.url).href)};
 import {requireOwnUnit,startBoundSlice} from ${JSON.stringify(BOUND.href)};
 import {newToolingSlice,stopToolingSlice} from ${JSON.stringify(NAMING.href)};
 import {runAsCommand,registerCommandCloser} from ${JSON.stringify(ENTRY.href)};
@@ -44,40 +45,38 @@ runAsCommand(import.meta.url,async()=>{
  registerCommandCloser('owned probe slice',{close:()=>{stopToolingSlice(slice);writeFileSync(join(root,'closed'),'closed');}});
  durableRecord(join(root,'created.json'),{slice,nested,member,child,owner});await wait('attach');
  for(const [unit,parent]of [[member,slice],[child,nested]]){
-  const r=spawnSync('systemd-run',['--user','--collect','--quiet','--service-type=exec','--property=LimitCORE=0','--unit='+unit,'--slice='+parent,'/usr/bin/sleep','infinity'],{encoding:'utf8'});if(r.status!==0)throw Error(r.stderr||r.error?.message);
+  const r=spawnTestUnit(['--collect','--quiet','--service-type=exec','--property=LimitCORE=0','--unit='+unit,'--slice='+parent,'/usr/bin/sleep','infinity']);if(r.status!==0)throw Error(r.stderr||r.error?.message);
  }
  writeFileSync(join(root,'ready'),'ready');await wait('finish');
 });`));
-    let output='',ended=false,receipt:{slice:string;nested:string;member:string;child:string;owner:string}|undefined;
-    const args=['--user','--collect','--quiet','--unit='+unit,...toolingSliceArgs(env,"agent"),...(ownerKind==='scope'?['--scope']:['--wait','--pipe','--service-type=exec','--property=LimitCORE=0']),'--',process.execPath,helper];
-    const child=spawn('systemd-run',args,{env,stdio:['ignore','pipe','pipe']});
-    child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
-    const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{ended=true;resolve(code);});});
-    const show=(name:string)=>spawnTest('systemctl',['--user','show',name,'-p','ActiveState','-p','BindsTo','-p','After'],{encoding:'utf8'}).stdout;
+    let receipt:{slice:string;nested:string;member:string;child:string;owner:string}|undefined;
+    const args=['--collect','--quiet','--unit='+unit,...toolingSliceArgs(env,"agent"),...(ownerKind==='scope'?['--scope']:['--wait','--pipe','--service-type=exec','--property=LimitCORE=0']),'--',process.execPath,helper];
+    const {ended,stopped:ownerStopped}=startTestUnit(args,{env});
+    const show=(name:string)=>testUserManager('systemctl', ['show',name,'-p','ActiveState','-p','BindsTo','-p','After']).stdout;
     try{
-      await waitFor('the acquired empty owner slice',()=>existsSync(created),{stopped:()=>ended?output:undefined});
+      await waitFor('the acquired empty owner slice',()=>existsSync(created),{stopped:ownerStopped});
       receipt=JSON.parse(readFileSync(created,'utf8')) as NonNullable<typeof receipt>;
       assert.equal(receipt.owner,unit);
       assert.match(show(receipt.slice),/^ActiveState=active$/m,'an empty start must survive before the first member');
       assert.ok(show(receipt.slice).split('\n').some(line=>line.startsWith('BindsTo=')&&line.slice(8).split(' ').includes(unit)));
       writeFileSync(join(root,'attach'),'attach');
-      await waitFor('both real member units',()=>existsSync(ready),{stopped:()=>ended?output:undefined});
-      const stopped=spawnTest('systemctl',['--user','stop',receipt.member],{encoding:'utf8'});assert.equal(stopped.status,0,stopped.stderr);
+      await waitFor('both real member units',()=>existsSync(ready),{stopped:ownerStopped});
+      const stopped=testUserManager('systemctl', ['stop',receipt.member]);assert.equal(stopped.status,0,stopped.stderr);
       assert.match(show(receipt.slice),/^ActiveState=active$/m,'a nested member keeps its parent alive');
       assert.match(show(receipt.nested),/^ActiveState=active$/m);
       if(end==='return')writeFileSync(join(root,'finish'),'finish');
       else{
-        const killed=spawnTest('systemctl',['--user','kill','--kill-whom=all','--signal=SIGKILL',unit],{encoding:'utf8'});assert.equal(killed.status,0,killed.stderr);
+        const killed=testUserManager('systemctl', ['kill','--kill-whom=all','--signal=SIGKILL',unit]);assert.equal(killed.status,0,killed.stderr);
       }
-      const status=await closed;
+      const {status,stdout,stderr}=await ended,output=stdout+stderr;
       if(end==='return')assert.equal(status,0,output);else assert.notEqual(status,0,output);
       const owned=receipt;
       await waitFor('all owned slices and member units to stop',()=>[owned.slice,owned.nested,owned.child].every(name=>/^ActiveState=inactive$/m.test(show(name))));
       assert.equal(existsSync(closedMarker),end==='return','a killed owner never runs its closer');
     }finally{
-      spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});
+      testUserManager('systemctl', ['stop',unit]);
       if(receipt)stopToolingSlice(receipt.slice);
-      await closed;
+      await ended;
     }
   });
 }

@@ -2,6 +2,7 @@
 // These are live adapters with an explicit observation/environment interface.
 import type {HostReadKind} from './test-host-audit.ts';
 export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:readonly HostReadKind[];generatedKinds?:readonly HostReadKind[]}>> = {
+  'tooling/gate/user-manager.ts':{reason:'Owns systemd user-manager calls and classifies unanswered operations.',kinds:['user-manager']},
   'tooling/gate/host-observations.ts':{reason:'Complete resource capability; fixtures cannot fill a missing field from the host.',kinds:['disk','machine','kernel','clock']},
   'tooling/gate/cgroup-read-audit.ts':{reason:'Cgroup path-prefix matching in source data, with no native reads. The separate fs-read rule still checks this module.',kinds:['kernel']},
   'tooling/gate/check-stream.ts':{reason:'Unix socket binding through the runner-owned temporary directory descriptor at /proc/<self>/fd/<acquired-fd>; no process discovery, host sampling or admission facts.',kinds:['kernel']},
@@ -25,5 +26,5 @@ export const HOST_READ_OWNERS: Readonly<Record<string,{reason:string;kinds:reado
   'tooling/gate/cargo.ts':{reason:'Cargo configuration discovery and before/after refusal; the declared complete cache remains shared.',kinds:['environment']},
   'tooling/gate/test-wait.ts':{reason:'Readiness barrier hang guards report an unfinished measurement, never an assertion result.',kinds:['clock']},
   'tooling/gate/process-stat-audit.test.ts':{reason:'Process stat path strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['kernel']},
-  'tooling/gate/test-host-audit.test.ts':{reason:'Unsafe source strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['disk','machine','kernel','clock','environment']},
+  'tooling/gate/test-host-audit.test.ts':{reason:'Unsafe source strings are mutation inputs to the audit, never executed.',kinds:[],generatedKinds:['disk','machine','kernel','clock','environment','user-manager']},
 };

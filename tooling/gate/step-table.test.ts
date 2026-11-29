@@ -1,3 +1,4 @@
+import { spawnTestUnit } from "./test-unit.ts";
 // The step table's dependencies: every one names a step, and none waits for
 // itself, so the runner never waits for ever on a prerequisite.
 //
@@ -75,10 +76,10 @@ export const STEPS = rows.map(row => {
   // An ample memory reading and a ledger of its own, as every test that starts a real runner gives it.
   const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: { NTS_GATE_STEPS: "clippy tests", CARGO_TARGET_DIR: join(own, "target"), ...ownMemory(join(own, "memory")) } });
   const unit = `nts-test-step-table-${randomUUID()}`;
-  const refused = spawnTest("systemd-run", ["--user", ...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
+  const refused = spawnTestUnit([...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
     "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=60",
     `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
-    process.execPath, join(gate, "run.mjs")], {encoding:"utf8"});
+    process.execPath, join(gate, "run.mjs")]);
   assert.equal(refused.status, 2, refused.stdout + refused.stderr);
   assert.match(refused.stderr, /run\.mjs: steps wait for one another: (clippy -> tests -> clippy|tests -> clippy -> tests)/);
   assert.equal(existsSync(started), false, "no step started");
@@ -102,10 +103,10 @@ test("a failed build step does not cancel doctests: they run on their own prepar
   const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: { NTS_GATE_STEPS: "build doctests",
     CARGO_TARGET_DIR: target, NTS_DOCTEST_PREPARATION: receipt, ...gateFixtureMemory(join(own, "memory"), root) } });
   const unit = `nts-test-step-table-doctests-${randomUUID()}`;
-  const ran = spawnTest("systemd-run", ["--user", ...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
+  const ran = spawnTestUnit([...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
     "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=90",
     `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
-    process.execPath, join(gate, "run.mjs")], {encoding:"utf8"});
+    process.execPath, join(gate, "run.mjs")]);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; started_at: string; wall: number }[] };
   assert.deepEqual(summary.steps.map(row => row.name + " " + row.verdict).sort(), ["build FAIL", "doctests PASS"], ran.stdout + ran.stderr);
   assert.deepEqual(readFileSync(order, "utf8").trim().split("\n").sort(), ["build", "doctests"]);

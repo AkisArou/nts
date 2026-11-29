@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {startTestUnit} from '../test-unit.ts';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
@@ -47,15 +48,15 @@ test('the retained parent counts CPU burned in its sibling worker slice',async t
   t.after(async()=>{if(!drained)await scope.drain();scopes.close();});
   const burner=join(root,'burner.ts');
   writeFileSync(burner,`import{existsSync,writeFileSync}from'node:fs';const[ready,release]=process.argv.slice(2);writeFileSync(ready,'');while(!existsSync(release)){}\n`);
-  const worker=spawn('systemd-run',['--user','--scope','--collect','--quiet',`--unit=${scope.unit}`,`--slice=${scope.workerSlice}`,'--',
-    'taskset','-c',gateCpus(inheritedCpus()),process.execPath,burner,ready,release],{env:{...fixtureEnvironment(t),...memory},stdio:['ignore','pipe','pipe']});
-  const closed=once(worker,'close');let error='';worker.stderr!.on('data',chunk=>{error+=String(chunk);});
-  await waitFor('worker CPU child readiness',()=>existsSync(ready),{stopped:()=>worker.exitCode!==null||worker.signalCode!==null?error||'worker ended before readiness':undefined});
+  const {ended,stopped}=startTestUnit(['--scope','--collect','--quiet',`--unit=${scope.unit}`,`--slice=${scope.workerSlice}`,'--',
+    'taskset','-c',gateCpus(inheritedCpus()),process.execPath,burner,ready,release],{env:{...fixtureEnvironment(t),...memory}});
+  await waitFor('worker CPU child readiness',()=>existsSync(ready),{stopped});
   assert.ok(scope.workerGroup.startsWith(scope.group+'/'));assert.ok(scope.supervisorGroup.startsWith(scope.group+'/'));
   const baseline=scopes.host.cgroupCpu(scope.workerGroup).usageUsec;
-  await waitFor('half a CPU second in the worker slice',()=>scopes.host.cgroupCpu(scope.workerGroup).usageUsec>=baseline+500_000);
+  await waitFor('half a CPU second in the worker slice',()=>scopes.host.cgroupCpu(scope.workerGroup).usageUsec>=baseline+500_000,{stopped});
   const workerCpu=scopes.host.cgroupCpu(scope.workerGroup).usageUsec;
-  writeFileSync(release,'');assert.deepEqual(await closed,[0,null],error);
+  writeFileSync(release,'');
+  const result=await ended;assert.deepEqual([result.status,result.signal],[0,null],result.stderr);
   const proof=await scope.drain();drained=true;
   assert.equal(proof.group,scope.group);assert.ok(proof.cpu.usageUsec>=workerCpu,JSON.stringify({parent:proof.cpu.usageUsec,worker:workerCpu}));
 });

@@ -1,5 +1,5 @@
+import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -8,7 +8,7 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {spawnTest,waitFor} from '../gate/test-wait.ts';
+import { waitFor } from '../gate/test-wait.ts';
 import {nodeInstallation} from '../gate/toolchain-fixture.ts';
 import {stopToolingSlice} from '../gate/tooling-slice.ts';
 import {fixtureToolingSlice} from '../gate/tooling-slice-fixture.ts';
@@ -57,32 +57,31 @@ runAsCommand(import.meta.url,async()=>{
   durableRecord(${JSON.stringify(outcome)},result);
   await waitForControllerCycle(60_000);
 });`));
-  const unit='nts-test-controller-active-'+randomUUID();let output='',ended=false;
-  const child=spawn('systemd-run',['--user','--wait','--pipe','--collect','--unit='+unit,
+  const unit='nts-test-controller-active-'+randomUUID();let output='';
+  const {child,ended,stopped:unitStopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,
     '-p','KillMode=control-group','-p','TimeoutStopSec=120s','-p','RuntimeMaxSec=180s',
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20',
-    '--','taskset','-c','0-3,6-31',process.execPath,file],{env:repo.env,stdio:['ignore','pipe','pipe']});
+    '--','taskset','-c','0-3,6-31',process.execPath,file],{env:repo.env});
   child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);
-  const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{ended=true;resolve(code);});});
   let slice:string|undefined;
   try{
     await waitFor('the actual pinned measurement to enter its body',()=>existsSync(ready),{
-      stopped:()=>existsSync(outcome)?readFileSync(outcome,'utf8')+output:ended?output:undefined,
+      stopped:()=>{const ended=unitStopped();return existsSync(outcome)?readFileSync(outcome,'utf8')+output:ended;},
     });
     slice=(JSON.parse(readFileSync(ready,'utf8')) as {slice:string}).slice;
-    const active=spawnTest('systemctl',['--user','show',slice,'-p','ActiveState'],{encoding:'utf8'});
+    const active=testUserManager('systemctl', ['show',slice,'-p','ActiveState']);
     assert.equal(active.status,0,active.stderr);
     assert.match(active.stdout,/^ActiveState=active$/m,'the measurement owns a live slice');
-    const stopped=spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});assert.equal(stopped.status,0,stopped.stderr);
-    assert.equal(await closed,143,output);
+    const stopped=testUserManager('systemctl', ['stop',unit]);assert.equal(stopped.status,0,stopped.stderr);
+    assert.equal((await ended).status,143,output);
     assert.equal(readFileSync(ready+'.closed','utf8'),'closed','the measured child drains on the unit stop');
     assert.equal((JSON.parse(readFileSync(outcome,'utf8')) as {verdict:string}).verdict,'held','interruption never becomes a product verdict');
-    const state=spawnTest('systemctl',['--user','show',slice,'-p','ActiveState'],{encoding:'utf8'});
+    const state=testUserManager('systemctl', ['show',slice,'-p','ActiveState']);
     assert.match(state.stdout,/^ActiveState=inactive$/m,'the owned measurement slice stops with its controller');
     console.log('active measurement stop drained '+unit+'; controller exit143; interrupted verdict held; slice inactive');
     const lock=GateResource.tryAcquire(paths.tree+'.lock');assert.ok(lock,'synchronous launch releases its tree lock');lock.close();
     assert.doesNotMatch(output,/wedged drain|timed out|Killing/);
   }finally{
-    spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});if(slice)stopToolingSlice(slice);await closed;
+    testUserManager('systemctl', ['stop',unit]);if(slice)stopToolingSlice(slice);await ended;
   }
 });

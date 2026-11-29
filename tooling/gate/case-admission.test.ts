@@ -1,8 +1,8 @@
+import { spawnTestUnit, testUserManager } from "./test-unit.ts";
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {fixture} from '../landing/run-fixture.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
@@ -58,10 +58,10 @@ ${payload}
   const launcher=f.options(['integrity']).env;assert.ok(launcher);
   const env=gateEnvironment(launcher,{run:f.run,owned:{...memory,...f.cache.owned,
     NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'integrity',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice,NTS_CENSUS_MEMORY_CAP_KB:String(2*GiB/1024)},oracleRoot:f.tree}).env;
-  const result=spawnSync('systemd-run',['--user','--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
+  const result=spawnTestUnit(['--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
     '--working-directory='+f.tree,'-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
-    ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])],{encoding:'utf8',maxBuffer:16*MiB});
-  spawnSync('systemctl',['--user','stop',unit],{stdio:'ignore'});
+    ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])], { maxBuffer:16*MiB });
+  testUserManager('systemctl', ['stop',unit]);
   const output=result.stdout+result.stderr;
   assert.ok(result.status!==null,output);
   const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8')) as Summary;
@@ -112,7 +112,8 @@ try{
   const memory=memoryRun(),worker=memory.worker('old',2*2**30);
   // Restore the pre-fix setup only in this control: the requested worker
   // budget was left above its enclosing forecast-derived slice budget.
-  assert.equal(spawnSync('systemctl',['--user','set-property','--runtime',worker.slice,'MemoryMax='+2*2**30]).status,0);
+  const {testUserManager}=await import(${JSON.stringify(new URL('./test-unit.ts',import.meta.url).href)});
+  assert.equal(testUserManager('systemctl',['set-property','--runtime',worker.slice,'MemoryMax='+2*2**30]).status,0);
   const scope=worker.scope(process.execPath,['-e','const bytes=Buffer.alloc(1.3*2**30|0,1);process.stdout.write(String(bytes.at(-1)))']);
   scope.argv=scope.argv.map(arg=>arg.startsWith('MemoryMax=')?'MemoryMax='+2*2**30:arg);
   const before=worker.counters(),aggregate=memory.aggregateOoms();

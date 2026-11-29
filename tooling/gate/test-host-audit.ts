@@ -22,9 +22,11 @@ import {inspectProcessStatPaths,processStatPathProblems,type ProcessStatPath} fr
 import {acceptedRevision,acceptedRevisionData} from './accepted-revision-data.ts';
 const CGROUP_ALLOWANCES=new URL('./cgroup-read-allowlist.json',import.meta.url);
 const ACCEPTED_CGROUP_ALLOWANCES=acceptedRevisionData(new URL('./cgroup-read-allowlist.json',import.meta.url));
+const MANAGER_DEBT=new URL('./user-manager-spawn-debt.json',import.meta.url);
+const ACCEPTED_MANAGER_DEBT=acceptedRevisionData(new URL('./user-manager-spawn-debt.json',import.meta.url));
 import {inspectCommandForwarders,inspectGitInvocations,inspectShellGit,inspectGeneratedGitShells,inspectPythonGit,gitInvocationProblems,parseGitDebt,GIT_DEBT_FILE,EMPTY_GIT_DEBT,type GitInvocation,type GitDebt} from './git-observations.ts';
 
-export type HostReadKind='disk'|'machine'|'kernel'|'clock'|'environment'|'fixture-constructor';
+export type HostReadKind='disk'|'machine'|'kernel'|'clock'|'environment'|'fixture-constructor'|'user-manager';
 export type HostRead={file:string;line:number;kind:HostReadKind;source:string;generated:boolean};
 export type HostDebt=Record<string,Partial<Record<HostReadKind,number>>>;
 export const HOST_DEBT=relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(new URL('./test-host-debt.json',import.meta.url))).split(sep).join('/');
@@ -37,6 +39,32 @@ export const HOST_AUDIT_EXCLUDED_ROOTS={
 const excluded=(file:string)=>Object.keys(HOST_AUDIT_EXCLUDED_ROOTS).some(root=>file.startsWith(root));
 const fixture=(file:string)=>/\.test\.[cm]?[jt]s$|-fixture\.[cm]?[jt]s$/.test(file);
 const inside=(root:string,path:string)=>{const part=relative(root,path);return !isAbsolute(part)&&part!=='..'&&!part.startsWith('..'+sep);};
+const managerCommand=/(?:^|\/)(?:systemd-run|systemctl|busctl)$/;
+
+function managerShellReads(file:string,source:string,shell:ReturnType<typeof shellCommands>,offset=0,generated=false):HostRead[]{
+  return shell.commands.filter(command=>managerCommand.test(command.name)).map(command=>({
+    file,line:offset+source.slice(0,command.start).split('\n').length,kind:'user-manager',
+    source:source.slice(command.start,command.args.at(-1)?.end??command.end).replace(/\s+/g,' ').slice(0,240),generated,
+  }));
+}
+
+export function inspectUserManagerCalls(facts:SourceFacts,offset=0,generated=false):HostRead[]{
+  const {ast,file}=facts,reads:HostRead[]=[];
+  const literal=(node:Node|undefined)=>{
+    const value=node&&facts.resolve(node);
+    return value&&ast.isStringLiteralLikeNode(value)?value.text:undefined;
+  };
+  for(const call of facts.calls){
+    const called=facts.name(call.expression),value=literal(call.arguments[0]);
+    if(value===undefined)continue;
+    const line=offset+facts.line(call.pos);
+    if(/^(?:child_process\.)?(?:spawn|spawnSync|execFile|execFileSync)$|^process\.execve$|(?:^|\.)(?:spawnTest|activeCommand|compileActive)$/.test(called)
+      &&managerCommand.test(value))reads.push({file,line,kind:'user-manager',source:facts.code(call).replace(/\s+/g,' ').slice(0,240),generated});
+    if(/^(?:child_process\.)?exec(?:Sync)?$/.test(called))
+      reads.push(...managerShellReads(file,value,shellCommands(value),line-1,generated));
+  }
+  return reads;
+}
 
 /** Production reclamation must inspect the full unit population. */
 export function unitOwnershipScopeProblems(facts:SourceFacts):string[]{
@@ -200,11 +228,19 @@ export function recordHostDebt(path:string,reads:readonly HostRead[],debt:HostDe
   writeFileSync(pending,JSON.stringify(Object.fromEntries(Object.entries(next).sort()),null,2)+'\n');renameSync(pending,path);
 }
 
+export function userManagerDebtProblems(current:HostDebt,accepted:HostDebt):string[]{
+  return Object.entries(current).flatMap(([file,row])=>{
+    const count=row['user-manager'];
+    if(!Number.isSafeInteger(count)||count!<1||Object.keys(row).length!==1)return [`${file}: invalid user-manager spawn debt`];
+    return count!>(accepted[file]?.['user-manager']??0)?[`${file}: user-manager spawn debt may only shrink`]:[];
+  });
+}
+
 export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   const {API}=createRequire(import.meta.url)('typescript/sync') as typeof import('typescript/sync');
   const declarations=new Map<string,ModuleDeclarations>();
   const api=new API(),sources=new Map<string,ReturnType<typeof inspectHostSource>>(),moduleFacts=new Map<string,ModuleAsyncFacts>(),publications:RecordPublication[]=[],copies:FixtureCopy[]=[],testProfiles:string[]=[];
-  const gitInvocations:GitInvocation[]=[],python:{file:string;source:string}[]=[],signals:string[]=[];
+  const gitInvocations:GitInvocation[]=[],python:{file:string;source:string}[]=[],signals:string[]=[],managerReads:HostRead[]=[];
   const oracleEntries=new Map<string,OracleEntryFacts>(),oracleShells:{file:string;source:string;shell:ReturnType<typeof shellCommands>}[]=[];
   const inspect=(file:string,source:string,node:SourceFacts,generated:GeneratedSourceFacts)=>{if(file.startsWith('tooling/')&&/\.[cm]?[jt]s$/.test(file)){
     oracleEntries.set(file,oracleEntryFacts(node));
@@ -216,13 +252,15 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     signals.push(...acceptedRevisionDataProblems(node));
     signals.push(...movedEnvironmentImportProblems(node));
     gitInvocations.push(...inspectGitInvocations(node));
+    managerReads.push(...inspectUserManagerCalls(node));
     testProfiles.push(...inspectCargoTestCalls(file,source,node));
     testProfiles.push(...inspectCargoCalls(file,source,node));
     moduleFacts.set(file,inspectModuleAsync(root,file,source,node));
     copies.push(...inspectFixtureCopies(root,file,source,node));
     publications.push(...inspectRecordPublications(file,source,api,node,
-      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset));},generated));
+      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset));managerReads.push(...inspectUserManagerCalls(tree,offset,true));},generated));
     gitInvocations.push(...inspectGeneratedGitShells(generated.shells));
+    for(const row of generated.shells)managerReads.push(...managerShellReads(row.file,row.source,row.shell,row.offset,true));
   }};
   try {
   const inputs:string[]=[];
@@ -241,6 +279,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
   inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
+    managerReads.push(...inspectUserManagerCalls(generated,offset,true));
     const file=facts.file+'#node-'+offset,row=oracleEntryFacts(generated);oracleEntries.set(file,{...row,file,entry:true});
   }));});
   signals.push(...auditOracleEntries(oracleEntries,oracleShells).problems);
@@ -261,8 +300,10 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     const members=new Set<string>();reach(entry,members);return {entry,modules:[...members].sort()};
   });
   const reached=new Set(closures.flatMap(row=>row.modules));
+  for(const {file,source,shell} of oracleShells)managerReads.push(...managerShellReads(file,source,shell));
   const cgroupReads=[...sources.values()].flatMap(row=>row.cgroupReads);
   const allowances=JSON.parse(readFileSync(CGROUP_ALLOWANCES,'utf8')) as CgroupReadAllowance[];
+  const managerDebt=debt??JSON.parse(readFileSync(MANAGER_DEBT,'utf8')) as HostDebt;
   let accepted:CgroupReadAllowance[]|undefined;
   if(!debt){
     const revision=acceptedRevision(root);
@@ -271,18 +312,28 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
       const content=revision.show(ACCEPTED_CGROUP_ALLOWANCES);
       if(typeof content==='string')accepted=JSON.parse(content) as CgroupReadAllowance[];
       else if(!content.error.includes('does not exist in')&&!content.error.includes('exists on disk, but not in'))signals.push('cgroup read ratchet: '+content.error);
+      const previous=revision.show(ACCEPTED_MANAGER_DEBT);
+      if(typeof previous==='string')signals.push(...userManagerDebtProblems(managerDebt,JSON.parse(previous) as HostDebt));
+      else if(!previous.error.includes('does not exist in')&&!previous.error.includes('exists on disk, but not in'))signals.push('user-manager spawn ratchet: '+previous.error);
     }
   }
   signals.push(...cgroupReadProblems(cgroupReads,allowances,accepted));
   signals.push(...processStatPathProblems([...sources.values()].flatMap(row=>row.processStatPaths)));
   const reads=[...sources.entries()].flatMap(([file,row])=>file.startsWith('tooling/')&&(reached.has(file)||fixture(file))||file.endsWith('.rs')?row.reads:[]);
+  reads.push(...managerReads.filter(row=>reached.has(row.file)||fixture(row.file)));
   const gitCeiling=gitDebt??(debt?EMPTY_GIT_DEBT:parseGitDebt(JSON.parse(readFileSync(join(root,GIT_DEBT_FILE),'utf8'))));
-  return {files:sources.size,closures,reads,publications,gitInvocations,problems:[...signals,...testProfiles,...publications.map(row=>`${row.file}:${row.line}: generated JSON publisher must use durableRecord: ${row.source}`),...hostReadProblems(reads,debt??JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt),...auditModuleAsync(root,moduleFacts,declarations).problems,...fixtureCopyProblems(root,copies),...gitInvocationProblems(gitInvocations,gitCeiling)]};
+  return {files:sources.size,closures,reads,publications,gitInvocations,problems:[...signals,...testProfiles,...publications.map(row=>`${row.file}:${row.line}: generated JSON publisher must use durableRecord: ${row.source}`),
+    ...hostReadProblems(reads.filter(row=>row.kind!=='user-manager'),debt??JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt),
+    ...hostReadProblems(reads.filter(row=>row.kind==='user-manager'),managerDebt),
+    ...auditModuleAsync(root,moduleFacts,declarations).problems,...fixtureCopyProblems(root,copies),...gitInvocationProblems(gitInvocations,gitCeiling)]};
   } finally {api.close();}
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const root=fileURLToPath(new URL('../..',import.meta.url)),result=auditTestHost(root);
-  if(process.argv.includes('--record')&&!result.problems.length)recordHostDebt(join(root,HOST_DEBT),result.reads,JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt);
+  if(process.argv.includes('--record')&&!result.problems.length){
+    recordHostDebt(join(root,HOST_DEBT),result.reads.filter(row=>row.kind!=='user-manager'),JSON.parse(readFileSync(join(root,HOST_DEBT),'utf8')) as HostDebt);
+    recordHostDebt(fileURLToPath(MANAGER_DEBT),result.reads.filter(row=>row.kind==='user-manager'),JSON.parse(readFileSync(MANAGER_DEBT,'utf8')) as HostDebt);
+  }
   if(process.argv.includes('--json'))console.log(JSON.stringify(result,null,2));
   else if(result.problems.length)console.error(result.problems.join('\n'));
   else console.log(`test host ownership: ${result.files} sources, ${result.closures.length} entry closures, ${result.reads.length} reads checked`);

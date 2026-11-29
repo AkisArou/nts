@@ -1,3 +1,4 @@
+import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {randomUUID} from 'node:crypto';
@@ -25,7 +26,7 @@ const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
 
 function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:{build?:string[]}={},prelude=''):Ran{
   const unit='nts-test-disk-run-'+randomUUID(),output=join(f.own,'drained.json');
-  t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{env:fixtureEnvironment(t),stdio:'ignore',encoding:'utf8'});});
+  t.after(()=>{testUserManager('systemctl', ['stop',unit], { env:fixtureEnvironment(t) });});
   const code=generatedJavaScript(`
     import {runLanding} from ${JSON.stringify(new URL('./run.ts',import.meta.url).href)};
     import {registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
@@ -40,7 +41,7 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
     ${prelude?'ended=true;await readmitted;':''}
   `);
   const env=fixtureEnvironment(t),setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
-  const ran=spawnTest('systemd-run',['--user','--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code],{env,encoding:'utf8'});
+  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code], { env });
   assert.equal(ran.status,0,ran.stdout+ran.stderr);
   const terminal=JSON.parse(readFileSync(output,'utf8'));assert.deepEqual(terminal.ledger,{waiting:[],admitted:[]});assert.deepEqual(terminal.context.failures,[]);
   return terminal.result;
