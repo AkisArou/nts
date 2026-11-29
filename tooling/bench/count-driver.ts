@@ -21,6 +21,9 @@ const PROBE_GROWTH=16;
 type Value={checksum:string;n:number;warmup:number;nsPerOp:number;[key:string]:unknown};
 type Bracket={instructions:number;value:Value;receipt?:unknown};
 type Sample=(n:number,warmup:number,arm:string)=>Promise<Bracket>;
+/** The counter itself could not measure this column: an instrument failure,
+ * not an outcome of the counted program. */
+export class CountFailure extends Error{}
 function positive(value:number,what:string):number{
   assert.ok(Number.isSafeInteger(value)&&value>0,'count driver: invalid '+what);return value;
 }
@@ -51,7 +54,7 @@ export async function netCount(sample:Sample){
     const probe=await take(probeOperations,0,'probe-'+probeOperations);
     probeNet=probe.instructions-floor;
     if(probeNet>0&&probeNet>=PROBE_RESOLUTION*floor)break;
-    if(probeOperations>=MAX_REPETITIONS)throw new Error(`count driver: a probe of ${probeOperations} operations netted ${probeNet} instructions, `+
+    if(probeOperations>=MAX_REPETITIONS)throw new CountFailure(`count driver: a probe of ${probeOperations} operations netted ${probeNet} instructions, `+
       `under ${PROBE_RESOLUTION} times its empty bracket's ${floor}`);
     probeOperations=Math.min(MAX_REPETITIONS,probeOperations*PROBE_GROWTH);
   }

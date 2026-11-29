@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_INSTRUMENT,COUNT_TARGET_INSTRUCTIONS,instructionCount,netCount} from './count-driver.ts';
+import {COUNT_INSTRUMENT,COUNT_TARGET_INSTRUCTIONS,CountFailure,instructionCount,netCount} from './count-driver.ts';
 
 test('the active pinned PMU must measure the whole instruction bracket',()=>{
   assert.equal(instructionCount('<not counted>,,cpu_atom/instructions/u,0,0.00,,\n319719383,,cpu_core/instructions/u,20645101,100.00,,\n'),319719383);
@@ -41,9 +41,14 @@ test('a probe whose one operation is under its empty bracket grows until it reso
   assert.ok(result.instructions>0);
 });
 
-test('a probe that never clears its empty bracket names its numbers',async()=>{
+test('a probe that never clears its empty bracket is an instrument failure that names its numbers',async()=>{
   await assert.rejects(netCount(async(n,warmup)=>({instructions:100_000+(n%2)*50,value:{n,warmup,checksum:'same',nsPerOp:1}})),
-    /count driver: a probe of 50000000 operations netted 0 instructions, under 10 times its empty bracket's 100000/);
+    (error:unknown)=>error instanceof CountFailure&&
+      /count driver: a probe of 50000000 operations netted 0 instructions, under 10 times its empty bracket's 100000/.test(error.message));
+  // Control: a program whose answer changes between brackets is the program's failure, not the counter's.
+  await assert.rejects(netCount(async(n,warmup,arm)=>({instructions:2000+n*6_000_000,
+    value:{n,warmup,checksum:arm==='work'?'changed':'same',nsPerOp:1}})),
+    (error:unknown)=>!(error instanceof CountFailure)&&/count driver: checksums disagree/.test(String(error)));
 });
 
 test('a changed checksum or work request and nonpositive net counts refuse',async()=>{
