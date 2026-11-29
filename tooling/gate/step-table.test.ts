@@ -94,7 +94,7 @@ test("a failed build step does not cancel doctests: they run on their own prepar
   const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
   // Each step appends its name; the build fails, as a compile error in the compiler would.
-  writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\n  echo "$NTS_GATE_STEP start $(date +%s%N)" >> ${JSON.stringify(order)}\n  sleep 0.5\n  echo "$NTS_GATE_STEP end $(date +%s%N)" >> ${JSON.stringify(order)}\n  [ "$NTS_GATE_STEP" = build ] && exit 1\n  exit 0\nfi\n`);
+  writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\n  echo "$NTS_GATE_STEP" >> ${JSON.stringify(order)}\n  [ "$NTS_GATE_STEP" = build ] && exit 1\n  exit 0\nfi\n`);
   // The admitted preparation already succeeded: its receipt, as build.ts publishes it.
   const receipt = join(own, "doctest-build.json"), expected = testInvocation("doctests-build", [], { CARGO_TARGET_DIR: target }, root);
   writeFileSync(receipt, JSON.stringify({ version: 2, status: 0, buildFinished: true, artifacts: [join(target, "nts-dev/deps/libfixture.rlib")],
@@ -106,11 +106,12 @@ test("a failed build step does not cancel doctests: they run on their own prepar
     "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=90",
     `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")], {encoding:"utf8"});
-  const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string }[] };
+  const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; started_at: string; wall: number }[] };
   assert.deepEqual(summary.steps.map(row => row.name + " " + row.verdict).sort(), ["build FAIL", "doctests PASS"], ran.stdout + ran.stderr);
-  // Both hold the cargo lock, so one ran after the other, never beside it.
-  const events = readFileSync(order, "utf8").trim().split("\n").map(line => line.split(" ")).sort((a, b) => Number(BigInt(a[2]!) - BigInt(b[2]!)));
-  assert.equal(events.length, 4, events.join("; "));
-  assert.equal(events[0]![1], "start");assert.equal(events[1]![1], "end");assert.equal(events[0]![0], events[1]![0], events.join("; "));
-  assert.deepEqual(new Set(events.map(event => event[0])), new Set(["build", "doctests"]));
+  assert.deepEqual(readFileSync(order, "utf8").trim().split("\n").sort(), ["build", "doctests"]);
+  // Both hold the cargo lock, so the later one started only after the earlier
+  // one's exit: the runner's own start instants and walls, on one clock.
+  const [first, second] = [...summary.steps].sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
+  assert.ok(Date.parse(second!.started_at) >= Date.parse(first!.started_at) + Math.round(first!.wall * 1000),
+    `${second!.name} started at ${second!.started_at}, while ${first!.name} (started ${first!.started_at}, ${first!.wall} s) still ran`);
 });
