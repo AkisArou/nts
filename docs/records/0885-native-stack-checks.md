@@ -50,12 +50,16 @@ Both are release builds. The base build comes from an archive of
 | test262 `annexB` | 9/12 pass, reconciled | `slice2/t262/annexb.out` (`fd7fe0c7d73b45db4b8aae4a7d0a23a83b34accb5d2ea8006b01ad93519e110d`) |
 | test262 `staging` | 55/60 pass, reconciled | `slice2/t262/staging.out` (`ad7a1335131dca3739ec316f85ac4401127024b49711be17c8db7268c6468ed9`) |
 | test262 `harness` | 17/17 pass, reconciled | `slice2/t262/harness.out` (`89a8d4c2983b835920e19e51b490cac83077a2569c303e7171ba01f4bdfa90f7`) |
-| `tests/programs/a-stack-overflow-is-a-catchable-range-error`, candidate | C and LLVM stdout equal to node's, exit 0 | `slice2/fixture/cand-proj/.probe/{node,c,llvm}.out` (all `0b942e30787e409242ffb0fadfdf19ccda6880031ec101b06318578457e74096`) |
-| The same fixture on main | C and LLVM abort with status 134, `nts: refused: the call stack is exhausted` | `slice2/fixture/base-proj/.probe/c.err` (`ae8d5455487550537db679fe5d1616475e660c00bdf2a93e6321f95bc9851ce9`) |
+| A probe of `tests/programs/a-stack-overflow-is-a-catchable-range-error`: its `cases.ts` with `bounded()`, `overflows()`, `overflowsInHandlers()` and `asynchronous(8)`/`(NaN)` printed, candidate | C and LLVM stdout equal to node's, exit 0 | `slice2/fixture/cand-proj/.probe/{node,c,llvm}.out` (all `0b942e30787e409242ffb0fadfdf19ccda6880031ec101b06318578457e74096`) |
+| The same probe on main | C and LLVM abort with status 134, `nts: refused: the call stack is exhausted` | `slice2/fixture/base-proj/.probe/c.err` (`ae8d5455487550537db679fe5d1616475e660c00bdf2a93e6321f95bc9851ce9`) |
+
+The committed programs fixture exports only `bounded()`, which passes on main
+too: it is the control. The overflowing calls are guarded by the outcome
+fixtures of the review, below.
 
 Scratch paths are under `~/.cache/nts-scratch/885/`.
 
-The fixture's cases include a recursion through an implicit `toString`, a
+The probe's cases include a recursion through an implicit `toString`, a
 getter, a `sort` callback, handlers and async bodies. The addon test
 (`build::an_addon_overflowing_the_stack_throws_a_range_error_on_every_thread`)
 loads one addon on node's main thread and in a worker, and both raise
@@ -206,6 +210,96 @@ entry would cover both. It would run once at every node, leaves included,
 where today an inner node with two children runs two checks. Which costs less
 is for the elision task to count.
 
+## Review fixes
+
+The review of `56b01b855a` asked for six changes. They are in `8b60e4fa06`.
+
+| Finding | What changed |
+| --- | --- |
+| A test of a caught value folded to `false` | Class tests are pruned after the stack checks, in preparation, not at the end of lowering |
+| The fixture cited as matching node was a probe | Two outcome guards on C and LLVM, and the probe relabelled (above) |
+| The addon's thread-local model was not stated | The default model kept, stated in `errors.md` with its counts, and #1174 filed |
+| The memory test was weakened | The carried case's exact assertion restored; the gap it met filed as #1173 and pinned by a test of its own |
+| A stale `outcome.json` | Deleted |
+| Tail calls that loop forever | Left to the coordinator: `errors.md` keeps a tail call a loop |
+
+**Why preparation, not lowering.** Lowering pruned a class test to the
+classes the program lays out. A program that never names `RangeError` had no
+such class, so `e instanceof RangeError` on a caught overflow folded to
+`false`, and `(e as Error)` failed its cast. The stack checks lay `RangeError`
+out, and they run in preparation. Lowering cannot know beforehand whether
+they will: a recursion through a `sort` callback has no named cycle in its
+graph. So the prune runs right after the stack checks.
+
+### The new guards, against main
+
+Each guard runs through `probe.sh`: the emitted program, built with clang
+`-O2` and LTO, run beside node. The `-llvm` twin of each guard ran in the
+same probe.
+
+| Fixture | Candidate `8b60e4fa06` | Main's pin `927c10eec4d8` | Evidence (`review/fixtures/`) |
+| --- | --- | --- | --- |
+| `a-caught-stack-overflow-is-a-range-error-no-source-made` | C and LLVM equal to node | Status 124 at its time bound | cand `2875245609055b01503465868c3eaa51003e3a21a7d9dfc06122bd2a04750663`, main `fbf6e1a2e43ffb5e654b3816a3ef311c19f10e6ae0a644613240491ddad7a4c4` |
+| Its control (a source-made `RangeError`) | Equal to node | Status 124 | cand `28a812b213245c5a007780e6cc5a085730a81fd845d04f64297626d15e9a03dc`, main `a2f2dcfd523036c27514216f2652397498c3079b3968fee17820f6fdf418f3f9` |
+| `every-stack-overflow-route-is-caught-as-node-catches-it` | C and LLVM stdout equal to node's | Status 134 at the first overflow | cand `ff47cad27ec45c0e800a1cf97df58ea1e07158bd0977f6caa24c47506e285c70`, main `ad1e65bb7331515906b0cdad5e392472a555a9cb9951a123f06755af0285b232` |
+| `unbounded-recursion-in-a-whole-program-is-killed-by-a-signal` | Status 1, as node | Status 134 | cand `a087a90ee6adf8481d11c660d32d3da781a97232fb03ab741f7158c0e4ce0d91`, main `b1ffa552128f78705edf302fb0176875aaa3580d2216eebf412f2d19cbc654bd` |
+
+On `6344ffb87a` the first fixture printed 2, the cast's assertion text, 2 and
+`false false`, while its control agreed with node. That is the defect, with
+one difference between the two programs.
+
+### The addon's thread-local limit
+
+`fib(27)`, per call, in `instructions:u` on CPU 4 under `with-lock.sh --key
+perf-count`. Main's build calls `fib` once, because LTO hoists the pure
+call; the candidate's check keeps each of its ten calls.
+
+| Build | Base `b7be170d69` | Candidate | Ratio |
+| --- | --- | --- | --- |
+| Executable | 6.53 M | 6.70 M | 1.03× |
+| Addon, default TLS model (shipped) | 6.54 M | 13.38 M | 2.05× |
+| Addon, TLS descriptors (`-mtls-dialect=gnu2`) | 6.54 M | 8.61 M | 1.32× |
+
+Evidence: `review/tls/counts.csv` (`22570fbb9b511cc3825943b196bd7bbd0603c088df59c57cbde286c1cf23c413`) and `review/tls/counts2.csv` (`dd7886aaa7f1f0b865e4a9976ba6f6365d3821fb308ba113f5513031c3e63164`).
+
+`initial-exec` would make the addon's read as cheap as the executable's.
+But a library that node `dlopen`s takes it from glibc's static TLS surplus,
+and the load fails once that is spent. The addon therefore keeps the default
+model and pays a `__tls_get_addr` call per check. #1174 reads the limit
+without that call.
+
+### Proof at `8b60e4fa06`
+
+| Check | Result | Evidence (`review/`) |
+| --- | --- | --- |
+| `inner.ts --no-agree` | fmt, clang-format, clippy, build, tests (655 s) all PASS | `inner/inner.log` (`593c65df7ef742380acec0a44d2f921e7903fd72e766cb45bf9cbb25811d910b`) |
+| test262 `language` | 7017 pass, 0 regressed/changed/missing, reconciled | `t262/language.out` (`87ac54d9b67a5840e91a166fd14aa85572fe0ede5139ca903315e4e4d5af7959`) |
+| test262 `built-ins` | 895, reconciled | `t262/builtins.out` (`a04978af77a5b542603542fc5255257670a1a87c0a841e481e64663740fa5731`) |
+| test262 `annexB` | 9, reconciled | `t262/annexb.out` (`610aefa224f57d247746a912fe0d20c5ab345a6537934c2528e23be25589df89`) |
+| test262 `staging` | 55, reconciled | `t262/staging.out` (`93ded926af79d1c0ecd85bbb0014b8f49fc529db377462b9659a54b62c21da88`) |
+| test262 `harness` | 17, reconciled | `t262/harness.out` (`762254fbe42ab909109fd89d6852d9b8ef4b5575e7ee6cadfe4eb3368f0d9cd8`) |
+
+The compiler measured is `nts` SHA-256
+`0147afc949f91e45c65a1a32f9dcf3abb814528bb2ae5fcf28307d16729dcd1e`.
+
+**The benchmark counts above still hold.** Every row's `emit-c --rc` C and
+`emit-llvm --rc` IR from `e49529c221`, the candidate the counts measured,
+was compared byte for byte with `8b60e4fa06`'s:
+
+- 185 rows are identical on both backends, so their counts cannot change.
+- jetstream-offline-assembler is refused by both compilers alike, with
+  invalid HIR (`BrokenBase`).
+- jetstream-lebab-wtb was skipped: it is the compile known to take more than
+  40 CPU-minutes per backend (#1163).
+
+No row differs, so no row was counted again. Evidence:
+`review/emit/summary.tsv` (`717a893442974f81f8583c6f8f154ba670330d8b90adc1c709d148fb3fef8009`)
+holds the first pass. `summary2.tsv`
+(`65c8bbc32f6e06e5f407ba4646ddb23d0b892303cb064671db956c49603085e9`) and
+`summary3.tsv` (`34ede7ab47a448f0fa042db8a4d7a597a5cddd477e3ca03dd2c1d755dec76302`)
+rerun the rows whose first pass lost their repo-relative imports or
+tsconfig in the copy.
+
 ## Decisions
 
 | Decision | Chosen | Instead of | Why |
@@ -216,4 +310,6 @@ is for the elision task to count.
 | The check and ownership | `READS_THE_STACK` stores nothing | A call that may store | A borrow such as `tree.left` survives the check (tree-teardown +27%). |
 | A check inside a call region | Only the stack-overflow error is detached from the region (`nts_region_detach`, emitted by stack checks alone) | Treating the raise as an escape that gives up the region | clbg-binary-trees keeps its tree in one region; the test `regions::only_the_stack_overflow_error_is_detached_past_a_region` holds the rule. |
 | The limit | The stack's end plus 256 KiB of headroom, per thread | A guard page and a fault handler | A fault handler cannot start a catchable raise. |
+| When class tests are pruned | In preparation, after the stack checks | At the end of lowering | The checks lay out `RangeError`; a test decided earlier answered `false` for the error they throw. |
+| An addon's thread-local model | The default (`__tls_get_addr`) | `initial-exec` | `initial-exec` in a `dlopen`ed library spends glibc's static TLS surplus and fails the load; #1174 removes the call. |
 | Which bodies wait | 2a/2c elision as a held task; C runtime helpers that recurse (2d) as its own task | Both in this change | Each needs its own proofs and wrong-accept fixtures. |
