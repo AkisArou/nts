@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {KNOWN_WRITERS,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing} from './tree-writes.ts';
 import {verdictOf} from '../full-check/measure.ts';
 import {gateInterruption} from '../landing/run.ts';
+import {instrumentPolicy} from './step-result.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
@@ -394,6 +395,8 @@ test('an entry unreadable before the first step holds the passing step, by name'
   assert.equal(status,1,output);
   assert.equal(step.verdict,'INSTRUMENT',output);
   assert.equal(step.instrument?.kind,'tree-audit');
+  // The runner's own kind: no policy retries it, so a landing holds it.
+  assert.equal(instrumentPolicy(step.instrument.kind),undefined);
   assert.match(step.reason,/^tree audit: the tree audit cannot read locked \(EACCES.*\) before the first step$/);
   assert.match(summary.tree_writes.failure,/cannot read locked/);
   assert.deepEqual(consumers(summary),{full:'held',landing:'none',failed:[]});

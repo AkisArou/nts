@@ -552,7 +552,10 @@ function failTreeWrites(name) {
 /**
  * An audit that could not list the tree, or a write after the last step
  * drained, proves nothing about the change: the run's passing steps are held
- * by name rather than passed.
+ * by name rather than passed. `tree-audit` is the runner's own instrument
+ * kind, as `invalid-instrument` is, never one a step publishes: no policy
+ * retries it (step-result.ts), so the landing holds it, and the full check
+ * reads every INSTRUMENT row as held.
  */
 function holdUnaudited() {
   if (!treeAudit) return;

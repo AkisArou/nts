@@ -24,9 +24,6 @@ export const INSTRUMENT_DISPOSITIONS={
   // The runner stopped a step at its bound (step-bound.ts): it never finished.
   "step-bound":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   "selector-setup":{verdict:"INSTRUMENT",disposition:"operator-hold"},
-  // The runner could not audit the checked tree, or something outside the
-  // run wrote it (tree-writes.ts): no evidence against the change.
-  "tree-audit":{verdict:"INSTRUMENT",disposition:"operator-hold"},
   "case-budget":{verdict:"FAIL",disposition:"verdict"},
 } as const satisfies Record<InstrumentResult["kind"],Disposition>;
 export function instrumentPolicy(kind:unknown,completedFailures:unknown=0):Disposition|undefined {
