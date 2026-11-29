@@ -201,14 +201,20 @@ test('only a permission refusal is the tree\'s state; any other walk error fails
   for(const code of ['EMFILE','ENFILE','EIO','ENOMEM'])assert.throws(()=>listTree(root,[],failing(code)),(error:unknown)=>error instanceof TreeAuditError&&new RegExp(`cannot read d: ${code}`).test((error as Error).message),code);
 });
 
-test('the walker thread lists as listTree does, fails a listing as the audit\'s own, and stops by message',async t=>{
+test('the walker thread compares as listTree and diffListings do, fails a listing as the audit\'s own, and stops by message',async t=>{
   const root=testScratch(t,'tree-walker');
   mkdirSync(join(root,'src'));writeFileSync(join(root,'src/a.ts'),'');symlinkSync('src',join(root,'link'));
   const tree=join(root,'src');
   const lines:string[]=[];
   const walker=startTreeWalker({...fixtureEnvironment(t),...gateFixtureMemory(join(root,'memory'),root)},line=>lines.push(line));
   try {
-    assert.deepEqual(await walker.list(tree,[]),listTree(tree,[]));
+    // The first listing is the baseline; the next names what changed since, as listTree and diffListings would.
+    const before=listTree(tree,[]);
+    assert.deepEqual(await walker.list(tree,[]),{changes:[],unreadable:[]});
+    writeFileSync(join(tree,'b.ts'),'');
+    const listed=await walker.list(tree,[]);
+    assert.deepEqual(listed,{changes:diffListings(before,listTree(tree,[])),unreadable:[]});
+    assert.deepEqual(listed.changes.map(c=>[c.change,c.path]),[['created','b.ts'],['modified','.']]);
     await assert.rejects(walker.list(join(root,'missing'),[]),(error:unknown)=>error instanceof TreeAuditError&&/cannot read the tree/.test((error as Error).message));
   } finally { walker.stop(); }
   await walker.closed;

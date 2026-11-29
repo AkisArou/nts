@@ -12,9 +12,11 @@
 // after its scope drained, and compares each listing with the one before.
 // The walk is `lstat` only: a link is recorded by its target text and never
 // followed, so `third_party/*` links into the main checkout are one entry each.
-// It is asynchronous, a bounded number of file system calls at a time, so the
-// runner keeps starting steps, timing bounds and sampling memory while it
-// walks. A directory's own mtime is part of its entry, so a file created and
+// It runs on a thread of its own, which keeps the previous listing and sends
+// back only what changed (tree-walker.ts), so the runner keeps starting
+// steps, timing bounds and sampling memory while it walks. A directory's
+// entry is the stat that brackets the read of its members. A directory's
+// own mtime is part of its entry, so a file created and
 // removed between two listings still shows as its directory's membership
 // change. A directory the walk cannot enter is a change of its own, dated by
 // its ctime (a mode change moves ctime, not mtime), and the walk goes on
@@ -265,10 +267,29 @@ export function diffListings(before: TreeListing, after: TreeListing): TreeChang
 
 type Window = { start: number; end: number | null };
 
+/** One listing, as the audit sees it: what changed since the lister's previous one (none for the first), and what it could not read. */
+export type TreeListed = { changes: TreeChange[]; unreadable: { path: string; reason: string }[] };
+/** Lists the tree and compares it with its own previous listing, which it keeps: only the comparison crosses to the audit. */
+export type TreeLister = (root: string, excluded: readonly string[]) => Promise<TreeListed>;
+
+/** A lister over whole listings, comparing on the caller's thread: the tests' supplied listings, or `listTree` itself. */
+export function comparingLister(list: (root: string, excluded: readonly string[]) => TreeListing | Promise<TreeListing> = listTree): TreeLister {
+  let previous: TreeListing | undefined;
+  return async (root, excluded) => {
+    const listing = await list(root, excluded);
+    const changes = previous ? diffListings(previous, listing) : [];
+    previous = listing;
+    return { changes, unreadable: [...listing].filter(([, entry]) => entry.unreadable).map(([path, entry]) => ({ path, reason: entry.unreadable! })) };
+  };
+}
+
 export type TreeWriteAuditOptions = {
   excluded: readonly string[];
   clock?: () => number;
+  /** Whole listings the audit compares itself (tests); `lister` takes precedence. */
   list?: (root: string, excluded: readonly string[]) => TreeListing | Promise<TreeListing>;
+  /** A lister that keeps its own previous listing (tree-walker.ts). */
+  lister?: TreeLister;
   known?: readonly KnownWriter[];
   /** The tree's tracked files (`git ls-files`), or why they could not be listed. */
   tracked?: ReadonlySet<string> | { error: string };
@@ -282,8 +303,8 @@ export class TreeWriteAudit {
   readonly root: string;
   readonly excluded: readonly string[];
   readonly #clock: () => number;
-  readonly #list: (root: string, excluded: readonly string[]) => TreeListing | Promise<TreeListing>;
-  #listing: TreeListing | undefined;
+  readonly #lister: TreeLister;
+  #baselined = false;
   #listedFrom = 0;
   readonly #windows = new Map<string, Window>();
   readonly #held = new Map<string, StepWrites>();
@@ -307,7 +328,7 @@ export class TreeWriteAudit {
     this.root = root;
     this.excluded = options.excluded;
     this.#clock = options.clock ?? Date.now;
-    this.#list = options.list ?? ((root, excluded) => listTree(root, excluded));
+    this.#lister = options.lister ?? comparingLister(options.list);
     this.#writers = options.known ?? KNOWN_WRITERS;
     this.#tracked = options.tracked ?? new Set();
   }
@@ -317,19 +338,18 @@ export class TreeWriteAudit {
     // An excused write to a tracked file is named as one; unknown tracking would hide it.
     if ("error" in this.#tracked) { this.failure ??= `the tree audit cannot list the tracked files: ${this.#tracked.error}`; return; }
     const from = this.#clock();
-    let listing: TreeListing;
-    try { listing = await this.#list(this.root, this.excluded); }
+    let listed: TreeListed;
+    try { listed = await this.#lister(this.root, this.excluded); }
     catch (error) { this.#fail(error); return; }
     const to = this.#clock();
     this.walksMs.push(to - from);
     this.walks.push({ from, to });
     // Unreadable before any step ran: what it hides cannot be compared later.
-    const unreadable = [...listing].filter(([, entry]) => entry.unreadable);
-    if (unreadable.length) {
-      this.failure ??= `the tree audit cannot read ${unreadable.map(([path, entry]) => `${path} (${entry.unreadable})`).join(", ")} before the first step`;
+    if (listed.unreadable.length) {
+      this.failure ??= `the tree audit cannot read ${listed.unreadable.map(({ path, reason }) => `${path} (${reason})`).join(", ")} before the first step`;
       return;
     }
-    this.#listing = listing;
+    this.#baselined = true;
     this.#listedFrom = from;
   }
 
@@ -359,10 +379,10 @@ export class TreeWriteAudit {
   }
 
   async #scanOnce(): Promise<void> {
-    if (!this.#listing || this.failure) return;
+    if (!this.#baselined || this.failure) return;
     const from = this.#clock();
-    let now: TreeListing;
-    try { now = await this.#list(this.root, this.excluded); }
+    let listed: TreeListed;
+    try { listed = await this.#lister(this.root, this.excluded); }
     catch (error) { this.#fail(error); return; }
     const to = this.#clock();
     this.walksMs.push(to - from);
@@ -370,7 +390,7 @@ export class TreeWriteAudit {
     const since = this.#listedFrom;
     // The steps that ran at some moment of the interval this listing covers.
     const active = [...this.#windows].filter(([, w]) => w.start <= to && (w.end === null || w.end >= since)).map(([name]) => name);
-    const placed = diffListings(this.#listing, now).map(change => {
+    const placed = listed.changes.map(change => {
       const at = change.atMs;
       const holders = at === null || at < since || at > to ? [] :
         active.filter(name => { const w = this.#windows.get(name)!; return w.start <= at && (w.end === null || at <= w.end); });
@@ -387,7 +407,6 @@ export class TreeWriteAudit {
         for (const step of candidates) this.#hold(step).shared.push(write);
       }
     }
-    this.#listing = now;
     this.#listedFrom = from;
   }
 

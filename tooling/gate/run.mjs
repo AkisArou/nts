@@ -2371,7 +2371,7 @@ if (!stopping && !setupFailure && !dependencySealFailure) {
   catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`tree audit: its walker did not start: ${String(error)}\n`); }
   const walker = treeWalker;
   treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
-    list: walker ? (root, excluded) => walker.list(root, excluded) : () => { throw new TreeAuditError("the tree audit's walker did not start"); },
+    lister: walker ? (root, excluded) => walker.list(root, excluded) : async () => { throw new TreeAuditError("the tree audit's walker did not start"); },
     tracked: tracked === null ? new Set() : tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
       : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
   await treeAudit.begin();

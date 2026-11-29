@@ -4,9 +4,11 @@
 // samplers for 0.1-0.5 s each step end; a walk on promises kept the loop free
 // but took three to five times as long, and a step's dependents and the run's
 // memory wait for its listing. One walk at a time is the audit's own rule
-// (tree-writes.ts), so one thread serves them all.
+// (tree-writes.ts), so one thread serves them all. The thread keeps the
+// previous listing and sends back only the comparison: copying a whole
+// listing to the runner's thread cost it 20-40 ms a walk.
 import { MessageChannel, Worker } from "node:worker_threads";
-import { TreeAuditError, type TreeListing } from "./tree-writes.ts";
+import { TreeAuditError, type TreeListed } from "./tree-writes.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
 import { hostObservationEnvironment } from "./host-observations.ts";
 import type { WalkReply, WalkRequest } from "./tree-walk-worker.ts";
@@ -14,8 +16,8 @@ import type { WalkReply, WalkRequest } from "./tree-walk-worker.ts";
 const WORKER = new URL("./tree-walk-worker.ts", import.meta.url);
 
 export type TreeWalker = {
-  /** The listing `listTree` would make, from the walker's thread. A walker that failed fails every listing as the audit's own failure. */
-  list(root: string, excluded: readonly string[]): Promise<TreeListing>;
+  /** A listing on the walker's thread, compared there with its previous one (a TreeLister). A walker that failed fails every listing as the audit's own failure. */
+  list(root: string, excluded: readonly string[]): Promise<TreeListed>;
   /** Stops the thread once no listing is outstanding; `closed` settles when it has. */
   stop(): void;
   closed: Promise<void>;
@@ -25,7 +27,7 @@ export function startTreeWalker(env: NodeJS.ProcessEnv, report: (line: string) =
   const terminal = newWorkerTerminal(), channel = new MessageChannel();
   const worker = new Worker(WORKER, { execArgv: [], workerData: { port: channel.port2, terminal: terminal.buffer, observations: hostObservationEnvironment(env) }, transferList: [channel.port2] });
   const lifecycle = workerLifecycle(worker, "tree walker", report, workerDrainClock(env), terminal);
-  const waiting = new Map<number, { resolve: (listing: TreeListing) => void; reject: (error: Error) => void }>();
+  const waiting = new Map<number, { resolve: (listed: TreeListed) => void; reject: (error: Error) => void }>();
   let next = 0, broken: string | undefined;
   // An outstanding listing holds the runner's event loop, as the walk on its
   // own thread did; an idle walker never keeps the process alive.
@@ -41,7 +43,7 @@ export function startTreeWalker(env: NodeJS.ProcessEnv, report: (line: string) =
     if (!request) return;
     waiting.delete(reply.id);
     settle();
-    if ("listing" in reply) request.resolve(reply.listing);
+    if ("listed" in reply) request.resolve(reply.listed);
     // An audit error is the tree's or the walk's, as listTree says; any other is the walker's.
     else request.reject(reply.audit ? new TreeAuditError(reply.error) : new TreeAuditError(`the tree audit's walker failed: ${reply.error}`));
   });
@@ -52,7 +54,7 @@ export function startTreeWalker(env: NodeJS.ProcessEnv, report: (line: string) =
     list(root, excluded) {
       if (broken) return Promise.reject(new TreeAuditError(`the tree audit's walker ${broken}`));
       const id = next++;
-      return new Promise<TreeListing>((resolve, reject) => {
+      return new Promise<TreeListed>((resolve, reject) => {
         waiting.set(id, { resolve, reject });
         channel.port1.ref();
         channel.port1.postMessage({ id, root, excluded: [...excluded] } satisfies WalkRequest);
