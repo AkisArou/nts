@@ -6,6 +6,7 @@ import {moduleGraph} from './module-closure.ts';
 import {executableModuleSource} from './reader-inputs/main.ts';
 import {inspectSourceBatches} from './source-facts.ts';
 import {rulesFor} from './owed.mjs';
+import {rustTargetReach} from './rust-target-reach.ts';
 import type {SelectorObservations} from './owed.mjs';
 
 /** The live selector in owed.test.mjs verifies these observations. */
@@ -85,7 +86,8 @@ export function selectorFixture(readers:Readonly<Record<string,readonly string[]
       unavailableInputs:empty(),observationIndex:undefined,projectedIndex:undefined,membershipIndex:undefined,memberships:empty()},
     declared:path=>reach.has(path),rules:rulesFor,rustInput,
     crates:empty,crateOf:()=>null,embedded:empty,dependents:unexpected('dependents'),testDependents:unexpected('test dependents'),
-    rustReach:unexpected('Rust target reach'),interopInputs:empty,corpusInputs:empty,
+    rustReach:()=>rustTargetReach({packages:[],harnessFiles:empty(),includers:empty(),binaryRuns:empty()}),
+    interopInputs:empty,corpusInputs:empty,
     toolingTestStep:unexpected('tooling test placement'),removedProjects:unexpected('removed project inputs'),
   };
 }

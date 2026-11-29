@@ -1,6 +1,7 @@
 // Native TypeScript comes from the gate's pinned installation.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {readSync,writeSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {dirname,join} from 'node:path';
 import {API,type BuildOrchestrator,type BuildOrchestratorOptions} from 'typescript/sync';
@@ -11,11 +12,31 @@ function requirePinnedTypeScript():string{
   const platform=require.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`);
   return join(dirname(platform),'lib',process.platform==='win32'?'tsc.exe':'tsc');
 }
-const startCompiler=spawn;
-export const spawnVirtualCompiler=new Proxy(startCompiler,{apply(start,receiver,args){
-  assert.equal(args[0],typescript,'only the pinned in-memory build API may start a process');
-  return Reflect.apply(start,receiver,args);
-}});
+const startCompiler=spawn,readPipe=readSync,writePipe=writeSync;
+
+/** The pinned build API speaks over its own stdio pipes. Project I/O stays in its host. */
+export function virtualCompilerEffects(){
+  let readFd:number|undefined,writeFd:number|undefined;
+  const fd=(stream:unknown)=>(stream as {_handle?:{fd:number}}|null)?._handle?.fd;
+  return {
+    spawn:new Proxy(startCompiler,{apply(start,receiver,args){
+      assert.equal(args[0],typescript,'only the pinned in-memory build API may start a process');
+      const child:ReturnType<typeof spawn>=Reflect.apply(start,receiver,args);
+      readFd=fd(child.stdout);writeFd=fd(child.stdin);
+      return child;
+    }}),
+    filesystem:{
+      readSync:new Proxy(readPipe,{apply(read,receiver,args){
+        assert.equal(args[0],readFd,'the builder must read from its own RPC pipe');
+        return Reflect.apply(read,receiver,args);
+      }}),
+      writeSync:new Proxy(writePipe,{apply(write,receiver,args){
+        assert.equal(args[0],writeFd,'the builder must write to its own RPC pipe');
+        return Reflect.apply(write,receiver,args);
+      }}),
+    },
+  };
+}
 
 /** Use the pinned native builder. All project reads and emitted writes go to
  * this map, including config traversal and project-reference incremental state. */

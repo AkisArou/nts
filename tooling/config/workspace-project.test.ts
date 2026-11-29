@@ -8,13 +8,11 @@ import {selectorFixture,stockSelectorFacts} from '../gate/selector-observations-
 import {withWorkspaceProject} from './workspace-project.ts';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {commentsOnly} from '../gate/comment-changes.ts';
-import {buildVirtualProject,spawnVirtualCompiler} from '../gate/typescript-build-fixture.ts';
+import {buildVirtualProject,virtualCompilerEffects} from '../gate/typescript-build-fixture.ts';
 
 // Load the pinned scanner before the tests prohibit observation and command I/O.
 assert.ok(commentsOnly('fixture.ts','// first\nlet x;','// second\nlet x;'));
-beforeEach(t=>rejectLiveTestEffects(t,{
-  spawn:spawnVirtualCompiler,
-}));
+beforeEach(t=>rejectLiveTestEffects(t,virtualCompilerEffects()));
 
 const source='/virtual/config/repo',home='/virtual/config/home';
 const namespace=join(source,'tests/workspace');
