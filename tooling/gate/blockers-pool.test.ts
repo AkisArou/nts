@@ -26,12 +26,13 @@ function harness(t: { after: (fn: () => void) => void }, fixtureNames = names) {
   for (const name of fixtureNames) {
     const dir = join(root, "tests/refusals", name);
     mkdirSync(join(dir, "src"), {recursive:true});
-    writeFileSync(join(dir, "tsconfig.json"), "{}");
+    writeFileSync(join(dir, "tsconfig.json"), `{"extends":"../tsconfig.base.json"}`);
     writeFileSync(join(dir, "src/main.ts"), "// expect: nothing refused\nexport function value() { return 1; }\n");
   }
+  writeFileSync(join(root, "tests/refusals/tsconfig.base.json"), "{}");
   copyModuleClosure([blockerEntry,...["conformance/blockers-child.mjs", "conformance/blockers-pool.ts", "conformance/node-deps.mjs", "conformance/addon-manifest.ts", "gate/tokens.mjs", "jvm/vm-flags.ts"].map(path=>"tooling/"+path)],root,
     {dataNamespaces:{'tests/refusals':'blocker pool private cases'}});
-  assert.deepEqual(readdirSync(join(root,'tests/refusals')).sort(),[...fixtureNames].sort(),'the pool control runs only its private cases');
+  assert.deepEqual(readdirSync(join(root,'tests/refusals')).sort(),[...fixtureNames,'tsconfig.base.json'].sort(),'the pool control runs only its private cases');
   const compiler = join(root, "compiler");
   writeFileSync(compiler, `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
@@ -40,6 +41,13 @@ const {waitFor}=await import(${JSON.stringify(new URL("./test-wait.ts",import.me
 const name = path.basename(path.dirname(process.argv.at(-1)));
 const event = stage => fs.appendFileSync(process.env.TRACE, JSON.stringify({name,stage})+'\\n');
 event('start');
+if(process.env.LINK==='1'){
+ // What a build of a platform program writes beside its project (nts_surfaces::link).
+ const project=path.dirname(process.argv.at(-1));
+ fs.appendFileSync(process.env.TRACE+'.projects',JSON.stringify({project,base:fs.realpathSync(path.join(project,'../tsconfig.base.json'))})+'\\n');
+ fs.mkdirSync(path.join(project,'node_modules/@nts'),{recursive:true});
+ fs.writeFileSync(path.join(project,'node_modules/@nts/.nts-publication-lock'),'');
+}
 if(name==='a-slow' && process.env.ORDER_BARRIER==='1') {
  await waitFor('the other admitted fixture to finish',()=>fs.existsSync(process.env.TRACE+'.fast-finished'));
 }
@@ -96,6 +104,22 @@ test("real fixture workers hold one token each, obey admission, and report in fi
   assert.equal(pool.peak.get("blockers"),2);
   assert.deepEqual(grants.map(e=>JSON.parse(Buffer.from(e.context.slice(7),"base64url").toString()).project).sort(),
     names.map(n=>`tests/refusals/${n}/tsconfig.json`));
+});
+
+test("each fixture compiles from its copy in a mirror of the tree, so what a build writes beside it stays out of the tree", async t => {
+  const h=harness(t);
+  const listing=(dir: string): string[]=>readdirSync(dir,{withFileTypes:true}).flatMap(e=>[relative(h.root,join(dir,e.name)),...(e.isDirectory()?listing(join(dir,e.name)):[])]).sort();
+  const before=listing(join(h.root,"tests"));
+  const result=await h.run(2,{LINK:"1"});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/3 fixture\(s\), 3 as expected, 0 needing a person/);
+  assert.deepEqual(listing(join(h.root,"tests")),before,"the tree's fixtures gained nothing");
+  const projects=readFileSync(h.trace+".projects","utf8").trim().split("\n").map(s=>JSON.parse(s));
+  assert.deepEqual(projects.map(p=>p.project.split("/").at(-1)).sort(),names);
+  for(const {project,base} of projects){
+    assert.ok(!project.startsWith(join(h.root,"tests")+"/"),`${project} is not the tree's own fixture`);
+    assert.equal(base,join(h.root,"tests/refusals/tsconfig.base.json"),"a fixture's relative extends still reaches the tree's file");
+  }
 });
 
 test("a missing worker import exits before token admission and never starts a compiler", async t => {
@@ -166,6 +190,7 @@ test("the final integrity pass runs once and reacquires tokens after all fixture
   mkdirSync(join(h.root,"bin"));
   writeFileSync(join(h.root,"bin/git"),`#!${process.execPath}
 if (process.argv.includes('status')) console.log('?? tests/refusals/a-slow/src/main.ts');
+else if (process.argv.includes('rev-parse')) process.exitCode = 128; // each fixture is copied whole
 else process.stdout.write(${JSON.stringify(names.map(n=>`${n}/src/main.ts`).join("\0")+"\0")});
 `,{mode:0o755});
   writeFileSync(join(h.root,"tooling/conformance/integrity.ts"),`

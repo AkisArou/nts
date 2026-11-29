@@ -37,6 +37,7 @@ import { tmpdir } from "node:os";
 import { childSucceeded, completedJvmClasses, recordChild } from "./blockers-child.mjs";
 import { fixturePool, fixtureWorker } from "./blockers-pool.ts";
 import { hasPublishedExport } from "./addon-manifest.ts";
+import { refusalProject, refusalTree } from "./refusals-project.ts";
 
 /* Every emitted tree under one root, removed when the run ends.
  *
@@ -230,8 +231,12 @@ const names = readdirSync(FIXTURES, { withFileTypes: true })
 
 if (worker && !names.includes(worker.name)) throw new Error(`unknown blocker fixture ${worker.name}`);
 let unexpected = 0;
+// Each fixture compiles from its own copy in the run's mirror of the tree,
+// never in place: a build links its platform's type packages into the
+// project it opens (refusals-project.ts, #1183).
+const TREE = join(RUN_ROOT, "tree");
 for (const name of worker ? [worker.name] : []) {
-  const tsconfig = join(FIXTURES, name, "tsconfig.json");
+  const tsconfig = join(refusalProject(TREE, name), "tsconfig.json");
   const source = readFileSync(join(FIXTURES, name, "src/main.ts"), "utf8");
   const expected = expectation(source);
 
@@ -851,6 +856,7 @@ if (worker) {
   writeFileSync(3, JSON.stringify({ unexpected, retainRun }));
 } else {
   try {
+    refusalTree(TREE);
     await fixturePool(names, Number(process.env.NTS_GATE_JOBS ?? 1), name =>
       fixtureWorker(fileURLToPath(import.meta.url), name, RUN_ROOT), result => {
       process.stdout.write(result.stdout);

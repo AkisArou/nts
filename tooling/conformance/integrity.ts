@@ -159,6 +159,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { OUTCOMES, materialise, outcomeFixtures, runMode } from "./outcomes-project.ts";
+import { refusalProject, refusalTree } from "./refusals-project.ts";
 
 import { limiter, longestFirst, recordCosts } from "../gate/costs.mjs";
 import { withToken } from "../gate/tokens.mjs";
@@ -709,7 +710,7 @@ export function unbuiltUnerases(prepared, { byName, byId, byType }) {
  * One project's violations from its four listings, or why it was not measured.
  * The scan and the self-test both go through this.
  */
-export function judge({ prepared, plain, layouts, refusals, whole = true, sourceRoot = ROOT }, sourceLine = readSourceLine) {
+export function judge({ prepared, plain, layouts, refusals, whole = true, sourceRoot = ROOT, treeRoot = ROOT }, sourceLine = readSourceLine) {
   const hir = readHir(prepared);
   if (hir.stated === null) return { unmeasured: 'hir --prepared printed no "N function(s)" line' };
   if (hir.lines !== hir.stated) return { unmeasured: `parsed ${hir.lines} definition(s) where the summary states ${hir.stated}` };
@@ -819,10 +820,12 @@ export function judge({ prepared, plain, layouts, refusals, whole = true, source
   }
   const statementCuts = readStatementCuts(prepared);
   for (const d of statementCuts) {
-    // Outcome fixtures are materialised in a fresh scratch directory each run.
-    // The project-local source path, rather than that directory, names the cut.
-    const file = d.file.startsWith(`${sourceRoot}/`) ? relative(sourceRoot, d.file)
-      : d.file.startsWith(`${ROOT}/`) ? relative(ROOT, d.file) : d.file;
+    // Outcome and refusal fixtures are copied to a fresh scratch directory
+    // each run. The project-local source path, rather than that directory,
+    // names the cut; a refusal fixture's other files are named from the
+    // mirror's root or, resolved through its links, the tree's.
+    const base = [sourceRoot, treeRoot, ROOT].find((root) => d.file.startsWith(`${root}/`));
+    const file = base === undefined ? d.file : relative(base, d.file);
     const subject = `a statement at ${file}:${d.line}:${d.col}`;
     say("top-level-cut", `${subject} was dropped (${d.text})`, subject);
   }
@@ -993,6 +996,12 @@ function selfTest() {
     const diagnostic = `  -- ${sourceRoot}/src/main.ts:12:1 ${declarationCut}\n`;
     const generic = judge({ ...clean, sourceRoot, prepared: `${clean.prepared}\n${diagnostic}${diagnostic}` });
     if (generic.violations?.length !== 1 || generic.violations[0].rule !== "top-level-cut" || generic.violations[0].subject !== "a statement at src/main.ts:12:1") return `a generic declaration cut was lost, duplicated, or named by its scratch path: ${JSON.stringify(generic)}`;
+  }
+  // A mirrored refusal fixture's file outside its project is named from the
+  // tree, as it was when the fixture compiled in place.
+  for (const at of ["/scratch/tree/runtime/x.ts", `${ROOT}/runtime/x.ts`]) {
+    const mirrored = judge({ ...clean, sourceRoot: "/scratch/tree/tests/refusals/f", treeRoot: "/scratch/tree", prepared: `${clean.prepared}\n  -- ${at}:3:1 ${declarationCut}\n` });
+    if (mirrored.violations?.[0]?.subject !== "a statement at runtime/x.ts:3:1") return `a mirrored fixture's cut outside its project was named by its scratch path: ${JSON.stringify(mirrored)}`;
   }
   const reportedCut = (callee: string) => judge({
     ...clean,
@@ -1258,14 +1267,35 @@ function outcomes(names = outcomeFixtures()) {
     return label;
   });
 }
+/**
+ * Refusal fixtures, each read from its copy in a mirror of the tree rather
+ * than in place: a build links its platform's type packages into the project
+ * it opens, which wrote into `tests/refusals` (refusals-project.ts, #1183).
+ * The mirror is the tree for the project's paths (`treeOf`).
+ */
+const treeOf = new Map();
+let refusalsTree = null;
+function mirroredRefusals(labels) {
+  refusalsTree ??= refusalTree(join(scratch(), "refusals-tree"));
+  return labels.map((label) => {
+    pathOf.set(label, refusalProject(refusalsTree, label.slice(REFUSALS.length + 1)));
+    treeOf.set(label, refusalsTree);
+    return label;
+  });
+}
 // A fixture named on the command line is read through its project too, not
 // its bare directory -- which does not typecheck without the harness.
 const fixturePrefix = "tests/outcomes/";
+const refusalPrefix = `${REFUSALS}/`;
 const projects = (named.length > 0
-  ? named.flatMap((p) => (p.replace(/\/$/, "").startsWith(fixturePrefix) ? outcomes([p.replace(/\/$/, "").slice(fixturePrefix.length)]) : [p]))
+  ? named.flatMap((p) => {
+      const label = p.replace(/\/$/, "");
+      return label.startsWith(fixturePrefix) ? outcomes([label.slice(fixturePrefix.length)])
+        : label.startsWith(refusalPrefix) && !label.slice(refusalPrefix.length).includes("/") ? mirroredRefusals([label]) : [p];
+    })
   : process.argv.includes("--runtime")
     ? [...under(NODE_RUNTIME), WEB_RUNTIME]
-    : [...under(PROGRAMS), ...under(REFUSALS), ...outcomes()]
+    : [...under(PROGRAMS), ...mirroredRefusals(under(REFUSALS)), ...outcomes()]
 ).sort();
 
 /**
@@ -1402,7 +1432,7 @@ async function scan(project) {
   // A runtime module is an addon, whose values arrive across its boundary;
   // everything else -- examples, fixtures, an app like runtime/react's -- is
   // a whole program.
-  const verdict = judge({ ...listings, whole: !ADDON.test(project), sourceRoot: pathOf.get(project) ?? join(ROOT, project) });
+  const verdict = judge({ ...listings, whole: !ADDON.test(project), sourceRoot: pathOf.get(project) ?? join(ROOT, project), treeRoot: treeOf.get(project) ?? ROOT });
   if (verdict.unmeasured) {
     // How the listing's process ended, beside what its output lacked. A
     // process killed by a signal is reported above; one that exited by itself
