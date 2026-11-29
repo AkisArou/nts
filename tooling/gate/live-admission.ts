@@ -29,13 +29,14 @@
 //
 // **The growth still to come** is, for each job the ledger has admitted, what
 // it is still expected to take beyond what it holds (`AdmittedGrowth`, read by
-// memory-ledger.ts's `ledgerGrowth`): its forecast from its own measured peaks
-// in the scheduling history, less its charge now; for a job with no history or
-// a size its caller declared, only its live use's margin. A start counts the
+// memory-ledger.ts's `ledgerGrowth`): the measured peak its forecast was
+// sized from in the scheduling history (the forecast without the reservation's
+// margin, since the start floor is the one margin), less its charge now; for a
+// job with no history or a size its caller declared, only its live use's margin. A start counts the
 // growth of admitted jobs at its own rank or higher; lower ranks are reclaimed
 // and killed first. A landing's is its headroom, so a landing's admitted
 // entry is never counted again here. The term is bounded by what is running:
-// a job's part is zero once it holds its forecast, shrinks as its steps end,
+// a job's part is zero once it holds that peak, shrinks as its steps end,
 // and goes with the job. Two individually eligible heavy jobs therefore cannot
 // both start into the same memory (the global OOM of the trial, 07:26Z 11-29).
 // The full check's measured runs reserve in a ledger in their own run folder,

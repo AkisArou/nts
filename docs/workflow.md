@@ -2474,14 +2474,16 @@ the tooling strict checker owns the source's type checking.
     its rank or higher, is at least the start floor, and memory PSI `full`
     avg10 is under its threshold. That headroom is the p90 of landing runs'
     measured peaks less what the landing's slice holds.
-  - An admitted job's growth still to come is its forecast from its own
-    measured peaks (step-scheduling.ts's `peakReservation`, grown and shrunk
-    with a gate run's steps) less what it holds now, read from the ledger's
+  - An admitted job's growth still to come is the measured peak its forecast
+    was sized from (step-scheduling.ts's `peakReservation` without its
+    margin, since the start floor is the one margin; a gate run's grows and
+    shrinks with its steps) less what it holds now, read from the ledger's
     accounts (`ledgerGrowth` in `memory-ledger.ts`), so a job drawing on
     another's reservation counts once. A job with no history, and one whose
     size its caller declared (`admit.ts --bytes`), count only their live use's
-    margin. It is zero once a job holds its forecast and goes when the job
-    ends. A landing's admitted entry is not counted again: its headroom is its
+    margin. It is zero once a job holds that peak and goes when the job
+    ends; sizing it by each key's measured forecast error is #1202. A
+    landing's admitted entry is not counted again: its headroom is its
     growth. A lower rank's growth is not counted, since the kernel reclaims
     and kills it first. The starting job's own size is never charged, and
     nothing is held for it. A job inside another's reservation, a takeover

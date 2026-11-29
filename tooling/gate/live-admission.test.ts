@@ -17,6 +17,7 @@ import {
 import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservations } from "./host-observations.ts";
+import { RESERVATION_PER_PEAK } from "./step-scheduling.ts";
 import { alive, ledgerGrowth, processIdentity, reserve, type Reservation } from "./memory-ledger.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
@@ -443,7 +444,9 @@ const AT_07_14: readonly Job[] = [
   { what: "measurement bench-session", priority: "full-check", bytes: 8359247872, used: 27533312 },
 ];
 
-const toCome = (jobs: readonly Job[]) => jobs.map(job => [job.what, job.bytes - job.used]);
+/** A forecast's measured peak, as ledgerGrowth reads it: the forecast without the reservation's margin. */
+const peakOf = (bytes: number) => Math.floor(bytes / RESERVATION_PER_PEAK);
+const toCome = (jobs: readonly Job[]) => jobs.map(job => [job.what, peakOf(job.bytes) - job.used]);
 
 test("the trial's OOM replayed: #1167's start at 07:14:20Z and its 9 GiB growth at 07:15:02Z wait for the started jobs' growth", async t => {
   const root = testScratch(t, "live-admission-oom-replay"), memory = join(root, "memory");
@@ -451,7 +454,7 @@ test("the trial's OOM replayed: #1167's start at 07:14:20Z and its 9 GiB growth 
   const { env, dir } = await admitAll(t, memory, used, AT_07_14);
   const host = hostObservations(env);
   const read = () => ledgerGrowth(dir, host, charge).map(job => [job.what, job.bytes]).sort();
-  assert.deepEqual(read(), toCome(AT_07_14).sort(), "each one's forecast less its charge, as the ledger promised it");
+  assert.deepEqual(read(), toCome(AT_07_14).sort(), "each one's measured peak less its charge");
   // 07:14:20.039Z: the line saw 4,802,867,200 bytes of MemAvailable and 0.43% full avg10.
   ownMemory(memory, reading(4802867200, 0.43));
   const whole = "gate run 1167/runs/whole-first";
@@ -459,8 +462,8 @@ test("the trial's OOM replayed: #1167's start at 07:14:20Z and its 9 GiB growth 
     reserve({ bytes: GiB, what: whole, priority: "agent" }, { env, dir, admission: "live", report, signal, used: charge, everyMs: 5 }));
   assert.equal(start.seen, "waits", "the second heavy start waits");
   assert.match(start.lines.find(line => line.includes(`${whole} waits`))!,
-    /still to come for 3 started jobs, most for gate run 1108\/survey\/run \(13\.0 GiB\)/, "the full check's bench, of a lower rank, is not counted");
-  const counted = AT_07_14.filter(job => job.priority === "agent").reduce((sum, job) => sum + job.bytes - job.used, 0);
+    /still to come for 3 started jobs, most for gate run 1108\/survey\/run \(8\.0 GiB\)/, "the full check's bench, of a lower rank, is not counted");
+  const counted = AT_07_14.filter(job => job.priority === "agent").reduce((sum, job) => sum + peakOf(job.bytes) - job.used, 0);
   assert.ok(4802867200 >= START_FLOOR_BYTES && 4802867200 - counted < START_FLOOR_BYTES, "the rule before #1199 started it; only the growth holds it");
 
   // Replayed as it happened: the run started, and at 07:15:02.139Z asked to
@@ -478,7 +481,7 @@ test("the trial's OOM replayed: #1167's start at 07:14:20Z and its 9 GiB growth 
   const seen = await Promise.race([grown, waitFor("its growth to wait", () => runLines.some(line => line.includes(`${whole} (growth) waits`))).then(() => "waits" as const)]);
   withdraw.abort(new Error("the replay has seen it"));
   assert.equal(seen, "waits", "its growth waits too");
-  assert.match(runLines.find(line => line.includes("(growth) waits"))!, /most for gate run 1108\/survey\/run \(16\.0 GiB\)/, "the survey, which had given back, has more to come");
+  assert.match(runLines.find(line => line.includes("(growth) waits"))!, /most for gate run 1108\/survey\/run \(11\.0 GiB\)/, "the survey, which had given back, has more to come");
   assert.equal(await grown, "withdrawn");
   assert.equal(readLine(dir, alive).length, 0, "the withdrawn growth left the line");
 });
@@ -488,17 +491,32 @@ test("a light start beside one heavy job still starts", async t => {
   const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
   const survey = AT_07_14[1]!;
   const { env, dir } = await admitAll(t, memory, used, [survey]);
-  // 20 GiB available: 13.0 GiB still to come for the survey leaves 7 GiB of room.
+  // 20 GiB available: 8.0 GiB still to come for the survey leaves 12 GiB of room.
   ownMemory(memory, reading(20 * GiB));
   const light = await reserve({ bytes: GiB / 2, what: "oracle dependency capture", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: charge, everyMs: 5 });
   t.after(() => light.release());
   assert.equal(light.active(), true);
   const record = trialRecords(dir).find(row => row.kind === "start" && row.what === "oracle dependency capture")!;
-  assert.deepEqual([record.growth_bytes, record.growth.map((job: AdmittedGrowth) => job.what)], [survey.bytes - survey.used, [survey.what]], "the start says what it counted");
-  assert.equal(record.room_bytes, 20 * GiB - (survey.bytes - survey.used));
+  assert.deepEqual([record.growth_bytes, record.growth.map((job: AdmittedGrowth) => job.what)], [peakOf(survey.bytes) - survey.used, [survey.what]], "the start says what it counted");
+  assert.equal(record.room_bytes, 20 * GiB - (peakOf(survey.bytes) - survey.used));
 });
 
-test("a job that holds its forecast stops counting, and one that ends counts nothing", async t => {
+test("the growth is the forecast's measured peak, not its reservation margin: where the forecast would hold a start, the peak lets it go", async t => {
+  const root = testScratch(t, "live-admission-peak-not-forecast"), memory = join(root, "memory");
+  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const survey = { ...AT_07_14[1]!, used: 20_000_000_000 };
+  const { env, dir } = await admitAll(t, memory, used, [survey]);
+  const available = 6 * GiB;
+  assert.deepEqual(ledgerGrowth(dir, hostObservations(env), charge).map(job => job.bytes), [peakOf(survey.bytes) - survey.used]);
+  assert.ok(available - (survey.bytes - survey.used) < START_FLOOR_BYTES, "counting the whole forecast would hold it: the reservation's margin on top of the floor's");
+  assert.ok(available - (peakOf(survey.bytes) - survey.used) >= START_FLOOR_BYTES);
+  ownMemory(memory, reading(available));
+  const started = await reserve({ bytes: GiB, what: "a test run", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: charge, everyMs: 5 });
+  t.after(() => started.release());
+  assert.equal(started.active(), true, "the floor is the one margin");
+});
+
+test("a job that holds its measured peak stops counting, and one that ends counts nothing", async t => {
   const root = testScratch(t, "live-admission-at-forecast"), memory = join(root, "memory");
   const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
   const survey = AT_07_14[1]!, bench = AT_07_14[0]!;
@@ -508,16 +526,16 @@ test("a job that holds its forecast stops counting, and one that ends counts not
   const what = "gate run 1167/runs/whole-first";
   const ask = (signal: AbortSignal, report: (line: string) => void) => reserve({ bytes: GiB, what, priority: "agent" }, { env, dir, admission: "live", report, signal, used: charge, everyMs: 5 });
   assert.equal((await waitsOrStarts(what, ask)).seen, "waits");
-  used.set(survey.what, survey.bytes);
-  assert.deepEqual(ledgerGrowth(dir, host, charge).find(job => job.what === survey.what)?.bytes, 0, "at its forecast, nothing more to come");
-  used.set(survey.what, survey.bytes + GiB);
+  used.set(survey.what, peakOf(survey.bytes));
+  assert.deepEqual(ledgerGrowth(dir, host, charge).find(job => job.what === survey.what)?.bytes, 0, "at its measured peak, nothing more to come");
+  used.set(survey.what, peakOf(survey.bytes) + GiB);
   assert.deepEqual(ledgerGrowth(dir, host, charge).find(job => job.what === survey.what)?.bytes, 0, "past it, never less than nothing");
-  assert.equal((await waitsOrStarts(what, ask)).seen, "waits", "the other heavy job still has 7.3 GiB to come");
+  assert.equal((await waitsOrStarts(what, ask)).seen, "waits", "the other heavy job still has 5.8 GiB to come");
   held[1]!.release(); await held[1]!.closed;
   assert.deepEqual(ledgerGrowth(dir, host, charge).map(job => job.what), [survey.what], "an ended job has gone from the line's count");
   const started = await ask(new AbortController().signal, () => {});
   t.after(() => started.release());
-  assert.equal(started.active(), true, "with the survey at its forecast and the other ended, the start goes");
+  assert.equal(started.active(), true, "with the survey past its peak and the other ended, the start goes");
 });
 
 test("a job with no history, or a declared size, counts only its live use's margin; a drawing job and its owner count once", async t => {
@@ -534,7 +552,7 @@ test("a job with no history, or a declared size, counts only its live use's marg
   const growth = new Map(ledgerGrowth(dir, host, charge).map(job => [job.what, job.bytes]));
   assert.equal(growth.get("live job"), GiB, "its live use's margin: a quarter of 4 GiB");
   assert.equal(growth.get("declared job"), GiB, "a declared 30 GiB is not trusted as a forecast");
-  assert.equal(growth.get("drawing"), 3 * GiB, "4 GiB drawn on the owner, 1 GiB held");
-  assert.equal(growth.get("owner"), 4 * GiB, "10 GiB less the 4 GiB it lent and the 2 GiB it holds");
-  assert.equal(growth.get("owner")! + growth.get("drawing")!, 10 * GiB - 3 * GiB, "together: the owner's forecast less all they hold, once");
+  assert.equal(growth.get("drawing"), peakOf(4 * GiB) - GiB, "the peak of the 4 GiB drawn on the owner, less the 1 GiB held");
+  assert.equal(growth.get("owner"), peakOf(6 * GiB) - 2 * GiB, "the peak of 10 GiB less the 4 GiB it lent, less the 2 GiB it holds");
+  assert.ok(Math.abs(growth.get("owner")! + growth.get("drawing")! - (peakOf(10 * GiB) - 3 * GiB)) <= 1, "together: the owner's peak less all they hold, once");
 });

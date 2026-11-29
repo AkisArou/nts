@@ -154,7 +154,7 @@ import {toolingSliceArgs,toolingSlice} from "./tooling-slice.ts";
 import {ToolingInstrumentError} from "./step-result.ts";
 import {readProcessStat,readProcessStats} from "../differential/process-stat/main.ts";
 import {CPU_WEIGHT,OOM_SCORE,PRIORITIES,PRIORITY_ENV,priorityOf,type Priority} from "./ranks.ts";
-import { historyFile, KEY, TOOLING_ROOT, peakReservation, bindJobBasis, jobReservation, writeCostHistory, CASE_KEYS, caseKeyRefusal, dropCaseKeyJobRow, caseHistoryFile, caseMemoryKey, caseReservation, readCaseHistory, writeCaseHistory, type JobBasis, type MemorySizing } from "./step-scheduling.ts";
+import { historyFile, KEY, TOOLING_ROOT, peakReservation, RESERVATION_PER_PEAK, bindJobBasis, jobReservation, writeCostHistory, CASE_KEYS, caseKeyRefusal, dropCaseKeyJobRow, caseHistoryFile, caseMemoryKey, caseReservation, readCaseHistory, writeCaseHistory, type JobBasis, type MemorySizing } from "./step-scheduling.ts";
 import {caseIdentity} from "./case-memory.ts";
 import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./memory-holders.ts";
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
@@ -1177,13 +1177,16 @@ function drawnOn(entry: LedgerEntry, admitted: ReadonlyMap<string, LedgerEntry>)
 
 /**
  * Each live admitted job's growth still to come in `dir`, for the live line
- * (live-admission.ts's `AdmittedGrowth`): what `promisedBy` says it may still
- * take with no request deciding, over the same accounts a decision builds
- * (`accountsOf`), so a job drawing on another's reservation is counted once.
- * That is its forecast from its own measured peaks (step-scheduling.ts's
- * `peakReservation`, grown and shrunk with its steps) less its charge now,
- * and zero once it holds its forecast. A job with no history (`liveUse`) and
- * one whose size was declared count only their live use's margin. Read
+ * (live-admission.ts's `AdmittedGrowth`), over the same accounts a decision
+ * builds (`accountsOf`), so a job drawing on another's reservation is counted
+ * once: of its own forecast (less what it lent), the measured peak that
+ * forecast was sized from (step-scheduling.ts's `peakReservation` divided by
+ * RESERVATION_PER_PEAK; a gate run's grows and shrinks with its steps), less
+ * its charge now, and zero once it holds that peak. The reservation's margin
+ * is left out: the live line's start floor is the one margin every start
+ * shares. A job with no history (`liveUse`) and one whose size was declared
+ * count only their live use's margin. Sizing the growth by each key's own
+ * measured forecast error, rather than the forecast's peak, is #1202. Read
  * without the lock, as a status reader reads the ledger; nothing is held.
  */
 export function ledgerGrowth(dir: string, host: HostObservations = hostObservations(), used?: ReserveOptions["used"]): AdmittedGrowth[] {
@@ -1196,8 +1199,9 @@ function growthOf(dir: string, host: HostObservations, measure: Context["measure
   const read = () => table ??= processTable();
   const accounts = accountsOf(live, (entry, exclude) => measure(entry, read, exclude, false), read, host);
   return [...live.values()].map(entry => {
-    const forecast = entry.liveUse || entry.declared ? { ...entry, liveUse: true } : entry;
-    return { id: entry.id, what: entry.what, rank: reservationOrder(entry, live).priority, bytes: promisedBy({ entry: forecast, ...accounts.get(entry.id)! }, null) };
+    const { used, lent } = accounts.get(entry.id)!;
+    const expected = entry.liveUse || entry.declared ? peakReservation([Math.max(1, used)]) : Math.floor(Math.max(0, entry.bytes - lent) / RESERVATION_PER_PEAK);
+    return { id: entry.id, what: entry.what, rank: reservationOrder(entry, live).priority, bytes: Math.max(0, expected - used) };
   });
 }
 
