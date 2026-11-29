@@ -19,6 +19,7 @@ import {acceptedRevision,acceptedRevisionData} from '../gate/accepted-revision-d
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {issueOfBranch} from '../tasks/branch.ts';
 import type {PrepareSweep,Removable} from './count.ts';
+import {revertedBy} from './git.ts';
 import {SCRATCH_FOLDER_PATTERN,scratchMentions} from './keep.ts';
 import type {OpenIssueText} from './open-issues.ts';
 import {assertUnusedFolder} from './run-retention.ts';
@@ -54,8 +55,8 @@ export type IssueScratchObservations={
   /** Whether verified contains this commit and when it first did; throws when
    * verified, the commit or that time cannot be read. */
   verified(commit:string):Verified;
-  /** The commit on main that reverts this one (its message says "This reverts
-   * commit <sha>."), or null; throws when main cannot be read. */
+  /** The commit on main that reverts this one (git.ts's revertedBy reads its
+   * message), or null; throws when main cannot be read. */
   reverted(commit:string):string|null;
   /** Refuses a folder a live process uses or a mount reaches into. */
   assertUnused(path:string):void;
@@ -339,6 +340,20 @@ function liveVerified(repo:string,commit:string,contains:(ancestor:string,head:s
   return {contained:true,since:since!};
 }
 
+/** The commit on main whose message reverts `commit` by the repository's one
+ * revert rule (git.ts's revertedBy, which also reads `git revert -m 1`'s
+ * "This reverts commit <sha>, reversing changes made to ..."). The grep only
+ * narrows the candidates. */
+function revertOnMain(git:ReturnType<typeof liveGit>,commit:string):string|null{
+  const listed=git(['log','--format=%H%x00%B%x1e','--fixed-strings','--grep=This reverts commit '+commit,'refs/heads/main']);
+  for(const record of listed.split('\x1e')){
+    const at=record.indexOf('\0');if(at<0)continue;
+    const sha=record.slice(0,at).trim();
+    if(COMMIT.test(sha)&&revertedBy(record.slice(at+1)).includes(commit))return sha;
+  }
+  return null;
+}
+
 export function liveIssueScratch(repo:string):IssueScratchObservations{
   const git=liveGit(repo),contains=ancestry(repo);
   const mains=new Map<string,ScratchCitations>(),branches=new Map<string,ScratchCitations>();
@@ -375,7 +390,7 @@ export function liveIssueScratch(repo:string):IssueScratchObservations{
     },
     states:numbers=>readStates(repo,numbers),
     verified:commit=>liveVerified(repo,commit,contains),
-    reverted:commit=>git(['log','-1','--format=%H','--fixed-strings','--grep=This reverts commit '+commit+'.','refs/heads/main']).trim()||null,
+    reverted:commit=>revertOnMain(git,commit),
     assertUnused:assertUnusedFolder,
   };
 }

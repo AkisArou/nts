@@ -281,6 +281,17 @@ test('verified containment is read from the verified ref\'s reflog, the full che
   const revert=repo.commit({'b.txt':null},`Revert "landing of #90780"\n\nThis reverts commit ${landed}.`);
   assert.equal(live.reverted(landed),revert);
   assert.equal(live.reverted(first),null,'a revert names exactly its commit');
+  const merge=repo.commit({'c.txt':null},`Revert "after"\n\nThis reverts commit ${after}, reversing\nchanges made to ${first}.`);
+  assert.equal(live.reverted(after),merge,'git revert -m 1 names the commit with a comma');
+  advance(merge,5);
+  const f=fixture(t),path=f.folder('nts-scratch/90781');
+  f.input.issueScratch={...live,states:numbers=>new Map(numbers.map(n=>[n,closed(9,'issue',after)])),assertUnused:()=>{}};
+  const counted=f.count();
+  assert.deepEqual(counted.removable,[],text(counted));
+  assert.ok(named(counted,'nts-scratch/90781',`landed as ${after.slice(0,12)}, reverted on main by ${merge.slice(0,12)}`),text(counted));
+  assert.ok(existsSync(path));
+  repo.commit({'d.txt':'d\n'},`Mentions This reverts commit ${first}x in prose`);
+  assert.equal(live.reverted(first),null,'a mention that is not the revert line is not a revert');
 });
 
 test('GitHub states: issues and pull requests by their last closing event, unknown only by name',()=>{
