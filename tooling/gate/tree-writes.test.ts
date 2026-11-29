@@ -109,6 +109,12 @@ test('a removal is dated by its nearest surviving ancestor, and a directory\'s m
   assert.deepEqual(diffListings(before,after).map(c=>[c.change,c.path,c.atMs]),[['removed','d/e',7],['removed','d/e/g',7],['removed','d/f',7],['modified','d',7]]);
 });
 
+test('an entry that is another inode at the same path is a replacement',()=>{
+  const before:TreeListing=new Map([['.',entry(0,'directory')],['t',entry(0,'directory')],['f',entry(0)]]);
+  const after:TreeListing=new Map<string,TreeEntry>([['.',entry(5,'directory')],['t',{...entry(5,'directory'),ino:2n}],['f',entry(6)]]);
+  assert.deepEqual(diffListings(before,after).map(c=>[c.path,c.replaced??false]),[['f',false],['.',false],['t',true]]);
+});
+
 test('a directory turned unreadable is a change dated by its ctime, and what it hides is not removed',()=>{
   const before:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(0,'directory')],['d/f',entry(0)]]);
   const after:TreeListing=new Map<string,TreeEntry>([['.',entry(0,'directory')],['d',{...entry(0,'directory'),ctimeNs:9_000_000n,unreadable:'EACCES'}]]);
@@ -157,7 +163,7 @@ test('a known-writer pattern: `*` stays in one segment, `**` spans whole segment
 });
 
 test('a known writer covers its own paths from its own steps, and a directory only through what changed in it',()=>{
-  const writers:KnownWriter[]=[{issue:7,steps:['interop'],paths:['tests/interop/**/.nts/**']}];
+  const writers:KnownWriter[]=[{issue:7,steps:['interop'],paths:['tests/interop/**/.nts/**','tests/interop/f/target/**']}];
   const at=(path:string,change:'created'|'modified'|'removed'|'unreadable',kind:'file'|'directory',candidates:string[])=>({path,change,kind,candidates});
   const covered=coveredWrites([
     at('tests/interop/a/.nts/x','created','file',['interop','tests']),
@@ -172,9 +178,12 @@ test('a known writer covers its own paths from its own steps, and a directory on
     at('tests/interop/d/.nts','modified','file',['interop']),
     at('tests/interop/d','modified','directory',['interop']),
     at('tests/interop/e/.nts','unreadable','directory',['interop']),
+    // `rm -rf target && mkdir target`: the same path, another inode, so f's membership moved.
+    {...at('tests/interop/f/target','modified','directory',['interop']),replaced:true as const},
+    at('tests/interop/f','modified','directory',['interop']),
     at('build/node-deps','modified','directory',['interop']),
   ],writers);
-  assert.deepEqual([...covered].sort(),[['tests/interop/a',7],['tests/interop/a/.nts',7],['tests/interop/a/.nts/x',7],['tests/interop/c/.nts/x',7],['tests/interop/d/.nts',7]]);
+  assert.deepEqual([...covered].sort(),[['tests/interop/a',7],['tests/interop/a/.nts',7],['tests/interop/a/.nts/x',7],['tests/interop/c/.nts/x',7],['tests/interop/d/.nts',7],['tests/interop/f',7],['tests/interop/f/target',7]]);
 });
 
 test('a known write is reported with its issue and leaves the run clean; a write beside it is not excused',async()=>{

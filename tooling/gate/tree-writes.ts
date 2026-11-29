@@ -45,7 +45,8 @@ import { join, relative, isAbsolute, sep } from "node:path";
 /** An entry's identity; `unreadable` says why the walk could not enter or read it. */
 export type TreeEntry = { kind: "file" | "directory" | "link" | "other"; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; link?: string; unreadable?: string };
 export type TreeListing = Map<string, TreeEntry>;
-export type TreeChange = { path: string; change: "created" | "modified" | "removed" | "unreadable"; kind: TreeEntry["kind"]; atMs: number | null; reason?: string };
+/** `replaced`: a modified entry that is another inode, as `rm -rf d && mkdir d` leaves it, which changed its parent's membership too. */
+export type TreeChange = { path: string; change: "created" | "modified" | "removed" | "unreadable"; kind: TreeEntry["kind"]; atMs: number | null; reason?: string; replaced?: true };
 export type SharedWrite = TreeChange & { candidates: string[] };
 export type KnownWrite = TreeChange & { candidates: string[]; issue: number; tracked: boolean };
 
@@ -87,7 +88,7 @@ export function knownPathPattern(pattern: string): RegExp {
   return new RegExp(`^${source}$`);
 }
 
-type Placed = { path: string; change: TreeChange["change"]; kind: TreeEntry["kind"]; candidates: readonly string[] };
+type Placed = { path: string; change: TreeChange["change"]; kind: TreeEntry["kind"]; replaced?: true; candidates: readonly string[] };
 
 /**
  * The writes a known writer covers, each with its issue. A write is covered
@@ -95,7 +96,8 @@ type Placed = { path: string; change: TreeChange["change"]; kind: TreeEntry["kin
  * steps could have made it. A directory that changed is covered when at least
  * one entry directly in it changed in the same listing and every such entry
  * is covered; a directory that stayed but changed its membership needs one of
- * them to be a covered creation or removal, which is what moves its mtime. A
+ * them to be a covered creation, removal or replacement, which is what moves
+ * its mtime. A
  * directory that only gained a known writer's output is that writer's, and
  * one whose change shows no entry proves nothing. What stays hidden: another
  * step creating and removing an entry in that same directory within the same
@@ -119,7 +121,7 @@ export function coveredWrites(changes: readonly Placed[], writers: readonly Know
     if (match) { covered.set(change.path, match.writer.issue); continue; }
     if (change.kind !== "directory") continue;
     const inside = children.get(change.path) ?? [];
-    const explained = change.change !== "modified" || inside.some(child => child.change === "created" || child.change === "removed");
+    const explained = change.change !== "modified" || inside.some(child => child.change === "created" || child.change === "removed" || child.replaced);
     if (inside.length > 0 && explained && inside.every(child => covered.has(child.path))) covered.set(change.path, covered.get(inside[0]!.path)!);
   }
   return covered;
@@ -222,7 +224,8 @@ export function diffListings(before: TreeListing, after: TreeListing): TreeChang
     const was = before.get(path);
     if (entry.unreadable && !was?.unreadable) changes.push({ path, change: "unreadable", kind: entry.kind, atMs: ms(entry.ctimeNs), reason: entry.unreadable });
     else if (!was) changes.push({ path, change: "created", kind: entry.kind, atMs: ms(entry.mtimeNs) });
-    else if (!same(was, entry)) changes.push({ path, change: "modified", kind: entry.kind, atMs: ms(was.unreadable ? entry.ctimeNs : entry.mtimeNs) });
+    else if (!same(was, entry)) changes.push({ path, change: "modified", kind: entry.kind, atMs: ms(was.unreadable ? entry.ctimeNs : entry.mtimeNs),
+      ...(was.ino !== entry.ino || was.kind !== entry.kind ? { replaced: true as const } : {}) });
   }
   for (const [path, was] of before) {
     if (after.has(path) || hiddenBy(path)) continue;
@@ -346,7 +349,7 @@ export class TreeWriteAudit {
         active.filter(name => { const w = this.#windows.get(name)!; return w.start <= at && (w.end === null || at <= w.end); });
       return { change, holders, candidates: holders.length === 1 ? holders : [...active].sort() };
     });
-    const covered = coveredWrites(placed.map(({ change, candidates }) => ({ path: change.path, change: change.change, kind: change.kind, candidates })), this.#writers);
+    const covered = coveredWrites(placed.map(({ change, candidates }) => ({ path: change.path, change: change.change, kind: change.kind, replaced: change.replaced, candidates })), this.#writers);
     for (const { change, holders, candidates } of placed) {
       const issue = covered.get(change.path);
       if (issue !== undefined) this.known.push({ ...change, candidates, issue, tracked: this.#isTracked(change.path) });
@@ -394,6 +397,7 @@ export class TreeWriteAudit {
 const when = (atMs: number | null) => atMs === null ? "at an unknown time" : `at ${new Date(atMs).toISOString()}`;
 const what = (change: TreeChange) =>
   change.change === "unreadable" ? `made ${change.path} unreadable (${change.reason})`
+    : change.replaced ? `replaced ${change.path}`
     : change.change === "modified" && change.kind === "directory" ? `changed the membership of ${change.path}/` : `${change.change} ${change.path}`;
 
 /** One line per write, for a step's log and the run's summary. */
