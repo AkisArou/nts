@@ -1,6 +1,6 @@
 // The shared owner also validates rustdoc's input artifacts and profile.
 import {runTestProfile} from './test-profile.ts';
-import {assertDoctestPreparation} from './doctest-preparation.ts';
+import {assertDoctestPreparation} from './doctest-preparation-receipt.ts';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';

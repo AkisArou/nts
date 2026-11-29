@@ -10,7 +10,6 @@ import { dependencyCapability, sealDependencyCapability, type DependencyCapabili
 import { dependencyObservations, digest, canonical, ROOT as ORACLE_SOURCE } from "../differential/oracle-dependency-observations-fixture.ts";
 import { ENVIRONMENT_CONTEXT } from "../differential/oracle-seal/main.ts";
 import { observed } from "../differential/oracle-test-observations.ts";
-import { clippyTarget } from "../gate/build-targets.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import type { GateEnvironment, GateEnvironmentContext } from "../gate/environment-types.ts";
 import { acquireHostObservations, hostEnvironment } from "../gate/host-environment.ts";
@@ -390,19 +389,18 @@ test("the candidate launcher refuses a malformed inherited oracle grant before e
   assert.match(result.error!.message,/invalid owned oracle dependency handoff/);assert.equal(f.events.includes("payload"),false);
 });
 
-test("the real gate runner selects the declared Clippy cache",async()=>{
+// The real runner canary in run-steps.test.ts verifies Clippy cache selection.
+test("the candidate launcher forwards the Clippy step and Cargo target",async()=>{
   const f=candidateFixture();f.throughRun();
   const runner=f.run.candidate.runner;
-  let target:string|undefined;
   f.run.candidate.runner=request=>{
     assert.equal(request.owned.NTS_GATE_STEPS,"clippy");
-    target=clippyTarget(request.owned.CARGO_TARGET_DIR!);
+    assert.equal(request.owned.CARGO_TARGET_DIR,f.run.target);
     return runner(request);
   };
   const ran=await f.run.execute(["build","clippy"],{env:f.base});
   assert.equal(ran.state,"green",ran.message);
-  assert.equal(target,join(f.run.target,"clippy"));
-  assert.equal(f.run.files.existsSync(join(f.run.target,"debug")),false);
+  assert.deepEqual(ran.steps.map(step=>step.name),["build","clippy"]);
 });
 
 test("synchronous transaction and asynchronous candidate launchers share output and child receipts",async()=>{

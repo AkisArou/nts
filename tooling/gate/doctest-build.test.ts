@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {TEST_PROFILE_MANIFEST,testInvocation} from './test-profile.ts';
-import {assertDoctestPreparation} from './doctest-preparation.ts';
+import {assertDoctestPreparation} from './doctest-preparation-receipt.ts';
 import {ownMemory} from './test-memory.ts';
 import {randomUUID} from 'node:crypto';
 import {spawnTest} from './test-wait.ts';

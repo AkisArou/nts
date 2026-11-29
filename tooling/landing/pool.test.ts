@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
+import { advanceMain } from "./git.ts";
 import { describePool, IDLE_LIMIT_MS, type Pool, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM, type PoolOptions } from "./pool.ts";
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
 import { workerPresence as readPresence, workerPresenceFile } from "./pool-presence.ts";
@@ -34,6 +35,24 @@ const workerPresence=(tree:string,branch:string)=>{
 };
 
 const names = (p: Pool) => p.trees().map(t => `${t.name} ${t.state}${t.branch ? ` ${t.branch}` : ""}`);
+
+test("observed Git refuses the update-ref -m fast-forward and leaves refs untouched", t => {
+  const { s } = pool(t, 0);
+  const main = "refs/heads/main", base = s.main(), ref = "refs/heads/control";
+  const tip = s.create(base, "tip", new Map(s.snapshot(base).files));
+  s.checkout(s.root, base, null);
+  s.git(["update-ref", ref, tip]);
+  assert.equal(s.resolve(ref), tip);
+  const before = new Map(s.refs);
+  assert.throws(() => advanceMain(s.gitView, base, tip), {
+    message: `unexpected effect: Git update-ref -m landing: fast-forward ${main} ${tip} ${base}`,
+  });
+  assert.deepEqual(s.refs, before);
+  assert.notEqual(s.command(["update-ref", "-d", ref, base]).status, 0);
+  assert.equal(s.resolve(ref), tip);
+  s.git(["update-ref", "-d", ref, tip]);
+  assert.equal(s.resolve(ref), undefined);
+});
 
 test('pool inventory, input linking and ownership observations do not hold the shared capacity lock',t=>{
   const f=pool(t,0);let checks=0;

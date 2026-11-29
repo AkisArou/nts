@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { decideStart, type Waiter } from "../gate/live-admission.ts";
 import { gib } from "../gate/memory-ledger.ts";
 import { ProgressBound, stepBound, stepBoundReason } from "../gate/step-bound.ts";
 import { jobReservation, peakReservation, type CostHistory } from "../gate/step-scheduling.ts";
@@ -13,12 +12,7 @@ import { observedRun, testReservation } from "./run-observations-fixture.ts";
 const buildWidth = STEPS.find(row => row.name === "build")!.slots;
 const buildKey = "landing-build";
 const emptyHistory: CostHistory = { steps: new Map(), jobs: new Map() };
-const waiter = (id: string, rank: Waiter["rank"], arrived: number): Waiter =>
-  ({ id, rank, arrived, pid: arrived, boot: "boot", start: String(arrived), what: id });
-const available = (availableGiB: number) =>
-  ({ availableBytes: availableGiB * 2 ** 30, memoryFullAvg10: 0, landingChargeBytes: null, landingP90Bytes: 0 });
-
-test("memory the run waits for is a hold, never a verdict: the build waits its turn in the ledger, at the landing check's priority, and its gate run takes its reservation over", async () => {
+test("the landing build logs its memory wait and hands its reservation to the gate", async () => {
   const f = observedRun(), build = testReservation("build");
   const history: CostHistory = { ...emptyHistory, jobs: new Map([
     [buildKey, { basis: "worker", observations: [{ width: buildWidth, peak: Math.floor(8 * 2 ** 30 / 1.25) }] }],
@@ -27,26 +21,18 @@ test("memory the run waits for is a hold, never a verdict: the build waits its t
   const bytes = sizing.bytes * buildWidth;
   assert.equal(sizing.basis, "measured");
   assert.equal(gib(bytes), "8.0 GiB");
-  const trace: string[] = [];
-  const holding = waiter("holder", "landing", 1), asking = waiter("build", "landing", 2);
   f.effects.reserve = async (request, options) => {
     assert.deepEqual([request.key, request.units, options?.env?.NTS_MEMORY_PRIORITY], [buildKey, buildWidth, "landing"]);
     assert.match(request.what, /^landing build of [0-9a-f]{12}$/);
-    const before = decideStart(asking, [], available(3));
-    assert.equal(before.start, false);
-    options?.report?.(`memory: ${request.what} waits for ${gib(bytes)} (landing): ${before.reason}`);
-    assert.equal(holding.rank, asking.rank);
-    trace.push("holder ended after build asked");
-    assert.equal(decideStart(asking, [], available(61)).start, true);
+    // Admission policy is covered by live-admission.test.ts.
+    options?.report?.(`memory: ${request.what} waits for ${gib(bytes)} (landing): 3.0 GiB of room is below the 4.0 GiB start floor`);
     options?.report?.(`memory: ${request.what} admitted with ${gib(bytes)} after 1 s`);
-    trace.push("build admitted");
     return build;
   };
   const originalRunner = f.candidate.runner;
   f.candidate.runner = request => {
     assert.equal(request.owned.NTS_MEMORY_HANDOVER, build.id);
     assert.equal(build.active(), true);
-    trace.push("runner took build");
     return originalRunner(request, undefined, {}, {
       stdout: `memory: gate run observed took over landing build of ${f.commit.slice(0, 12)}'s reservation of ${gib(bytes)}\n`,
     });
@@ -58,7 +44,6 @@ test("memory the run waits for is a hold, never a verdict: the build waits its t
   const gate = f.files.readFileSync(join(f.run, "gate.log"), "utf8");
   assert.match(gate, /gate run observed took over landing build of [0-9a-f]{12}'s reservation of 8\.0 GiB/);
   assert.doesNotMatch(gate, /memory: .* drew /);
-  assert.deepEqual(trace, ["holder ended after build asked", "build admitted", "runner took build"]);
   assert.equal(build.active(), false);
 });
 
@@ -103,19 +88,13 @@ test("the selection hands its reservation on with no admission gap: the build ta
   }
 });
 
-test("an agent-priority run (check.ts rerun) yields its unused reservation to a service run on one ledger", async () => {
+// memory-ledger.test.ts covers an admitted agent yielding to a waiting landing.
+test("reruns and service runs request their own priority and release their own reservation", async () => {
   const agent = observedRun("/agent"), service = observedRun("/service");
   const here = testReservation("agent"), landing = testReservation("landing");
-  const line: Waiter[] = [];
-  const order: string[] = [];
   const agentStarted = Promise.withResolvers<void>(), releaseAgent = Promise.withResolvers<void>();
-  const reserve = (id: string, held: typeof here): typeof agent.effects.reserve => async (_request, options) => {
-    const rank = options?.env?.NTS_MEMORY_PRIORITY as Waiter["rank"];
-    const waiting = waiter(id, rank, line.length + 1);
-    line.push(waiting);
-    assert.equal(decideStart(waiting, line, available(5)).start, true);
-    line.splice(line.indexOf(waiting), 1);
-    order.push(`admitted ${rank}`);
+  const reserve = (rank: "agent" | "landing", held: typeof here): typeof agent.effects.reserve => async (_request, options) => {
+    assert.equal(options?.env?.NTS_MEMORY_PRIORITY, rank);
     return held;
   };
   agent.effects.reserve = reserve("agent", here);
@@ -131,16 +110,14 @@ test("an agent-priority run (check.ts rerun) yields its unused reservation to a 
     await agentStarted.promise;
     assert.equal(here.active(), true);
     assert.equal((await service.execute(["build"])).state, "green");
-    assert.equal(here.active(), true, "the service was admitted while the rerun still held its grant");
-    assert.deepEqual(order, ["admitted agent", "admitted landing"]);
+    assert.equal(here.active(), true, "service completion leaves the rerun's grant active");
     assert.equal(landing.active(), false);
   } finally { releaseAgent.resolve(); }
   assert.equal((await agentRun).state, "green");
   assert.equal(here.active(), false);
-  assert.deepEqual(line, []);
 });
 
-test("a tree with no history admits its landing build by live use, without guessing a share per cargo job", async () => {
+test("unmeasured build sizing uses the live basis and the landing forwards the acquired grant", async () => {
   const f = observedRun();
   const sized = jobReservation(emptyHistory, buildKey, "worker");
   assert.deepEqual(sized, { bytes: 0, basis: "live" });
@@ -151,7 +128,6 @@ test("a tree with no history admits its landing build by live use, without guess
   const held = testReservation("unmeasured", { bytes: peakReservation([1]) });
   f.effects.reserve = async request => {
     assert.deepEqual([request.key, request.units], [buildKey, buildWidth]);
-    assert.equal(decideStart(waiter(buildKey, "landing", 1), [], available(10)).start, true);
     return held;
   };
   assert.equal((await f.execute(["build", "rustfmt"])).state, "green");

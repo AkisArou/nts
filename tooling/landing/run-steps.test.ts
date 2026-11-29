@@ -8,10 +8,10 @@ import { build } from "../gate/build.ts";
 import { clippyTarget } from "../gate/build-targets.ts";
 import { ENVIRONMENT_EXPERIMENT } from "../gate/canonical-environment.ts";
 import { ENVIRONMENT_CONTEXT } from "../differential/oracle-seal/main.ts";
-import { assertDoctestPreparation, prepareGateDoctests } from "../gate/doctest-preparation.ts";
+import { assertDoctestPreparation } from "../gate/doctest-preparation-receipt.ts";
+import { prepareGateDoctests } from "../gate/doctest-preparation.ts";
 import { FAIL_FAST_STOP } from "../gate/fail-fast.ts";
 import { plannedGateSteps } from "../gate/program-oracle-consumers.ts";
-import { waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
 import { STEPS } from "../gate/step-table.mjs";
 import { GNU_CPU_MEASURE, STEP_CPU_MEASURE } from "../gate/step-time.ts";
 import { assertTestArtifact, testInvocation } from "../gate/test-profile.ts";
@@ -287,24 +287,21 @@ test("a failing step refuses the change and names itself and its log first", asy
   assert.match(ran.message, /; logs \S+$/);
 });
 
-test("the first red step cancels the running rest within the bound, and every row and log stays readable", async () => {
+// scopes/stop.test.ts exercises the runner's actual cancellation and drain.
+test("a fail-fast landing attributes stopped steps to the first failure and retains their logs", async () => {
   const f = observedRun(), runner = f.candidate.runner;
-  f.effects.candidate = async (_node, request) => {
-    if (request.command[0] !== "sh") return f.candidate.build(request);
+  f.candidate.runner = request => {
     assert.equal(request.owned.NTS_GATE_FAIL_FAST, "1");
     const log = join(request.run, "examples.log");
     f.files.writeFileSync(log, "examples: waits for ever\n");
-    let occupied: 0 | 1 = 1, sampledMs = 0;
-    await waitForEmptyCgroup(() => occupied, { now: () => sampledMs, wait: async () => { sampledMs += 10; occupied = 0; } });
     return runner(request, [
-      { name: "examples", verdict: "NOT RUN", stopped: true, log, wall: sampledMs / 1000 },
+      { name: "examples", verdict: "NOT RUN", stopped: true, log },
       { name: "outcomes", verdict: "FAIL" },
     ], { interrupted: FAIL_FAST_STOP, fail_fast: true });
   };
   const ran = await f.execute(["build", "examples", "outcomes"]);
   assert.equal(ran.state, "red", ran.message);
   const examples = ran.steps.find(s => s.name === "examples")!;
-  assert.ok(examples.wall !== undefined && examples.wall < 30);
   assert.equal(examples.verdict, "NOT RUN");
   assert.equal(examples.cancelledBy, "outcomes");
   assert.equal(examples.reason, "cancelled: outcomes FAIL");

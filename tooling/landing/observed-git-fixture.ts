@@ -110,10 +110,20 @@ export function observedGit(dir: string, files: Files, clock: () => number) {
         return success([...refs].filter(([name]) => name.startsWith(last)).sort().map(([name, id]) =>
           format.slice(9).replace("%(refname)", name).replace("%(objectname)", id)).join("\n"));
       }
-      case "update-ref":
-        if (flags[0] === "-d") refs.delete(flags[1]!);
-        else refs.set(flags[0]!, flags[1]!);
-        return success();
+      case "update-ref": {
+        const [first, second, third] = flags;
+        if (first === "-d" && second?.startsWith("refs/")
+          && (flags.length === 2 || (flags.length === 3 && /^[0-9a-f]{40}$/.test(third!)))) {
+          if (third !== undefined && refs.get(second) !== third) return failure(`unexpected old value for ${second}`);
+          refs.delete(second);
+          return success();
+        }
+        if (flags.length === 2 && first?.startsWith("refs/") && second !== undefined && /^[0-9a-f]{40}$/.test(second)) {
+          refs.set(first, second);
+          return success();
+        }
+        return missingCall("Git " + args.join(" "));
+      }
       case "rev-list": {
         const [base, tip] = last.split(flags.includes("--left-right") ? "..." : "..") as [string, string];
         return success(flags.includes("--left-right") ? `${range(tip, base).length}\t${range(base, tip).length}` : range(base, tip).join("\n"));

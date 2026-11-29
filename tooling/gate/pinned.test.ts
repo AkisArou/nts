@@ -71,7 +71,7 @@ for (const status of [0, 23]) for(const docs of [false,true])test(`pinned Cargo 
   const directory = testScratch(t, "pinned-admission"), root = join(directory, "repo"), tree = join(directory, "tree");
   const target = join(directory, "target"), bin = join(directory, "bin");
   mkdirSync(join(root, "tooling/gate"), {recursive:true});mkdirSync(bin);
-  copyModuleClosure(["tooling/gate/canonical-environment.ts", "tooling/gate/admit.ts", "tooling/inputs/linker.ts", "tooling/gate/build.ts","tooling/gate/doctest-preparation.ts","tooling/gate/affinity/main.ts"], root);
+  copyModuleClosure(["tooling/gate/canonical-environment.ts", "tooling/gate/admit.ts", "tooling/inputs/linker.ts", "tooling/gate/build.ts","tooling/gate/doctest-preparation-receipt.ts","tooling/gate/affinity/main.ts"], root);
   writeFileSync(join(root,'Cargo.toml'),'[workspace]\n'+readFileSync(TEST_PROFILE_MANIFEST,'utf8').split(/(?=^\[)/m).find(part=>part.startsWith('[profile.nts-dev]')));
   writeFileSync(join(root, "tooling/gate/pinned.sh"), script);
   writeFileSync(join(root,'tooling/gate/affinity/main.ts'),'');
@@ -116,7 +116,7 @@ for(const entry of readLedger(process.env.NTS_MEMORY_LEDGER).admitted){
   assert.equal(admittedEntry(process.env.NTS_MEMORY_LEDGER,entry.id),null,'a live build owner survives gate entry');
 }
 console.log('GATE after build owner exited');
-${docs?`const {assertDoctestPreparation}=await import('./tooling/gate/doctest-preparation.ts');assertDoctestPreparation({CARGO_TARGET_DIR:process.env.CARGO_TARGET_DIR,NTS_DOCTEST_PREPARATION:${JSON.stringify(join(directory,'run/doctest-build.json'))}});`:''}
+${docs?`const {assertDoctestPreparation}=await import('./tooling/gate/doctest-preparation-receipt.ts');assertDoctestPreparation({CARGO_TARGET_DIR:process.env.CARGO_TARGET_DIR,NTS_DOCTEST_PREPARATION:${JSON.stringify(join(directory,'run/doctest-build.json'))}});`:''}
 JS
 `);
   git("init","-q");git("add",".");git("commit","-qm","candidate");const candidate=git("rev-parse","HEAD");
