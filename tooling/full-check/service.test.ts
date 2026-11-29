@@ -13,7 +13,7 @@ import {censusReport} from "./census-log-fixture.ts";
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync} from "node:fs";
+import {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
 import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
@@ -34,7 +34,6 @@ import {emptyState, readCount, readState, writeState, newTask, type CountRecord,
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {Git} from "./git.ts";
-import {removable as makeRemovable} from '../gate/run-temporary.ts';
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
 import {censusFailureIdentity,readFailureIdentities,readSummary,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
@@ -710,49 +709,18 @@ async function recordAndApply(fx: Harness, part: Part = "core"): Promise<void> {
 const remoteVerified = (repo: Repository) => repo.git.run(["ls-remote", "origin", "refs/heads/verified"]).split("\t")[0] || null;
 const verified = (repo: Repository) => repo.git.commit("refs/heads/verified");
 
-test("housekeeping removes an aged sealed tree without following its link into a read-only store, then runs the core", async t => {
+test("controller housekeeping leaves aged run folders to the hourly sweep", async t => {
   const repo = repository(t), commit = repo.commit({"a.txt":"1\n"},"first");
   const fx = harness(repo, fakeGate(repo));
-  const run = join(repo.layout.runs,"aged-sealed-run"), sealed = join(run,"tmp/oracle-dependencies/node-26/tree/pkg");
-  const store = join(repo.root,"read-only-store"), file = join(store,"keep");
-  mkdirSync(sealed,{recursive:true}); mkdirSync(store);
-  writeFileSync(file,"the store stays untouched\n");
-  writeFileSync(join(sealed,"input.js"),"export const value = 7;\n",{mode:0o444});
-  symlinkSync(store,join(sealed,"store"));
+  const run = join(repo.layout.runs,"aged-run");
+  mkdirSync(run,{recursive:true});
+  const log=join(run,"run.log");
+  writeFileSync(log,"old\n");
   const old = new Date(fx.now().getTime()-4*86_400_000);
-  utimesSync(run,old,old);
-  try {
-    for (const dir of [run,join(run,"tmp/oracle-dependencies"),sealed,store]) chmodSync(dir,0o555);
-    chmodSync(file,0o444);
-    assert.equal(await cycle(fx),"core");
-    assert.equal(existsSync(run),false);
-    assert.equal(lstatSync(store).mode&0o777,0o555,"the directory link was never followed");
-    assert.equal(lstatSync(file).mode&0o777,0o444);
-    assert.equal(readFileSync(file,"utf8"),"the store stays untouched\n");
-    assert.equal(verified(repo),commit);
-  } finally { makeRemovable(repo.root); }
-});
-
-test("housekeeping names a folder it cannot remove and continues to the other folders and core", async t => {
-  const repo = repository(t), commit = repo.commit({"a.txt":"1\n"},"first");
-  const fx = harness(repo, fakeGate(repo)), paths = ["aged-a","aged-b"].map(name=>join(repo.layout.runs,name));
-  const old = new Date(fx.now().getTime()-4*86_400_000);
-  for (const path of paths) { mkdirSync(path,{recursive:true}); writeFileSync(join(path,"input"),"old\n"); utimesSync(path,old,old); }
-  const log = fx.log;
-  fx.log = line => {
-    log(line);
-    // Release the filesystem obstruction on the actual failure report, so
-    // the next folder and the core's new run can be written, in either order.
-    if (line.startsWith("kept run ")) chmodSync(repo.layout.runs,0o755);
-  };
-  try {
-    chmodSync(repo.layout.runs,0o555);
-    assert.equal(await cycle(fx),"core");
-    const kept = paths.filter(path=>existsSync(path));
-    assert.equal(kept.length,1,"only the failed removal is left behind");
-    assert.ok(fx.lines.some(line=>line.startsWith(`kept run ${kept[0]}:`)&&line.includes("EACCES")),fx.lines.join("\n"));
-    assert.equal(verified(repo),commit);
-  } finally { chmodSync(repo.layout.runs,0o755); makeRemovable(repo.root); }
+  utimesSync(log,old,old);utimesSync(run,old,old);
+  assert.equal(await cycle(fx),"core");
+  assert.equal(readFileSync(log,"utf8"),"old\n");
+  assert.equal(verified(repo),commit);
 });
 
 test('benchmark ownership blocks wide work beyond the nightly idle deadline and releases it on completion',async t=>{

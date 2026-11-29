@@ -5404,3 +5404,16 @@ accepted revision, pending rows and red rows with their band; a rise past the
 band reds the core and takes the bisect and revert route; a lost count is red
 when the row ran, held when the instrument failed; the C plus LLVM cost per
 main is measured, and LLVM's place decided from it.
+
+## Full-check run folders are swept (11-29)
+
+The owner approved aged full-check run folders as a standing sweep kind on
+11-20 (`fullcheck-old-runs-disk-20261120`). #922 moved removal from the
+controller to the hourly sweep. A folder and its entries must stay unchanged
+for the three days declared in `keep.json`. The sweep keeps the latest target,
+controller run references, and runs with a live unit or process owner. Human
+citations in committed `docs/records/` or in open issues and their comments
+also protect runs. Tool-written benchmark results can retain executable paths
+as provenance after their run folders expire. A wildcard citation requires a
+named run prefix. The sweep refreshes citations once per batch and local
+guards before each removal. An unavailable observation keeps the folder.

@@ -8,7 +8,8 @@ export type TargetLock={path:string;owner:string};
 export type TargetDeclaration=string|{tree:string;lock:TargetLock};
 export type Keep = (
   | { kind: "kept" | "pool" | "pins"; why: string; writer?: string }
-  | { kind: "runs" | "logs"; who: string; why: string; writer?: string }
+  | { kind: "runs"; who: string; why: string; writer?: string; runLogs?: { kind: 'logs'; days: number } }
+  | { kind: "logs"; who: string; why: string; writer?: string }
   | { kind: "scratch"; writer: string; days?: number }
   | { kind: "folders" | "issue-scratch"; why: string; folders: Record<string, Keep> }
 ) & { targets?: Record<string, TargetDeclaration>; targetScratch?: Record<string,string>; legacyTargetScratch?: string[]; gateRunRoot?:true };
@@ -19,6 +20,8 @@ export function readKeep(file = KEEP_FILE): Record<string, Keep> {
   const value = JSON.parse(readFileSync(file, "utf8")) as Record<string, Keep>;
   const inside = (path: string) => path !== "" && !isAbsolute(path) && path.split("/").every(part => part !== "" && part !== "." && part !== "..");
   const check = (name: string, keep: Keep, top = false) => {
+    if('runLogs' in keep && (name!=='nts-full-check'||keep.kind!=='runs'||keep.runLogs?.kind!=='logs'||
+      !Number.isSafeInteger(keep.runLogs.days)||keep.runLogs.days<=0))throw Error(`${file}: ${name} has an invalid full-check run log rule`);
     if(keep.gateRunRoot!==undefined&&(keep.gateRunRoot!==true||keep.kind!=='logs'))throw Error(`${file}: ${name} gateRunRoot requires a logs rule and true`);
     if(keep.targetScratch!==undefined||keep.legacyTargetScratch!==undefined){
       if(!top||keep.kind!=='pool')throw Error(`${file}: ${name} scratch declarations require a top-level pool`);
@@ -100,6 +103,8 @@ const RECORDS=acceptedRevisionData(new URL('../../docs/records/',import.meta.url
 const RESULTS=acceptedRevisionData(new URL('../../results/',import.meta.url));
 const DOCS=acceptedRevisionData(new URL('../../docs/',import.meta.url));
 const FOLDER_PATTERN='nts-scratch/[1-9][0-9]*|nts-[1-9][0-9]*-scratch';
+export const FULL_CHECK_RUNS='nts-full-check/runs';
+export const FULL_CHECK_RUN_NAME=/^[A-Za-z0-9_-]+$/;
 const HOME_PREFIXES=['~/.cache/','$HOME/.cache/','${HOME}/.cache/'];
 export type Unreadable={error:string};
 
@@ -123,6 +128,21 @@ export function readScratchRecordCitations(reader:AcceptedRevision,cache:string)
   if(typeof records!=='string')return records;
   if(typeof results!=='string')return results;
   return scratchRecordCitations(records+'\n'+results,cache);
+}
+
+/** A cache-relative run path also matches its absolute and home spellings.
+ * A trailing wildcard can cite a family of runs, such as wide-probe-*. */
+export function fullCheckRunCitations(text:string):RegExp[]{
+  const names=new Set<string>();
+  for(const [,name] of text.matchAll(/(?:^|[^\w.-])nts-full-check\/runs\/([A-Za-z0-9_-]+\*?)(?=\/|$|\*\*|[\s`"'<>),;:\]}.])/g))if(name)names.add(name);
+  return [...names].map(name=>new RegExp('^'+name.replace(/\*$/,'[A-Za-z0-9_-]*')+'$'));
+}
+
+export function readFullCheckRunCitations(reader:AcceptedRevision):RegExp[]|Unreadable{
+  // A published result can describe a temporary executable without needing
+  // that executable or its run folder to remain available.
+  const text=reader.grep(RECORDS,FULL_CHECK_RUNS+'/');
+  return typeof text==='string'?fullCheckRunCitations(text):text;
 }
 
 /** A committed record, whole: a relative path cites only beside its own root.

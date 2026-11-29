@@ -75,7 +75,7 @@ import {declaredRunRoots,readKeep} from './keep.ts';
 import { spawnSync } from "node:child_process";
 import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +92,6 @@ import { prepareTree } from "../landing/service.ts";
 import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { removable as makeRemovable } from "../gate/run-temporary.ts";
 import { aim, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
@@ -110,13 +109,11 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
-/** Logs are evidence for three days (docs/workflow.md, The machine). */
-export const KEEP_RUNS_MS = 3 * DAY;
 const HELD_RETRY_MS = HOUR / 2;
 /** Oldest outstanding main change; measured core-cycle basis in docs/workflow.md. */
 export const STALE_VERIFIED_MS = 2 * HOUR;
@@ -289,7 +286,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   for (const part of ["core", "wide"] as const) {
     if(part==="wide"&&benchmark)continue;
     const red = state[part].last_run;
-    if (red?.verdict === "red" && red.search?.result.startsWith("held") && now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS) {
+    if (heldCulpritSearch(red) && now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS) {
       holds(state, `the ${part} culprit search goes first`);
       await findCulprit(fx, state, part, red);
       writeState(fx.layout.state, state);
@@ -549,7 +546,11 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
     state.searching = { part, commit: red.commit, run: red.run, probes: {} };
     writeState(fx.layout.state, state);
   }
-  red.search = { result: await searchAndRevert(fx, state, part, red, new Map()), at: fx.now().toISOString() };
+  const result = await searchAndRevert(fx, state, part, red, new Map());
+  const probeRuns = result.startsWith('held') ? [...new Set([
+    ...(red.search?.probe_runs ?? []), ...Object.values(state.searching?.probes ?? {}).map(probe=>probe.run).filter(Boolean),
+  ])] : [];
+  red.search = { result, at: fx.now().toISOString(), ...(probeRuns.length ? {probe_runs:probeRuns} : {}) };
   delete state.searching;
   writeState(fx.layout.state, state);
   await followCulpritAction(fx, state);
@@ -1763,33 +1764,12 @@ function clearCulprits(fx: Effects, state: State, part: Part, green: string): vo
   });
 }
 
-/** Old runs and probes go, but not the runs records or a night's run still work from; landed reverts lose the ref that kept them; verified is pushed. */
+/** Retain the probe cache, drop landed refs and push verified. The hourly sweep owns the run folders. */
 function housekeeping(fx: Effects, state: State): void {
   const now = fx.now().getTime();
-  const kept = new Set([state.core.last_run?.run, state.wide.last_run?.run, state.core.last_green?.run, state.wide.last_green?.run]);
-  for (const probe of Object.values(state.searching?.probes ?? {})) kept.add(probe.run);
-  for (const part of PARTS) {
-    const records = state[part].records;
-    if (recording(records) || records?.outcome === "recording") kept.add(records.run);
-    if (following(records)) kept.add(dirname(records.delta));
+  if(!state.searching && !PARTS.some(part=>heldCulpritSearch(state[part].last_run))){
+    state.probes = state.probes.filter(p => now - Date.parse(p.at) <= 7 * DAY);
   }
-  kept.add(state.benchmarks_due?.measuring?.run);
-  if (publishing(state.bench)) kept.add(state.bench.run);
-  if (existsSync(fx.layout.runs)) {
-    // run.mjs points runs/latest at its newest run; a link is judged by its own age.
-    for (const name of readdirSync(fx.layout.runs)) {
-      const path = join(fx.layout.runs, name);
-      if (kept.has(path)) continue;
-      try {
-        if (now - lstatSync(path).mtimeMs <= KEEP_RUNS_MS) continue;
-        makeRemovable(path);
-        rmSync(path, { recursive: true, force: true });
-      } catch (error) {
-        fx.log(`kept run ${path}: cannot remove: ${message(error)}`);
-      }
-    }
-  }
-  state.probes = state.probes.filter(p => now - Date.parse(p.at) <= 7 * DAY);
   const main = fx.git.commit("refs/heads/main");
   if (main) {
     dropLandedRefs(fx, main, now);
@@ -1931,7 +1911,12 @@ function production(options: { schedule: Schedule }): Effects {
 /** The count's effects on this machine: it reads the controller's state, and writes only the count's own file. */
 function countEffects(layout: Layout): CountEffects {
   return {
-    count: () => countMachine({ ...gather(ROOT), held: recordingPins(readState(layout.state)) }),
+    count: () => {
+      let held: string[] | {error:string};
+      try{held=recordingPins(readState(layout.state,true));}
+      catch(error){held={error:message(error)};}
+      return countMachine({ ...gather(ROOT), held });
+    },
     sweep: removable => sweepLeftovers(removable, join(homedir(), ".cache")),
     stopSlices: stoppable => stopCountedSlices(stoppable),
     prunePool: () => pruneLines(new Pool(POOL_HOME, { root: sharedCheckout(ROOT) }).prune()),

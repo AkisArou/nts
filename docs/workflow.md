@@ -1838,7 +1838,8 @@ the tooling strict checker owns the source's type checking.
   is not a real directory of this user at exactly `bin/<64 hex>`. Its line
   names the folder's size and the facts it saw. `bin-v2` is never a candidate.
 - **No evidence folders.** The landing check's and the full check's logs are
-  the evidence; each keeps three days of them. A control or a bisect is a
+  the evidence. The landing check keeps three days of logs, and the full
+  check retains runs under the hourly sweep's rules below. A control or a bisect is a
   pinned compiler, not a tree: `node tooling/conformance/pin.ts <rev>` builds
   `~/.cache/nts-pins/<12 hex>/nts`.
 - **A gate temporary ends with its run.** One run temporary owner closes after
@@ -1919,14 +1920,25 @@ the tooling strict checker owns the source's type checking.
   Rules alone let 1,364 branches, 185
   worktrees and 120 GB of evidence folders pile up by 11-06; a red step does
   not.
-- **The full check removes four kinds of leftover itself,** each hour before
-  it counts: what a stopped run left in a tool's scratch root past that
-  root's age in `keep.json`, with nothing inside it changed since; its own
-  pins of commits that are neither `main` nor `verified`, a day old and named
-  by no task; the logs of gates run by hand (`~/.cache/nts-gate/runs`) and
-  inner runs (`~/.cache/nts-inner`)
-  past three days, with nothing inside them changed for those three days;
-  and an empty nts slice bound to no active unit, stopped by name.
+- **The full check sweeps its approved leftovers** each hour before
+  it counts. It removes scratch left by stopped runs past the root's age in
+  `keep.json` once everything inside has settled for that long. It removes
+  its day-old pins of commits outside `main` and `verified` that no task names.
+  It removes hand-run gate logs (`~/.cache/nts-gate/runs`) and inner run logs
+  (`~/.cache/nts-inner`) past three days if nothing inside changed in that
+  time. It removes full-check run folders past their declared age in
+  `keep.json` and legacy gate pins once pre-move runners can no longer use
+  them. It stops an empty nts slice bound to no active unit by name.
+  The hourly sweep owns full-check run retention. It keeps and names a run
+  if an entry changed within the age window, a committed `docs/records/`
+  entry or an open issue (including its comments) cites it, `runs/latest`
+  points to it, the controller still references it, or a live unit or process
+  uses it. A process can hold a run through its working directory, executable or an
+  open file. An unavailable observation keeps the run. Paths stored as
+  benchmark provenance can age out with their run. A wildcard citation
+  requires a named run prefix. The sweep refreshes the citation snapshot
+  once before removing any folders and reads the local guards again before
+  each removal.
   Build output and raw cost retention use their separate owners above.
   Everything else the count only reports.
 - **A closed issue's scratch is pruned by hand to what its records cite**
@@ -3243,17 +3255,19 @@ death; an absent timestamp remains explicit after forced termination.
 - **This workflow** (11-06): the landing check, the full check after
   landing, tasks that land within a day, agents per task, and the fresh start
   ([log](records/notebooks/decisions-log.md#fresh-start-11-06)).
-- **The full check sweeps five kinds of leftover** (11-08, 11-09, 11-10,
-  11-20): stopped runs' scratch past its age by `keep.json`'s rule, its own
+- **The full check sweeps approved leftovers** (11-08, 11-09, 11-10,
+  11-20, 11-29): stopped runs' scratch past its age by `keep.json`'s rule, its own
   pins of commits that are neither `main` nor `verified`, the logs of gates
-  run by hand past three days, the legacy `nts-gate/bin` gate pins once
+  run by hand past three days, full-check run folders past their declared
+  age with the hourly sweep's retention guards, the legacy `nts-gate/bin` gate pins once
   `verified` contains #907's move and no pre-#907 gate is alive, and an empty
   nts slice bound to no active unit and older than the count's hour, stopped
-  by name; every other red line stays report-only
+  by name. Every other red line stays report-only
   ([log](records/notebooks/decisions-log.md#the-full-check-sweeps-11-08),
   [log](records/notebooks/decisions-log.md#hand-run-gate-logs-are-swept-11-09),
   [log](records/notebooks/decisions-log.md#the-full-check-stops-empty-unbound-nts-slices-11-10),
-  [log](records/notebooks/decisions-log.md#legacy-gate-pins-are-swept-11-20)).
+  [log](records/notebooks/decisions-log.md#legacy-gate-pins-are-swept-11-20),
+  [log](records/notebooks/decisions-log.md#full-check-run-folders-are-swept-11-29)).
 - **Streams, groups and tasks** (11-10): a stream holds foundation and theme
   groups; a group names its design and rows or executable contracts and
   holds independently landable tasks. Only a ready leaf carries `task`.

@@ -32,11 +32,14 @@ export type RunRecord = {
   ended_at?: string;
   failed: string[];
   reason?: string;
-  /** What the culprit search made of a red run, and when; "held" is searched again. */
-  search?: { result: string; at: string };
+  /** What the culprit search made of a red run, and when. Held searches keep their probe history until resumed and decided. */
+  search?: { result: string; at: string; probe_runs?: string[] };
   /** A green run's pending cases, accepted changes and native refresh requests, as its checks listed them (tooling/records/pending.ts's listedIn). */
   listed?: { pending: number; accepted: number; refresh?:number };
 };
+
+export const heldCulpritSearch = (run?: RunRecord): run is RunRecord & {search:NonNullable<RunRecord['search']>} =>
+  run?.verdict==='red' && run.search?.result.startsWith('held')===true;
 
 /** What the controller is doing now, written before it starts and removed when it ends. */
 export type Doing = { doing: Part | "probe" | "count-seed" | "records" | "benchmarks" | "restarting"; commit: string; since: string };
@@ -250,13 +253,22 @@ export function emptyState(): State {
   return { version: 2, core: {}, wide: {}, culprits: [], probes: [], tasks: [], task_sequence: 0 };
 }
 
-export function readState(file: string): State {
+export function readState(file: string, required = false): State {
   // Import the old controller's last publication only before the new path exists.
   // Older controllers/candidates keep their own file and never overwrite v2.
   const legacy = basename(file) === 'state-v2.json' ? join(dirname(file), 'state.json') : file;
-  const source = existsSync(file) ? file : legacy;
-  if (!existsSync(source)) return emptyState();
-  const value = JSON.parse(readFileSync(source, "utf8")) as Omit<State,'version'|'tasks'|'task_sequence'> & { version: number; records?: RecordsRun; task_sequence?: number; tasks?: Array<TaskRecord | Omit<TaskRecord,'id'|'sequence'>> };
+  let source = file, body: string;
+  try { body = readFileSync(file, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    source = legacy;
+    try { body = readFileSync(legacy, 'utf8'); }
+    catch (error) {
+      if (!required && (error as NodeJS.ErrnoException).code === 'ENOENT') return emptyState();
+      throw error;
+    }
+  }
+  const value = JSON.parse(body) as Omit<State,'version'|'tasks'|'task_sequence'> & { version: number; records?: RecordsRun; task_sequence?: number; tasks?: Array<TaskRecord | Omit<TaskRecord,'id'|'sequence'>> };
   assertStateVersion(value,2,source);
   if (value.version !== 1 && value.version !== 2) throw new Error(`${source}: unknown state version ${String(value.version)}`);
   // One records run for both parts, from before each part kept its own: it was the core's.

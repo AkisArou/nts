@@ -5,6 +5,7 @@
   "nts-landing": { "kind": "runs", "who": "the landing check", "why": "the landing check's tree, target and runs",
     "targets": { "target": "tree", "tree/target": "tree" } },
   "nts-full-check": { "kind": "runs", "who": "the full check", "writer": "tooling/full-check/layout.ts", "why": "the full check's trees, target, state and runs",
+    "runLogs": { "kind": "logs", "days": 3 },
     "targets": { "target": "tree", "tree/target": "tree", "bench/target": "bench", "records/core/target": "records/core", "records/wide/target": "records/wide" } },
   "nts-pins": { "kind": "pins", "writer": "tooling/conformance/pin.ts", "why": "pin.ts's tree, target and lock, and the pins main uses",
     "targets": { "target": { "tree": "tree", "lock": { "path": "build.lock", "owner": "tooling/conformance/pin-lock.ts" } } } },

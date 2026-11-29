@@ -1,4 +1,5 @@
-import {readKeep,declaredTargets,readScratchRecordCitations,type Keep,type DeclaredTarget} from './keep.ts';
+import {readKeep,declaredTargets,readScratchRecordCitations,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
+import {liveRunRetention,newestRun,type RunCitations,type RunRetention} from './run-retention.ts';
 export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from './keep.ts';
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
 import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
@@ -13,13 +14,10 @@ import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts}
 // outside the pool, or ~/.cache holds an nts folder no entry of keep.json
 // keeps, or a node test root a stopped runner left (n<pid in base 36>), or
 // an empty nts slice is bound to no active unit. Each red line names the
-// item and why. It reports; of what it reports, the full check removes
-// five kinds itself (sweep below): what a stopped run left in a tool's
-// scratch root past that root's age, the full check's own pins of commits
-// that are neither main nor verified, the logs of gates run by hand past
-// three days, the legacy gate pins of ~/.cache/nts-gate/bin once no
-// pre-#907 gate can use them (legacy-gate-bin.ts), and an empty nts slice
-// bound to no active unit, stopped by name. Everything else stays a line.
+// item and why. The full check removes aged scratch from stopped runs,
+// its own unused compiler pins, aged gate logs, full-check run folders past
+// their declared age, and legacy gate pins once no pre-#907 gate can use
+// them. It stops an empty nts slice bound to no active unit by name.
 //
 //   node tooling/full-check/count.ts          the lines, exit 0 green, 1 red, 2 not counted
 //
@@ -46,7 +44,7 @@ import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts}
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { OWNER_MARK } from "../conformance/node-environment.ts";
 import { removable as makeRemovable } from "../gate/run-temporary.ts";
@@ -108,7 +106,8 @@ export type CountInput = {
   main: string | null;
   verified: string | null;
   /** The pins the full check's records units record with now (service.ts's recordingPins), by folder name. */
-  held?: string[];
+  held?: string[] | Unavailable;
+  fullCheckRuns?: RunRetention;
   /** The user manager's loaded slices, or why they could not be read. */
   slices: Slice[] | Unavailable;
   /** The names of the user manager's units whose ActiveState is active. */
@@ -126,10 +125,10 @@ export type CountInput = {
   disk?: CountDisk;
 };
 
-/** A leftover of a kind the full check removes itself, and why it is one.
- * `recheck` reads its live facts again just before removal: it returns them
- * as observed, or throws why the folder is kept. */
-export type Removable = { path: string; why: string; recheck?: () => string };
+type PrepareSweep = () => (path: string) => void;
+/** `prepareSweep` reads shared facts once and tests them for each path.
+ * `recheck` reads live facts again just before removal. Either can refuse. */
+export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep; recheck?: () => string };
 /** A slice the count found empty and bound to no active unit: the sweep stops it by name. */
 export type Stoppable = { unit: string; why: string };
 export type CountResult = { verdict: "PASS" | "FAIL" | "INSTRUMENT"; red: string[]; notes: string[]; notices?: string[]; removable: Removable[]; stoppable: Stoppable[] };
@@ -254,8 +253,8 @@ function folders(dir: string, stat: FolderStat = lstatSync): Entry[] {
  * kind. The count judges every declared target's profiles (targetInventory).
  */
 
-export type Context = { cache: string; main: string | null; verified: string | null; held: readonly string[]; now: number; root: string; plan: string; folderStat?: FolderStat;
-  issues:CountInput['issues'];recordCitations:CountInput['recordCitations'] };
+export type Context = { cache: string; main: string | null; verified: string | null; held: readonly string[] | Unavailable; now: number; root: string; plan: string; folderStat?: FolderStat;
+  issues:CountInput['issues'];recordCitations:CountInput['recordCitations'];fullCheckRuns?:RunRetention };
 const days = (ms: number) => (ms / DAY).toFixed(1);
 const display = (path: string, context: Context) => `~/.cache/${relative(context.cache, path)}`;
 /** "3 folders, 1.5 to 9.0 days old (a, b, c)": a group of leftovers as one line, its first names shown. */
@@ -282,22 +281,84 @@ export function writerNames(root: string, writer: string, path: string): boolean
  * A link is the folder's own entry, never a walk into what it points to: a
  * run's link to a shared corpus or package store is not something it writes.
  */
-function settled(path: string, since: number): boolean {
+function settled(path: string, since: number, expectedDevice?: number): boolean {
   const slash = Buffer.from("/");
   const walk = (dir: Buffer): boolean => {
     let names: Buffer[];
     try { names = readdirSync(dir, { encoding: "buffer" }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
+    catch (error) { if (expectedDevice === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
     for (const name of names) {
       const child = Buffer.concat([dir, slash, name]);
       let info;
       try { info = lstatSync(child); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+      catch (error) { if (expectedDevice === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+      if (expectedDevice !== undefined && info.dev !== expectedDevice) throw Error('run contains an entry on another device: '+child.toString());
       if (info.mtimeMs > since || info.isDirectory() && !walk(child)) return false;
     }
     return true;
   };
   return walk(Buffer.from(path));
+}
+
+/** The declared full-check policy is the only service-run folder policy of
+ * this sweep. Size and age never override a positive or unknown guard. */
+function fullCheckLogLines(logs: string, days: number, context: Context, removable: Removable[], notices: string[], notes: string[]): string[] {
+  const before = context.now - days * DAY;
+  const old = folders(logs,context.folderStat).filter(run=>run.name!=='latest' && run.mtimeMs<before);
+  if(!old.length)return [];
+  const retention = context.fullCheckRuns;
+  const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+  const kept = (run: Entry, why: string) => `kept ${display(run.path,context)}: ${why}`;
+  if(!retention){notes.push(...old.map(run=>kept(run,'full-check run observations unavailable')));return [];}
+  const readReferences = () => ({references:retention.references(),latest:newestRun(logs)});
+  let citations: RunCitations, references: ReturnType<typeof readReferences>;
+  try{citations=retention.citations();references=readReferences();}
+  catch(error){notes.push(...old.map(run=>kept(run,errorText(error))));return [];}
+  const referenced = (name: string, live: typeof references) => name===live.latest ? 'target of latest' : live.references.get(name);
+  const cited = (name: string, {records,issues}: RunCitations) => {
+    if(records.some(pattern=>pattern.test(name)))return 'cited by a committed record';
+    const issue = issues.find(row=>row.paths.some(pattern=>pattern.test(name)));
+    return issue ? `cited by open issue #${issue.number}` : undefined;
+  };
+  const prepareSweep = () => {
+    const current = retention.citations();
+    return (path: string) => {
+      const reason = cited(basename(path),current);
+      if(reason)throw Error(reason);
+    };
+  };
+  const physicalRun = (run: Entry) => {
+    const info=lstatSync(run.path);
+    if(!info.isDirectory()||info.uid!==process.getuid?.()||realpathSync(run.path)!==resolve(run.path)||info.dev!==lstatSync(logs).dev)
+      throw Error('not an owned physical run directory');
+    return info;
+  };
+  const checkAge = (run: Entry, info: ReturnType<typeof physicalRun>) => {
+    if(info.mtimeMs>=before||!settled(run.path,before,info.dev))throw Error(`run or an entry changed within ${days} days`);
+  };
+  const lines: string[] = [];
+  for(const run of old){
+    const reason = referenced(run.name,references) ?? cited(run.name,citations)
+      ?? (FULL_CHECK_RUN_NAME.test(run.name) ? undefined : 'unrecognized run name');
+    if(reason){notices.push(kept(run,reason));continue;}
+    try{
+      const identity=physicalRun(run);
+      checkAge(run,identity);
+      retention.assertUnused(run.path);
+      const why=`full-check run logs past their declared ${days}-day age`;
+      lines.push(`${display(run.path,context)}: ${why}`);
+      removable.push({path:run.path,why,prepareSweep,recheck:()=>{
+        const reason=referenced(run.name,readReferences());
+        if(reason)throw Error(reason);
+        retention.assertUnused(run.path);
+        const current=physicalRun(run);
+        if(current.dev!==identity.dev||current.ino!==identity.ino)throw Error('run directory changed since count');
+        checkAge(run,current);
+        return 'uncited, unreferenced, unused and settled';
+      }});
+    }catch(error){notices.push(kept(run,errorText(error)));}
+  }
+  return lines;
 }
 
 /** A pin the full check built (records.ts's runPin), by its provenance. */
@@ -327,6 +388,10 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
     case "runs":
     case "logs": {
       const logs = keep.kind === "runs" ? join(entry.path, "runs") : entry.path;
+      if(keep.kind==='runs' && keep.runLogs && logs===fullCheckLayout(context.cache).runs){
+        lines.push(...fullCheckLogLines(logs,keep.runLogs.days,context,removable,notices,notes));
+        break;
+      }
       const old = folders(logs, context.folderStat).filter(run => run.name !== "latest" && context.now - run.mtimeMs > 3 * DAY);
       if (old.length) lines.push(`${display(logs, context)}: ${aged(old, context)} of ${keep.who}; logs are kept three days`);
       // A service prunes its own runs. Logs no service prunes go once nothing
@@ -341,6 +406,7 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
     case "pins": {
       // A records unit records with its run's pin for hours, while main and
       // verified move past that run: the pin is in use until the unit ends.
+      if(unavailable(context.held)){notes.push(`${display(entry.path,context)}: controller pin references unavailable (${context.held.error})`);break;}
       const used = new Set(["tree", "target", "build.lock", ...[context.main, context.verified].flatMap(sha => sha ? [sha.slice(0, 12)] : []), ...context.held]);
       for (const child of children) {
         if (used.has(child.name) || (child.name.includes(".partial-") && context.now - child.mtimeMs < DAY)) continue;
@@ -497,7 +563,7 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
 
 function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
-    issues:input.issues,recordCitations:input.recordCitations };
+    issues:input.issues,recordCitations:input.recordCitations,fullCheckRuns:input.fullCheckRuns };
   for (const entry of folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name))) {
     const legacy=/^nts-([1-9][0-9]*)-scratch$/.exec(entry.name);
     if(legacy){issueScratch(entry,Number(legacy[1]),context,red,notes);continue;}
@@ -628,12 +694,19 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
  * or kept with the reason.
  */
 export function sweep(removable: readonly Removable[], cache: string): string[] {
-  return removable.map(({ path, why, recheck }) => {
+  const guards = new Map<PrepareSweep, (path: string) => void>();
+  for(const {prepareSweep} of removable){
+    if(!prepareSweep||guards.has(prepareSweep))continue;
+    try{guards.set(prepareSweep,prepareSweep());}
+    catch(error){guards.set(prepareSweep,()=>{throw error;});}
+  }
+  return removable.map(({ path, why, prepareSweep, recheck }) => {
     const shown = `~/.cache/${relative(cache, path)}`, part = relative(cache, path);
     try {
       if (!part || part.startsWith("..") || isAbsolute(part)) throw new Error("outside ~/.cache");
       const info = lstatSync(path);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("not a real folder");
+      if(prepareSweep)guards.get(prepareSweep)!(path);
       // Sized first, so the removal follows its facts' recheck at once.
       const size = recheck === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       const observed = recheck?.();
@@ -773,6 +846,11 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     pulls: pulls.ok ? JSON.parse(pulls.out) as Pull[] : { error: pulls.error },
     issues: issues.ok ? (JSON.parse(issues.out) as { number: number }[]).map(issue => issue.number) : { error: issues.error },
     recordCitations:readScratchRecordCitations(reader,cache),
+    fullCheckRuns:liveRunRetention(repo,fullCheckLayout(cache),args=>{
+      const result=read('gh',args,repo);
+      if(!result.ok)throw Error(result.error);
+      return result.out;
+    }),
     worktrees: parseWorktrees(git(["worktree", "list", "--porcelain"])),
     shared: dirname(git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()),
     cache,
