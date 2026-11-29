@@ -1,4 +1,7 @@
-import {readKeep,declaredTargets,readScratchRecordCitations,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
+import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
+import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations} from './issue-scratch.ts';
+import {once,readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
+import {settled} from './settled.ts';
 import {liveRunRetention,newestRun,type RunCitations,type RunRetention} from './run-retention.ts';
 export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from './keep.ts';
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
@@ -16,8 +19,10 @@ import {allocatedBytes,judgeLegacyPins,liveLegacyGateFacts,type LegacyGateFacts}
 // an empty nts slice is bound to no active unit. Each red line names the
 // item and why. The full check removes aged scratch from stopped runs,
 // its own unused compiler pins, aged gate logs, full-check run folders past
-// their declared age, and legacy gate pins once no pre-#907 gate can use
-// them. It stops an empty nts slice bound to no active unit by name.
+// their declared age, legacy gate pins once no pre-#907 gate can use
+// them, and issue scratch three days after its issue closed when nothing
+// cites it (issue-scratch.ts). It stops an empty nts slice bound to no
+// active unit by name.
 //
 //   node tooling/full-check/count.ts          the lines, exit 0 green, 1 red, 2 not counted
 //
@@ -93,8 +98,11 @@ export type CountInput = {
   pulls: Pull[] | Unavailable;
   /** The numbers of GitHub's open issues, or why they could not be read. */
   issues: number[] | Unavailable;
-  /** Issue scratch paths cited by committed records on the selected main. */
-  recordCitations: string[] | Unavailable;
+  /** Reads the open issues' texts, body and comments (open-issues.ts); the
+   * count reads it once for every kind, the sweep again before removing. */
+  readOpenIssues?: () => readonly OpenIssueText[];
+  /** What the issue-scratch kind reads (issue-scratch.ts); absent keeps every closed issue's folder. */
+  issueScratch?: IssueScratchObservations;
   worktrees: Worktree[];
   /** The shared checkout, ~/Projects/nts. */
   shared: string;
@@ -254,7 +262,11 @@ function folders(dir: string, stat: FolderStat = lstatSync): Entry[] {
  */
 
 export type Context = { cache: string; main: string | null; verified: string | null; held: readonly string[] | Unavailable; now: number; root: string; plan: string; folderStat?: FolderStat;
-  issues:CountInput['issues'];recordCitations:CountInput['recordCitations'];fullCheckRuns?:RunRetention };
+  issues:CountInput['issues'];fullCheckRuns?:RunRetention;
+  /** This count's one read of the open issues' texts, and a fresh read for the sweep. */
+  openIssues:()=>readonly OpenIssueText[];readOpenIssues:()=>readonly OpenIssueText[];
+  /** The issue folders found, judged together once the walk ends. */
+  issueFolders:IssueFolder[] };
 const days = (ms: number) => (ms / DAY).toFixed(1);
 const display = (path: string, context: Context) => `~/.cache/${relative(context.cache, path)}`;
 /** "3 folders, 1.5 to 9.0 days old (a, b, c)": a group of leftovers as one line, its first names shown. */
@@ -274,32 +286,6 @@ export function writerNames(root: string, writer: string, path: string): boolean
   return spellings.some(spelling => text.includes(spelling));
 }
 
-/**
- * Nothing under `path` changed after `since` (its own folder's time aside): no
- * run still writes it. Walked by bytes, as removable() walks: a name that is
- * not UTF-8 would name nothing, and a fresh file under it would go unseen.
- * A link is the folder's own entry, never a walk into what it points to: a
- * run's link to a shared corpus or package store is not something it writes.
- */
-function settled(path: string, since: number, expectedDevice?: number): boolean {
-  const slash = Buffer.from("/");
-  const walk = (dir: Buffer): boolean => {
-    let names: Buffer[];
-    try { names = readdirSync(dir, { encoding: "buffer" }); }
-    catch (error) { if (expectedDevice === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
-    for (const name of names) {
-      const child = Buffer.concat([dir, slash, name]);
-      let info;
-      try { info = lstatSync(child); }
-      catch (error) { if (expectedDevice === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      if (expectedDevice !== undefined && info.dev !== expectedDevice) throw Error('run contains an entry on another device: '+child.toString());
-      if (info.mtimeMs > since || info.isDirectory() && !walk(child)) return false;
-    }
-    return true;
-  };
-  return walk(Buffer.from(path));
-}
-
 /** The declared full-check policy is the only service-run folder policy of
  * this sweep. Size and age never override a positive or unknown guard. */
 function fullCheckLogLines(logs: string, days: number, context: Context, removable: Removable[], notices: string[], notes: string[]): string[] {
@@ -312,7 +298,7 @@ function fullCheckLogLines(logs: string, days: number, context: Context, removab
   if(!retention){notes.push(...old.map(run=>kept(run,'full-check run observations unavailable')));return [];}
   const readReferences = () => ({references:retention.references(),latest:newestRun(logs)});
   let citations: RunCitations, references: ReturnType<typeof readReferences>;
-  try{citations=retention.citations();references=readReferences();}
+  try{citations=retention.citations(context.openIssues);references=readReferences();}
   catch(error){notes.push(...old.map(run=>kept(run,errorText(error))));return [];}
   const referenced = (name: string, live: typeof references) => name===live.latest ? 'target of latest' : live.references.get(name);
   const cited = (name: string, {records,issues}: RunCitations) => {
@@ -321,7 +307,7 @@ function fullCheckLogLines(logs: string, days: number, context: Context, removab
     return issue ? `cited by open issue #${issue.number}` : undefined;
   };
   const prepareSweep = () => {
-    const current = retention.citations();
+    const current = retention.citations(context.readOpenIssues);
     return (path: string) => {
       const reason = cited(basename(path),current);
       if(reason)throw Error(reason);
@@ -431,7 +417,7 @@ function judgeFolder(entry: Entry, keep: Keep, context: Context, removable: Remo
     case "issue-scratch":
       for (const child of children) {
         if(keep.kind==='issue-scratch'&&/^[1-9][0-9]*$/.test(child.name)){
-          issueScratch(child,Number(child.name),context,lines,notes);continue;
+          issueScratch(child,Number(child.name),context);continue;
         }
         const inner = keep.folders[child.name];
         if (!inner) lines.push(`${display(child.path, context)}: kept by no entry of keep.json under ${entry.name}/`);
@@ -464,19 +450,9 @@ function nodeTestRoots(input: CountInput, context: Context): string[] {
   return left.length ? [`~/.cache/n<pid>: ${aged(left, context)}, NODE_TEST_DIR roots left by tooling/conformance/node-environment.ts; a runner removes its own`] : [];
 }
 
-/** Closed issue folders are reported only. They never enter the sweep's
- * removal list: deleting this kind awaits the user's decision. */
-function issueScratch(entry:Entry,issue:number,context:Context,red:string[],notes:string[]):void{
-  const name=relative(context.cache,entry.path);
-  if(!unavailable(context.recordCitations)&&context.recordCitations.includes(name))return;
-  if(!unavailable(context.issues)&&context.issues.includes(issue))return;
-  if(unavailable(context.issues)||unavailable(context.recordCitations)){
-    const reasons=[...(unavailable(context.issues)?['issue state: '+context.issues.error]:[]),
-      ...(unavailable(context.recordCitations)?['committed record citations: '+context.recordCitations.error]:[])];
-    notes.push(`kept ${display(entry.path,context)}: retention not counted (${reasons.join('; ')})`);return;
-  }
-  if(context.now-entry.mtimeMs<=DAY)return;
-  red.push(`${display(entry.path,context)}: issue #${issue} is not open and no committed record cites it; ${days(context.now-entry.mtimeMs)} days old; deletion awaits the user's decision`);
+/** An issue folder, judged with the others once the walk ends (issue-scratch.ts). */
+function issueScratch(entry:Entry,issue:number,context:Context):void{
+  context.issueFolders.push({path:entry.path,folder:relative(context.cache,entry.path),issue});
 }
 
 /** One declared target as the count judges it: its profiles, or why they could not be judged. */
@@ -562,15 +538,19 @@ function incrementalLines(input: CountInput, keep: Record<string, Keep>, context
 }
 
 function cacheLines(input: CountInput, keep: Record<string, Keep>, red: string[], removable: Removable[],notes:string[],notices:string[]): void {
+  const readOpenIssues=input.readOpenIssues??(()=>{throw Error('open issue citations unavailable (not observed)');});
   const context: Context = { cache: input.cache, main: input.main, verified: input.verified, held: input.held ?? [], now: input.now, root: input.root, plan: input.plan, folderStat: input.folderStat,
-    issues:input.issues,recordCitations:input.recordCitations,fullCheckRuns:input.fullCheckRuns };
+    issues:input.issues,fullCheckRuns:input.fullCheckRuns,openIssues:once(readOpenIssues),readOpenIssues,issueFolders:[] };
   for (const entry of folders(input.cache, input.folderStat).filter(entry => ntsCacheName(entry.name))) {
     const legacy=/^nts-([1-9][0-9]*)-scratch$/.exec(entry.name);
-    if(legacy){issueScratch(entry,Number(legacy[1]),context,red,notes);continue;}
+    if(legacy){issueScratch(entry,Number(legacy[1]),context);continue;}
     const rule = keep[entry.name];
     if (!rule) red.push(`${display(entry.path, context)}: an nts folder no rule keeps`);
     else red.push(...judgeFolder(entry, rule, context, removable,notes,notices));
   }
+  const issues=judgeIssueScratch(context.issueFolders,{now:input.now,display:path=>display(path,context),open:input.issues,
+    openIssues:context.openIssues,readOpenIssues,...(input.issueScratch?{observe:input.issueScratch}:{})});
+  red.push(...issues.red);notes.push(...issues.notes);notices.push(...issues.notices);removable.push(...issues.removable);
   targetLines(input, keep, context, red, notes, notices);
   incrementalLines(input, keep, context, red, notes);
   red.push(...nodeTestRoots(input, context));
@@ -845,12 +825,13 @@ export function gather(repo: string, cache = join(homedir(), ".cache"), now = Da
     remote: remote.ok ? remote.out.split("\n").filter(Boolean).map(line => line.split("\t")[1]!.slice("refs/heads/".length)) : { error: remote.error },
     pulls: pulls.ok ? JSON.parse(pulls.out) as Pull[] : { error: pulls.error },
     issues: issues.ok ? (JSON.parse(issues.out) as { number: number }[]).map(issue => issue.number) : { error: issues.error },
-    recordCitations:readScratchRecordCitations(reader,cache),
-    fullCheckRuns:liveRunRetention(repo,fullCheckLayout(cache),args=>{
+    readOpenIssues:()=>readOpenIssueTexts(args=>{
       const result=read('gh',args,repo);
       if(!result.ok)throw Error(result.error);
       return result.out;
     }),
+    issueScratch:liveIssueScratch(repo),
+    fullCheckRuns:liveRunRetention(repo,fullCheckLayout(cache)),
     worktrees: parseWorktrees(git(["worktree", "list", "--porcelain"])),
     shared: dirname(git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()),
     cache,

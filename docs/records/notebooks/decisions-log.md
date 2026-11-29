@@ -5417,3 +5417,18 @@ also protect runs. Tool-written benchmark results can retain executable paths
 as provenance after their run folders expire. A wildcard citation requires a
 named run prefix. The sweep refreshes citations once per batch and local
 guards before each removal. An unavailable observation keeps the folder.
+
+## Closed issues' uncited scratch is swept (11-29)
+
+The owner approved closed issues' uncited scratch as a standing sweep kind on
+11-21 (`closed-issue-scratch-sweep-20261121`). #925 joins the hourly sweep's
+protocol beside full-check runs (#922) and legacy gate pins (#920). The record
+readers alone missed real citations: code and fixtures on main cite closed
+issues' folders, and so do open tasks' unlanded branches and open issues'
+comments. Retention therefore reads any bounded mention of the folder in a
+committed file on main, in a file an open issue's local branch changed
+against main, or in an open issue's body or comments. A folder goes once its
+issue or pull request has been closed for more than three days, nothing in
+it changed for three days and no live process uses it. Every guard is read
+again before each removal. The hand pruner of cited folders keeps its record
+reader.

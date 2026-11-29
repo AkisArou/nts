@@ -6,6 +6,7 @@ import {acceptedRevision} from '../gate/accepted-revision-data.ts';
 import {liveReclaimOwnership} from '../gate/disk-reclamation.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {fullCheckRunCitations,readFullCheckRunCitations} from './keep.ts';
+import type {OpenIssueText} from './open-issues.ts';
 import {PARTS,heldCulpritSearch,readState,type Layout,type State} from './state.ts';
 
 export type RunCitations = {
@@ -13,7 +14,8 @@ export type RunCitations = {
   issues: readonly {number: number; paths: readonly RegExp[]}[];
 };
 export type RunRetention = {
-  citations: () => RunCitations;
+  /** Committed record citations, and those of the open issues' texts it is given. */
+  citations: (openIssues: () => readonly OpenIssueText[]) => RunCitations;
   references: () => ReadonlyMap<string,string>;
   assertUnused: (run: string) => void;
 };
@@ -53,74 +55,35 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
 
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code==='ENOENT';
 
-type GhRead = (args: string[]) => string;
-type Page<T> = {nodes:T[]; pageInfo:{hasNextPage:boolean;endCursor:string|null}};
-type Comment = {body:string};
-type OpenIssue = {number:number;body:string;comments:Page<Comment>};
-const pageInfo = 'pageInfo { hasNextPage endCursor }';
-const issueQuery = `query($owner:String!, $repo:String!, $cursor:String) {
-  repository(owner:$owner,name:$repo) { issues(states:OPEN,first:50,after:$cursor) {
-    ${pageInfo} nodes { number body comments(first:30) { ${pageInfo} nodes { body } } }
-  } }
-}`;
-const commentQuery = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
-  repository(owner:$owner,name:$repo) { issue(number:$number) {
-    comments(first:100,after:$cursor) { ${pageInfo} nodes { body } }
-  } }
-}`;
-
-function githubPages<T>(first: Page<T>, next: (cursor: string) => Page<T>): T[] {
-  const nodes: T[] = [], cursors = new Set<string>();
-  let page = first;
-  for(;;){
-    if(!Array.isArray(page?.nodes)||typeof page.pageInfo?.hasNextPage!=='boolean')throw Error('incomplete GitHub page');
-    nodes.push(...page.nodes);
-    if(!page.pageInfo.hasNextPage)return nodes;
-    const cursor = page.pageInfo.endCursor;
-    if(typeof cursor!=='string'||!cursor||cursors.has(cursor))throw Error('incomplete GitHub pagination');
-    cursors.add(cursor);
-    page = next(cursor);
-  }
+/** The run citations of open issues' texts (open-issues.ts). */
+export function openIssueRunCitations(texts: readonly OpenIssueText[]): RunCitations['issues'] {
+  return texts.flatMap(issue=>{
+    const paths = fullCheckRunCitations(issue.text);
+    return paths.length?[{number:issue.number,paths}]:[];
+  });
 }
 
-export function openIssueRunCitations(gh: GhRead): RunCitations['issues'] {
-  const github = <T>(query: string, cursor?: string, number?: number): T => {
-    const args = ['api','graphql','-f','query='+query,'-F','owner={owner}','-F','repo={repo}'];
-    if(cursor!==undefined)args.push('-f','cursor='+cursor);
-    if(number!==undefined)args.push('-F','number='+number);
-    const response = JSON.parse(gh(args)) as {data?:{repository?:T};errors?:unknown};
-    if(response.errors||!response.data?.repository)throw Error('incomplete GitHub response');
-    return response.data.repository;
-  };
-  try{
-    const issues = (cursor?: string) => github<{issues:Page<OpenIssue>}>(issueQuery,cursor).issues;
-    return githubPages(issues(),issues).flatMap(issue=>{
-      if(!Number.isSafeInteger(issue.number)||typeof issue.body!=='string')throw Error('invalid open issue');
-      const comments = githubPages(issue.comments,cursor=>github<{issue:{comments:Page<Comment>}}>(commentQuery,cursor,issue.number).issue.comments);
-      if(comments.some(comment=>typeof comment?.body!=='string'))throw Error(`invalid comment on #${issue.number}`);
-      const paths = fullCheckRunCitations([issue.body,...comments.map(comment=>comment.body)].join('\n'));
-      return paths.length?[{number:issue.number,paths}]:[];
-    });
-  }catch(error){throw Error(`open issue citations unavailable (${String(error)})`,{cause:error});}
+/** Refuses a folder a live process holds (its working directory, executable
+ * or an open file) or one with a mount inside it. */
+export function assertUnusedFolder(path: string): void {
+  liveReclaimOwnership(path,path);
+  const disk = hostObservations().disk(path);
+  if(!disk.mountIdentity || disk.mount===path || disk.mountIdentity.descendants.length)throw Error('unproved mount boundary');
 }
 
-export function liveRunRetention(repo: string, layout: Layout, gh: GhRead): RunRetention {
+export function liveRunRetention(repo: string, layout: Layout): RunRetention {
   return {
-    citations: () => {
+    citations: openIssues => {
       const accepted = acceptedRevision(repo);
       const records = 'error' in accepted ? accepted : readFullCheckRunCitations(accepted);
       if('error' in records)throw Error('committed record citations unavailable ('+records.error+')');
-      return {records,issues:openIssueRunCitations(gh)};
+      return {records,issues:openIssueRunCitations(openIssues())};
     },
     references: () => {
       try{return controllerRunReferences(readState(layout.state,true),layout.runs);}
       catch(error){throw Error(`controller run references unavailable (${String(error)})`,{cause:error});}
     },
-    assertUnused: run => {
-      liveReclaimOwnership(run,run);
-      const disk = hostObservations().disk(run);
-      if(!disk.mountIdentity || disk.mount===run || disk.mountIdentity.descendants.length)throw Error('unproved run mount boundary');
-    },
+    assertUnused: assertUnusedFolder,
   };
 }
 

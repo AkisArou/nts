@@ -1899,13 +1899,8 @@ the tooling strict checker owns the source's type checking.
   issue and not in [`plan.md`](plan.md), a worktree is outside the pool and no task names its
   path, or `~/.cache` holds an nts folder that `tooling/full-check/keep.json`
   does not name with its reason. Issue-named scratch (`nts-scratch/<N>` and
-  `nts-<N>-scratch`) needs no per-issue row: an open issue or a literal path
-  citation in committed `docs/records/` or `results/` on main keeps it. One
-  reader in `tooling/full-check/keep.ts` decides citations, for the count and
-  for pruning. Unknown issue or
-  citation state keeps the folder and names the observation failure. Closed,
-  uncited folders are reported after the scratch grace period; they are never
-  placed in the automatic removal list. Non-issue exceptions remain explicit.
+  `nts-<N>-scratch`) needs no per-issue row: the sweep below keeps or removes
+  it. Non-issue exceptions remain explicit.
   `keep.json` also declares each cargo target inside a rule's folder, with
   the tree whose builds write it; a pool declares every slot's `target/`. The
   count is red for each obsolete profile in a declared target, by the one
@@ -1929,6 +1924,23 @@ the tooling strict checker owns the source's type checking.
   time. It removes full-check run folders past their declared age in
   `keep.json` and legacy gate pins once pre-move runners can no longer use
   them. It stops an empty nts slice bound to no active unit by name.
+  It removes an issue's scratch folder
+  (`tooling/full-check/issue-scratch.ts`) once the issue, or the pull request
+  of that number, has been closed for more than three days, nothing inside
+  the folder changed in that time, no live process uses it, and nothing cites
+  it. A citation is any mention of the folder, bounded on both sides so that
+  each form names only its own folder (`nts-scratch/<N>` is neither
+  `nts-scratch/<N>0` nor `nts-<N>-scratch`; `scratchMentions` in
+  `tooling/full-check/keep.ts`): in a committed file anywhere on main, in a
+  file an open issue's local branch (`<M>` or `<M>-<slug>`) changed against
+  its merge base with main, or in an open issue's body or comments. The close
+  time is the issue's last close, or a pull request's last merge or close; a
+  reopened issue is open. Every kept folder is named with its reason, the
+  folders of open issues in one line. A source that cannot be read (the open
+  issues, main, a branch, the open issues' texts, a state) keeps every folder
+  it would decide and is a note; only a number GitHub cannot resolve is that
+  one folder's unknown. Just before each removal the sweep reads every one of
+  these guards again.
   The hourly sweep owns full-check run retention. It keeps and names a run
   if an entry changed within the age window, a committed `docs/records/`
   entry or an open issue (including its comments) cites it, `runs/latest`
@@ -1941,9 +1953,10 @@ the tooling strict checker owns the source's type checking.
   each removal.
   Build output and raw cost retention use their separate owners above.
   Everything else the count only reports.
-- **A closed issue's scratch is pruned by hand to what its records cite**
+- **A cited closed issue's scratch is pruned by hand to what its records cite**
   (`tooling/full-check/scratch-prune.ts`), only for issues the user approves
-  by number; it is not a kind the full check removes. `plan` is the dry run:
+  by number; the full check removes a folder only whole, once nothing cites
+  it (above). `plan` is the dry run:
   it lists each folder's kept entries with their SHA-256, and what would go.
   `apply` removes exactly that list. `verify` checks that every citation
   still resolves. What a folder keeps:
@@ -3641,11 +3654,13 @@ death; an absent timestamp remains explicit after forced termination.
   stale fixture record. Independent completed benchmark updates survive
   another case's incomplete measurement without hiding that failure.
 
-- **Issue scratch retention is derived.** Open issue state and committed-main
-  record citations keep issue-named scratch without per-task keeper edits.
-  Missing observations keep it by name; closed uncited folders are reported,
-  with deletion held for the user
-  ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15)).
+- **Issue scratch retention is derived.** Open issue state and citations keep
+  issue-named scratch without per-task keeper edits: any mention on main, in
+  an open issue's branch or in an open issue's text. Missing observations
+  keep it by name. The hourly sweep removes a folder three days after its
+  issue closed once nothing cites it
+  ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15),
+  [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29)).
 
 - **Closed issues' scratch is pruned to its citations.** On the user's yes per
   issue, a closed issue's folder keeps exactly what committed records cite,

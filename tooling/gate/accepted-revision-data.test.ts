@@ -9,6 +9,7 @@ beforeEach(t=>rejectLiveTestEffects(t));
 
 const plan=acceptedRevisionData(new URL('../../docs/plan.md',import.meta.url));
 const records=acceptedRevisionData(new URL('../../docs/records/',import.meta.url));
+const tree=acceptedRevisionData(new URL('../..',import.meta.url));
 const main='a'.repeat(40),candidate='b'.repeat(40);
 
 function revisionFixture(blobs:Record<string,string>){
@@ -35,7 +36,8 @@ function revisionFixture(blobs:Record<string,string>){
     try{regex=new RegExp(pattern!,'g');}catch{return result('',128,'invalid grep pattern');}
     const rows:string[]=[];
     for(const [path,bytes] of tree){
-      if(!path.startsWith(prefix!))continue;
+      // :/ is Git's pathspec for the whole tree.
+      if(prefix!==':/'&&!path.startsWith(prefix!))continue;
       for(const [index,line] of bytes.split('\n').entries()){
         const matches=[...line.matchAll(regex)];
         if(!matches.length)continue;
@@ -89,6 +91,18 @@ test('accepted revision files returns whole matching main blobs by path, never c
     for(const escape of ['../plan.md','sub/../../plan.md','/etc/passwd',''])assert.ok(typeof reader.within(records,escape)!=='string',escape);
     assert.deepEqual(reader.matches(records,'needle'),[{path:'docs/records/a.md',line:2,match:'needle'},{path:'docs/records/sub/b.md',line:1,match:'needle'}]);
     assert.deepEqual(reader.matches(records,'absent'),[]);
+  });
+});
+
+test('the repository root declares the whole tree of main, and a read never leaves it',()=>{
+  const s=revisionFixture({'docs/records/a.md':'needle\n','tests/x/main.ts':'// needle\n','README.md':'none\n'});
+  withReader(s.open(),(reader:AcceptedRevision)=>{
+    assert.deepEqual(reader.files(tree,'needle'),[{path:'docs/records/a.md',text:'needle\n'},{path:'tests/x/main.ts',text:'// needle\n'}]);
+    s.commit({'README.md':'needle on a candidate\n'});
+    const rows=reader.matches(tree,'needle');assert.ok(Array.isArray(rows));
+    assert.deepEqual(rows.map(row=>row.path),['docs/records/a.md','tests/x/main.ts']);
+    assert.equal(reader.within(tree,'tests/x/main.ts'),'// needle\n');
+    assert.ok(typeof reader.within(tree,'../outside')!=='string');
   });
 });
 

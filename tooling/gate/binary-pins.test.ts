@@ -30,7 +30,7 @@ function fixture(t:TestContext){
 }
 
 function counted(f:ReturnType<typeof fixture>,observe?:PinOwnerObservation){
-  return count({plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],shared:f.cache,cache:f.cache,
+  return count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,cache:f.cache,
     root:f.cache,main:null,verified:null,slices:[],activeUnits:[],now:0,pinOwnerObservation:observe},
   {'nts-gate':{kind:'kept',why:'fixture'}});
 }
@@ -116,7 +116,7 @@ test('the pre-lease count-only pruner cannot reach the sibling versioned cache',
   assert.equal(readFileSync(held.paths.nts!,'utf8'),'compiler');
   for(const pin of newer)assert.equal(existsSync(pin),true,'legacy pruning cannot reach a v2 folder');
   assert.equal(readdirSync(join(f.root,f.bundle,'holders')).length,1);
-  const counted=count({plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],shared:f.cache,cache:f.cache,
+  const counted=count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,cache:f.cache,
     root:f.cache,main:null,verified:null,slices:[],activeUnits:[],now:0},{'nts-gate':{kind:'kept',why:'fixture'}});
   assert.equal(counted.notices?.filter(line=>line.includes('legacy gate pin from before #907')).length,10);
   assert.equal(counted.verdict,'PASS','a kept legacy leftover is a notice, not a failure');
@@ -151,7 +151,7 @@ test('unknown, corrupt and future holder state protects its pin and count names 
   for(const dir of old.slice(0,3))assert.ok(warnings.some(line=>line.includes(dir)));
   // Production count uses the same diagnostics, including readable corrupt or
   // future leases. No count result grants deletion of these folders.
-  const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],shared:f.cache,
+  const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,
     cache:f.cache,root:f.cache,main:null,verified:null,slices:[],activeUnits:[],now:0,pinOwnerObservation:observe};
   const counted=count(input,{'nts-gate':{kind:'kept',why:'fixture cache'}});
   for(const dir of old.slice(0,3))assert.ok(counted.red.some(line=>line.includes(dir)));

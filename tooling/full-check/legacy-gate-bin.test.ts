@@ -63,7 +63,7 @@ function fixture(t:TestContext){
     verified:()=>verifiedFact(repo.root,{move}),
     gone:()=>goneFact(bin,{pids,move,history:runnerHistory(repo.root,{move}),bootWallMs:boot+later}),
   });
-  const counted=(legacyGateBin:LegacyGateFacts|undefined)=>count({plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],
+  const counted=(legacyGateBin:LegacyGateFacts|undefined)=>count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],
     shared:cache,cache,root:cache,main:null,verified:null,slices:[],activeUnits:[],now:0,...(legacyGateBin?{legacyGateBin}:{})} satisfies CountInput,
     {'nts-gate':{kind:'kept',why:'fixture'}});
   return {repo,old,move,cache,bin,v2,legacy,leased,runner,resident,copy,checkout,verified,facts,counted};
@@ -146,7 +146,7 @@ test('a legacy root reached through a link keeps every candidate',t=>{
   const elsewhere=join(f.cache,'elsewhere');
   mkdirSync(join(elsewhere,hex(5)),{recursive:true});
   const linked=join(f.cache,'linked');mkdirSync(join(linked,'nts-gate'),{recursive:true});symlinkSync(elsewhere,join(linked,'nts-gate/bin'));
-  const result=count({plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],shared:linked,cache:linked,root:linked,
+  const result=count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:linked,cache:linked,root:linked,
     main:null,verified:null,slices:[],activeUnits:[],now:0,legacyGateBin:f.facts()},{'nts-gate':{kind:'kept',why:'fixture'}});
   assert.deepEqual(result.removable,[]);
   assert.match(named(result.notices,/legacy gate pin kept/).join('\n'),/reached through a link/);

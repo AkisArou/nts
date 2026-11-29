@@ -94,15 +94,17 @@ export function targetScratch(keep:Record<string,Keep>=readKeep()):{names:Record
 }
 
 // ---------------------------------------------------------------------------
-// Committed record citations of issue scratch: the one reader both the count
-// (which folders a record keeps) and the scratch pruner (which paths inside a
-// folder a record keeps) use. Records are docs/records/ and results/ at
-// accepted main; working edits and candidate branches never decide retention.
+// Citations of issue scratch. Which folders are kept is decided by any
+// mention (scratchMentions) in a committed file on main, an open issue's
+// branch or an open issue's text (issue-scratch.ts). Which paths inside a
+// folder the hand pruner keeps is decided by committed records alone:
+// docs/records/ and results/ at accepted main (readCitingRecords).
 // ---------------------------------------------------------------------------
 const RECORDS=acceptedRevisionData(new URL('../../docs/records/',import.meta.url));
 const RESULTS=acceptedRevisionData(new URL('../../results/',import.meta.url));
 const DOCS=acceptedRevisionData(new URL('../../docs/',import.meta.url));
-const FOLDER_PATTERN='nts-scratch/[1-9][0-9]*|nts-[1-9][0-9]*-scratch';
+/** A Git grep prefilter for scratchMentions; the boundaries are decided in JavaScript. */
+export const SCRATCH_FOLDER_PATTERN='nts-scratch/[1-9][0-9]*|nts-[1-9][0-9]*-scratch';
 export const FULL_CHECK_RUNS='nts-full-check/runs';
 export const FULL_CHECK_RUN_NAME=/^[A-Za-z0-9_-]+$/;
 const HOME_PREFIXES=['~/.cache/','$HOME/.cache/','${HOME}/.cache/'];
@@ -121,13 +123,22 @@ export function scratchRecordCitations(text:string,cache:string):string[]{
   return [...found].sort();
 }
 
-/** Every issue folder a committed record cites. Unknown Git state is an
- * error the caller keeps folders by. */
-export function readScratchRecordCitations(reader:AcceptedRevision,cache:string):string[]|Unreadable{
-  const records=reader.grep(RECORDS,FOLDER_PATTERN),results=reader.grep(RESULTS,FOLDER_PATTERN);
-  if(typeof records!=='string')return records;
-  if(typeof results!=='string')return results;
-  return scratchRecordCitations(records+'\n'+results,cache);
+/** One mention of an issue folder: its cache-relative name and the line it stands on. */
+export type ScratchMention={folder:string;line:number};
+const MENTION=/(?<![A-Za-z0-9_])(?:nts-scratch\/([1-9][0-9]*)(?![0-9A-Za-z_])|nts-([1-9][0-9]*)-scratch(?![0-9A-Za-z_]))/g;
+/** Every issue folder a text mentions, by either form, bounded on both
+ * sides: nts-scratch/<N>0 does not mention nts-scratch/<N>, nts-1<N>-scratch
+ * does not mention nts-<N>-scratch, and each form names only its own folder.
+ * Retention reads a bare mention in prose as a citation: keeping too much is
+ * the safe direction, removing a cited folder is not. */
+export function scratchMentions(text:string):ScratchMention[]{
+  const found:ScratchMention[]=[];
+  let line=1,at=0;
+  for(const match of text.matchAll(MENTION)){
+    for(;at<match.index;at++)if(text.charCodeAt(at)===10)line++;
+    found.push({folder:match[1]!==undefined?'nts-scratch/'+match[1]:`nts-${match[2]}-scratch`,line});
+  }
+  return found;
 }
 
 /** A cache-relative run path also matches its absolute and home spellings.

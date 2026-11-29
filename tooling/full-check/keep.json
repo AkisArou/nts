@@ -17,7 +17,7 @@
   "nts-inner": { "kind": "logs", "who": "inner runs", "writer": "tooling/gate/inner.ts", "why": "their logs, kept three days" },
   "nts-chromium-bus": { "kind": "scratch", "writer": "tooling/chromium/browser.ts" },
   "nts-handover": { "kind": "kept", "why": "each agent's handover notes, from which a stopped agent resumes its task" },
-  "nts-scratch": { "kind": "issue-scratch", "why": "issue folders kept by open issue state or committed record citation; non-issue exceptions below", "folders": {
+  "nts-scratch": { "kind": "issue-scratch", "why": "issue folders kept by open issue state or a citation on main, an open issue's branch or an open issue's text, and swept three days after the close (tooling/full-check/issue-scratch.ts); non-issue exceptions below", "folders": {
     "unit-names": { "kind": "kept", "why": "#686 task creation receipt and parent-slice probe retained with the compact unit-name investigation" },
     "bound-clock": { "kind": "kept", "why": "#692 original admission-clock defect card and issue creation receipt" },
     "core-wide-holds": { "kind": "kept", "why": "#740 kernel and scope evidence for the A-star and flight-planner aggregate worker-cap failures" },

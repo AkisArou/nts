@@ -8,7 +8,8 @@ import {removable as makeRemovable} from '../gate/run-temporary.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {count,countLines,readKeep,sweep,type CountInput} from './count.ts';
 import {layout} from './layout.ts';
-import {controllerRunReferences,liveRunRetention,openIssueRunCitations,type RunRetention} from './run-retention.ts';
+import {readOpenIssueTexts,type GhRead} from './open-issues.ts';
+import {controllerRunReferences,liveRunRetention,type RunRetention} from './run-retention.ts';
 import {emptyState,writeState,type RunRecord} from './state.ts';
 
 const NOW=Date.parse('2026-11-29T12:00:00Z'), DAY=86_400_000;
@@ -26,9 +27,11 @@ function fixture(t:TestContext){
     mkdirSync(dir);writeFileSync(log,'{}');at(log,logAge);at(dir,age);return dir;
   };
   const retention:RunRetention={citations:()=>({records:[],issues:[]}),references:()=>new Map(),assertUnused:()=>{}};
-  const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:[],recordCitations:[],worktrees:[],shared:ROOT,
+  const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:ROOT,
     cache,root:ROOT,main:null,verified:null,slices:[],activeUnits:[],now:NOW,fullCheckRuns:retention};
-  return {cache,paths,run,retention,count:()=>count(input,KEEP)};
+  const openIssues=(gh:GhRead)=>{input.readOpenIssues=()=>readOpenIssueTexts(gh);};
+  openIssues(()=>response({issues:page([])}));
+  return {cache,paths,run,retention,openIssues,count:()=>count(input,KEEP)};
 }
 
 const runRecord=(run:string,verdict:RunRecord['verdict']='green'):RunRecord=>({run,verdict,commit:'b'.repeat(40),at:'2026-11-20T11:00:00Z',failed:[]});
@@ -52,7 +55,8 @@ test('the hourly sweep removes only settled old runs and names every protected o
   repo.commit({'docs/records/citations.md':'The run is **~/.cache/nts-full-check/runs/cited**.\n',
     'results/benchmarks/runs/2026-11-24-abc123-example.json':JSON.stringify({binary,version:`nts 0.0.0\n${binary}`})},'citations and provenance');
   writeFileSync(join(repo.root,'docs/records/citations.md'),'Dirty: `nts-full-check/runs/cited-obsolete/summary.json`');
-  const live=liveRunRetention(repo.root,f.paths,args=>{
+  const live=liveRunRetention(repo.root,f.paths);
+  f.openIssues(args=>{
     if(args.includes('number=1175'))return response({issue:{comments:page([{body:'See `~/.cache/nts-full-check/runs/wide-probe-*/summary.json`.'}])}});
     if(args.includes('cursor=more-issues'))return response({issues:page([{number:1175,body:'Discuss `nts-full-check/runs/*`',comments:page([],'more-comments')}])});
     return response({issues:page([],'more-issues')});
@@ -88,7 +92,7 @@ test('the sweep rechecks age, citations, link, state, directory identity and own
   for(const change of ['nested write','record','issue','latest','controller','owner','replacement','unreadable'] as const){
     const f=fixture(t), old=f.run('old');
     const counted=f.count();assert.equal(counted.removable.length,1);
-    const facts=f.retention.citations();
+    const facts=f.retention.citations(()=>[]);
     switch(change){
       case 'nested write': at(join(old,'summary.json'),0);break;
       case 'record': f.retention.citations=()=>({...facts,records:[/^old$/]});break;
@@ -135,8 +139,7 @@ test('the sweep reads citations once for the batch and rereads local references 
 
 test('unknown citations, state and latest target withhold a removal grant and name the run',t=>{
   const f=fixture(t), old=f.run('old'), repo=scratchRepo(t,'retention-unknown');
-  const gh=()=>response({issues:page([])});
-  const live=liveRunRetention(repo.root,f.paths,gh);
+  const live=liveRunRetention(repo.root,f.paths);
   const kept=(reason:RegExp)=>{
     const counted=f.count();
     assert.deepEqual(counted.removable,[]);
@@ -151,9 +154,9 @@ test('unknown citations, state and latest target withhold a removal grant and na
   repo.git(['update-ref','refs/heads/main',main]);
   kept(/kept .*\/old:.*ENOENT.*state.json/);
   writeState(f.paths.state,emptyState());
-  f.retention.citations=liveRunRetention(repo.root,f.paths,()=>{throw Error('gh offline');}).citations;
+  f.openIssues(()=>{throw Error('gh offline');});
   kept(/kept .*\/old: open issue citations unavailable.*gh offline/);
-  f.retention.citations=live.citations;
+  f.openIssues(()=>response({issues:page([])}));
   const link=join(f.paths.runs,'latest');symlinkSync('unknown-run',link);
   kept(/kept .*\/old:.*ENOENT.*latest/);
   unlinkSync(link);
@@ -181,5 +184,5 @@ test('settled records, finished searches and references outside the run root rel
   state.core.last_run={...base,search:{result:'explained',at:base.at,probe_runs:['/cache/nts-full-check/runs/old-probe']}};
   state.wide.records={commit:base.commit,at:base.at,run:'/cache/nts-full-check/runs/record',submitted:null,result:'landed',settled:base.at};
   assert.deepEqual([...controllerRunReferences(state,'/cache/nts-full-check/runs')],[]);
-  assert.throws(()=>openIssueRunCitations(()=>response({issues:page([],'same-cursor')})),/incomplete GitHub pagination/);
+  assert.throws(()=>readOpenIssueTexts(()=>response({issues:page([],'same-cursor')})),/incomplete GitHub pagination/);
 });

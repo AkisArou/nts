@@ -22,12 +22,15 @@ export type AcceptedRevision={readonly [ACCEPTED_REVISION]:true;readonly revisio
 const paths=new WeakMap<AcceptedRevisionData,string>();
 const root=fileURLToPath(new URL('../..',import.meta.url));
 type GitObservation={stdout:string;stderr:string;status:number|null;error?:Error};
+/** The root declaration is ''; Git names the whole tree from any cwd by :/. */
+const pathspec=(path:string)=>path===''?':/':path;
 type RevisionGit=(args:string[],maxBuffer?:number)=>GitObservation;
 
-/** No working-tree URL or path escapes this declaration/read owner. */
+/** No working-tree URL or path escapes this declaration/read owner. The
+ * repository root itself declares the whole tree. */
 export function acceptedRevisionData(url:URL):AcceptedRevisionData{
   const path=relative(root,fileURLToPath(url)).split(sep).join('/');
-  if(!path||isAbsolute(path)||path==='..'||path.startsWith('../'))throw Error('accepted revision data escapes repository');
+  if(isAbsolute(path)||path==='..'||path.startsWith('../'))throw Error('accepted revision data escapes repository');
   const descriptor=Object.freeze({}) as AcceptedRevisionData;
   paths.set(descriptor,path);return descriptor;
 }
@@ -42,9 +45,9 @@ export function acceptedRevision(repo:string,git:RevisionGit=(args,maxBuffer)=>
     return {error:main.error?.message||main.stderr?.trim()||'accepted main revision unavailable'};
   const read=(descriptor:AcceptedRevisionData,operation:'show'|'grep',pattern?:string):RevisionContent=>{
     const path=paths.get(descriptor);
-    if(!path)throw Error('accepted revision read requires its owned descriptor');
+    if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
     const args=operation==='show'?['show',mainSha+':'+path]:
-      ['grep','--no-color','--no-textconv','--no-line-number','--no-column','--no-heading','--no-break','-I','-h','-E',pattern!,mainSha,'--',path];
+      ['grep','--no-color','--no-textconv','--no-line-number','--no-column','--no-heading','--no-break','-I','-h','-E',pattern!,mainSha,'--',pathspec(path)];
     const result=git(args,1<<26);
     if(result.error||result.status!==0&&!(operation==='grep'&&result.status===1))
       return {error:result.error?.message||result.stderr.trim()||'git '+operation+' exit '+result.status};
@@ -54,8 +57,8 @@ export function acceptedRevision(repo:string,git:RevisionGit=(args,maxBuffer)=>
   // citation that names its root) reads the matching blobs whole.
   const files=(descriptor:AcceptedRevisionData,pattern:string):RevisionFiles=>{
     const path=paths.get(descriptor);
-    if(!path)throw Error('accepted revision read requires its owned descriptor');
-    const listed=git(['grep','--no-color','--no-textconv','-I','-l','-z','-E',pattern,mainSha,'--',path],1<<26);
+    if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
+    const listed=git(['grep','--no-color','--no-textconv','-I','-l','-z','-E',pattern,mainSha,'--',pathspec(path)],1<<26);
     if(listed.error||listed.status!==0&&listed.status!==1)return {error:listed.error?.message||listed.stderr.trim()||'git grep exit '+listed.status};
     const found:{path:string;text:string}[]=[];
     for(const name of listed.stdout.split('\0').filter(Boolean)){
@@ -69,17 +72,17 @@ export function acceptedRevision(repo:string,git:RevisionGit=(args,maxBuffer)=>
   };
   const within=(descriptor:AcceptedRevisionData,inner:string):RevisionContent=>{
     const path=paths.get(descriptor);
-    if(!path)throw Error('accepted revision read requires its owned descriptor');
+    if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
     const parts=inner.split('/');
     if(!inner||inner.startsWith('/')||parts.some(part=>part===''||part==='.'||part==='..'))return {error:`${inner} is not a path inside ${path}`};
-    const shown=git(['show',mainSha+':'+path.replace(/\/$/,'')+'/'+inner],1<<28);
+    const shown=git(['show',mainSha+':'+(path?path+'/':'')+inner],1<<28);
     if(shown.error||shown.status!==0)return {error:shown.error?.message||shown.stderr.trim()||'git show exit '+shown.status};
     return shown.stdout;
   };
   const matches=(descriptor:AcceptedRevisionData,pattern:string):RevisionMatches=>{
     const path=paths.get(descriptor);
-    if(!path)throw Error('accepted revision read requires its owned descriptor');
-    const result=git(['grep','--no-color','--no-textconv','-I','-n','-o','-z','-E',pattern,mainSha,'--',path],1<<30);
+    if(path===undefined)throw Error('accepted revision read requires its owned descriptor');
+    const result=git(['grep','--no-color','--no-textconv','-I','-n','-o','-z','-E',pattern,mainSha,'--',pathspec(path)],1<<30);
     if(result.error||result.status!==0&&result.status!==1)return {error:result.error?.message||result.stderr.trim()||'git grep exit '+result.status};
     const found:{path:string;line:number;match:string}[]=[];
     for(const row of result.stdout.split('\n')){

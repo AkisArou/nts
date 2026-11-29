@@ -150,9 +150,10 @@ Stop each by its own unit name, the same way as the hourly count's timer
 (`nts-full-check-count.timer`). A tool that
 keeps a folder in `~/.cache` adds it to `tooling/full-check/keep.json`, except
 issue-named scratch: `nts-scratch/<N>` and `nts-<N>-scratch` are kept while
-issue N is open or a committed record cites them. Do not add per-issue rows.
-Unknown issue or citation state keeps the folder by name. Closed, uncited
-issue folders are reported only; deleting them awaits the user's decision.
+issue N is open or a file on main, an open issue's branch or an open issue's
+text cites them. Do not add per-issue rows. Unknown issue or citation state
+keeps the folder by name. The hourly sweep removes a closed issue's uncited
+folder three days after the close (`tooling/full-check/issue-scratch.ts`).
 
 **Tests and benchmarks land without records** (user, 2026-11-05 and 11-06).
 Every record check lists a case that has no row yet as pending and does not
