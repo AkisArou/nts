@@ -221,11 +221,15 @@ fn all_three_results_agree_on_every_backend() {
     let mut refused = Vec::new();
     let mut aborts = Vec::new();
     let mut timeouts = 0;
+    let program = super::CheckProgram {
+        program: &program,
+        sources: &[],
+        teardown: None,
+    };
     let run = match backend {
         Backend::C | Backend::Llvm => run_native(
             &scratch,
-            &program,
-            &[],
+            program,
             &testable,
             &mut refused,
             &mut aborts,
@@ -233,8 +237,7 @@ fn all_three_results_agree_on_every_backend() {
         ),
         Backend::Jvm => run_jvm(
             &scratch,
-            &program,
-            &[],
+            program,
             &testable,
             &mut refused,
             &mut aborts,

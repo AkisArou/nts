@@ -483,15 +483,13 @@ size_t nts_live_count(void) {
 
 /* Allocations the runtime holds for the life of the process **by design**.
  *
- * One thing is in here and it is the `Symbol.for` registry: the specification
- * says a registered symbol is never collected, which is the entire difference
- * between `Symbol.for("a")` and `Symbol("a")`. It is not a leak and it is not
- * reclaimable, and a leak check that cannot tell the two apart reports the
- * feature working as the feature failing.
+ * This includes the `Symbol.for` registry and the default environment's command
+ * line objects. Registered symbols are never collected, and the environment
+ * owns the command line for its lifetime, independent of any compiled module.
  *
  * Separate from `nts_live_count` rather than subtracted inside it, because that
  * count is answering "what is still held" and the honest answer includes these.
- * What a *leak* check wants is the growth that is not this. */
+ * The leak check subtracts these roots from the count after native teardown. */
 size_t nts_permanent_count(void) { return NTS_TOTAL(permanent); }
 
 /* The same allocations again, in a window a measurement can zero.

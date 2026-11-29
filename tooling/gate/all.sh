@@ -1066,9 +1066,9 @@ backend_examples() {
   # sabotage that way on 2026-09-27, with every example agreeing. A named
   # allowance absorbs only itself. When it agrees again the step says to remove
   # it rather than failing, since going red on a fix is the wrong direction.
-  # One named policy also serves the C and RC program consumers. A disagreement
-  # stays printed; only the named fixture is accepted, never anonymous slack.
-  allowed=${5:-$(node --input-type=module -e 'import {pathToFileURL} from "node:url"; const {PROGRAM_DISAGREEMENTS}=await import(pathToFileURL(process.argv[1])); console.log(Object.keys(PROGRAM_DISAGREEMENTS).join(" "));' "$root/tooling/gate/verdict-policy.ts")}
+  # The policy also serves the C and RC program consumers. The getter
+  # control (#1196) and empty AsyncIterable fixture (#995) are JVM-only.
+  allowed=${5:-$(node --input-type=module -e 'import {pathToFileURL} from "node:url"; const {programDisagreements}=await import(pathToFileURL(process.argv[1])); console.log(Object.keys(programDisagreements(process.argv[2])).join(" "));' "$root/tooling/gate/verdict-policy.ts" "${NTS_BACKEND:-c}")}
   # Source-owned plans retain these deliberate lowering boundaries instead
   # of reporting an empty compiled-body population. This allowance applies
   # only to typed all-unavailable observations, never to wrong answers,
@@ -1239,7 +1239,7 @@ backend_examples() {
     for a in $allowed; do
       case " $behind " in
         *" $a "*) printf '  allowed not to agree, and named here: %s\n' "$a" ;;
-        *) printf '  ^ %s agrees now (or is gone): remove its allowance in tooling/gate/all.sh\n' "$a" ;;
+        *) printf '  ^ %s agrees now (or is gone): remove its allowance in tooling/gate/verdict-policy.ts\n' "$a" ;;
       esac
     done
     if [ -n "$unexpected" ]; then

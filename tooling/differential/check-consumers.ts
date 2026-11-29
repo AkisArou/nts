@@ -19,7 +19,7 @@ import type {CheckConsumer, DecodedCheck} from "./check-report-types.ts";
 import {pendingContradiction, recordPath} from "./oracle-records.ts";
 import {pendingLine} from "../records/pending.ts";
 import {readFileSync} from "node:fs";
-import {LAUNCH_DECLINES,PROGRAM_DISAGREEMENTS} from "../gate/verdict-policy.ts";
+import {LAUNCH_DECLINES,programDisagreements} from "../gate/verdict-policy.ts";
 import {launchMarkerOf} from "../bench/launch-marker.ts";
 import {declineText,launchColumns,launchesAccounted,launchFailure} from "./launch-agree.ts";
 import {parseRunRecord,pendingRuns,runsRecord,type RunBackend} from "../bench/run-outcomes.ts";
@@ -70,12 +70,12 @@ function completedFailure(row: Completed, mode: Mode): boolean {
   return row.disposition === 1 || (mode === "compiled-web" && row.disposition !== 0);
 }
 
-function namedDisagreement(row: Completed, mode: Mode): string | undefined {
+function namedDisagreement(row: Completed, mode: Mode, disagreements: Readonly<Record<string, string>>): string | undefined {
   return (mode === "programs" || mode === "rc") && row.disposition === 1 && row.record.first === "disagrees" && !row.record.timeout
-    ? PROGRAM_DISAGREEMENTS[row.entry.name] : undefined;
+    ? disagreements[row.entry.name] : undefined;
 }
 
-function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[],log:(line:string)=>void): number {
+function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[], disagreements: Readonly<Record<string, string>>,log:(line:string)=>void): number {
   const agreed = completed.filter(row => row.disposition === 0 && row.entry.consumer !== "refusal").length;
   const bare = completed.filter(row => row.disposition === 2).length;
   const declined = completed.filter(row => row.disposition === 3).length;
@@ -88,7 +88,7 @@ function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[],lo
     if (mode === "launches") { log(`DIS  ${row.entry.name} [${row.entry.backend}]: ${launchFailure(row)}`); for (const answer of row.record.answers) log(answer); continue; }
     log(`DIS  ${row.entry.name}: ${row.record.first}`);
     for (const answer of row.record.answers) log(answer);
-    const reason = namedDisagreement(row, mode);
+    const reason = namedDisagreement(row, mode, disagreements);
     if (reason) log(`  allowed disagreement ${row.entry.name}: ${reason}`);
   }
   for(const row of completed.filter(row=>row.disposition===5))log(`ORACLE BUDGET ${row.entry.name}: ${row.record.first}`);
@@ -106,7 +106,7 @@ function summary(mode: Mode, completed: Completed[], incomplete: Incomplete[],lo
   if (bare) log(`  ${bare} compared nothing (no drivable source exports)`);
   for (const row of pending) log(`  ${pendingLine(row.entry.fixture!, recordPath(row.entry.fixture!))}`);
   if (declined) log(`  ${declined} source populations measured, but no compiled bindings were available`);
-  return failed.filter(row => !namedDisagreement(row, mode)).length;
+  return failed.filter(row => !namedDisagreement(row, mode, disagreements)).length;
 }
 
 /** bench-agree's record for one backend (tooling/bench/run-outcomes.ts): which benchmarks it holds, and which it has no row for. */
@@ -170,7 +170,8 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
   completed.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
   incomplete.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
   if (plan) return finishBenchmarks(plan, all, completed, incomplete, {binary,parentEnv:io.env,log:io.log,...(io.write?{write:rows=>io.write!(plan,rows)}:{})});
-  const failures = summary(mode, completed, incomplete,io.log);
+  const disagreements = programDisagreements(env.NTS_BACKEND ?? "c");
+  const failures = summary(mode, completed, incomplete, disagreements,io.log);
   if (incomplete.length) {
     // Setup/pressure evidence retains its shared hold policy. With only
     // liveness failures, completed definite failures make the batch red.
@@ -178,7 +179,7 @@ async function runPreparedBatch(mode: Mode, only: string | undefined, scratch: s
     return reportCheckFailure(chosen.error, io.env, failures);
   }
   if (failures > 0) return 1;
-  const compared = completed.filter(row => (row.disposition === 0 && row.entry.consumer !== "refusal") || namedDisagreement(row, mode)).length;
+  const compared = completed.filter(row => (row.disposition === 0 && row.entry.consumer !== "refusal") || namedDisagreement(row, mode, disagreements)).length;
   // A launch row with no record yet is compared once the full check records
   // it; a listed one is refused by name. Neither is a run that compared nothing.
   const accounted = mode === "launches" && launchesAccounted(completed);

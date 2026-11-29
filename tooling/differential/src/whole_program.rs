@@ -340,7 +340,7 @@ fn run_native(dir: &Utf8Path, check: &PreparedCheck, backend: Backend) -> Result
             )
         }
         Backend::C | Backend::Llvm => {
-            let binary = super::build_native(dir, program, sources, &[])?;
+            let binary = super::build_native(dir, check.program(), &[])?;
             let _execution = case_costs::span("program.total");
             let mut command = super::bounded_native(binary.as_str());
             command.env("NTS_DIFF_RESULTS", path.as_str()).arg("0");
@@ -351,7 +351,15 @@ fn run_native(dir: &Utf8Path, check: &PreparedCheck, backend: Backend) -> Result
         }
     };
     case_costs::child_result("program.attempt", &finished.output);
-    Ok(native_outcome(finished, marker))
+    match native_outcome(finished, marker) {
+        Native::Exited { stdout, code: 0 }
+            if matches!(marker, Marker::Harness(_))
+                && let Some(what) = super::leak(super::replies(&path).held) =>
+        {
+            Ok(Native::Aborted { stdout, what })
+        }
+        native => Ok(native),
+    }
 }
 
 /// The terminal marker a compiled run leaves: the C harness writes `done 0`

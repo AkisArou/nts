@@ -20,10 +20,9 @@ cd "$(cd "$(dirname "$0")/../.." && pwd)"
 # `invalid` and `unsupported` are not oracle cases under any provider: one does
 # not typecheck and the other refuses on purpose.
 #
-# The other two hold objects they never give back, which the run measures: the
-# driver records what is live after the first case and again at the end, forcing
-# a collection at both so that what is merely awaiting the cycle collector is not
-# counted as held. Growth between the two is a leak.
+# The driver counts every nonpermanent object still live after dropping queued
+# host work, releasing module-global roots and collecting cycles. A nonzero
+# count is a leak, including one that already existed at the first case.
 #
 #   timers        Was 29 cases times 2 objects -- a pending 60-second timer and
 #                 the callback it had not run. The note here said "not a leak",

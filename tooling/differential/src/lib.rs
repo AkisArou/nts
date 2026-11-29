@@ -48,6 +48,7 @@ mod call_activity;
 pub mod case_costs;
 pub mod check_report;
 mod domains;
+mod native_teardown;
 mod objects;
 mod oracle_coverage;
 mod oracle_emit;
@@ -657,8 +658,7 @@ pub fn check_with_oracle(
             };
             execute(
                 dir,
-                &check.prepared.program,
-                &check.snapshot.sources,
+                check.program(),
                 &compiled,
                 &mut runtime_refused,
                 &mut aborts,
@@ -734,6 +734,23 @@ struct PreparedCheck {
     prepared: hir::Prepared,
     entry: Utf8PathBuf,
     testable: Vec<Testable>,
+    teardown: Option<String>,
+}
+
+struct CheckProgram<'a> {
+    program: &'a hir::Program,
+    sources: &'a [nts_diagnostics::SourceFile],
+    teardown: Option<&'a str>,
+}
+
+impl PreparedCheck {
+    fn program(&self) -> CheckProgram<'_> {
+        CheckProgram {
+            program: &self.prepared.program,
+            sources: &self.snapshot.sources,
+            teardown: self.teardown.as_deref(),
+        }
+    }
 }
 
 struct CasePopulation {
@@ -774,7 +791,7 @@ fn prepare_check(
     let raw = case_costs::measure("lower", || {
         hir::RawProgram::lower(&snapshot, options.entry_files, options.foreign)
     });
-    let prepared = match case_costs::measure("prepare", || {
+    let mut prepared = match case_costs::measure("prepare", || {
         raw.into_prepared(&hir::PreparationOptions::from(&options))
     }) {
         Ok(prepared) => prepared,
@@ -834,11 +851,17 @@ fn prepare_check(
     }
 
     case_costs::event(serde_json::json!({"event":"population", "functions":testable.len()}));
+    let teardown = if provider == hir::Memory::ReferenceCounting {
+        native_teardown::install(&mut prepared.program)
+    } else {
+        None
+    };
     Ok(PreparedCheck {
         snapshot,
         prepared,
         entry,
         testable,
+        teardown,
     })
 }
 
@@ -1743,7 +1766,7 @@ const HARNESS_PRELUDE: &str = concat!(
          }\n\n"
 );
 
-fn native_harness(testable: &[Testable], initializes: bool) -> String {
+fn native_harness(testable: &[Testable], initializes: bool, teardown: Option<&str>) -> String {
     let mut main = String::from(HARNESS_PRELUDE);
     main.push_str(call_activity::NATIVE);
     for one in testable {
@@ -1815,7 +1838,6 @@ fn native_harness(testable: &[Testable], initializes: bool) -> String {
     if testable.is_empty() {
         main.push_str("    nts_test_host_run(UINT32_MAX);\n");
     }
-    let mut baselined = false;
     for (one, at, tuple) in interleaved(testable) {
         {
             // A string argument is *made* here, so it is this driver's to give
@@ -1856,31 +1878,8 @@ fn native_harness(testable: &[Testable], initializes: bool) -> String {
                 main,
                 "    if (++at_case >= from) {{ if (!nts_check_activity_mark(\"begin\", at_case)) return 2; {built}{show}{given_back} if (!nts_check_activity_mark(\"end\", at_case)) return 2; }}"
             );
-            // The baseline, taken after the first case rather than before it:
-            // whatever a module sets up on the way to answering once is state
-            // it is entitled to keep, and the question is only whether the
-            // rest of the run adds to it.
-            if !baselined {
-                baselined = true;
-                main.push_str(
-                    "#ifdef NTS_PROVIDER_RC\n                     \x20   nts_collect_cycles();\n                     \x20   fprintf(nts_check_out, \"meta nts-live-first %zu\\n\", nts_live_count() - nts_permanent_count());\n                     #endif\n",
-                );
-            }
         }
     }
-    // What the program still holds, once and again.
-    //
-    // Agreement cannot see a leak: a function that never gives an object back
-    // answers exactly as well as one that does, and under the default provider
-    // nothing is freed anyway so there is nothing to see. This is the other
-    // half of the question, and it is only asked under a provider that frees.
-    //
-    // Two points rather than one, because "zero at the end" is the wrong
-    // expectation: a module may legitimately hold state for the whole run. What
-    // must not happen is *growth* between one case and the last, and a
-    // collection is forced at each point so that what is merely awaiting the
-    // cycle collector is not counted as held.
-    //
     // **The jobs the cases queued run first**, as they do on node's side: its
     // driver is a module calling each synchronous case in turn, so a reaction
     // one of them queued runs at the next `await` or when evaluation ends, and
@@ -1890,8 +1889,16 @@ fn native_harness(testable: &[Testable], initializes: bool) -> String {
     // case (`parameters-bound-where-the-call-answers`, whose controls leaked
     // as much as its arms). An asynchronous case already drives the loop, and
     // runs what was queued before it, as node's `await` does.
+    main.push_str("    nts_checkpoint();\n#ifdef NTS_PROVIDER_RC\n\x20   nts_test_host_drain();\n");
+    if let Some(teardown) = teardown {
+        let _ = writeln!(main, "    void {teardown}(void);\n    {teardown}();");
+    }
+    // The end count is the number of nonpermanent objects still live after
+    // the host has dropped its work, every module root has been released and
+    // the cycle collector has run. A surviving object still has an ownership
+    // count that nobody gave back, even if it was leaked before the first case.
     main.push_str(
-        "    nts_checkpoint();\n#ifdef NTS_PROVIDER_RC\n         \x20   nts_test_host_drain();\n         \x20   nts_collect_cycles();\n         \x20   fprintf(nts_check_out, \"meta nts-live-end %zu\\n\", nts_live_count() - nts_permanent_count());\n         #endif\n         \x20   /* The terminal marker: a run that stopped after three cases leaves\n         \x20    * three good lines and nothing else, which reads exactly like a\n         \x20    * short clean run unless the end is written down. */\n         \x20   fprintf(nts_check_out, \"done %ld\\n\", at_case + 1 - from);\n         \x20   fclose(nts_check_out);\n         \x20   if (!nts_check_activity_mark(\"done\", at_case + 1)) return 2;\n         \x20   return 0;\n}\n",
+        "    nts_collect_cycles();\n         \x20   fprintf(nts_check_out, \"meta nts-live-end %zu\\n\", nts_live_count() - nts_permanent_count());\n         #endif\n         \x20   /* The terminal marker: a run that stopped after three cases leaves\n         \x20    * three good lines and nothing else, which reads exactly like a\n         \x20    * short clean run unless the end is written down. */\n         \x20   fprintf(nts_check_out, \"done %ld\\n\", at_case + 1 - from);\n         \x20   fclose(nts_check_out);\n         \x20   if (!nts_check_activity_mark(\"done\", at_case + 1)) return 2;\n         \x20   return 0;\n}\n",
     );
     main
 }
@@ -2417,15 +2424,14 @@ fn require_emitted(
 
 fn run_native(
     dir: &Utf8Path,
-    program: &hir::Program,
-    sources: &[nts_diagnostics::SourceFile],
+    program: CheckProgram<'_>,
     testable: &[Testable],
     refused: &mut Vec<usize>,
     aborts: &mut Vec<String>,
     timeouts: &mut usize,
 ) -> Result<Run> {
     let backend = Backend::from_environment()?;
-    let binary = build_native(dir, program, sources, testable)?;
+    let binary = build_native(dir, program, testable)?;
     // Restarted past whatever ends it. A case can trap -- an out-of-range index
     // is the program keeping the promise its `!` made -- and without this, one
     // such case costs every case after it. Node answers `undefined` for the same
@@ -2450,8 +2456,11 @@ fn run_native(
 /// which is how a whole program runs (`whole_program`).
 fn build_native(
     dir: &Utf8Path,
-    program: &hir::Program,
-    sources: &[nts_diagnostics::SourceFile],
+    CheckProgram {
+        program,
+        sources,
+        teardown,
+    }: CheckProgram<'_>,
     testable: &[Testable],
 ) -> Result<Utf8PathBuf> {
     // Which backend renders the program.
@@ -2508,7 +2517,7 @@ fn build_native(
         .funcs
         .iter()
         .any(|func| func.name == hir::lower::MODULE_INIT);
-    let main = native_harness(testable, initializes);
+    let main = native_harness(testable, initializes, teardown);
     let main_path = dir.join("check_main.c");
     std::fs::write(&main_path, main)?;
 
@@ -2610,7 +2619,7 @@ struct Run {
 
 struct Replies {
     values: Vec<String>,
-    metadata: String,
+    held: Option<usize>,
     finished: bool,
 }
 
@@ -2618,13 +2627,12 @@ fn replies(path: &Utf8Path) -> Replies {
     let mut values = std::fs::read(path)
         .map(|bytes| lines(&bytes))
         .unwrap_or_default();
-    let mut metadata = String::new();
+    let mut held = None;
     values.retain(|line| {
-        if let Some(value) = line.strip_prefix("meta ")
-            && (value.starts_with("nts-live-first ") || value.starts_with("nts-live-end "))
+        if let Some(value) = line.strip_prefix("meta nts-live-end ")
+            && let Ok(count) = value.parse()
         {
-            metadata.push_str(value);
-            metadata.push('\n');
+            held = Some(count);
             false
         } else {
             true
@@ -2636,7 +2644,7 @@ fn replies(path: &Utf8Path) -> Replies {
     }
     Replies {
         values,
-        metadata,
+        held,
         finished,
     }
 }
@@ -2685,7 +2693,7 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
         case_costs::child_result("program.attempt", &run);
         let Replies {
             values: produced,
-            metadata,
+            held,
             finished,
         } = replies(&path);
         let read = produced.len();
@@ -2722,14 +2730,8 @@ fn collect_restarting<T: Into<call_activity::Finished>>(
             &run,
             stopped_normally,
         );
-        // What the program still held, once and at the end. Only under a
-        // provider that frees, and on stderr because stdout is the comparison.
-        //
-        // Growth between the two is a leak: agreement cannot see one -- a
-        // function that never gives an object back answers exactly as well as
-        // one that does -- and this is the only place that asks.
-        if let Some(grew) = growth(&metadata) {
-            aborts.push(grew);
+        if let Some(leak) = leak(held) {
+            aborts.push(leak);
         }
         // The marker agreeing with the reader: `done <n>` is the cases this run
         // answered, and the collector counts the lines it read. A harness that
@@ -2816,8 +2818,9 @@ fn write_jvm_artifacts(dir: &Utf8Path, emitted: &nts_codegen_jvm::Emitted) -> Re
 /// sibling of `run_native` rather than a third arm of it.
 fn run_jvm(
     dir: &Utf8Path,
-    program: &hir::Program,
-    sources: &[nts_diagnostics::SourceFile],
+    CheckProgram {
+        program, sources, ..
+    }: CheckProgram<'_>,
     testable: &[Testable],
     refused: &mut Vec<usize>,
     aborts: &mut Vec<String>,
@@ -3089,29 +3092,10 @@ fn arguments(one: &Testable, tuple: &[f64]) -> (String, Vec<String>, String) {
     (built, args, given_back)
 }
 
-/// What the program still held, once and at the end, and whether it grew.
-///
-/// Only under a provider that frees, and read from stderr because stdout is the
-/// comparison. Agreement cannot see a leak -- a function that never gives an
-/// object back answers exactly as well as one that does -- so this is the only
-/// place that asks.
-fn growth(complaint: &str) -> Option<String> {
-    let held = |marker: &str| {
-        complaint
-            .lines()
-            .filter_map(|line| line.strip_prefix(marker))
-            .filter_map(|rest| rest.trim().parse::<u64>().ok())
-            .next_back()
-    };
-    let first = held("nts-live-first ")?;
-    let end = held("nts-live-end ")?;
-    (end > first).then(|| {
-        format!(
-            "held {first} object(s) after the first case and {end} at the end, so {} were \
-             never given back",
-            end - first
-        )
-    })
+/// Only counted native harnesses write a held count to the result channel.
+fn leak(held: Option<usize>) -> Option<String> {
+    held.filter(|&count| count != 0)
+        .map(|count| format!("{count} object(s) still live after native teardown"))
 }
 
 /// The Node oracle driver imports the source and writes one result per case
@@ -4348,24 +4332,17 @@ mod result_channel {
             &mut aborts,
             &mut timeouts,
             |_, path| {
-                std::fs::write(
-                    path,
-                    "meta nts-live-first 1\nf 0 1\nf 1 2\nmeta nts-live-end 2\ndone 2\n",
-                )
-                .expect("write protocol");
+                std::fs::write(path, "f 0 1\nf 1 2\nmeta nts-live-end 1\ndone 2\n")
+                    .expect("write protocol");
                 let mut output = exited("");
-                output.stderr = b"nts-live-first 999\nnts-live-end 0\n".to_vec();
+                output.stderr = b"meta nts-live-end 0\n".to_vec();
                 Ok(output)
             },
         )
         .expect("collect");
         assert_eq!(run.results, vec!["f 0 1", "f 1 2"]);
-        assert_eq!(run.output.stderr, b"nts-live-first 999\nnts-live-end 0\n");
-        assert_eq!(
-            aborts.len(),
-            1,
-            "the real 1-to-2 growth must be caught: {aborts:?}"
-        );
+        assert_eq!(run.output.stderr, b"meta nts-live-end 0\n");
+        assert_eq!(aborts, ["1 object(s) still live after native teardown"]);
         assert_eq!(refused, Vec::<usize>::new());
     }
 

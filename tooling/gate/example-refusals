@@ -30,6 +30,7 @@ generic-classes-unsupported 1 the constructs the name promises
 a-refused-printer-keeps-unrelated-conversions 1 Picker#pick returns T and deliberately refuses, keeping Unavailable#toString unavailable while all four unrelated conversion and control exports compile
 a-catch-handler-is-needed-only-on-its-taken-path 1 the reportError helper calls an unimplemented method, and the catch paths that reach it stop by name while probe agrees on all 29 cases
 a-raising-check-in-a-catch-keeps-its-source-owner 1 the absent helper calls an unimplemented method, and probe defers the refusal to its catch
+a-raising-check-in-a-catch-keeps-its-source-owner-control 1 the absent helper calls an unimplemented method, and probe defers the refusal to its catch
 generator-unsupported 3 the constructs the name promises
 dates-unsupported 4 the constructs the name promises
 async-unsupported 3 the constructs the name promises
