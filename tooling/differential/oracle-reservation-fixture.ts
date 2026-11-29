@@ -92,7 +92,8 @@ if(mode==='--consume'){
   const count=()=>{counts.push(readFileSync(ledger,'utf8').trim().split('\n').length);};
   let accountingClosed=false;
   // A run image reads the shared store and publishes no tree receipt or lock inode.
-  const receipts=()=>({trees:readdirSync(join(cache.path,'trees')).sort(),locks:readdirSync(join(cache.path,'locks')).filter(name=>!/^(?:tree|identity)-[0-3][0-9a-f]\.lock$/.test(name))});
+  const listing=(directory:string)=>existsSync(join(cache.path,directory))?readdirSync(join(cache.path,directory)).sort():[];
+  const receipts=()=>({trees:listing('trees'),locks:listing('locks').filter(name=>!/^(?:tree|identity)-[0-3][0-9a-f]\.lock$/.test(name))});
   const receiptsBefore=receipts();
   try{
     const first=await captureDependencies(cap,undefined,accounting.env);count();
