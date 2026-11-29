@@ -4575,11 +4575,13 @@ fn the_workspace_fixture_still_builds() {
         skip("node, clang and nm");
         return;
     }
-    let apps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/workspace/apps");
-    if !apps.is_dir() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if !repo.join("tests/workspace/apps").is_dir() {
         skip("tests/workspace to be present");
         return;
     }
+    let workspace = private_workspace(&repo);
+    let apps = workspace.join("tests/workspace/apps");
     let out = scratch::StdScratchDir::in_std_target("workspace-build");
 
     let build_app = |app: &str, extra: &[&str], env: &[(&str, String)]| -> Run {
@@ -4665,6 +4667,71 @@ fn the_workspace_fixture_still_builds() {
             built.len()
         );
     }
+}
+
+/// A private copy of `tests/workspace`, laid out at the repository-relative
+/// paths its configs name, so the builds write nothing into the checked tree.
+///
+/// **`nts build` writes into the project it builds**: the dependency lock at
+/// its workspace root, `tsconfig.nts.json` beside the config, and the object
+/// cache in `.nts/cache`. Built in place, the workspace root was the
+/// repository's own (its `pnpm-workspace.yaml`), and a fresh tree grew
+/// `.nts/deps.lock` at its root while a concurrent gate step read the root's
+/// membership (#1108). The copy carries its own `pnpm-workspace.yaml`, which
+/// stops that walk inside the scratch, which itself lives under the tree's
+/// `target/`. The generated outputs and `node_modules` are not copied: they
+/// are the tree's leftovers, not the fixture. `@nts/config` stays a link to the
+/// tree's package, which the builds only read.
+fn private_workspace(repo: &Path) -> scratch::StdScratchDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("creating the private workspace");
+        for entry in std::fs::read_dir(from).expect("reading tests/workspace") {
+            let entry = entry.expect("a workspace entry");
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(name.as_ref(), "node_modules" | ".nts" | "tsconfig.nts.json")
+                || name.ends_with(".tsbuildinfo")
+            {
+                continue;
+            }
+            let kind = entry.file_type().expect("a workspace entry's type");
+            assert!(
+                !kind.is_symlink(),
+                "tests/workspace holds a link: {}",
+                entry.path().display()
+            );
+            if kind.is_dir() {
+                copy(&entry.path(), &to.join(&*name));
+            } else {
+                std::fs::copy(entry.path(), to.join(&*name)).expect("copying the workspace");
+            }
+        }
+    }
+    let root = scratch::StdScratchDir::in_std_target("workspace-tree");
+    copy(&repo.join("tests/workspace"), &root.join("tests/workspace"));
+    std::fs::create_dir_all(root.join("runtime/native")).expect("creating runtime/native");
+    for declarations in ["libc.d.ts", "scalars.d.ts"] {
+        std::fs::copy(
+            repo.join("runtime/native").join(declarations),
+            root.join("runtime/native").join(declarations),
+        )
+        .expect("copying the C declarations");
+    }
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - tests/workspace\n",
+    )
+    .expect("the private workspace's marker");
+    let scope = root.join("tests/workspace/node_modules/@nts");
+    std::fs::create_dir_all(&scope).expect("creating node_modules/@nts");
+    std::os::unix::fs::symlink(
+        repo.join("tooling/config")
+            .canonicalize()
+            .expect("tooling/config"),
+        scope.join("config"),
+    )
+    .expect("linking @nts/config");
+    root
 }
 
 /// The workspace scheduler is deliberately a declaration-only placeholder.
