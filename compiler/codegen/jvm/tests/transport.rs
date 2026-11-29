@@ -145,7 +145,7 @@ fn a_full_io_queue_refuses_at_submission_and_gives_the_credit_back() {
         "the saturation test failed:\n{said}\n{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    assert!(said.ends_with("417 checks, 0 failures"), "{said}");
+    assert!(said.ends_with("422 checks, 0 failures"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
