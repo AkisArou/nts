@@ -1,7 +1,6 @@
 // The nts side of the corpus: what Workbench gives a demo -- `workbench.builder`
 // loaded from the demo's UI, the window, the application -- and the driver
-// that exercises it once the demo has run. The GJS side is
-// tooling/gjs-corpus/host.js, which reads the same `driver.txt`.
+// that exercises it once the demo has run, reading the port's `driver.txt`.
 //
 // A port's demo is a function the host calls, where the original runs as the
 // module Workbench imports: nts compiles no dynamic `import()`.
@@ -109,7 +108,7 @@ function isTemplate(text: string): boolean {
   return at >= 0 && (object < 0 || at < object);
 }
 
-/** The driver's actions, one a line; tooling/gjs-corpus/host.js lists them. */
+/** The driver's actions, one a line: a kind, an object id and its arguments. */
 function actions(path: string): string[][] {
   const stream = g_data_input_stream_new(g_file_new_for_path(path).read(null));
   const out: string[][] = [];
@@ -123,7 +122,7 @@ function actions(path: string): string[][] {
   return out;
 }
 
-/** One action on the builder's object `id`, as host.js applies it. */
+/** One action on the builder's object `id`; false when the object cannot take it. */
 function act(kind: string, id: string, args: string[], object: GObject | null, window: GtkWindow): boolean {
   switch (kind) {
     case "draw":

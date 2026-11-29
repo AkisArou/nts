@@ -1,4 +1,4 @@
-// A Workbench demo, ported: see src/main.ts and tooling/gjs-corpus.
+// A Workbench demo, ported: see src/main.ts.
 import { defineConfig, app } from "@nts/config";
 
 export default defineConfig({

@@ -306,9 +306,9 @@ The runner never installs packages; references remain optional system tools.
 
 Use `layouts-interval-run.ts` for a new placement-sensitive comparison. It
 reuses the link and body checks below, samples at least 20 independent joint
-code/heap layouts per arm, and reports an empirical interval and verdict. The
-native adapter and whole-command cost adapter share `layouts-sitting.ts`;
-their counter scopes remain explicit in every raw cell.
+code/heap layouts per arm, and reports an empirical interval and verdict. Its
+native adapter (`layouts-native.ts`) samples through `layouts-sitting.ts`; the
+counter scope remains explicit in every raw cell.
 
 For each draw, both arms receive independent seeded function orders and heap
 padding. The linker must produce distinct actual geometries, and hot function
@@ -385,29 +385,13 @@ not claimed. Native heap padding occurs outside the hot window, and this
 adapter currently requires a single-thread native row. Peak RSS includes the
 live padding, so these RSS values are not unperturbed memory baselines.
 
-For command-cost experiments, import `sampleLayouts` from `layouts-sitting.ts`
-and `costAdapter` from `layouts-cost.ts`. Supply verified executable geometries,
-per-layout commands and heap seeds, and a decoder returning one canonical
-work/population signature or throwing on failure. The adapter uses
-`spawnCounted`'s optional pinned user-only events: all target threads and waited
-descendants from exec, with CPU from perf's waited user+system footer. Its
-metrics are whole-command cycles, instructions and CPU seconds. Startup and
-thread padding are included in that scope and are recorded explicitly; measure
-their overhead for the command. Unperturbed startup/P-2 rows use their ordinary
-protocol. A failed decode, missing event, bad exit, changed work signature or
-incomplete bracket retains raw data and cannot produce a verdict.
 The record command re-derives every interval from complete raw brackets and
 rejects altered summaries, signatures or populations before publishing.
 
-# Native layout range replay
+# Native link plans
 
-Use this mode when an A/B effect is smaller than the row's recorded layout
-range, or when an unexplained wall/cycle change survives flat instructions.
-It implements record 0358's layout-sampling decision: build at least five
-seeded function orders **per arm**, keep every layout, and compare arm means.
-One favorable link is not an optimization result.
-
-The mode currently supports Linux x86-64 ELF native C and LLVM outputs. It
+The native adapter relinks matched native counted-driver inputs into seeded
+function orders. It supports Linux x86-64 ELF native C and LLVM outputs. It
 relinks immutable object inputs with lld's `--symbol-ordering-file`. It does
 not change optimization flags, recompile with different optimization options,
 or pick a winning seed. When shipping uses a different linker, compare the
@@ -415,7 +399,7 @@ unshuffled lld reference's hot instructions and resolved constants/switch
 targets against the shipping binary before measuring. Retain that comparison
 with the experiment; matching output alone does not prove matching code.
 
-## Input and build
+## Input
 
 An experiment JSON names matched native counted-driver inputs. Use the same
 seed list for both arms and every row, chosen before seeing times:
@@ -449,28 +433,12 @@ Keep compiler pins, original compile/link argv, driver, objects and emitted
 sources with the experiment. The mode accepts extra provenance fields in its
 input and preserves the whole input in `experiment.json`.
 
-```sh
-node tooling/bench/layouts-run.ts check experiment.json /unused
-node tooling/bench/layouts-run.ts build experiment.json /fresh/layout-build
-node tooling/bench/layouts-run.ts measure /fresh/layout-build /fresh/layout-run
-node tooling/bench/layouts-record.ts /fresh/layout-run results/layout-ranges/name
-```
+Run builds in a named bounded user scope, with swap disabled, core dumps
+disabled, nice 19, and orchestration pinned off CPUs 4–5, as required by
+AGENTS.md. Each link starts above the 40 GiB disk floor and reserves its memory
+as a `bench-layouts` job. Build output directories must be fresh.
 
-Run builds and measurements in a named bounded user scope, with swap disabled,
-core dumps disabled, nice 19, and orchestration pinned off CPUs 4–5, as required
-by AGENTS.md. The build checks 14 GiB available memory and 40 GiB free disk
-before every link. The measure command acquires `with-lock.sh --wait --key bench-layouts`,
-which reserves the sitting's memory before it takes the lock; only
-workload children are pinned to CPU 4. Do not wrap it in another measurement
-lock. Build and measurement output directories must be fresh. The recorder
-rewrites only its two generated range files in the chosen results directory.
-
-`layouts-link.ts` and `layouts-measure.ts` are the lower-level commands for
-pre-existing preparation pipelines. The latter takes validated `artifacts.json`,
-a case-keyed `{n, checksum}` plan, and a fresh output directory. Its `--check`
-path parses and validates the actual sampler before taking the lock.
-
-## Validation and decision
+## Link and body checks
 
 Every seed must produce a distinct actual function-address layout, and every
 named hot function must move. Instruction offsets, opcodes, registers and
@@ -479,34 +447,11 @@ resolved addresses are normalized; anonymous read-only numeric constants are
 compared by bytes. Accepted lld ordering warnings about internalized/shared
 symbols are retained. Other diagnostics and changed code fail the build.
 
-The sitting first checks exact output on both arms of every layout. It then
-runs five A/B/A brackets per layout, rotating and reversing layout order across
-rounds. Each process checks checksum, exact count, repeated-addition sink and
-exit/stderr. Native warmup is one untimed call. PMU cycles, instructions,
-branches and branch misses cover only the acknowledged hot window, with at
-least 99% counter running time. Raw streams, argv, RSS, load,
-counter files and in-flight checkpoints survive failures. Failed or incomplete
-sittings cannot publish range tables.
+# Layout range tables
 
-For each bracket A is the geometric mean of its two anchors. A layout's value
-is its five-bracket arithmetic mean; an arm's value is the arithmetic mean of
-all its layouts, with equal weight. The effect is the ratio of those arm means.
-The decision floor is the larger full layout range `(max - min) / mean` or the
-largest A-repeat drift. The table reports means, min/max, standard deviations,
-both arms' layout ranges, each seed's B/A delta and its full min/max span, all
-seeds and the decision. Ranges are observations
-at the recorded layout count and pins, not a universal bound. Unmeasured rows
-have no calibrated range.
-
-A future-reference range table must come from a dedicated sitting with no
-capture experiment and low load, taken under `tooling/gate/with-lock.sh --wait --key bench-layouts`.
-Keep a loaded sitting as the change's evidence; its ranges are upper bounds.
-Pass a provenance JSON with `"calibration": true, "captureExperiments": false`
-to `layouts-record.ts` only for the dedicated quiet sitting. Publication
-rejects a one-minute load above 2.
-The optional third argument is preserved beside the recorded conditions and
-compiler/link inputs in `ranges.json`.
-
-Node/Bun ratios require their own matched work and at least five independent
-launches in the same sitting. This native layout mode makes no new host-ratio
-claim and does not reuse a host time from a previous run.
+`results/layout-ranges/` holds native layout range tables written by
+`layouts-record.ts`. Each row retains every seeded layout from one sitting,
+with equal weight per layout; its layout range is (maximum − minimum) / mean
+over the layout means. The ranges are observations at the recorded pins,
+linker and layout count, not a bound for unmeasured rows. A new
+placement-sensitive comparison uses `layouts-interval-run.ts` (above).
