@@ -24,7 +24,6 @@ import { fixture } from './run-fixture.ts';
 import { runLanding, type RunOptions } from './run.ts';
 import { recordedHost, rerunIn } from './rerun.ts';
 import { gitArguments } from '../gate/git-arguments/main.ts';
-import { dependencyCache } from '../inputs/dependency-inputs.ts';
 import { oracleWorkspaceEnvironment } from '../differential/oracle-workspace-fixture.ts';
 import { FIXTURE_DEPENDENCY_CACHE } from '../gate/cache-capabilities.ts';
 
@@ -90,7 +89,6 @@ test("the command refuses before it acts: usage, policy variables, the removed -
   const shellCache = c.run(["rerun", "some-id", "--step", "outcomes"], c.s.root, cacheGrant);
   assert.equal(shellCache.status, 2, shellCache.out);
   assert.match(shellCache.out, /verdict-policy overrides are not allowed.*NTS_FIXTURE_DEPENDENCY_CACHE/);
-  assert.throws(() => dependencyCache(c.s.root, cacheGrant), /NTS_FIXTURE_DEPENDENCY_CACHE requires an owned fixture environment/);
   // --here is gone, and says so rather than queueing the commit it names.
   const gone = c.run(["HEAD", "--here"]);
   assert.equal(gone.status, 2, gone.out);

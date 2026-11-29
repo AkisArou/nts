@@ -37,6 +37,7 @@ import {createHash} from 'node:crypto';
 import {existsSync,realpathSync} from 'node:fs';
 import {registerHooks} from 'node:module';
 import {join} from 'node:path';
+import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
 const [mode,main,account]=process.argv.slice(1);
 const subject=${JSON.stringify(new URL('./dependency-inputs.ts',import.meta.url).href)};
 const hooks=registerHooks({resolve(specifier,context,next){
@@ -44,16 +45,23 @@ const hooks=registerHooks({resolve(specifier,context,next){
     return {url:'data:text/javascript,'+encodeURIComponent('export const userInfo=()=>({homedir:'+JSON.stringify(account)+'})'),shortCircuit:true};
   return next(specifier,context);
 }});
-const {acquireRevision}=await import(subject);
+const {acquireRevision,dependencyCache,installationCatalogPath,installationIdentityPath}=await import(subject);
 hooks.deregister();
 const namespace=join(account,'.cache','nts-dependencies',createHash('sha256').update(realpathSync(main)).digest('hex'));
 if(mode==='owned'){
   await assert.rejects(acquireRevision(main,main,'HEAD'),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
   await assert.rejects(acquireRevision(main,main,'HEAD',{}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
+  assert.throws(()=>durableRecord(installationCatalogPath(main,main),{fixture:'source catalog handoff'}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
+  assert.throws(()=>installationCatalogPath(main,main,{}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
+  assert.throws(()=>installationIdentityPath(main,main),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
+  assert.throws(()=>dependencyCache(main,{}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing/);
   assert.equal(existsSync(namespace),false);
 }else{
+  assert.throws(()=>dependencyCache(main,{NTS_FIXTURE_DEPENDENCY_CACHE:main}),/NTS_FIXTURE_DEPENDENCY_CACHE requires an owned fixture environment/);
   await acquireRevision(main,main,'HEAD');
   assert.equal(existsSync(join(namespace,'acquiring')),true);
+  durableRecord(installationCatalogPath(main,main),{fixture:'source catalog handoff'});
+  assert.equal(existsSync(join(namespace,'trees',createHash('sha256').update(realpathSync(main)).digest('hex')+'.catalog.json')),true);
 }
 `;
   const production={...ungranted};

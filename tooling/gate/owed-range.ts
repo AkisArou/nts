@@ -299,10 +299,14 @@ export function withSelectorSources<T>(repo:string,revisions:readonly string[],o
       prepared.add(index);const revision=revisions[index]!;
       const tree=join(own,`${basename(own)}-${index}`);
       git(registry,'worktree','add','--quiet','--detach',tree,revision);
-      dependencyReceipts.push(installationIdentityPath(shared,tree,installation),installationCatalogPath(shared,tree,installation));
-      // Recorded before the linker can write them, for a collector after SIGKILL.
-      infrastructure("selector owner record",()=>writeSourceRecord(own,record()));
-      if(existsSync(join(tree,'pnpm-lock.yaml')))infrastructure('selector inputs',()=>linkTree(tree,'work',shared,{env:installation}));
+      if(existsSync(join(tree,'pnpm-lock.yaml'))){
+        infrastructure('selector inputs',()=>{
+          dependencyReceipts.push(installationIdentityPath(shared,tree,installation),installationCatalogPath(shared,tree,installation));
+          // Recorded before the linker can write them, for a collector after SIGKILL.
+          writeSourceRecord(own,record());
+          linkTree(tree,'work',shared,{env:installation});
+        });
+      }
       return tree;
     }});
     if(result&&typeof (result as {then?:unknown}).then==='function')throw Error('selector source callback must be synchronous');

@@ -126,7 +126,7 @@ test('preparation inside a reservation asks for nothing whatever the host reads;
     assert.throws(()=>gateEnvironment({...launcher,...cache.owned},{run,standalone:true}),/NTS_FIXTURE_DEPENDENCY_CACHE must come from owned fixture values/);
     const prepared=gateEnvironment(launcher,{run,oracleRoot:tree,oracleAdmissionContext:'gate',owned:{...memory,...cache.owned}});
     assert.equal(dependencyCache(tree,prepared.env),cache.path);
-    assert.throws(()=>dependencyCache(tree,{}),/NTS_FIXTURE_DEPENDENCY_CACHE is missing for checkout/);
+    assert.throws(()=>dependencyCache(tree,fixtureEnvironment(t)),/NTS_FIXTURE_DEPENDENCY_CACHE is missing for checkout/);
     assert.throws(()=>dependencyCache(root,prepared.env),/NTS_FIXTURE_DEPENDENCY_CACHE belongs to .*; requested checkout/);
     const planned=await sealOracleRun(prepared);
     const step=withoutHanded(oracleStepEnvironment(planned.env,'tests'));

@@ -50,11 +50,16 @@ export function unitOwnershipScopeProblems(facts:SourceFacts):string[]{
 
 export function dependencyCacheProblems(facts:SourceFacts,offset=0):string[]{
   if(!/\.test\.[cm]?[jt]s$/.test(facts.file))return [];
-  return facts.calls.filter(call=>{
-    if(!/(?:^|\/)dependency-inputs\.ts\.dependencyCache$/.test(facts.name(call.expression)))return false;
-    const env=call.arguments[1];
-    return !env||['undefined','process.env'].includes(facts.ambientName(env));
-  }).map(call=>`${facts.file}:${offset+facts.line(call.pos)}: dependencyCache requires a privateDependencyCache environment in tooling tests`);
+  const {ast}=facts;
+  return facts.calls.flatMap(call=>{
+    const accessor=/(?:^|\/)dependency-inputs\.ts\.(dependencyCache|installationCatalogPath|installationIdentityPath)$/.exec(facts.name(call.expression))?.[1];
+    if(!accessor)return [];
+    const arg=call.arguments[accessor==='dependencyCache'?1:2],env=arg&&facts.resolve(arg);
+    if(env&&!['undefined','process.env'].includes(facts.ambientName(env))&&!ast.isObjectLiteralExpression(env)
+      &&!ast.isArrayLiteralExpression(env)&&!ast.isLiteralExpression(env)
+      &&![ast.SyntaxKind.NullKeyword,ast.SyntaxKind.TrueKeyword,ast.SyntaxKind.FalseKeyword,ast.SyntaxKind.VoidExpression].includes(env.kind))return [];
+    return [`${facts.file}:${offset+facts.line(call.pos)}: ${accessor} requires a privateDependencyCache environment in tooling tests`];
+  });
 }
 
 /** Accepted-main descriptors are opaque. A const alias preserves that fact;

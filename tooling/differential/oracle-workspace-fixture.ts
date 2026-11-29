@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 // A synthetic gate is an independent source for its oracle. Its package
 // graph is committed locally; only acquired registry bytes are shared.
 import {execFileSync} from 'node:child_process';
-import {constants,cpSync,mkdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {dependencyCache,dependencyRecipeModules,dependencyStorePath,fixtureDependencyCache,installationCatalogState,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
+import {copyAcquiredDependencyStore,dependencyRecipeModules,fixtureDependencyCache,installationCatalogState,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {dependencyHash,installationCatalogBytes} from '../inputs/dependency-catalog.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {RECIPE_SOURCES} from './oracle-runtime.ts';
@@ -36,7 +36,7 @@ export function oracleWorkspaceEnvironment(t:Fixture,cache:ReturnType<typeof fix
   return gateEnvironment({...env,HOME:home},{run:join(home,'.cache','dependency-cache'),owned:{...env,...cache.owned}}).env;
 }
 
-type StoreIdentity=Parameters<typeof dependencyStorePath>[1];
+type StoreIdentity=Parameters<typeof copyAcquiredDependencyStore>[2];
 /** The one owner of a fixture's private dependency cache: inside the
  * fixture checkout's own Git directory, owner-only, removed with the test.
  * Offline installers write store metadata as well as catalogs and locks, so a
@@ -46,8 +46,7 @@ export function privateDependencyCache(t:Fixture,tree:string,store?:{shared:stri
   const cache=fixtureDependencyCache(tree);
   mkdirSync(cache.path,{mode:0o700});
   t.after(()=>rmSync(cache.path,{recursive:true,force:true}));
-  if(store)cpSync(dependencyStorePath(dependencyCache(store.shared),store.identity),dependencyStorePath(cache.path,store.identity),
-    {recursive:true,dereference:true,mode:constants.COPYFILE_FICLONE});
+  if(store)copyAcquiredDependencyStore(store.shared,tree,store.identity);
   return cache;
 }
 

@@ -4,7 +4,7 @@ import {runAsCommand} from "../differential/command-entry/main.ts";
 // and offline into its own tree. No installed tree is an input of another.
 import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
-import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from "node:fs";
+import {constants,cpSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from "node:fs";
 import {userInfo} from "node:os";
 import {dirname,join,relative,resolve,sep} from "node:path";
 
@@ -35,10 +35,12 @@ function fixtureContext(env:NodeJS.ProcessEnv):Context|undefined{
   return undefined;
 }
 
-/** The grant names the staged checkout. The cache stays inside its own Git
- * directory. An in-process caller passes the same environment a linker child
- * receives; nothing ambient beyond the process environment supplies it. */
-export function dependencyCache(root:string,env:NodeJS.ProcessEnv=process.env):string {
+function privateDependencyDirectory(path:string):string{
+  if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)
+    throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires a private directory at ${path}`);
+  return path;
+}
+function readDependencyCache(root:string,env:NodeJS.ProcessEnv):string {
   root=realpathSync(root);
   const raw=env[FIXTURE_DEPENDENCY_CACHE];
   const path=fixtureCachePath(root);
@@ -49,25 +51,28 @@ export function dependencyCache(root:string,env:NodeJS.ProcessEnv=process.env):s
   if(fixtureContext(env)?.owned[FIXTURE_DEPENDENCY_CACHE]!==raw)
     throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires an owned fixture environment`);
   if(raw!==root)throw Error(`${FIXTURE_DEPENDENCY_CACHE} belongs to ${raw}; requested checkout ${root}`);
-  if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)
-    throw Error(`${FIXTURE_DEPENDENCY_CACHE} requires a private directory at ${path}`);
-  return path;
+  return privateDependencyDirectory(path);
 }
 /** Fixtures may read dependencies acquired by the real checkout. Every write
  * in an owned test environment needs the fixture checkout's cache grant. */
 function writableDependencyCache(root:string,env:NodeJS.ProcessEnv):string{
-  if(env[FIXTURE_DEPENDENCY_CACHE]===undefined&&(fixtureContext(env)||(env!==process.env&&fixtureContext(process.env))))
+  if(env[FIXTURE_DEPENDENCY_CACHE]===undefined&&(fixtureContext(env)||fixtureContext(process.env)))
     throw Error(`${FIXTURE_DEPENDENCY_CACHE} is missing for checkout ${realpathSync(root)}`);
-  return dependencyCache(root,env);
+  return readDependencyCache(root,env);
+}
+/** A raw cache path can be used to write. Test callers supply the same
+ * private cache grant as the linker child that uses it. */
+export function dependencyCache(root:string,env=process.env):string{
+  return writableDependencyCache(root,env);
 }
 const receiptBase=(cache:string,canonicalTree:string)=>join(cache,'trees',digest(canonicalTree));
 const identityPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.json';
 const catalogPath=(cache:string,tree:string)=>receiptBase(cache,realpathSync(tree))+'.catalog.json';
-export function installationIdentityPath(root:string,tree:string,env?:NodeJS.ProcessEnv):string{
-  return identityPath(dependencyCache(root,env),tree);
+export function installationIdentityPath(root:string,tree:string,env=process.env):string{
+  return identityPath(writableDependencyCache(root,env),tree);
 }
-export function installationCatalogPath(root:string,tree:string,env?:NodeJS.ProcessEnv):string{
-  return catalogPath(dependencyCache(root,env),tree);
+export function installationCatalogPath(root:string,tree:string,env=process.env):string{
+  return catalogPath(writableDependencyCache(root,env),tree);
 }
 export function fixtureDependencyCache(root:string,canonical:(root:string)=>string=realpathSync){
   root=canonical(root);
@@ -75,8 +80,8 @@ export function fixtureDependencyCache(root:string,canonical:(root:string)=>stri
   return {path,catalog,owned:{[FIXTURE_ENVIRONMENT]:'1',[FIXTURE_DEPENDENCY_CACHE]:root}};
 }
 /** Only the real source owner discovers this; endpoints receive it by value. */
-export function installationCatalogTrust(root:string,tree:string,env?:NodeJS.ProcessEnv):DependencyCatalogTrust|null{
-  return catalogTrust(installationCatalogPath(root,tree,env));
+export function installationCatalogTrust(root:string,tree:string,env=process.env):DependencyCatalogTrust|null{
+  return catalogTrust(catalogPath(readDependencyCache(root,env),tree));
 }
 function catalogTrust(catalogPath:string):DependencyCatalogTrust|null{
   try{return {catalogPath,catalogSha256:dependencyHash(installationCatalogBytes(catalogPath))};}
@@ -175,6 +180,13 @@ export async function identity(tree:string,manager:PackageManager,inputs=liveIde
 }
 export function dependencyStorePath(cache:string,id:Pick<Identity,'pnpm'|'platform'|'arch'>):string {
   return join(cache,`pnpm-${id.pnpm}-${id.platform}-${id.arch}`,"store");
+}
+/** Seed a fixture from acquired bytes without handing it a writable cache path. */
+export function copyAcquiredDependencyStore(shared:string,fixture:string,id:Pick<Identity,'pnpm'|'platform'|'arch'>):void{
+  const source=readDependencyCache(shared,process.env);
+  const destination=privateDependencyDirectory(fixtureCachePath(realpathSync(fixture)));
+  cpSync(dependencyStorePath(source,id),dependencyStorePath(destination,id),
+    {recursive:true,dereference:true,mode:constants.COPYFILE_FICLONE});
 }
 const recordAt=(cache:string,id:Identity)=>join(cache,"identities",id.key+".json");
 function assertPrivate(root:string,tree:string):void {

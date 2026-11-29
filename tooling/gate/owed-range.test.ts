@@ -1,6 +1,7 @@
 import {gitArguments} from "./git-arguments/main.ts";
 import {copyModuleClosure} from './module-closure-fixture.ts';
-import {fixtureEnvironment} from "./test-environment.ts";
+import {assignTestValues,fixtureEnvironment} from "./test-environment.ts";
+import {oracleWorkspaceEnvironment,privateDependencyCache} from "../differential/oracle-workspace-fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -524,7 +525,7 @@ const LIFETIME_BOUND_MS=120_000;
 function sourceLifetime(t:Parameters<typeof fixtureEnvironment>[0]){
   const directory=mkdtempSync(join(tmpdir(),"owed-lifetime-")),repo=join(directory,"repo"),home=join(directory,"home");
   const parent=join(home,".cache/nts-owed-range");
-  const env={...fixtureEnvironment(t),HOME:home,GIT_AUTHOR_NAME:"t",GIT_AUTHOR_EMAIL:"t@t",GIT_COMMITTER_NAME:"t",GIT_COMMITTER_EMAIL:"t@t"};
+  const base=fixtureEnvironment(t,{HOME:home,GIT_AUTHOR_NAME:"t",GIT_AUTHOR_EMAIL:"t@t",GIT_COMMITTER_NAME:"t",GIT_COMMITTER_EMAIL:"t@t"});
   const children:ReturnType<typeof spawn>[]=[];
   t.after(async()=>{
     for(const child of children)if(child.exitCode===null&&child.signalCode===null)try{process.kill(-child.pid!,"SIGKILL");}catch{/* already ended */}
@@ -532,8 +533,16 @@ function sourceLifetime(t:Parameters<typeof fixtureEnvironment>[0]){
     rmSync(directory,{recursive:true,force:true});
   });
   mkdirSync(repo,{recursive:true});mkdirSync(home,{recursive:true});
-  const git=(...args:string[])=>execFileSync("git",gitArguments(args),{cwd:repo,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
-  git("init","-qb","main");writeFileSync(join(repo,"base"),"base\n");git("add","base");git("commit","-qm","base");
+  const git=(...args:string[])=>execFileSync("git",gitArguments(args),{cwd:repo,env:base,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  git("init","-qb","main");
+  writeFileSync(join(repo,"base"),"base\n");
+  // This lifetime observes receipt registration before a linker can publish.
+  writeFileSync(join(repo,"pnpm-lock.yaml"),"supplied linker control\n");
+  mkdirSync(join(repo,"tooling/inputs"),{recursive:true});
+  writeFileSync(join(repo,"tooling/inputs/link.sh"),"#!/bin/sh\nexit 0\n");
+  git("add",".");git("commit","-qm","base");
+  const env=oracleWorkspaceEnvironment(t,privateDependencyCache(t,repo),base);
+  assignTestValues(env,{HOME:home});
   const script=`import {withSelectorSources} from ${JSON.stringify(new URL("./owed-range.ts",import.meta.url).href)};
 import {execFileSync,spawnSync} from 'node:child_process';import {readdirSync} from 'node:fs';
 const [repo,mode,parent]=process.argv.slice(1);

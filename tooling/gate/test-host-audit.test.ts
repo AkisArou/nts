@@ -48,15 +48,19 @@ test('every tooling test dependency closure obeys module ownership',()=>{
 });
 
 test('a tooling test must pass a private dependency cache environment explicitly',()=>{
-  const inspect=(args:string)=>{
+  const inspect=(accessor:string,source:string)=>{
     const problems:string[]=[];
     inspectHostSource('tooling/gate/cache.test.ts',
-      `import {dependencyCache as cache} from '../inputs/dependency-inputs.ts';const lookup=cache;lookup(${args});`,
+      `import {${accessor} as cache} from '../inputs/dependency-inputs.ts';const lookup=cache;${source}`,
       undefined,(_file,_source,facts)=>problems.push(...dependencyCacheProblems(facts)));
     return problems;
   };
-  for(const args of ['tree','tree, undefined','tree, process.env'])assert.match(inspect(args).join('\n'),/dependencyCache requires a privateDependencyCache environment/);
-  assert.deepEqual(inspect('tree, installation.env'),[]);
+  for(const [accessor,paths] of [['dependencyCache','scratch'],['installationCatalogPath','scratch, tree'],['installationIdentityPath','scratch, tree']] as const){
+    for(const env of ['', ', undefined', ', process.env', ', {}', ', {PATH: "/bin"}', ', null'])
+      assert.match(inspect(accessor,`lookup(${paths}${env});`).join('\n'),new RegExp(`${accessor} requires a privateDependencyCache environment`));
+    assert.match(inspect(accessor,`const env={};durableRecord(lookup(${paths}, env),{});`).join('\n'),/requires a privateDependencyCache environment/);
+    assert.deepEqual(inspect(accessor,`lookup(${paths}, installation.env);`),[]);
+  }
 });
 
 test('accepted revision data cannot escape its captured-revision reader',()=>{

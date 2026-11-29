@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {gitArguments} from './git-arguments/main.ts';
-import {fixtureEnvironment,testEnvironment} from './test-environment.ts';
+import {fixtureEnvironment,testEnvironment,testEnvironmentHandoff} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {rustSelectorPending,checkRustSelectorRecord,recordRustSelector,withKeyedRustSelectorSource} from './rust-selector-write.ts';
 import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
@@ -231,7 +231,8 @@ test('real private endpoints reuse only the accepted blob and their prepared bas
 import {join} from 'node:path';
 import {durableRecord} from ${url('./durable-record.ts')};
 import {installationCatalogPath} from ${url('../inputs/dependency-inputs.ts')};
-const [shared,tree]=process.argv.slice(2);if(existsSync(join(tree,'publish-catalog')))durableRecord(installationCatalogPath(shared,tree),{fixture:'prepared base catalog handoff'});
+const [shared,tree]=process.argv.slice(2),env=${testEnvironmentHandoff()};
+if(existsSync(join(tree,'publish-catalog')))durableRecord(installationCatalogPath(shared,tree,env),{fixture:'prepared base catalog handoff'});
 `);
   mkdirSync(join(f.root,'tooling/gate'),{recursive:true});
   writeFileSync(join(f.root,'tooling/gate/owed.mjs'),`import {readFileSync} from 'node:fs';
