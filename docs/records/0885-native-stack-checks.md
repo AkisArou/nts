@@ -317,6 +317,62 @@ holds the first pass. `summary2.tsv`
 rerun the rows whose first pass lost their repo-relative imports or
 tsconfig in the copy.
 
+## Second review: the class in lowering
+
+The second review found that moving the prune fixed one decision and left the
+cause. Lowering decides each class's printer, tests, identity and record
+parent from the layouts it has at its end. So `String(e)` of a caught
+overflow refused ("String() of `RangeError`, whose type says nothing about how
+it prints"). Lowering now lays out the provided `RangeError` in every program,
+through the `provided_class` path a builtin's thrown error takes. The stack
+checks look it up, and the prune is back where main had it.
+
+### Guards
+
+Probed as above, with the compiler at `65d0c18e91`'s source (`nts`
+`c74c69b57e65db33a6e5b73952c84b3b20a25adf73696006fe3b89cec1eef60b`), round 1's
+`8b60e4fa06` and main's pin `927c10eec4d8`:
+
+| Fixture | Candidate | Round 1 | Main | Evidence (`review/fixtures2/`) |
+| --- | --- | --- | --- | --- |
+| `a-caught-stack-overflow-prints-as-node-prints-it-no-source-made` | C and LLVM equal to node | Status 134, the refusal above | Status 124 | cand `35a1f1930f23a6e4997fb073778273049163f4863f543465844d8ce5b0d7167a`, r1 `4f045fb4ace52280db24a1bc9387c2209b24ee8adecafb8eac57e5470d0f1653`, main `5dae51d0a25e6a07a90e489d7c1e7ef831d905ed7dbbb16d7062d764f742ac5d` |
+| Its control (a source-made `RangeError`) | Equal to node | Equal to node | Status 124 | cand and r1 `54f6514729f79bb7961bfb27de294571b0c2ddfa847eb2b5796e334a08a92f7c`, main `551853b61f0ece115fbd2e23b972787d61c7c555b984300b48674b320d318ac8` |
+| `a-caught-stack-overflow-is-a-range-error-no-source-made` | Equal to node | Equal to node | Status 124 | cand and r1 `2875245609055b01503465868c3eaa51003e3a21a7d9dfc06122bd2a04750663` |
+| `every-stack-overflow-route-is-caught-as-node-catches-it` | stdout equal to node's | Equal | Status 134 | cand `9a30d778a2c6ce979edd58e7706c0f63c9ec83940a45bb6e8b99e14a0cb126a5`, `run1/every-route-outs.sha256` |
+
+### Emitted code against round 1
+
+Every row's `emit-c --rc` and `emit-llvm --rc` output was compared between
+round 1's compiler and the candidate. jetstream-lebab-wtb was skipped
+(#1163). Evidence: `review/emit2/summary.tsv`
+(`90dbfa92e03eaf70095a0c1dba500f35bb0031042e95703711d6151c8277406e`), and
+`review/emit2/classified.tsv`
+(`2141c4fe54e1fe5186ec2839fc928ab7ffa467e1ff64789fdc025eb139c743f2`) by
+`review/classify.py`
+(`2017609cf914d033c5269036d7095c03b305be39364e348eb7e798d0fffd84db`):
+
+| Rows | What changed |
+| --- | --- |
+| 56 | Nothing |
+| 118 | Only the class's own definitions, which nothing references: C type declarations, and in LLVM internal constants and functions nothing calls |
+| 7 | The printer round 1 lacked, plus renumbering (jetstream-ai-astar, jetstream-unipoker, both raytrace rows, printer-erased), or an `Error` base layout (ares6-babylon, jetstream-json-parse-inspector). This cost is expected. |
+| 4 | A loss: uniform-callback and its `-arguments` and `-default` rows, and module-closures. Their closures move from stack frames to the heap, and their closure arrays lose `ref_acyclic`. |
+
+The 4 losing rows have a cause that predates #885. The cycle analysis treats
+any erased field as reaching every layout, so `RangeError.cause` makes the
+class cyclic, and every closure array reaches it through a fieldless closure
+slot. On round 1's compiler, uniform-callback loses the same way when it adds
+`new RangeError("x")` or a `class Box { data: unknown = null }`
+(`review/uc/{a,b,c}`). #1179 fixes it at its cause: an erased field reaches
+only what the program erases. A draft is at
+`review/cycles-erased-draft-for-1179.patch`
+(`13f1bf39d7f321115d70aa8f7b030808e66d85afddaa3ba11fc07d74d11e1752`). #885
+waits on it. After it lands, #885 runs this comparison again, with counts for
+the changed rows, to show the 4 rows back at round 1's code.
+
+The second review also asked for a failing load behind the TLS reason. That
+is answered in the addon section above.
+
 ## Decisions
 
 | Decision | Chosen | Instead of | Why |
