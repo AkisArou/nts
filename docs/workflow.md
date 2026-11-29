@@ -1926,21 +1926,39 @@ the tooling strict checker owns the source's type checking.
   them. It stops an empty nts slice bound to no active unit by name.
   It removes an issue's scratch folder
   (`tooling/full-check/issue-scratch.ts`) once the issue, or the pull request
-  of that number, has been closed for more than three days, nothing inside
-  the folder changed in that time, no live process uses it, and nothing cites
-  it. A citation is any mention of the folder, bounded on both sides so that
-  each form names only its own folder (`nts-scratch/<N>` is neither
-  `nts-scratch/<N>0` nor `nts-<N>-scratch`; `scratchMentions` in
-  `tooling/full-check/keep.ts`): in a committed file anywhere on main, in a
-  file an open issue's local branch (`<M>` or `<M>-<slug>`) changed against
-  its merge base with main, or in an open issue's body or comments. The close
-  time is the issue's last close, or a pull request's last merge or close; a
-  reopened issue is open. Every kept folder is named with its reason, the
-  folders of open issues in one line. A source that cannot be read (the open
-  issues, main, a branch, the open issues' texts, a state) keeps every folder
-  it would decide and is a note; only a number GitHub cannot resolve is that
-  one folder's unknown. Just before each removal the sweep reads every one of
-  these guards again.
+  of that number, is closed and its three days have passed, nothing inside
+  the folder changed in those three days, no live process uses it, and
+  nothing cites it.
+  - **When the three days start.** An issue closed by hand starts them at its
+    last close; a pull request closed unmerged at its last close. An issue a
+    commit closed (a landing, or a closing pull request's merge commit), and a
+    merged pull request by its merge commit, waits for `verified`: a red full
+    check reverts the culprit and reopens its issue, which is when the scratch
+    matters most. While `verified` does not contain the commit the folder is
+    kept, "not yet verified"; once it does, the three days start at the later
+    of the close and the time `verified` first contained the commit, read
+    from the `verified` ref's reflog. The full check is that ref's one
+    writer, and each advance leaves an entry with its commit and time; a
+    reflog that ends while still containing the commit gives its oldest
+    entry, which only waits longer. A commit that main has reverted ("This
+    reverts commit <sha>.") keeps its folder. A reopened issue is open.
+  - **A citation** is any mention of the folder, bounded on both sides so that
+    each form names only its own folder (`nts-scratch/<N>` is neither
+    `nts-scratch/<N>0` nor `nts-<N>-scratch`; `scratchMentions` in
+    `tooling/full-check/keep.ts`): in a committed file anywhere on main, in a
+    file an open issue's local branch (`<M>` or `<M>-<slug>`) changed against
+    its merge base with main, or in an open issue's body or comments.
+  - **What it says.** Every kept folder is named with its reason, the folders
+    of open issues in one line. A source that cannot be read keeps every
+    folder it would decide and is a note: the open issues, main, a branch,
+    the open issues' texts, a state, a closer that names no commit, the
+    `verified` ref or its reflog, a closing commit Git cannot resolve, and
+    main's revert of it. Only a number GitHub cannot resolve is that one
+    folder's unknown.
+  - **Before each removal** the sweep reads the issue's state, its closer's
+    containment and revert, the citations on main and open branches, and the
+    folder's own guards again. The open issues' texts are read once per sweep
+    and shared with the run folders' guard.
   The hourly sweep owns full-check run retention. It keeps and names a run
   if an entry changed within the age window, a committed `docs/records/`
   entry or an open issue (including its comments) cites it, `runs/latest`
@@ -3657,8 +3675,9 @@ death; an absent timestamp remains explicit after forced termination.
 - **Issue scratch retention is derived.** Open issue state and citations keep
   issue-named scratch without per-task keeper edits: any mention on main, in
   an open issue's branch or in an open issue's text. Missing observations
-  keep it by name. The hourly sweep removes a folder three days after its
-  issue closed once nothing cites it
+  keep it by name. The hourly sweep removes an uncited folder three days
+  after a close by hand, or three days after `verified` first contained the
+  commit that closed it
   ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15),
   [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29)).
 

@@ -153,7 +153,8 @@ issue-named scratch: `nts-scratch/<N>` and `nts-<N>-scratch` are kept while
 issue N is open or a file on main, an open issue's branch or an open issue's
 text cites them. Do not add per-issue rows. Unknown issue or citation state
 keeps the folder by name. The hourly sweep removes a closed issue's uncited
-folder three days after the close (`tooling/full-check/issue-scratch.ts`).
+folder three days after a close by hand, or three days after `verified` first
+contained the commit that closed it (`tooling/full-check/issue-scratch.ts`).
 
 **Tests and benchmarks land without records** (user, 2026-11-05 and 11-06).
 Every record check lists a case that has no row yet as pending and does not

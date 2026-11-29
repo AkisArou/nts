@@ -5,7 +5,8 @@ import {fileURLToPath} from 'node:url';
 import {test,type TestContext} from 'node:test';
 import {testScratch} from '../gate/test-scratch.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
-import {count,countLines,sweep,type CountInput,type Keep} from './count.ts';
+import {count,countLines,readKeep,sweep,type CountInput,type Keep} from './count.ts';
+import {layout} from './layout.ts';
 import {liveIssueScratch,parseStates,stateQuery,type Closer,type IssueScratchObservations,type IssueState,type Verified} from './issue-scratch.ts';
 import {scratchMentions} from './keep.ts';
 import {readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
@@ -19,10 +20,11 @@ const opened=(kind:'issue'|'pull request'='issue'):IssueState=>({kind,open:true}
 const at=(path:string,days:number)=>{const when=new Date(NOW-days*DAY);utimesSync(path,when,when);};
 
 type Facts={main:Map<string,string>;branches:Map<string,string>;states:Map<number,IssueState>;texts:OpenIssueText[];
-  inUse:Set<string>;verified:Map<string,Verified>;fail:{main?:string;branches?:string;states?:string;texts?:string;verified?:string}};
+  inUse:Set<string>;verified:Map<string,Verified>;reverted:Map<string,string>;
+  fail:{main?:string;branches?:string;states?:string;texts?:string;verified?:string;reverted?:string}};
 function fixture(t:TestContext,open:number[]|{error:string}=[]){
   const cache=testScratch(t,'issue-scratch');
-  const facts:Facts={main:new Map(),branches:new Map(),states:new Map(),texts:[],inUse:new Set(),verified:new Map(),fail:{}};
+  const facts:Facts={main:new Map(),branches:new Map(),states:new Map(),texts:[],inUse:new Set(),verified:new Map(),reverted:new Map(),fail:{}};
   const reads={texts:0,states:0};
   const folder=(name:string,contentDays=10,days=contentDays)=>{
     const path=join(cache,name),file=join(path,'raw.json');
@@ -34,6 +36,7 @@ function fixture(t:TestContext,open:number[]|{error:string}=[]){
     states:numbers=>{reads.states++;if(facts.fail.states)throw Error(facts.fail.states);
       return new Map(numbers.map(n=>[n,facts.states.get(n)??{error:`no issue or pull request #${n}`}]));},
     verified:commit=>{if(facts.fail.verified)throw Error(facts.fail.verified);return facts.verified.get(commit)??{contained:false};},
+    reverted:commit=>{if(facts.fail.reverted)throw Error(facts.fail.reverted);return facts.reverted.get(commit)??null;},
     assertUnused:path=>{if(facts.inUse.has(path))throw Error('process 42 owns cwd');},
   };
   const input:CountInput={plan:'',local:[],remote:[],pulls:[],issues:open,worktrees:[],shared:ROOT,cache,root:ROOT,main:null,verified:null,
@@ -162,13 +165,19 @@ test('the sweep reads every guard again just before each removal',t=>{
   }
 });
 
-test('the count reads open issues once for every kind, and each removal reads them afresh',t=>{
-  const f=fixture(t);
+test('the count and the sweep each read the open issues once, for every kind',t=>{
+  const f=fixture(t),runs=layout(f.cache).runs,run=join(runs,'old-run');
+  mkdirSync(run,{recursive:true});writeFileSync(join(run,'summary.json'),'{}');at(join(run,'summary.json'),9);at(run,9);
+  let runCitations=0;
+  f.input.fullCheckRuns={citations:openIssues=>{runCitations++;openIssues();return {records:[],issues:[]};},references:()=>new Map(),assertUnused:()=>{}};
   for(const n of [90760,90761])f.facts.states.set(n,closed(9)),f.folder(`nts-scratch/${n}`);
-  const counted=f.count();
-  assert.equal(f.reads.texts,1);assert.equal(f.reads.states,1,'one batched state read');
-  assert.equal(sweep(counted.removable,f.cache).filter(line=>line.startsWith('swept ')).length,2);
-  assert.equal(f.reads.texts,3);assert.equal(f.reads.states,3);
+  const counted=count(f.input,{...KEEP,'nts-full-check':readKeep()['nts-full-check']!});
+  assert.equal(counted.removable.length,3,text(counted));
+  assert.equal(f.reads.texts,1,'one count-time read for both kinds');assert.equal(f.reads.states,1,'one batched state read');
+  const swept=sweep(counted.removable,f.cache);
+  assert.equal(swept.filter(line=>line.startsWith('swept ')).length,3,swept.join('\n'));
+  assert.equal(f.reads.texts,2,'one sweep-time read for both kinds and every folder');
+  assert.equal(runCitations,2);assert.equal(f.reads.states,3,'each removal reads its state again');
 });
 
 test('main and open branches are read from commits, never from working edits',t=>{
@@ -236,6 +245,22 @@ test('an issue a landed commit closed waits for verified, and its three days sta
   for(const path of [unverified,aged,recent,byHand,unresolved])assert.ok(existsSync(path));
 });
 
+test('a landed commit main has reverted keeps its folder, whatever verified says',t=>{
+  const f=fixture(t),path=f.folder('nts-scratch/90790'),revert='a'.repeat(40);
+  f.facts.states.set(90790,closed(9,'issue',LANDED));f.facts.verified.set(LANDED,{contained:true,since:NOW-5*DAY});
+  assert.equal(f.count().removable[0]?.path,path);
+  f.facts.reverted.set(LANDED,revert);
+  const counted=f.count();
+  assert.deepEqual(counted.removable,[]);
+  assert.ok(named(counted,'nts-scratch/90790',`landed as ${LANDED.slice(0,12)}, reverted on main by aaaaaaaaaaaa`),text(counted));
+  f.facts.reverted.clear();f.facts.fail.reverted='git log: main is gone';
+  assert.ok(f.count().notes.some(line=>line.includes('nts-scratch/90790')&&line.includes('its revert on main unknown (git log: main is gone)')));
+  delete f.facts.fail.reverted;
+  const again=f.count();f.facts.reverted.set(LANDED,revert);
+  assert.match(sweep(again.removable,f.cache)[0]!,/^kept .*90790: .*reverted on main by aaaaaaaaaaaa/,'the sweep reads the revert again');
+  assert.ok(existsSync(path));
+});
+
 test('verified containment is read from the verified ref\'s reflog, the full check\'s record of each advance',t=>{
   const repo=scratchRepo(t,'issue-scratch-verified'),live=liveIssueScratch(repo.root);
   const first=repo.commit({'a.txt':'a\n'},'first'),landed=repo.commit({'b.txt':'b\n'},'landing of #90780'),after=repo.commit({'c.txt':'c\n'},'after');
@@ -252,6 +277,10 @@ test('verified containment is read from the verified ref\'s reflog, the full che
   assert.throws(()=>live.verified('f'.repeat(40)),/git merge-base/,'a closer Git cannot resolve is unknown');
   repo.git(['reflog','expire','--expire=all','refs/heads/verified']);
   assert.throws(()=>live.verified(landed),/verified reflog does not end at verified/);
+  assert.equal(live.reverted(landed),null);
+  const revert=repo.commit({'b.txt':null},`Revert "landing of #90780"\n\nThis reverts commit ${landed}.`);
+  assert.equal(live.reverted(landed),revert);
+  assert.equal(live.reverted(first),null,'a revert names exactly its commit');
 });
 
 test('GitHub states: issues and pull requests by their last closing event, unknown only by name',()=>{

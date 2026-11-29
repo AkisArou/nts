@@ -8,15 +8,17 @@
 // with its reason; an observation that cannot be read keeps the folder as a
 // note. An issue a landed commit closed waits for verified instead: its
 // three days start when the full check's verified ref first contained that
-// commit, since a red full check reverts it and reopens the issue. The sweep
-// reads every guard again just before each removal.
+// commit, since a red full check reverts it and reopens the issue; a commit
+// main has reverted keeps its folder. The sweep reads the open issues once
+// per sweep, shared with the other kinds, and every other guard again just
+// before each removal.
 import {spawnSync} from 'node:child_process';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
 import {acceptedRevision,acceptedRevisionData} from '../gate/accepted-revision-data.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {issueOfBranch} from '../tasks/branch.ts';
-import type {Removable} from './count.ts';
+import type {PrepareSweep,Removable} from './count.ts';
 import {SCRATCH_FOLDER_PATTERN,scratchMentions} from './keep.ts';
 import type {OpenIssueText} from './open-issues.ts';
 import {assertUnusedFolder} from './run-retention.ts';
@@ -52,6 +54,9 @@ export type IssueScratchObservations={
   /** Whether verified contains this commit and when it first did; throws when
    * verified, the commit or that time cannot be read. */
   verified(commit:string):Verified;
+  /** The commit on main that reverts this one (its message says "This reverts
+   * commit <sha>."), or null; throws when main cannot be read. */
+  reverted(commit:string):string|null;
   /** Refuses a folder a live process uses or a mount reaches into. */
   assertUnused(path:string):void;
 };
@@ -63,7 +68,7 @@ export type IssueScratchContext={
   open:readonly number[]|{error:string};
   /** The open issues' texts for this count, read once for every kind. */
   openIssues:()=>readonly OpenIssueText[];
-  /** A fresh read of the open issues' texts, for the guards before each removal. */
+  /** A fresh read of the open issues' texts, once per sweep (SweepShared). */
   readOpenIssues:()=>readonly OpenIssueText[];
   observe?:IssueScratchObservations;
 };
@@ -108,6 +113,10 @@ function closedWindow(state:Closed,issue:number,now:number,observe:IssueScratchO
   try{verified=observe.verified(closer);}
   catch(error){return {keep:'note',why:`#${issue} landed as ${sha}; verified containment unknown (${message(error)})`};}
   if(!verified.contained)return {keep:'notice',why:`${closed}; landed as ${sha}, not yet verified`};
+  let revert:string|null;
+  try{revert=observe.reverted(closer);}
+  catch(error){return {keep:'note',why:`#${issue} landed as ${sha}; its revert on main unknown (${message(error)})`};}
+  if(revert)return {keep:'notice',why:`${closed}; landed as ${sha}, reverted on main by ${revert.slice(0,12)}`};
   const start=Math.max(state.closedAt,verified.since);
   return {start,said:`${closed}; landed as ${sha}, verified ${age(now-verified.since)} days ago`};
 }
@@ -131,6 +140,11 @@ export function judgeIssueScratch(folders:readonly IssueFolder[],context:IssueSc
   for(const row of rest){const why=cited.get(row.folder);if(why)out.notices.push(`kept ${display(row.path)}: ${why}`);}
   rest=rest.filter(row=>!cited.has(row.folder));
   if(!rest.length)return out;
+  // The sweep's one read of the open issues, which recheck reads its
+  // open-issue state and mentions from.
+  let snapshot:readonly OpenIssueText[]|undefined;
+  const prepareSweep:PrepareSweep=shared=>{snapshot=undefined;snapshot=shared(context.readOpenIssues);return ()=>{};};
+  const texts=()=>{if(!snapshot)throw Error('open issue texts not read for this sweep');return snapshot;};
   let states:ReadonlyMap<number,IssueState>;
   try{states=observe.states([...new Set(rest.map(row=>row.issue))]);}
   catch(error){note(rest,`retention not counted (issue state: ${message(error)})`);return out;}
@@ -148,15 +162,16 @@ export function judgeIssueScratch(folders:readonly IssueFolder[],context:IssueSc
     catch(error){out.notices.push(`kept ${display(row.path)}: ${message(error)}`);continue;}
     const why=`${window.said}; nothing on main, an open issue's branch or an open issue cites it`;
     out.red.push(`${display(row.path)}: ${why}; the sweep removes it`);
-    out.removable.push({path:row.path,why,recheck:()=>recheck(row,identity,context,observe)});
+    out.removable.push({path:row.path,why,prepareSweep,recheck:()=>recheck(row,identity,context,observe,texts())});
   }
   return out;
 }
 
-/** Every guard, read again just before the removal: a change since the count keeps the folder. */
-function recheck(row:IssueFolder,identity:{dev:number;ino:number},context:IssueScratchContext,observe:IssueScratchObservations):string{
+/** Every guard, read again just before the removal: a change since the count
+ * keeps the folder. The open issues' texts are this sweep's one snapshot. */
+function recheck(row:IssueFolder,identity:{dev:number;ino:number},context:IssueScratchContext,observe:IssueScratchObservations,texts:readonly OpenIssueText[]):string{
   // The count's clock: time only moves on, so its ages are the cautious ones.
-  const {now}=context,texts=context.readOpenIssues();
+  const {now}=context;
   if(texts.some(issue=>issue.number===row.issue))throw Error(`issue #${row.issue} is open`);
   const cited=scratchCitations(observe,texts).get(row.folder);
   if(cited)throw Error(cited);
@@ -360,6 +375,7 @@ export function liveIssueScratch(repo:string):IssueScratchObservations{
     },
     states:numbers=>readStates(repo,numbers),
     verified:commit=>liveVerified(repo,commit,contains),
+    reverted:commit=>git(['log','-1','--format=%H','--fixed-strings','--grep=This reverts commit '+commit+'.','refs/heads/main']).trim()||null,
     assertUnused:assertUnusedFolder,
   };
 }

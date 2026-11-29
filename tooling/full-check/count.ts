@@ -133,8 +133,12 @@ export type CountInput = {
   disk?: CountDisk;
 };
 
-type PrepareSweep = () => (path: string) => void;
-/** `prepareSweep` reads shared facts once and tests them for each path.
+/** One sweep's reads, shared by every kind: `shared(read)` runs each read
+ * function once per sweep() call, its failure included, so the open issues'
+ * texts are walked once per sweep, not once per kind or folder. */
+export type SweepShared = <T>(read: () => T) => T;
+export type PrepareSweep = (shared: SweepShared) => (path: string) => void;
+/** `prepareSweep` reads shared facts once per sweep and tests them for each path.
  * `recheck` reads live facts again just before removal. Either can refuse. */
 export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep; recheck?: () => string };
 /** A slice the count found empty and bound to no active unit: the sweep stops it by name. */
@@ -306,8 +310,8 @@ function fullCheckLogLines(logs: string, days: number, context: Context, removab
     const issue = issues.find(row=>row.paths.some(pattern=>pattern.test(name)));
     return issue ? `cited by open issue #${issue.number}` : undefined;
   };
-  const prepareSweep = () => {
-    const current = retention.citations(context.readOpenIssues);
+  const prepareSweep: PrepareSweep = shared => {
+    const current = retention.citations(() => shared(context.readOpenIssues));
     return (path: string) => {
       const reason = cited(basename(path),current);
       if(reason)throw Error(reason);
@@ -675,9 +679,15 @@ export function count(input: CountInput, keep: Record<string, Keep> = readKeep()
  */
 export function sweep(removable: readonly Removable[], cache: string): string[] {
   const guards = new Map<PrepareSweep, (path: string) => void>();
+  const reads = new Map<() => unknown, () => unknown>();
+  const shared: SweepShared = <T>(read: () => T): T => {
+    let one = reads.get(read);
+    if (!one) { one = once(read); reads.set(read, one); }
+    return one() as T;
+  };
   for(const {prepareSweep} of removable){
     if(!prepareSweep||guards.has(prepareSweep))continue;
-    try{guards.set(prepareSweep,prepareSweep());}
+    try{guards.set(prepareSweep,prepareSweep(shared));}
     catch(error){guards.set(prepareSweep,()=>{throw error;});}
   }
   return removable.map(({ path, why, prepareSweep, recheck }) => {

@@ -5428,7 +5428,17 @@ issues' folders, and so do open tasks' unlanded branches and open issues'
 comments. Retention therefore reads any bounded mention of the folder in a
 committed file on main, in a file an open issue's local branch changed
 against main, or in an open issue's body or comments. A folder goes once its
-issue or pull request has been closed for more than three days, nothing in
-it changed for three days and no live process uses it. Every guard is read
-again before each removal. The hand pruner of cited folders keeps its record
-reader.
+issue or pull request is closed and its three days have passed, nothing in
+it changed for three days and no live process uses it.
+
+The three days changed in review. A landing closes its issue before the full
+check verifies it, and a red full check reverts the culprit and reopens the
+issue. So an issue closed by a commit waits until `verified` contains that
+commit, and its three days start when `verified` first did, read from the
+ref's reflog: the full check is its one writer, and each advance records
+the commit and the time. A close by hand keeps the close time, and a commit
+main has reverted keeps its folder. An unresolved closer, the verified ref or
+reflog, and the revert read are notes when they cannot be read. The open
+issues' texts are read once per sweep, shared with the run folders' guard;
+every other guard is read again before each removal. The hand pruner of cited
+folders keeps its record reader.
