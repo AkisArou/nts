@@ -56,7 +56,8 @@ ${payload}
   const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit='nts-test-case-admission-'+randomUUID();
   if(!inherited)t.after(()=>stopToolingSlice(slice));
   const launcher=f.options(['integrity']).env;assert.ok(launcher);
-  const env=gateEnvironment(launcher,{run:f.run,owned:{...memory,NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'integrity',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice,NTS_CENSUS_MEMORY_CAP_KB:String(2*GiB/1024)},oracleRoot:f.tree}).env;
+  const env=gateEnvironment(launcher,{run:f.run,owned:{...memory,...f.cache.owned,
+    NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'integrity',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice,NTS_CENSUS_MEMORY_CAP_KB:String(2*GiB/1024)},oracleRoot:f.tree}).env;
   const result=spawnSync('systemd-run',['--user','--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
     '--working-directory='+f.tree,'-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
     ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])],{encoding:'utf8',maxBuffer:16*MiB});

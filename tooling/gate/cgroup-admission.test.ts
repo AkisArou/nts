@@ -41,7 +41,8 @@ test(`gate admission survives a foreign descendant's procs-to-listing departure 
       const preload=join(f.own,'departing-cgroup.mjs');writeFileSync(preload,departingCgroupPreload(group,'membership'));
       f.control('rustfmt',verdict);
       const base=f.options(['rustfmt']).env;assert.ok(base);
-      const env=gateEnvironment(base,{run:f.run,owned:{...memory,NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'rustfmt',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice},oracleRoot:f.tree}).env;
+      const env=gateEnvironment(base,{run:f.run,owned:{...memory,...f.cache.owned,
+        NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'rustfmt',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice},oracleRoot:f.tree}).env;
       const result=spawnTest('systemd-run',['--user','--unit='+gateUnit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',...properties,
         '--working-directory='+f.tree,...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([name,value])=>'--setenv='+name+'='+value),
         process.execPath,'--import',preload,join(f.tree,'tooling/gate/run.mjs')],{env:fixtureEnvironment(t),encoding:'utf8',maxBuffer:8*2**20});
