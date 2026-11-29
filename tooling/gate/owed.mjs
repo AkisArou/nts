@@ -1583,6 +1583,7 @@ export function rustTargets() {
   return once("rust-targets", () => rustTargetReach(rustTargetGraph()));
 }
 
+const declaredReach = new WeakMap();
 /**
  * `rustTargets` with the binaries the Rust tests' declared runtime inputs run:
  * a test that executes a module (a Node tool, a build script) which runs the
@@ -1591,7 +1592,6 @@ export function rustTargets() {
  * every source whose declarations reach it; data they only read does not.
  * @param {{rustModules:InputMap}} graph @returns {import('./rust-target-reach.ts').RustTargetReach}
  */
-const declaredReach = new WeakMap();
 function rustReachOf(graph) {
   const known = declaredReach.get(graph);
   if (known) return known;

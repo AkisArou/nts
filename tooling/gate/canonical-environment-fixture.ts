@@ -7,7 +7,7 @@ import {gateEnvironment} from './canonical-environment.ts';
 import {declaredOracleToolchain,ownedCacheEnvironment,ownTemporary,childTemporary} from './host-environment.ts';
 import {HOST_OBSERVATIONS,hostObservations,type HostObservationFixture} from './host-observations.ts';
 import {assertRunTemporary,assertRunTemporaryOpen,captureRunTemporary,FAILED_TEMP_MAX_BYTES} from './run-temporary.ts';
-import {fixedHost} from './pure-test-fixture.ts';
+import {suppliedHost} from './reject-live-test-effects.ts';
 
 export const source='/virtual/nts/source',home='/virtual/nts/home',oracle=join(source,'node_modules/typescript');
 const actualSource=resolve(fileURLToPath(new URL('../..',import.meta.url)));
@@ -74,7 +74,7 @@ export function environmentFixture(){
     home:storage.home,node:()=>'/fixture/node',linux:()=>true,realpath,exists,
     chooseJdk:()=>undefined,toolchainDirectories:()=>['/fixture'],
     declaredOracleToolchain:root=>declaredOracleToolchain(root,{exists,read,realpath}),
-    hostObservations:env=>env?.[HOST_OBSERVATIONS]===undefined?fixedHost():hostObservations(env,path=>{
+    hostObservations:env=>env?.[HOST_OBSERVATIONS]===undefined?suppliedHost({}):hostObservations(env,path=>{
       assert.equal(path,'/virtual/observations');return JSON.stringify(observationPacket);
     }),
     assertRunTemporaryOpen:(path,owner)=>assertRunTemporaryOpen(path,owner,storage),

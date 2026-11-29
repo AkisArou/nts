@@ -6,13 +6,13 @@ import {fileInput,moduleMembers,projectConfig,type InputEntry} from '../gate/rea
 import {owed} from '../gate/owed.mjs';
 import {selectorFixture,stockSelectorFacts} from '../gate/selector-observations-fixture.ts';
 import {withWorkspaceProject} from './workspace-project.ts';
-import {forbidLiveCalls} from '../gate/pure-test-fixture.ts';
+import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 import {commentsOnly} from '../gate/comment-changes.ts';
 import {buildVirtualProject,spawnVirtualCompiler} from '../gate/typescript-build-fixture.ts';
 
 // Load the pinned scanner before the tests prohibit observation and command I/O.
 assert.ok(commentsOnly('fixture.ts','// first\nlet x;','// second\nlet x;'));
-beforeEach(t=>forbidLiveCalls(t,{
+beforeEach(t=>rejectLiveTestEffects(t,{
   spawn:spawnVirtualCompiler,
 }));
 

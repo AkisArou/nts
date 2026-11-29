@@ -9,7 +9,7 @@ import {updatedRunRecord} from '../bench/run-recording.ts';
 import {packageVerdict} from '../npm-survey/verdict.ts';
 import type {InstrumentResult} from './step-result.ts';
 import {commandSample,scriptedCommand} from './command-observations-fixture.ts';
-import {forbidLiveCalls} from './pure-test-fixture.ts';
+import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
 const binary='/virtual/compiler',cwd='/virtual',frame='/virtual/instrument.json';
 const decoy='  nts  decoy text answer\n  not emitted: NTS4999 decoy text refusal\n';
@@ -93,7 +93,7 @@ const agree={kind:'agrees'},aborted={kind:'aborted',failure:'the compiled progra
 
 function batch(t:TestContext){
   const files=new Map<string,string>();
-  forbidLiveCalls(t,{
+  rejectLiveTestEffects(t,{filesystem:{
     writeFileSync(path,bytes){
       assert.match(String(path),/^\/virtual\/instrument\.json\.\d+$/);
       files.set(String(path),String(bytes));
@@ -103,7 +103,7 @@ function batch(t:TestContext){
       assert.ok(files.has(String(from)));
       files.set(frame,files.get(String(from))!);files.delete(String(from));
     },
-  });
+  }});
   const compiledWeb=[{name:'jvm',backend:'jvm'},{name:'c',backend:'c'},{name:'llvm',backend:'llvm'}];
   let record:string|undefined;
   return {
@@ -162,7 +162,7 @@ test('a named program disagreement stays loud and cannot accept another fixture 
 });
 
 test('declines.sh reads backend-stage fields and keeps runtime declines separate',async t=>{
-  forbidLiveCalls(t);
+  rejectLiveTestEffects(t);
   const project=async (mutation:string)=>projectCheck((await checked(mutation)).record,'backend-refusals');
   assert.deepEqual(await project('backend-refusal'),['NTS4009 reason from the structured field']);
   assert.deepEqual(await project('runtime-decline'),[]);
@@ -170,7 +170,7 @@ test('declines.sh reads backend-stage fields and keeps runtime declines separate
 });
 
 test('agrees-with-c.sh compares structured compiled answers and rejects answer mutations',async t=>{
-  forbidLiveCalls(t);
+  rejectLiveTestEffects(t);
   const compare=async (mutation:string)=>{
     const answers=async (backend:string)=>projectCheck((await checked(mutation,backend)).record,'compiled-answers').sort().map(line=>line+'\n').join('');
     return compareCompiledAnswers(await answers('c'),await answers('jvm'));
@@ -235,7 +235,7 @@ test('gate.sh lists a program with no oracle record as pending, and fails one wi
 });
 
 test('the npm survey reads diagnostic fields and refuses a broken report',async t=>{
-  forbidLiveCalls(t);
+  rejectLiveTestEffects(t);
   for(const [mutation,outcome,code] of [['lowering-refusal','refused',''],['typecheck','typecheck-failed','TS2304']] as const){
     const row=packageVerdict('example',1,(await checked(mutation)).record);
     assert.equal(row.outcome,outcome);assert.doesNotMatch(JSON.stringify(row),/decoy/);
@@ -246,7 +246,7 @@ test('the npm survey reads diagnostic fields and refuses a broken report',async 
 });
 
 test('the sweep requires structured completed comparisons',async t=>{
-  forbidLiveCalls(t);
+  rejectLiveTestEffects(t);
   const consume=(mutation:string)=>runConsumer(binary,'/virtual/control/tsconfig.json','program',{...runOptions,run:command(mutation)});
   assert.equal((await consume('')).exitCode,0);
   assert.notEqual((await consume('unavailable')).exitCode,0);

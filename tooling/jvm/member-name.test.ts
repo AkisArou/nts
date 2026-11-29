@@ -4,9 +4,9 @@ import {gateSteps, interopOwed, owed} from "../gate/owed.mjs";
 import names from "../../compiler/codegen/jvm/generated-members.json" with {type: "json"};
 import {selectorFixture,stockSelectorFacts} from "../gate/selector-observations-fixture.ts";
 import {writeMemberName} from "./member-name.ts";
-import {forbidLiveCalls} from '../gate/pure-test-fixture.ts';
+import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 
-beforeEach(t=>forbidLiveCalls(t));
+beforeEach(t=>rejectLiveTestEffects(t));
 
 const reach = (rules: ReturnType<typeof owed>) => new Set([
   ...gateSteps(rules), ...rules.flatMap(rule => rule.steps),

@@ -16,6 +16,7 @@ export function suppliedHost(readings:Partial<HostObservations>):HostObservation
 /** Fail a decision test if an observation or effect escapes its supplied adapters. */
 export function rejectLiveTestEffects(t:TestContext,effects:{
   filesystem?:Readonly<Record<string,(...args:never[])=>unknown>>;
+  spawn?:typeof child.spawn;
   spawnSync?:(...args:never[])=>unknown;
 }={}):void{
   const calls:string[]=[];
@@ -24,7 +25,7 @@ export function rejectLiveTestEffects(t:TestContext,effects:{
     throw Error('decision test attempted live '+operation);
   };
   for(const key of ['exec','execSync','execFile','execFileSync','fork','spawn','spawnSync'] as const)
-    t.mock.method(child,key,key==='spawnSync'&&effects.spawnSync?effects.spawnSync:deny('child_process.'+key));
+    t.mock.method(child,key,((key==='spawn'||key==='spawnSync')?effects[key]:undefined)??deny('child_process.'+key));
   for(const key of [
     'accessSync','appendFileSync','chmodSync','closeSync','copyFileSync','existsSync','fstatSync','fsyncSync','linkSync','lstatSync','mkdirSync','mkdtempSync',
     'openSync','readdirSync','readFileSync','readlinkSync','readSync','realpathSync','renameSync','rmSync','statSync','statfsSync','symlinkSync',
@@ -33,7 +34,7 @@ export function rejectLiveTestEffects(t:TestContext,effects:{
     t.mock.method(fs,key,effects.filesystem?.[key]??deny('fs.'+key));
   for(const key of ['access','lstat','mkdir','open','readdir','readFile','readlink','realpath','rename','rm','stat','statfs','writeFile'] as const)
     t.mock.method(fs.promises,key,deny('fs.promises.'+key));
-  for(const key of ['availableParallelism','cpus','freemem','loadavg','totalmem','uptime'] as const)
+  for(const key of ['availableParallelism','cpus','freemem','homedir','loadavg','totalmem','uptime','userInfo'] as const)
     t.mock.method(os,key,deny('os.'+key));
   t.mock.method(process,'kill',deny('process.kill'));
   syncBuiltinESMExports();

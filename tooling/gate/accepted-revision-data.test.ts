@@ -3,9 +3,9 @@ import {beforeEach,test} from 'node:test';
 import {acceptedRevisionData,acceptedRevision,type AcceptedRevision} from './accepted-revision-data.ts';
 import {gateSteps,owed,TREE_CHECKS} from './owed.mjs';
 import {selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
-import {forbidLiveCalls} from './pure-test-fixture.ts';
+import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
-beforeEach(t=>forbidLiveCalls(t));
+beforeEach(t=>rejectLiveTestEffects(t));
 
 const plan=acceptedRevisionData(new URL('../../docs/plan.md',import.meta.url));
 const records=acceptedRevisionData(new URL('../../docs/records/',import.meta.url));

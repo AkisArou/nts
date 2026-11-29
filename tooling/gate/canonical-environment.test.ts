@@ -10,9 +10,9 @@ import {FIXED_AMBIENT,measuredCompileEnvironment,nodeCompileCacheRoot} from './h
 import {assertLandingEnvironment,ENVIRONMENT_EXPERIMENT,oracleStepEnvironment,reportEnvironment,runPinnedEnvironment} from './canonical-environment.ts';
 import {CaseBudgetError,ToolingInstrumentError,completedStep,failedParentCapture,instrumentPolicy,nodeHeapOomReason,readStepInstrument} from './step-result.ts';
 import {environmentFixture,home,oracle,source} from './canonical-environment-fixture.ts';
-import {forbidLiveCalls} from './pure-test-fixture.ts';
+import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 
-beforeEach(t=>forbidLiveCalls(t));
+beforeEach(t=>rejectLiveTestEffects(t));
 
 test("owned Node cache storage retains its temporary and ignores a shell cache override",()=>{
   const {run,base,cache}=environmentFixture();
