@@ -227,7 +227,26 @@ test('a gate started through a link is unproved',async t=>{
   const gate=await f.runner(tree,tree,join(link,'tooling/gate/run.mjs'));
   const result=f.counted(f.facts());
   assert.deepEqual(result.removable,[]);
-  assert.match(named(result.notices,/kept:/).join('\n'),new RegExp(`pid ${gate.pid} runs a pre-#907 run\\.mjs in \\S+: its \\S+ is reached through a link`));
+  assert.deepEqual(named(result.notices,/kept:/),[`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${tree}): its ${join(link,'tooling/gate/run.mjs')} is reached through a link (now ${join(tree,'tooling/gate/run.mjs')})`]);
+});
+
+for(const change of ['removed','retargeted'] as const)test(`a gate started through a link not named for a gate runner is unproved once that link is ${change}`,async t=>{
+  const f=fixture(t);f.verified(f.move);
+  // The link's own name says nothing: only what it named when the process started matters.
+  const old=f.checkout(f.old),link=join(f.cache,'g');symlinkSync(join(old,'tooling/gate'),link);
+  const gate=await f.runner(old,old,join(link,'run.mjs'));
+  rmSync(link);
+  let why:string;
+  if(change==='removed')why=`its ${join(link,'run.mjs')} is gone: ENOENT`;
+  else{
+    const other=join(f.cache,'conformance');mkdirSync(other);writeFileSync(join(other,'run.mjs'),'// another tool\n');symlinkSync(other,link);
+    why=`its ${join(link,'run.mjs')} is reached through a link (now ${join(other,'run.mjs')})`;
+  }
+  const result=f.counted(f.facts());
+  assert.deepEqual(result.removable,[]);
+  const lines=named(result.notices,/kept:/);
+  assert.equal(lines.length,1,JSON.stringify(lines));
+  assert.ok(lines[0]!.startsWith(`~/.cache/nts-gate/bin: 3 legacy gate pin(s) kept: pid ${gate.pid} runs an unproved run.mjs (cwd ${old}): ${why}`),lines[0]);
 });
 
 test('a path not in normal form is unproved: the kernel and the runtime may read it as different files',async t=>{

@@ -130,21 +130,24 @@ export function observeRunners({pids,proc,self=process.pid,bootWallMs,ticksPerSe
     const startedWallMs=boot+Math.floor(user.started*1000/frequency);
     for(const arg of user.argv.slice(1)){
       if(basename(arg)!=='run.mjs')continue;
-      const unproved=(script:string|null,why:string)=>runners.push({pid:user.pid,script,tree:script&&dirname(dirname(dirname(script))),cwd:user.cwd,old:why});
+      // A runner whose start names no file for certain is unproved, whatever its name says.
+      const unproved=(why:string)=>runners.push({pid:user.pid,script:null,tree:null,cwd:user.cwd,old:why});
       // run.mjs changes its working directory to its tree as it starts, so
       // the cwd read now is not the one a relative path was started from.
-      if(!isAbsolute(arg)){unproved(null,`it was started by the relative path ${arg}, from an unknown directory`);continue;}
+      if(!isAbsolute(arg)){unproved(`it was started by the relative path ${arg}, from an unknown directory`);continue;}
       // The kernel follows a link before a `..`; resolve() drops the `..` as
       // text, so a path not in normal form may name another file than its
       // normal form does.
-      if(resolve(arg)!==arg){unproved(null,`it was started by the path ${arg}, which is not in normal form`);continue;}
+      if(resolve(arg)!==arg){unproved(`it was started by the path ${arg}, which is not in normal form`);continue;}
       const named=arg;
+      // Gone or reached through a link, the path may have named an old
+      // gate's file when the process started: both come before any name test.
       let script:string;
       try{script=realpathSync(named);}
-      catch(error){if(named.endsWith(sep+RUNNER))unproved(named,`its ${named} is gone: ${(error as Error).message}`);continue;}
-      if(!named.endsWith(sep+RUNNER)&&!script.endsWith(sep+RUNNER))continue;
-      // A link may have pointed elsewhere when the process started.
-      if(script!==named){unproved(script,`its ${named} is reached through a link (${script})`);continue;}
+      catch(error){unproved(`its ${named} is gone: ${(error as Error).message}`);continue;}
+      if(script!==named){unproved(`its ${named} is reached through a link (now ${script})`);continue;}
+      // Only a path that is exactly what it names, and names no gate runner, is skipped.
+      if(!script.endsWith(sep+RUNNER))continue;
       runners.push({pid:user.pid,script,tree:dirname(dirname(dirname(script))),cwd:user.cwd,old:oldRunner(script,startedWallMs,move,git,history)});
     }
   }
