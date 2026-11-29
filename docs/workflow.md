@@ -188,10 +188,10 @@ from the crate graph, the harness layout and the declarations, read fresh:
 The landing passes the targets, by root source, in `NTS_RUST_TARGETS`, which
 only its code sets. `tests.mjs` still builds the workspace's tests, since a
 subset of packages would unify Cargo features differently, and replays only
-the named targets' binaries. The estimate takes the share of the step's
-per-target record (`gate-costs/tests.json`) those binaries hold, and a
-narrowed run records nothing as the whole step's cost, peak or bound; the same
-holds for a narrowed tooling step. The full check runs every target.
+the named targets' binaries. The landing wall estimate uses the per-target
+elapsed costs in `gate-costs/tests.json`. The runner's CPU and memory forecasts
+use the measured workspace build and doctests, the selected replays and the
+native C tests. The full check uses the same measurements over every target.
 
 **The tooling step runs the test files a change reaches.** Each collected
 test file is walked as its own entry, so the selector keeps, per file, the
@@ -1936,12 +1936,26 @@ the tooling strict checker owns the source's type checking.
   a width of one, declares worker sizing; omission declares a whole job.
   A mismatch refuses by name, and publication rechecks the basis under the
   same lock. Samples retain the whole peak and measured width; worker
-  forecasts normalize each sample by that width. `steps-v7.json` imports its
-  newest available predecessor (`steps-v6.json`, `steps-v5.json`, or
-  `steps.json`) only while absent. Step rows survive; legacy job observations
-  without a recoverable basis and width are rejected with a named count and
-  measured again through live accounting. Historical writers retain their
-  old namespace.
+  forecasts normalize each sample by that width. `steps-v8.json` imports its
+  newest available predecessor (`steps-v7.json`, `steps-v6.json`,
+  `steps-v5.json` or `steps.json`) only while absent. Legacy `tests` and
+  `tooling` aggregate rows lack selection provenance and are discarded. The
+  previous-summary bootstrap also excludes both steps. Other step rows and
+  compatible job samples survive. Legacy job observations without a
+  recoverable basis and width are named and measured again through live
+  accounting. Historical writers retain their own namespace.
+- **Rust tests are sized by the units they run.** The workspace build and
+  doctests, each binary replay keyed by Cargo target root, and the native C
+  tests each retain their cgroup CPU work and kernel memory peak. A replay
+  includes its descendant processes. The runner sums the largest recent CPU
+  observations for the units it selects and applies the step safety factor.
+  A missing observation keeps the existing CPU safety allowance. The memory
+  reservation is the maximum of the workspace reservation, the sum of the
+  largest selected replay reservations up to the replay width, and the native
+  C reservation. A missing peak uses its machine share. Replay width is the
+  current slot grant capped at the number of selected binaries. The summary
+  preserves the planned and achieved widths, the forecasts and the measured
+  costs. History retains achieved widths as observations.
 - **A case-sized job key reserves one case at a time.** `CASE_KEYS` in
   `tooling/gate/step-scheduling.ts` declares the keys whose work is a list
   of independent cases (`hir-compare`: one project's prepared HIR and

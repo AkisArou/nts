@@ -105,12 +105,14 @@ import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-obse
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
 import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
-import {wholeSteps} from "./narrowed-steps.ts";
-import {RESERVATION_PER_PEAK, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
+import {RESERVATION_PER_PEAK, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
+import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
 import {RunLifecycleFeed} from "./run-lifecycle.ts";
-import {ProgressBound, progressSummary, stepBound, stepBoundReason, stepBoundWait, stepCpuBound, stepCpuBoundReason} from "./step-bound.ts";
+import {ProgressBound, STEP_BOUND_FACTOR, progressSummary, stepBound, stepBoundReason, stepBoundWait, stepCpuBound, stepCpuBoundReason} from "./step-bound.ts";
 import {DiskCapacity} from "./disk-capacity.ts";
 import {TemporaryAdmission} from "./admission.ts";
 import {spawn, spawnSync} from "node:child_process";
@@ -424,6 +426,8 @@ let typeScriptOracleReference;
 let programOracleReference;
 const identities = {};
 let plan = [];
+/** @type {string[] | undefined} */
+let rustTests;
 
 /** @param {string} [phaseHandoff] */
 function stepEnv(step, slots, scope, phaseHandoff) {
@@ -753,6 +757,11 @@ let withhold = 0;
 // A step's work in CPU seconds: its own last passing run, else its share of a
 // predecessor's (step-successors.ts), else the committed baseline.
 function workEstimate(name) {
+  if(name==='tests'&&rustTests){
+    const forecast=rustTestForecast(HISTORY,rustTests,width(name),0,0);
+    if(!forecast.missing.length)return forecast.cpu;
+    return Math.max(forecast.cpu,currentStepCpu(BASE.get(name))||estimate(name)*width(name));
+  }
   const own = CPU_HISTORY.get(name) ?? INHERITED_WORK.get(name) ?? currentStepCpu(BASE.get(name));
   if (typeof own === "number" && own > 0) return own;
   return estimate(name) * width(name);
@@ -1040,11 +1049,15 @@ function releaseDisk(name) {
 // A step's share of what the ledger can ever give the run: a run whose every
 // slot is busy with unmeasured steps fits in it.
 const shareOf = (step, units = width(step.name)) => machineShare(capacity, units, SLOTS);
+const testForecast = (step,slots) => rustTestForecast(HISTORY,rustTests??[],slots,
+  Math.min(unmeasuredLimit(capacity),shareOf(step,slots)),shareOf(step,1));
 function sizing(step) {
   let sized = MEMORY.get(step.name);
   if (!sized) {
     const unit = step.elastic ? "token" : "step";
-    const { bytes, basis } = unitReservation(HISTORY, { step: step.name }, unit, shareOf(step, step.elastic ? 1 : width(step.name)));
+    const share=shareOf(step,step.elastic?1:width(step.name));
+    const {bytes,basis}=step.name==='tests'?(rustTests?testForecast(step,width(step.name)):{bytes:share,basis:'share'})
+      :unitReservation(HISTORY,{step:step.name},unit,share);
     // Unmeasured, the whole step reserves at most the widest step's share.
     const most = basis === "measured" ? capacity : Math.floor(unmeasuredLimit(capacity) / (step.elastic ? width(step.name) : 1));
     sized = { unit, bytes: Math.max(1, Math.min(bytes, most)), basis };
@@ -1062,7 +1075,8 @@ const planMemory = () => { for (const name of plan) sizing(BY_NAME.get(name)); }
 const tokenBytes = (step) => sizing(step).bytes;
 // A fixed step's reservation; an elastic step's for `slots` tokens, as it is
 // counted while it runs without a token server, and while it drains.
-const stepBytes = (step, slots = width(step.name)) => step.elastic
+const stepBytes = (step, slots = width(step.name)) => step.name==='tests'&&rustTests
+  ? Math.min(capacity,testForecast(step,slots).bytes) : step.elastic
   ? Math.min(capacity, sizing(step).bytes * slots) : sizingPhase(step, step.memoryPhases?.[0]).bytes;
 // What a step's tools size their workers by (NTS_GATE_STEP_MEMORY_BYTES): its
 // grant at its full width and a margin above it, never below one census
@@ -1553,6 +1567,7 @@ function schedule() {
 
 function start(step, slots, rider = false) {
   const bound = boundOf(step);
+  const testUnits=step.name==='tests'&&rustTests?testForecast(step,slots):undefined;
   let scope;
   // Its slice bounds a runaway from the start (see "Memory").
   const elastic = Boolean(step.elastic && tokenAddr), grant = elastic ? tokenBytes(step) : stepBytes(step, slots);
@@ -1612,7 +1627,9 @@ function start(step, slots, rider = false) {
   // observations between (a token granted or returned) only mark declared
   // waits. Its CPU bound is its bound at every slot it may hold.
   let boundTimer;
-  const cpuBound = stepCpuBound(bound, width(step.name));
+  const safetyCpu = stepCpuBound(bound, width(step.name));
+  const cpuBound = testUnits && !testUnits.missing.length
+    ? Math.max(1,Math.ceil(testUnits.cpu*STEP_BOUND_FACTOR)) : safetyCpu;
   const boundStarted = firstCpu.atMs, boundClock = new ProgressBound({ execution_s: bound.seconds, cpu_s: cpuBound, ...(STEP_CEILING === undefined ? {} : { wall_s: STEP_CEILING }) }, boundStarted);
   let boundState = boundClock.observe(boundStarted, undefined, firstCpu.cpu);
   /** @type {string | undefined} */
@@ -1716,7 +1733,7 @@ function start(step, slots, rider = false) {
     // memory.peak read once its last process had exited, is the exact bound,
     // page cache included.
     const units = step.elastic ? Math.max(1, elastic ? tok.peak.get(step.name) ?? 0 : slots) : 1;
-    const sized = sizing(step), peak = owned.peakCharge ?? null, reservedBytes = sized.bytes * units;
+    const sized = testUnits ?? sizing(step), peak = owned.peakCharge ?? null, reservedBytes = testUnits ? grant : sized.bytes * units;
     // What it was counted for at its end, what it grew by, its runaway
     // bound, and the processes the kernel killed there (`memory.events`, read
     // as its slice emptied).
@@ -1740,6 +1757,8 @@ function start(step, slots, rider = false) {
     caseMemory.flush(step.name);
     if (oracleCapture) extra.oracle_capture = oracleCapture;
     if (elastic) Object.assign(extra, { elastic: true, peak_tokens: tok.peak.get(step.name) ?? 0, token_s: Math.round(tok.used.get(step.name) ?? 0) });
+    if(testUnits)Object.assign(extra,{test_units:{forecast:testUnits,cpu_basis:testUnits.missing.length?'safety-allowance':'measured',
+      cpu_measure:STEP_CPU_MEASURE,peak_measure:RUST_TEST_PEAK_MEASURE,observed:readRustTestObservations(RUN_DIR)}});
     let instrument;
     try { instrument = readStepInstrument(join(RUN_DIR, `${step.name}.instrument.json`), step.name, RUN_DIR); }
     catch (error) {if(isCommandExit(error))throw error; instrument = { kind: "invalid-instrument", reason: error.message }; }
@@ -2008,12 +2027,11 @@ async function writeSummary() {
   }
   if (RECORD_TIMES) recordTimes();
   if (normalized.report.canonical) {
-    // A step the landing narrowed ran a part of itself: it records nothing
-    // for the whole step's next bound and reservation (narrowed-steps.ts).
-    const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).map(name => {
+    const rust=results.get('tests');
+    const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
       return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name), phases: phaseObservations.get(name) };
-    }) }, CPU_HISTORY);
+    }),rustTests:rust?.verdict==='PASS'||rust?.verdict==='FAIL'?rust.test_units?.observed:undefined }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
   process.exitCode = interrupted && interrupted.startsWith("signal") ? 130 : green ? 0 : 1;
@@ -2021,7 +2039,7 @@ async function writeSummary() {
 
 function recordTimes() {
   const merged = new Map(BASE);
-  for (const name of plan) {
+  for (const name of wholeSteps(plan,env)) {
     const r = results.get(name);
     if (r.verdict !== "PASS" || r.wall === undefined) continue;
     merged.set(name, { wall: r.wall, cpu: r.cpu ?? 0, slots: r.slots,cpu_measure:r.cpu_measure });
@@ -2087,6 +2105,10 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 checkTable();
 plan = requested();
+if(plan.includes('tests')){
+  try{rustTests=rustTestSelection(env,()=>cargoRuntimeTargets(ROOT).filter(row=>row.unitTests).map(row=>row.source));}
+  catch(error){if(isCommandExit(error))throw error;process.stderr.write('tests scheduling: target inventory unavailable; using the safety allowance and machine share: '+String(error)+'\n');}
+}
 takeTreeLock();
 // Reports and the tree lock outlive the broker, all workers and the ledger.
 registerCommandCloser('gate run report '+RUN_DIR,{

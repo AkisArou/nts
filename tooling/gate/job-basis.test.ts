@@ -66,15 +66,15 @@ test('admit refuses a basis mismatch before reserving, recording or executing',t
 
 test('v5 imports step rows once, names the rejected legacy jobs and isolates older writers',t=>{
  const f=fixture(t),legacy=join(f.env.NTS_GATE_COSTS_DIR,'steps.json');mkdirSync(f.env.NTS_GATE_COSTS_DIR,{recursive:true});
- const memory={unit:'step',peaks:[200*2**20]},steps={tests:{cpu:71,memory}};
+ const memory={unit:'step',peaks:[200*2**20]},steps={format:{cpu:71,memory}};
  const original=JSON.stringify({version:4,cpu_measure:STEP_CPU_MEASURE,steps,jobs:{'inner-build':{unit:'worker',peaks:[1410588672]},'old-job':{unit:'worker',peaks:[GiB]}}})+'\n';
  writeFileSync(legacy,original);const reports:string[]=[];
  const view=bindJobBasis(f.file,'inner-build','worker',line=>reports.push(line));
- assert.deepEqual(view.steps.get('tests'),steps.tests);assert.equal(jobReservation(view,'inner-build','worker').basis,'live');
+ assert.deepEqual(view.steps.get('format'),steps.format);assert.equal(jobReservation(view,'inner-build','worker').basis,'live');
  assert.match(reports.join('\n'),/dropped 2 ambiguous job key/);assert.equal(readFileSync(legacy,'utf8'),original);
  assert.equal(JSON.parse(readFileSync(f.file,'utf8')).version,COST_HISTORY_VERSION);
  const retained=readFileSync(f.file,'utf8');writeFileSync(legacy,JSON.stringify({version:4,cpu_measure:STEP_CPU_MEASURE,steps:{},jobs:{}}));
- assert.deepEqual(readCostHistory(f.file).steps.get('tests'),steps.tests);
+ assert.deepEqual(readCostHistory(f.file).steps.get('format'),steps.format);
  assert.equal(readFileSync(f.file,'utf8'),retained);
 });
 

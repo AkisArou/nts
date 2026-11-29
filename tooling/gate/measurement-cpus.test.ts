@@ -14,7 +14,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { cpuList, cpuSubset, defaultCpus, formatCpus, gateCommand, gateCpus, inheritedCpus, selectScope, verifyCeiling } from "./affinity.ts";
+import { cpuList, cpuSubset, defaultCpus, formatCpus, gateCommand, gateCpus, inheritedCpus, scopeArgs, selectScope, verifyCeiling } from "./affinity.ts";
 import { coreIsQuiet, coreTicks, waitForQuiet } from "./measurement.ts";
 const PINNED = new URL("./pinned.sh", import.meta.url).pathname;
 const stat = (at: number, busy: number[] = []) => [0, 4, 5, 16].map((cpu) => {
@@ -102,6 +102,16 @@ test("scope selection proves a ceiling before work and labels unavailable or fai
   assert.equal(probes, 1);
   const failed = selectScope("0-3,6-31", undefined, true, () => ({ ok: false, reason: "grandchild escaped" }));
   assert.deepEqual(failed, { kind: "best-effort", reason: "grandchild escaped" });
+});
+
+test('a retained worker scope keeps its destination, owner and selected CPU ceiling',()=>{
+  const placement={rank:'agent' as const,env:{NTS_TOOLING_SLICE:'nts-r12345678-w-c12345678.slice'}};
+  const owner='nts-review.scope',cpus='0-3,6-31';
+  const args=scopeArgs(cpus,placement,owner);
+  const bestEffort=scopeArgs(undefined,placement,owner);
+  assert.ok(args.includes('--slice=nts-r12345678-w-c12345678.slice'));
+  assert.deepEqual(args.slice(-4),[`--property=AllowedCPUs=${cpus}`,`--property=BindsTo=${owner}`,`--property=After=${owner}`,'--']);
+  assert.deepEqual(bestEffort,args.filter(arg=>arg!==`--property=AllowedCPUs=${cpus}`));
 });
 
 test("the real host scope is verified, or the absence is reported before launching any work", { skip: process.platform !== "linux" }, (t) => {

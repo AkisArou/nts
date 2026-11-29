@@ -65,8 +65,8 @@ function cgroupPath(pid: number): string {
   return path;
 }
 
-export function effectiveCeiling(pid: number = process.pid): string | undefined {
-  let directory = "/sys/fs/cgroup" + cgroupPath(pid);
+function effectiveGroupCeiling(group: string): string | undefined {
+  let directory = "/sys/fs/cgroup" + group;
   // The controller may be enabled only at an ancestor. Its ceiling still
   // bounds this process; a sched_setaffinity mask does not.
   while (directory.startsWith("/sys/fs/cgroup")) {
@@ -79,6 +79,10 @@ export function effectiveCeiling(pid: number = process.pid): string | undefined 
     directory = dirname(directory);
   }
   return undefined;
+}
+
+export function effectiveCeiling(pid: number = process.pid): string | undefined {
+  return effectiveGroupCeiling(cgroupPath(pid));
 }
 
 export function verifyCeiling(expected: string, pid: number = process.pid): boolean {
@@ -97,10 +101,12 @@ function cpusetDelegated(pid: number): boolean {
  * `env`'s tooling slice when it names one, else among every rank's work at
  * `rank`'s CPU weight. The launcher's code names both; nothing defaults.
  */
-export type Placement = { rank: Priority; env: NodeJS.ProcessEnv };
+export type Placement = { rank: Priority; env: NodeJS.ProcessEnv; parentGroup?: string };
 
-export function scopeArgs(cpus: string, placement: Placement): string[] {
-  return ["--user", "--scope", ...toolingSliceArgs(placement.env, placement.rank), "--quiet", "--collect", "--no-ask-password", "--expand-environment=no", `--property=AllowedCPUs=${cpus}`, "--"];
+export function scopeArgs(cpus: string | undefined, placement: Placement, boundTo?: string): string[] {
+  return ["--user", "--scope", ...toolingSliceArgs(placement.env, placement.rank), "--quiet", "--collect", "--no-ask-password", "--expand-environment=no",
+    ...(cpus ? [`--property=AllowedCPUs=${cpus}`] : []),
+    ...(boundTo ? [`--property=BindsTo=${boundTo}`, `--property=After=${boundTo}`] : []), "--"];
 }
 
 import {infrastructureProbe,type InfrastructureProbe} from "./infrastructure-probe.ts";
@@ -118,7 +124,9 @@ export function selectScope(cpus: string, ceiling: string | undefined, delegated
 
 export function gateScope(cpus: string, placement: Placement, pid: number = process.pid, probe:InfrastructureProbe=infrastructureProbe): Scope {
   try {
-    return selectScope(cpus, effectiveCeiling(pid), cpusetDelegated(pid), () => {
+    // A scope entered under a sibling can inherit only that destination's ceiling.
+    const ceiling = placement.parentGroup === undefined ? effectiveCeiling(pid) : effectiveGroupCeiling(placement.parentGroup);
+    return selectScope(cpus, ceiling, cpusetDelegated(pid), () => {
       const online = readFileSync("/sys/devices/system/cpu/online", "utf8").trim();
       // Deliberately widen inside the proposed scope. Only a kernel ceiling
       // can keep this grandchild inside cpus. It runs no gate work.

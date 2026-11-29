@@ -4,8 +4,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {join} from 'node:path';
-import {narrowedSteps,wholeSteps} from './narrowed-steps.ts';
-import {readCostHistory,stepCpu,writeCostHistory} from './step-scheduling.ts';
+import {narrowedSteps,rustTestSelection,wholeSteps} from './narrowed-steps.ts';
+import {COST_HISTORY_NAME,readCostHistory,readPreviousStepCpu,rustTestForecast,writeCostHistory} from './step-scheduling.ts';
+import {readFileSync,writeFileSync} from 'node:fs';
 import {testScratch} from './test-scratch.ts';
 import {STEP_CPU_MEASURE} from './step-time.ts';
 
@@ -13,19 +14,24 @@ test('the landing\'s scopes name the steps it narrowed',()=>{
   assert.deepEqual([...narrowedSteps({NTS_RUST_TARGETS:'compiler/core/src/lib.rs',NTS_TOOLING_FILES:'tooling/a.test.ts'})].sort(),['tests','tooling']);
   assert.deepEqual(wholeSteps(['build','tests','tooling'],{}),['build','tests','tooling']);
   assert.deepEqual(wholeSteps(['build','tests','tooling'],{NTS_RUST_TARGETS:'compiler/core/src/lib.rs'}),['build','tooling']);
+  assert.deepEqual(wholeSteps(['tests','tooling'],{NTS_TOOLING_DEFERRED:'tooling/a.test.ts'}),['tests']);
+  assert.deepEqual(rustTestSelection({NTS_RUST_TARGETS:'core/b.rs\ncore/a.rs\ncore/b.rs'},()=>assert.fail('narrow route discovered all targets')),['core/a.rs','core/b.rs']);
+  assert.deepEqual(rustTestSelection({},()=>['core/b.rs','core/a.rs']),['core/a.rs','core/b.rs']);
 });
 
-test('a narrowed run leaves the step\'s recorded CPU and peaks to its whole runs',t=>{
-  const file=join(testScratch(t,'narrowed-history'),'steps.json');
-  const whole={name:'tests',verdict:'PASS',cpu:5000,cpu_measure:STEP_CPU_MEASURE,memory:{unit:'step' as const,peak:9e9}};
-  assert.equal(writeCostHistory(file,{steps:[whole]}),undefined);
-  const narrowed={name:'tests',verdict:'PASS',cpu:20,cpu_measure:STEP_CPU_MEASURE,memory:{unit:'step' as const,peak:9e8}};
-  const env={NTS_RUST_TARGETS:'compiler/core/tests/integration_memory.rs'};
-  assert.equal(writeCostHistory(file,{steps:wholeSteps(['tests'],env).map(()=>narrowed)}),undefined);
-  const kept=readCostHistory(file);
-  assert.equal(stepCpu(kept).get('tests'),5000,'the next full run\'s budget is its own');
-  assert.deepEqual(kept.steps.get('tests')?.memory?.peaks,[9e9]);
-  // Counterfactual: recorded, the 1-binary run's CPU becomes the whole step's.
-  assert.equal(writeCostHistory(file,{steps:[narrowed]}),undefined);
-  assert.equal(stepCpu(readCostHistory(file)).get('tests'),20);
+test('unlabelled tests and tooling rows cannot come back through migration or summary bootstrap',t=>{
+  const root=testScratch(t,'narrowed-history'),file=join(root,COST_HISTORY_NAME),legacy=join(root,'steps-v7.json'),summary=join(root,'summary.json');
+  const legacyBytes=JSON.stringify({version:7,cpu_measure:STEP_CPU_MEASURE,jobs:{build:{basis:'job',observations:[{peak:500,width:1}]}},
+    steps:{tests:{cpu:5000,memory:{unit:'step',peaks:[9e9]}},tooling:{cpu:20,memory:{unit:'token',peaks:[9e8]}},format:{cpu:1}}});
+  writeFileSync(legacy,legacyBytes);
+  writeFileSync(summary,JSON.stringify({schema:1,environment:{canonical:true},steps:['tests','tooling','format'].map(name=>({name,verdict:'PASS',cpu:42,cpu_measure:STEP_CPU_MEASURE}))}));
+  const seed=readPreviousStepCpu(summary);
+  assert.deepEqual([...seed],[['format',42]]);
+  assert.deepEqual([...readCostHistory(file).steps.keys()],['format']);
+  assert.equal(writeCostHistory(file,{},seed),undefined);
+  assert.equal(readFileSync(legacy,'utf8'),legacyBytes);
+  const migrated=readCostHistory(file);
+  assert.deepEqual([...migrated.steps.keys()],['format']);
+  assert.equal(migrated.jobs.get('build')?.observations[0]?.peak,500);
+  assert.deepEqual(rustTestForecast(migrated,['core/a.rs'],8,512,64).missing,['workspace','core/a.rs','native']);
 });

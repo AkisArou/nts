@@ -56,11 +56,29 @@ import {prepareRustTestExecution} from './rust-test-execution.ts';
 import {prepareObserverImageReader,observerImageSession} from './file-input-observer-session.ts';
 import {createHash} from 'node:crypto';
 import {narrowReplay,owedRustTargets} from './rust-target-reach.ts';
+import {RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-steps.ts';
+import {rustTestCommands,writeRustTestObservations} from './rust-test-measurement.ts';
 
 /** @param {unknown} error */
 function traceFailure(error){return new ToolingInstrumentError('tooling-setup','Rust test inputs: '+String(error),{cause:error});}
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const nativeTail=process.argv.includes('--native-tail');
+const measurementRun=nativeTail&&process.env.NTS_GATE_STEP==='tests'?process.env.NTS_GATE_RUN_DIR:undefined;
+const rustTestCommand=rustTestCommands(Boolean(measurementRun));
+/** @type {import('./step-scheduling.ts').RustTestSample[]} */
+const measurements=[];
+/** @type {import('./step-scheduling.ts').RustTestObservation['width']} */
+let replayWidth;
+const publishMeasurements=()=>{
+  if(measurementRun)try{writeRustTestObservations(measurementRun,{units:measurements,width:replayWidth});}
+  catch(error){if(isCommandExit(error))throw error;console.error('Rust test scheduling history: '+String(error));}
+};
+/** @param {ReturnType<typeof rustTestCommand>} invocation @param {boolean} passed */
+const retainMeasurement=(invocation,passed)=>{
+  const measured=invocation.finish(passed);
+  if(measured)measurements.push(measured);
+};
 const cargoGuard=cargoConfiguration([ROOT],process.env);
 registerCommandCloser('Cargo configuration through Rust test replay',{close:()=>cargoGuard.verify()});
 const traceDirectory=process.env.NTS_RUST_INPUT_TRACE;
@@ -81,7 +99,8 @@ try {
   console.log(`  NOT MEASURED: Rust integration layout: ${String(error)}`);
   exitCommand(2);
 }
-const JOBS = Math.max(1, Number(process.env.NTS_TESTS_JOBS ?? process.env.NTS_GATE_JOBS ?? Math.min(8, cpus().length)));
+const jobs = measurementRun ? process.env.NTS_GATE_JOBS : process.env.NTS_TESTS_JOBS ?? process.env.NTS_GATE_JOBS;
+const JOBS = Math.max(1, Number(jobs ?? Math.min(8, cpus().length)));
 const TEST_OWNER = fileURLToPath(new URL("./test-profile.ts", import.meta.url));
 const profileDirectory=testInvocation('workspace',[],process.env,ROOT).profileDirectory;
 const workRoot=createTestScratchRoot(process.env.TMPDIR??tmpdir(),'nts-tests-'),work=workRoot.path;
@@ -135,16 +154,18 @@ const ownerArgs=[...(artifactFile?['--artifacts',artifactFile]:[]),"workspace"];
 const cargoTrace=traceDirectory?join(traceDirectory,'cargo.raw.gz'):undefined;
 const cargoImageSession=cargoTrace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,join(traceDirectory,'cargo.image-reader.log'),process.env):undefined;
 const cargoStdio=/** @type {import('node:child_process').StdioOptions} */(cargoImageSession?['ignore','pipe','pipe',cargoImageSession.input,cargoImageSession.output]:['ignore','pipe','pipe']);
-const first = spawnSync(fileObserver?.executable??process.execPath, cargoTrace?(cargoImageSession?cargoImageSession.arguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs]):fileObserverArguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs])):[TEST_OWNER,...ownerArgs], {
+const workspace=rustTestCommand(RUST_TEST_COMMON,fileObserver?.executable??process.execPath,
+  cargoTrace?(cargoImageSession?cargoImageSession.arguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs]):fileObserverArguments(cargoTrace,process.execPath,[TEST_OWNER,...ownerArgs])):[TEST_OWNER,...ownerArgs],
+  {...process.env,[runnerVar]:recorder});
+const first = spawnSync(workspace.command,workspace.args, {
   cwd: ROOT,
-  env: {
-    ...process.env,
-    [runnerVar]: recorder,
-  },
+  env: workspace.env,
   encoding: "utf8",
   maxBuffer: 1 << 28,
   stdio:cargoStdio,
 });
+retainMeasurement(workspace,first.status===0);
+publishMeasurements();
 /** @type {unknown} */
 let cargoImageFailure;
 try{await cargoImageSession?.finish();}catch(error){if(isCommandExit(error))throw error;cargoImageFailure=error;}
@@ -210,6 +231,7 @@ const queue = longestFirst("tests", [...keyed.keys()], () => "/nonexistent");
 const results = new Map();
 const cost = {};
 let next = 0;
+let active=0,peakActive=0;
 /** @type {string[]} */
 const traceFailures=[];
 /** @type {{path:string;sha256:string;bytes:number}[]} */
@@ -239,13 +261,17 @@ const runOne = (key) =>
       done();return;
     }
     const imageSession=trace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,trace.replace(/\.raw\.gz$/,'.image-reader.log'),replayEnvironment):undefined;
-    const child = spawn(fileObserver?.executable??r.argv[0], trace?(imageSession?imageSession.arguments(trace,r.argv[0],r.argv.slice(1)):fileObserverArguments(trace,r.argv[0],r.argv.slice(1))):r.argv.slice(1), { cwd: r.cwd, env: replayEnvironment, stdio: ["ignore", "pipe", "pipe",...(imageSession?[imageSession.input,imageSession.output]:[])] });
+    const invocation=rustTestCommand(key,fileObserver?.executable??r.argv[0],
+      trace?(imageSession?imageSession.arguments(trace,r.argv[0],r.argv.slice(1)):fileObserverArguments(trace,r.argv[0],r.argv.slice(1))):r.argv.slice(1),replayEnvironment);
+    const child = spawn(invocation.command,invocation.args,{cwd:r.cwd,env:invocation.env,stdio:["ignore","pipe","pipe",...(imageSession?[imageSession.input,imageSession.output]:[])]});
+    child.once('spawn',()=>{active++;peakActive=Math.max(peakActive,active);});
     if(!child.stdout||!child.stderr)throw traceFailure('replay output pipes unavailable');
     let out = "";
     child.stdout.on("data", (c) => (out += c));
     child.stderr.on("data", (c) => (out += c));
     child.on("error", (e) => { out += `error: ${e.message}\n`; });
     child.on("close", async (status, signal) => {
+      if(child.pid!==undefined)active--;
       if(trace){
         try{
           await imageSession?.finish();
@@ -265,13 +291,17 @@ const runOne = (key) =>
       }
       const leftovers = scratch.finish();
       if (leftovers.length) out += `error: test scratch leaked by ${key} (removed):\n${leftovers.join(", ")}\n`;
+      retainMeasurement(invocation,status===0&&!leftovers.length);
       results.set(key, { status: leftovers.length ? 1 : status, signal, out, seconds: cost[key] });
       done();
     });
   });
-await Promise.all(Array.from({ length: Math.min(JOBS, queue.length) }, async () => {
+const plannedWidth=Math.min(JOBS,queue.length);
+await Promise.all(Array.from({ length: plannedWidth }, async () => {
   while (next < queue.length) await runOne(queue[next++]);
 }));
+if(peakActive>0)replayWidth={planned:plannedWidth,achieved:peakActive};
+publishMeasurements();
 if(traceDirectory)durableRecord(join(traceDirectory,'executions.json'),{version:1,executions:executionReceipts.sort((a,b)=>a.path.localeCompare(b.path))});
 recordCosts("tests", cost);
 
@@ -322,4 +352,12 @@ if (bad.length === 0 && !owedTargets) {
 }
 // An incomplete census cannot judge the product, or erase a completed failed assertion.
 if(traceFailures.length&&failed===0)publishToolingFailure(new ToolingInstrumentError('tooling-setup',traceFailures.join('\n')));
+if(nativeTail&&!traceFailures.length&&!bad.length){
+  const native=rustTestCommand(RUST_TEST_NATIVE,'bash',[fileURLToPath(new URL('../conformance/c-tests.sh',import.meta.url))],process.env);
+  const result=spawnSync(native.command,native.args,{cwd:ROOT,env:native.env,stdio:'inherit'});
+  retainMeasurement(native,result.status===0);
+  publishMeasurements();
+  if(result.error)throw result.error;
+  if(result.status!==0)exitAfterOutput(result.status??1);
+}
 exitAfterOutput(traceFailures.length?2:bad.length === 0 ? 0 : 1);

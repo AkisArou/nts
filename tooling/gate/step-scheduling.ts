@@ -1,11 +1,12 @@
 import {assertWritableState,futureStateVersion,type FutureStateVersionError} from './state-version.ts';
 import {lockStateFile as lockHistory,STATE_LOCK_WAIT_SECONDS as LOCK_WAIT_SECONDS} from './state-file.ts';
 import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
+import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-steps.ts';
 // Scheduling history is an optimization. Missing or corrupt history uses the
 // committed baseline and the machine's shares; it never changes which checks
 // run or their verdicts.
 //
-// **One history of what each step costs, per target**: `steps-v7.json` in
+// **One history of what each step costs, per target**: `steps-v8.json` in
 // <target>/gate-costs (NTS_GATE_COSTS_DIR, where a test's code names its own).
 // For each step, the CPU seconds its checks took when they last passed, and
 // the memory its last few runs held at most; beside the steps, by key, the
@@ -49,7 +50,7 @@ import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
 // scheduling and the next write drops them.
 //
 // **A case can be its own unit.** An elastic step whose cases differ by
-// orders of magnitude keeps a history of its own beside steps-v7.json,
+// orders of magnitude keeps a history of its own beside steps-v8.json,
 // `cases-v2/<step>.json`: each case's last few peaks, by step, backend and
 // path. The runner sizes each lease from those peaks, or live use and margin
 // when it has never been measured. The old cases/ namespace is imported only
@@ -90,11 +91,12 @@ export type JobBasis = "job" | "worker";
 export type JobSample = {readonly peak:number;readonly width:number};
 export type JobPeaks = {readonly basis:JobBasis;readonly observations:readonly JobSample[]};
 export type CostHistory = { readonly steps: ReadonlyMap<string, StepCosts>; readonly jobs: ReadonlyMap<string, JobPeaks>;
+  readonly rustTests?:RustTestHistory;
   readonly unsupportedVersion?:FutureStateVersionError;readonly legacyJobs?:readonly string[];readonly legacyFile?:string };
-export const COST_HISTORY_VERSION=7;
-export const COST_HISTORY_NAME="steps-v7.json";
+export const COST_HISTORY_VERSION=8;
+export const COST_HISTORY_NAME="steps-v8.json";
 /** The namespaces a new history imports while it is absent, newest first. */
-const PREDECESSORS=["steps-v6.json","steps-v5.json","steps.json"];
+const PREDECESSORS=["steps-v7.json","steps-v6.json","steps-v5.json","steps.json"];
 const predecessor=(file:string)=>{
   if(basename(file)!==COST_HISTORY_NAME||existsSync(file))return file;
   return PREDECESSORS.map(name=>join(dirname(file),name)).find(existsSync)??file;
@@ -107,6 +109,31 @@ const MIB = 2 ** 20;
 export const LEAST_RESERVATION_BYTES = 128 * MIB;
 
 const empty = (): CostHistory => ({ steps: new Map(), jobs: new Map() });
+
+export type RustTestSample = {name:string;cpu:number;peak:number};
+export type RustTestObservation = {units:readonly RustTestSample[];width?:{planned:number;achieved:number}};
+type TestUnitCost = {cpu:readonly number[];peaks:readonly number[]};
+type RustTestHistory = {units:ReadonlyMap<string,TestUnitCost>;widths:ReadonlyMap<number,number>};
+
+const testUnitName=(name:string)=>name===RUST_TEST_COMMON||name===RUST_TEST_NATIVE||/^[^/\s][^\s]*\.rs$/.test(name);
+const cpuCost=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
+const validReplayWidth=(planned:unknown,achieved:unknown)=>bytes(planned)&&bytes(achieved)&&(achieved as number)<=(planned as number);
+
+function parseRustTestHistory(value:unknown):RustTestHistory|null {
+  if(!record(value)||!keys(value,['units','widths'])||!record(value.units)||!record(value.widths))return null;
+  const units=new Map<string,TestUnitCost>(),widths=new Map<number,number>();
+  for(const [name,row] of Object.entries(value.units)){
+    if(!testUnitName(name)||!record(row)||!keys(row,['cpu','peaks'])||!Array.isArray(row.cpu)||!Array.isArray(row.peaks)||
+      !row.peaks.length||row.peaks.length>KEPT_PEAKS||row.peaks.length!==row.cpu.length||!row.cpu.every(cpuCost)||!row.peaks.every(bytes))return null;
+    units.set(name,{cpu:row.cpu,peaks:row.peaks});
+  }
+  for(const [key,width] of Object.entries(value.widths)){
+    const planned=Number(key);
+    if(String(planned)!==key||!validReplayWidth(planned,width))return null;
+    widths.set(planned,width as number);
+  }
+  return {units,widths};
+}
 
 function parsePeaks(value: unknown, units: readonly MemoryUnit[]): Peaks | null {
   if (!record(value) || !keys(value, ["unit", "peaks"]) || !units.includes(value.unit as MemoryUnit)) return null;
@@ -136,10 +163,12 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
   if(unsupportedVersion){report(unsupportedVersion.message);return {...empty(),unsupportedVersion};}
   if (!record(value)) return empty();
   if (value.version === 2) return empty(); // Legacy wait4 CPU cannot seed cgroup CPU history.
-  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7) || !keys(value, ["version", "cpu_measure", "steps", "jobs"]) || !record(value.steps) || !record(value.jobs)) return empty();
+  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7&&value.version!==8) ||
+    !keys(value, value.version===8?["version", "cpu_measure", "steps", "jobs", "rustTests"]:["version", "cpu_measure", "steps", "jobs"]) || !record(value.steps) || !record(value.jobs)) return empty();
   const steps = new Map<string, StepCosts>(), jobs = new Map<string, JobPeaks>();
   for (const [name, row] of Object.entries(value.steps)) {
-    const fields = value.version===7 ? ["cpu", "memory", "disk", "phases"] :
+    if (name==='tests'||value.version<8&&hasLegacyAggregate(name)) continue;
+    const fields = value.version>=7 ? ["cpu", "memory", "disk", "phases"] :
       value.version===6 ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
     if (!KEY.test(name) || !record(row) || !keys(row, fields)) return empty();
     if (row.cpu !== undefined && !measured(row.cpu)) return empty();
@@ -152,7 +181,7 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
     if(cpu!==undefined||memory||phases)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{}),...(phases?{phases}:{})});
   }
   // v6 added step disk peaks to v5's rows; their jobs share one meaning.
-  if(value.version!==5&&value.version!==6&&value.version!==COST_HISTORY_VERSION){
+  if(value.version<5){
     const legacyJobs=Object.keys(value.jobs).sort();
     if(legacyJobs.length)report(`memory history: ignoring ${legacyJobs.length} ambiguous legacy job key(s) in ${input}; sizing basis and measured width are absent: ${legacyJobs.join(", ")}`);
     return {steps,jobs,legacyJobs,legacyFile:input};
@@ -166,7 +195,9 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
     }
     jobs.set(key,{basis,observations});
   }
-  return { steps, jobs };
+  const rustTests=value.rustTests===undefined?undefined:parseRustTestHistory(value.rustTests);
+  if(rustTests===null)return empty();
+  return { steps, jobs, rustTests };
 }
 
 /**
@@ -206,7 +237,7 @@ export function dropCaseKeyJobRow(file:string,key:string,report:(line:string)=>v
     const row=current.jobs.get(key);
     if(!row)return current;
     const jobs=new Map(current.jobs);jobs.delete(key);
-    const next={steps:current.steps,jobs};publishCostHistory(file,next);
+    const next={...current,jobs};publishCostHistory(file,next);
     report(`memory history: ${key} is sized per case (cases-v2/${key}.json); dropped its ${row.observations.length} ${row.basis} sample(s) from ${file}`);
     return next;
   }finally{unlock();}
@@ -233,7 +264,7 @@ export function bindJobBasis(file:string,key:string,basis:JobBasis,report:(line:
     assertJobBasis(key,basis,current.jobs.get(key));
     if(current.jobs.has(key))return current;
     const jobs=new Map(current.jobs);jobs.set(key,{basis,observations:[]});
-    const next={steps:current.steps,jobs};publishCostHistory(file,next);
+    const next={...current,jobs};publishCostHistory(file,next);
     if(current.legacyJobs?.length)report(`memory history: migrated ${current.legacyFile} to ${file}; dropped ${current.legacyJobs.length} ambiguous job key(s), kept every supported step row: ${current.legacyJobs.join(", ")}`);
     return next;
   }finally{unlock();}
@@ -263,7 +294,7 @@ export function readPreviousStepCpu(file: string): ReadonlyMap<string, number> {
     for (const step of row.steps) {
       if (!step || typeof step.name !== "string" || !KEY.test(step.name) || seen.has(step.name)) return new Map();
       seen.add(step.name);
-      if (step.verdict === "PASS" && measured(currentStepCpu(step))) result.set(step.name,step.cpu!);
+      if (!hasLegacyAggregate(step.name) && step.verdict === "PASS" && measured(currentStepCpu(step))) result.set(step.name,step.cpu!);
     }
     return result;
   } catch { return new Map(); }
@@ -323,6 +354,25 @@ export const RESERVATION_PER_PEAK = 1.25;
 /** One unit's reservation from its measured peaks: RESERVATION_PER_PEAK times the largest, at least LEAST_RESERVATION_BYTES, in whole MiB. */
 export function peakReservation(peaks: readonly number[]): number {
   return Math.max(LEAST_RESERVATION_BYTES, Math.ceil(RESERVATION_PER_PEAK * Math.max(...peaks) / MIB) * MIB);
+}
+
+/** Both test shapes use the shared fixed units and exactly the selected replays. */
+export function rustTestForecast(history:CostHistory,targets:readonly string[],grants:number,stageShare:number,binaryShare:number){
+  const saved=history.rustTests;
+  const width=Math.min(grants,targets.length);
+  const unit=(name:string,fallback:number)=>{
+    const sample=saved?.units.get(name);
+    return {name,cpu:sample?Math.max(...sample.cpu):null,bytes:sample?peakReservation(sample.peaks):fallback,
+      basis:sample?'measured' as const:'share' as const};
+  };
+  const common=unit(RUST_TEST_COMMON,stageShare),native=unit(RUST_TEST_NATIVE,stageShare);
+  const binaries=targets.map(name=>unit(name,binaryShare));
+  const units=[common,...binaries,native];
+  const missing=units.filter(row=>row.cpu===null).map(row=>row.name);
+  const cpu=units.reduce((total,row)=>total+(row.cpu??0),0);
+  const replay=binaries.map(row=>row.bytes).sort((a,b)=>b-a).slice(0,width).reduce((sum,bytes)=>sum+bytes,0);
+  return {cpu,missing,units,width,replay,bytes:Math.max(common.bytes,replay,native.bytes),
+    basis:missing.length?'share' as const:'measured' as const};
 }
 
 /**
@@ -431,7 +481,7 @@ const appended = (kept: Peaks | undefined, unit: MemoryUnit, peak: number): Peak
  * where its parent exists: a target, or a test's own directory that has not
  * been removed. A failure is observation-only, returned as a warning.
  */
-export function writeCostHistory(file: string, observed: { steps?: Iterable<StepObservation>; jobs?: Iterable<JobObservation> },
+export function writeCostHistory(file: string, observed: { steps?: Iterable<StepObservation>; jobs?: Iterable<JobObservation>; rustTests?:RustTestObservation },
   initialCpu: ReadonlyMap<string, number> = new Map()): string | undefined {
   let unlock: (() => void) | null = null;
   try {
@@ -441,11 +491,11 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
     const current = readCostHistory(file,()=>{});
     if(current.unsupportedVersion)return current.unsupportedVersion.message;
     const steps = new Map<string, StepCosts>();
-    for (const [name, cpu] of initialCpu) if (KEY.test(name) && measured(cpu)) steps.set(name, { cpu });
+    for (const [name, cpu] of initialCpu) if (name!=='tests'&&KEY.test(name) && measured(cpu)) steps.set(name, { cpu });
     for (const [name, row] of current.steps) steps.set(name, { ...steps.get(name), ...row });
     const jobs = new Map(current.jobs);
     for (const row of observed.steps ?? []) {
-      if (!KEY.test(row.name)) continue;
+      if (row.name==='tests'||!KEY.test(row.name)) continue;
       const was = steps.get(row.name) ?? {};
       const cpu = row.verdict === "PASS" && measured(currentStepCpu(row)) ? row.cpu : was.cpu;
       const memory = row.memory && bytes(row.memory.peak) ? appended(was.memory, row.memory.unit, row.memory.peak) : was.memory;
@@ -462,7 +512,22 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
       const was=jobs.get(row.key);assertJobBasis(row.key,row.basis,was);
       jobs.set(row.key,{basis:row.basis,observations:[...(was?.observations??[]),{peak:row.peak,width:row.width}].slice(-KEPT_PEAKS)});
     }
-    publishCostHistory(file,{steps,jobs});
+    let rustTests=current.rustTests;
+    if(observed.rustTests){
+      const units=new Map(rustTests?.units),widths=new Map(rustTests?.widths);
+      for(const {name,cpu,peak} of observed.rustTests.units){
+        if(!testUnitName(name)||!cpuCost(cpu)||!bytes(peak))throw Error('invalid Rust test unit observation: '+name);
+        const previous=units.get(name);
+        units.set(name,{cpu:[...(previous?.cpu??[]),cpu].slice(-KEPT_PEAKS),peaks:[...(previous?.peaks??[]),peak].slice(-KEPT_PEAKS)});
+      }
+      const width=observed.rustTests.width;
+      if(width){
+        if(!validReplayWidth(width.planned,width.achieved))throw Error('invalid Rust test replay width');
+        widths.set(width.planned,width.achieved);
+      }
+      rustTests={units,widths};
+    }
+    publishCostHistory(file,{steps,jobs,rustTests});
     if(current.legacyJobs?.length)console.error(`memory history: migrated ${current.legacyFile} to ${file}; dropped ${current.legacyJobs.length} ambiguous job key(s), kept every supported step row: ${current.legacyJobs.join(", ")}`);
     return;
   } catch (error) { return error instanceof Error ? error.message : String(error); }
@@ -472,11 +537,12 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
 }
 
 /** Called only while the history's existing flock is held. */
-function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs">):void{
+function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs"|"rustTests">):void{
   assertWritableState(file,COST_HISTORY_VERSION);
   const pending=`${file}.${process.pid}.${randomUUID()}`;
   const sorted=<T>(map:ReadonlyMap<string,T>)=>Object.fromEntries([...map].sort(([a],[b])=>nameOrder(a,b)));
-  try{writeFileSync(pending,JSON.stringify({version:COST_HISTORY_VERSION,cpu_measure:STEP_CPU_MEASURE,steps:sorted(history.steps),jobs:sorted(history.jobs)})+"\n",{flag:"wx",mode:0o600});renameSync(pending,file);}
+  const rustTests=history.rustTests&&{units:sorted(history.rustTests.units),widths:Object.fromEntries(history.rustTests.widths)};
+  try{writeFileSync(pending,JSON.stringify({version:COST_HISTORY_VERSION,cpu_measure:STEP_CPU_MEASURE,steps:sorted(history.steps),jobs:sorted(history.jobs),rustTests})+"\n",{flag:"wx",mode:0o600});renameSync(pending,file);}
   finally{rmSync(pending,{force:true});}
 }
 

@@ -19,7 +19,7 @@ import {randomUUID} from "node:crypto";
 import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
 import {once} from "node:events";
 import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile,RESERVATION_PER_PEAK, caseMemoryKey, caseHistoryFile, caseReservation, elasticHeldBytes, readCaseHistory, writeCaseHistory, inheritedStepWork, KEPT_PEAKS, LEAST_RESERVATION_BYTES, machineShare, orderStepStarts, peakReservation, readCostHistory, readPreviousStepCpu, stepCpu,
-  snapshotCostHistory,unitReservation,phaseReservation, jobReservation, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+  snapshotCostHistory,unitReservation,phaseReservation, jobReservation, rustTestForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {type OwnMemory} from "./test-memory.ts";
 import {OOM_SCORE,readLedger} from "./memory-ledger.ts";
@@ -36,6 +36,33 @@ test("equal and missing estimates have a deterministic name tie-break", () => {
   }
   assert.deepEqual(orderStepStarts(names, name => ({ "typescript-c": 1000, tests: 900 } as Record<string, number>)[name] ?? 100),
     ["typescript-c", "tests", "blockers", "integrity"]);
+});
+
+test('Rust forecasts use the common stages and the selected binaries at the current grant',t=>{
+  const file=join(testScratch(t,'rust-unit-costs'),COST_HISTORY_NAME);
+  const [small,large,medium]=['core/a.rs','core/b.rs','core/c.rs'] as const;
+  const targets=[small,large,medium];
+  const forecast=(selection:readonly string[],width=8)=>rustTestForecast(readCostHistory(file),selection,width,4*1024*MiB,512*MiB);
+  const sample=(name:string,cpu:number,mib:number)=>({name,cpu,peak:mib*MiB});
+  assert.equal(writeCostHistory(file,{rustTests:{units:[sample('workspace',100,200),sample('native',40,100),
+    sample(small,20,150),sample(large,800,800),sample(medium,300,400)],width:{planned:3,achieved:2}}}),undefined);
+  const whole=forecast(targets),narrow=forecast([small]);
+  assert.equal(whole.cpu,1260);
+  assert.equal(readCostHistory(file).rustTests?.widths.get(3),2,'the earlier achieved width remains in history');
+  assert.equal(whole.width,3);
+  assert.equal(whole.bytes,1688*MiB);
+  assert.equal(forecast(targets,2).bytes,1500*MiB,'a smaller current grant admits only the top two replays');
+  assert.equal(narrow.cpu,160);
+  assert.equal(narrow.width,1);
+  assert.equal(narrow.bytes,250*MiB,'the common workspace stage dominates this selection');
+  assert.equal(writeCostHistory(file,{rustTests:{units:[sample(small,5,50),sample('workspace',10,80),sample('native',12,30)],
+    width:{planned:1,achieved:1}}}),undefined);
+  assert.deepEqual(forecast(targets),whole,'one small replay does not replace the other targets or the whole forecast');
+  assert.deepEqual(forecast([small]),narrow,'unselected large replays cannot size the single-target run');
+  const partial=forecast([small,'core/new.rs']);
+  assert.deepEqual(partial.missing,['core/new.rs']);
+  assert.equal(partial.basis,'share');
+  assert.equal(partial.bytes,(188+512)*MiB);
 });
 
 test("completed CPU history survives small runs and corrupt or failed cache writes are harmless", t => {
@@ -71,20 +98,20 @@ test("completed CPU history survives small runs and corrupt or failed cache writ
 test("a key's last few peaks are kept, per unit, and one small run does not shrink its reservation", t => {
   const file = join(testScratch(t, "step-scheduling-peaks"), "costs/steps.json");
   const MiB = 2 ** 20;
-  const run = (peak: number) => assert.equal(writeCostHistory(file, { steps: [{ name: "tests", verdict: "PASS", cpu_measure:STEP_CPU_MEASURE,cpu: 10, memory: { unit: "step", peak } }],
+  const run = (peak: number) => assert.equal(writeCostHistory(file, { steps: [{ name: "format", verdict: "PASS", cpu_measure:STEP_CPU_MEASURE,cpu: 10, memory: { unit: "step", peak } }],
     jobs: [{key:"agree",peak:peak/2,basis:"worker",width:1}] }), undefined);
   for (const peak of [800, 1000, 900, 950, 990, 100]) run(peak * MiB);
   const history = readCostHistory(file);
-  assert.deepEqual(history.steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [1000, 900, 950, 990, 100].map(peak => peak * MiB) } },
+  assert.deepEqual(history.steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [1000, 900, 950, 990, 100].map(peak => peak * MiB) } },
     `the last ${KEPT_PEAKS} peaks, oldest first, beside the CPU seconds`);
   assert.deepEqual(history.jobs.get("agree"), {basis:"worker",observations:[500,450,475,495,50].map(peak=>({peak:peak*MiB,width:1}))});
-  assert.equal(peakReservation(history.steps.get("tests")!.memory!.peaks), 1250 * MiB, "1.25 times the largest: the small last run shrinks nothing");
+  assert.equal(peakReservation(history.steps.get("format")!.memory!.peaks), 1250 * MiB, "1.25 times the largest: the small last run shrinks nothing");
   assert.equal(peakReservation([MiB]), LEAST_RESERVATION_BYTES, "never less than the least reservation");
   assert.equal(peakReservation([1000 * MiB + 1]), 1251 * MiB, "rounded up to a whole MiB");
   // A step that changed unit (fixed, now elastic) starts its peaks again.
-  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", memory: { unit: "token", peak: 64 * MiB } }] }), undefined);
-  assert.deepEqual(readCostHistory(file).steps.get("tests"), { cpu: 10, memory: { unit: "token", peaks: [64 * MiB] } });
-  writeFileSync(file, JSON.stringify({ version: 3, steps: { tests: { memory: { unit: "step", peaks: [] } } }, jobs: {} }));
+  assert.equal(writeCostHistory(file, { steps: [{ name: "format", memory: { unit: "token", peak: 64 * MiB } }] }), undefined);
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "token", peaks: [64 * MiB] } });
+  writeFileSync(file, JSON.stringify({ version: 3, steps: { format: { memory: { unit: "step", peaks: [] } } }, jobs: {} }));
   assert.equal(readCostHistory(file).steps.size, 0, "a key with no peaks is not a history");
 });
 
@@ -92,16 +119,16 @@ test("an old row's disk peaks load and never reach scheduling, and the next writ
   const dir = join(testScratch(t, "step-scheduling-disk"), "costs"), file = join(dir, COST_HISTORY_NAME), MiB = 2 ** 20, GiB = 2 ** 30;
   mkdirSync(dir, { recursive: true });
   // As a v7 runner from before statfs admission wrote it.
-  writeFileSync(file, JSON.stringify({ version: COST_HISTORY_VERSION, cpu_measure: STEP_CPU_MEASURE, jobs: {}, steps: {
+  writeFileSync(file, JSON.stringify({ version: 7, cpu_measure: STEP_CPU_MEASURE, jobs: {}, steps: {
     "rust-inputs": { cpu: 30, memory: { unit: "step", peaks: [800 * MiB] }, disk: { unit: "step", peaks: [5 * GiB, 6 * GiB] } },
     "disk-only": { disk: { unit: "step", peaks: [GiB] } },
-    tests: { cpu: 10 } } }));
+    format: { cpu: 10 } } }));
   const history = readCostHistory(file, line => assert.fail(line));
   assert.deepEqual(history.steps.get("rust-inputs"), { cpu: 30, memory: { unit: "step", peaks: [800 * MiB] } }, "its other costs load; its disk peaks do not");
   assert.equal(history.steps.has("disk-only"), false, "a row with only disk peaks has nothing to schedule by");
-  assert.deepEqual(history.steps.get("tests"), { cpu: 10 }, "the rest of the history stays");
+  assert.deepEqual(history.steps.get("format"), { cpu: 10 }, "the rest of the history stays");
   assert.equal(unitReservation(history, { step: "rust-inputs" }, "step", GiB).bytes, peakReservation([800 * MiB]), "memory is sized as before");
-  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", verdict: "PASS", cpu: 11 }] }), undefined);
+  assert.equal(writeCostHistory(file, { steps: [{ name: "format", verdict: "PASS", cpu: 11 }] }), undefined);
   const written = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(written.version, COST_HISTORY_VERSION);
   assert.equal(JSON.stringify(written).includes('"disk"'), false, "the next write drops every disk peak");
@@ -110,16 +137,16 @@ test("an old row's disk peaks load and never reach scheduling, and the next writ
 test("current history imports v5's rows and jobs while it is absent, and never after its first publication", t => {
   const dir = join(testScratch(t, "step-scheduling-v5"), "costs"), MiB = 2 ** 20;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { tests: { cpu: 10, memory: { unit: "step", peaks: [MiB] } } },
+  writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { format: { cpu: 10, memory: { unit: "step", peaks: [MiB] } } },
     jobs: { agree: { basis: "worker", observations: [{ peak: MiB, width: 2 }] } } }));
   const file = join(dir, COST_HISTORY_NAME);
   const imported = readCostHistory(file, line => assert.fail(line));
-  assert.deepEqual(imported.steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [MiB] } });
+  assert.deepEqual(imported.steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB] } });
   assert.deepEqual(imported.jobs.get("agree"), { basis: "worker", observations: [{ peak: MiB, width: 2 }] }, "v5 jobs keep their basis and width");
-  assert.equal(writeCostHistory(file, { steps: [{ name: "tests", phases: [{ name: "only", peak: MiB }] }] }), undefined);
+  assert.equal(writeCostHistory(file, { steps: [{ name: "format", phases: [{ name: "only", peak: MiB }] }] }), undefined);
   writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: {} }));
-  assert.deepEqual(readCostHistory(file).steps.get("tests"), { cpu: 10, memory: { unit: "step", peaks: [MiB] }, phases: { only: [MiB] } }, "published, the current history is read alone");
-  writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { tests: { disk: { unit: "step", peaks: [MiB] } } }, jobs: {} }));
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB] }, phases: { only: [MiB] } }, "published, the current history is read alone");
+  writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { format: { disk: { unit: "step", peaks: [MiB] } } }, jobs: {} }));
   rmSync(file);
   assert.equal(readCostHistory(file, () => {}).steps.size, 0, "a v5 row never had disk peaks: one that does is no history");
 });
@@ -207,7 +234,10 @@ test("measured CPU work starts TypeScript at full width against a competing fixe
   // The run's history is the test's own, as its memory is.
   const memory = gateFixtureMemory(join(own, "memory"),root,{cpu:{kind:"fixed",default:{usageUsec:5_000_000,userUsec:4_000_000,systemUsec:1_000_000}}}), historyFile = schedulingHistoryFile(memory);
   mkdirSync(memory.NTS_GATE_COSTS_DIR);
-  writeFileSync(historyFile, JSON.stringify({version:4,cpu_measure:STEP_CPU_MEASURE,jobs:{},steps:{tests:{cpu:100},"typescript-c":{cpu:8000},"typescript-oracles":{cpu:16000}}}) + "\n");
+  assert.equal(writeCostHistory(historyFile,{steps:[
+    {name:"typescript-c",verdict:"PASS",cpu_measure:STEP_CPU_MEASURE,cpu:8000},
+    {name:"typescript-oracles",verdict:"PASS",cpu_measure:STEP_CPU_MEASURE,cpu:16000}],
+    rustTests:{units:["workspace","compiler/core/src/lib.rs","native"].map(name=>({name,cpu:25,peak:128*2**20}))}}),undefined);
   const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
   const observed = join(own, "starts.jsonl");
@@ -224,7 +254,7 @@ fi
   // Publishing the fixture's empty reference must never reuse an outer
   // TypeScript producer's capture directory.
   const planned = gateEnvironment(hostEnvironment(process.env), { run, oracleRoot:root, owned: { ...cache.owned,
-    NTS_GATE_STEPS: "tests typescript-c", NTS_GATE_SLOTS: "12",
+    NTS_GATE_STEPS: "tests typescript-c", NTS_GATE_SLOTS: "12", NTS_RUST_TARGETS:"compiler/core/src/lib.rs",
     ...memory, CARGO_TARGET_DIR: target, NTS_BIN: compiler,
   } });
   assert.equal(JSON.parse(planned.env.NTS_ORACLE_DEPENDENCIES!).directory,join(run,"tmp/oracle-dependencies"));
@@ -955,16 +985,16 @@ esac
 test('the CPU instrument migration keeps memory peaks but resets legacy CPU and summary seeds',t=>{
   const root=testScratch(t,'cpu-epoch'),file=join(root,'steps.json'),summary=join(root,'summary.json');
   const memory={unit:'step',peaks:[1000]};
-  writeFileSync(file,JSON.stringify({version:3,steps:{tests:{cpu:0.17,memory}},jobs:{probe:{unit:'worker',peaks:[500]}}}));
-  assert.deepEqual(readCostHistory(file).steps.get('tests'),{memory});
+  writeFileSync(file,JSON.stringify({version:3,steps:{format:{cpu:0.17,memory}},jobs:{probe:{unit:'worker',peaks:[500]}}}));
+  assert.deepEqual(readCostHistory(file).steps.get('format'),{memory});
   assert.equal(readCostHistory(file).jobs.has('probe'),false,'legacy jobs have no recoverable width or sizing basis');
-  writeFileSync(summary,JSON.stringify({schema:1,environment:{canonical:true},steps:[{name:'tests',verdict:'PASS',cpu:0.17,cpu_measure:GNU_CPU_MEASURE}]}));
+  writeFileSync(summary,JSON.stringify({schema:1,environment:{canonical:true},steps:[{name:'format',verdict:'PASS',cpu:0.17,cpu_measure:GNU_CPU_MEASURE}]}));
   assert.equal(readPreviousStepCpu(summary).size,0);
-  assert.equal(writeCostHistory(file,{steps:[{name:'tests',verdict:'PASS',cpu:9,cpu_measure:GNU_CPU_MEASURE}]}),undefined);
+  assert.equal(writeCostHistory(file,{steps:[{name:'format',verdict:'PASS',cpu:9,cpu_measure:GNU_CPU_MEASURE}]}),undefined);
   assert.equal(stepCpu(readCostHistory(file)).size,0);
-  assert.equal(writeCostHistory(file,{steps:[{name:'tests',verdict:'PASS',cpu:4,cpu_measure:STEP_CPU_MEASURE}]}),undefined);
-  assert.equal(stepCpu(readCostHistory(file)).get('tests'),4);
-  assert.deepEqual(readCostHistory(file).steps.get('tests')!.memory,memory);
+  assert.equal(writeCostHistory(file,{steps:[{name:'format',verdict:'PASS',cpu:4,cpu_measure:STEP_CPU_MEASURE}]}),undefined);
+  assert.equal(stepCpu(readCostHistory(file)).get('format'),4);
+  assert.deepEqual(readCostHistory(file).steps.get('format')!.memory,memory);
   assert.equal(JSON.parse(readFileSync(file,'utf8')).version,COST_HISTORY_VERSION);
 });
 
