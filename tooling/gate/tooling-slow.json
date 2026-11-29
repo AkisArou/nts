@@ -32,6 +32,15 @@
         "log": "~/.cache/nts-pool/14/target/1148-review-canary.log",
         "sha256": "d9be7823a3a3681164f20bd2d85962be2d586c6dc12a68a2d94174feb364c62f"
       }
+    },
+    {
+      "path": "tooling/full-check/measurement-drain.test.ts",
+      "seconds": 20.13,
+      "measured": {
+        "commit": "91f2b5addacb0a33ab183e3d967c2285fbce9146",
+        "log": "~/.cache/nts-scratch/1151/measurement-drain-loaded.log",
+        "sha256": "1aa8f0837064457b907d8a20a726f64bd9c529d2843c2c42ff80e9f0778dd732"
+      }
     }
   ]
 }

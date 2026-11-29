@@ -40,3 +40,9 @@ test('a failed census still prints its filtered output',()=>{
   assert.equal(status,1);
   assert.equal(stdout(lines),withoutCount(awkOutput,'pass-count'));
 });
+
+test('the recorded census shell step sends its log and exit status through the count guard',()=>{
+  const gateScript=readFileSync(fileInput(new URL('../gate/all.sh',import.meta.url)),'utf8');
+  const recordedStep=gateScript.match(/^test262_recorded\(\) \{\n([\s\S]*?)^\}/m)?.[1];
+  assert.ok(recordedStep?.split('\n').includes("  printf '%s\\n' \"$out\" | node tooling/census/recorded-log.ts \"$status\""));
+});

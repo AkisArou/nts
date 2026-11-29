@@ -7,6 +7,7 @@ import {generatedJavaScript} from '../gate/generated-javascript.ts';
 // step unless the policy lets that platform stay unrun, and a summary of
 // another commit or from a non-canonical environment vouches for nothing.
 import assert from "node:assert/strict";
+import type {SpawnSyncReturns} from "node:child_process";
 import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
@@ -28,7 +29,6 @@ import {GateResource} from '../gate/gate-resource.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {repository as observedRepository} from "./repository-observations-fixture.ts";
 import {observeFilesystem} from "./filesystem-observations-fixture.ts";
-import {fileInput} from '../gate/reader-inputs/main.ts';
 import {candidateCommand,type CandidateCommand} from '../landing/candidate-environment.ts';
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
@@ -277,17 +277,20 @@ test("a run that spins after its last step is held at its lifecycle bound, with 
 type ObservedCandidate = {
   ranks?:string[];
   slice?:string;
-  run?:(request:CandidateCommand)=>number;
+  run?:(request:CandidateCommand)=>number|SpawnSyncReturns<string>;
 };
+
+function spawnResult(status:number|null,stdout="",signal:NodeJS.Signals|null=null):SpawnSyncReturns<string>{
+  return {pid:1,status,signal,stdout,stderr:"",output:[null,stdout,""]};
+}
 
 function observedGate(t:TestContext,parentSlice?:string){
   const repo=observedRepository(t),paths=repo.layout,installed=join(repo.root,"installed"),lines:string[]=[];
   const launches:{kind:"setup"|"ranks"|"slice-name"|"run";commit:string;node?:string;request?:CandidateCommand;parent?:string;supervisor?:readonly string[]}[]=[];
   const variants=new Map<string,ObservedCandidate&{node:string}>();
   let at="";
-  const result=(status:number,stdout="",signal:NodeJS.Signals|null=null)=>({status,signal,stdout,stderr:"",output:[null,null,null]});
   const launch=(node:string,args:readonly string[],options:{input?:string;stdio?:unknown[]})=>{
-    if(args[0]==="--version")return result(0,"v"+node.split("/").at(-3)+"\n");
+    if(args[0]==="--version")return spawnResult(0,"v"+node.split("/").at(-3)+"\n");
     const request=JSON.parse(options.input!) as CandidateCommand;
     assert.equal(request.tree,paths.tree);
     assert.equal(typeof options.stdio?.[8],"number","the open tree lock reaches the candidate");
@@ -301,19 +304,20 @@ function observedGate(t:TestContext,parentSlice?:string){
       const variant=variants.get(at);
       writeFileSync(receipt,ranks?JSON.stringify(variant?.ranks??["full-check","culprit-search"]):
         variant?.slice??childSlice(parent,"run"+"a".repeat(32)));
-      return result(0);
+      return spawnResult(0);
     }
     launches.push({kind:"run",commit:at,node,request,supervisor:args});
     assert.equal(request.command[3],at);
-    const status=variants.get(at)?.run?.(request)??0;
-    if(status!==124)writeFileSync(join(request.run,"summary.json"),JSON.stringify({
-      identities:{commit:at},environment:{canonical:true},steps:[{name:"tooling",verdict:status===0?"PASS":"FAIL"}],
+    const outcome=variants.get(at)?.run?.(request)??0;
+    const completed=typeof outcome==="number"?spawnResult(outcome):outcome;
+    if(completed.status!==null&&completed.status!==124&&completed.signal===null)writeFileSync(join(request.run,"summary.json"),JSON.stringify({
+      identities:{commit:at},environment:{canonical:true},steps:[{name:"tooling",verdict:completed.status===0?"PASS":"FAIL"}],
     }));
-    return result(status,"",status===124?"SIGTERM":null);
+    return completed;
   };
   repo.absent.add("/.cargo/config");
   repo.absent.add("/.cargo/config.toml");
-  repo.commands.set("rustup",(_exe,args)=>{assert.deepEqual(args,["override","list"]);return result(0,"no overrides\n");});
+  repo.commands.set("rustup",(_exe,args)=>{assert.deepEqual(args,["override","list"]);return spawnResult(0,"no overrides\n");});
   repo.commands.set("sh",(_exe,args,options)=>{
     at=args[1]!;
     assert.equal(args[0],join(repo.dir,"tooling/gate/pinned.sh"));
@@ -324,7 +328,7 @@ function observedGate(t:TestContext,parentSlice?:string){
       mkdirSync(dirname(join(paths.tree,module)),{recursive:true});
       writeFileSync(join(paths.tree,module),"provided");
     }
-    return result(0);
+    return spawnResult(0);
   });
   const host=suppliedHost({machineWidth:()=>24,now:()=>0,wallNow:()=>1_790_000_000_000});
   const gate=pinnedGate(paths,repo.dir,line=>lines.push(line),{host,nodeInstallations:installed,
@@ -337,7 +341,7 @@ function observedGate(t:TestContext,parentSlice?:string){
       const commit=repo.commit({".tool-versions":"nodejs "+version+"\n"},"candidate "+variants.size);
       variants.set(commit,{node:version,...options});
       const node=join(installed,version,"bin/node");
-      repo.commands.set(node,options.available===false?()=>result(1):launch);
+      repo.commands.set(node,options.available===false?()=>spawnResult(1):launch);
       return {node,commit};
     },
   };
@@ -448,11 +452,6 @@ test('red full-check runs retain their verdict and request a standalone candidat
 });
 
 test('the real pinned wrapper preserves the tree lock across candidate environment creation and consumes its handoff',t=>{
-  // Keep the census shell wiring check with the test that reads real gate scripts.
-  const gateScript=readFileSync(fileInput(new URL("../gate/all.sh",import.meta.url)),"utf8");
-  const recordedStep=gateScript.match(/^test262_recorded\(\) \{\n([\s\S]*?)^\}/m)?.[1];
-  assert.ok(recordedStep?.split("\n").includes("  printf '%s\\n' \"$out\" | node tooling/census/recorded-log.ts \"$status\""),
-    "the recorded census step sends its log and exit status through the count guard");
   const repo=scratchRepo(t,"full-check-pinned-handoff"),run=join(repo.env.HOME!,".cache/run");
   const tree=join(repo.dir,"gate-tree"),target=join(repo.dir,"target"),lockFile=tree+".lock";
   const environmentSeen=join(repo.dir,"environment-seen"),wrapperSeen=join(repo.dir,"wrapper-seen");
@@ -571,8 +570,18 @@ test("a platform's programs left unrun pass while the policy lets it stay unrun,
 
 test('an interrupted pinned measurement is held and releases its tree lock',t=>{
   const f=observedGate(t);
-  const {commit}=f.add("99.1.0",{run:()=>124});
+  const {commit}=f.add("99.1.0",{run:()=>spawnResult(null,"","SIGTERM")});
   const result=f.gate.run(commit,["tooling"],"interrupted");
+  assert.equal(result.verdict,"held");
+  assert.deepEqual(result.steps,{tooling:"HELD"});
+  assert.equal(result.reasons.tooling,"the run wrote no summary");
+  const lock=GateResource.tryAcquire(f.paths.tree+".lock");assert.ok(lock,"synchronous launch releases its tree lock");lock.close();
+});
+
+test('a pinned measurement that reaches its run bound without a hold receipt is held',t=>{
+  const f=observedGate(t);
+  const {commit}=f.add("99.1.0",{run:()=>124});
+  const result=f.gate.run(commit,["tooling"],"run-bound");
   assert.equal(result.verdict,"held");
   assert.deepEqual(result.steps,{tooling:"HELD"});
   assert.equal(result.reasons.tooling,"full check run stopped at its run bound, and its hold receipt could not be written");
