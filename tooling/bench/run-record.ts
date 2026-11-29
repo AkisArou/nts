@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readBenchmarkGroups, type BenchmarkGroup } from "./groups.ts";
 import { coverage, coverageHeader, type OwnBestCoverage } from "./own-best-coverage.ts";
 import { OWN_BEST_REGRESSION } from './own-best-marker.ts';
-import {readBuildDetails,describeBuilds,type BuildDetails} from './build-details.ts';
+import {readBuildDetails,describeBuilds,knownOwner,type BuildDetails} from './build-details.ts';
 import { EXECUTABLE_SIZE_KIND, checkExecutableSizeCell, readExecutableSize, sizeRecipeIdentity, stripIdentity, type ExecutableSize } from "./executable-size-cell.ts";
 import { LAUNCH_KIND, checkLaunchCell, launchSummary, readLaunch } from "./launch-cell.ts";
 import { GROWTHS, PEAK_RSS_KIND, checkPeakRssCell, peakRssGrowth, type Growth, type PeakRss, type Sized } from "./peak-rss-cell.ts";
@@ -427,7 +427,7 @@ function decode(value: unknown, derive: boolean): RunRecord {
         "eligible row lacks workload/harness/machine identity",
       );
     const builds=Object.hasOwn(r,'builds')?readBuildDetails(r.builds):undefined;
-    if(builds)check(builds.stages.every(stage=>columns.includes(stage.column)),name+': build stage names an unknown column');
+    if(builds)check(builds.stages.every(stage=>knownOwner(stage,columns)),name+': build stage names an unknown column');
     return {
       raw: r,
       row: {

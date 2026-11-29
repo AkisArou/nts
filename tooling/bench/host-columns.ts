@@ -102,6 +102,17 @@ async function execute(
   extra: Record<string, string> = {},
 ): Promise<Receipt> {
   if (!timed) return buildCommand(program, args, cwd, extra);
+  return bounded(program, args, cwd, affinity(true), extra);
+}
+/** One comparator run on `cpus` under the timed runs' wall and CPU bounds, with
+ * the startup protocol and counting variables only as `extra` sets them. */
+async function bounded(
+  program: string,
+  args: string[],
+  cwd: string,
+  cpus: string,
+  extra: Record<string, string>,
+): Promise<Receipt> {
   const command = [
     "timeout",
     "--kill-after=10s",
@@ -112,7 +123,7 @@ async function execute(
     "--",
     "taskset",
     "-c",
-    affinity(timed),
+    cpus,
     program,
     ...args,
   ];
@@ -249,10 +260,13 @@ async function measure(
  * The checksum oracle a lane-filtered count asks of node: the body once, by
  * the startup protocol, uncounted. A filtered count compares only nts's own
  * columns, so node is needed for its checksum alone; counting it would spend
- * most of the row's host work on a column nobody reads.
+ * most of the row's host work on a column nobody reads. It runs where untimed
+ * work runs, never on the measurement CPUs, under the timed runs' bounds.
+ * Its `nanoseconds` is that one cold call, not a warm per-op time; the
+ * filtered count prints node as `--` and reads only the checksum.
  */
 export async function oracleRun(program: string, args: string[], cwd: string): Promise<Cell> {
-  const receipt = await execute(program, args, cwd, true, { NTS_BENCH_STARTUP: "1" });
+  const receipt = await bounded(program, args, cwd, affinity(false), { NTS_BENCH_STARTUP: "1" });
   const measured = parseMeasurement(receipt, null);
   if ("status" in measured) return measured;
   return {

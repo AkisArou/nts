@@ -85,6 +85,19 @@ test("a lane-filtered count's node oracle is one startup-protocol call, checked 
   const failed = await oracleRun(process.execPath, ["-e", "process.exit(2)"], cwd);
   assert.equal(failed.status, "ABORTED");
   assert.equal(failed.checksum, null);
+  // The oracle is untimed work: a measurement affinity the session inherits,
+  // CPU 4 or any other, neither places it on the reserved pair nor aborts it.
+  const placed = `const list = require("fs").readFileSync("/proc/self/status", "utf8").match(/Cpus_allowed_list:\\s*(\\S+)/)[1];
+    const cpus = list.split(",").flatMap(part => { const [a, b = a] = part.split("-").map(Number); return Array.from({ length: b - a + 1 }, (_, i) => a + i); });
+    if (cpus.includes(4) || cpus.includes(5)) process.exit(4);
+    process.stdout.write("17 00000000000000ab\\n");`;
+  const inherited = process.env.NTS_BENCH_CPUS;
+  t.after(() => { if (inherited === undefined) delete process.env.NTS_BENCH_CPUS; else process.env.NTS_BENCH_CPUS = inherited; });
+  for (const cpus of ["4", "7"]) {
+    process.env.NTS_BENCH_CPUS = cpus;
+    const oracle = await oracleRun(process.execPath, ["-e", placed], cwd);
+    assert.equal(oracle.status, "OK", `NTS_BENCH_CPUS=${cpus}: ${oracle.reason}`);
+  }
 });
 test("comparator builds share the compile bound and record a spinning child without blocking the next build", async t => {
   const root=testScratch(t,"comparator-build-bound");

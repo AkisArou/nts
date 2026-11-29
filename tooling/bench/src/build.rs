@@ -81,6 +81,11 @@ pub(super) struct Observed {
 
 pub(super) const CHILDREN_BASIS: &str = "getrusage-RUSAGE_CHILDREN-delta-v1; waited descendants";
 
+/// The owner of a stage every column of the row shares, rather than one
+/// column's: the program's one capture (`emit_row`). The run record accepts
+/// it beside the run's columns (`ROW_STAGE` in `build-details.ts`).
+pub(super) const ROW_STAGE: &str = "program";
+
 #[derive(Debug)]
 pub(super) struct Recorder<'a> {
     session: &'a Session,

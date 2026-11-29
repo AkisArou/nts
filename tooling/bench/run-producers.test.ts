@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { COLUMNS, COMPARATORS, POLICY, type RunRecord, type Cell } from "./run-record.ts";
 import { fromComparator, fromNts, workloadIdentity, type Metadata } from "./run-producers.ts";
+import { ROW_STAGE } from "./build-details.ts";
 const pin = "a".repeat(40),
   sha = "b".repeat(64);
 function meta(): Metadata {
@@ -81,7 +82,11 @@ test('missing AWFY input gives both references one unavailable reason and preser
 });
 
 test('native build details survive both successful rows and failed builds',()=>{
-  const builds={version:1,stages:[{kind:'thread',column:'nts C',phase:'capture/prepare/emit',cpu_s:0.125,
+  // The stages as nts-bench records a row today: the program's one capture,
+  // owned by the row, then each column's preparation from it.
+  const builds={version:1,stages:[{kind:'thread',column:ROW_STAGE,phase:'capture',cpu_s:0.25,
+    basis:'getrusage-RUSAGE_THREAD-v1; shared checker CPU excluded',complete:true},
+    {kind:'thread',column:'nts C',phase:'prepare/emit',cpu_s:0.125,
     basis:'getrusage-RUSAGE_THREAD-v1; shared checker CPU excluded',complete:true}]};
   const successful=fromNts(meta(),{...raw(),builds:{a:builds}});
   const successfulRow=successful.rows[0];assert.ok(successfulRow);

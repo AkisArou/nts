@@ -27,6 +27,7 @@ import {
   type RunRecord,
 } from "./run-record.ts";
 import { newTestScratch } from "../gate/test-scratch.ts";
+import { ROW_STAGE } from "./build-details.ts";
 
 const pin = "a".repeat(40),
   digest = "b".repeat(64);
@@ -102,6 +103,16 @@ test('optional build details retain their CPU bases without changing historical 
   assert.throws(()=>parseRun(malformed),/build details/);
   const unknown=structuredClone(recorded);unknown.rows[0].builds!.stages[0].column='unknown column';
   assert.throws(()=>parseRun(unknown),/unknown column/);
+});
+test('a row-level capture stage, shared by every column, is decoded and rendered as the row program',()=>{
+  const recorded=structuredClone(fixture()),first=recorded.rows[0];assert.ok(first);
+  first.builds={version:1,stages:[
+    {kind:'thread',column:ROW_STAGE,phase:'capture',cpu_s:0.25,basis:'getrusage-RUSAGE_THREAD-v1; shared checker CPU excluded',complete:true},
+    {kind:'thread',column:'nts C',phase:'prepare/emit',cpu_s:0.125,basis:'getrusage-RUSAGE_THREAD-v1; shared checker CPU excluded',complete:true},
+  ]};
+  const parsed=parseRun(JSON.parse(JSON.stringify(recorded)));
+  assert.deepEqual(parsed.rows[0]?.builds,first.builds);
+  assert.match(renderFull([parsed]),/a, build: program \(shared by every column\), capture: 0\.250000 CPU s/);
 });
 function git(root: string, args: string[]): string {
   const r = spawnSync("git", gitArguments(args), {env:testEnvironment(), cwd: root, encoding: "utf8" });

@@ -1094,15 +1094,17 @@ fn emit_row(
     selection: Option<&Selection>,
     builds: &mut build::Recorder<'_>,
 ) -> Result<Emissions> {
-    let (snapshot, workload, source_capture) = builds.thread("program", "capture", || {
-        let snapshot = capture_snapshot(tsconfig)?;
-        let custom = ["driver.cpp", "driver.java", "driver.mjs"]
-            .iter()
-            .all(|driver| case.join(driver).exists());
-        let workload = workload::Workload::from_source(&snapshot, &case.join("case.ts"), custom)?;
-        let source_capture = capture::Capture::of(&snapshot, root, case)?;
-        Ok((snapshot, workload, source_capture))
-    })?;
+    let (snapshot, workload, source_capture) =
+        builds.thread(build::ROW_STAGE, "capture", || {
+            let snapshot = capture_snapshot(tsconfig)?;
+            let custom = ["driver.cpp", "driver.java", "driver.mjs"]
+                .iter()
+                .all(|driver| case.join(driver).exists());
+            let workload =
+                workload::Workload::from_source(&snapshot, &case.join("case.ts"), custom)?;
+            let source_capture = capture::Capture::of(&snapshot, root, case)?;
+            Ok((snapshot, workload, source_capture))
+        })?;
     let entry = &workload.roots;
     let native = |specialize: bool, backend| {
         prepare_snapshot(&snapshot, entry, specialize, provider, backend)
