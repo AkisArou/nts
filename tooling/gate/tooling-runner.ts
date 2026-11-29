@@ -78,7 +78,7 @@ export async function runScopedTooling(files:string[],options:{idleMs?:number;ex
         if(instrument.kind==='memory-pressure')throw new PressureError(instrument.reason);
         throw new ToolingInstrumentError(instrument.kind,instrument.reason);
       }
-      return {...partial(1),observationFailure:{kind:instrument.kind==='tooling-cleanup'?'tooling-cleanup':'tooling-setup',reason:instrument.reason}};
+      return {...partial(1),observationFailure:{kind:instrument.kind==='tooling-cleanup'||instrument.kind==='user-manager'?instrument.kind:'tooling-setup',reason:instrument.reason}};
     }
     if(entry?.hung){
       publishHung(entry.hung,process.env,entry.evidence.completedFailures);output.write(entry.hung+'\n');
@@ -139,7 +139,12 @@ async function runToolingEntries(files:string[],selectorSelfTest=false):Promise<
     for(const path of names)try{
       const result=await runScopedTooling(path==='@tooling-tests'?tests:[path],path==='@tooling-tests'?{}:{selectorSelfTest:'only'});
       replies.push({path,bucket:'tooling',result});
-    }catch(error){replies.push({path,bucket:'infrastructure-error',why:String(error)});failure??=error;}
+    }catch(error){
+      // A file the user manager did not answer for carries that kind, as the pool's replies do.
+      if(error instanceof ToolingInstrumentError&&error.kind==='user-manager')
+        replies.push({path,bucket:'infrastructure-error',why:String(error),instrument:{version:1,verdict:'INSTRUMENT',kind:'user-manager',step:'tooling-file',attempt:'scoped',reason:error.message}});
+      else{replies.push({path,bucket:'infrastructure-error',why:String(error)});failure??=error;}
+    }
     return toolingFileResults(names,replies,{version:1,wallMs:clock()-started,concurrency:1,files:replies.flatMap(row=>row.result?.times?.files??[])},{},failure);
   }
   const {runToolingFiles}=await import('./tooling-file-admission.ts');

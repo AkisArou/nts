@@ -1,9 +1,15 @@
 // The one owner of a call to the systemd user manager (systemctl --user,
-// busctl --user). A manager unreachable over its bus, or a call ended by a
-// signal, is machine state (a HostStateError); a manager that answers and
-// refuses is evidence against the caller, a failure.
-import {spawnSync,type SpawnSyncReturns} from 'node:child_process';
+// busctl --user, and systemd-run --user's transient units). A manager
+// unreachable over its bus, or a call ended by a signal, is machine state (a
+// UserManagerError, instrument kind user-manager); a manager that answers and
+// refuses is evidence against the caller, a failure. sd-bus reports its
+// transport errnos only as its clients' text, so this owner, and nothing
+// downstream of it, reads those lines.
+import {execFile,spawn as spawnChild,spawnSync,type ChildProcessByStdio,type SpawnOptions,type SpawnSyncOptionsWithStringEncoding,type SpawnSyncReturns} from 'node:child_process';
+import type {Readable} from 'node:stream';
+import {setTimeout as delay} from 'node:timers/promises';
 import {HostStateError} from './host-state.ts';
+import {hostObservations} from './host-observations.ts';
 
 /** sd-bus's transport errnos, in systemctl's and busctl's whole-line forms.
  * A missing socket or runtime directory ("Failed to connect to bus: No such
@@ -17,22 +23,25 @@ export type UserManagerResult={status:number|null;signal:NodeJS.Signals|null;std
   retried:boolean};
 export type UserManagerSpawn=(command:string,args:string[],options:{encoding:'utf8';timeout?:number})=>SpawnSyncReturns<string>;
 
-/** A manager call that ended without the manager's answer, on both attempts. */
+/** A manager call that ended without the manager's answer. Its instrument
+ * kind is user-manager whatever it was doing; `phase` says which. */
 export abstract class UserManagerError extends HostStateError{
-  declare readonly kind:UserManagerPhase;
+  declare readonly kind:'user-manager';
+  readonly phase:UserManagerPhase;
+  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super('user-manager',reason,options);this.phase=phase;}
   /** The same fault, with its caller's context and this instance as its cause. */
   within(context:string):UserManagerError{
-    const Same=this.constructor as new(kind:UserManagerPhase,reason:string,options?:ErrorOptions)=>UserManagerError;
-    return new Same(this.kind,`${context}: ${this.message}`,{cause:this});
+    const Same=this.constructor as new(phase:UserManagerPhase,reason:string,options?:ErrorOptions)=>UserManagerError;
+    return new Same(this.phase,`${context}: ${this.message}`,{cause:this});
   }
 }
-/** The user manager was unreachable over its bus on both attempts. */
+/** The user manager was unreachable over its bus. */
 export class UserBusUnreachableError extends UserManagerError{
-  constructor(kind:UserManagerPhase,reason:string,options?:ErrorOptions){super(kind,reason,options);this.name='UserBusUnreachableError';}
+  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super(phase,reason,options);this.name='UserBusUnreachableError';}
 }
 /** The call itself was ended by a signal (an OOM kill, say): that is all it shows. */
 export class UserManagerSignalError extends UserManagerError{
-  constructor(kind:UserManagerPhase,reason:string,options?:ErrorOptions){super(kind,reason,options);this.name='UserManagerSignalError';}
+  constructor(phase:UserManagerPhase,reason:string,options?:ErrorOptions){super(phase,reason,options);this.name='UserManagerSignalError';}
 }
 
 /** How a call ended, never 'undefined': its exit status or signal, or its spawn error. */
@@ -61,25 +70,122 @@ const evidence=(fault:HostFault)=>'bus' in fault?fault.bus:`ended by signal ${fa
 
 /**
  * Runs `command --user args` once, and once more only when the first attempt
- * shows machine state. Every caller's call is idempotent at the manager. A
- * second such attempt is a named HostStateError: the bus, when both attempts
- * name a transport errno, or the signal that ended the second. Any other
- * outcome returns to the caller, which decides what its refusal means.
+ * shows machine state. A second such attempt is a named UserManagerError:
+ * the bus, when both attempts name a transport errno, or the signal that
+ * ended the second. A call the manager cannot repeat safely (`once`: a
+ * StartTransientUnit of a fixed name, whose lost reply may still have
+ * created the unit, so that a retry would read "already exists" as a
+ * refusal) makes one attempt, and its machine state is the error at once.
+ * Any other outcome returns to the caller, which decides what its refusal
+ * means.
  */
 export function userManager(command:UserManagerCommand,args:readonly string[],
-  options:{phase:UserManagerPhase;timeoutMs?:number},spawn:UserManagerSpawn=spawnSync):UserManagerResult{
+  options:{phase:UserManagerPhase;timeoutMs?:number;once?:boolean},spawn:UserManagerSpawn=spawnSync):UserManagerResult{
   const attempt=(retried:boolean):UserManagerResult=>{
     const result=spawn(command,['--user',...args],{encoding:'utf8',...(options.timeoutMs===undefined?{}:{timeout:options.timeoutMs})});
     return {status:result.status,signal:result.signal,stdout:result.stdout??'',stderr:result.stderr??'',...(result.error?{error:result.error}:{}),retried};
   };
   const first=attempt(false),firstFault=hostFault(first);
   if(firstFault===undefined)return first;
+  const call=`${command} --user ${args.join(' ')}`;
+  if(options.once){
+    if('signal' in firstFault)throw new UserManagerSignalError(options.phase,`user manager call ended by signal ${firstFault.signal} (1 attempt, not repeatable): ${call}`);
+    throw new UserBusUnreachableError(options.phase,`systemd user bus unreachable: ${call} (1 attempt, not repeatable): ${firstFault.bus}`);
+  }
   const second=attempt(true),secondFault=hostFault(second);
   if(secondFault===undefined)return second;
-  const call=`${command} --user ${args.join(' ')}`;
   if('signal' in secondFault)
     throw new UserManagerSignalError(options.phase,`user manager call ended by signal ${secondFault.signal} (2 attempts): ${call}; first attempt: ${evidence(firstFault)}`);
   if('signal' in firstFault)
     throw new UserManagerSignalError(options.phase,`user manager call ended by signal ${firstFault.signal} (2 attempts): ${call}; then ${secondFault.bus}`);
   throw new UserBusUnreachableError(options.phase,`systemd user bus unreachable: ${call} (2 attempts): ${firstFault.bus}; then ${secondFault.bus}`);
+}
+
+/**
+ * systemd-run's own failure forms that name a transport errno, as systemd
+ * 255 to 262's src/run/run.c prints them (`Failed to start transient %s
+ * unit: %s`, `Failed to query unit state: %s`). The start form is all a
+ * refused start prints: the payload never ran, so nothing else can be in its
+ * output. The query form ends a --wait whose unit's result the manager never
+ * returned: what systemd-run then reports is not the payload's status.
+ */
+const TRANSPORT_ERRNO='(?:Transport endpoint is not connected|Connection timed out|Connection refused|Connection reset by peer)';
+const START_REFUSED=new RegExp(`^Failed to start transient [a-z]+ unit: ${TRANSPORT_ERRNO}$`);
+const WAIT_LOST=new RegExp(`^Failed to query unit state: ${TRANSPORT_ERRNO}$`);
+export type TransientUnitResult={status:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string;error?:Error};
+/** The manager-state evidence of one systemd-run, or undefined when the
+ * manager answered and the result is the payload's (or an unknown form,
+ * which its caller judges). Never retried: the payload may have run. */
+export function transientUnitFault(result:TransientUnitResult):{phase:UserManagerPhase;line:string}|undefined{
+  if(result.error||result.status===null||result.status===0&&!result.stderr)return;
+  const lines=result.stderr.split('\n').map(line=>line.trimEnd()).filter(Boolean);
+  if(lines.length===1&&!result.stdout&&result.status!==0&&START_REFUSED.test(lines[0]!))return {phase:'tooling-setup',line:lines[0]!};
+  const last=lines.at(-1);
+  if(last!==undefined&&WAIT_LOST.test(last))return {phase:'tooling-cleanup',line:last};
+  return;
+}
+function transientUnitError(args:readonly string[],fault:{phase:UserManagerPhase;line:string}):UserBusUnreachableError{
+  const what=fault.phase==='tooling-setup'?'its unit never started':'its unit\'s result was never returned';
+  return new UserBusUnreachableError(fault.phase,`systemd user bus unreachable: systemd-run --user ${args.join(' ')}: ${fault.line} (${what})`);
+}
+export type TransientUnitSpawn=(command:string,args:string[],options:SpawnSyncOptionsWithStringEncoding)=>SpawnSyncReturns<string>;
+/** `systemd-run --user args`, synchronously: its result, or the
+ * UserBusUnreachableError its own output shows (transientUnitFault). */
+export function transientUnit(args:readonly string[],options:Omit<SpawnSyncOptionsWithStringEncoding,'encoding'>={},spawn:TransientUnitSpawn=spawnSync):TransientUnitResult{
+  const ran=spawn('systemd-run',['--user',...args],{...options,encoding:'utf8'});
+  const result:TransientUnitResult={status:ran.status,signal:ran.signal,stdout:ran.stdout??'',stderr:ran.stderr??'',...(ran.error?{error:ran.error}:{})};
+  const fault=transientUnitFault(result);
+  if(fault)throw transientUnitError(args,fault);
+  return result;
+}
+/** `systemd-run --user args` as a child whose output its caller also reads:
+ * `ended` settles with its result, or rejects with the
+ * UserBusUnreachableError its own output shows (transientUnitFault). */
+export function startTransientUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>={}):{child:ChildProcessByStdio<null,Readable,Readable>;ended:Promise<TransientUnitResult>}{
+  const child=spawnChild('systemd-run',['--user',...args],{...options,stdio:['ignore','pipe','pipe']});
+  let stdout='',stderr='';
+  child.stdout.setEncoding('utf8').on('data',(text:string)=>{stdout+=text;});
+  child.stderr.setEncoding('utf8').on('data',(text:string)=>{stderr+=text;});
+  const ended=new Promise<TransientUnitResult>((resolve,reject)=>{
+    let error:Error|undefined;
+    child.once('error',failure=>{error=failure;});
+    child.once('close',(status,signal)=>{
+      const result:TransientUnitResult={status,signal,stdout,stderr,...(error?{error}:{})};
+      const fault=transientUnitFault(result);
+      if(fault)reject(transientUnitError(args,fault));else resolve(result);
+    });
+  });
+  return {child,ended};
+}
+
+/** How long a landing waits for the user manager to answer before running a
+ * step it did not answer for again, and how often it asks. */
+export const USER_MANAGER_LIVENESS_BOUND_MS=10*60_000;
+export const USER_MANAGER_LIVENESS_INTERVAL_MS=10_000;
+const LIVENESS_CALL_MS=30_000;
+export type UserManagerProbe=(signal?:AbortSignal)=>Promise<{answered:boolean;evidence:string}>;
+/** One liveness call: the manager answers `systemctl --user show
+ * --property=Version` with its version, within its own bound. */
+export const userManagerProbe:UserManagerProbe=signal=>new Promise(resolve=>{
+  execFile('systemctl',['--user','show','--property=Version','--value'],{encoding:'utf8',timeout:LIVENESS_CALL_MS,...(signal?{signal}:{})},(error,stdout,stderr)=>{
+    if(!error&&stdout.trim())resolve({answered:true,evidence:stdout.trim()});
+    else resolve({answered:false,evidence:(stderr.trim()||error?.message||'no version').split('\n').at(-1)!});
+  });
+});
+/**
+ * Resolves once the user manager answers a liveness call; after
+ * `boundMs` without one, a UserBusUnreachableError naming the bound and the
+ * last answer, which its caller holds by name (never a pass).
+ */
+export async function userManagerAnswers(options:{signal?:AbortSignal;boundMs?:number;intervalMs?:number;probe?:UserManagerProbe;now?:()=>number}={}):Promise<void>{
+  const bound=options.boundMs??USER_MANAGER_LIVENESS_BOUND_MS,interval=options.intervalMs??USER_MANAGER_LIVENESS_INTERVAL_MS;
+  const probe=options.probe??userManagerProbe,now=options.now??hostObservations().now,started=now();
+  for(let asked=1;;asked++){
+    options.signal?.throwIfAborted();
+    const answer=await probe(options.signal);
+    if(answer.answered)return;
+    if(now()-started+interval>bound)
+      throw new UserBusUnreachableError('tooling-setup',`systemd user manager did not answer a liveness call within ${bound/1000} s (${asked} calls): ${answer.evidence}`);
+    await delay(interval,undefined,options.signal?{signal:options.signal}:{});
+  }
 }

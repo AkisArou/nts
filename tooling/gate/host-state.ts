@@ -6,6 +6,6 @@
 import {ToolingInstrumentError} from './step-result.ts';
 
 export class HostStateError extends ToolingInstrumentError{
-  declare readonly kind:'tooling-setup'|'tooling-cleanup';
-  constructor(kind:'tooling-setup'|'tooling-cleanup',reason:string,options?:ErrorOptions){super(kind,reason,options);this.name='HostStateError';}
+  declare readonly kind:'tooling-setup'|'tooling-cleanup'|'user-manager';
+  constructor(kind:'tooling-setup'|'tooling-cleanup'|'user-manager',reason:string,options?:ErrorOptions){super(kind,reason,options);this.name='HostStateError';}
 }

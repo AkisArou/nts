@@ -4,10 +4,10 @@
 // in, and a census's worker slices to their aggregate (#633). Before this,
 // a census's slices bound to nothing and a census killed mid-run left them
 // loaded for ever.
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { checkedUnitName, childSlice, toolingSliceArgs, unitComponent } from "../tooling-slice.ts";
 import { ToolingInstrumentError } from "../step-result.ts";
+import { userManager, userManagerFailure, type UserManagerCommand, type UserManagerPhase, type UserManagerSpawn } from "../user-manager.ts";
 import { CPU_WEIGHT, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "../ranks.ts";
 
 /**
@@ -69,9 +69,12 @@ export function rankedScopeArgs(rank: Priority, env: NodeJS.ProcessEnv = process
 }
 
 const SLICE_SETUP_HANG_MS=30_000;
-const checked=(command:string,args:string[]):string=>{
-  const result=spawnSync(command,args,{encoding:'utf8',timeout:SLICE_SETUP_HANG_MS});
-  if(result.error||result.signal||result.status!==0)throw Error(`${command} ${args[0]}: ${result.stderr||result.error?.message||result.signal||result.status}`);
+/** One manager call through its owner (user-manager.ts): an unanswered
+ * manager is its UserManagerError; an answer that refuses is this slice's
+ * failure, named by the manager's own words. */
+const checked=(command:UserManagerCommand,args:string[],options:{phase:UserManagerPhase;once?:boolean},spawn?:UserManagerSpawn):string=>{
+  const result=userManager(command,args,{...options,timeoutMs:SLICE_SETUP_HANG_MS},spawn);
+  if(result.error||result.status!==0)throw Error(`${command} --user ${args[0]}: ${userManagerFailure(result)}`);
   return result.stdout.trim();
 };
 
@@ -101,7 +104,7 @@ export function rankProperties(slice:string,rank:Priority):string[]{
  * the `rank` its launcher's code names; a root without one is refused before
  * anything is created, so no run competes at a rank nobody chose. A slice
  * nested in a run shares its root's weight. */
-export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;rank?:Priority}={}):string{
+export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;rank?:Priority}={},spawn?:UserManagerSpawn):string{
   if(!boundTo)throw new ToolingInstrumentError('tooling-setup','tooling slice requires a bound owner');
   checkedUnitName(slice);checkedUnitName(boundTo);
   if(rankRoot(slice)&&policy.rank===undefined)throw new ToolingInstrumentError('tooling-setup',`root slice ${slice} names no rank: a run under nts.slice competes at its rank's CPU weight (ranks.ts)`);
@@ -111,18 +114,27 @@ export function startBoundSlice(slice:string,boundTo:string,policy:{max?:number;
   const memory=policy.max!==undefined?['MemoryMax','t',String(policy.max),'MemorySwapMax','t','0']:[];
   const cpu=policy.rank===undefined?[]:rankProperties(slice,policy.rank);
   const binds=bindsToProperties(boundTo);
-  const control=(...args:string[])=>checked('systemctl',['--user',...args]);
+  const control=(phase:UserManagerPhase,...args:string[])=>checked('systemctl',args,{phase},spawn);
   try{
-    checked('busctl',['--user','call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
+    // A fixed name: a retry after a lost reply would read its own unit as
+    // "already exists", so the start is asked once.
+    checked('busctl',['call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
       'StartTransientUnit','ssa(sv)a(sa(sv))',slice,'fail',String(3+memory.length/3+cpu.length/3+binds.length/4),'Description','s','nts owned tooling run',
-      'StopWhenUnneeded','b','false','CollectMode','s','inactive-or-failed',...binds,...memory,...cpu,'0']);
+      'StopWhenUnneeded','b','false','CollectMode','s','inactive-or-failed',...binds,...memory,...cpu,'0'],{phase:'tooling-setup',once:true},spawn);
     created=true;
-    control('start',slice);
-    const group=control('show',slice,'--property=ControlGroup','--value');
+    control('tooling-setup','start',slice);
+    const group=control('tooling-setup','show',slice,'--property=ControlGroup','--value');
     if(!group.startsWith('/')||!group.endsWith('/'+slice)||group.split('/').includes('..'))throw Error('step slice has no exact cgroup identity');
     return group;
   }catch(error){
-    if(created)try{control('stop',slice);}catch(cleanup){throw new AggregateError([error,cleanup],`step slice setup and cleanup failed: ${slice}`);}
+    if(created)try{control('tooling-cleanup','stop',slice);}catch(cleanup){
+      // Cleanup adds evidence; the primary keeps its class, so a manager
+      // that never answered stays one and a refusal stays a refusal.
+      const primary=error instanceof Error?error:new Error(String(error),{cause:error});
+      primary.cause=new AggregateError([...(primary.cause===undefined?[]:[primary.cause]),cleanup],`step slice setup and cleanup failed: ${slice}`);
+      primary.message+=`; cleanup also failed: ${String(cleanup)}`;
+      throw primary;
+    }
     throw error;
   }
 }

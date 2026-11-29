@@ -38,7 +38,12 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // retried again. One known only from the text of its own output, with no
 // errno behind it, takes the verdict it failed with the second time, so a
 // step that prints the text and fails for another reason is red after one
-// retry. Any other unfinished measurement holds the change for a
+// retry. **An unanswered user manager is a wait too**: a step whose
+// instrument is user-manager (a UserManagerError at the owner of the call,
+// gate/user-manager.ts) runs again once, with the same selection, after the
+// manager answers a liveness call within its bound; a second user-manager
+// result, or a manager that never answers within the bound, holds the change
+// by name. Any other unfinished measurement holds the change for a
 // person; only a step that ran and failed refuses it.
 //
 // **A landing stops at its first red step.** The runner runs with
@@ -67,6 +72,7 @@ import { gateEnvironmentError } from "../gate/environment.ts";
 import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
+import {userManagerAnswers} from '../gate/user-manager.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
 import { STANDING_GATE_POLICY } from "../gate/verdict-policy.ts";
 import { cpus } from "node:os";
@@ -289,6 +295,8 @@ export type LandingRunEffects = {
   environment: typeof gateEnvironmentError;
   reserve: typeof reserveJob;
   disk: (env: NodeJS.ProcessEnv) => Pick<DiskCapacity, "admit">;
+  /** Resolves once the user manager answers; past its bound, a named fault. */
+  userManagerAnswers: (options: { signal?: AbortSignal }) => Promise<void>;
   command: typeof gateCommand;
   candidate: typeof candidateCommandAsync;
   instrument: typeof readStepInstrument;
@@ -304,6 +312,7 @@ export const liveLandingRunEffects: LandingRunEffects = {
   environment: gateEnvironmentError,
   reserve: reserveJob,
   disk: env => new DiskCapacity({ env }),
+  userManagerAnswers,
   command: gateCommand,
   candidate: candidateCommandAsync,
   instrument: readStepInstrument,
@@ -422,13 +431,21 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
         }
         // Taken over: the selection's peak goes to its history before the build starts.
         await closeSelection(handover);
-        let diskFullRetried = false;
+        let diskFullRetried = false, managerRetried = false;
         for (let attempt = 1; ; attempt++) {
           options.signal?.throwIfAborted();
           const built = await buildCompiler(options, effects, selected.node, launcher, { ...owned, ...hold.env }, attempt);
           if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "disk-full") {
             if (diskFullRetried) Object.assign(built, secondDiskFull(built));
             else { diskFullRetried = true; await readmitDisk(options, effects, launcher, owned, [preparationName]); continue; }
+          } else if (built.verdict === "INSTRUMENT" && built.instrument?.kind === "user-manager") {
+            if (managerRetried) built.reason = `the user manager did not answer twice: ${built.reason ?? "user-manager"}`;
+            else {
+              managerRetried = true;
+              const silent = await managerAnswers(options, effects, [preparationName]);
+              if (!silent) continue;
+              built.reason = `${built.reason ?? "user-manager"}; ${silent}`;
+            }
           } else if (built.verdict === "INSTRUMENT" && (!built.instrument||instrumentPolicy(built.instrument.kind)?.disposition==='retry') && attempt < (options.attempts ?? 3)) continue;
           if(built.verdict==='PASS'&&preparationName==='doctests'){
             const {name:_name,binaries:_binaries,...evidence}=built;doctestPreparation=evidence;
@@ -482,7 +499,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
 async function finishSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, rest: readonly string[],
   results: StepResult[], finish: (state: Ran["state"], message: string) => Ran, hold: Reservation | undefined,closeBuildHold:()=>Promise<void>): Promise<Ran> {
   const rows = new Map<string, StepResult>();
-  const diskFull = new Set<string>();
+  const diskFull = new Set<string>(), unanswered = new Set<string>();
   let pending = [...rest];
   for (let attempt = 1; pending.length; attempt++) {
     options.signal?.throwIfAborted();
@@ -494,15 +511,28 @@ async function finishSteps(options: RunOptions, effects: LandingRunEffects, node
     for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
     // The first disk-full runs again once; a second is held by name, or takes its real verdict.
     for (const row of measured.rows) if (row.instrument?.kind === "disk-full" && diskFull.has(row.name)) rows.set(row.name, { ...rows.get(row.name)!, ...secondDiskFull(row) });
+    // The second user-manager result: held by name, never retried again.
+    for (const row of measured.rows) if (row.instrument?.kind === "user-manager" && unanswered.has(row.name))
+      rows.set(row.name, { ...rows.get(row.name)!, reason: `the user manager did not answer twice: ${row.reason ?? "user-manager"}` });
     const retry = measured.rows.filter(row => row.verdict === "INSTRUMENT" && instrumentPolicy(row.instrument?.kind, row.instrument?.completedFailures)?.disposition === "retry"
-      && !(row.instrument?.kind === "disk-full" && diskFull.has(row.name)));
+      && !(row.instrument?.kind === "disk-full" && diskFull.has(row.name)) && !(row.instrument?.kind === "user-manager" && unanswered.has(row.name)));
     if (retry.length && attempt >= (options.attempts ?? 3)) break;
     const full = retry.filter(row => row.instrument?.kind === "disk-full").map(row => row.name);
     for (const name of full) diskFull.add(name);
-    const pressured = retry.filter(row => row.instrument?.kind !== "disk-full").map(row => row.name);
+    const manager = retry.filter(row => row.instrument?.kind === "user-manager").map(row => row.name);
+    for (const name of manager) unanswered.add(name);
+    const pressured = retry.filter(row => row.instrument?.kind !== "disk-full" && row.instrument?.kind !== "user-manager").map(row => row.name);
     if (pressured.length) options.hold?.(`memory pressure kept ${pressured.join(" ")} from measuring: they run again once memory allows`);
     if (full.length) await readmitDisk(options, effects, launcher, owned, full);
     pending = retry.map(row => row.name);
+    if (manager.length) {
+      const silent = await managerAnswers(options, effects, manager);
+      if (silent) {
+        // Past the bound: those steps stay unmeasured, held by the wait's own name.
+        for (const name of manager) rows.set(name, { ...rows.get(name)!, reason: `${rows.get(name)!.reason ?? "user-manager"}; ${silent}` });
+        pending = pending.filter(name => !manager.includes(name));
+      }
+    }
   }
   results.push(...rest.map(step => rows.get(step) ?? { name: step, verdict: "NOT RUN" as const, reason: "the runner did not report it" }));
   const failed = results.filter(r => r.verdict === "FAIL" || (r.verdict === "SKIPPED" && !r.accepted));
@@ -549,6 +579,15 @@ async function readmitDisk(options: RunOptions, effects: LandingRunEffects, laun
   options.hold?.(`disk full (ENOSPC) in ${steps.join(" ")}: they run again once, when the disk admits again`);
   await effects.disk({...launcher,...owned}).admit(options.target,`landing rerun of ${steps.join(" ")} after a full disk`,
     {signal:options.signal,report:line=>effects.files.appendFileSync(join(options.run,'disk.log'),line+'\n')});
+}
+/** Before a step the user manager did not answer for runs again: the
+ * manager answers a liveness call within its bound (user-manager.ts's
+ * USER_MANAGER_LIVENESS_BOUND_MS). Undefined once it answers; past the
+ * bound, the wait's named fault, which holds those steps. */
+async function managerAnswers(options: RunOptions, effects: LandingRunEffects, steps: readonly string[]): Promise<string | undefined> {
+  options.hold?.(`the user manager did not answer for ${steps.join(" ")}: they run again once, when it answers`);
+  try { await effects.userManagerAnswers({ signal: options.signal }); return; }
+  catch (error) { options.signal?.throwIfAborted(); return `before running again: ${error instanceof Error ? error.message : String(error)}`; }
 }
 function preparationLog(options:RunOptions,attempt:number):string{
   const name=options.steps.includes('build')?'build':'doctest-preparation';

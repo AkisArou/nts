@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import type {SpawnSyncReturns} from 'node:child_process';
-import {hostFault,userManager,userManagerFailure,UserBusUnreachableError,UserManagerSignalError,type UserManagerSpawn} from './user-manager.ts';
+import {hostFault,startTransientUnit,transientUnit,transientUnitFault,userManager,userManagerAnswers,userManagerFailure,UserBusUnreachableError,UserManagerSignalError,type TransientUnitSpawn,type UserManagerSpawn} from './user-manager.ts';
+import {instrumentPolicy} from './step-result.ts';
 import {HostStateError} from './host-state.ts';
 import {ToolingInstrumentError} from './step-result.ts';
 
@@ -43,10 +44,11 @@ test('unreachable twice is a named host-state error after exactly one retry',()=
   const {spawn,calls}=scripted(NOT_CONNECTED,TIMED_OUT);
   assert.throws(()=>userManager('systemctl',['start','a.slice'],{phase:'tooling-setup'},spawn),(error:unknown)=>{
     assert.ok(error instanceof UserBusUnreachableError&&error instanceof HostStateError&&error instanceof ToolingInstrumentError);
-    assert.equal(error.kind,'tooling-setup');
+    assert.equal(error.kind,'user-manager');assert.equal(error.phase,'tooling-setup');
+    assert.deepEqual(instrumentPolicy(error.kind),{verdict:'INSTRUMENT',disposition:'retry'});
     assert.equal(error.message,'systemd user bus unreachable: systemctl --user start a.slice (2 attempts): Failed to start a.slice: Transport endpoint is not connected; then Call failed: Connection timed out');
     const within=error.within('resident cap: a.slice start job not answered');
-    assert.ok(within instanceof UserBusUnreachableError);assert.equal(within.cause,error);assert.equal(within.kind,'tooling-setup');
+    assert.ok(within instanceof UserBusUnreachableError);assert.equal(within.cause,error);assert.equal(within.kind,'user-manager');assert.equal(within.phase,'tooling-setup');
     assert.match(within.message,/^resident cap: a\.slice start job not answered: systemd user bus unreachable/);
     return true;
   });
@@ -58,7 +60,7 @@ test('a call ended by a signal names the signal, not the bus',()=>{
     const {spawn,calls}=scripted(...answers);
     assert.throws(()=>userManager('systemctl',['stop','a.slice'],{phase:'tooling-cleanup'},spawn),(error:unknown)=>{
       assert.ok(error instanceof UserManagerSignalError&&error instanceof HostStateError);
-      assert.equal(error.kind,'tooling-cleanup');
+      assert.equal(error.kind,'user-manager');assert.equal(error.phase,'tooling-cleanup');
       assert.match(error.message,/^user manager call ended by signal SIGKILL \(2 attempts\): systemctl --user stop a\.slice; first attempt: /);
       assert.doesNotMatch(error.message,/bus unreachable|undefined/);
       return true;
@@ -85,4 +87,74 @@ test('refusals and evidence-free exits return at once, named by status or signal
   const hung=scripted({status:null,signal:'SIGTERM',error:Object.assign(Error('spawnSync systemctl ETIMEDOUT'),{code:'ETIMEDOUT'})});
   const guard=answered(()=>userManager('systemctl',['stop','a.slice'],{phase:'tooling-cleanup',timeoutMs:5},hung.spawn));
   assert.equal(hung.calls.length,1);assert.equal(userManagerFailure(guard),'no stderr (spawn error: spawnSync systemctl ETIMEDOUT)');
+});
+
+test('a call the manager cannot repeat makes one attempt: its transport fault is the error at once, its refusal the caller\'s',()=>{
+  const lost=scripted(TIMED_OUT);
+  assert.throws(()=>userManager('busctl',['call','StartTransientUnit','a.slice'],{phase:'tooling-setup',once:true},lost.spawn),(error:unknown)=>{
+    assert.ok(error instanceof UserBusUnreachableError);assert.equal(error.kind,'user-manager');
+    assert.equal(error.message,'systemd user bus unreachable: busctl --user call StartTransientUnit a.slice (1 attempt, not repeatable): Call failed: Connection timed out');
+    return true;
+  });
+  assert.equal(lost.calls.length,1,'never retried');
+  const refused=scripted({status:1,stderr:'Call failed: Unit a.slice already exists.\n'});
+  const result=answered(()=>userManager('busctl',['call','StartTransientUnit','a.slice'],{phase:'tooling-setup',once:true},refused.spawn));
+  assert.equal(result.status,1);assert.equal(refused.calls.length,1);
+});
+
+/** A stand-in for systemd-run: its answers in order, its calls recorded. */
+function standIn(...answers:Answer[]):{spawn:TransientUnitSpawn;calls:string[][]}{
+  const {spawn,calls}=scripted(...answers);
+  return {spawn:(command,args)=>spawn(command,args,{encoding:'utf8'}),calls};
+}
+test('a transient unit whose start the manager never answered is a bus fault; whatever its payload did stays the caller\'s',()=>{
+  const refused=standIn({status:1,stderr:'Failed to start transient service unit: Connection timed out\n'});
+  assert.throws(()=>transientUnit(['--unit=a','--wait','--pipe','true'],{},refused.spawn),(error:unknown)=>{
+    assert.ok(error instanceof UserBusUnreachableError&&error instanceof HostStateError);
+    assert.equal(error.kind,'user-manager');assert.equal(error.phase,'tooling-setup');
+    assert.match(error.message,/^systemd user bus unreachable: systemd-run --user --unit=a --wait --pipe true: Failed to start transient service unit: Connection timed out \(its unit never started\)$/);
+    return true;
+  });
+  assert.deepEqual(refused.calls,[['systemd-run','--user','--unit=a','--wait','--pipe','true']],'one attempt: the payload may have run');
+  const scope=standIn({status:1,stderr:'Failed to start transient scope unit: Transport endpoint is not connected\n'});
+  assert.throws(()=>transientUnit(['--scope','true'],{},scope.spawn),UserBusUnreachableError);
+  const lost=standIn({status:0,stdout:'payload\n',stderr:'payload said this\nFailed to query unit state: Connection timed out\n'});
+  assert.throws(()=>transientUnit(['--wait','--pipe','true'],{},lost.spawn),(error:unknown)=>{
+    assert.ok(error instanceof UserBusUnreachableError);assert.equal(error.phase,'tooling-cleanup');
+    assert.match(error.message,/its unit's result was never returned/);return true;
+  });
+  // The payload ran and failed, even printing a manager line of its own first: its result, unchanged.
+  for(const answer of [{status:1,stdout:'',stderr:'a recorded case went wrong\n'},
+    {status:1,stdout:'case output\n',stderr:'Failed to start transient service unit: Connection timed out\n'},
+    {status:1,stderr:'Failed to start transient service unit: Connection timed out\nthe payload went on\n'},
+    {status:1,stderr:'Failed to start transient service unit: Unit a.service already exists.\n'},
+    {status:0,stdout:'ok\n',stderr:''}] as Answer[]){
+    const ran=standIn(answer);
+    const result=answered(()=>transientUnit(['true'],{},ran.spawn));
+    assert.equal(result.status,answer.status);assert.equal(result.stderr,answer.stderr??'');
+  }
+  assert.equal(transientUnitFault({status:null,signal:'SIGKILL',stdout:'',stderr:'Failed to start transient service unit: Connection timed out\n'}),undefined,
+    'a signal on a scope is its payload\'s');
+});
+
+test('an asynchronous transient unit rejects with the bus fault its own output shows, and its caller still reads the output',async()=>{
+  const ran=startTransientUnit(['--this-option-does-not-exist']);
+  let seen='';ran.child.stderr.on('data',chunk=>{seen+=String(chunk);});
+  const result=await ran.ended;
+  assert.notEqual(result.status,0,'an unknown option is the manager client\'s refusal, not a fault');
+  assert.equal(seen,result.stderr,'both the caller and the owner read the whole output');
+});
+
+test('the liveness wait returns when the manager answers, and past its bound is a named fault, never a pass',async()=>{
+  let time=0,asked=0;
+  const answers=[false,false,true];
+  await userManagerAnswers({boundMs:60_000,intervalMs:1,now:()=>time,probe:async()=>{asked++;time+=10_000;return {answered:answers.shift()!,evidence:'Call failed: Connection timed out'};}});
+  assert.equal(asked,3);
+  time=0;asked=0;
+  await assert.rejects(userManagerAnswers({boundMs:30_000,intervalMs:1,now:()=>time,probe:async()=>{asked++;time+=10_000;return {answered:false,evidence:'Failed to connect to bus: Connection timed out'};}}),(error:unknown)=>{
+    assert.ok(error instanceof UserBusUnreachableError);assert.equal(error.kind,'user-manager');
+    assert.match(error.message,/^systemd user manager did not answer a liveness call within 30 s \(3 calls\): Failed to connect to bus: Connection timed out$/);
+    return true;
+  });
+  assert.equal(asked,3);
 });

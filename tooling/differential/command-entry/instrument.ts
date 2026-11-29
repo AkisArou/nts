@@ -1,9 +1,10 @@
 // Node-only step receipt protocol shared by handled and unhandled failures.
 import {renameSync,writeFileSync} from 'node:fs';
 
-export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-full';step:string;attempt:string;reason:string;completedFailures?:number};
+export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-full'|'user-manager';step:string;attempt:string;reason:string;completedFailures?:number};
 export class ToolingInstrumentError extends Error{
-  readonly kind:'tooling-setup'|'tooling-cleanup'|'disk-full';
+  /** user-manager: the systemd user manager did not answer (gate/user-manager.ts). */
+  readonly kind:'tooling-setup'|'tooling-cleanup'|'disk-full'|'user-manager';
   constructor(kind:ToolingInstrumentError['kind'],reason:string,options?:ErrorOptions){super(reason,options);this.kind=kind;this.name='ToolingInstrumentError';}
 }
 
@@ -44,6 +45,6 @@ export function publishInstrumentResult(result:InstrumentResult,env:NodeJS.Proce
   const temporary=`${path}.${process.pid}`;writeFileSync(temporary,JSON.stringify(result)+'\n');renameSync(temporary,path);
 }
 export function publishToolingFailure(error:ToolingInstrumentError,env:NodeJS.ProcessEnv=process.env):void{
-  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-full')throw Error('invalid tooling instrument kind');
+  if(error.kind!=='tooling-setup'&&error.kind!=='tooling-cleanup'&&error.kind!=='disk-full'&&error.kind!=='user-manager')throw Error('invalid tooling instrument kind');
   publishInstrumentResult({version:1,verdict:'INSTRUMENT',kind:error.kind,step:env.NTS_GATE_STEP??'',attempt:env.NTS_GATE_STEP_ATTEMPT??'',reason:error.message},env);
 }

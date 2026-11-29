@@ -14,6 +14,7 @@ import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
+import {spawnTestUnit} from "./test-unit.ts";
 import {spawn, spawnSync} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
@@ -448,12 +449,12 @@ fi
     NTS_GATE_STEPS: steps, NTS_GATE_SLOTS: "10", ...memory, NTS_TOOLING_SLICE: slice, CARGO_TARGET_DIR: target, ...(priority ? { NTS_MEMORY_PRIORITY: priority } : {}), ...owned,
   } });
   const setenv = Object.entries(planned.env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
-  const result = spawnTest("systemd-run", ["--user", `--unit=${unit}`, `--slice=${slice}`, "--collect", "--wait", "--pipe", "--quiet",
+  const result = spawnTestUnit([`--unit=${unit}`, `--slice=${slice}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
     // A service is forked by the manager, so explicitly retain the caller's
     // score as a normal child would. The runner then raises it to its priority.
     `--property=OOMScoreAdjust=${Math.max(oomScore, OOM_SCORE.landing)}`,
-    `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])], { encoding: "utf8" });
+    `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])]);
   assert.ok(existsSync(join(run, "summary.json")), result.stdout + result.stderr);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as {
     verdict: string; steps: MemoryStep[];scope_cleanup:{state:string;reason?:string};

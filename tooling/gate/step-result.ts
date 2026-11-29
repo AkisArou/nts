@@ -12,6 +12,11 @@ export const INSTRUMENT_DISPOSITIONS={
   // The full check reads a text-only one as that verdict at once
   // (full-check/measure.ts), since it measures a red again before acting.
   "disk-full":{verdict:"INSTRUMENT",disposition:"retry"},
+  // The systemd user manager did not answer (user-manager.ts's
+  // UserManagerError): the host's load, never the change. The landing runs
+  // the step again once, after the manager answers a liveness call; a second
+  // is held by name (landing/run.ts).
+  "user-manager":{verdict:"INSTRUMENT",disposition:"retry"},
   "hung":{verdict:"NOT RUN",disposition:"operator-hold"},
   "runaway":{verdict:"NOT RUN",disposition:"operator-hold"},
   "tooling-setup":{verdict:"INSTRUMENT",disposition:"operator-hold"},

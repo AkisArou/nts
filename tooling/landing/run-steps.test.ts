@@ -430,3 +430,49 @@ test("a memory retry joins the build sampler before the next attempt or final pu
   assert.equal(JSON.parse(f.files.readFileSync(join(f.run, "landing.json"), "utf8")).state, "green");
   assert.ok(diagnostics.some(line => line.includes('"workerTerminalHookAt":23') && line.includes('"exitObservedAt":29')));
 });
+
+test("a step the user manager did not answer for runs again once, with the same selection, after the manager answers", async () => {
+  type Arm = "answers" | "twice" | "fails-after" | "never-answers";
+  const attempt = async (arm: Arm) => {
+    const f = observedRun(), runner = f.candidate.runner, holds: string[] = [], asked: string[] = [];
+    f.effects.userManagerAnswers = async () => {
+      asked.push("liveness");
+      if (arm === "never-answers") throw new Error("systemd user manager did not answer a liveness call within 600 s (60 calls): Connection timed out");
+    };
+    f.candidate.runner = request => {
+      const requested = plannedGateSteps(STEPS, request.owned.NTS_GATE_STEPS!.split(" ")), first = request.run === f.run;
+      const rows: StepResult[] = requested.map(name => name !== "examples" ? { name, verdict: "PASS" }
+        : first || arm === "twice" || arm === "never-answers" ? { name, verdict: "INSTRUMENT", reason: "the user manager did not answer:\nexamples: systemd user bus unreachable", instrument: { kind: "user-manager" } }
+        : arm === "fails-after" ? { name, verdict: "FAIL", reason: "exit 1" } : { name, verdict: "PASS" });
+      return runner(request, rows, { requested });
+    };
+    const ran = await f.execute(["build", "examples", "outcomes"], { hold: reason => holds.push(reason) });
+    return { f, ran, holds, asked };
+  };
+  const answered = await attempt("answers");
+  assert.equal(answered.ran.state, "green", answered.ran.message);
+  assert.deepEqual(answered.ran.steps.map(s => `${s.name} ${s.verdict}`), ["build PASS", "examples PASS", "outcomes PASS"], "no step of the selection is dropped");
+  assert.equal(answered.ran.steps.find(s => s.name === "examples")?.attempt, 2);
+  assert.deepEqual(answered.asked, ["liveness"], "it runs again only after the manager answers");
+  assert.ok(answered.holds.some(h => /the user manager did not answer for examples: they run again once, when it answers/.test(h)), answered.holds.join("\n"));
+  // The retry is the same step under the same selection: only its run's own names differ.
+  const [first, second] = answered.f.runners, own = new Set(["NTS_GATE_RUN_DIR", "NTS_GATE_STEPS", "NTS_MEMORY_HANDOVER"]);
+  const selection = (owned: Record<string, string>) => Object.fromEntries(Object.entries(owned).filter(([key]) => !own.has(key)));
+  assert.ok(first && second && answered.f.runners.length === 2, "one retry");
+  assert.deepEqual(selection(second.owned), selection(first.owned));
+  assert.deepEqual(JSON.parse(answered.f.files.readFileSync(join(answered.f.run, "attempt-2/summary.json"), "utf8")).requested, ["program-oracles", "examples"]);
+
+  const twice = await attempt("twice");
+  assert.equal(twice.ran.state, "held", twice.ran.message);
+  assert.equal(twice.f.runners.length, 2, "retried once, never again");
+  assert.match(twice.ran.message, /examples INSTRUMENT: the user manager did not answer twice: the user manager did not answer/);
+
+  const red = await attempt("fails-after");
+  assert.equal(red.ran.state, "red", "a completed failure on the retry is the change's");
+  assert.match(red.ran.message, /^examples FAIL; log /);
+
+  const silent = await attempt("never-answers");
+  assert.equal(silent.ran.state, "held", silent.ran.message);
+  assert.equal(silent.f.runners.length, 1, "a manager that never answers runs nothing again");
+  assert.match(silent.ran.message, /examples INSTRUMENT: [^]*; before running again: systemd user manager did not answer a liveness call within 600 s/);
+});

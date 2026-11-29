@@ -858,9 +858,9 @@ for (const mode of ["queued-start", "always-empty", "journal-failed", "journal-e
         assert.match(actual.error, mode === "bus-signal" ? /first attempt: ended by signal SIGKILL/ : /Call failed: Connection timed out; then Call failed: Connection timed out/);
       }
       assert.doesNotMatch(actual.error, /undefined/);
-      assert.equal(actual.instrument.kind, "tooling-setup");
-      assert.equal(actual.instrument.verdict, "INSTRUMENT", "an unreachable user bus holds the landing instead of failing the code");
-      assert.deepEqual(actual.policy, { verdict: "INSTRUMENT", disposition: "operator-hold" });
+      assert.equal(actual.instrument.kind, "user-manager");
+      assert.equal(actual.instrument.verdict, "INSTRUMENT", "an unreachable user bus is an instrument result, never a failure of the code");
+      assert.deepEqual(actual.policy, { verdict: "INSTRUMENT", disposition: "retry" }, "the landing runs it again once the manager answers");
     } else if (mode === "bus-transient" || mode === "bus-lost-reply") {
       assert.equal(actual.error, null);
       assert.equal(actual.closeError, null);

@@ -11,7 +11,7 @@ import {discoverToolingTests} from './tooling-discovery.ts';
 import type {ToolingFileReply} from './tooling-file-worker.ts';
 import type {ToolingTimes} from './tooling-runner.ts';
 import {WORKER_ROLE_VARIABLES,workerRoleValues,residentWorkerComponent} from '../census/worker-identity.ts';
-import {PressureError,readStepInstrument} from './step-result.ts';
+import {PressureError,readStepInstrument,ToolingInstrumentError} from './step-result.ts';
 import {CaseMemoryLease} from './case-memory.ts';
 import {reserve,readLedger,type Reservation} from './memory-ledger.ts';
 import {ownMemory} from './test-memory.ts';
@@ -200,4 +200,21 @@ test('pressure retains its retry meaning and cannot erase a completed FAIL',()=>
   assert.equal(failed.status,1);assert.equal(failed.completedFailures,1);
   const corrupt={path:files[1]!,bucket:'tooling',result:{status:0,completedFailures:-1}} as ToolingFileReply;
   assert.equal(toolingFileResults(files,[corrupt,reply(files[0]!,1,1)],times).status,1);
+});
+
+test('a step whose files the user manager alone held is a user-manager instrument; beside any other problem it holds, beside a failure it is FAIL',()=>{
+  const held=(path:string):ToolingFileReply=>({path,bucket:'infrastructure-error',why:'UserBusUnreachableError: stack',instrument:{version:1,verdict:'INSTRUMENT',kind:'user-manager',
+    step:'tooling-file',attempt:'private',reason:'named in the run\'s environment: systemd user bus unreachable: systemd-run --user --unit=a: Failed to start transient service unit: Connection timed out (its unit never started)'}});
+  assert.throws(()=>toolingFileResults(files,[reply(files[0]!,0),held(files[1]!)],times),(error:unknown)=>{
+    assert.ok(error instanceof ToolingInstrumentError);assert.equal(error.kind,'user-manager');
+    assert.match(error.message,/^the user manager did not answer:\n\S*b\.test\.ts: named in the run's environment: systemd user bus unreachable/);
+    return true;
+  });
+  assert.throws(()=>toolingFileResults(files,files.map(held),times),(error:unknown)=>error instanceof ToolingInstrumentError&&error.kind==='user-manager');
+  // Any other unfinished observation beside it: a person decides.
+  assert.throws(()=>toolingFileResults(files,[held(files[0]!),{path:files[1]!,bucket:'infrastructure-error',why:'lost observer'}],times),
+    (error:unknown)=>error instanceof ToolingInstrumentError&&error.kind==='tooling-setup'&&/lost observer/.test(error.message)&&/systemd user bus unreachable/.test(error.message));
+  // A neighbour's completed failure is the change's: the step FAILs, its hold kept as a diagnostic.
+  const red=toolingFileResults(files,[reply(files[0]!,1,1),held(files[1]!)],times);
+  assert.equal(red.status,1);assert.equal(red.completedFailures,1);assert.match(red.observationFailure!.reason,/systemd user bus unreachable/);
 });

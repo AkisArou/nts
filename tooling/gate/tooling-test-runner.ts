@@ -63,7 +63,7 @@ export function readToolingCompletion(value:unknown,nonce:string,status:number):
   let observationFailure:ToolingResult['observationFailure'];
   if(report.observationFailure!==undefined){
     const value=report.observationFailure as NonNullable<ToolingResult['observationFailure']>;
-    if(typeof value!=='object'||value===null||!['tooling-setup','tooling-cleanup'].includes(value.kind)||typeof value.reason!=='string'||!value.reason
+    if(typeof value!=='object'||value===null||!['tooling-setup','tooling-cleanup','user-manager'].includes(value.kind)||typeof value.reason!=='string'||!value.reason
         ||report.status!==1||report.completedFailures===0)throw new ToolingInstrumentError('tooling-setup','invalid tooling observation failure beside completed results');
     observationFailure={kind:value.kind,reason:value.reason};
   }
@@ -342,17 +342,25 @@ export async function runTooling(files:string[],options:{idleMs?:number;execArgv
 
 export type ToolingEntryReply={path:string;bucket:string;result?:ToolingResult;instrument?:InstrumentResult;why?:string};
 
-/** Completed assertions survive unfinished neighbours and observation errors. */
+/** Completed assertions survive unfinished neighbours and observation errors.
+ * A file held only because the user manager did not answer (instrument kind
+ * user-manager, raised as a UserManagerError by its owner) leaves the step a
+ * user-manager instrument when nothing else went wrong; beside any other
+ * problem it is tooling-setup, and beside a completed failure the step FAILs. */
 export function toolingFileResults(files:readonly string[],replies:readonly ToolingEntryReply[],times:ToolingTimes,
   resultEnv:NodeJS.ProcessEnv={},poolFailure?:unknown):ToolingResult {
-  const expected=new Set(files),seen=new Set<string>(),problems:string[]=[],hung:string[]=[];
+  const expected=new Set(files),seen=new Set<string>(),problems:string[]=[],hung:string[]=[],manager:string[]=[];
   let failed=false,completedFailures=0;
   let pressure:PressureError|undefined;
   for(const row of replies){
     if(!expected.has(row.path)||seen.has(row.path)){problems.push('duplicate or unowned tooling file result: '+row.path);continue;}
     seen.add(row.path);
     if(row.instrument?.kind==='memory-pressure')pressure??=new PressureError(row.instrument.reason);
-    if(row.bucket!=='tooling'||!row.result){problems.push(row.path+': '+(row.why??row.bucket));continue;}
+    if(row.bucket!=='tooling'||!row.result){
+      if(row.instrument?.kind==='user-manager')manager.push(row.path+': '+row.instrument.reason);
+      else problems.push(row.path+': '+(row.why??row.bucket));
+      continue;
+    }
     let result:ToolingResult;
     try{result=readToolingCompletion({version:2,nonce:'file',...row.result},'file',row.result.status);}
     catch(error){problems.push(row.path+': '+String(error));continue;}
@@ -362,8 +370,14 @@ export function toolingFileResults(files:readonly string[],replies:readonly Tool
     else if(row.instrument)problems.push(row.path+': '+row.instrument.reason);
   }
   for(const file of files)if(!seen.has(file))problems.push('missing tooling file result: '+file);
-  if(poolFailure!==undefined)problems.push(String(poolFailure));
+  if(poolFailure!==undefined){
+    if(poolFailure instanceof ToolingInstrumentError&&poolFailure.kind==='user-manager')manager.push(poolFailure.message);
+    else problems.push(String(poolFailure));
+  }
   if(hung.length)publishHung(hung.join('\n'),resultEnv,completedFailures);
+  if(manager.length&&!problems.length&&!completedFailures&&!hung.length)
+    throw new ToolingInstrumentError('user-manager','the user manager did not answer:\n'+manager.join('\n'));
+  problems.push(...manager);
   if(problems.length){
     const reason=problems.join('\n');
     if(!completedFailures){if(poolFailure instanceof PressureError)throw poolFailure;if(pressure)throw pressure;throw new ToolingInstrumentError('tooling-setup',reason);}

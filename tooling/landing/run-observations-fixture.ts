@@ -65,6 +65,7 @@ export function observedRun(root = "/observed") {
     environment: () => null,
     reserve: async () => testReservation("build"),
     disk: () => ({ admit: async () => {} }),
+    userManagerAnswers: async () => missingCall("user manager liveness"),
     command: (command, args) => ({ command, args, cpus: null, mechanism: "observed" }),
     async candidate(_node, request) {
       trace.push(request);

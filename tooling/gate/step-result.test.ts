@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join,resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaseBudgetError, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument } from "./step-result.ts";
+import { CaseBudgetError, completedStep, DISK_FULL_TAIL_LINES, DiskFullError, INSTRUMENT_DISPOSITIONS, diskFullFromOutput, PressureError, ToolingInstrumentError, instrumentPolicy, publishHung, publishRunaway, publishPressure, publishSelectorFailure, publishToolingFailure, readStepInstrument } from "./step-result.ts";
 import { memoryDisposition, caseBudgetMessage } from "../census/worker-memory.ts";
 import { testScratch } from "./test-scratch.ts";
+import { UserBusUnreachableError } from "./user-manager.ts";
 test("one exhaustive disposition table validates every kind and decides operator holds",t=>{
   const dir=testScratch(t,"step-result-policies"),path=join(dir,"result.json");
   for(const [kind,policy] of Object.entries(INSTRUMENT_DISPOSITIONS)){
@@ -145,4 +146,18 @@ test("completed failures outrank liveness without converting missing measurement
       assert.notEqual(instrumentPolicy(bad.kind,bad.completedFailures)?.verdict,bad.verdict);
     }
   }
+});
+
+test('an unanswered user manager publishes a user-manager instrument its owner retries, and its step is INSTRUMENT, never FAIL',t=>{
+  const directory=testScratch(t,'user-manager-result'),path=join(directory,'result.json');
+  const env={NTS_GATE_STEP_RESULT:path,NTS_GATE_STEP:'tooling',NTS_GATE_STEP_ATTEMPT:'one'};
+  const error=new UserBusUnreachableError('tooling-setup','systemd user bus unreachable: systemd-run --user --unit=a: Failed to start transient service unit: Connection timed out (its unit never started)');
+  assert.equal(error.kind,'user-manager');assert.ok(error instanceof ToolingInstrumentError);
+  publishToolingFailure(error,env);
+  const row=readStepInstrument(path,'tooling','one')!;
+  assert.equal(row.kind,'user-manager');assert.equal(row.verdict,'INSTRUMENT');
+  assert.deepEqual(instrumentPolicy(row.kind),{verdict:'INSTRUMENT',disposition:'retry'});
+  assert.deepEqual(completedStep(2,null,'',row),{verdict:'INSTRUMENT',reason:row.reason,instrument:row});
+  // The same exit with no instrument of its own is the step's failure.
+  assert.equal(completedStep(1,null,'Failed to start transient service unit: Connection timed out\n').verdict,'FAIL','text in a step\'s output is never the cause');
 });

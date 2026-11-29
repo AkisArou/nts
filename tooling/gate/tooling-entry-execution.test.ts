@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
@@ -106,4 +106,23 @@ test('only a host-state fault holds its file; every other failure beside or inst
   }
   // A test that catches and asserts a host-state fault is an ordinary pass.
   assert.equal((await run('caught',`test('asserts the fault',()=>{assert.throws(()=>{throw ${realization};},HostStateError);});`)).status,0,f.text());
+});
+test('a file whose transient unit start a stand-in bus refused is a user-manager hold; the same file with a real assertion failure stays FAIL',async t=>{
+  const f=fixture(t),bin=join(f.root,'bus');
+  // The stand-in: systemd-run as a timed-out user manager leaves it.
+  mkdirSync(bin);writeFileSync(join(bin,'systemd-run'),"#!/bin/sh\necho 'Failed to start transient service unit: Connection timed out' >&2\nexit 1\n");chmodSync(join(bin,'systemd-run'),0o755);
+  const owner=JSON.stringify(new URL('./user-manager.ts',import.meta.url).href),env=`{...process.env,PATH:${JSON.stringify(bin)}+':'+process.env.PATH}`;
+  const imports=`import{test}from'node:test';import assert from'node:assert/strict';import{startTransientUnit,transientUnit}from${owner};`;
+  const run=(name:string,body:string)=>runScopedTooling([f.write(name,imports+body)],{fixture:true,memoryMax:512*2**20,output:f.output});
+  const held=(error:unknown)=>error instanceof ToolingInstrumentError&&error.kind==='user-manager'
+    &&/systemd-run --user --unit=fixture --wait --pipe true: Failed to start transient service unit: Connection timed out \(its unit never started\)/.test(error.message);
+  const sync=`test('passes',()=>{});test('starts its unit',()=>{const ran=transientUnit(['--unit=fixture','--wait','--pipe','true'],{env:${env}});assert.equal(ran.status,0,ran.stderr);});`;
+  const async=`test('starts its unit',async()=>{const {ended}=startTransientUnit(['--unit=fixture','--wait','--pipe','true'],{env:${env}});assert.equal((await ended).status,0);});`;
+  await assert.rejects(run('held-sync',sync),held,f.text());
+  await assert.rejects(run('held-async',async),held,f.text());
+  // The control differs in one thing: a definite assertion failure beside the refused start.
+  const red=await run('beside-failure',sync+`test('assertion',()=>{assert.equal(1,2);});`);
+  assert.equal(red.status,1,f.text());assert.equal(red.completedFailures,1,f.text());
+  assert.match(red.observationFailure?.reason??'',/Failed to start transient service unit: Connection timed out/);
+  assert.equal(red.observationFailure?.kind,'user-manager');
 });
