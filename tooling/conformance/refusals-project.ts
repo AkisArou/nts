@@ -83,7 +83,7 @@ export function escapingPaths(name: string, config: unknown, carried: ReadonlySe
     const resolved = posix.normalize(posix.join(at, path));
     if (resolved === at || resolved.startsWith(`${at}/`)) continue;
     // The segment the path leaves through: a root entry, or an entry of tests/refusals.
-    const through = resolved.startsWith("tests/refusals/") ? resolved.split("/").slice(0, 3).join("/") : resolved.split("/")[0];
+    const through = resolved.startsWith("tests/refusals/") ? resolved.split("/").slice(0, 3).join("/") : resolved.split("/", 1)[0] ?? resolved;
     if (!carried.has(through)) escaping.push(resolved);
   }
   return escaping;

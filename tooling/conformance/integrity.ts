@@ -1273,13 +1273,13 @@ function outcomes(names = outcomeFixtures()) {
  * it opens, which wrote into `tests/refusals` (refusals-project.ts, #1183).
  * The mirror is the tree for the project's paths (`treeOf`).
  */
-const treeOf = new Map();
-let refusalsTree = null;
-function mirroredRefusals(labels) {
-  refusalsTree ??= refusalTree(join(scratch(), "refusals-tree"));
+const treeOf = new Map<string, string>();
+let refusalsTree: string | null = null;
+function mirroredRefusals(labels: string[]): string[] {
+  const tree = refusalsTree ??= refusalTree(join(scratch(), "refusals-tree"));
   return labels.map((label) => {
-    pathOf.set(label, refusalProject(refusalsTree, label.slice(REFUSALS.length + 1)));
-    treeOf.set(label, refusalsTree);
+    pathOf.set(label, refusalProject(tree, label.slice(REFUSALS.length + 1)));
+    treeOf.set(label, tree);
     return label;
   });
 }
