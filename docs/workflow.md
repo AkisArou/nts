@@ -162,9 +162,10 @@ name. The step table therefore states no dependency of `doctests` on `build`.
 Owed alone, doctests prepare their libraries with `build.ts --no-compiler`
 in the landing's admitted preparation, and their row keeps that
 preparation's evidence. Owed with the build, the one preparation serves both,
-and its failure leaves doctests NOT RUN. In a gate run, the shared Cargo lock
-alone keeps them from running beside the build step, and a failed build step
-does not cancel them.
+and its failure leaves doctests NOT RUN. In a gate run that plans both, the
+step table orders doctests after the build step (`after`, not `needs`), so the
+build every compiler-driving step waits for starts first; a failed build step
+does not cancel them, and the shared Cargo lock keeps them apart.
 
 **The tests step runs the Cargo test targets a change reaches**
 ([`tooling/gate/rust-target-reach.ts`](../tooling/gate/rust-target-reach.ts)),
@@ -3299,8 +3300,8 @@ death; an absent timestamp remains explicit after forced termination.
 - **Doctests do not need the build.** No doc example runs the compiler, and
   their routes withhold `NTS_BIN` and `NTS_SUITE_BIN`, so the step table gives
   `doctests` no dependency on `build`. A change owing doctests alone prepares
-  their libraries without building the compiler; the cargo lock orders them
-  against a build step
+  their libraries without building the compiler. In a gate run they follow
+  the build step (`after`), which keeps it first on the critical path
   ([log](records/notebooks/decisions-log.md#doctests-do-not-need-the-build-11-29)).
 - **Proof jobs have stable history keys**: `hir-compare`, `perf-count` and
   `test262-records` name the prepared-HIR corpus comparison, instruction

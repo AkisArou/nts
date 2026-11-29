@@ -5352,4 +5352,9 @@ never fired, and an execve trace showed no compiler run
 27819a92fc7003b9c359bc8617049d31c1a6ea83285a2362467433f81b47b319). The
 doctest routes now withhold `NTS_BIN` and `NTS_SUITE_BIN`, so a future example
 that reached for the compiler fails by name instead of running a stale build.
-The cargo lock alone orders doctests against the build step.
+In review the coordinator replaced the planned "cargo lock alone" ordering with
+`after: ["build"]`: without it the runner starts doctests first (their CPU
+history over width outranks the warm build's), they take the cargo lock, and
+every step that drives `nts` waits doctests' wall time longer for the build.
+`after` waits for the build whatever its verdict, and `landingSelection` reads
+only `needs`, so owed doctests still never bring the build.

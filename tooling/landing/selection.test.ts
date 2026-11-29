@@ -267,9 +267,9 @@ test("a comment-only Rust change owes its crate's doctests alone: they never bri
   const code = selectFor({ path });
   for (const step of ["build", "doctests"]) assert.ok(names(code).includes(step), describeSelection(code));
   assert.ok(code.landing.every(l => l.form !== "prerequisite"), describeSelection(code));
-  // The step table states no relation between them; the cargo lock alone orders them.
+  // The step table states no dependency: doctests only follow build in a gate run that plans both.
   assert.equal(rows.get("doctests")?.needs, undefined);
   const doctests = (STEPS as readonly { name: string; after?: readonly string[]; lock?: string }[]).find(row => row.name === "doctests");
-  assert.equal(doctests?.after, undefined);
+  assert.deepEqual(doctests?.after, ["build"]);
   assert.equal(doctests?.lock, "cargo");
 });

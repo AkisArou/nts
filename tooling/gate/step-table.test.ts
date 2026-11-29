@@ -84,7 +84,7 @@ export const STEPS = rows.map(row => {
   assert.equal(existsSync(started), false, "no step started");
 });
 
-test("a failed build step does not cancel doctests: they run on their own preparation, ordered only by the cargo lock", t => {
+test("a failed build step does not cancel doctests: they run on their own preparation, after the build and never beside it", t => {
   const own = newTestScratch("step-table-doctests");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), run = join(own, "home/.cache/gate-run"), target = join(own, "target"), order = join(own, "order");
   const source = fileURLToPath(new URL("./", import.meta.url));
@@ -109,9 +109,11 @@ test("a failed build step does not cancel doctests: they run on their own prepar
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; started_at: string; wall: number }[] };
   assert.deepEqual(summary.steps.map(row => row.name + " " + row.verdict).sort(), ["build FAIL", "doctests PASS"], ran.stdout + ran.stderr);
   assert.deepEqual(readFileSync(order, "utf8").trim().split("\n").sort(), ["build", "doctests"]);
-  // Both hold the cargo lock, so the later one started only after the earlier
-  // one's exit: the runner's own start instants and walls, on one clock.
+  // Doctests follow the build (`after`), which every step driving `nts`
+  // waits for, and both hold the cargo lock: the later one started only after
+  // the earlier one's exit, by the runner's own start instants and walls.
   const [first, second] = [...summary.steps].sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
+  assert.equal(first!.name, "build", `doctests started first, at ${second!.started_at}`);
   assert.ok(Date.parse(second!.started_at) >= Date.parse(first!.started_at) + Math.round(first!.wall * 1000),
     `${second!.name} started at ${second!.started_at}, while ${first!.name} (started ${first!.started_at}, ${first!.wall} s) still ran`);
 });
