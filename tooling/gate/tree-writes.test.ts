@@ -1,11 +1,14 @@
 // The tree-write audit: a step that writes inside the checked tree fails by
 // name; one that writes only its own outputs passes; a write no single step is
-// proved to have made reds the run without blaming one.
+// proved to have made fails every step that may have made it; an audit that
+// cannot list the tree holds the run's passing steps.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {mkdirSync,readFileSync,symlinkSync,writeFileSync,chmodSync} from 'node:fs';
 import {join} from 'node:path';
-import {KNOWN_WRITERS,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,type KnownWriter,type TreeListing} from './tree-writes.ts';
+import {KNOWN_WRITERS,TreeWriteAudit,coveredWrites,diffListings,knownPathPattern,knownWriteLines,listTree,sanctionedOutputs,sharedWriteLines,stepWriteReason,type KnownWriter,type TreeEntry,type TreeListing} from './tree-writes.ts';
+import {verdictOf} from '../full-check/measure.ts';
+import {gateInterruption} from '../landing/run.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
@@ -15,7 +18,7 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 
-const entry=(mtimeMs:number,kind:'file'|'directory'='file')=>({kind,size:1,mtimeNs:BigInt(mtimeMs)*1_000_000n,ino:1n});
+const entry=(mtimeMs:number,kind:'file'|'directory'='file')=>({kind,size:1,mtimeNs:BigInt(mtimeMs)*1_000_000n,ctimeNs:BigInt(mtimeMs)*1_000_000n,ino:1n});
 
 /** An audit over listings the test supplies, on a clock the test turns. */
 function audited(known:readonly KnownWriter[]=[]){
@@ -23,66 +26,122 @@ function audited(known:readonly KnownWriter[]=[]){
   const audit=new TreeWriteAudit('/tree',{excluded:[],clock:()=>now,list:()=>new Map(listing),known});
   return {audit,at:(ms:number)=>{now=ms;},write:(path:string,mtimeMs:number)=>{listing.set(path,entry(mtimeMs));}};
 }
+const paths=(writes:{path:string}[])=>writes.map(w=>w.path);
 
-test('a write inside exactly one step window, after the last listing, is that step\'s alone',()=>{
+test('a write inside exactly one step window, after the last listing, is that step\'s alone',async()=>{
   const {audit,at,write}=audited();
-  audit.begin();
+  await audit.begin();
   at(2_000);audit.started('a');
   at(3_000);audit.started('b');
-  at(4_000);audit.ended('b');audit.scan();
-  at(5_000);write('.nts/x',4_500);audit.ended('a');audit.scan();
-  assert.deepEqual(audit.takeSole('a').map(w=>w.path),['.nts/x']);
-  assert.deepEqual(audit.takeSole('b'),[]);
+  at(4_000);audit.ended('b');await audit.scan();
+  at(5_000);write('.nts/x',4_500);audit.ended('a');await audit.scan();
+  assert.deepEqual(audit.takeWrites('a'),{sole:[{path:'.nts/x',change:'created',kind:'file',atMs:4_500}],shared:[]});
+  assert.deepEqual(audit.takeWrites('b'),{sole:[],shared:[]});
   assert.equal(audit.clean,true);
 });
 
-test('overlapping windows name every candidate and blame none',()=>{
+test('overlapping windows hold the write against every candidate, each naming the others',async()=>{
   const {audit,at,write}=audited();
-  audit.begin();
+  await audit.begin();
   at(2_000);audit.started('a');
   at(3_000);audit.started('b');
-  at(4_000);write('.nts/x',3_500);audit.ended('b');audit.scan();
-  assert.deepEqual(audit.takeSole('a'),[]);assert.deepEqual(audit.takeSole('b'),[]);
+  at(4_000);write('.nts/x',3_500);audit.ended('b');await audit.scan();
   assert.deepEqual(audit.shared.map(w=>[w.path,w.candidates]),[['.nts/x',['a','b']]]);
+  const b=audit.takeWrites('b');
+  assert.deepEqual([b.sole,paths(b.shared)],[[],['.nts/x']]);
+  assert.equal(stepWriteReason('b',b),'wrote inside the checked tree, or one of a did: created .nts/x');
+  // `a` still runs: its share waits for its own end.
+  assert.deepEqual(audit.unclaimed(),['a']);
+  assert.deepEqual(paths(audit.takeWrites('a').shared),['.nts/x']);
   assert.equal(audit.clean,false);
 });
 
-test('a preserved old mtime is never pinned on the one step that ran',()=>{
+test('a preserved old mtime is never pinned on the one step that ran',async()=>{
   const {audit,at,write}=audited();
-  audit.begin();
+  await audit.begin();
   at(2_000);audit.started('a');
-  at(3_000);write('copied',5);audit.ended('a');audit.scan();
-  assert.deepEqual(audit.takeSole('a'),[]);
+  at(3_000);write('copied',5);audit.ended('a');await audit.scan();
+  const a=audit.takeWrites('a');
+  assert.deepEqual([a.sole,paths(a.shared)],[[],['copied']]);
   assert.deepEqual(audit.shared.map(w=>[w.path,w.candidates]),[['copied',['a']]]);
 });
 
-test('a time later than the listing that found it is not proof either',()=>{
+test('a time later than the listing that found it is not proof either',async()=>{
   const {audit,at,write}=audited();
-  audit.begin();
+  await audit.begin();
   at(2_000);audit.started('a');
-  at(3_000);write('touched',9_000);audit.ended('a');audit.scan();
-  assert.deepEqual(audit.takeSole('a'),[]);
+  at(3_000);write('touched',9_000);audit.ended('a');await audit.scan();
+  assert.deepEqual(audit.takeWrites('a').sole,[]);
   assert.equal(audit.shared.length,1);
 });
 
-test('a removal is dated by its parent, and a directory\'s membership is a change of its own',()=>{
-  const before:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(0,'directory')],['d/f',entry(0)]]);
-  const after:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(7,'directory')]]);
-  assert.deepEqual(diffListings(before,after).map(c=>[c.change,c.path,c.atMs]),[['removed','d/f',7],['modified','d',7]]);
+test('a write after the last step drained names no step: something outside the run made it',async()=>{
+  const {audit,at,write}=audited();
+  await audit.begin();
+  at(2_000);audit.started('a');
+  // A step ending in the same millisecond a listing starts may still be its writer.
+  at(3_000);audit.ended('a');at(3_001);await audit.scan();
+  at(4_000);write('late',3_500);await audit.scan();
+  assert.deepEqual(audit.unattributed.map(w=>[w.path,w.candidates]),[['late',[]]]);
+  assert.deepEqual(audit.unclaimed(),[]);
+  assert.match(sharedWriteLines(audit)[0]!,/created late .*written by one of: no step \(after the last step drained\): the run's passing steps are held/);
 });
 
-test('the walk excludes the sanctioned outputs, records links without following them, and names an unreadable entry',t=>{
+test('scans requested while one lists share the next listing, which starts after them',async()=>{
+  let now=1_000,calls=0,release:(()=>void)|undefined;
+  const listing:TreeListing=new Map([['.',entry(0,'directory')]]);
+  const audit=new TreeWriteAudit('/tree',{excluded:[],clock:()=>now,list:async()=>{calls++;if(calls===2)await new Promise<void>(r=>{release=r;});return new Map(listing);}});
+  await audit.begin();
+  audit.started('a');audit.started('b');audit.started('c');
+  now=2_000;audit.ended('a');const first=audit.scan();
+  await new Promise(r=>setImmediate(r));
+  now=3_000;listing.set('x',entry(2_500));audit.ended('b');const second=audit.scan();
+  audit.ended('c');const third=audit.scan();
+  assert.equal(second,third);
+  release!();await Promise.all([first,second,third]);
+  assert.equal(calls,3);
+  assert.deepEqual(audit.shared.map(w=>[w.path,w.candidates]),[['x',['a','b','c']]]);
+});
+
+test('a removal is dated by its nearest surviving ancestor, and a directory\'s membership is a change of its own',()=>{
+  const before:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(0,'directory')],['d/f',entry(0)],['d/e',entry(0,'directory')],['d/e/g',entry(0)]]);
+  const after:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(7,'directory')]]);
+  assert.deepEqual(diffListings(before,after).map(c=>[c.change,c.path,c.atMs]),[['removed','d/e',7],['removed','d/e/g',7],['removed','d/f',7],['modified','d',7]]);
+});
+
+test('a directory turned unreadable is a change dated by its ctime, and what it hides is not removed',()=>{
+  const before:TreeListing=new Map([['.',entry(0,'directory')],['d',entry(0,'directory')],['d/f',entry(0)]]);
+  const after:TreeListing=new Map<string,TreeEntry>([['.',entry(0,'directory')],['d',{...entry(0,'directory'),ctimeNs:9_000_000n,unreadable:'EACCES'}]]);
+  assert.deepEqual(diffListings(before,after).map(c=>[c.change,c.path,c.atMs,c.reason]),[['unreadable','d',9,'EACCES']]);
+});
+
+test('the walk excludes the sanctioned outputs, records links without following them, and walks around an unreadable entry',async t=>{
   const root=testScratch(t,'tree-walk');
   mkdirSync(join(root,'target/debug'),{recursive:true});writeFileSync(join(root,'target/debug/x'),'');
   mkdirSync(join(root,'src'));writeFileSync(join(root,'src/a.ts'),'');
   const outside=testScratch(t,'tree-walk-outside');writeFileSync(join(outside,'big'),'');
   symlinkSync(outside,join(root,'third_party'));
-  const listing=listTree(root,sanctionedOutputs(root,join(root,'target')));
+  const listing=await listTree(root,sanctionedOutputs(root,join(root,'target')));
   assert.deepEqual([...listing.keys()].sort(),['.','src','src/a.ts','third_party']);
   assert.equal(listing.get('third_party')?.link,outside);
-  mkdirSync(join(root,'locked'));chmodSync(join(root,'locked'),0o000);
-  try { assert.throws(()=>listTree(root,['target']),/the tree audit cannot read locked/); }
-  finally { chmodSync(join(root,'locked'),0o755); }
+  mkdirSync(join(root,'locked/inner'),{recursive:true});writeFileSync(join(root,'locked/inner/f'),'');chmodSync(join(root,'locked'),0o000);
+  mkdirSync(join(root,'unsearchable'));writeFileSync(join(root,'unsearchable/f'),'');chmodSync(join(root,'unsearchable'),0o444);
+  try {
+    const locked=await listTree(root,['target']);
+    assert.deepEqual([...locked.keys()].sort(),['.','locked','src','src/a.ts','third_party','unsearchable']);
+    assert.match(locked.get('locked')!.unreadable!,/EACCES/);
+    assert.match(locked.get('unsearchable')!.unreadable!,/EACCES/);
+  } finally { chmodSync(join(root,'locked'),0o755);chmodSync(join(root,'unsearchable'),0o755); }
+  chmodSync(root,0o000);
+  try { await assert.rejects(listTree(root,['target']),/the tree audit cannot read the tree/); }
+  finally { chmodSync(root,0o755); }
+});
+
+test('an entry unreadable before the first step fails the audit by name',async()=>{
+  const listing:TreeListing=new Map<string,TreeEntry>([['.',entry(0,'directory')],['locked',{...entry(0,'directory'),unreadable:'EACCES: permission denied'}]]);
+  const audit=new TreeWriteAudit('/tree',{excluded:[],list:()=>listing});
+  await audit.begin();
+  assert.match(audit.failure!,/cannot read locked \(EACCES: permission denied\) before the first step/);
 });
 
 test('a known-writer pattern: `*` stays in one segment, `**` spans whole segments, none included',()=>{
@@ -99,39 +158,43 @@ test('a known-writer pattern: `*` stays in one segment, `**` spans whole segment
 
 test('a known writer covers its own paths from its own steps, and a directory only through what changed in it',()=>{
   const writers:KnownWriter[]=[{issue:7,steps:['interop'],paths:['tests/interop/**/.nts/**']}];
-  const at=(path:string,kind:'file'|'directory',candidates:string[])=>({path,kind,candidates});
+  const at=(path:string,change:'created'|'modified'|'removed'|'unreadable',kind:'file'|'directory',candidates:string[])=>({path,change,kind,candidates});
   const covered=coveredWrites([
-    at('tests/interop/a/.nts/x','file',['interop','tests']),
-    at('tests/interop/a/.nts','directory',['interop']),
-    at('tests/interop/a','directory',['interop']),
-    at('tests/interop/b/.nts/x','file',['tests']),
-    at('tests/interop/b','directory',['tests']),
-    at('tests/interop/c/.nts/x','file',['interop']),
-    at('tests/interop/c/stray','file',['interop']),
-    at('tests/interop/c','directory',['interop']),
-    at('build/node-deps','directory',['interop']),
+    at('tests/interop/a/.nts/x','created','file',['interop','tests']),
+    at('tests/interop/a/.nts','created','directory',['interop']),
+    at('tests/interop/a','modified','directory',['interop']),
+    at('tests/interop/b/.nts/x','created','file',['tests']),
+    at('tests/interop/b','modified','directory',['tests']),
+    at('tests/interop/c/.nts/x','created','file',['interop']),
+    at('tests/interop/c/stray','created','file',['interop']),
+    at('tests/interop/c','modified','directory',['interop']),
+    // Content rewritten in place moves no directory's mtime: d's own change is unexplained.
+    at('tests/interop/d/.nts','modified','file',['interop']),
+    at('tests/interop/d','modified','directory',['interop']),
+    at('tests/interop/e/.nts','unreadable','directory',['interop']),
+    at('build/node-deps','modified','directory',['interop']),
   ],writers);
-  assert.deepEqual([...covered].sort(),[['tests/interop/a',7],['tests/interop/a/.nts',7],['tests/interop/a/.nts/x',7],['tests/interop/c/.nts/x',7]]);
+  assert.deepEqual([...covered].sort(),[['tests/interop/a',7],['tests/interop/a/.nts',7],['tests/interop/a/.nts/x',7],['tests/interop/c/.nts/x',7],['tests/interop/d/.nts',7]]);
 });
 
-test('a known write is reported with its issue and leaves the run clean; a write beside it is not excused',()=>{
+test('a known write is reported with its issue and leaves the run clean; a write beside it is not excused',async()=>{
   const {audit,at,write}=audited([{issue:9,steps:['a'],paths:['results/x.md']}]);
-  audit.begin();
+  await audit.begin();
   at(2_000);audit.started('a');
-  at(3_000);write('results/x.md',2_500);write('results/y.md',2_500);audit.ended('a');audit.scan();
+  at(3_000);write('results/x.md',2_500);write('results/y.md',2_500);audit.ended('a');await audit.scan();
   assert.deepEqual(audit.known.map(w=>[w.path,w.issue,w.candidates]),[['results/x.md',9,['a']]]);
-  assert.deepEqual(audit.takeSole('a').map(w=>w.path),['results/y.md']);
+  assert.deepEqual(paths(audit.takeWrites('a').sole),['results/y.md']);
   assert.equal(audit.clean,true);
 });
 
-test('an excused change to a tracked file is still named as one',()=>{
+test('an excused change to a tracked file is still named as one',async()=>{
   let now=1_000;const listing:TreeListing=new Map([['.',entry(0,'directory')],['results',entry(0,'directory')],['results/x.md',entry(0)],['results/new.md',entry(0)]]);
   listing.delete('results/new.md');
   const audit=new TreeWriteAudit('/tree',{excluded:[],clock:()=>now,list:()=>new Map(listing),tracked:new Set(['results/x.md']),
     known:[{issue:9,steps:['a'],paths:['results/*.md']}]});
-  audit.begin();
+  await audit.begin();
   now=2_000;audit.started('a');
-  now=3_000;listing.set('results/x.md',entry(2_500));listing.set('results/new.md',entry(2_500));listing.set('results',entry(2_500,'directory'));audit.ended('a');audit.scan();
+  now=3_000;listing.set('results/x.md',entry(2_500));listing.set('results/new.md',entry(2_500));listing.set('results',entry(2_500,'directory'));audit.ended('a');await audit.scan();
   assert.equal(audit.clean,true);
   assert.deepEqual(audit.known.map(w=>[w.path,w.tracked]),[['results/new.md',false],['results/x.md',true],['results',false]]);
   const lines=knownWriteLines(audit);
@@ -140,9 +203,9 @@ test('an excused change to a tracked file is still named as one',()=>{
   assert.equal(lines.length,2);
 });
 
-test('an unknown tracked set fails the audit rather than hiding a tracked change',()=>{
+test('an unknown tracked set fails the audit rather than hiding a tracked change',async()=>{
   const audit=new TreeWriteAudit('/tree',{excluded:[],list:()=>new Map(),tracked:{error:'git ls-files exited 128'}});
-  audit.begin();
+  await audit.begin();
   assert.equal(audit.clean,false);
   assert.match(audit.failure!,/cannot list the tracked files: git ls-files exited 128/);
 });
@@ -162,8 +225,11 @@ test('every known writer names an issue, real steps and narrow patterns',()=>{
   assert.equal(new Set(KNOWN_WRITERS.map(w=>w.issue+' '+w.paths.join(' '))).size,KNOWN_WRITERS.length);
 });
 
-/** One gate run in its own unit, over a fixture all.sh whose one step does `body`. */
-function gateRun(t:import('node:test').TestContext,name:string,body:string,known:readonly KnownWriter[]=[]){
+/**
+ * One gate run in its own unit, over a fixture all.sh whose steps all run
+ * `body` (`step` is the step's name, `run` the run directory they share).
+ */
+function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void}={}){
   const {dir:run,root}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
@@ -183,7 +249,8 @@ export async function sealOracleRun(planned) { return planned; }`));
   assert.equal(listed.status,0,listed.stderr);
   const script=join(gate,'fixture-step.mjs');
   writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
-const root=process.cwd(),tmp=process.env.TMPDIR;
+const root=process.cwd(),tmp=process.env.TMPDIR,step=process.env.NTS_GATE_STEP,run=process.env.NTS_GATE_RUN_DIR;
+const until=async path=>{const end=Date.now()+30000;while(!fs.existsSync(path)){if(Date.now()>end)throw new Error('timed out waiting for '+path);await new Promise(r=>setTimeout(r,20));}};
 ${body}
 `));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh
@@ -197,7 +264,8 @@ fi
 `);
   const base={...fixtureEnvironment(t),HOME:join(run,'home')};
   const directory=join(base.HOME,'.cache/tree-writes');
-  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{NTS_GATE_STEPS:'rustfmt',CARGO_TARGET_DIR:join(root,'target'),...memory}});
+  const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
+  before?.(root);
   const unit='nts-1108-tree-writes-'+run.split('/').pop()!+'.service';
   t.after(()=>{spawnTest('systemctl',['--user','stop',unit],{encoding:'utf8'});});
   const actual=spawnTest('systemd-run',['--user','--quiet','--pipe','--wait','--collect','--unit='+unit,
@@ -205,7 +273,14 @@ fi
     ...Object.entries(planned.env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
     'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t),encoding:'utf8'});
   const summary=JSON.parse(readFileSync(join(directory,'summary.json'),'utf8'));
-  return {status:actual.status,output:actual.stdout+actual.stderr,summary,step:summary.steps[0]};
+  const rows=new Map<string,StepRow>(summary.steps.map((row:StepRow)=>[row.name,row]));
+  return {status:actual.status,output:actual.stdout+actual.stderr,summary,step:summary.steps[0] as StepRow,rows};
+}
+type StepRow={name:string;verdict:string;reason:string;log:string;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
+/** What the full check and the landing read: the step rows, never the run's own verdict. */
+function consumers(summary:{steps:StepRow[];interrupted?:unknown;fail_fast?:boolean}){
+  const full=verdictOf(Object.fromEntries(summary.steps.map(row=>[row.name,row.verdict==='PASS'?'PASS':row.verdict==='FAIL'?'FAIL':'HELD'])));
+  return {full,landing:gateInterruption(summary as Parameters<typeof gateInterruption>[0]).state,failed:summary.steps.filter(row=>row.verdict==='FAIL').map(row=>row.name).sort()};
 }
 
 test('a step that writes <root>/.nts/x fails, by name',t=>{
@@ -213,7 +288,7 @@ test('a step that writes <root>/.nts/x fails, by name',t=>{
   assert.equal(status,1,output);
   assert.equal(step.verdict,'FAIL',output);
   assert.match(step.reason,/wrote inside the checked tree: created \.nts/);
-  assert.deepEqual(step.tree_writes.map((w:{path:string})=>w.path).sort(),['.','.nts','.nts/x']);
+  assert.deepEqual(step.tree_writes!.map(w=>w.path).sort(),['.','.nts','.nts/x']);
   assert.match(readFileSync(step.log,'utf8'),/tree write: created \.nts\/x inside the checked tree at /);
   assert.equal(summary.verdict,'red');
 });
@@ -234,20 +309,21 @@ test('a file made and removed again still fails the step, through its directory'
   assert.match(step.reason,/changed the membership of tooling\//);
 });
 
-test('a write with a preserved old mtime reds the run and blames no step alone',t=>{
+test('a write with a preserved old mtime is held against every step that ran, never pinned on one',t=>{
   const {status,output,step,summary}=gateRun(t,'tree-preserved',`fs.writeFileSync(root+'/copied','');fs.utimesSync(root+'/copied',new Date('2001-01-01'),new Date('2001-01-01'));`);
   assert.equal(status,1,output);
   // The root directory's own mtime is real and inside the step's window: its
   // membership change is the step's. The file's preserved time proves nothing.
   assert.equal(step.verdict,'FAIL',output);
-  assert.ok(!step.tree_writes.some((w:{path:string})=>w.path==='copied'),JSON.stringify(step.tree_writes));
+  assert.match(step.reason,/^wrote inside the checked tree: changed the membership of \.\/ and 1 more$/);
+  assert.deepEqual(step.tree_writes!.map(w=>[w.path,w.candidates??null]),[['.',null],['copied',['rustfmt']]]);
   assert.deepEqual(summary.tree_writes.shared.map((w:{path:string;candidates:string[]})=>[w.path,w.candidates]),[['copied',['rustfmt']]]);
   assert.match(output,/tree write: created copied inside the checked tree at 2001-01-01T00:00:00.000Z; written by one of: rustfmt/);
 });
 
 test('a write a known writer covers is reported with its issue and passes the step',t=>{
   const {status,output,step,summary}=gateRun(t,'tree-known',`fs.mkdirSync(root+'/results/suite',{recursive:true});fs.writeFileSync(root+'/results/suite/corpus.md','page');`,
-    [{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]);
+    {known:[{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]});
   assert.equal(status,0,output);
   assert.equal(step.verdict,'PASS',output);
   assert.ok(summary.tree_writes.known.some((w:{path:string;issue:number})=>w.path==='results/suite/corpus.md'&&w.issue===4242),JSON.stringify(summary.tree_writes));
@@ -258,12 +334,58 @@ test('a write a known writer covers is reported with its issue and passes the st
 
 test('an excepted step still fails by name for a write its entry does not cover',t=>{
   const {status,output,step,summary}=gateRun(t,'tree-known-and-not',`fs.mkdirSync(root+'/results/suite',{recursive:true});fs.writeFileSync(root+'/results/suite/corpus.md','page');fs.writeFileSync(root+'/results/suite/other.md','stray');`,
-    [{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]);
+    {known:[{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]});
   assert.equal(status,1,output);
   assert.equal(step.verdict,'FAIL',output);
   // The stray file, and the directories it keeps from being the known writer's alone.
   assert.match(step.reason,/wrote inside the checked tree: created results and 3 more/);
-  assert.deepEqual(step.tree_writes.map((w:{path:string})=>w.path).sort(),['.','results','results/suite','results/suite/other.md']);
+  assert.deepEqual(step.tree_writes!.map(w=>w.path).sort(),['.','results','results/suite','results/suite/other.md']);
   assert.ok(summary.tree_writes.known.some((w:{path:string})=>w.path==='results/suite/corpus.md'),JSON.stringify(summary.tree_writes));
   assert.equal(summary.verdict,'red');
+});
+
+test('a write while two steps run fails both, each naming the other, and the landing and the full check read red',t=>{
+  // rustfmt writes while format is known to run; format ends only after the write.
+  const {status,output,rows,summary}=gateRun(t,'tree-overlap',`
+if(step==='format'){fs.writeFileSync(run+'/format-started','');await until(run+'/written');}
+else{await until(run+'/format-started');fs.mkdirSync(root+'/.nts');fs.writeFileSync(root+'/.nts/deps.lock','lock');fs.writeFileSync(run+'/written','');}`,
+    {steps:'rustfmt format'});
+  assert.equal(status,1,output);
+  const shared=paths(summary.tree_writes.shared);
+  assert.ok(shared.includes('.nts/deps.lock'),JSON.stringify(summary.tree_writes));
+  for(const [name,other] of [['rustfmt','format'],['format','rustfmt']] as const){
+    const row=rows.get(name)!;
+    assert.equal(row.verdict,'FAIL',output);
+    assert.match(row.reason,new RegExp(`^wrote inside the checked tree, or one of ${other} did: `),row.reason);
+    assert.ok(row.tree_writes!.some(w=>w.path==='.nts/deps.lock'&&w.candidates!.join()==='format,rustfmt'),JSON.stringify(row.tree_writes));
+    assert.match(readFileSync(row.log,'utf8'),/tree write: created \.nts\/deps\.lock inside the checked tree at .*; written by one of: format, rustfmt/);
+  }
+  assert.deepEqual(consumers(summary),{full:'red',landing:'none',failed:['format','rustfmt']});
+});
+
+test('a step that makes a directory unreadable fails by name, and the walk still sees what it writes beside it',t=>{
+  let lockedRoot:string|undefined;
+  t.after(()=>{if(lockedRoot)chmodSync(join(lockedRoot,'locked'),0o755);});
+  const {status,output,step,summary}=gateRun(t,'tree-unreadable',`fs.mkdirSync(root+'/locked');fs.writeFileSync(root+'/locked/f','');fs.chmodSync(root+'/locked',0o000);fs.writeFileSync(root+'/beside','');`,
+    {before:root=>{lockedRoot=root;}});
+  chmodSync(join(lockedRoot!,'locked'),0o755);
+  assert.equal(status,1,output);
+  assert.equal(step.verdict,'FAIL',output);
+  assert.deepEqual(step.tree_writes!.map(w=>[w.change,w.path]).sort(),[['created','beside'],['modified','.'],['unreadable','locked']]);
+  assert.match(readFileSync(step.log,'utf8'),/tree write: made locked unreadable \(EACCES/);
+  assert.equal(summary.tree_writes.failure,null);
+  assert.deepEqual(consumers(summary).full,'red');
+});
+
+test('an entry unreadable before the first step holds the passing step, by name',t=>{
+  let lockedRoot:string|undefined;
+  t.after(()=>{if(lockedRoot)chmodSync(join(lockedRoot,'locked'),0o755);});
+  const {status,output,step,summary}=gateRun(t,'tree-unaudited','',{before:root=>{lockedRoot=root;mkdirSync(join(root,'locked'));chmodSync(join(root,'locked'),0o000);}});
+  chmodSync(join(lockedRoot!,'locked'),0o755);
+  assert.equal(status,1,output);
+  assert.equal(step.verdict,'INSTRUMENT',output);
+  assert.equal(step.instrument?.kind,'tree-audit');
+  assert.match(step.reason,/^tree audit: the tree audit cannot read locked \(EACCES.*\) before the first step$/);
+  assert.match(summary.tree_writes.failure,/cannot read locked/);
+  assert.deepEqual(consumers(summary),{full:'held',landing:'none',failed:[]});
 });

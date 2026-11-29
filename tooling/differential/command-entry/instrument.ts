@@ -1,7 +1,7 @@
 // Node-only step receipt protocol shared by handled and unhandled failures.
 import {renameSync,writeFileSync} from 'node:fs';
 
-export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-full'|'user-manager';step:string;attempt:string;reason:string;completedFailures?:number};
+export type InstrumentResult={version:1;verdict:'INSTRUMENT'|'FAIL'|'NOT RUN';kind:'memory-pressure'|'case-budget'|'hung'|'runaway'|'tooling-setup'|'tooling-cleanup'|'step-bound'|'selector-setup'|'disk-full'|'user-manager'|'tree-audit';step:string;attempt:string;reason:string;completedFailures?:number};
 export class ToolingInstrumentError extends Error{
   /** user-manager: the systemd user manager did not answer (gate/user-manager.ts). */
   readonly kind:'tooling-setup'|'tooling-cleanup'|'disk-full'|'user-manager';

@@ -147,7 +147,7 @@ import {programOracleHandoff} from '../differential/oracle-results.ts';
 import {programOracleDirectory} from '../differential/oracle-result-scope.ts';
 import {outsideSource} from './source-containment.ts';
 import {prepareGateDoctests} from './doctest-preparation.ts';
-import {TreeWriteAudit,describeWrite,knownWriteLines,sanctionedOutputs,sharedWriteLines,soleWriteReason} from './tree-writes.ts';
+import {TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -533,14 +533,37 @@ function finish(name, verdict, reason, extra = {}) {
   results.set(name, { verdict, reason, ...extra });
 }
 
-/** Writes pinned on `name` alone fail it, whatever it ended as: the tree is the change under test, read by concurrent steps. */
+/**
+ * Writes the audit holds against `name` fail it, whatever it ended as: the
+ * tree is the change under test, read by concurrent steps. A write pinned on
+ * it alone, or one it is a possible writer of with the others named, so the
+ * landing stops at the first and a culprit search sees a red step.
+ * @param {string} name
+ */
 function failTreeWrites(name) {
-  const writes = treeAudit?.takeSole(name) ?? [];
-  if (!writes.length) return;
+  const writes = treeAudit?.takeWrites(name) ?? { sole: [], shared: [] };
+  if (!writes.sole.length && !writes.shared.length) return;
   const r = results.get(name) ?? { verdict: "NOT RUN", reason: "never scheduled" };
-  if (r.log) { try { appendFileSync(r.log, `\n${writes.map(write => `tree write: ${describeWrite(write)}`).join("\n")}\n`); } catch (error) { if (isCommandExit(error)) throw error; } }
+  if (r.log) { try { appendFileSync(r.log, `\n${stepWriteLines(writes).join("\n")}\n`); } catch (error) { if (isCommandExit(error)) throw error; } }
   const also = r.verdict === "PASS" ? "" : `; it also ended ${r.verdict}${r.reason ? `: ${r.reason}` : ""}`;
-  results.set(name, { ...r, verdict: "FAIL", reason: soleWriteReason(writes) + also, tree_writes: writes });
+  results.set(name, { ...r, verdict: "FAIL", reason: stepWriteReason(name, writes) + also, tree_writes: [...writes.sole, ...writes.shared] });
+}
+
+/**
+ * An audit that could not list the tree, or a write after the last step
+ * drained, proves nothing about the change: the run's passing steps are held
+ * by name rather than passed.
+ */
+function holdUnaudited() {
+  if (!treeAudit) return;
+  const outside = treeAudit.unattributed;
+  const reason = treeAudit.failure ? `tree audit: ${treeAudit.failure}`
+    : outside.length ? `tree audit: something outside the run wrote the checked tree after the last step drained: ${outside.map(write => write.path).slice(0, 3).join(", ")}${outside.length > 3 ? ` and ${outside.length - 3} more` : ""}` : undefined;
+  if (!reason) return;
+  // Every planned step has its row by now (writeSummary).
+  for (const [name, r] of results) {
+    if (r.verdict === "PASS") results.set(name, { ...r, verdict: "INSTRUMENT", reason, instrument: { kind: "tree-audit", verdict: "INSTRUMENT", reason } });
+  }
 }
 
 function report(name) {
@@ -1740,9 +1763,10 @@ function start(step, slots, rider = false) {
     let stepDiagnostics;
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
-    // Drained: nothing of it can write the tree any more.
+    // Drained: nothing of it can write the tree any more. The listing runs
+    // while the rest of its end is recorded; its verdict waits for it.
     treeAudit?.ended(step.name);
-    treeAudit?.scan();
+    const scanned = treeAudit?.scan();
     lifecycle?.finished(step.name);
     const wall = (Date.now() - started) / 1000;
     let gnuTime,measurement;
@@ -1839,6 +1863,7 @@ function start(step, slots, rider = false) {
       const {verdict,reason,instrument:outcome}=completedStep(code,signal,text,instrument);
       finish(step.name,verdict,reason,outcome?{...extra,instrument:outcome}:extra);
     }
+    await scanned;
     failTreeWrites(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
@@ -1960,8 +1985,9 @@ async function writeSummary() {
   if (!identities.nts) identify(false);
   identities.node = process.version;
   for (const name of plan) if (!results.has(name)) finish(name, "NOT RUN", interrupted ?? "never scheduled", interrupted ? { stopped: true } : {});
-  treeAudit?.scan();
+  await treeAudit?.scan();
   for (const name of treeAudit?.unclaimed() ?? []) failTreeWrites(name);
+  holdUnaudited();
 
   const slow = slower();
   if (TIME_STRICT) {
@@ -2306,6 +2332,16 @@ if (!stopping && !setupFailure && !dependencySealFailure) {
     catch (error) { if (isCommandExit(error)) throw error; setupFailure = `memory phase channel: ${String(error)}`; }
   }
   pending = order(plan);
+  // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
+  // A tree that is no checkout of its own tracks nothing; a checkout that cannot
+  // list its files fails the audit. The baseline is listed while the run still
+  // prepares, so no step can start before it.
+  const tracked = existsSync(join(ROOT, ".git"))
+    ? spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }) : null;
+  treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
+    tracked: tracked === null ? new Set() : tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
+      : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
+  await treeAudit.begin();
 }
 preparing = false;
 process.stdout.write(
@@ -2325,15 +2361,6 @@ if (stopping) {
   for (const name of plan) finish(name,verdict,reason,{instrument});
   done();
 } else {
-  // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
-  // A tree that is no checkout of its own tracks nothing; a checkout that cannot
-  // list its files fails the audit.
-  const tracked = existsSync(join(ROOT, ".git"))
-    ? spawnSync("git", gitArguments(["-C", ROOT, "ls-files", "-z"]), { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }) : null;
-  treeAudit = new TreeWriteAudit(ROOT, { excluded: sanctionedOutputs(ROOT, target),
-    tracked: tracked === null ? new Set() : tracked.status === 0 ? new Set(tracked.stdout.split("\0").filter(Boolean))
-      : { error: `git ls-files ${tracked.error ? tracked.error.message : `exited ${tracked.status}: ${tracked.stderr.trim()}`}` } });
-  treeAudit.begin();
   schedule();
 }
 await runClosed;

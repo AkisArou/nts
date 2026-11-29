@@ -12,17 +12,26 @@
 // after its scope drained, and compares each listing with the one before.
 // The walk is `lstat` only: a link is recorded by its target text and never
 // followed, so `third_party/*` links into the main checkout are one entry each.
-// A directory's own mtime is part of its entry, so a file created and removed
-// between two listings still shows as its directory's membership change.
+// It is asynchronous, a bounded number of file system calls at a time, so the
+// runner keeps starting steps, timing bounds and sampling memory while it
+// walks. A directory's own mtime is part of its entry, so a file created and
+// removed between two listings still shows as its directory's membership
+// change. A directory the walk cannot enter is a change of its own, dated by
+// its ctime (a mode change moves ctime, not mtime), and the walk goes on
+// around it; what it hides is not reported again as removed.
 //
-// **A change is pinned on one step only when its timestamp proves it.** Its
-// time (the entry's mtime; for a removal, its parent's) must fall after the
-// previous listing began and before this one ended, and inside exactly one
-// step's window. Anything else -- windows that overlap at that moment, or a
-// time outside the interval, as `cp -a` or `tar` preserve it -- is named with
-// every step that ran in the interval as a candidate, and makes the run red
-// without failing any one of them. An entry the walk cannot read fails the
-// audit by name; it is never skipped.
+// **Every write fails a step, and a change is pinned on one step only when its
+// timestamp proves it.** Its time (the entry's mtime; for a removal, its
+// nearest surviving ancestor's) must fall after the previous listing began and
+// before this one ended, and inside exactly one step's window. That step fails
+// with the write. Anything else -- windows that overlap at that moment, or a
+// time outside the interval, as `cp -a` or `tar` preserve it -- fails every
+// step that ran in the interval, each naming the others as the other possible
+// writers: a landing stops at the first, and a culprit search sees a red
+// step. A write no step can have made (after the last step drained) and an
+// audit that cannot list the tree at all (its root, the tracked files, or an
+// entry unreadable before the first step) prove nothing about the change: the
+// runner holds the run's passing steps by name instead (run.mjs).
 //
 // **Known writers wait on their own fixes, and the list only shrinks.**
 // `KNOWN_WRITERS` names each writer the audit found when it was introduced:
@@ -30,12 +39,13 @@
 // reported, with that issue, and changes no verdict; any other write is red.
 // Each writer's fix deletes its entry in the same commit.
 
-import { lstatSync, readdirSync, readlinkSync } from "node:fs";
+import { lstat, readdir, readlink } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
 
-export type TreeEntry = { kind: "file" | "directory" | "link" | "other"; size: number; mtimeNs: bigint; ino: bigint; link?: string };
+/** An entry's identity; `unreadable` says why the walk could not enter or read it. */
+export type TreeEntry = { kind: "file" | "directory" | "link" | "other"; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; link?: string; unreadable?: string };
 export type TreeListing = Map<string, TreeEntry>;
-export type TreeChange = { path: string; change: "created" | "modified" | "removed"; kind: TreeEntry["kind"]; atMs: number | null };
+export type TreeChange = { path: string; change: "created" | "modified" | "removed" | "unreadable"; kind: TreeEntry["kind"]; atMs: number | null; reason?: string };
 export type SharedWrite = TreeChange & { candidates: string[] };
 export type KnownWrite = TreeChange & { candidates: string[]; issue: number; tracked: boolean };
 
@@ -60,13 +70,6 @@ export const KNOWN_WRITERS: readonly KnownWriter[] = [
     "tests/interop/ts-from-java/target/**",
     "tests/interop/macos-spm/.build/**",
   ] },
-  // check-refusals.sh probes each claim by rewriting the tracked source in place.
-  { issue: 1185, steps: ["interop"], paths: [
-    "tests/interop/android-shape/src/refused.ts",
-    "tests/interop/android-shape/src/refused.ts.probing",
-    "tests/interop/java-from-ts/src/refused.ts",
-    "tests/interop/java-from-ts/src/refused.ts.probing",
-  ] },
 ];
 
 /** A `KnownWriter` path pattern as an anchored expression over tree-relative paths. */
@@ -84,33 +87,40 @@ export function knownPathPattern(pattern: string): RegExp {
   return new RegExp(`^${source}$`);
 }
 
-type Placed = { path: string; kind: TreeEntry["kind"]; candidates: readonly string[] };
+type Placed = { path: string; change: TreeChange["change"]; kind: TreeEntry["kind"]; candidates: readonly string[] };
 
 /**
  * The writes a known writer covers, each with its issue. A write is covered
  * when its path matches one of the writer's patterns and one of the writer's
  * steps could have made it. A directory that changed is covered when at least
  * one entry directly in it changed in the same listing and every such entry
- * is covered: a directory that only gained a known writer's output is that
- * writer's, and one whose change shows no entry proves nothing.
+ * is covered; a directory that stayed but changed its membership needs one of
+ * them to be a covered creation or removal, which is what moves its mtime. A
+ * directory that only gained a known writer's output is that writer's, and
+ * one whose change shows no entry proves nothing. What stays hidden: another
+ * step creating and removing an entry in that same directory within the same
+ * interval, which leaves no entry of its own. An entry the walk cannot read
+ * is never covered: it hides what is below it.
  */
 export function coveredWrites(changes: readonly Placed[], writers: readonly KnownWriter[]): Map<string, number> {
   const matchers = writers.map(writer => ({ writer, patterns: writer.paths.map(knownPathPattern) }));
-  const children = new Map<string, string[]>();
+  const children = new Map<string, Placed[]>();
   for (const change of changes) {
     if (change.path === ".") continue;
     const parent = parentOf(change.path);
-    children.set(parent, [...children.get(parent) ?? [], change.path]);
+    children.set(parent, [...children.get(parent) ?? [], change]);
   }
   const depth = (path: string) => path === "." ? 0 : path.split("/").length;
   const covered = new Map<string, number>();
   for (const change of [...changes].sort((a, b) => depth(b.path) - depth(a.path))) {
+    if (change.change === "unreadable") continue;
     const match = matchers.find(({ writer, patterns }) =>
       patterns.some(p => p.test(change.path)) && writer.steps.some(step => change.candidates.includes(step)));
     if (match) { covered.set(change.path, match.writer.issue); continue; }
     if (change.kind !== "directory") continue;
     const inside = children.get(change.path) ?? [];
-    if (inside.length > 0 && inside.every(path => covered.has(path))) covered.set(change.path, covered.get(inside[0]!)!);
+    const explained = change.change !== "modified" || inside.some(child => child.change === "created" || child.change === "removed");
+    if (inside.length > 0 && explained && inside.every(child => covered.has(child.path))) covered.set(change.path, covered.get(inside[0]!.path)!);
   }
   return covered;
 }
@@ -126,64 +136,101 @@ export function sanctionedOutputs(root: string, target: string): string[] {
 
 export class TreeAuditError extends Error {}
 
-/** Every entry under `root` but the excluded relative paths, without following a link. */
-export function listTree(root: string, excluded: readonly string[]): TreeListing {
+/** At most `width` calls in flight: the runner's own file system calls share libuv's pool with the walk. */
+function limiter(width: number): <T>(call: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async call => {
+    if (active >= width) await new Promise<void>(resolve => waiting.push(resolve));
+    active++;
+    try { return await call(); }
+    finally { active--; waiting.shift()?.(); }
+  };
+}
+
+const gone = (error: unknown) => { const code = (error as NodeJS.ErrnoException).code; return code === "ENOENT" || code === "ENOTDIR"; };
+const why = (error: unknown) => (error as Error).message;
+
+/**
+ * Every entry under `root` but the excluded relative paths, without following
+ * a link. A directory the walk cannot enter, or whose entries it cannot stat,
+ * is listed with `unreadable` and nothing below it; only the root itself
+ * unreadable fails the listing.
+ */
+export async function listTree(root: string, excluded: readonly string[], width = 16): Promise<TreeListing> {
   const skip = new Set(excluded);
   const listing: TreeListing = new Map();
-  const visit = (dir: string, rel: string) => {
+  const call = limiter(width);
+  const entryOf = (stat: import("node:fs").BigIntStats): TreeEntry => {
+    const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
+    return { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino };
+  };
+  const unreadable = (rel: string, error: unknown) => {
+    if (rel === "") throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${why(error)}`);
+    const entry = listing.get(rel);
+    if (entry) entry.unreadable ??= why(error);
+  };
+  const visit = async (dir: string, rel: string): Promise<void> => {
     let names: string[];
-    try { names = readdirSync(dir); }
-    catch (error) {
-      // Removed while it was walked: its parent's mtime carries the change.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT" && rel !== "") return;
-      throw new TreeAuditError(`the tree audit cannot read ${rel || "."}: ${(error as Error).message}`);
-    }
-    for (const name of names) {
+    // Removed while it was walked: its parent's mtime carries the change.
+    try { names = await call(() => readdir(dir)); }
+    catch (error) { if (gone(error) && rel !== "") return; unreadable(rel, error); return; }
+    await Promise.all(names.map(async name => {
       const path = rel === "" ? name : `${rel}/${name}`;
-      if (skip.has(path)) continue;
+      if (skip.has(path)) return;
       const full = join(dir, name);
       let stat;
-      try { stat = lstatSync(full, { bigint: true }); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw new TreeAuditError(`the tree audit cannot read ${path}: ${(error as Error).message}`);
-      }
-      const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
-      const entry: TreeEntry = { kind, size: kind === "directory" ? 0 : Number(stat.size), mtimeNs: stat.mtimeNs, ino: stat.ino };
-      if (kind === "link") {
-        try { entry.link = readlinkSync(full); }
-        catch (error) { throw new TreeAuditError(`the tree audit cannot read link ${path}: ${(error as Error).message}`); }
-      }
+      try { stat = await call(() => lstat(full, { bigint: true })); }
+      // An entry that cannot be stat'ed is the directory's: it lost search permission.
+      catch (error) { if (!gone(error)) unreadable(rel, error); return; }
+      const entry = entryOf(stat);
       listing.set(path, entry);
-      if (kind === "directory") visit(full, path);
-    }
+      if (entry.kind === "link") {
+        try { entry.link = await call(() => readlink(full)); }
+        catch (error) { if (gone(error)) listing.delete(path); else entry.unreadable = why(error); }
+      } else if (entry.kind === "directory") await visit(full, path);
+    }));
   };
   // The root's own mtime: an entry created and removed directly in it.
-  try {
-    const stat = lstatSync(root, { bigint: true });
-    listing.set(".", { kind: "directory", size: 0, mtimeNs: stat.mtimeNs, ino: stat.ino });
-  } catch (error) { throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${(error as Error).message}`); }
-  visit(root, "");
+  try { listing.set(".", entryOf(await lstat(root, { bigint: true }))); }
+  catch (error) { throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${why(error)}`); }
+  await visit(root, "");
+  if (listing.get(".")!.unreadable) throw new TreeAuditError(`the tree audit cannot read the tree ${root}: ${listing.get(".")!.unreadable}`);
+  // What an unreadable directory holds is unknown, not listed: a sibling's
+  // walk may have listed some of it before the directory refused.
+  const hidden = [...listing].filter(([, entry]) => entry.unreadable && entry.kind === "directory").map(([path]) => `${path}/`);
+  if (hidden.length) for (const path of [...listing.keys()]) if (hidden.some(prefix => path.startsWith(prefix))) listing.delete(path);
   return listing;
 }
 
 const same = (a: TreeEntry, b: TreeEntry) =>
-  a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ino === b.ino && a.link === b.link;
+  a.kind === b.kind && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ino === b.ino && a.link === b.link && a.unreadable === b.unreadable;
 const ms = (ns: bigint) => Number(ns / 1_000_000n);
 const parentOf = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ".";
 
 /** What differs between two listings, each change with the time its entry says it happened. */
 export function diffListings(before: TreeListing, after: TreeListing): TreeChange[] {
   const changes: TreeChange[] = [];
+  // An entry below a directory now unreadable is hidden, not removed.
+  const hiddenBy = (path: string) => {
+    for (let parent = parentOf(path); ; parent = parentOf(parent)) {
+      if (after.get(parent)?.unreadable) return true;
+      if (parent === ".") return false;
+    }
+  };
   for (const [path, entry] of after) {
     const was = before.get(path);
-    if (!was) changes.push({ path, change: "created", kind: entry.kind, atMs: ms(entry.mtimeNs) });
-    else if (!same(was, entry)) changes.push({ path, change: "modified", kind: entry.kind, atMs: ms(entry.mtimeNs) });
+    if (entry.unreadable && !was?.unreadable) changes.push({ path, change: "unreadable", kind: entry.kind, atMs: ms(entry.ctimeNs), reason: entry.unreadable });
+    else if (!was) changes.push({ path, change: "created", kind: entry.kind, atMs: ms(entry.mtimeNs) });
+    else if (!same(was, entry)) changes.push({ path, change: "modified", kind: entry.kind, atMs: ms(was.unreadable ? entry.ctimeNs : entry.mtimeNs) });
   }
   for (const [path, was] of before) {
-    if (after.has(path)) continue;
-    const parent = after.get(parentOf(path));
-    changes.push({ path, change: "removed", kind: was.kind, atMs: parent ? ms(parent.mtimeNs) : null });
+    if (after.has(path) || hiddenBy(path)) continue;
+    // A removed directory's entries went with it: date them all by what survived.
+    let parent = parentOf(path);
+    while (!after.has(parent) && parent !== ".") parent = parentOf(parent);
+    const survivor = after.get(parent);
+    changes.push({ path, change: "removed", kind: was.kind, atMs: survivor ? ms(survivor.mtimeNs) : null });
   }
   // What a reader notices first: entries that appeared or went, then content,
   // then a directory whose membership moved (often only the parent of those).
@@ -196,31 +243,38 @@ type Window = { start: number; end: number | null };
 export type TreeWriteAuditOptions = {
   excluded: readonly string[];
   clock?: () => number;
-  list?: (root: string, excluded: readonly string[]) => TreeListing;
+  list?: (root: string, excluded: readonly string[]) => TreeListing | Promise<TreeListing>;
   known?: readonly KnownWriter[];
   /** The tree's tracked files (`git ls-files`), or why they could not be listed. */
   tracked?: ReadonlySet<string> | { error: string };
 };
+
+/** What the audit holds against one step: writes proved its own, and writes it is one possible writer of. */
+export type StepWrites = { sole: TreeChange[]; shared: SharedWrite[] };
 
 /** The run's tree listings, and the writes they pinned on steps. */
 export class TreeWriteAudit {
   readonly root: string;
   readonly excluded: readonly string[];
   readonly #clock: () => number;
-  readonly #list: (root: string, excluded: readonly string[]) => TreeListing;
+  readonly #list: (root: string, excluded: readonly string[]) => TreeListing | Promise<TreeListing>;
   #listing: TreeListing | undefined;
   #listedFrom = 0;
   readonly #windows = new Map<string, Window>();
-  readonly #sole = new Map<string, TreeChange[]>();
+  readonly #held = new Map<string, StepWrites>();
+  /** Writes no single step is proved to have made: each fails every candidate. */
   readonly shared: SharedWrite[] = [];
   /** Writes a known writer covers: reported with its issue, no verdict changed. */
   readonly known: KnownWrite[] = [];
   readonly #writers: readonly KnownWriter[];
   readonly #tracked: ReadonlySet<string> | { error: string };
-  /** The first listing that could not be read: the audit's own failure. */
+  /** Why the audit could not list the tree: the run proves nothing about it. */
   failure: string | undefined;
   /** Each listing's duration, for the run's summary. */
   readonly walksMs: number[] = [];
+  /** The listing in progress, and the one queued behind it that every later request joins. */
+  #walking: Promise<void> = Promise.resolve();
+  #queued: Promise<void> | undefined;
 
   constructor(root: string, options: TreeWriteAuditOptions) {
     this.root = root;
@@ -232,13 +286,21 @@ export class TreeWriteAudit {
   }
 
   /** The baseline: whatever the tree holds before the first step starts is not a step's write. */
-  begin(): void {
+  async begin(): Promise<void> {
     // An excused write to a tracked file is named as one; unknown tracking would hide it.
     if ("error" in this.#tracked) { this.failure ??= `the tree audit cannot list the tracked files: ${this.#tracked.error}`; return; }
     const from = this.#clock();
-    try { this.#listing = this.#list(this.root, this.excluded); }
+    let listing: TreeListing;
+    try { listing = await this.#list(this.root, this.excluded); }
     catch (error) { this.#fail(error); return; }
     this.walksMs.push(this.#clock() - from);
+    // Unreadable before any step ran: what it hides cannot be compared later.
+    const unreadable = [...listing].filter(([, entry]) => entry.unreadable);
+    if (unreadable.length) {
+      this.failure ??= `the tree audit cannot read ${unreadable.map(([path, entry]) => `${path} (${entry.unreadable})`).join(", ")} before the first step`;
+      return;
+    }
+    this.#listing = listing;
     this.#listedFrom = from;
   }
 
@@ -251,12 +313,27 @@ export class TreeWriteAudit {
     if (window && window.end === null) window.end = this.#clock();
   }
 
-  /** List the tree again and pin what changed since the last listing. */
-  scan(): void {
+  /**
+   * A listing that starts after this call, compared with the one before. One
+   * listing at a time: requests made while one runs share the next. It never
+   * rejects; a listing that fails is the audit's `failure`.
+   */
+  scan(): Promise<void> {
+    if (this.#queued) return this.#queued;
+    const queued = this.#walking.then(() => {
+      this.#queued = undefined;
+      this.#walking = this.#scanOnce().catch(error => { this.failure ??= `the tree audit failed: ${why(error)}`; });
+      return this.#walking;
+    });
+    this.#queued = queued;
+    return queued;
+  }
+
+  async #scanOnce(): Promise<void> {
     if (!this.#listing || this.failure) return;
     const from = this.#clock();
     let now: TreeListing;
-    try { now = this.#list(this.root, this.excluded); }
+    try { now = await this.#list(this.root, this.excluded); }
     catch (error) { this.#fail(error); return; }
     const to = this.#clock();
     this.walksMs.push(to - from);
@@ -269,28 +346,39 @@ export class TreeWriteAudit {
         active.filter(name => { const w = this.#windows.get(name)!; return w.start <= at && (w.end === null || at <= w.end); });
       return { change, holders, candidates: holders.length === 1 ? holders : [...active].sort() };
     });
-    const covered = coveredWrites(placed.map(({ change, candidates }) => ({ path: change.path, kind: change.kind, candidates })), this.#writers);
+    const covered = coveredWrites(placed.map(({ change, candidates }) => ({ path: change.path, change: change.change, kind: change.kind, candidates })), this.#writers);
     for (const { change, holders, candidates } of placed) {
       const issue = covered.get(change.path);
       if (issue !== undefined) this.known.push({ ...change, candidates, issue, tracked: this.#isTracked(change.path) });
-      else if (holders.length === 1) {
-        const step = holders[0]!;
-        this.#sole.set(step, [...this.#sole.get(step) ?? [], change]);
-      } else this.shared.push({ ...change, candidates });
+      else if (holders.length === 1) this.#hold(holders[0]!).sole.push(change);
+      else {
+        const write = { ...change, candidates };
+        this.shared.push(write);
+        for (const step of candidates) this.#hold(step).shared.push(write);
+      }
     }
     this.#listing = now;
     this.#listedFrom = from;
   }
 
-  /** The writes pinned on `step` alone, handed over once. */
-  takeSole(step: string): TreeChange[] {
-    const writes = this.#sole.get(step) ?? [];
-    this.#sole.delete(step);
+  #hold(step: string): StepWrites {
+    let held = this.#held.get(step);
+    if (!held) this.#held.set(step, held = { sole: [], shared: [] });
+    return held;
+  }
+
+  /** The writes held against `step`, handed over once. */
+  takeWrites(step: string): StepWrites {
+    const writes = this.#held.get(step) ?? { sole: [], shared: [] };
+    this.#held.delete(step);
     return writes;
   }
 
-  /** Steps still holding pinned writes no `takeSole` consumed (a run that stopped before they ended). */
-  unclaimed(): string[] { return [...this.#sole.keys()].sort(); }
+  /** Steps still holding writes no `takeWrites` consumed: a later listing named a step that had already ended. */
+  unclaimed(): string[] { return [...this.#held.keys()].sort(); }
+
+  /** Writes made when no step ran: something outside the run wrote the tree. */
+  get unattributed(): SharedWrite[] { return this.shared.filter(write => write.candidates.length === 0); }
 
   /** Whether the audit says nothing against the run as a whole. */
   get clean(): boolean { return this.failure === undefined && this.shared.length === 0; }
@@ -304,25 +392,42 @@ export class TreeWriteAudit {
 }
 
 const when = (atMs: number | null) => atMs === null ? "at an unknown time" : `at ${new Date(atMs).toISOString()}`;
+const what = (change: TreeChange) =>
+  change.change === "unreadable" ? `made ${change.path} unreadable (${change.reason})`
+    : change.change === "modified" && change.kind === "directory" ? `changed the membership of ${change.path}/` : `${change.change} ${change.path}`;
 
 /** One line per write, for a step's log and the run's summary. */
 export function describeWrite(change: TreeChange): string {
-  const what = change.change === "modified" && change.kind === "directory" ? `changed the membership of ${change.path}/` : `${change.change} ${change.path}`;
-  return `${what} inside the checked tree ${when(change.atMs)}`;
+  return `${what(change)} inside the checked tree ${when(change.atMs)}`;
 }
 
-/** The reason a step fails for its writes. */
-export function soleWriteReason(writes: readonly TreeChange[]): string {
-  const first = writes[0]!;
-  const what = first.change === "modified" && first.kind === "directory" ? `changed the membership of ${first.path}/` : `${first.change} ${first.path}`;
-  return `wrote inside the checked tree: ${what}${writes.length > 1 ? ` and ${writes.length - 1} more` : ""}`;
+/**
+ * The reason a step fails for what the audit holds against it: its own
+ * writes first, then the writes it may have made, with the other steps that
+ * may have made them.
+ */
+export function stepWriteReason(step: string, writes: StepWrites): string {
+  const all = [...writes.sole, ...writes.shared];
+  const first = all[0]!;
+  const more = all.length > 1 ? ` and ${all.length - 1} more` : "";
+  if (writes.sole.length) return `wrote inside the checked tree: ${what(first)}${more}`;
+  const others = [...new Set(writes.shared.flatMap(write => write.candidates))].filter(name => name !== step).sort();
+  return `wrote inside the checked tree, or one of ${others.join(", ")} did: ${what(first)}${more}`;
+}
+
+/** A step log's lines for what the audit holds against it. */
+export function stepWriteLines(writes: StepWrites): string[] {
+  return [
+    ...writes.sole.map(write => `tree write: ${describeWrite(write)}`),
+    ...writes.shared.map(write => `tree write: ${describeWrite(write)}; written by one of: ${write.candidates.join(", ")}`),
+  ];
 }
 
 /** The run-level lines for writes no single step is proved to have made, and for the audit's own failure. */
 export function sharedWriteLines(audit: TreeWriteAudit): string[] {
   const lines = audit.shared.map(write =>
-    `tree write: ${describeWrite(write)}; written by one of: ${write.candidates.join(", ") || "no step (before the first step or after the last)"}`);
-  if (audit.failure) lines.push(`tree audit: ${audit.failure}`);
+    `tree write: ${describeWrite(write)}; written by one of: ${write.candidates.join(", ") || "no step (after the last step drained): the run's passing steps are held"}`);
+  if (audit.failure) lines.push(`tree audit: ${audit.failure}; the run's passing steps are held`);
   return lines;
 }
 
