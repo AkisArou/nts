@@ -177,30 +177,23 @@ test("a row unsteady on three consecutive accepted revisions is red by name", ()
   assert.deepEqual(steady.streaks, {});
 });
 
-test("an agreeing repeat decides nothing for a row already shown unsteady, or declared so", () => {
+test("an agreeing repeat decides nothing for a declared row, and still decides an undeclared one", () => {
   // symbol-keyed-map's own C counts (docs/records/native-counts-proof-1083.md):
   // base at one mode, and a first count and repeat that agree at another.
   const was = base({ [fib]: { instructions: 472069, reps: 1 }, [loop]: { instructions: 472069, reps: 1 } });
   const observations = new Map([[fib, counted(512047, 1)], [loop, counted(512047, 1)]]);
   const repeats = new Map([[fib, counted(512042, 1)], [loop, counted(512042, 1)]]);
-  const run = (streaks: Record<string, number>, known: ReadonlyMap<string, { issue: number; why: string }> = new Map()) =>
-    compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib, loop), observations, repeats, streaks, known, band: 1 });
-  // Control: with no history and no declaration, the agreeing pair is a rise.
-  const plain = run({});
-  assert.deepEqual(plain.rose.map(line => line.path).sort(), [fib, loop].sort());
-  // Unsteady on the base's last revision: unsteady again, and the base row stays.
-  const shown = run({ [fib]: 1 });
-  assert.deepEqual(shown.rose.map(line => line.path), [loop]);
-  assert.match(shown.unsteady[0]!.text, /its repeat agrees \(512042 per op\), but the row was unsteady on the base's last 1 accepted revision.*unsteady for 2 accepted revision/);
-  assert.equal(shown.snapshot.rows.find(row => row.path === fib)!.value.instructions, 472069);
-  assert.equal(shown.streaks[fib], 2);
-  // Its streak still reds it on the third revision running.
-  assert.equal(run({ [fib]: UNSTEADY_LIMIT - 1 }).stuck[0]?.path, fib);
-  // Declared with its issue: unsteady on every run, never red by streak, and an agreeing drop moves no base either.
   const known = new Map([[fib, { issue: 1178, why: "address-keyed hashing" }]]);
-  const declared = run({ [fib]: UNSTEADY_LIMIT + 4 }, known);
+  const run = (streaks: Record<string, number>, declared: ReadonlyMap<string, { issue: number; why: string }> = known) =>
+    compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib, loop), observations, repeats, streaks, known: declared, band: 1 });
+  // Control: undeclared, the agreeing pair is a rise.
+  assert.deepEqual(run({}, new Map()).rose.map(line => line.path).sort(), [fib, loop].sort());
+  // Declared with its issue: unsteady on every run, never red by streak; the undeclared row beside it still rises.
+  const declared = run({ [fib]: UNSTEADY_LIMIT + 4, [loop]: 1 });
   assert.deepEqual([declared.rose.map(line => line.path), declared.stuck.length, declared.unsteady.map(line => line.path)], [[loop], 0, [fib]]);
-  assert.match(declared.unsteady[0]!.text, /known unsteady \(#1178: address-keyed hashing\)/);
+  assert.match(declared.unsteady[0]!.text, /its repeat agrees \(512042 per op\), but the row is known unsteady \(#1178: address-keyed hashing\)/);
+  assert.equal(declared.snapshot.rows.find(row => row.path === fib)!.value.instructions, 472069);
+  // An agreeing drop of a declared row moves no base either.
   const dropped = compareCounts({ backend: "c", base: base({ [fib]: { instructions: 512047, reps: 1 } }), revision: NOW, identities: identities(fib),
     observations: new Map([[fib, counted(472069, 1)]]), repeats: new Map([[fib, counted(472066, 1)]]), known, band: 1 });
   assert.deepEqual([dropped.dropped.length, dropped.unsteady.length, dropped.snapshot.rows[0]!.value.instructions], [0, 1, 512047]);
@@ -208,4 +201,30 @@ test("an agreeing repeat decides nothing for a row already shown unsteady, or de
   const steady = compareCounts({ backend: "c", base: was, revision: NOW, identities: identities(fib), observations: new Map([[fib, counted(472069, 1)]]),
     streaks: { [fib]: 2 }, known, band: 1 });
   assert.deepEqual([steady.kept, steady.streaks], [1, {}]);
+});
+
+test("one stray disagreement never stops a real change from moving an undeclared row's base", () => {
+  // Accept each passing revision's snapshot and streaks as the full check
+  // does, and count the same row through a disagreement and then a real move.
+  const sequence = (moves: [number, number][]) => {
+    let snapshot = base({ [fib]: { instructions: 10_000_000, reps: 10 } }), streaks: Record<string, number> = {};
+    return moves.map(([first, repeat]) => {
+      const result = compareCounts({ backend: "c", base: snapshot, revision: NOW, identities: identities(fib),
+        observations: new Map([[fib, counted(first)]]), repeats: new Map([[fib, counted(repeat)]]), streaks, band: 1 });
+      const verdict = verdictOf([result]);
+      if (verdict === "pass") { snapshot = result.snapshot; streaks = result.streaks; }
+      return [verdict, result.dropped.length ? "dropped" : result.unsteady.length ? "unsteady" : result.stuck.length ? "stuck" : "kept",
+        snapshot.rows[0]!.value.instructions, streaks[fib] ?? 0];
+    });
+  };
+  // b: one transient disagreement; c: a real 10% improvement; d-f: the improved code.
+  const improved: [number, number][] = [[10_500_000, 10_000_000], [9_000_000, 9_000_000], [9_000_000, 9_000_000], [9_000_000, 9_000_000], [9_000_000, 9_000_000]];
+  assert.deepEqual(sequence(improved), [["pass", "unsteady", 10_000_000, 1], ["pass", "dropped", 9_000_000, 0],
+    ["pass", "kept", 9_000_000, 0], ["pass", "kept", 9_000_000, 0], ["pass", "kept", 9_000_000, 0]]);
+  // Control: the same sequence without the disagreement.
+  assert.deepEqual(sequence(improved.slice(1)), [["pass", "dropped", 9_000_000, 0], ["pass", "kept", 9_000_000, 0], ["pass", "kept", 9_000_000, 0], ["pass", "kept", 9_000_000, 0]]);
+  // A real rise after a disagreement is red at its own revision, as a rise.
+  const rose = compareCounts({ backend: "c", base: base({ [fib]: { instructions: 10_000_000, reps: 10 } }), revision: NOW, identities: identities(fib),
+    observations: new Map([[fib, counted(11_000_000)]]), repeats: new Map([[fib, counted(11_000_000)]]), streaks: { [fib]: 1 }, band: 1 });
+  assert.deepEqual([verdictOf([rose]), rose.rose.length, rose.stuck.length], ["fail", 1, 0]);
 });

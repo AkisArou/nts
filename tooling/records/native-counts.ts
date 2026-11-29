@@ -151,13 +151,16 @@ export function movedRows({ base, identities, observations, band }: {
  * accepting run's): a row unsteady on UNSTEADY_LIMIT consecutive accepted
  * revisions, this one included, is red by name.
  *
- * An agreeing repeat proves nothing of a row already shown to take more than
- * one value: both counts can land in the same mode that is not the base's.
- * So a moved row is unsteady again, never a decided rise or drop, while the
- * base's history shows it unsteady (its streak is above zero), and always
- * when `known` declares it (KNOWN_UNSTEADY, each with its open issue). A
- * declared row is named in every run with its issue and is never red by
- * streak: the issue already says the gate is blind to it until fixed.
+ * An agreeing repeat proves nothing of a row known to take more than one
+ * value: both counts can land in the same mode that is not the base's. So a
+ * moved row that `known` declares (KNOWN_UNSTEADY, each with its open issue)
+ * is unsteady on every move, never a decided rise or drop, is named in every
+ * run with its issue, and is never red by streak: the issue already says
+ * the gate is blind to it until fixed. An undeclared row's streak counts
+ * only disagreeing pairs, so a row newly shown to take several values is
+ * named and then red by name until it is declared or fixed; an agreeing
+ * pair still decides its move, so one stray disagreement never stops a real
+ * change from moving its base.
  */
 export function compareCounts({ backend, base, revision, identities, observations, repeats = new Map(), streaks = {}, known = new Map(), band }: {
   backend: CountBackend; base: CountSnapshot | null; revision: string;
@@ -194,12 +197,12 @@ export function compareCounts({ backend, base, revision, identities, observation
           result.held.push({ path, text: `${text}; its repeat ${again ? `failed: ${again.kind === "launch" ? "a launch row" : again.reason}` : "was not taken"}` });
           continue;
         }
-        const spread = changeBasisPoints(observed, again), declared = known.get(path), shown = streaks[path] ?? 0;
+        const spread = changeBasisPoints(observed, again), declared = known.get(path);
         const disagrees = spread.exceeds(band) !== 0;
-        if (disagrees || declared || shown > 0) {
-          const streak = shown + 1;
+        if (disagrees || declared) {
+          const streak = (streaks[path] ?? 0) + 1;
           const why = disagrees ? `but its repeat counted ${perOp(again)} per op (${spread.shown >= 0 ? "+" : ""}${spread.shown} bp from the first)`
-            : `and its repeat agrees (${perOp(again)} per op), but ${declared ? `the row is known unsteady (#${declared.issue}: ${declared.why})` : `the row was unsteady on the base's last ${shown} accepted revision(s)`}, so an agreeing pair proves nothing`;
+            : `and its repeat agrees (${perOp(again)} per op), but the row is known unsteady (#${declared!.issue}: ${declared!.why}), so an agreeing pair proves nothing`;
           const line = `${text}, ${why}; the base row stays; unsteady for ${streak} accepted revision(s) running`;
           result.streaks[path] = streak;
           if (streak >= UNSTEADY_LIMIT && !declared) result.stuck.push({ path, text: `unsteady for ${streak} mains: ${line}` });

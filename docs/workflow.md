@@ -741,12 +741,14 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   repeat fails holds. Every run says how many rows were unsteady, zero
   included, and a row unsteady on three consecutive accepted revisions is
   red by name ("unsteady for 3 mains"). An agreeing repeat proves nothing
-  of a row already shown to take more than one value, since both counts can
-  land in one mode that is not the base's. So a moved row is unsteady again
-  while the base's history shows it unsteady, and always when
-  `tooling/bench/known-unsteady.ts` declares it with its open issue. A
-  declared row is named with that issue in every run and is never red by
-  streak; the issue's fix removes the entry. The declared row is
+  of a row known to take more than one value, since both counts can land in
+  one mode that is not the base's. So a row that
+  `tooling/bench/known-unsteady.ts` declares with its open issue is
+  unsteady on every move, named with that issue in every run, and never red
+  by streak; the issue's fix removes the entry. An undeclared row's streak
+  counts only disagreeing repeats, and its agreeing pair still decides, so
+  one stray disagreement never stops a real change from moving its base.
+  The declared row is
   symbol-keyed-map, whose symbol keys hash by address (#1178). A reproduced
   rise past the band is red, and the bisect and revert route applies to it. A comparable
   count that disappears is red when the row ran and produced none (refused,
