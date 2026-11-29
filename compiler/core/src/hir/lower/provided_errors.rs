@@ -823,13 +823,13 @@ impl FuncBuilder<'_> {
 /// it passes, its identity, its record parent -- is decided from the layouts
 /// as lowering ends. A class first laid out during preparation had none of
 /// that: `String(e)` of a caught overflow refused, and `e instanceof
-/// RangeError` folded to `false` (`tests/outcomes/a-caught-stack-overflow-is-
-/// a-range-error-no-source-made`, `...-printed-no-source-made`).
+/// RangeError` folded to `false` (`tests/outcomes/a-caught-stack-overflow-
+/// prints-as-node-prints-it-no-source-made` and `a-caught-stack-overflow-is-
+/// a-range-error-no-source-made`).
 ///
 /// In every program, because a lowered program is prepared for any backend
 /// and product, and whether something can catch the overflow is a fact of
-/// those. A program that never throws one carries its layout unused, as a
-/// program that never calls `"x".repeat` carries nothing less.
+/// those. A program that never throws one carries the class unused.
 pub(super) fn lay_out_stack_overflow_error(
     layout_collector: &mut LayoutCollector,
     builder: &mut FuncBuilder,
