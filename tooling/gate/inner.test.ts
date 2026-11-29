@@ -12,7 +12,8 @@ import {fixtureEnvironment} from "./test-environment.ts";
 // `stepInputs`), and this file is one of the `tooling` step's: a real
 // directory written here, `compiler/codegen/c` say, made every change to that
 // crate owe the `tooling` step.
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 import { cpusOffMeasurement, cratesTouched, formattedRuntimeC, reachesCounting } from "./inner.ts";
 import { spawnSync } from "node:child_process";
@@ -24,6 +25,9 @@ import { copyModuleClosure } from "./module-closure-fixture.ts";
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import { ownMemory } from "./test-memory.ts";
+import { readLedger } from "./memory-ledger.ts";
+import { startTestUnit } from "./test-unit.ts";
+import { waitFor } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
@@ -74,35 +78,46 @@ test("runtime C is formatted at the top level and in tests/, never in a vendored
   );
 });
 
-for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", false, false], ["stale", true, false], ["stale", true, true]] as const) {
-  test(`--no-agree builds before tests: ${initial}, build fails=${fails}, keep-going=${keepGoing}`, t => {
-    const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
-    const unit = `nts-test-inner-compiler-${randomUUID()}`, slice = newToolingSlice(true);
-    t.after(() => {
-      spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
-      stopToolingSlice(slice);
-      removable(root); rmSync(root, { recursive: true, force: true });
-    });
-    copyModuleClosure(["tooling/gate/inner.ts"], tree);
-    // Package inputs are explicit; the copied module graph has no install.
-    mkdirSync(join(root, "node_modules"));
-    symlinkSync(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), join(root, "node_modules/typescript"));
-    copyFileSync(new URL("../differential/oracle-toolchain.json", import.meta.url), join(tree, "tooling/differential/oracle-toolchain.json"));
-    const script = join(tree, "tooling/gate/inner.ts");
-    // Route the CLI's run storage into this fixture; its control flow is exact.
-    writeFileSync(script, readFileSync(script, "utf8").replace("homedir()", JSON.stringify(join(root, "home"))));
-    writeFileSync(join(tree, ".tool-versions"), `nodejs ${process.versions.node}\n`);
-    const manifest=readFileSync(new URL("../../Cargo.toml",import.meta.url),"utf8");
-    writeFileSync(join(tree,"Cargo.toml"),"[workspace]\n"+manifest.split(/(?=^\[)/m).find(part=>part.startsWith("[profile.nts-dev]")));
-    mkdirSync(bin);
-    const compiler = join(tree, "target/nts-dev/nts"), calls = join(root, "cargo.jsonl");
-    mkdirSync(dirname(compiler), { recursive: true });
-    const executable = (value: string) => `#!${process.execPath}\nconsole.log(${JSON.stringify(value)});\n`;
-    writeFileSync(compiler, executable(initial), { mode: 0o755 });
-    utimesSync(compiler, 1, 1);
-    writeFileSync(join(tree, ".gitignore"), "target/\n");
-    writeFileSync(join(bin, "cargo"), `#!${process.execPath}
-import {appendFileSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
+type InnerTree = { root: string; memory: string; tree: string; calls: string; script: string; unit: string; env: NodeJS.ProcessEnv; unitArgs: (args: readonly string[]) => string[]; cargoCalls: () => string[][] };
+
+/**
+ * A copy of the inner CLI in a repository of its own, its cargo a fake on
+ * PATH that logs each call to `calls`. `build` replaces the fake build's
+ * body; `admit: "real"` keeps the real admission runner, which admits against
+ * this fixture's own memory reading, where the stand-in runs the command at once.
+ * `holdFmt` holds the fake fmt until `${calls}.fmt-go` exists, so a test can
+ * change the reading (`memory`) between the run's own start and its first admission.
+ */
+function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false }:
+  { initial?: string; fails?: boolean; build?: (paths: { calls: string; compiler: string; fresh: string }) => string; admit?: "stand-in" | "real"; holdFmt?: boolean } = {}): InnerTree {
+  const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
+  const unit = `nts-test-inner-compiler-${randomUUID()}`, slice = newToolingSlice(true);
+  t.after(() => {
+    spawnSync("systemctl", ["--user", "stop", unit], {env:fixtureEnvironment(t), stdio: "ignore" });
+    stopToolingSlice(slice);
+    removable(root); rmSync(root, { recursive: true, force: true });
+  });
+  copyModuleClosure(["tooling/gate/inner.ts", ...(admit === "real" ? ["tooling/gate/admit.ts"] : [])], tree);
+  // Package inputs are explicit; the copied module graph has no install.
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), join(root, "node_modules/typescript"));
+  copyFileSync(new URL("../differential/oracle-toolchain.json", import.meta.url), join(tree, "tooling/differential/oracle-toolchain.json"));
+  const script = join(tree, "tooling/gate/inner.ts");
+  // Route the CLI's run storage into this fixture; its control flow is exact.
+  writeFileSync(script, readFileSync(script, "utf8").replace("homedir()", JSON.stringify(join(root, "home"))));
+  writeFileSync(join(tree, ".tool-versions"), `nodejs ${process.versions.node}\n`);
+  const manifest=readFileSync(new URL("../../Cargo.toml",import.meta.url),"utf8");
+  writeFileSync(join(tree,"Cargo.toml"),"[workspace]\n"+manifest.split(/(?=^\[)/m).find(part=>part.startsWith("[profile.nts-dev]")));
+  mkdirSync(bin);
+  const compiler = join(tree, "target/nts-dev/nts"), calls = join(root, "cargo.jsonl");
+  mkdirSync(dirname(compiler), { recursive: true });
+  const executable = (value: string) => `#!${process.execPath}\nconsole.log(${JSON.stringify(value)});\n`;
+  writeFileSync(compiler, executable(initial), { mode: 0o755 });
+  utimesSync(compiler, 1, 1);
+  writeFileSync(join(tree, ".gitignore"), "target/\n");
+  const fresh = `if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
+  writeFileSync(join(bin, "cargo"), `#!${process.execPath}
+import {appendFileSync,existsSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
 const args=process.argv.slice(2);appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args)+'\\n');
 if(args[0]==='metadata') {
   assert.ok(process.env.NTS_GATE_RUN_DIR.startsWith(${JSON.stringify(join(root,'home/.cache/nts-inner')+'/')}),'metadata inherited the outer environment');
@@ -110,10 +125,13 @@ if(args[0]==='metadata') {
   writeFileSync(${JSON.stringify(calls+'.metadata-environment')},'canonical inner environment');
   console.log(JSON.stringify({packages:[]}));
 }
+if(args[0]==='fmt'&&${holdFmt}) {
+  writeFileSync(${JSON.stringify(calls+'.fmt-started')},'');
+  setInterval(()=>{if(existsSync(${JSON.stringify(calls+'.fmt-go')}))process.exit(0);},50);
+}
 if(args[0]==='clippy') writeFileSync(${JSON.stringify(calls+'.clippy-target')},process.env.CARGO_TARGET_DIR);
 if(args[0]==='build') {
-  if(${fails}) process.exit(23);
-  if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});
+${build ? build({ calls, compiler, fresh }) : `  if(${fails}) process.exit(23);\n  ${fresh}`}
 }
 if(args[0]==='test') {
   console.log(JSON.stringify({reason:'compiler-artifact',filenames:[${JSON.stringify(join(tree,'target/nts-dev/deps/fixture'))}],profile:{test:true,debuginfo:0}}));
@@ -122,31 +140,111 @@ if(args[0]==='test') {
   const ran=spawnSync(process.env.NTS_BIN,[],{encoding:'utf8'}); if(ran.status!==0||ran.stdout.trim()!=='fresh') process.exit(25);
 }
 `, { mode: 0o755 });
-    // The real admission runner is not under test. Its private stand-in runs
-    // only fake cargo, while the real inner CLI builds its normal commands.
-    writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawnSync} from 'node:child_process';
+  // The real admission runner is not under test here. Its private stand-in
+  // runs only fake cargo, while the real inner CLI builds its normal commands.
+  if (admit === "stand-in") writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawnSync} from 'node:child_process';
 const args=process.argv.slice(2),command=args.slice(args.indexOf('--')+1);
 process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1);
 `);
-    for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=inner-test", "-c", "user.email=inner@example.invalid", "commit", "-qm", "fixture"]]) {
-      const ran = spawnSync("git", gitArguments(args), {env:fixtureEnvironment(t), cwd: tree, encoding: "utf8" }); assert.equal(ran.status, 0, ran.stderr);
-    }
-    const memory = ownMemory(join(root, "memory"));
-    const env = gateEnvironment(hostEnvironment(process.env),
-      { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH }, standalone: true }).env;
-    const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
-    const ran = spawnSync("systemd-run", ["--user", ...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-      "--property=RuntimeMaxSec=300s", "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
-      ...setenv, ...fixedMembersUnitCommand([process.execPath, script, "--no-agree", ...(keepGoing ? ["--keep-going"] : [])])], {env:fixtureEnvironment(t), encoding: "utf8" });
+  for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=inner-test", "-c", "user.email=inner@example.invalid", "commit", "-qm", "fixture"]]) {
+    const ran = spawnSync("git", gitArguments(args), {env:fixtureEnvironment(t), cwd: tree, encoding: "utf8" }); assert.equal(ran.status, 0, ran.stderr);
+  }
+  const memory = ownMemory(join(root, "memory"));
+  const env = gateEnvironment(hostEnvironment(process.env),
+    { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH }, standalone: true }).env;
+  const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
+  // A run that ignores its stop is killed by its unit five seconds later, not ninety.
+  const unitArgs = (args: readonly string[]) => ["--user", ...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+    "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s", "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
+    ...setenv, ...fixedMembersUnitCommand([process.execPath, script, ...args])];
+  const cargoCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
+  return { root, memory: join(root, "memory"), tree, calls, script, unit, env, unitArgs, cargoCalls };
+}
+
+for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", false, false], ["stale", true, false], ["stale", true, true]] as const) {
+  test(`--no-agree builds before tests: ${initial}, build fails=${fails}, keep-going=${keepGoing}`, t => {
+    const f = innerTree(t, { initial, fails });
+    const ran = spawnSync("systemd-run", f.unitArgs(["--no-agree", ...(keepGoing ? ["--keep-going"] : [])]), {env:fixtureEnvironment(t), encoding: "utf8" });
     assert.equal(ran.status, fails ? 1 : 0, ran.stdout + ran.stderr);
-    assert.ok(existsSync(calls), ran.stdout + ran.stderr);
-    assert.equal(readFileSync(calls+'.metadata-environment','utf8'),'canonical inner environment');
-    const phases = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
-    assert.equal(readFileSync(calls+".clippy-target","utf8"),join(tree,"target/clippy"));
+    assert.ok(existsSync(f.calls), ran.stdout + ran.stderr);
+    assert.equal(readFileSync(f.calls+'.metadata-environment','utf8'),'canonical inner environment');
+    const phases = f.cargoCalls();
+    assert.equal(readFileSync(f.calls+".clippy-target","utf8"),join(f.tree,"target/clippy"));
     const build = phases.findIndex(args => args[0] === "build"), tests = phases.findIndex(args => args[0] === "test");
     assert.ok(build >= 0, ran.stdout + ran.stderr);
     assert.deepEqual(phases[build], ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
     if (fails) assert.equal(tests, -1, "a failed build must never test its stale compiler, even with --keep-going");
     else assert.ok(tests > build, "both stale and fresh controls test only after a successful compiler build");
+  });
+}
+
+/** Within this bound of its stop a stopped run has exited, far inside the
+ * unit's own TimeoutStopSec (5 s here) plus the phase's 1 s drain. */
+const STOPPED_WITHIN_MS = 20_000;
+
+/** Sends the stop the way `how` says: to inner.ts alone (`systemctl kill
+ * --kill-whom=main`, so nothing else of the unit hears it), or as the unit's stop. */
+function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): number {
+  const args = how === "main" ? ["--user", "kill", "--kill-whom=main", "--signal=SIGTERM", unit] : ["--user", "stop", "--no-block", unit];
+  const sent = spawnSync("systemctl", args, {env:fixtureEnvironment(t), encoding: "utf8" });
+  assert.equal(sent.status, 0, sent.stderr);
+  return performance.now();
+}
+
+for (const how of ["main", "unit"] as const) {
+  test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} in the build phase, with --keep-going, starts no later phase, drains the build and exits 143`, async t => {
+    // The build drains as cargo finishing its work would: exit 0 a second
+    // after its stop. #1049's run tested that compiler after its stop.
+    const f = innerTree(t, { build: ({ calls, fresh }) => `  ${fresh}
+  process.on('SIGTERM',()=>{setTimeout(()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},'SIGTERM');process.exit(0);},1000);});
+  writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));
+  setInterval(()=>{},1000);` });
+    const { child, ended } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]).slice(1), {env:fixtureEnvironment(t)});
+    ended.catch(() => {});
+    let output = "";
+    child.stdout.on("data", (part: string) => { output += part; });
+    child.stderr.on("data", (part: string) => { output += part; });
+    await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped: () => child.exitCode === null ? undefined : "the run ended: " + output });
+    const sent = stopUnit(t, f.unit, how);
+    const result = await ended;
+    const took = performance.now() - sent;
+    assert.equal(result.status, 143, result.stdout + result.stderr);
+    assert.ok(took < STOPPED_WITHIN_MS, `stopped within ${STOPPED_WITHIN_MS} ms, not ${Math.round(took)}`);
+    assert.equal(readFileSync(f.calls + ".build-drained", "utf8"), "SIGTERM", "the build received the stop and drained");
+    assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
+    assert.match(result.stdout, /STOPPED\s+build/);
+    assert.match(result.stdout, /stopped by SIGTERM; not started: tests/);
+    assert.throws(() => process.kill(Number(readFileSync(f.calls + ".build-started", "utf8")), 0), /ESRCH/, "nothing of the build outlives the run");
+  });
+}
+
+for (const how of ["main", "unit"] as const) {
+  test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} while an admission waits, with --keep-going, withdraws it, releases nothing and starts nothing`, async t => {
+    const f = innerTree(t, { admit: "real", holdFmt: true });
+    const { child, ended } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]).slice(1), {env:fixtureEnvironment(t)});
+    ended.catch(() => {});
+    // The run's own oracle seal reserves first; then, with 2 GiB available,
+    // all of it kept for the system, clippy's admission waits.
+    await waitFor("fmt to start", () => existsSync(f.calls + ".fmt-started"), { stopped: () => child.exitCode === null ? undefined : "the run ended" });
+    ownMemory(f.memory, { availableKiB: 2 * 2 ** 20, totalKiB: 64_000_000 });
+    writeFileSync(f.calls + ".fmt-go", "");
+    const waiting = await new Promise<boolean>(resolve => {
+      const seen = (line: string) => { if (/^memory: inner loop: clippy waits for /.test(line)) resolve(true); };
+      createInterface({ input: child.stdout }).on("line", seen);
+      createInterface({ input: child.stderr }).on("line", seen);
+      child.on("close", () => resolve(false));
+    });
+    if (!waiting) { const result = await ended; assert.fail("clippy's admission waits for memory its reading does not show: " + result.stdout + result.stderr); }
+    const ledger = f.env.NTS_MEMORY_LEDGER!;
+    assert.deepEqual(readLedger(ledger).waiting.map(entry => entry.what), ["inner loop: clippy"]);
+    const sent = stopUnit(t, f.unit, how);
+    const result = await ended;
+    const took = performance.now() - sent;
+    assert.equal(result.status, 143, result.stdout + result.stderr);
+    assert.ok(took < STOPPED_WITHIN_MS, `stopped within ${STOPPED_WITHIN_MS} ms, not ${Math.round(took)}`);
+    assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] }, "the wait was withdrawn, and nothing was admitted or left held");
+    assert.deepEqual(f.cargoCalls().filter(args => args[0] !== "metadata" && args[0] !== "fmt"), [], "neither clippy nor any later phase ran");
+    assert.doesNotMatch(result.stdout, /^== build/m, "no later phase was asked for");
+    assert.match(result.stdout, /stopped by SIGTERM; not started: build, tests/);
   });
 }

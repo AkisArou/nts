@@ -86,12 +86,12 @@
 // absent); exit 1 otherwise; exit 2 when it could not run. Moves the other way
 // print and pass: a person reads each one.
 
-import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { armLines, oneChange } from "./pin.ts";
 import { runAsCommand } from "../differential/command-entry/main.ts";
+import { processPhases } from "../gate/phase-sequence.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../..");
@@ -222,14 +222,9 @@ type CaseResult = { arms: (Arm | null)[]; unmeasured: string[] };
 const armJson = (arm: Arm | null) => arm && { states: [...arm.arm.states], wanted: [...arm.arm.wanted], refusals: arm.refusals };
 const armFromJson = (value) => value && { arm: { states: new Map(value.states), wanted: new Set(value.wanted) }, refusals: value.refusals };
 
-const run = (bin, args, env) => new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((done) => {
-  const c = spawn(bin, args, { cwd: ROOT, env });
-  let stdout = "";
-  let stderr = "";
-  c.stdout.on("data", (d) => (stdout += d));
-  c.stderr.on("data", (d) => (stderr += d));
-  c.on("close", (status, signal) => done({ status, signal, stdout, stderr }));
-});
+/** One child of this process's phase sequence: a stop of this command starts
+ * no case after it and passes its signal to every running one (phase-sequence.ts). */
+const run = (bin: string, args: readonly string[], env: NodeJS.ProcessEnv) => processPhases().run(bin, args, { cwd: ROOT, env, capture: true });
 
 /** Both arms of one project, the compilers run in `environment`: what one admitted case runs. */
 export async function caseArms(beforeBin: string, afterBin: string, project: string, environment: NodeJS.ProcessEnv): Promise<CaseResult> {
@@ -259,7 +254,7 @@ async function leasedCase(beforeBin: string, afterBin: string, project: string, 
     const value = JSON.parse(last);
     return { arms: value.arms.map(armFromJson), unmeasured: value.unmeasured };
   }
-  const why = child.signal ? `ended by ${child.signal}` : `ended ${child.status}`;
+  const why = !child.started ? `not started: stopped by ${child.stopped}` : child.signal ? `ended by ${child.signal}` : child.error ? `failed: ${child.error.message}` : `ended ${child.status}`;
   return { arms: [null], unmeasured: [`${project}: its ${CASE_KEY} case ${why}`] };
 }
 
@@ -301,7 +296,7 @@ export async function compare(projects: readonly string[], runCase: (project: st
   const unmeasured: string[] = [];
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(WORKERS, projects.length) }, async () => {
-    while (next < projects.length) {
+    while (next < projects.length && !processPhases().stopped) {
       const project = projects[next++];
       const { arms, unmeasured: lost } = await runCase(project);
       unmeasured.push(...lost);
@@ -347,6 +342,8 @@ async function main(): Promise<number> {
     }
   }
   const { results, unmeasured } = await compare(projects, (project) => leasedCase(beforeBin, afterBin, project, process.env));
+  const stopped = processPhases().stopped;
+  if (stopped) unmeasured.push(`stopped by ${stopped}: no case started after it`);
   return report(beforeBin, afterBin, projects, results, unmeasured, (line) => console.log(line));
 }
 

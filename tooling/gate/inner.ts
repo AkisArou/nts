@@ -24,7 +24,7 @@ import {clippyTarget} from "./build-targets.ts";
 // that crate and what depends on it. It is not a gate and does not replace
 // one; it is what makes the gate not the place a change is found to be red.
 //
-// # What it runs, in order, stopping at the first red
+// # What it runs, in order, stopping at the first red, and at a stop
 //
 // 1. `cargo fmt --check`, and `clang-format --dry-run -Werror` on any
 //    runtime C the change edited.
@@ -42,6 +42,13 @@ import {clippyTarget} from "./build-targets.ts";
 // than its scope's MemoryMax, so it holds that reservation exactly as long as
 // it runs and nothing between steps, and its peak sizes its next run; and it
 // runs niced, off the measurement CPUs 4-5, in that capped scope.
+//
+// Every phase is a child of one PhaseSequence (phase-sequence.ts). A SIGTERM,
+// SIGINT or SIGHUP -- `systemctl --user stop` of its unit, or Ctrl-C --
+// starts no phase or admission after it, passes the same signal to the
+// running phase (an admission still waiting withdraws its request), and the
+// loop exits by that signal (143 for SIGTERM, 130 for SIGINT) once the phase
+// has drained. `--keep-going` goes past a red phase, never past a stop.
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync, chmodSync } from "node:fs";
 import { availableParallelism,homedir } from "node:os";
@@ -56,6 +63,8 @@ import {DiskCapacity} from './disk-capacity.ts';
 import {randomUUID} from 'node:crypto';
 import {assignOwnedValues} from './environment-values.ts';
 import {readStepInstrument} from './step-result.ts';
+import {PhaseSequence,type PhaseResult} from './phase-sequence.ts';
+import {registerCommandCloser} from '../differential/command-entry/main.ts';
 
 const ROOT = realpathSync(join(fileURLToPath(import.meta.url), "../../.."));
 let launchEnvironment:NodeJS.ProcessEnv=process.env;
@@ -106,11 +115,16 @@ export function cpusOffMeasurement(count: number = availableParallelism()): stri
     .join(",");
 }
 
-function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): number {
+/** A phase's status: its own, or 1 for one ended by a signal or never started. */
+const statusOf = (result: PhaseResult): number => {
+  if (result.error) console.error(`inner loop: ${String(result.error)}`);
+  return result.status ?? 1;
+};
+
+async function run(phases: PhaseSequence, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): Promise<number> {
   const invocation=command==='cargo'?[process.execPath,CARGO_OWNER,...args]:[command,...args];
   const child={...launchEnvironment};assignOwnedValues(child,env);
-  const result = spawnSync(invocation[0]!, invocation.slice(1), { cwd: ROOT, stdio: "inherit", env:child });
-  return result.status ?? 1;
+  return statusOf(await phases.run(invocation[0]!, invocation.slice(1), { cwd: ROOT, env:child }));
 }
 
 function text(command: string, args: readonly string[], environment?:NodeJS.ProcessEnv): string {
@@ -139,13 +153,13 @@ const CARGO_WORKERS = defaultSlots(hostObservations().availableWidth());
  * machine could hold; niced, off CPUs 4-5, in the scope admit.ts gives it,
  * capped at that MemoryMax and at an agent's CPU rank.
  */
-function heavy(phase: Phase, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): number {
+async function heavy(phases: PhaseSequence, phase: Phase, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): Promise<number> {
   const most = Math.min(parseBytes(phase.memoryMax), machineMemory().totalBytes - SYSTEM_FLOOR_BYTES);
   const invocation=command==="cargo"?[process.execPath,CARGO_OWNER,...args]:[command,...args];
   const bounded = ["nice", "-n", "19", "taskset", "-c", cpusOffMeasurement(), ...invocation];
   const receipt=join(launchEnvironment.TMPDIR!,'inner-'+randomUUID()+'.json'),attempt=randomUUID();
   const child={...env,NTS_GATE_STEP:phase.key,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt};
-  const status=run(process.execPath, [ADMIT, "--key", phase.key, "--workers", String(phase.workers), "--at-most", String(most),
+  const status=await run(phases, process.execPath, [ADMIT, "--key", phase.key, "--workers", String(phase.workers), "--at-most", String(most),
     "--memory-max", phase.memoryMax, "--what", `inner loop: ${phase.what}`, "--", ...bounded], child);
   const instrument=readStepInstrument(receipt,phase.key,attempt);
   if(instrument)console.error(`inner loop: ${phase.what}: ${instrument.kind}: ${instrument.reason}`);
@@ -168,7 +182,7 @@ function packages(): Package[] {
   }));
 }
 
-type Step = { name: string; status: number; seconds: number };
+type Step = { name: string; status: number; seconds: number; stopped?: boolean };
 
 const USAGE = `node tooling/gate/inner.ts [--base <rev>] [--no-agree] [--keep-going]
 
@@ -176,7 +190,7 @@ The gate's core commands, fast, before a change is queued: fmt, clippy, the
 tests over the touched crates and the three backends in the nts-dev profile,
 and agree.mjs on four backends against <rev>'s pinned compiler (main).`;
 
-function main(argv: readonly string[],capacity:DiskCapacity): number {
+async function main(argv: readonly string[],capacity:DiskCapacity): Promise<number> {
   const known = new Set(["--base", "--no-agree", "--keep-going", "--help"]);
   const unknown = argv.filter((arg, at) => arg.startsWith("-") && !known.has(arg) && argv[at - 1] !== "--base");
   if (argv.includes("--help") || unknown.length > 0) {
@@ -195,14 +209,6 @@ function main(argv: readonly string[],capacity:DiskCapacity): number {
   const crates = [...new Set([...cratesTouched(changed, packages()), ...BACKENDS])].sort();
   console.log(`inner loop over ${base}..HEAD: ${changed.length} path(s), crates ${crates.join(" ")}`);
 
-  const steps: Step[] = [];
-  const step = (name: string, body: () => number): boolean => {
-    const began = Date.now();
-    console.log(`\n== ${name}`);
-    const status = body();
-    steps.push({ name, status, seconds: Math.round((Date.now() - began) / 1000) });
-    return status === 0 || keepGoing;
-  };
   const tests = [TEST_OWNER, "inner", ...crates.flatMap((name) => ["-p", name])];
   const runtimeC = formattedRuntimeC(changed).filter((path) => existsSync(join(ROOT, path)));
   const nativeFrontend = changed.some((path) => /^(compiler\/frontend-ts(?:rs)?|compiler\/semantic-schema|third_party\/tsrs)\//.test(path) || /^(Cargo\.(toml|lock)|rust-toolchain\.toml)$/.test(path));
@@ -215,60 +221,87 @@ function main(argv: readonly string[],capacity:DiskCapacity): number {
   const quote = (value:string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
   writeFileSync(runner, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(ROOT,"tooling/gate/rust-test-runner.ts"))} "$@"\n`);
   chmodSync(runner, 0o755);
-  let compilerReady = false;
-  const going =
-    step("fmt", () => run("cargo", ["fmt", "--check"])) &&
-    (runtimeC.length === 0 ||
-      step("clang-format", () => run("clang-format", ["--style=file", "--dry-run", "-Werror", ...runtimeC]))) &&
-    step("clippy", () => heavy({ key: "inner-clippy", what: "clippy", memoryMax: "14G", workers: CARGO_WORKERS }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))})) &&
-    step("build", () => {
-      capacity.admitSync(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,'target'),'the inner loop compiler build');
-      const status = heavy({ key: "inner-build", what: "the compiler", memoryMax: "14G", workers: CARGO_WORKERS }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
-      compilerReady = status === 0;
-      return status;
-    }) &&
-    // Even --keep-going cannot authorize tests against a failed build's stale binary.
-    compilerReady &&
-    step("tests", () => heavy({ key: "inner-tests", what: "the tests", memoryMax: "16G", workers: CARGO_WORKERS }, process.execPath, tests, { NTS_CHECKERS: "1", NTS_BIN: after, [runnerVar]: runner })) &&
-    // Native vendor integrity and complete reachable graphs over the corpus.
-    (!nativeFrontend || step("frontend-tsrs", () => heavy({ key: "inner-frontend-tsrs", what: "native frontend checks", memoryMax: "16G", workers: 4 },
-      "sh", ["tooling/gate/all.sh", "--call", "frontend-tsrs"], { NTS_CHECKERS: "1" })));
 
-  if (going && agree) {
-    const before = text("node", ["tooling/conformance/pin.ts", base]).trim().split("\n").at(-1) ?? "";
-    const runs: [string, string][] = [["c", "0"], ["llvm", "0"], ["jvm", "0"]];
-    if (reachesCounting(changed)) {
-      runs.push(["c", "1"], ["llvm", "1"]);
-    }
-    let fine = true;
-    for (const [backend, rc] of runs) {
-      if (!fine) {
-        break;
-      }
-      fine = step(`agree ${backend}${rc === "1" ? " rc" : ""}`, () =>
-        heavy({ key: "inner-agree", what: "agree", memoryMax: "12G", workers: 4 }, "node", [relative(ROOT,fileURLToPath(new URL('../differential/agree.mjs',import.meta.url))), before, after, `--base=${base}`], {
-          NTS_BACKEND: backend,
-          NTS_RC: rc,
-          NTS_AGREE_JOBS: "4",
-          NTS_CHECKERS: "1",
-        }),
-      );
-    }
-  }
+  const phases = new PhaseSequence("inner loop");
+  try {
+    // main's pinned compiler, once, for every agree run: pin.ts can build it.
+    let before: string | undefined;
+    const pinned = async (): Promise<string | undefined> => {
+      if (before !== undefined) return before;
+      const result = await phases.run("node", ["tooling/conformance/pin.ts", base], { cwd: ROOT, env: process.env, capture: true });
+      if (result.stopped) return undefined;
+      if (result.status !== 0) throw new Error(`node tooling/conformance/pin.ts ${base}: ${(result.error ? String(result.error) : result.stderr).trim()}`);
+      return before = result.stdout.trim().split("\n").at(-1) ?? "";
+    };
+    const agreeRun = (backend: string, rc: string) => async () => {
+      const compiler = await pinned();
+      if (compiler === undefined) return 1;
+      return heavy(phases, { key: "inner-agree", what: "agree", memoryMax: "12G", workers: 4 }, "node", [relative(ROOT,fileURLToPath(new URL('../differential/agree.mjs',import.meta.url))), compiler, after, `--base=${base}`], {
+        NTS_BACKEND: backend,
+        NTS_RC: rc,
+        NTS_AGREE_JOBS: "4",
+        NTS_CHECKERS: "1",
+      });
+    };
+    const agreeRuns: [string, string][] = [["c", "0"], ["llvm", "0"], ["jvm", "0"]];
+    if (reachesCounting(changed)) agreeRuns.push(["c", "1"], ["llvm", "1"]);
+    // `halts`: even --keep-going cannot authorize what follows a failed
+    // build, which would test and agree against its stale binary.
+    const plan: { name: string; halts?: boolean; body: () => Promise<number> }[] = [
+      { name: "fmt", body: () => run(phases, "cargo", ["fmt", "--check"]) },
+      ...(runtimeC.length === 0 ? [] : [{ name: "clang-format", body: () => run(phases, "clang-format", ["--style=file", "--dry-run", "-Werror", ...runtimeC]) }]),
+      { name: "clippy", body: () => heavy(phases, { key: "inner-clippy", what: "clippy", memoryMax: "14G", workers: CARGO_WORKERS }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))}) },
+      { name: "build", halts: true, body: async () => {
+        try { await capacity.admit(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,'target'),'the inner loop compiler build',{signal:phases.signal}); }
+        catch (error) { if (phases.stopped) return 1; throw error; }
+        return heavy(phases, { key: "inner-build", what: "the compiler", memoryMax: "14G", workers: CARGO_WORKERS }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
+      } },
+      { name: "tests", body: () => heavy(phases, { key: "inner-tests", what: "the tests", memoryMax: "16G", workers: CARGO_WORKERS }, process.execPath, tests, { NTS_CHECKERS: "1", NTS_BIN: after, [runnerVar]: runner }) },
+      // Native vendor integrity and complete reachable graphs over the corpus.
+      ...(!nativeFrontend ? [] : [{ name: "frontend-tsrs", body: () => heavy(phases, { key: "inner-frontend-tsrs", what: "native frontend checks", memoryMax: "16G", workers: 4 },
+        "sh", ["tooling/gate/all.sh", "--call", "frontend-tsrs"], { NTS_CHECKERS: "1" }) }]),
+      ...(!agree ? [] : agreeRuns.map(([backend, rc]) => ({ name: `agree ${backend}${rc === "1" ? " rc" : ""}`, body: agreeRun(backend, rc) }))),
+    ];
 
-  console.log("\ninner loop summary");
-  for (const { name, status, seconds } of steps) {
-    console.log(`  ${status === 0 ? "PASS" : "FAIL"}  ${name.padEnd(12)} ${String(seconds).padStart(5)}s`);
-  }
-  const red = steps.some((it) => it.status !== 0);
-  console.log(red ? "red: fix it before queueing" : "green: queue it with node tooling/landing/check.ts <commit>");
-  return red ? 1 : 0;
+    const steps: Step[] = [];
+    const notStarted: string[] = [];
+    let halted = false;
+    for (const { name, halts, body } of plan) {
+      if (phases.stopped) { notStarted.push(name); continue; }
+      if (halted) break;
+      const began = Date.now();
+      console.log(`\n== ${name}`);
+      const status = await body();
+      steps.push({ name, status, seconds: Math.round((Date.now() - began) / 1000), ...(phases.stopped ? { stopped: true } : {}) });
+      // --keep-going goes past a red phase, never past a stop or a failed build.
+      if (status !== 0 && (!keepGoing || halts)) halted = true;
+    }
+
+    console.log("\ninner loop summary");
+    for (const { name, status, seconds, stopped } of steps) {
+      console.log(`  ${stopped ? "STOPPED" : status === 0 ? "PASS" : "FAIL"}  ${name.padEnd(12)} ${String(seconds).padStart(5)}s`);
+    }
+    if (phases.stopped) {
+      console.log(`stopped by ${phases.stopped}${notStarted.length ? `; not started: ${notStarted.join(", ")}` : ""}`);
+      return 1;
+    }
+    const red = steps.some((it) => it.status !== 0);
+    console.log(red ? "red: fix it before queueing" : "green: queue it with node tooling/landing/check.ts <commit>");
+    return red ? 1 : 0;
+  } finally { phases.end(); }
 }
 
 runAsCommand(import.meta.url,async()=>{
   const planned=gateEnvironment(process.env,{run:join(homedir(),'.cache/nts-inner',String(Date.now())+'-'+process.pid),standalone:!process.env.NTS_GATE_ENV_CONTEXT,oracleAdmissionContext:'gate'});
-  let status=1;
-  try{const sealed=await sealOracleRun(planned);launchEnvironment=sealed.env;status=main(process.argv.slice(2),new DiskCapacity({env:sealed.env}));}
-  finally{finishRunTemporary(planned.temporary,planned.env.HOME!,status===0,{host:planned.observations});}
+  let status=1,ended=()=>{};
+  // A stop drains the running phase, then waits here for the run's own end,
+  // which removes its temporary, before the oracle seal closes.
+  const finished=new Promise<void>(done=>{ended=done;});
+  try{
+    const sealed=await sealOracleRun(planned);launchEnvironment=sealed.env;
+    registerCommandCloser('inner loop run',{close:()=>finished});
+    status=await main(process.argv.slice(2),new DiskCapacity({env:sealed.env}));
+  }
+  finally{try{finishRunTemporary(planned.temporary,planned.env.HOME!,status===0,{host:planned.observations});}finally{ended();}}
   process.exitCode=status;
 },{realpath:true});
