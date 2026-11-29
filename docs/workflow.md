@@ -194,6 +194,29 @@ change's runs only in the full check, and the landing names each one it
 deferred. A file leaves the list when its rewrite lands. The full check runs
 every file, and `gate-inputs`.
 
+**A change outside the corpus region builds no corpus Program.** A
+compiled-program project (a corpus fixture or benchmark case) may read only
+the corpus region: `tests/`, `compiler/`, `benchmarks/`, `runtime/`, the root
+`tsconfig*.json` files, and the installation inputs and installed packages.
+`tooling/gate/corpus-region.ts` owns the region; it widens only there, from a
+measured run. A range's changes decide one mode for both endpoints. When no
+changed path lies in the region, is one of the installation catalog's pins,
+or is a shell or Python script, the mode is `declared`: each corpus config is
+parsed, and nothing else. Its include, references, resolution roots and
+mappings, and the directories it lists, must lie in the region. The one
+exception is a corpus project that may be new to the graph: its declaring
+reader is a changed path or anything a changed path reaches by the
+selector's own walk (module edges, and the modules a shell or Python script
+it reaches is inferred to launch), or the catalogue that lists it changed. A changed `rust-runtime-inputs.json` counts
+for every project it declares. Such a project's Program is built and checked
+as in the other mode. Otherwise the
+mode is `checked`: every corpus Program is built, and every path it reads
+must lie in the region. The full check's census is always `checked`. In
+either mode, a read outside the region refuses the change, naming the
+project and the path. Type-check projects (the tooling, wpt and JVM types)
+always build their Programs. The two endpoints run at once, each in its own
+process, under the wedged-probe bound.
+
 **A tooling-only change proves with its focused tests and `check.ts <commit>
 --dry-run`**, without `inner.ts`. `inner.ts --no-agree` is for a
 change to `compiler/`, `runtime/`, `tests/`, a Cargo file or a Rust crate.

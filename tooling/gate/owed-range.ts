@@ -5,7 +5,9 @@ import {readProcessStat} from "../differential/process-stat/main.ts";
 // The caller's working files and the other endpoint cannot narrow that view.
 import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
-import {infrastructureProbe,type InfrastructureProbe,type ProbeRequest} from './infrastructure-probe.ts';
+import {infrastructureProbe,INFRASTRUCTURE_PROBE_BOUND_MS,type InfrastructureProbe,type ProbeRequest} from './infrastructure-probe.ts';
+import {spawn} from "node:child_process";
+import {corpusProjectsFor,type CorpusProjects} from './corpus-region.ts';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import {basename,dirname,isAbsolute,join,relative,resolve} from "node:path";
@@ -16,13 +18,15 @@ import {linkTree} from "../inputs/linker.ts";
 import {cargoConfigurationFailure,withCargoConfigurationSync} from './cargo.ts';
 import {acceptedRustSelectorIdentity,type RustSelectorTrust} from "./rust-selector.ts";
 import {readRustRecordDecision,type RustRecordDecision,type RustRecordDecisionAtRevision} from './rust-selector-decision.ts';
-import {dependencyInstallationEnvironment,installationCatalogTrust,installationCatalogPath,installationIdentityPath} from '../inputs/dependency-inputs.ts';
-import {readDependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
+import {dependencyInstallationEnvironment,installationCatalogTrust,installationCatalogPath,installationIdentityPath,installationPins} from '../inputs/dependency-inputs.ts';
+import {readDependencyCatalogTrust,InvalidInstallationCatalog} from '../inputs/dependency-catalog.ts';
 
 type Arm = { kind: string; asks: string; run: string; if?: string };
 type Rule = { name: string; paths: string[]; steps: string[]; arms: Arm[]; full?: boolean; wide?: boolean; doctests?: string[]; tooling?: string[] | "all"; rust?: string[] | "all" };
 export type StepSuccessors = Record<string, { steps: string[]; reason?: string }>;
-export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
+/** `corpusProjects`: how this endpoint's graph read the corpus projects; an
+ * endpoint whose rules predate the corpus region omits it. */
+export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; corpusProjects?: CorpusProjects; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
 export type RangeSelection = { base: string; tip: string; checks: Checks; views: RuleView[]; candidateNewPaths?: { identity: string; paths: string[] }; acceptedRustRecord?: {revision:string;blob:string}|null;rustRecords?:RustRecordDecisionAtRevision[] };
 const SELF = fileURLToPath(import.meta.url);
 const INFRASTRUCTURE_CODE = "NTS_SELECTION_INFRASTRUCTURE";
@@ -180,6 +184,7 @@ function readView(text: string, revision: string): RuleView {
       || (view.checks.doctests != null && typeof view.checks.doctests !== "string")
       || (view.checks.tooling != null && typeof view.checks.tooling !== "string")
       || (view.checks.rust != null && typeof view.checks.rust !== "string")
+      || (view.corpusProjects !== undefined && view.corpusProjects !== "declared" && view.corpusProjects !== "checked")
       || !Array.isArray(view.rules) || view.rules.some(r => !r || typeof r.name !== "string" || !strings(r.paths) || !strings(r.steps) || !Array.isArray(r.arms))) {
     throw new Error(`invalid owed selection at ${revision}`);
   }
@@ -213,6 +218,11 @@ export function stepSuccessorProblem(value: unknown, catalogue: readonly string[
 
 export function unionViews(views: RuleView[]): Checks {
   if (views.length !== 2) throw new Error("range selection needs both endpoint views");
+  // Both endpoints answer one question in one corpus mode; views read in
+  // different modes are never compared.
+  const [from, to] = views as [RuleView, RuleView];
+  if (from.corpusProjects && to.corpusProjects && from.corpusProjects !== to.corpusProjects)
+    throw new Error(`range endpoints read the corpus projects differently: ${from.corpusProjects} at ${from.revision}, ${to.corpusProjects} at ${to.revision}`);
   const tip = views[1], problem = stepSuccessorProblem(tip.successors, tip.catalogue);
   if (problem) throw new Error(problem);
   // Expand before union. Only the tip's explicit declaration can transfer a
@@ -307,7 +317,7 @@ export function withSelectorSources<T>(repo:string,revisions:readonly string[],o
 /** The writer and its consumers assess one immutable HEAD source and its
  * ordinary verified installation, independently from the candidate body. */
 export type CommittedSelectorSource={tree:string;revision:string;dependencyCatalog:ReturnType<typeof installationCatalogTrust>};
-type EndpointTrust=RustSelectorTrust&{projectBase?:Pick<CommittedSelectorSource,'tree'|'revision'>};
+type EndpointTrust=RustSelectorTrust&{projectBase?:Pick<CommittedSelectorSource,'tree'|'revision'>;corpusProjects?:CorpusProjects;corpusChanges?:string[]};
 function projectBaseSource(value:unknown):EndpointTrust['projectBase']{
   if(value===undefined)return;
   if(!value||typeof value!=='object'||!('tree'in value)||typeof value.tree!=='string'||!isAbsolute(value.tree)||resolve(value.tree)!==value.tree
@@ -322,30 +332,86 @@ export function withCommittedSelectorSource<T>(repo:string,operation:(source:Com
   });
 }
 
+/** One endpoint question for the fan-out: its tree, revision and stdin. */
+type EndpointQuestion={tree:string;revision:string;input:string};
+/** What one endpoint process did: its exit or signal and its output, or why it could not run. */
+type EndpointAnswer={status:number|null;signal:string|null;stdout:string;stderr:string;error?:string};
+const ENDPOINT_OUTPUT_LIMIT=64<<20;
+
 /**
  * Asks each endpoint's rules, in its own prepared tree, the question
  * `request` holds (the changes, or a batch of them), with that endpoint's
- * trust; returns each endpoint's answer text.
+ * trust; returns each endpoint's answer text. Both trees are prepared
+ * first (the tip's trust names the base's catalog and tree); then one
+ * fan-out process runs both endpoints at once, each under its own bound, so
+ * the range waits for the slower endpoint rather than their sum.
  */
-function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>):string[]{
+function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>,paths:readonly string[]):string[]{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
-  const texts:string[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'];
+  const questions:EndpointQuestion[]=[];let dependencyCatalog:RustSelectorTrust['dependencyCatalog']=null,projectBase:EndpointTrust['projectBase'],corpusProjects:CorpusProjects='checked';
   for(const [index,revision]of revisions.entries()){
     const tree=sources.prepare(index);
-    if(index===0){dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));projectBase={tree,revision};}
-    const trust:EndpointTrust={acceptedRustRecordBlob:acceptedRustRecord?.blob??null,dependencyCatalog,projectBase};
-    try {
-      const env=process.env;
-      texts.push(withCargoConfigurationSync([tree,...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
-        selectorQuestion(process.execPath, [SELF, "--endpoint", tree, revision],
-          {purpose:`selector endpoint ${revision}`,cwd:tree,env,input:JSON.stringify({version:1,...request,...trust}),stdio:["pipe","pipe","pipe"],maxBuffer:64<<20})));
-    } catch (error) {
-      const command=error as NodeJS.ErrnoException&{signal?:string;status?:number};
-      if(selectionInfrastructure(error)||command.status===INFRASTRUCTURE_EXIT || command.signal || typeof command.code==="string")throw new SelectionInfrastructureError(`selector worker unavailable at ${revision}: ${String(error)}`,{cause:error});
-      throw new Error(`cannot evaluate owed rules at ${revision}: ${String(error)}`, { cause: error });
+    if(index===0){
+      dependencyCatalog=infrastructure('selector base installation catalog identity',()=>installationCatalogTrust(sources.shared,tree));projectBase={tree,revision};
+      // Decided once, from the range's changes and the base's catalog pins; both
+      // endpoints read in it. An invalid catalog proves nothing declared: the
+      // endpoints, which own its validation, read it 'checked'. Any other
+      // failure to read it is the selector's own.
+      let pins:ReadonlySet<string>|null=null;
+      try{pins=installationPins(tree,dependencyCatalog??null);}catch(error){if(!(error instanceof InvalidInstallationCatalog))throw error;}
+      corpusProjects=corpusProjectsFor(paths,pins);
     }
+    // A declared graph still reads checked the corpus requests these paths declare.
+    const trust:EndpointTrust={acceptedRustRecordBlob:acceptedRustRecord?.blob??null,dependencyCatalog,projectBase,corpusProjects,
+      ...(corpusProjects==='declared'?{corpusChanges:[...new Set(paths)].sort()}:{})};
+    questions.push({tree,revision,input:JSON.stringify({version:1,...request,...trust})});
   }
-  return texts;
+  const env=process.env;
+  const text=withCargoConfigurationSync([...questions.map(question=>question.tree),...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
+    selectorQuestion(process.execPath,[SELF,"--endpoints"],{purpose:"selector endpoints",cwd:questions[0]!.tree,env,input:JSON.stringify(questions),stdio:["pipe","pipe","pipe"],
+      maxBuffer:questions.length*2*ENDPOINT_OUTPUT_LIMIT,bound:{milliseconds:INFRASTRUCTURE_PROBE_BOUND_MS+60_000,label:'selector endpoints'}}));
+  const answers=readEndpointAnswers(text,questions.length);
+  // In endpoint order: the base's failure is reported before the tip's.
+  return answers.map((answer,index)=>{
+    const revision=questions[index]!.revision;
+    const exited=`selector endpoint ${revision} ${answer.error?`could not run: ${answer.error}`:answer.signal?`stopped by ${answer.signal}`:`exited ${answer.status}`}: ${answer.stderr.trim()}`;
+    if(answer.error||answer.signal||answer.status===null||answer.status===INFRASTRUCTURE_EXIT)
+      throw new SelectionInfrastructureError(`selector worker unavailable at ${revision}: ${exited}`);
+    if(answer.status!==0)throw new Error(`cannot evaluate owed rules at ${revision}: ${exited}`);
+    return answer.stdout;
+  });
+}
+
+function readEndpointAnswers(text:string,count:number):EndpointAnswer[]{
+  const answers:unknown=JSON.parse(text);
+  const valid=(answer:unknown):answer is EndpointAnswer=>!!answer&&typeof answer==='object'
+    &&'status'in answer&&(answer.status===null||Number.isInteger(answer.status))&&'signal'in answer&&(answer.signal===null||typeof answer.signal==='string')
+    &&'stdout'in answer&&typeof answer.stdout==='string'&&'stderr'in answer&&typeof answer.stderr==='string'&&(!('error'in answer)||typeof answer.error==='string');
+  if(!Array.isArray(answers)||answers.length!==count||!answers.every(valid))throw new SelectionInfrastructureError('INSTRUMENT selector endpoints: invalid fan-out answer');
+  return answers;
+}
+
+/** The fan-out: each endpoint in its own process, all at once, each killed
+ * at the wedged-tool bound; it reports what each did and judges nothing. */
+async function fanOut(questions:readonly EndpointQuestion[]):Promise<EndpointAnswer[]>{
+  return Promise.all(questions.map(question=>new Promise<EndpointAnswer>(settle=>{
+    const out:Buffer[]=[],err:Buffer[]=[];let size=0,error:string|undefined,timer:NodeJS.Timeout|undefined;
+    // The fan-out runs in the environment its caller gave it; each endpoint inherits it.
+    const child=spawn(process.execPath,[SELF,"--endpoint",question.tree,question.revision],{cwd:question.tree,stdio:["pipe","pipe","pipe"]});
+    const collect=(chunks:Buffer[])=>(chunk:Buffer)=>{
+      size+=chunk.length;chunks.push(chunk);
+      if(size>ENDPOINT_OUTPUT_LIMIT&&!error){error=`output exceeded ${ENDPOINT_OUTPUT_LIMIT} bytes`;child.kill("SIGKILL");}
+    };
+    child.stdout.on("data",collect(out));child.stderr.on("data",collect(err));
+    child.stdin.on("error",()=>{}); // A child that exits before reading reports through its status.
+    child.on("error",failure=>{error??=failure.message;});
+    timer=setTimeout(()=>{error??=`did not answer within the ${INFRASTRUCTURE_PROBE_BOUND_MS} ms wedged-probe bound`;child.kill("SIGKILL");},INFRASTRUCTURE_PROBE_BOUND_MS);
+    child.on("close",(status,signal)=>{
+      clearTimeout(timer);
+      settle({status,signal,stdout:Buffer.concat(out).toString("utf8"),stderr:Buffer.concat(err).toString("utf8"),...(error?{error}:{})});
+    });
+    child.stdin.end(question.input);
+  })));
 }
 
 /**
@@ -361,7 +427,8 @@ export function selectEach(repo:string,base:string,tip:string,commits:readonly s
   const [from,to]=endpoints(repo,`${base}..${tip}`);
   const batches=commits.map(commit=>infrastructure('selector committed paths',()=>committedChanges(repo,`${commit}^`,commit)));
   return withSelectorSources(repo,[from,to],sources=>{
-    const answers=askEndpoints(repo,[from,to],sources,{batches}).map((text,index)=>readViews(text,index?to:from,commits.length));
+    // One mode for the whole batch: 'checked' when any commit needs it.
+    const answers=askEndpoints(repo,[from,to],sources,{batches},batches.flat().map(change=>change.path)).map((text,index)=>readViews(text,index?to:from,commits.length));
     return new Map(commits.map((commit,index)=>{
       const views=answers.map(views=>views[index]!);
       const unknown=views.find((view):view is {unknown:string}=>"unknown" in view);
@@ -375,7 +442,7 @@ export function selectRange(repo:string,range:string):RangeSelection{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
   const changes=infrastructure('selector committed paths',()=>committedChanges(repo,base,tip));
   return withSelectorSources(repo,[base,tip],sources=>{
-    const views=askEndpoints(repo,[base,tip],sources,{changes}).map((text,index)=>readView(text,index?tip:base));
+    const views=askEndpoints(repo,[base,tip],sources,{changes},changes.map(change=>change.path)).map((text,index)=>readView(text,index?tip:base));
     // Code and policy data are unchanged: candidate reach for an added path
     // is the same selector evaluated in the tree where that path exists.
     // Existing paths retain their independent base obligations.
@@ -408,7 +475,11 @@ async function rulesAt(tree: string, revision: string, trust: EndpointTrust) {
     selectorQuestion(process.execPath, [join(tree, "tooling/gate/owed.mjs"), "--self-test"],
       {purpose:`historical selector self-test ${revision}`,cwd:tree,stdio:["ignore","pipe","pipe"]});
   }
+  // Rules that know the corpus region read it in the range's mode and echo
+  // it; a declared graph never answers a change in the region.
+  const corpus=typeof m.corpusMode==="function"?trust.corpusProjects??"checked":undefined;
   const select=(paths:PathChange[]):RuleView=>{
+    if(corpus==="declared"&&m.corpusMode(paths,trust)!=="declared")throw new Error(`a declared corpus graph was asked a change in the corpus region at ${revision}`);
     const rules: Rule[] = m.owed(paths,trust);
     const projects = typeof m.interopOwed==="function"?m.interopOwed(rules):null;
     const doctests = [...new Set(rules.flatMap(r => r.doctests ?? []))];
@@ -422,7 +493,7 @@ async function rulesAt(tree: string, revision: string, trust: EndpointTrust) {
       tooling: Array.isArray(tooling) && tooling.length ? tooling.join("\n") : null,
       rust: Array.isArray(rust) && rust.length ? rust.join("\n") : null },
       catalogue: m.allSteps(), ...(m.STEP_SUCCESSORS === undefined ? {} : { successors: m.STEP_SUCCESSORS }),
-      rules };
+      ...(corpus ? { corpusProjects: corpus } : {}), rules };
   };
   return { m, select };
 }
@@ -475,6 +546,13 @@ async function endpoint(tree: string, revision: string, changes:PathChange[],tru
 runAsCommand(import.meta.url,async()=>{
   try {
     const [operation, tree, revision, ...rest] = process.argv.slice(2);
+    if (operation === "--endpoints" && tree === undefined) {
+      const questions:unknown=JSON.parse(readFileSync(0,"utf8"));
+      if(!Array.isArray(questions)||!questions.length||questions.some(question=>!question||typeof question!=="object"||typeof question.tree!=="string"||!isAbsolute(question.tree)
+        ||typeof question.revision!=="string"||!/^[a-f0-9]{40,64}$/.test(question.revision)||typeof question.input!=="string"))throw new Error("invalid owed endpoints invocation");
+      process.stdout.write(JSON.stringify(await fanOut(questions as EndpointQuestion[])));
+      return;
+    }
     if (operation !== "--endpoint" || !tree || !revision || rest.length) throw new Error("invalid owed endpoint invocation");
     const input:unknown=JSON.parse(readFileSync(0,"utf8"));
     // A historical request has no accepted-record capability. Absence stays
@@ -488,9 +566,14 @@ runAsCommand(import.meta.url,async()=>{
         ||!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(input.acceptedRustRecordBlob)))throw Error('invalid owed endpoint trust input');
       const asking:Record<string,unknown>=input;
       if('changes'in asking)changes=asking.changes as PathChange[];else batches=asking.batches as PathChange[][];
+      const corpusProjects='corpusProjects'in input?input.corpusProjects:undefined;
+      if(corpusProjects!==undefined&&corpusProjects!=='declared'&&corpusProjects!=='checked')throw Error('invalid owed endpoint corpus mode');
+      const corpusChanges='corpusChanges'in input?input.corpusChanges:undefined;
+      if(corpusChanges!==undefined&&(corpusProjects!=='declared'||!Array.isArray(corpusChanges)||corpusChanges.some(path=>typeof path!=='string')))throw Error('invalid owed endpoint corpus changes');
       trust={acceptedRustRecordBlob:input.acceptedRustRecordBlob,
         dependencyCatalog:readDependencyCatalogTrust('dependencyCatalog'in input?input.dependencyCatalog:null),
-        projectBase:projectBaseSource('projectBase'in input?input.projectBase:undefined)};
+        projectBase:projectBaseSource('projectBase'in input?input.projectBase:undefined),
+        ...(corpusProjects===undefined?{}:{corpusProjects}),...(corpusChanges===undefined?{}:{corpusChanges:corpusChanges as string[]})};
     }
     process.stdout.write(JSON.stringify(batches?await endpointEach(tree,revision,batches,trust):await endpoint(tree, revision,changes!,trust)));
   } catch (error) { console.error(String(error)); process.exitCode = selectionInfrastructure(error) ? INFRASTRUCTURE_EXIT : 1; }

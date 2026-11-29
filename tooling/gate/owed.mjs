@@ -92,6 +92,8 @@ import { STEP_SUCCESSORS } from "./step-successors.ts";
 import { STEPS } from "./step-table.mjs";
 import { programOracleConsumers } from "./program-oracle-consumers.ts";
 import { moduleGraph } from "./module-closure.ts";
+import { corpusProjectsFor } from "./corpus-region.ts";
+import { installationPins } from "../inputs/dependency-inputs.ts";
 import {readerObservationDependency,readerObservationIndex,readerDependencyIndex} from './reader-observations.ts';
 import {removedProjectMatches} from './project-discovery.ts';
 import {rustSelectorTrust,RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
@@ -103,7 +105,12 @@ import {collectFullGateCensus,runFullGateCensus} from "./full-gate-census.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
-/** @typedef {import('./rust-selector-selection.ts').RustSelectorOptions&{readonly projectBase?:Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>}} StepSelectorOptions */
+/** `corpusProjects`: how the graph reads compiled-program corpus projects
+ * (corpus-region.ts), as a selection chose it from its changes (corpusMode);
+ * absent, every Program is built and no region applies. `corpusChanges`: a
+ * declared selection's changed paths, whose own compiled-program declarations
+ * are new to this graph and so are read checked.
+ * @typedef {import('./rust-selector-selection.ts').RustSelectorOptions&{readonly projectBase?:Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>;readonly corpusProjects?:import('./corpus-region.ts').CorpusProjects;readonly corpusChanges?:readonly string[]}} StepSelectorOptions */
 /** @typedef {import('./module-closure.ts').InputSnapshot['projectMatches'][number]&{steps:Set<string>}} StepProjectMatch */
 
 const USAGE = `usage: node tooling/gate/owed.mjs [--since <rev> | --range <base>..<tip>] [--run]
@@ -1813,10 +1820,12 @@ function readsRustInputs(steps) {
   for(const step of steps)if(step==='tests'||step==='doctests')return true;
   return false;
 }
-/** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
+/** A graph whose compiled-program corpus projects are read as `corpusProjects` says.
+ * @param {StepSelectorOptions} [options] */
 function stepInputGraph(options) {
-  const trust=rustSelectorTrust(selectorTree(),options);
-  return once("stepInputs:"+JSON.stringify(trust), () => {
+  const trust=rustSelectorTrust(selectorTree(),options),corpusProjects=options?.corpusProjects;
+  const changed=corpusProjects==="declared"?new Set(options?.corpusChanges??[]):undefined;
+  return once("stepInputs:"+(corpusProjects??"program")+":"+JSON.stringify(changed?[...changed].sort():null)+":"+JSON.stringify(trust), () => {
     const toolingTests=discoverToolingTests(selectorTree());
     const text = readFileSync(join(selectorTree(), "tooling/gate/all.sh"), "utf8");
     const bodies = new Map();
@@ -1898,7 +1907,71 @@ function stepInputGraph(options) {
     const projectedDependencies=new Map();
     /** @type {Map<string,import('./module-closure.ts').UnavailableInput&{steps:Set<string>}>} */
     const unavailableInputs=new Map();
-    const modules = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
+    /** How the walk continues from `input`: a module it describes, a shell or
+     * Python script whose text names further paths and the JS it launches, or
+     * nothing. The runner names every step's tools; reading it would make each
+     * step an input to all of them, so it owes the full gate by its own rule;
+     * owed.mjs and the tests name paths as cases, not as inputs.
+     * @param {string} input @returns {{kind:"none"}|{kind:"module"}|{kind:"script",named:string[],other:string[],launched:string[]}} */
+    const inferenceOf = (input) => {
+      const abs = join(selectorTree(), input);
+      let st;
+      try { st = statSync(abs); } catch { return { kind: "none" }; }
+      if (/^tooling\/gate\/(all\.sh|run\.mjs|owed\.mjs|[^/]+\.test\.mjs)$/.test(input)
+        || !st.isFile() || !/\.(sh|mjs|js|ts|py)$/.test(input) || st.size > 1 << 20) return { kind: "none" };
+      if (/\.[cm]?[jt]sx?$/.test(input)) return { kind: "module" };
+      const body = readFileSync(abs, "utf8");
+      const beside = [...code(body).matchAll(/["']([A-Za-z0-9_.-]+\.(?:tsv|json|known|txt|csv|ts|mjs|js|sh|py))["']/g)]
+        .map((m) => `${dirname(input)}/${m[1]}`).filter((f) => existsSync(join(selectorTree(), f)));
+      const namedPaths = named(body), other = [...imports(input, body), ...beside];
+      // Shell/Python remain source-format adapters. A named JS launch
+      // continues through the same parsed graph without authorizing new
+      // fallback placement from conservative shell text.
+      const launched = [...namedPaths, ...other].filter(path => /\.[cm]?[jt]sx?$/.test(path) && existsSync(join(selectorTree(), path)) && statSync(join(selectorTree(), path)).isFile());
+      return { kind: "script", named: namedPaths, other, launched };
+    };
+    /** How the walk treats one of its own entries (a step's runner, a
+     * collected test, the self-test): an executable module is described as a
+     * module whatever the queue's exclusions say; anything else is inferred
+     * as the queue would. walkWith's entries are such modules.
+     * @param {string} input */
+    const entryOf = (input) => {
+      if (/\.[cm]?[jt]sx?$/.test(input)) {
+        try { if (statSync(join(selectorTree(), input)).isFile()) return /** @type {const} */ ({ kind: "module" }); }
+        catch { return /** @type {const} */ ({ kind: "none" }); }
+      }
+      return inferenceOf(input);
+    };
+    /** In a declared graph, what may be new to it: the changed paths and all
+     * they reach by this walk's own rules, module edges and inferred script
+     * launches alike. A compiled-program request one of them declares is read
+     * checked. Found in a graph of its own, before the walk.
+     * @param {ReadonlySet<string>} changes */
+    const changedReach = (changes) => {
+      const forward = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects:'declared'});
+      try {
+        return forward.withDescriptions(describe => {
+          // A changed path is an entry, as the walk's own entries are: the
+          // runner exclusion applies only to what the queue infers.
+          const reached = new Set(changes), queue = [...changes].map(path => ({ path, entry: true })), seen = new Set();
+          while (queue.length) {
+            const next = /** @type {{path:string,entry:boolean}} */ (queue.shift());
+            const input = normalize(next.path).split("\\").join("/");
+            if (seen.has(input)) continue;
+            seen.add(input);
+            const inference = next.entry ? entryOf(input) : inferenceOf(input);
+            if (inference.kind === "none") continue;
+            if (inference.kind === "script") queue.push(...[...inference.named, ...inference.other].map(path => ({ path, entry: false })));
+            const entries = inference.kind === "module" ? [input] : inference.launched;
+            if (!entries.length) continue;
+            for (const path of describe(entries).moduleFiles) { reached.add(path); if (/\.(?:sh|py)$/.test(path)) queue.push({ path, entry: false }); }
+          }
+          return reached;
+        });
+      } finally { forward.close(); }
+    };
+    const readers = changed ? changedReach(changed) : undefined;
+    const modules = moduleGraph({sourceRoot:selectorTree(),dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,...(readers?{corpusReaders:readers}:{})});
     /** The tooling test files each structural fact was read for, beside its
      * steps (`entries` is a membership row's own field).
      * @param {{steps:Set<string>,testFiles?:Set<string>,rustSources?:Set<string>}} fact @param {string|undefined} entry @param {string} step */
@@ -1989,36 +2062,21 @@ function stepInputGraph(options) {
         reach(input);
         let references=inferred.get(input);
         if(!references){
-        const abs = join(selectorTree(), input);
-        let st;
-        try { st = statSync(abs); } catch { inferred.set(input,{named:[],other:[]});continue; }
-        // The runner names every step's tools; reading it would make each step
-        // an input to all of them. It owes the full gate by its own rule.
-        // owed.mjs and the tests name paths as cases, not as inputs.
-        if (/^tooling\/gate\/(all\.sh|run\.mjs|owed\.mjs|[^/]+\.test\.mjs)$/.test(input)
-          || !st.isFile() || !/\.(sh|mjs|js|ts|py)$/.test(input) || st.size > 1 << 20) {
-          inferred.set(input,{named:[],other:[]});continue;
-        }
+        const inference=inferenceOf(input);
+        if(inference.kind==="none"){inferred.set(input,{named:[],other:[]});continue;}
         // Module declarations already preserve private fixture contexts. Never
         // flatten their module members back into production-context walks, or
         // infer readers from diagnostics, query strings and generated data.
-        if (/\.[cm]?[jt]sx?$/.test(input)) {
+        if (inference.kind==="module") {
           /** @type {import('./module-closure.ts').ByteInputDeclaration[]} */
           const bytes=[];
           const snapshot=describe([input],undefined,row=>bytes.push(row));
           references={named:[],other:snapshot.moduleFiles.filter(path=>/\.(?:sh|py)$/.test(path)),data:snapshot.files,directories:snapshot.directories,bytes,metadata:snapshot};
         } else {
-          const body = readFileSync(abs, "utf8");
-          const beside = [...code(body).matchAll(/["']([A-Za-z0-9_.-]+\.(?:tsv|json|known|txt|csv|ts|mjs|js|sh|py))["']/g)]
-            .map((m) => `${dirname(input)}/${m[1]}`).filter((f) => existsSync(join(selectorTree(), f)));
-          references={named:named(body),other:[...imports(input,body),...beside]};
-          // Shell/Python remain source-format adapters. A named JS launch
-          // continues through the same parsed graph without authorizing new
-          // fallback placement from conservative shell text.
-          const launched=[...references.named,...references.other].filter(path=>/\.[cm]?[jt]sx?$/.test(path)&&existsSync(join(selectorTree(),path))&&statSync(join(selectorTree(),path)).isFile());
+          references={named:inference.named,other:[...inference.other]};
           /** @type {import('./module-closure.ts').ByteInputDeclaration[]} */
           const bytes=[];
-          const launchedInputs=describe(launched,undefined,row=>bytes.push(row));
+          const launchedInputs=describe(inference.launched,undefined,row=>bytes.push(row));
           references.bytes=bytes;
           references.other.push(...launchedInputs.moduleFiles.filter(path=>/\.(?:sh|py)$/.test(path)));
           references.data=launchedInputs.files;
@@ -2087,7 +2145,9 @@ function stepInputGraph(options) {
     const catalogue=new Set(allSteps());
     if(catalogue.has('tests')){
       const declarations=bindRustRuntimeDeclarations(readRustRuntimeManifest(join(selectorTree(),RUST_RUNTIME_DECLARATIONS)),rustRuntimeTargets());
-      const rust=moduleGraph({sourceRoot:selectorTree(),declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative'});
+      // A changed declaration list may declare any of its projects anew.
+      const rust=moduleGraph({sourceRoot:selectorTree(),declarations,dependencyCatalog:trust.dependencyCatalog??null,unavailableInputs:'conservative',corpusProjects,
+        ...(readers?{corpusReaders:readers,declarationSource:RUST_RUNTIME_DECLARATIONS}:{})});
       try{
         // One description per declaring source, so each reached path keeps
         // the sources whose test targets read it.
@@ -2294,13 +2354,31 @@ export function rulesFor(/** @type {string} */ path,/** @type {boolean} */ added
   return matches.get(path);
 }
 
+/** How a selection of `changes` reads the corpus projects: 'declared' (no
+ * Program) only when no changed path lies in the corpus region or is an
+ * installation catalog pin. A selector decides it once per question (a
+ * range's endpoints share it) and passes it to owed and selfTest; a declared
+ * graph has no corpus Program reach, so it never answers such a selection.
+ * @param {readonly {path:string}[]} changes @param {StepSelectorOptions} [options] */
+export function corpusMode(changes, options) {
+  const trust=rustSelectorTrust(selectorTree(),options);
+  return corpusProjectsFor(changes.map(change => change.path), installationPins(trust.committedSource?.tree??selectorTree(), trust.dependencyCatalog??null));
+}
+
+/** The accepted-source trust with the selection's corpus mode and changes,
+ * which rustSelectorTrust does not carry. @param {StepSelectorOptions} [options] */
+function selectorTrust(options) {
+  const corpusProjects=options?.corpusProjects,corpusChanges=options?.corpusChanges;
+  return {...rustSelectorTrust(selectorTree(),options),...(corpusProjects?{corpusProjects}:{}),...(corpusChanges?{corpusChanges}:{})};
+}
+
 /**
  * Resolve the live inputs at the same boundary as selection. A caller with
  * already observed graph facts can supply them to the same policy.
  * @param {StepSelectorOptions} [options]
  */
 export function selectorObservations(options) {
-  const trust=rustSelectorTrust(selectorTree(),options);
+  const trust=selectorTrust(options);
   const graph=stepInputGraph(trust);
   return {
     graph,
@@ -2706,7 +2784,10 @@ export function gateSteps(rules) {
 // **Seen to select before it is trusted**, on the three changes that motivated it.
 /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} [options] */
 export function selfTest(options) {
-  const trust=rustSelectorTrust(selectorTree(),options);
+  // The policy probes ask the graph the selection itself reads. Their region
+  // paths are answered by rules that match paths: a declared graph has no
+  // corpus Program reach, so no probe here may depend on one.
+  const trust=selectorTrust(options);
   const checkedOwed=changes=>owed(changes,trust);
   const successorProblem = stepSuccessorProblem(STEP_SUCCESSORS, allSteps());
   if (successorProblem) return successorProblem;
@@ -2778,7 +2859,7 @@ function withAcceptedSource(operation) {
     ?withRustSelectorSource(selectorTree(),source=>operation({...accepted,committedSource:source}))
     :operation(accepted);
 }
-/** @param {import('./rust-selector-selection.ts').RustSelectorOptions} trust */
+/** @param {StepSelectorOptions} trust */
 function checkAcceptedSource(trust) {
   const broken=selfTest(trust);
   return broken;
@@ -2792,8 +2873,10 @@ function main() {
   const argv = process.argv.slice(2);
   if (argv.includes("--full-census")) {
     const accepted=rustSelectorTrust(selectorTree());
-    /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} trust */
-    const collect=trust=>runFullGateCensus(selectorTree(),()=>{
+    // The census asks every tracked path, the corpus region's included, so it
+    // reads every corpus Program, checked.
+    /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} accepted */
+    const collect=accepted=>{const trust={...accepted,corpusProjects:/** @type {const} */ ("checked")};return runFullGateCensus(selectorTree(),()=>{
       const paths=trackedFiles();
       const census=collectFullGateCensus(paths,path=>{
         const rules=owed([{path,added:false}],trust);
@@ -2802,7 +2885,7 @@ function main() {
       const graph=stepInputGraph(trust);
       if(graph.unavailableInputs.size)census.unavailableInputs=inputMetadataDeclarations(trust).unavailableInputs;
       return census;
-    },{record:argv.includes("--record"),initialize:argv.includes("--initialize")});
+    },{record:argv.includes("--record"),initialize:argv.includes("--initialize")});};
     const {census,problems}=readsRustInputs(allSteps())
       ?withRustSelectorSource(selectorTree(),source=>collect(rustSelectorTrust(selectorTree(),{...accepted,committedSource:source})))
       :collect(accepted);
@@ -2813,7 +2896,12 @@ function main() {
   }
   // The self-test and the requested change observe one committed Rust source.
   // Printing/running follows the fence and source cleanup, as for selection.
-  const render=withAcceptedSource(trust=>{
+  const render=withAcceptedSource(accepted=>{
+    // One graph for the self-test and the question: the changes decide how it
+    // reads the corpus projects; the self-test alone reads them all.
+    const changes = argv.includes("--self-test") ? [] : changedPaths(argv);
+    const corpusProjects=argv.includes("--self-test")?/** @type {const} */ ("checked"):corpusMode(changes,accepted);
+    const trust={...accepted,corpusProjects,...(corpusProjects==="declared"?{corpusChanges:changes.map(change=>change.path)}:{})};
     const broken=checkAcceptedSource(trust);
     if (broken) {
       console.log(`  NOT MEASURED: self-test failed -- ${broken}`);
@@ -2824,7 +2912,6 @@ function main() {
       return;
     }
 
-    const changes = changedPaths(argv);
     if (changes.length === 0) {
       console.log(`  no change in ${selectorTree()}: nothing owed`);
       return;

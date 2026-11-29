@@ -667,3 +667,88 @@ if(process.argv.includes("--self-test"))console.log("legacy self-test passed");\
   const fine=each.get(commits[1]!)!;
   assert.ok(!("unknown" in fine)&&JSON.stringify(fine.checks.steps)==='["tests"]',JSON.stringify(fine));
 });
+
+/** A repository whose committed rules are `policy(body)`; `commit` adds files and returns HEAD. */
+function policyRepository(t: import("node:test").TestContext, name: string) {
+  const repo = mkdtempSync(join(tmpdir(), name));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const env = { ...fixtureEnvironment(t), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const git = (...args: string[]) => execFileSync("git", gitArguments(args), { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (files: Record<string, string>) => {
+    for (const [path, body] of Object.entries(files)) { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), body); }
+    git("add", "."); git("commit", "-qm", "change"); return git("rev-parse", "HEAD");
+  };
+  git("init", "-qb", "main");
+  return { repo, commit };
+}
+const REGION = JSON.stringify(new URL("./corpus-region.ts", import.meta.url).href);
+/** Rules that know the corpus region: each rule names the mode its graph was asked to read. */
+const corpusRules = (owed = "[{name:'read '+(trust?.corpusProjects??'program'),paths:trust?.corpusChanges??[],steps:['tooling'],arms:[]}]") => `
+import {corpusProjectsFor,CorpusRegionEscape} from ${REGION};
+export const allSteps=()=>["tooling"];
+export const selfTest=()=>null;
+export const corpusMode=changes=>corpusProjectsFor(changes.map(change=>change.path),new Set());
+export const owed=(changes,trust)=>${owed};
+export const gateSteps=rules=>[...new Set(rules.flatMap(rule=>rule.steps))];
+`;
+
+test("both endpoints read the corpus projects in the one mode the range's changes decide, and an older endpoint reads as it always did", t => {
+  const { repo, commit } = policyRepository(t, "owed-corpus-mode-");
+  const base = commit({ "tooling/gate/owed.mjs": corpusRules(), "tooling/x.ts": "", "tests/p/main.ts": "" });
+  const modes = (range: string) => selectRange(repo, range).views.map(view => [view.corpusProjects, view.rules[0]!.name]);
+  const leaf = commit({ "tooling/x.ts": "// edit" });
+  assert.deepEqual(modes(`${base}..${leaf}`), [["declared", "read declared"], ["declared", "read declared"]]);
+  // A declared question carries its changed paths, whose own corpus declarations are read checked.
+  assert.deepEqual(selectRange(repo, `${base}..${leaf}`).views.map(view => view.rules[0]!.paths), [["tooling/x.ts"], ["tooling/x.ts"]]);
+  const corpus = commit({ "tests/p/main.ts": "// edit" });
+  assert.deepEqual(modes(`${leaf}..${corpus}`), [["checked", "read checked"], ["checked", "read checked"]]);
+  assert.deepEqual(selectRange(repo, `${leaf}..${corpus}`).views.map(view => view.rules[0]!.paths), [[], []], "a checked graph needs no changed paths");
+  // A range with any region path is checked at both ends, however many leaf paths beside it.
+  const both = commit({ "tooling/x.ts": "// again", "tests/p/main.ts": "// again" });
+  assert.deepEqual(modes(`${leaf}..${both}`), [["checked", "read checked"], ["checked", "read checked"]]);
+  // Rules from before the region: no mode, and every Program, as before.
+  const { repo: old, commit: oldCommit } = policyRepository(t, "owed-corpus-legacy-");
+  const legacy = oldCommit({ "tooling/gate/owed.mjs": corpusRules().replace(/^export const corpusMode=.*$/m, ""), "tooling/x.ts": "" });
+  const upgraded = oldCommit({ "tooling/gate/owed.mjs": corpusRules(), "tooling/x.ts": "// edit" });
+  assert.deepEqual(selectRange(old, `${legacy}..${upgraded}`).views.map(view => [view.corpusProjects, view.rules[0]!.name]),
+    [[undefined, "read declared"], ["declared", "read declared"]], "the older endpoint is given the mode and ignores it");
+});
+
+test("views read in different corpus modes are never compared", () => {
+  const at = (corpusProjects: "declared" | "checked") => ({ ...view(["build"], null, null), corpusProjects });
+  assert.throws(() => unionViews([at("declared"), at("checked")]), /range endpoints read the corpus projects differently: declared at 0+, checked at 0+/);
+  assert.deepEqual(unionViews([at("checked"), at("checked")]).steps, ["build"]);
+  assert.deepEqual(unionViews([view(["build"], null, null), at("declared")]).steps, ["build"], "an older endpoint has no mode to compare");
+});
+
+test("a corpus project reading outside the region refuses the change by name, while an unavailable instrument still holds it", t => {
+  const { repo, commit } = policyRepository(t, "owed-corpus-escape-");
+  const escape = "(()=>{throw new CorpusRegionEscape('tests/p/tsconfig.json','tooling/x.ts','includes');})()";
+  const base = commit({ "tooling/gate/owed.mjs": corpusRules(escape), "tooling/x.ts": "" });
+  const tip = commit({ "tooling/x.ts": "// edit" });
+  assert.throws(() => selectRange(repo, `${base}..${tip}`), error => {
+    assert.equal(selectionInfrastructure(error), false, "a refusal of the change, never a hold");
+    assert.match(String(error), /cannot evaluate owed rules at [a-f0-9]{40}: selector endpoint [a-f0-9]{40} exited 1: CorpusRegionEscape: corpus project tests\/p\/tsconfig.json includes tooling\/x.ts, outside the corpus region/);
+    return true;
+  });
+  // Control: the same endpoint failing as an instrument is infrastructure.
+  const unavailable = "(()=>{throw Object.assign(new Error('selector input unavailable'),{code:'NTS_SELECTION_INFRASTRUCTURE'});})()";
+  const held = commit({ "tooling/gate/owed.mjs": corpusRules(unavailable) });
+  const after = commit({ "tooling/x.ts": "// later" });
+  assert.throws(() => selectRange(repo, `${held}..${after}`), error => selectionInfrastructure(error) && /selector worker unavailable at [a-f0-9]{40}: .*selector input unavailable/.test(String(error)));
+});
+
+test("an endpoint asked to answer a change in the region from a declared graph refuses", t => {
+  const { repo, commit } = policyRepository(t, "owed-corpus-guard-");
+  const head = commit({ "tooling/gate/owed.mjs": corpusRules(), "tests/p/main.ts": "" });
+  const ask = (corpusProjects: string, path: string) => spawnSync(process.execPath, [new URL("./owed-range.ts", import.meta.url).pathname, "--endpoint", repo, head], {
+    cwd: repo, encoding: "utf8", env: fixtureEnvironment(t),
+    input: JSON.stringify({ version: 1, changes: [{ path, added: false, deleted: false }], acceptedRustRecordBlob: null, corpusProjects }) });
+  const refused = ask("declared", "tests/p/main.ts");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /a declared corpus graph was asked a change in the corpus region/);
+  const control = ask("declared", "tooling/x.ts");
+  assert.equal(control.status, 0, control.stderr);
+  assert.equal(JSON.parse(control.stdout).corpusProjects, "declared");
+  assert.equal(ask("sideways", "tooling/x.ts").status, 1, "an unknown mode is refused");
+});

@@ -46,6 +46,11 @@ export function installationCatalogBytes(path:string):Buffer{
     return bytes.subarray(0,at);
   }finally{closeSync(fd);}
 }
+/** A catalog whose bytes do not match their trust or whose content does not
+ * validate: a defect of that catalog, distinct from a failure to read it. */
+export class InvalidInstallationCatalog extends Error{
+  constructor(message:string,options?:ErrorOptions){super(message,options);this.name='InvalidInstallationCatalog';}
+}
 /** A pin mismatch is a named live-build condition, never an installation. */
 export function readDependencyCatalog(trust:DependencyCatalogTrust|null,tree:string):
   {state:'current';catalog:DependencyCatalog}|{state:'pending';reason:string}{
@@ -53,34 +58,43 @@ export function readDependencyCatalog(trust:DependencyCatalogTrust|null,tree:str
   if(!isAbsolute(trust.catalogPath)||!/^[a-f0-9]{64}$/.test(trust.catalogSha256))throw Error('invalid installation catalog trust input');
   let bytes:Buffer;
   try{bytes=installationCatalogBytes(trust.catalogPath);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return {state:'pending',reason:'installation catalog is missing: '+trust.catalogPath};throw error;}
-  if(dependencyHash(bytes)!==trust.catalogSha256)throw Error('installation catalog digest mismatch: '+trust.catalogPath);
-  const catalog=JSON.parse(bytes.toString('utf8')) as DependencyCatalog;
+  if(dependencyHash(bytes)!==trust.catalogSha256)throw new InvalidInstallationCatalog('installation catalog digest mismatch: '+trust.catalogPath);
+  let catalog:DependencyCatalog;
+  try{catalog=JSON.parse(bytes.toString('utf8')) as DependencyCatalog;}catch(error){throw new InvalidInstallationCatalog('invalid installation catalog JSON: '+trust.catalogPath,{cause:error});}
   if(catalog.version!==1||typeof catalog.tree!=='string'||!isAbsolute(catalog.tree)||!Array.isArray(catalog.entries)||!Array.isArray(catalog.packages)
     ||!Array.isArray(catalog.recipes)||!catalog.identity||!Array.isArray(catalog.identity.inputs)
-    ||dependencyHash(JSON.stringify(catalog.entries))!==catalog.inventorySha256)throw Error('invalid installation catalog schema: '+trust.catalogPath);
+    ||dependencyHash(JSON.stringify(catalog.entries))!==catalog.inventorySha256)throw new InvalidInstallationCatalog('invalid installation catalog schema: '+trust.catalogPath);
   const paths=new Set<string>();
   for(const row of catalog.entries){
-    if(!row||!localDependencyPath(row.path)||!row.path.split(sep).includes('node_modules')||paths.has(row.path))throw Error('invalid installation catalog member');
+    if(!row||!localDependencyPath(row.path)||!row.path.split(sep).includes('node_modules')||paths.has(row.path))throw new InvalidInstallationCatalog('invalid installation catalog member');
     paths.add(row.path);
     if(row.kind==='file'){
-      if(!Number.isSafeInteger(row.bytes)||row.bytes<0||!/^[a-f0-9]{64}$/.test(row.sha256)||!Number.isInteger(row.mode))throw Error('invalid installation catalog file');
+      if(!Number.isSafeInteger(row.bytes)||row.bytes<0||!/^[a-f0-9]{64}$/.test(row.sha256)||!Number.isInteger(row.mode))throw new InvalidInstallationCatalog('invalid installation catalog file');
     }else if(row.kind==='link'){
-      if(typeof row.target!=='string'||isAbsolute(row.target)||!localDependencyPath(relative(catalog.tree,resolve(catalog.tree,dirname(row.path),row.target))))throw Error('installation catalog link escapes tree');
-    }else if(row.kind!=='directory'||!Number.isInteger(row.mode))throw Error('invalid installation catalog directory');
+      if(typeof row.target!=='string'||isAbsolute(row.target)||!localDependencyPath(relative(catalog.tree,resolve(catalog.tree,dirname(row.path),row.target))))throw new InvalidInstallationCatalog('installation catalog link escapes tree');
+    }else if(row.kind!=='directory'||!Number.isInteger(row.mode))throw new InvalidInstallationCatalog('invalid installation catalog directory');
   }
   const packages=new Set<string>();
+  // Each package's entries in catalog order: the entry itself and everything
+  // beneath it, found by walking each entry's own ancestors once.
+  const members=new Map<string,DependencyCatalog['entries']>();
+  for(const row of catalog.packages)if(row&&typeof row.path==='string')members.set(row.path,[]);
+  for(const entry of catalog.entries)for(let at=entry.path;;){
+    members.get(at)?.push(entry);
+    const slash=at.lastIndexOf(sep);if(slash<0)break;at=at.slice(0,slash);
+  }
   for(const row of catalog.packages){
     if(!row||!localDependencyPath(row.path)||typeof row.name!=='string'||!row.name||typeof row.version!=='string'||!row.version||packages.has(row.path)
-      ||dependencyHash(JSON.stringify(catalog.entries.filter(entry=>entry.path===row.path||entry.path.startsWith(row.path+sep))))!==row.contentSha256)
-      throw Error('invalid installation catalog package identity');
+      ||dependencyHash(JSON.stringify(members.get(row.path)))!==row.contentSha256)
+      throw new InvalidInstallationCatalog('invalid installation catalog package identity');
     packages.add(row.path);
   }
   const {key,...identity}=catalog.identity;
-  if(dependencyHash(JSON.stringify(identity))!==key)throw Error('installation catalog identity mismatch');
+  if(dependencyHash(JSON.stringify(identity))!==key)throw new InvalidInstallationCatalog('installation catalog identity mismatch');
   for(const row of [...catalog.identity.inputs,...catalog.recipes]){
-    if(!localDependencyPath(row.path)||typeof row.sha256!=='string')throw Error('installation catalog pin escapes source: '+String(row.path));
+    if(!localDependencyPath(row.path)||typeof row.sha256!=='string')throw new InvalidInstallationCatalog('installation catalog pin escapes source: '+String(row.path));
     const path=resolve(tree,row.path),part=relative(tree,path);
-    if(isAbsolute(part)||part==='..'||part.startsWith('..'+sep))throw Error('installation catalog pin escapes source: '+row.path);
+    if(isAbsolute(part)||part==='..'||part.startsWith('..'+sep))throw new InvalidInstallationCatalog('installation catalog pin escapes source: '+row.path);
     let actual:string;try{actual=dependencyHash(readFileSync(path));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;actual='absent';}
     if(actual!==row.sha256)return {state:'pending',reason:'installation catalog pin changed: '+row.path};
   }

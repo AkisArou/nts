@@ -2,12 +2,11 @@
 // Only these prepared bytes/names are derived facts; other filesystem reads
 // remain ordinary repository or installed-toolchain observations.
 import {createHash} from 'node:crypto';
-import {mkdirSync,mkdtempSync,rmSync,realpathSync,lstatSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,realpathSync,lstatSync,writeFileSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {sameOracleObservation,type HostObservation} from '../differential/oracle-runtime.ts';
-import {durableRecord} from './durable-record.ts';
 import type {GeneratedInclude} from './reader-inputs/main.ts';
 export type {GeneratedInclude} from './reader-inputs/main.ts';
 
@@ -28,7 +27,10 @@ export function prepareGeneratedProject(options:{source:string;extends:string;di
   const parent=options.parent??generatedProjectBase();mkdirSync(parent,{recursive:true});
   const root=mkdtempSync(join(parent,'project-config-')),config=join(root,'tsconfig.json');
   try{
-    durableRecord(config,json,{compact:true});
+    // A private, short-lived temporary inside its own fresh mkdtemp directory,
+    // removed by close(): never a durable record, so no fsync. The exclusive
+    // create refuses anything already at the path.
+    writeFileSync(config,body,{flag:'wx',mode:0o600});
     const identity=lstatSync(root),capability:GeneratedProjectCapability={kind:'generated-project',root,config,body,extends:base,directory,include,includeKind:options.include};
     return {config,capability,close(){
       const current=lstatSync(root);if(current.isSymbolicLink()||current.dev!==identity.dev||current.ino!==identity.ino)throw Error('generated project temporary was replaced: '+root);

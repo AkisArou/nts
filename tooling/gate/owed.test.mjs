@@ -759,6 +759,30 @@ test("a whole-tree lint that reads files as data owes its test for a fixture mod
   }
 });
 
+test("every whole-tree lint that scans tests or fixtures as data stays owed for any test or fixture change, in the mode the landing reads",()=>{
+  // The timing lint is a tooling test; the host and source audits are the
+  // test-host step; the Rust layout lint runs first in the tests step.
+  const accepted=rustSelectorTrust(fileURLToPath(new URL("../..",import.meta.url)));
+  for(const change of [{path:"tooling/gate/ledger-history.test.ts",added:false},{path:"tooling/gate/new-guarded.test.ts",added:true},{path:"tooling/landing/run-fixture.ts",added:false}]){
+    const path=change.path,changes=[{...change,deleted:false}],mode=policy.corpusMode(changes,accepted);
+    assert.equal(mode,"declared",path+" is a tooling-only change");
+    const rules=owed(changes,{...accepted,corpusProjects:mode}),files=policy.toolingOwed(rules);
+    assert.ok(gateSteps(rules).includes("test-host"),path+" owes the host and source audits");
+    assert.ok(Array.isArray(files)&&files.includes("tooling/gate/test-timing.test.ts"),path+": "+String(files));
+  }
+  for(const path of ["compiler/core/tests/integration.rs","tests/programs/arith/src/main.ts"]){
+    const changes=[{path,added:false,deleted:false}];
+    assert.equal(policy.corpusMode(changes,accepted),"checked",path+" is in the corpus region");
+    // The checked graph of the real tree: every corpus Program built, and each read inside the region.
+    const steps=gateSteps(owed(changes,{...accepted,corpusProjects:"checked"}));
+    assert.ok(steps.includes("test-host"),path+" owes the host and source audits");
+    if(path.endsWith(".rs"))assert.ok(steps.includes("tests"),path+" owes the tests step, which checks the layout first");
+  }
+  // Control: a module no lint scans owes none of the lint's tests.
+  const control=policy.toolingOwed(owed([{path:"tooling/landing/rerun.ts",added:false,deleted:false}],{...accepted,corpusProjects:"declared"}));
+  assert.ok(Array.isArray(control)&&!control.includes("tooling/gate/test-timing.test.ts"),String(control));
+});
+
 test("the timing lint and its reviewed list keep their own narrow reach, outside the runner's",()=>{
   // owed.mjs reads only the lint's path predicate (test-code.ts), so the lint
   // and the reviewed list it checks stay out of the runner's closure.

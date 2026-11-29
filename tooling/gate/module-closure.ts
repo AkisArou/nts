@@ -22,9 +22,10 @@ import type {ProjectEnvironmentAbsence} from './project-environment.ts';
 import type {InstalledProjectDependency} from './project-dependencies.ts';
 import {readDependencyCatalog,type DependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
 import {cargoInputNames} from './cargo-input-population.ts';
-import {dependencySourceCandidates} from '../inputs/dependency-source-candidates.ts';
+import {dependencySourceNames} from '../inputs/dependency-source-candidates.ts';
 import {gitStatusInputPopulation,installationStatusCandidates} from '../inputs/dependency-input-names.ts';
 import type {GeneratedProjectCapability} from './generated-project.ts';
+import type {CorpusProjects} from './corpus-region.ts';
 export type {DirectoryDeclaration,ModuleDeclarations} from './reader-inputs/main.ts';
 export type ReaderObservation={reader:string;context:ReaderContext;protocol:ReaderProtocol;observation:HostObservation;
   observationOnly?:true;
@@ -73,8 +74,22 @@ export type ModuleClosureOptions = {sourceRoot?: string; directory?: (declaratio
   /** Only an actual Node invocation owner selects this versioned protocol. */
   nodeMajor?:26;
   /** A caller which already owns parsed source facts supplies detached edges. */
-  declarations?:ReadonlyMap<string,ModuleDeclarations>};
+  declarations?:ReadonlyMap<string,ModuleDeclarations>;
+  /** A selector's policy for compiled-program projects (corpus-region.ts).
+   * Absent, every project builds its Program unchecked. */
+  corpusProjects?:CorpusProjects;
+  /** In a declared graph, the paths that may be new to it: the changed paths
+   * and everything they reach by the caller's walk. A compiled-program request
+   * whose declaring reader, or the catalogue listing it, is one of them is
+   * built and checked like any 'checked' read. */
+  corpusReaders?:ReadonlySet<string>;
+  /** The file supplying `declarations`. When it is among `corpusReaders`,
+   * every declaration may be new, so the graph reads its corpus projects checked. */
+  declarationSource?:string};
+/** A normalized absolute path names no `.`, `..` or empty segment. */
+const UNNORMALIZED=/\/\.{0,2}(?:\/|$)/;
 const inside = (root: string, path: string) => {
+  if (sep === "/" && path.startsWith(root + "/") && !UNNORMALIZED.test(path.slice(root.length))) return true;
   const part = relative(root, path);
   return part !== ".." && !part.startsWith(".." + sep) && !isAbsolute(part);
 };
@@ -118,6 +133,12 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
   // they never need to rescan every tracked path for the same directory.
   const directoryFiles=new Map<string,string[]>(),memberFiles=new Map<string,Map<string,string[]>>();
   let metadataIndex:ReturnType<typeof membershipIndex>|undefined;
+  // One Git status population per exact path list over the batch's tracked
+  // inventory; it lives for one withDescriptions batch and never crosses one.
+  const statusPopulations=new Map<string,ReturnType<typeof gitStatusInputPopulation>>();
+  // A batch answers each optional path's presence once; its validation
+  // re-reads every one before the batch returns.
+  const presences=new Map<string,boolean>();
   const sourceFiles=()=>tracked??=execFileSync("git",gitArguments(["ls-files","-z","--cached"]),{cwd:root,encoding:"utf8",maxBuffer:64<<20}).split("\0").filter(Boolean);
   function membersOf(directory:string,member?:string):string[]{
     let files=directoryFiles.get(directory);
@@ -168,8 +189,10 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
       references.set(path,result);return result;
     });
   }
-  type ProjectRead=(request:ProjectRequest,context:ReaderContext,compiled:boolean)=>ProjectInputs;
-  const readProject:ProjectRead=(request,_context,compiled)=>(projects??=projectInputOwner(root,installed,options.generatedTemporaryParent,options.dependencyCatalog??null)).read([request],compiled);
+  type ProjectRead=(request:ProjectRequest,context:ReaderContext,compiled:boolean,checked:boolean)=>ProjectInputs;
+  const suppliedChanged=options.declarationSource!==undefined&&options.corpusReaders?.has(options.declarationSource)===true;
+  const corpusPolicy=options.corpusProjects&&suppliedChanged?'checked':options.corpusProjects;
+  const readProject:ProjectRead=(request,_context,compiled,checked)=>(projects??=projectInputOwner(root,installed,options.generatedTemporaryParent,options.dependencyCatalog??null,corpusPolicy)).read([request],compiled,checked);
   function describe(entries:readonly InputEntry[],reportDirectory:ModuleClosureOptions['directory']=options.directory,reportByteInput:ModuleClosureOptions['byteInput']=options.byteInput,buildModules?:BuildModuleInputs):InputSnapshot {
     return describeUsing(entries,reportDirectory,reportByteInput,buildModules,readProject);
   }
@@ -185,8 +208,11 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
     type Context={entry:string;namespaces:DataNamespaces;entered:Set<string>;host:Set<string>;owned:Set<string>;projects:Set<string>;data:Set<string>;
       localTypes?:true;projectRole?:import('./reader-inputs/main.ts').ProjectRole;compiledImports?:ReadonlyMap<string,readonly string[]>};
     const contexts=new Map<string,Context>();
+    let declaringChange=false;
     const programCaptures=new Map<string,{reader:string;context:ReaderContext;capture:ReturnType<typeof projectObservationCapture>}>();
-    const nameOf=(path:string)=>relative(root,path).split(sep).join('/');
+    const prefix=root+sep;
+    // A normalized path under the root is its own suffix; anything else takes path.relative.
+    const nameOf=(path:string)=>sep==='/'&&path.startsWith(prefix)&&!UNNORMALIZED.test(path.slice(root.length))?path.slice(prefix.length):relative(root,path).split(sep).join('/');
     function projectCapture(context:Context,reader:string){
       const key=JSON.stringify([reader,context.entry,context.namespaces]);
       let owner=programCaptures.get(key);
@@ -204,17 +230,22 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         observations.push({reader,context:{entry:context.entry,dataNamespaces:context.namespaces},protocol,...captured});
       }
     };
-    function optionalPresence(context:Context,reader:string,path:string,inspectionOnly=false,observationOnly=false):boolean{
+    function presence(path:string,name:string):boolean{
+      const known=batching?presences.get(path):undefined;if(known!==undefined)return known;
       metadataParents(root,path,'optional file');
       let stat:ReturnType<typeof lstatSync>|undefined;
       try{stat=lstatSync(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-      const name=nameOf(path);
       if(stat&&(!stat.isFile()||stat.isSymbolicLink()))throw Error('optional file input is not a regular file: '+name);
-      optionalFiles.push({reader,path:name,present:!!stat,context:{entry:context.entry,dataNamespaces:context.namespaces},...(inspectionOnly?{inspectionOnly:true as const}:{}),...(observationOnly?{observationOnly:true as const}:{})});
+      if(batching)presences.set(path,!!stat);
+      return !!stat;
+    }
+    function optionalPresence(context:Context,reader:string,path:string,inspectionOnly=false,observationOnly=false):boolean{
+      const name=nameOf(path),present=presence(path,name);
+      optionalFiles.push({reader,path:name,present,context:{entry:context.entry,dataNamespaces:context.namespaces},...(inspectionOnly?{inspectionOnly:true as const}:{}),...(observationOnly?{observationOnly:true as const}:{})});
       // Even an absent candidate may become bytes in the next source tree.
       if(!observationOnly)reportByteInput?.({reader,path:name});
-      if(stat)visit(context,path,false,false,false,false,!inspectionOnly,!observationOnly);
-      return !!stat;
+      if(present)visit(context,path,false,false,false,false,!inspectionOnly,!observationOnly);
+      return present;
     }
     function asset(context:Context,reader:string,path:string,input:ReaderInput,host=true):void {
       // Directory URLs may carry a trailing separator. These root descriptors
@@ -228,7 +259,9 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
       if(kind==='installation-inputs'||kind==='cargo-inputs'||kind==='dependency-source-inputs'||kind==='installation-status-inputs'){
         if(path!==root)throw Error(kind+' must name the canonical source root: '+reader);
         const statusPopulation=(paths:readonly string[],observationOnly=false)=>{
-          const population=gitStatusInputPopulation(paths,sourceFiles());
+          const key=JSON.stringify(paths);
+          let population=statusPopulations.get(key);
+          if(!population){population=gitStatusInputPopulation(paths,sourceFiles());statusPopulations.set(key,population);}
           for(const name of population.files)optionalPresence(context,reader,resolve(root,name),reader!=='<entry>',observationOnly);
           for(const name of population.controls)optionalPresence(context,reader,resolve(root,name),reader!=='<entry>',observationOnly);
           for(const directory of population.directories){
@@ -237,7 +270,8 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
           }
         };
         if(kind==='dependency-source-inputs'){
-          statusPopulation(dependencySourceCandidates(root),true);
+          // The graph's own tracked inventory: the same `ls-files --cached` population.
+          statusPopulation(dependencySourceNames(sourceFiles()),true);
         }else if(kind==='installation-status-inputs'){
           statusPopulation(installationStatusCandidates(sourceFiles(),path=>readFileSync(resolve(root,path),'utf8')));
         }else if(kind==='cargo-inputs'){
@@ -314,6 +348,9 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         // Catalogue bytes are immutable. Only the choosing source's parser
         // selects these configs; no adjacent directory becomes a byte grant.
         const text=readFileSync(path,'utf8'),names=new Set<string>();
+        // A changed catalogue declares its projects anew, whoever reads it.
+        const outer=declaringChange;declaringChange||=options.corpusReaders?.has(nameOf(path))===true;
+        try{
         for(const [index,line]of text.split(/\r?\n/).entries()){
           if(!line||line.startsWith('#'))continue;
           const fields=line.split('\t');
@@ -322,6 +359,7 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
           if(names.has(name))throw Error('project catalogue repeats a project: '+name);names.add(name);
           asset(context,reader,join(directory,name,'tsconfig.json'),{kind:'project-config',path:'',role:input.role},false);
         }
+        }finally{declaringChange=outer;}
         if(readFileSync(path,'utf8')!==text)throw Error('project catalogue changed during discovery: '+nameOf(path));
         return;
       }
@@ -394,7 +432,8 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
           request=optionalPresence(context,reader,supplied)?{kind:'config',path:nameOf(supplied)}:{kind:'generated',path:entry,directory:nameOf(directory),include:input.include};
         }
         if(kind!=='generated-project'||request.kind==='generated')visit(context,path,false,true,false);
-        const project=projectRead(request,{entry:context.entry,dataNamespaces:context.namespaces},role==='compiled-program');
+        const changedDeclaration=declaringChange||corpusPolicy==='declared'&&role==='compiled-program'&&options.corpusReaders?.has(reader)===true;
+        const project=projectRead(request,{entry:context.entry,dataNamespaces:context.namespaces},role==='compiled-program',changedDeclaration);
         for(const path of projectCapture(context,reader).merge(project.readerInputs))if(inside(root,path))visit(context,path,false,false,false);
         for(const match of project.matches)projectMatches.push({...structuredClone(match),reader,context:{entry:context.entry,dataNamespaces:structuredClone(context.namespaces)}});
         // Selection forces the reader's steps; a materializing consumer refuses
@@ -422,7 +461,8 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         // host imports and another project's options cannot replace its edges.
         const compiled:Context={entry:context.entry,namespaces:context.namespaces,entered:new Set(),host:new Set(),owned:new Set(),projects:context.projects,data:context.data,
           projectRole:role,compiledImports:new Map(project.modules.map(row=>[row.path,row.imports]))};
-        for(const entry of new Set([...project.roots,...project.modules.map(row=>row.path)]))visit(compiled,resolve(root,entry),true,true,false);
+        // A declared read has no Program edges: its roots are placed, not entered.
+        for(const entry of new Set([...project.roots,...project.modules.map(row=>row.path)]))visit(compiled,resolve(root,entry),!project.declared,true,false);
 
         return;
       }
@@ -535,12 +575,12 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
     // Parser references are an intra-walk optimization too. Another explicit
     // batch must parse changed modules and enumerate its current tracked set.
     references.clear();sourceInputs.clear();sourceTexts.clear();ownedSources.clear();hostImports.clear();localTypeImports.clear();
-    tracked=undefined;directoryFiles.clear();memberFiles.clear();metadataIndex=undefined;
+    tracked=undefined;directoryFiles.clear();memberFiles.clear();statusPopulations.clear();presences.clear();metadataIndex=undefined;
     const discoveries=new Map<string,ProjectInputs>();
-    const batchRead:ProjectRead=(request,context,compiled)=>{
-      const key=JSON.stringify([request,context.entry,Object.entries(context.dataNamespaces).sort(([a],[b])=>a.localeCompare(b)),compiled]);
+    const batchRead:ProjectRead=(request,context,compiled,checked)=>{
+      const key=JSON.stringify([request,context.entry,Object.entries(context.dataNamespaces).sort(([a],[b])=>a.localeCompare(b)),compiled,checked]);
       let result=discoveries.get(key);
-      if(!result){result=readProject(request,context,compiled);discoveries.set(key,result);}
+      if(!result){result=readProject(request,context,compiled,checked);discoveries.set(key,result);}
       return result;
     };
     let active=true;
@@ -591,7 +631,7 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
       };
       validate();
       return result;
-    }finally{active=false;validation.close();optionalFiles.clear();memberships.clear();discoveries.clear();batching=false;}
+    }finally{active=false;validation.close();optionalFiles.clear();memberships.clear();discoveries.clear();statusPopulations.clear();presences.clear();batching=false;}
   }
   function describeBatch(requests:readonly ModuleDescriptionRequest[]):ModuleDescription[]{
     return mapDescriptions(requests,description=>description);

@@ -78,6 +78,14 @@ function catalogTrust(catalogPath:string):DependencyCatalogTrust|null{
   try{return {catalogPath,catalogSha256:dependencyHash(installationCatalogBytes(catalogPath))};}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
 }
+/** The paths `tree`'s installation catalog pins, its identity inputs and
+ * recipe modules: an installed package's bytes are authenticated through
+ * them. Empty for a tree with no package graph; null when the catalog is not
+ * current, so a caller cannot tell which paths an installation reads. */
+export function installationPins(tree:string,trust:DependencyCatalogTrust|null):ReadonlySet<string>|null{
+  const state=installationCatalogState(tree,tree,trust);
+  return state.state==='none'?new Set():state.state==='current'?new Set([...state.catalog.identity.inputs,...state.catalog.recipes].map(row=>row.path)):null;
+}
 /** The one command that publishes a tree's installation catalog. */
 export function installationCatalogPublication(root:string,tree:string):string{
   return `node tooling/inputs/linker.ts work ${JSON.stringify(root)} ${JSON.stringify(tree)}`;
