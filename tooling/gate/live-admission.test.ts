@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, liveObservation, readLine, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler,
-  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, countedGrowth, holdLive, type AdmissionObservation, type AdmittedGrowth, type Waiter,
+  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, countedGrowth, type AdmissionObservation, type AdmittedGrowth, type Waiter,
 } from "./live-admission.ts";
 import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
