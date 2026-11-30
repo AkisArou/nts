@@ -73,13 +73,13 @@ impl Program {
             .enumerate()
             .flat_map(|(above, below)| below.iter().map(move |at| (above, *at)))
             .collect();
-        let (casts, erased, unerased) = self.cast_sources_by_scan();
+        let (casts, erasable, unerased, erased) = self.cast_sources_by_scan();
         for (target, source) in casts {
             if held.insert((target, source)) {
                 subtypes[target].push(source);
             }
         }
-        for (target, source) in self.unerase_sources_by_scan(&subtypes, &erased, &unerased) {
+        for (target, source) in self.unerase_sources_by_scan(&subtypes, &erasable, &unerased) {
             if held.insert((target, source)) {
                 subtypes[target].push(source);
             }
@@ -88,13 +88,13 @@ impl Program {
         // The layouts a promise's reactions can hold: each frame suspended on
         // one and each closure subscribed to one, read off the operations.
         let reactions = self.reactions_by_scan();
+        let erased_targets = self.erased_targets_by_scan(erased, &reactions);
 
         // Edges: which layouts a layout's reference fields can lead to, and
         // everything derived from those.
         //
-        // Deduplicated through a set rather than `contains`: since an erased
-        // field reaches every layout (bdd57aa29), a list here can be as long as
-        // the program has layouts, and a linear test per insert made this
+        // Deduplicated through a set rather than `contains`: a list here can
+        // be as long as the program has layouts, and a linear test per insert made this
         // cubic -- `runtime/node/http` spent 420 of its 700 seconds here.
         let mut seen = vec![false; count];
         let edges: Vec<Vec<usize>> = self
@@ -103,7 +103,7 @@ impl Program {
             .map(|layout| {
                 let mut reached = Vec::new();
                 for field in &layout.fields {
-                    self.reaches(&field.ty, &reactions, &mut reached);
+                    self.reaches(&field.ty, &reactions, &erased_targets, &mut reached);
                 }
                 let mut targets = Vec::new();
                 for at in reached {
@@ -132,8 +132,8 @@ impl Program {
         // A layout is cyclic when a path of edges leads from it back to it:
         // its strongly connected component has another member, or it has an
         // edge to itself. This was a search per layout, on the ground that the
-        // layout count is small; with an erased field reaching every layout the
-        // edges are not, and the searches were cubic.
+        // layout count is small; the edges can be dense, and the searches were
+        // cubic.
         let component = strongly_connected(&edges);
         let mut members = vec![0usize; count];
         for &of in &component {
@@ -167,6 +167,23 @@ impl Program {
             layout_of,
             reaches_a_cycle,
         }
+    }
+
+    fn erased_targets_by_scan(
+        &self,
+        erased: cycles::ErasedSources<'_>,
+        reactions: &[usize],
+    ) -> Vec<usize> {
+        if erased.opaque {
+            return (0..self.layouts.len()).collect();
+        }
+        let mut targets = Vec::new();
+        for ty in erased.types {
+            self.reaches(ty, reactions, &[], &mut targets);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
     }
 
     /// The layouts of every reaction's state the program subscribes to a
@@ -204,38 +221,39 @@ impl Program {
 
     /// The explicit and structural cast pairs, and the layouts of the object
     /// types erased and unerased (`None` for one with no layout).
-    #[expect(clippy::type_complexity, reason = "an oracle's three scans, read once")]
+    #[expect(clippy::type_complexity, reason = "the oracle's inputs, read once")]
     fn cast_sources_by_scan(
         &self,
-    ) -> (Vec<(usize, usize)>, Vec<Option<usize>>, Vec<Option<usize>>) {
+    ) -> (
+        Vec<(usize, usize)>,
+        Vec<Option<usize>>,
+        Vec<Option<usize>>,
+        cycles::ErasedSources<'_>,
+    ) {
         let mut pairs = Vec::new();
-        let mut erased: Vec<&HirType> = Vec::new();
+        let mut erased = cycles::ErasedSources::default();
         let mut unerased: Vec<&HirType> = Vec::new();
         for func in &self.funcs {
             for op in &func.values {
+                erased.record(func, op);
                 match &op.kind {
                     OpKind::Convert(from) | OpKind::FieldView { value: from, .. } => {
                         self.cast_pairs(&func.values[from.0 as usize].ty, &op.ty, &mut pairs);
-                    }
-                    OpKind::Erase { value, .. } => {
-                        let ty = &func.values[value.0 as usize].ty;
-                        if !erased.contains(&ty) {
-                            erased.push(ty);
-                        }
                     }
                     OpKind::Unerase { .. } if !unerased.contains(&&op.ty) => unerased.push(&op.ty),
                     _ => {}
                 }
             }
         }
-        let objects = |types: &[&HirType]| {
-            let mut objects = Vec::new();
-            for ty in types {
-                self.objects_by_scan(ty, &mut objects);
-            }
-            objects
-        };
-        let (erased, unerased) = (objects(&erased), objects(&unerased));
+        let erased = erased.finish(self);
+        let mut erasable: Vec<_> = erased.opaque.then_some(None).into_iter().collect();
+        for ty in &erased.types {
+            self.objects_by_scan(ty, &mut erasable);
+        }
+        let mut targets = Vec::new();
+        for ty in unerased {
+            self.objects_by_scan(ty, &mut targets);
+        }
         // **A structural cast usually leaves no operation behind**, which is
         // why the scan above is not enough on its own. `add(node, node)` where
         // `add` takes a `Leaf` is specialized into `add@1obj5`, whose parameter
@@ -244,12 +262,8 @@ impl Program {
         // admits the cast, applied to the layouts: a slot of `T` can hold any
         // layout that holds `T`'s fields first, in order (`lower::same_slot`).
         //
-        // A fieldless target is a prefix of everything. A closure signature is
-        // one -- the base its closures name -- and only a closure is admitted
-        // there, already its subtype, so it takes nothing more; widening every
-        // callback field to every layout would make every class that holds one
-        // cyclic. Any other fieldless type, `{}` or an empty interface, can be
-        // handed any object, and takes every layout.
+        // A callable's implementations come from the base and explicit cast
+        // relations. The prefix scan applies to record views, including `{}`.
         let signatures: Vec<usize> = (0..self.layouts.len())
             .filter(|&at| {
                 self.layouts.iter().any(|layout| {
@@ -261,7 +275,10 @@ impl Program {
             })
             .collect();
         for (target, wanted) in self.layouts.iter().enumerate() {
-            if wanted.fields.is_empty() && signatures.contains(&target) {
+            if lower::is_signature_name(&wanted.name)
+                || wanted.types.iter().copied().any(is_closure_type)
+                || signatures.contains(&target)
+            {
                 continue;
             }
             for (source, held) in self.layouts.iter().enumerate() {
@@ -277,7 +294,7 @@ impl Program {
                 }
             }
         }
-        (pairs, erased, unerased)
+        (pairs, erasable, targets, erased)
     }
 
     fn objects_by_scan(&self, ty: &HirType, into: &mut Vec<Option<usize>>) {
@@ -414,7 +431,9 @@ fn equivalent(program: &Program) -> Cycles {
 }
 
 fn closures(count: u32, self_reference: bool) -> Program {
-    let mut layouts = vec![layout(1, Vec::new())];
+    let mut signature = layout(1, Vec::new());
+    signature.name = "Fn__1".into();
+    let mut layouts = vec![signature];
     for at in 0..count {
         let mut closure = layout(SYNTHETIC_CLOSURES + at, Vec::new());
         closure.base = Some(TypeId(1));
@@ -463,20 +482,69 @@ fn fieldless_closures_match_the_scan_with_and_without_a_real_cycle() {
                     .iter()
                     .all(|cyclic| !cyclic)
             );
-            assert_eq!(
-                answer.array(&object(1)),
-                self_reference,
-                "a signature can reach a cycle through a concrete empty closure view"
-            );
+            assert!(!answer.array(&object(1)), "a signature holds its closures");
             if self_reference {
                 assert!(answer.cyclic[count as usize + 1]);
-                assert!(
-                    answer.array(&object(SYNTHETIC_CLOSURES)),
-                    "a concrete empty closure is still a structural view"
-                );
             }
+            assert_eq!(
+                answer.array(&object(SYNTHETIC_CLOSURES)),
+                count == 0,
+                "only a missing closure layout needs the conservative answer"
+            );
         }
     }
+}
+
+#[test]
+fn a_callback_field_can_hold_a_capturing_closure_or_a_value_from_any() {
+    let mut closure = layout(SYNTHETIC_CLOSURES, vec![field("captured", object(2))]);
+    closure.base = Some(TypeId(1));
+    for erasure in [false, true] {
+        let mut implementation = closure.clone();
+        if erasure {
+            implementation.fields.clear();
+        }
+        let program = Program {
+            layouts: vec![
+                layout(1, Vec::new()),
+                layout(2, vec![field("callback", object(1))]),
+                implementation,
+            ],
+            funcs: erasure
+                .then(|| cast(object(2), object(1), true))
+                .into_iter()
+                .collect(),
+            ..Program::default()
+        };
+        let answer = equivalent(&program);
+        assert!(answer.cyclic[1]);
+        assert_eq!(answer.cyclic[2], !erasure);
+        assert!(answer.array(&object(1)));
+        if erasure {
+            let mut control = program;
+            control.funcs.clear();
+            assert!(!equivalent(&control).cyclic[1]);
+        }
+    }
+}
+
+#[test]
+fn a_callable_property_can_hold_its_owner() {
+    let mut closure = layout(SYNTHETIC_CLOSURES, Vec::new());
+    closure.base = Some(TypeId(1));
+    let mut program = Program {
+        layouts: vec![
+            layout(1, Vec::new()),
+            layout(2, vec![field("callback", object(1))]),
+            closure,
+        ],
+        ..Program::default()
+    };
+    assert!(!equivalent(&program).array(&object(1)));
+    program.layouts[2].fields.push(field("next", object(2)));
+    let answer = equivalent(&program);
+    assert_eq!(answer.cyclic, [false, true, true]);
+    assert!(answer.array(&object(1)));
 }
 
 fn assert_linear(self_reference: bool) {
@@ -746,6 +814,78 @@ fn explicit_casts_and_erased_container_pairs_keep_the_scan_answers() {
                 assert_eq!(answer.array(&object(1)), held);
             }
         }
+    }
+}
+
+#[test]
+fn erased_references_follow_only_sources_that_can_close_a_cycle() {
+    let layouts = vec![
+        layout(1, vec![field("data", HirType::Erased)]),
+        layout(2, vec![field("number", HirType::NUMBER)]),
+    ];
+    let check = |funcs, cyclic| {
+        let answer = equivalent(&Program {
+            layouts: layouts.clone(),
+            funcs,
+            ..Program::default()
+        });
+        assert_eq!(answer.cyclic, [cyclic, false]);
+        assert_eq!(answer.array(&object(1)), cyclic);
+        assert!(!answer.array(&object(2)));
+    };
+    check(Vec::new(), false);
+    let table = HirType::Managed(ManagedType::Table(
+        Box::new(HirType::Managed(ManagedType::String)),
+        Box::new(HirType::Erased),
+    ));
+    check(
+        vec![func(
+            "empty_table",
+            vec![Op {
+                kind: OpKind::Call {
+                    callee: Callee::External("nts_table_new".into()),
+                    args: Vec::new(),
+                    frame: None,
+                },
+                ty: table,
+                origin: origin(),
+            }],
+        )],
+        false,
+    );
+    for wrap in [false, true] {
+        let operand = |ty| if wrap { array(ty) } else { ty };
+        check(vec![cast(operand(object(2)), object(2), true)], false);
+        check(vec![cast(operand(object(1)), object(1), true)], true);
+        check(vec![cast(operand(object(99)), object(1), true)], true);
+    }
+
+    for element in [1, 2] {
+        let read = func(
+            "read",
+            vec![
+                Op {
+                    kind: OpKind::ConstNull,
+                    ty: array(object(element)),
+                    origin: origin(),
+                },
+                Op {
+                    kind: OpKind::ConstFloat(0.0),
+                    ty: HirType::NUMBER,
+                    origin: origin(),
+                },
+                Op {
+                    kind: OpKind::Call {
+                        callee: Callee::External("nts_array_at_element".into()),
+                        args: vec![ValueId(0), ValueId(1)],
+                        frame: None,
+                    },
+                    ty: HirType::Erased,
+                    origin: origin(),
+                },
+            ],
+        );
+        check(vec![read], element == 1);
     }
 }
 

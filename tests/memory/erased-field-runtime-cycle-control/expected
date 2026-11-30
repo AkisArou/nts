@@ -1,0 +1,4 @@
+ideal 21
+allocated 13
+candidates 5
+because The same typed array can supply a Box, so the descriptor is still cyclic. at(1) stores null and the collector has no surviving cycle.

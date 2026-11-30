@@ -1,0 +1,4 @@
+ideal 21
+allocated 13
+candidates 10
+because Five boxes and five arrays each enter the collector. Each box holds its array, which holds that box.

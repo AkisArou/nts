@@ -43,11 +43,190 @@
 //! answers for one layout. See [`ForeignReleases`].
 
 use super::{
-    Cycles, Field, HirType, ManagedType, Program, SlotSources, is_closure_type, native,
-    strongly_connected,
+    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, SlotSources,
+    is_closure_type, native, reachable, runtime, strongly_connected,
 };
 use nts_semantic_schema::{PropertyKey, TypeId};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+#[derive(Default)]
+pub(super) struct ErasedSources<'a> {
+    pub(super) types: FxHashSet<&'a HirType>,
+    pub(super) opaque: bool,
+    fulfilled: FxHashSet<&'a HirType>,
+    reads_fulfillment: bool,
+    boundary: FxHashSet<&'a HirType>,
+    native_callbacks: bool,
+}
+
+fn has_erased_payload(ty: &HirType) -> bool {
+    match ty {
+        HirType::Erased => true,
+        HirType::PossiblyUndefined(payload)
+        | HirType::Managed(
+            ManagedType::Array(payload)
+            | ManagedType::View(payload)
+            | ManagedType::Set(payload)
+            | ManagedType::Promise(payload),
+        ) => has_erased_payload(payload),
+        HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
+            has_erased_payload(key) || has_erased_payload(value)
+        }
+        _ => false,
+    }
+}
+
+impl<'a> ErasedSources<'a> {
+    pub(super) fn record(&mut self, func: &'a Func, op: &'a Op) {
+        let ty = |id| &func.value(id).ty;
+        match &op.kind {
+            OpKind::Erase { value, .. } => {
+                self.types.insert(ty(*value));
+            }
+            OpKind::Convert(value) if has_erased_payload(&op.ty) && op.ty != *ty(*value) => {
+                self.types.insert(ty(*value));
+            }
+            OpKind::Call {
+                callee: Callee::External(name),
+                args,
+                ..
+            } => {
+                match (name.as_str(), args.as_slice()) {
+                    // These array reads can pack a typed slot into a tag.
+                    ("nts_array_element" | "nts_array_at_element", [container, ..])
+                        if op.ty == HirType::Erased =>
+                    {
+                        self.types.insert(ty(*container));
+                    }
+                    // A promise may be read in an erased view after a typed
+                    // settlement. `all` hands its supplied array back, and
+                    // `race`, adoption and rejection forwarding copy tags.
+                    ("nts_promise_value", _) if op.ty == HirType::Erased => {
+                        self.reads_fulfillment = true;
+                    }
+                    (
+                        "nts_promise_fulfill_tagged"
+                        | "nts_promise_fulfill_reference"
+                        | "nts_promise_all",
+                        [_, payload, ..],
+                    ) => {
+                        self.fulfilled.insert(ty(*payload));
+                        self.reads_fulfillment |= has_erased_payload(&op.ty);
+                    }
+                    ("nts_promise_race", _) => self.reads_fulfillment |= has_erased_payload(&op.ty),
+                    ("nts_promise_adopt", [promise, ..]) => {
+                        self.reads_fulfillment |= has_erased_payload(ty(*promise));
+                    }
+                    ("nts_promise_reject", [_, reason, ..]) => {
+                        self.types.insert(ty(*reason));
+                    }
+                    // Tagged array slots and map entries already hold tags.
+                    // Throws and tagged promise reasons forward existing tags.
+                    // WinRT unboxes primitives, strings, their arrays and COM
+                    // handles, which do not own compiled closure references.
+                    (
+                        "nts_raise_take"
+                        | "nts_landing_thrown"
+                        | "nts_promise_reason"
+                        | "nts_array_at_value"
+                        | "nts_array_pop_value"
+                        | "nts_array_shift_value"
+                        | "nts_map_get"
+                        | "nts_map_entry_get"
+                        | "nts_map_key_at"
+                        | "nts_map_value_at"
+                        | "nts_winrt_unbox",
+                        _,
+                    ) => {}
+                    // Empty containers introduce no references. Copies and
+                    // mutations carry tags already in a container or operand.
+                    (
+                        "nts_array_new"
+                        | "nts_array_new_uninitialized"
+                        | "nts_array_of_values"
+                        | "nts_array_concat_value"
+                        | "nts_array_slice_value"
+                        | "nts_array_writable"
+                        | "nts_map_new"
+                        | "nts_map_copy"
+                        | "nts_map_set"
+                        | "nts_map_extend"
+                        | "nts_set_new"
+                        | "nts_set_add"
+                        | "nts_table_new"
+                        | "nts_promise_new"
+                        | "nts_promise_reference",
+                        _,
+                    ) if op.ty != HirType::Erased => {}
+                    _ => {
+                        self.opaque |= has_erased_payload(&op.ty);
+                        if runtime::raising(name).is_none() {
+                            self.native_callbacks = true;
+                            self.boundary.extend(args.iter().map(|&arg| ty(arg)));
+                            self.boundary.insert(&op.ty);
+                            self.opaque |=
+                                matches!(op.ty, HirType::Managed(ManagedType::Promise(_)));
+                        }
+                    }
+                }
+            }
+            OpKind::Call {
+                callee: Callee::Native(_),
+                args,
+                ..
+            } => {
+                self.native_callbacks = true;
+                self.boundary.extend(args.iter().map(|&arg| ty(arg)));
+                self.boundary.insert(&op.ty);
+                self.opaque |= matches!(op.ty, HirType::Managed(ManagedType::Promise(_)));
+            }
+            OpKind::NativeLoad { .. } => {
+                self.boundary.insert(&op.ty);
+            }
+            OpKind::NativeBridge { .. } => self.native_callbacks = true,
+            _ => {}
+        }
+    }
+
+    pub(super) fn finish(mut self, program: &'a Program) -> Self {
+        if self.reads_fulfillment {
+            self.types.extend(self.fulfilled.drain());
+        }
+        if !self.opaque {
+            // The C library ABI and native callbacks may accept erased values
+            // from outside. Closed executable entry parameters come from the
+            // launcher. N-API's unknown conversion admits only primitives,
+            // strings and boxed integers, but core also serves the C ABI.
+            let roots = program.roots.as_ref().map_or(
+                reachable::Roots::EveryExport,
+                reachable::OwnedRoots::as_roots,
+            );
+            let mut entries: FxHashSet<_> =
+                reachable::root_names(program, roots).into_iter().collect();
+            if let reachable::Roots::Entry(names) = roots {
+                for name in names {
+                    entries.remove(name.as_str());
+                }
+            }
+            if self.native_callbacks {
+                entries.extend(reachable::callback_names(program));
+            }
+            for func in &program.funcs {
+                if entries.contains(func.name.as_str()) {
+                    self.boundary
+                        .extend(func.params.iter().map(|param| &param.ty));
+                    self.boundary.insert(&func.return_type);
+                }
+            }
+            let layouts = super::fields::LayoutIndex::build(program);
+            self.opaque =
+                super::exposure::reachable_types(program, &layouts, self.boundary.drain())
+                    .into_iter()
+                    .any(has_erased_payload);
+        }
+        self
+    }
+}
 
 #[derive(Hash, PartialEq, Eq)]
 struct Slot<'a> {
@@ -101,6 +280,7 @@ struct Graph<'a> {
     layout_of: FxHashMap<TypeId, usize>,
     edges: Vec<Vec<usize>>,
     all_layouts: Option<usize>,
+    erased: Option<usize>,
     /// What every promise reaches: the slots of the program's reactions.
     reactions: Option<usize>,
 }
@@ -113,6 +293,7 @@ impl<'a> Graph<'a> {
             layout_of: FxHashMap::default(),
             edges: vec![Vec::new(); 2 * count],
             all_layouts: None,
+            erased: None,
             reactions: None,
         };
         for (at, layout) in program.layouts.iter().enumerate() {
@@ -131,6 +312,26 @@ impl<'a> Graph<'a> {
             }
         }
         let casts = program.slot_sources();
+        if let Some(erased) = graph.erased {
+            // The sources are explicit erasures, runtime array projections
+            // and promise settlement, or opaque native/ABI inputs. Array and
+            // map value reads, field reads (including dynamic layout reads),
+            // calls to compiled bodies, exception handoffs and control-flow
+            // joins reuse existing tags. Unchecked JSON.parse, Reflect's
+            // dynamic member access and structuredClone have no such
+            // lowering. A typed JSON.parse creates ordinary typed values;
+            // compiling the TS JSON implementation uses ordinary HIR too.
+            // N-API unknown inputs and WinRT unboxing cannot introduce a
+            // reference to a compiled layout. See `ErasedSources` for the
+            // runtime cases and the fallback for an open native surface.
+            for &ty in &casts.erased_types {
+                graph.reference(erased, ty);
+            }
+            if casts.opaque_erasure {
+                let any = graph.any_layout();
+                graph.edges[erased].push(any);
+            }
+        }
         for &(target, source) in &casts.pairs {
             graph.edges[count + target].push(count + source);
         }
@@ -212,7 +413,15 @@ impl<'a> Graph<'a> {
                 self.reference(from, value);
                 return;
             }
-            HirType::Erased => self.any_layout(),
+            HirType::Erased => {
+                if let Some(at) = self.erased {
+                    at
+                } else {
+                    let at = self.node();
+                    self.erased = Some(at);
+                    at
+                }
+            }
             HirType::NativePointer(_)
                 if ty
                     .counted_family()
@@ -276,9 +485,16 @@ impl<'a> Graph<'a> {
             .filter_map(|layout| layout.base)
             .collect();
         for (target, layout) in program.layouts.iter().enumerate() {
-            // A fieldless signature admits only its declared closure subtypes.
-            // A concrete empty closure/class/interface still admits everything.
-            if layout.fields.is_empty() && layout.types.iter().any(|ty| signatures.contains(ty)) {
+            // A callable slot gets its implementations from base and cast
+            // edges. A record can have the same fields, including none, and
+            // still cannot supply the call entry. The plain record view keeps
+            // its prefix edges, so `{}` can still hold a closure.
+            if super::lower::is_signature_name(&layout.name)
+                || layout
+                    .types
+                    .iter()
+                    .any(|&ty| is_closure_type(ty) || signatures.contains(&ty))
+            {
                 continue;
             }
             // This includes a reflexive relationship. The old search already
@@ -309,7 +525,10 @@ impl<'a> Graph<'a> {
     /// produce the cyclic `Link` erased beside it, which holds no `n`, and a
     /// `Leaf[]` stays acyclic. A `Knot { next; w }` narrowed to `Weighted { w }`
     /// by a type guard is held there, though `w` is not its first field.
-    fn unerasures(&mut self, casts: &SlotSources) {
+    /// An assignment from `any` can unerase to a function slot without a tag
+    /// check. It can then store a non-callable, so the erasure sources still
+    /// supply those edges even though record prefixes cannot supply them.
+    fn unerasures(&mut self, casts: &SlotSources<'_>) {
         let program = self.program;
         let count = program.layouts.len();
         let targets: Vec<usize> = casts.unerased.iter().flatten().copied().collect();

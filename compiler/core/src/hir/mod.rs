@@ -4244,16 +4244,16 @@ impl Program {
         self.cycles().cyclic
     }
 
-    /// The layouts a type's references can lead to, where a promise leads to
-    /// the layouts of the program's `reactions` as well as its payload.
+    /// The layouts a type's references can lead to, including the program's
+    /// reaction states and what the program can store under an erased tag.
     ///
     /// An unknown target is recorded as an edge to every layout, so the
     /// conservative answer falls out of the same search rather than needing a
     /// rule of its own: whoever holds it can reach itself, and is cyclic.
     #[cfg(test)]
-    fn reaches(&self, ty: &HirType, reactions: &[usize], into: &mut Vec<usize>) {
+    fn reaches(&self, ty: &HirType, reactions: &[usize], erased: &[usize], into: &mut Vec<usize>) {
         match ty {
-            HirType::PossiblyUndefined(payload) => self.reaches(payload, reactions, into),
+            HirType::PossiblyUndefined(payload) => self.reaches(payload, reactions, erased, into),
             HirType::Managed(ManagedType::Object(id)) => {
                 match self.layouts.iter().position(|l| l.types.contains(id)) {
                     Some(at) => into.push(at),
@@ -4272,20 +4272,17 @@ impl Program {
                 ManagedType::Array(element)
                 | ManagedType::View(element)
                 | ManagedType::Set(element),
-            ) => self.reaches(element, reactions, into),
+            ) => self.reaches(element, reactions, erased, into),
             // A pending promise holds its reactions, and each its state.
             HirType::Managed(ManagedType::Promise(payload)) => {
-                self.reaches(payload, reactions, into);
+                self.reaches(payload, reactions, erased, into);
                 into.extend_from_slice(reactions);
             }
             HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
-                self.reaches(key, reactions, into);
-                self.reaches(value, reactions, into);
+                self.reaches(key, reactions, erased, into);
+                self.reaches(value, reactions, erased, into);
             }
-            // An erased value can be any object at all, so -- as for a type
-            // with no layout here -- every layout. `class Box { data: unknown }`
-            // with `box.data = box` leaked every box while this was `_ => {}`.
-            HirType::Erased => into.extend(0..self.layouts.len()),
+            HirType::Erased => into.extend_from_slice(erased),
             // Through a foreign object that holds the closures lent to it: a
             // `GObject` can hold any closure the program connects to its
             // signals, and a closure can hold anything -- so, as for a type
@@ -4350,13 +4347,14 @@ impl Program {
     /// (`SlotSources::reactions`): a promise's reaction list holds the state of
     /// every reaction subscribed to it, and only a `Suspend` and a
     /// `PromiseSubscribe` subscribe compiled state.
-    fn slot_sources(&self) -> SlotSources {
+    fn slot_sources(&self) -> SlotSources<'_> {
         let mut casts = SlotSources::default();
-        let mut erased: Vec<&HirType> = Vec::new();
+        let mut erasures = cycles::ErasedSources::default();
         let mut unerased: Vec<&HirType> = Vec::new();
         let mut reactions: rustc_hash::FxHashSet<&HirType> = rustc_hash::FxHashSet::default();
         for func in &self.funcs {
             for op in &func.values {
+                erasures.record(func, op);
                 match &op.kind {
                     OpKind::Suspend {
                         promise: Some(_),
@@ -4371,19 +4369,19 @@ impl Program {
                     OpKind::Convert(from) | OpKind::FieldView { value: from, .. } => {
                         self.cast_pairs(&func.values[from.0 as usize].ty, &op.ty, &mut casts.pairs);
                     }
-                    OpKind::Erase { value, .. } => {
-                        let ty = &func.values[value.0 as usize].ty;
-                        if !erased.contains(&ty) {
-                            erased.push(ty);
-                        }
-                    }
                     OpKind::Unerase { .. } if !unerased.contains(&&op.ty) => unerased.push(&op.ty),
                     _ => {}
                 }
             }
         }
-        for ty in erased {
+        let erasures = erasures.finish(self);
+        casts.opaque_erasure = erasures.opaque;
+        for ty in erasures.types {
             self.cast_objects(ty, &mut casts.erased);
+            casts.erased_types.push(ty);
+        }
+        if casts.opaque_erasure {
+            casts.erased.push(None);
         }
         for ty in unerased {
             self.cast_objects(ty, &mut casts.unerased);
@@ -5003,13 +5001,17 @@ fn strongly_connected(edges: &[Vec<usize>]) -> Vec<usize> {
 /// their sources where their targets are wanted, and subscriptions hang their
 /// reactions' state behind a promise.
 #[derive(Debug, Default)]
-struct SlotSources {
+struct SlotSources<'a> {
     /// `(target, source)` layout pairs for every explicit `Convert` and
     /// `FieldView`.
     pairs: Vec<(usize, usize)>,
     /// The layouts of the object types erased anywhere, sorted; `None` for an
     /// object type with no layout, which could be anything.
     erased: Vec<Option<usize>>,
+    /// The types that can supply an erased reference, including containers
+    /// whose payload and runtime edges have to be visited by the cycle graph.
+    erased_types: Vec<&'a HirType>,
+    opaque_erasure: bool,
     /// The layouts of the object types unerased anywhere, sorted; `None` as
     /// above, for a target that already reaches everything.
     unerased: Vec<Option<usize>>,
@@ -10287,6 +10289,7 @@ mod tests {
         let mut scalar_targets = Vec::new();
         program.reaches(
             &HirType::Managed(ManagedType::BoxedBigInt),
+            &[],
             &[],
             &mut scalar_targets,
         );

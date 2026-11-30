@@ -1,0 +1,5 @@
+ideal 36
+allocated 13
+candidates 10
+because Five closures add five allocations. Each captures its owner, which
+because keeps it through the callback field. Ten objects become candidates.

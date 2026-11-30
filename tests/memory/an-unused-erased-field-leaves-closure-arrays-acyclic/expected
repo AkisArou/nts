@@ -1,0 +1,7 @@
+ideal 4
+allocated 2
+candidates 0
+because The two arrays allocate, and the unused erased field cannot close a
+because cycle. Both callbacks live in the frame. The reference array still
+because visits both of its slots on release, so it and the erased-argument
+because array account for four release operations in all.

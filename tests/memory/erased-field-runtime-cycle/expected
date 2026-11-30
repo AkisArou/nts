@@ -1,0 +1,4 @@
+ideal 26
+allocated 13
+candidates 5
+because The runtime tags the reference read by at(0), which points back to its owner. All five boxes enter the collector.

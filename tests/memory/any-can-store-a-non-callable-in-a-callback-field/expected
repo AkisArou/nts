@@ -1,0 +1,6 @@
+ideal 26
+allocated 8
+candidates 5
+because The unchecked unerase leaves the original Box reference in its own
+because callback field. Five boxes become candidates and must be collected.
+because Only the boxes, their array and its two growth blocks allocate.

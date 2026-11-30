@@ -1,0 +1,4 @@
+ideal 21
+allocated 13
+candidates 0
+because The stored arrays contain numbers. No reference returns from them to their owner.
