@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {basename,dirname,join,relative,resolve} from 'node:path';
 import type {TestContext} from 'node:test';
+import {descriptorLockHelper} from '../differential/file-lock.ts';
 import {rejectLiveTestEffects} from '../gate/reject-live-test-effects.ts';
 
 type Entry={kind:'file'|'directory'|'symlink';mode:number;inode:number;mtimeMs:number;bytes:Buffer;target?:string};
@@ -18,7 +19,7 @@ export function observeFilesystem(t:TestContext){
   const cursor=new Map<number,number>();
   const commands=new Map<string,ObservedCommand>();
   const absent=new Set<string>();
-  const locks=new Map<number,'shared'|'exclusive'>();
+  const locks=new Set<number>();
   let nextInode=1,nextFd=10,nextTemporary=0;
   const fresh=(kind:Entry['kind'],mode:number):Entry=>({kind,mode,inode:nextInode++,mtimeMs:FIXTURE_MTIME,bytes:Buffer.alloc(0)});
   entries.set('/',fresh('directory',0o755));
@@ -138,20 +139,22 @@ export function observeFilesystem(t:TestContext){
     },
   };
   rejectLiveTestEffects(t,{homeDirectory:join(ROOT,'home'),filesystem,spawnSync:(file:string,argv:string[],options:Parameters<ObservedCommand>[2])=>{
+    // Recognize the descriptor helper before commands that also use sh, such as pinned.sh.
+    if(file===descriptorLockHelper.command&&descriptorLockHelper.prefix.every((arg,index)=>argv[index]===arg)){
+      const fd=options.stdio?.[descriptorLockHelper.handoff];
+      assert.ok(typeof fd==='number','flock must use a fixture descriptor');
+      const path=pathOf(fd),occupied=[...locks].some(other=>other!==fd&&pathOf(other)===path);
+      if(!occupied)locks.add(fd);
+      return {status:occupied?descriptorLockHelper.contention:0,signal:null,stdout:'',stderr:''};
+    }
     const command=commands.get(file);
-    if(command)return command(file,argv,options);
-    assert.equal(file,'flock','a command left its supplied adapter');
-    const index=Number(argv.at(-1)),fd=options.stdio?.[index];
-    assert.equal(typeof fd,'number','flock must use a fixture descriptor');
-    const lockFd=fd as number,path=pathOf(lockFd),mode=argv.includes('--shared')?'shared':'exclusive';
-    const occupied=[...locks].some(([other,held])=>other!==lockFd&&pathOf(other)===path&&(mode==='exclusive'||held==='exclusive'));
-    if(!occupied)locks.set(lockFd,mode);
-    return {status:occupied?75:0,signal:null,stdout:'',stderr:''};
+    assert.ok(command,'a command left its supplied adapter: '+file);
+    return command(file,argv,options);
   }});
   return {root:ROOT,commands,absent,holdShared(path:string){
     mkdir(dirname(path),{recursive:true});
     const fd=open(path,'a');
-    locks.set(fd,'shared');
+    locks.add(fd);
     return ()=>close(fd);
   }};
 }

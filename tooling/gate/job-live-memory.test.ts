@@ -81,15 +81,23 @@ function historyLock(t:TestContext,f:ReturnType<typeof fixture>,mode:'hold'|'fai
  // The fixture controls publication, rather than declaration before admission.
  jobSizing({key:'perf-count'},f.memory);
  const bin=join(f.root,'bin'),locked=join(f.root,'history-locked'),unlock=join(f.root,'history-unlock');mkdirSync(bin);
- writeFileSync(join(bin,'flock'),`#!${process.execPath}
-const fs=require('node:fs'),cp=require('node:child_process'),args=process.argv.slice(2);
-if(args[0]==='-w'&&${mode==='fail'}){process.stderr.write('fixture history lock failure');process.exit(69);}
-const result=cp.spawnSync('/usr/bin/flock',args,{env:{},stdio:['ignore','ignore','pipe',null,null,null,null,null,8],encoding:'utf8'});
-if(result.status!==0){process.stderr.write(result.stderr||'');process.exit(result.status??2);}
-if(args[0]!=='-w')process.exit(0);
+ const hold=join(bin,'hold-after-lock.cjs');
+ writeFileSync(hold,`
+const fs=require('node:fs');
 fs.writeFileSync(${JSON.stringify(locked)},'locked');
 const check=()=>{if(fs.existsSync(${JSON.stringify(unlock)})){watch.close();process.exit(0);}};
 const watch=fs.watch(${JSON.stringify(f.root)},check);check();
+`);
+ // This PATH stand-in inherits the real owner's protected descriptor. Hold
+ // the acquired fd until the test lets the write proceed.
+ writeFileSync(join(bin,'flock'),`#!/bin/sh
+if [ "$1" = -w ] && ${mode==='fail'?'true':'false'}; then
+  printf '%s' 'fixture history lock failure' >&2
+  exit 69
+fi
+/usr/bin/flock "$@" || exit "$?"
+[ "$1" = -w ] || exit 0
+exec ${JSON.stringify(process.execPath)} ${JSON.stringify(hold)}
 `,{mode:0o755});
  return {locked,unlock,owned:{PATH:bin+':'+fixtureEnvironment(t).PATH}};
 }

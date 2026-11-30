@@ -80,6 +80,28 @@ userManager('systemctl',['show'],{phase:'tooling-setup'});
   assert.match(userManagerDebtProblems(ceiling,reduced).join('\n'),/user-manager spawn debt may only shrink/);
 });
 
+test('the host audit requires flock launches to use the shared lock owner',t=>{
+  const root=testScratch(t,'flock-launch-audit');
+  for(const directory of ['tooling','tooling/differential','compiler','runtime'])mkdirSync(join(root,directory));
+  // These rows are input to the synthetic tree audit. No fixture launches them.
+  const source=[
+    "import {spawnSync as run} from 'node:child_process';",
+    "import * as child from 'node:child_process';",
+    "run('flock', ['-n', '8']);",
+    "const launch=child.spawn, tool='/usr/bin/flock';",
+    "launch(tool, ['-n', '8']);",
+    "child.execSync('flock -n 8');",
+    "console.error('flock');",
+    "child.spawn(process.execPath, ['-e', \"require('node:child_process').execFileSync('flock',['-n','8']);\"]);",
+    "infrastructureProbe({command:tool,args:['-n','8']});",
+  ].join('\n');
+  const file='tooling/example.ts';
+  writeFileSync(join(root,file),source);
+  writeFileSync(join(root,'tooling/differential/file-lock.ts'),source);
+  assert.deepEqual(auditTestHost(root,{}).problems.filter(problem=>problem.includes('raw flock launch')).sort(), [3,5,6,8,9]
+    .map(line=>`${file}:${line}: raw flock launch outside tooling/differential/file-lock.ts`));
+});
+
 test('a tooling test must pass a private dependency cache environment explicitly',()=>{
   const inspect=(accessor:string,source:string)=>{
     const problems:string[]=[];

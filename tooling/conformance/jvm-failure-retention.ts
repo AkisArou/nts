@@ -1,5 +1,5 @@
 // Failed verifier artifacts have their own lifetime; run-* scratch is untouched.
-import { execFileSync } from "node:child_process";
+import { runUnderFileLock } from "../differential/file-lock.ts";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -136,8 +136,11 @@ export function pruneFailures(base: string, options: {
 /** Serialize collectors across verifier processes; the verifier itself holds no lock while running. */
 export function retainRecentFailures(base: string, now: number): Retention {
   mkdirSync(base, { recursive: true });
-  return JSON.parse(execFileSync("flock", ["--exclusive", join(base, ".retention.lock"), process.execPath,
-    fileURLToPath(import.meta.url), "--prune", base, String(now), String(process.pid)], { encoding: "utf8" }));
+  const result = runUnderFileLock(join(base, ".retention.lock"), [process.execPath,
+    fileURLToPath(import.meta.url), "--prune", base, String(now), String(process.pid)], { encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`JVM failure retention exited ${result.status ?? result.signal}: ${result.stderr.trim()}`);
+  return JSON.parse(result.stdout);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

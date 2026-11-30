@@ -1,5 +1,6 @@
 import { approvedRecordMigration } from "./record-migrations.ts";
 import {gitArguments} from "../gate/git-arguments/main.ts";
+import {runUnderFileLock} from "../differential/file-lock.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -997,11 +998,9 @@ function renderLocked(root: string): string {
 export function renderRuns(root: string): string {
   const work = join(root, "target/benchmark-records");
   mkdirSync(work, { recursive: true });
-  const r = spawnSync(
-    "flock",
+  const r = runUnderFileLock(
+    join(work, "publish.lock"),
     [
-      "-x",
-      join(work, "publish.lock"),
       process.execPath,
       fileURLToPath(import.meta.url),
       "_render-locked",
@@ -1085,11 +1084,9 @@ export function publishRun(root: string, run: RunRecord, commitResults = true): 
   const input = join(work, randomUUID() + ".json");
   writeFileSync(input, JSON.stringify(run));
   try {
-    const r = spawnSync(
-      "flock",
+    const r = runUnderFileLock(
+      join(work, "publish.lock"),
       [
-        "-x",
-        join(work, "publish.lock"),
         process.execPath,
         fileURLToPath(import.meta.url),
         "_publish-locked",

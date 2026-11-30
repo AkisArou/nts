@@ -6,6 +6,7 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 import * as oracleOwner from './oracle-emit.ts';
 import assert from "node:assert/strict";
 import {activeCommand} from "../gate/active-command.ts";
+import {spawnTest} from "../gate/test-wait.ts";
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {chmodSync,appendFileSync,existsSync,mkdirSync,readFileSync,writeFileSync} from "node:fs";
@@ -16,6 +17,16 @@ import {OracleWorker,TypeScriptDiagnosticError,oracleLoaderReady,oracleRuntimeFi
 import {REPOSITORY,verifyToolchain} from "./oracle-services.ts";
 import {type HostObservation} from './oracle-filesystem.ts';
 import {toolchain,oracleExecution,prepareOracle,workspace,execute,prepare,changedSnapshot} from './oracle-emit-fixture.ts';
+
+test('the finalizer CLI publishes a verdict from the portable oracle assets',async t=>{
+  const root=workspace(t,{'src/main.ts':'console.log(19);\n'});
+  const {manifest,snapshot}=await prepare(root);
+  const entry=join(dirname(manifest),'assets/oracle-emit.ts');
+  const result=spawnTest(process.execPath,[entry,'--finish-snapshot',JSON.stringify({manifest,snapshot})],
+    {cwd:root,env:fixtureEnvironment(t),encoding:'utf8'},'finalize with the portable oracle entry');
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout),{ready:true});
+});
 
 test('standalone project emission retains owner graphs and module formats without a Program',async t=>{
   for(const format of ['esnext','module','commonjs'] as const)await t.test(format,async()=>{

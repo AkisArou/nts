@@ -1,21 +1,14 @@
 // Shared mutable state is read and published under the same file lock. This is
 // the history owner's existing flock protocol, also used by durable records.
-import {spawnSync,type SpawnSyncReturns} from 'node:child_process';
-import {closeSync,mkdirSync,openSync} from 'node:fs';
+import {mkdirSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
 import {assertStateVersion,assertWritableState} from './state-version.ts';
 import {durableRecord} from './durable-record.ts';
+import {FILE_LOCK_WAIT_SECONDS,fileLockDeadline,lockFileSync} from '../differential/file-lock.ts';
 
-export const STATE_LOCK_WAIT_SECONDS=10;
+export const STATE_LOCK_WAIT_SECONDS=FILE_LOCK_WAIT_SECONDS;
 export function lockStateFile(file:string):(()=>void)|null{
-  const fd=openSync(`${file}.lock`,'a',0o600);let locked:SpawnSyncReturns<string>;
-  try{
-    // flock locks this shared open-file description; closing fd releases it.
-    locked=spawnSync('flock',['-w',String(STATE_LOCK_WAIT_SECONDS),'-E','75','8'],{stdio:['ignore','ignore','pipe',null,null,null,null,null,fd],encoding:'utf8'});
-  }catch(error){closeSync(fd);throw error;}
-  if(locked.status===0)return()=>closeSync(fd);
-  closeSync(fd);if(locked.status===75)return null;
-  throw Error(`cannot lock ${file}: ${locked.error?.message??(locked.stderr.trim()||`flock ended ${locked.status??locked.signal}`)}`);
+  return lockFileSync(`${file}.lock`,file,fileLockDeadline(),true)?.release??null;
 }
 // Reentry is synchronous: one owner operation can call another without
 // reopening the same flock against itself (for example queue withdrawal).

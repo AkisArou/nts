@@ -1,10 +1,11 @@
 // The existing pinned.sh tree lock, held across setup and gate execution.
 // Acquire this before the landing lock. A snapshot only tries the latter:
 // a caller that started first may hold it while waiting for pinned.sh's tree lock.
-import { spawnSync, type StdioOptions } from "node:child_process";
+import type { StdioOptions } from "node:child_process";
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { dirname, join,relative } from "node:path";
 import {fileURLToPath} from 'node:url';
+import {lockDescriptorSync} from '../differential/file-lock.ts';
 
 const HANDOFF = 8;
 export function supportsResourceHandoff(root: string): boolean {
@@ -17,19 +18,20 @@ export class GateResource {
   static tryAcquire(path: string): GateResource | null {
     mkdirSync(dirname(path), {recursive:true});
     const resource = new GateResource(openSync(path,"a"));
-    const locked = spawnSync("flock",["-n","-E","75",String(HANDOFF)],{stdio:resource.stdio("pipe")});
-    if (locked.status === 0) return resource;
-    resource.close();
-    if (locked.status === 75) return null;
-    throw new Error(`cannot lock gate resource ${path}: ${locked.error?.message ?? locked.stderr?.toString()}`);
+    let locked = false;
+    try {
+      locked = lockDescriptorSync(resource.fd, `gate resource ${path}`);
+      return locked ? resource : null;
+    } finally {
+      if (!locked) resource.close();
+    }
   }
   static inherited(path: string): GateResource | null {
     if (process.env.NTS_GATE_LOCK_FD !== String(HANDOFF)) return null;
     const descriptor=fstatSync(HANDOFF), file=statSync(path);
     if (descriptor.dev !== file.dev || descriptor.ino !== file.ino) throw new Error("gate lock descriptor names another file");
     const resource=new GateResource(HANDOFF);
-    const locked=spawnSync("flock",["-n","-E","75",String(HANDOFF)],{stdio:resource.stdio("pipe")});
-    if (locked.status !== 0) throw new Error("gate lock descriptor is not held");
+    if (!lockDescriptorSync(resource.fd, `inherited gate resource ${path}`)) throw new Error("gate lock descriptor is not held");
     return resource;
   }
   stdio(output: "pipe" | "inherit"): StdioOptions {

@@ -138,9 +138,9 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 // which of its keys were sized without a measurement of their own
 // (`unmeasured`), and which have held more than they reserved (`over`).
 import {hostObservations,hostObservationEnvironment,HostObservationError,cgroupOwnershipPopulation,cgroupOwnershipAccounted,retainedCgroupCharge,retainedCgroupPopulation,parseMemory,parseProcessCharge,parseCgroupCharge,type HostObservations} from "./host-observations.ts";
-import { spawn,spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -159,6 +159,7 @@ import {describeHolders,memoryHolders,type HeldPart,type MemoryHolders} from "./
 import {appendLedgerHistory,LEDGER_HISTORY_VERSION,type LedgerHistoryKind,type LedgerHistoryRecord} from "./ledger-history-record.ts";
 import {appendTrial,holdLive,readLine,trialSample,TrialFollow,type AdmissionObservation,type AdmittedGrowth,type HeldLiveStart} from "./live-admission.ts";
 import {keepRankSlices} from "./rank-slices.ts";
+import {fileLockDeadline,lockFileSync,waitForFileLock,type FileLock} from "../differential/file-lock.ts";
 export type {HeldPart} from "./memory-holders.ts";
 
 /** Kept free beyond every reservation, for the rest of the system. */
@@ -592,76 +593,21 @@ export function readLedger(dir: string = process.env[LEDGER_ENV] ?? LEDGER_DIR):
 // The lock.
 // ---------------------------------------------------------------------------
 
-export type LedgerLock = { release(): void };
-
-type LedgerLockResult = { status: number | null; signal: NodeJS.Signals | null; error?: Error; stderr: string };
-const RELEASE_LOCK_WAIT_SECONDS = 10;
-// The retry budget runs on the same live time as flock's timeout, even when
-// a fixture supplies a simulated clock for admission decisions.
-const lockNow = hostObservations({}).now;
-const ledgerLockDeadline = () => lockNow() + RELEASE_LOCK_WAIT_SECONDS * 1000;
-
-// The unit and the command's process group can both receive a stop while a
-// closer locks the ledger. Ignored dispositions survive exec. A stop between
-// spawn and the trap can still kill the helper, so retry within one bound.
-const ledgerLockArgs = (args: string[]) => ["-c", `trap '' TERM INT HUP; exec flock "$@"`, "ledger-lock", ...args];
-const lockInterrupted = (signal: NodeJS.Signals | null) => signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGHUP";
+export type LedgerLock = FileLock;
 
 /** The ledger's lock, held until `release`; null while another holder has it. */
-function ledgerLockAnswer(dir: string, fd: number, locked: LedgerLockResult): LedgerLock | null {
-  if (locked.status === 0) {
-    let held = true;
-    return { release: () => { if (held) { held = false; closeSync(fd); } } };
-  }
-  closeSync(fd);
-  if (locked.status === 75) return null;
-  throw new Error(`cannot lock the memory ledger in ${dir}: ${locked.error?.message ?? (locked.stderr.trim() || `flock ended ${locked.status ?? locked.signal}`)}`);
-}
 export function lockLedger(dir: string): LedgerLock | null {
-  return tryLedgerLock(dir, ledgerLockDeadline());
+  return tryLedgerLock(dir, fileLockDeadline());
 }
 
 function tryLedgerLock(dir: string, deadline: number): LedgerLock | null {
   mkdirSync(dir, { recursive: true });
-  const fd = openSync(join(dir, "lock"), "a", 0o600);
-  let locked: SpawnSyncReturns<string>;
-  try {
-    // flock(1) locks the open file description it is handed as fd 8, which
-    // this process shares; the lock outlives flock and ends when `fd` closes.
-    do {
-      locked = spawnSync("sh", ledgerLockArgs(["-n", "-E", "75", "8"]),
-        { stdio: ["ignore", "ignore", "pipe", null, null, null, null, null, fd], encoding: "utf8" });
-    } while (lockInterrupted(locked.signal) && lockNow() < deadline);
-  } catch (error) { closeSync(fd); throw error; }
-  return ledgerLockAnswer(dir,fd,locked);
+  return lockFileSync(join(dir, "lock"), `the memory ledger in ${dir}`, deadline);
 }
 
-function blockingLedgerLock(fd: number, seconds: number): Promise<LedgerLockResult> {
-  return new Promise(resolve => {
-    const child = spawn("sh", ledgerLockArgs(["-w", String(seconds), "-E", "75", "8"]),
-      { stdio: ["ignore", "ignore", "pipe", null, null, null, null, null, fd] });
-    let stderr = "", error: Error | undefined;
-    child.stderr!.setEncoding("utf8").on("data", (part: string) => { stderr += part; });
-    child.once("error", caught => { error = caught; });
-    child.once("close", (status, signal) => { resolve({ status, signal, error, stderr }); });
-  });
-}
-
-/** Contention waits in flock's child, never in the broker's event loop. The
- * parent retains the shared open file description after acquisition. */
-async function waitLedgerLock(dir: string, deadline: number): Promise<LedgerLock | null> {
-  let seconds = Math.floor(deadline - lockNow()) / 1000;
-  if (seconds <= 0) return null;
+function waitLedgerLock(dir: string, deadline: number): Promise<LedgerLock | null> {
   mkdirSync(dir, { recursive: true });
-  const fd = openSync(join(dir, "lock"), "a", 0o600);
-  let locked: LedgerLockResult;
-  try {
-    do {
-      locked = await blockingLedgerLock(fd, seconds);
-      seconds = Math.floor(deadline - lockNow()) / 1000;
-    } while (lockInterrupted(locked.signal) && seconds > 0);
-  } catch (error) { closeSync(fd); throw error; }
-  return ledgerLockAnswer(dir, fd, locked);
+  return waitForFileLock(join(dir, "lock"), `the memory ledger in ${dir}`, deadline);
 }
 
 // Cleanup must serialize with a newer writer too. A failed lock acquisition
@@ -681,7 +627,7 @@ export function releaseLedgerEntries(dir:string,ids:readonly {id:string;state:St
   };
   try{
     if(!existsSync(dir))return Promise.resolve(); // a closed fixture/run stays gone
-    const deadline=ledgerLockDeadline();
+    const deadline=fileLockDeadline();
     const lock=acquire?acquire():tryLedgerLock(dir,deadline);
     if(lock||acquire){remove(lock);return Promise.resolve();}
     return waitLedgerLock(dir,deadline).then(remove,failed);

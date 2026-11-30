@@ -1,4 +1,5 @@
 import {fixtureEnvironment} from "../gate/test-environment.ts";
+import {spawnUnderFileLock} from "../differential/file-lock.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -122,7 +123,7 @@ test("two concurrent collectors serialize and remove each expired entry once", a
   entry(folder, 1, "one", NOW - 20 * DAY);
   entry(folder, 2, "two", NOW - 20 * DAY);
   const collect = () => new Promise<{ removed: number }>((done, reject) => {
-    const child = spawn("flock", ["--exclusive", join(base, ".retention.lock"), process.execPath,
+    const child = spawnUnderFileLock(join(base, ".retention.lock"), [process.execPath,
       fileURLToPath(new URL("./jvm-failure-retention.ts", import.meta.url)), "--prune", base, String(NOW), String(process.pid)], {env:fixtureEnvironment(t)});
     let stdout = "", stderr = "";
     child.stdout.on("data", data => { stdout += data; });

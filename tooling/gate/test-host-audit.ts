@@ -66,6 +66,30 @@ export function inspectUserManagerCalls(facts:SourceFacts,offset=0,generated=fal
   return reads;
 }
 
+function rawFlockProblems(facts:SourceFacts,offset=0):string[]{
+  const owner='tooling/differential/file-lock.ts';
+  if(facts.file===owner)return [];
+  const {ast}=facts;
+  const flock=/(?:^|\/)flock$/;
+  return facts.calls.flatMap(call=>{
+    const arg=call.arguments[0];
+    if(!arg)return [];
+    const called=facts.name(call.expression).replace(/^child_process\.default\./,'child_process.');
+    let command=facts.resolve(arg);
+    const probe=/(?:^|\.)infrastructureProbe$/.test(called);
+    if(probe&&ast.isObjectLiteralExpression(command)){
+      const property=command.properties.find(row=>ast.isPropertyAssignment(row)
+        &&(ast.isIdentifier(row.name)||ast.isStringLiteralLikeNode(row.name))&&row.name.text==='command');
+      if(property&&ast.isPropertyAssignment(property))command=facts.resolve(property.initializer);
+    }
+    if(!ast.isStringLiteralLikeNode(command))return [];
+    const raw=probe||/^(?:child_process\.)?(?:spawn|spawnSync|execFile|execFileSync)$|^process\.execve$|(?:^|\.)(?:spawnTest|activeCommand|compileActive)$/.test(called)
+      ?flock.test(command.text)
+      :/^(?:child_process\.)?exec(?:Sync)?$/.test(called)&&shellCommands(command.text).commands.some(entry=>flock.test(entry.name));
+    return raw?[`${facts.file}:${offset+facts.line(call.expression.end)}: raw flock launch outside ${owner}`]:[];
+  });
+}
+
 /** Production reclamation must inspect the full unit population. */
 export function unitOwnershipScopeProblems(facts:SourceFacts):string[]{
   if(fixture(facts.file))return [];
@@ -247,6 +271,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     declarations.set(file,node.moduleDeclarations());
     signals.push(...inspectCommandSignals(node));
     signals.push(...inspectCommandForwarders(node));
+    signals.push(...rawFlockProblems(node));
     signals.push(...unitOwnershipScopeProblems(node));
     signals.push(...dependencyCacheProblems(node));
     signals.push(...acceptedRevisionDataProblems(node));
@@ -258,7 +283,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     moduleFacts.set(file,inspectModuleAsync(root,file,source,node));
     copies.push(...inspectFixtureCopies(root,file,source,node));
     publications.push(...inspectRecordPublications(file,source,api,node,
-      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset));managerReads.push(...inspectUserManagerCalls(tree,offset,true));},generated));
+      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset),...rawFlockProblems(tree,offset));managerReads.push(...inspectUserManagerCalls(tree,offset,true));},generated));
     gitInvocations.push(...inspectGeneratedGitShells(generated.shells));
     for(const row of generated.shells)managerReads.push(...managerShellReads(row.file,row.source,row.shell,row.offset,true));
   }};
@@ -279,6 +304,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
   inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
+    signals.push(...rawFlockProblems(generated,offset));
     managerReads.push(...inspectUserManagerCalls(generated,offset,true));
     const file=facts.file+'#node-'+offset,row=oracleEntryFacts(generated);oracleEntries.set(file,{...row,file,entry:true});
   }));});

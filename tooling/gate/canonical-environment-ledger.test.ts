@@ -198,17 +198,7 @@ for (const [where,availableKiB,state,waiting] of [['in the memory ledger',0,'wai
   assert.deepEqual(pinLeases(pins),[],'SIGTERM releases the pin after gate resources drain');
   assert.equal(summary.steps[0].verdict,'NOT RUN');
   assert.equal(existsSync(join(root,'step-launched')),false);
-  const remaining=readLedger(memory.NTS_MEMORY_LEDGER);
-  if(remaining.waiting.length||remaining.admitted.length){
-    assert.match(output(),/memory: gate run .* release (?:could not lock .*within its cleanup bound|cleanup failed; remaining entries left for dead-owner reclamation: cannot lock the memory ledger .*flock ended SIGTERM)/,
-      'a deferred cancellation names its lock failure\n'+output());
-    ownMemory(dirname(memory.NTS_MEMINFO),{availableKiB:32*2**20,totalKiB:64_000_000});
-    const reports:string[]=[];
-    const next=await reserve({bytes:128*2**20,what:'after cancelled runner'},{env:memory,report:line=>reports.push(line)});
-    next.release();
-    assert.match(reports.join('\n'),/dropped gate run .*has exited/,'the next decision reclaims the named fallback');
-  }
-  assert.deepEqual(readLedger(memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]},'its request withdrawn, released or reclaimed\n'+output());
+  assert.deepEqual(readLedger(memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]},'SIGTERM releases every runner reservation before exit\n'+output());
 });
 
 // A runner whose launcher has gone writes to a pipe with no reader. Its first

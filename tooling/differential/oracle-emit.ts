@@ -3,6 +3,7 @@ import {removeOracleSnapshot} from './oracle-snapshot.ts';
 import {captureToolchain,type Capture,type TypeScriptIdentity} from './oracle-toolchain.ts';
 export type {TypeScriptIdentity} from './oracle-toolchain.ts';
 import {runAsCommand} from "./command-entry/main.ts";
+import {lockDescriptorSync} from './file-lock.ts';
 import {assertSealedOracleRun} from './oracle-seal/main.ts';
 // One pinned public TypeScript Program authority checks and emits every TS oracle.
 import {compileRuntimeModules,type RuntimeParser,type RuntimeModules} from './oracle-runtime-modules.ts';
@@ -408,10 +409,7 @@ export function ownerRunScope(cap:OwnerCapability,env:NodeJS.ProcessEnv=process.
 function ownerLock<T>(path:string,run:()=>T):T{
   mkdirSync(dirname(path),{recursive:true});const descriptor=openSync(path,'a');
   try{
-    for(;;){
-      const lock=spawnSync('flock',['-n','-E','75','8'],{stdio:['ignore','pipe','pipe',null,null,null,null,null,descriptor]});
-      if(lock.status===0)break;
-      if(lock.status!==75)throw Error('oracle owner cache lock was not measured: '+path+'; '+lock.stderr);
+    while(!lockDescriptorSync(descriptor,`oracle owner cache ${path}`)){
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
     }
     return run();

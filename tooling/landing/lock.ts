@@ -5,8 +5,8 @@ import { closeSync, openSync, readFileSync, readdirSync, linkSync, unlinkSync, w
 import {randomUUID} from 'node:crypto';
 import {basename,dirname,join} from 'node:path';
 import {processCgroup} from './tree-users.ts';
-import {ToolingInstrumentError} from '../differential/command-entry/instrument.ts';
-import {infrastructureProbe} from '../gate/infrastructure-probe.ts';
+import {ToolingInstrumentError,publishToolingFailure} from '../differential/command-entry/instrument.ts';
+import {lockDescriptorSync} from '../differential/file-lock.ts';
 import {readProcessStat} from '../differential/process-stat/main.ts';
 import {HostStateError} from '../gate/host-state.ts';
 
@@ -49,11 +49,13 @@ function deadTemporaries(path:string):string[]{
 function reclaim(path:string,observed?:Owner):void{
   const fd=openSync(path+'.reclaim','a',0o600);
   try{
-    // flock locks the shared open file description. This parent retains it
-    // after the helper exits, and closes it before returning to the caller.
-    const result=infrastructureProbe({purpose:'reclaim dead owner lock '+path,command:'flock',args:['-n','-E','75','3'],
-      stdio:['ignore','ignore','pipe',fd],exits:[0,75]});
-    if(result.status===75)return;
+    let locked:boolean;
+    try{locked=lockDescriptorSync(fd,`dead owner reclamation for ${path}`);}
+    catch(cause){
+      const error=new ToolingInstrumentError('tooling-setup',String(cause),{cause});
+      publishToolingFailure(error);throw error;
+    }
+    if(!locked)return;
     const current=readOwner(path);
     if(observed&&current?.text===observed.text&&processIdentity(current.pid)!==current.text)unlinkSync(path);
     for(const temporary of deadTemporaries(path))unlinkSync(temporary);
