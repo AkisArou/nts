@@ -230,9 +230,7 @@ results commit to drop. Count, render and journal modes cannot combine with
 The nightly command omits `--sitting` and keeps the published path:
 Each completed run is published atomically and followed by a results-only commit.
 The index must be clean; only the new record and generated page are staged.
-`--render` regenerates the page without restamping an old observation. Historical
-imports use explicit one-way adapters in `legacy-record.ts`; unknown facts remain
-null and pre-correction invalid timings stay invalid.
+`--render` regenerates the page without restamping an old observation.
 
 # Counting mode
 

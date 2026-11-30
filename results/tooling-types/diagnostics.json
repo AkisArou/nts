@@ -237,8 +237,6 @@
         "tooling/bench/layouts-sitting.ts",
         "tooling/bench/layouts.test.ts",
         "tooling/bench/layouts.ts",
-        "tooling/bench/legacy-record.test.ts",
-        "tooling/bench/legacy-record.ts",
         "tooling/bench/native-counts.test.ts",
         "tooling/bench/native-counts.ts",
         "tooling/bench/outcomes.test.ts",
@@ -1332,8 +1330,6 @@
         "tooling/bench/layouts-sitting.ts": 5,
         "tooling/bench/layouts.test.ts": 1,
         "tooling/bench/layouts.ts": 13,
-        "tooling/bench/legacy-record.test.ts": 10,
-        "tooling/bench/legacy-record.ts": 7,
         "tooling/bench/outcomes.test.ts": 3,
         "tooling/bench/run-producers.test.ts": 18,
         "tooling/bench/run-producers.ts": 1,
@@ -1527,7 +1523,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:26c4db972e0a509b1b0b0e782b9aedfc64dd450abca722623ee382545780cb0c"
+      "source": "sha256:605f0c8ca2355152a6f75a844ecb1daaed608165d681790731bf5d40d58f42d4"
     }
   }
 }
