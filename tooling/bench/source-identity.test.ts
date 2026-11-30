@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cargoSync } from "../gate/cargo.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
@@ -19,7 +19,8 @@ test("each binary's roots cover its whole Cargo path-dependency closure", t => {
   assert.equal(metadata.status, 0, metadata.stderr);
   const parsed = JSON.parse(metadata.stdout) as {
     workspace_root: string;
-    packages: { id: string; name: string; source: string | null; manifest_path: string }[];
+    packages: { id: string; name: string; source: string | null; manifest_path: string;
+      targets:{kind:string[];src_path:string}[] }[];
     resolve: { nodes: { id: string; deps: { pkg: string; dep_kinds: { kind: string | null }[] }[] }[] };
   };
   const packages = new Map(parsed.packages.map((one) => [one.id, one]));
@@ -34,10 +35,12 @@ test("each binary's roots cover its whole Cargo path-dependency closure", t => {
       // What links into the binary or builds it: normal and build edges, never dev-only ones.
       for (const dep of nodes.get(id)!.deps) if (dep.dep_kinds.some((kind) => kind.kind === null || kind.kind === "build")) pending.push(dep.pkg);
     }
-    const directories = [...seen].map((id) => packages.get(id)!).filter((one) => one.source === null)
-      .map((one) => relative(parsed.workspace_root, dirname(one.manifest_path)));
-    assert.ok(directories.length > 10, `${crate} has a path closure`);
-    const uncovered = directories.filter((directory) => !roots.some((path) => directory === path || directory.startsWith(path + "/")));
+    const packagesInTree = [...seen].map((id) => packages.get(id)!).filter((one) => one.source === null);
+    assert.ok(packagesInTree.length > 10, `${crate} has a path closure`);
+    const sources=packagesInTree.flatMap(one=>[one.manifest_path,...one.targets
+      .filter(target=>target.kind.some(kind=>['lib','bin','custom-build','proc-macro'].includes(kind)))
+      .map(target=>target.src_path)]).map(path=>relative(parsed.workspace_root,path));
+    const uncovered = sources.filter((source) => !roots.some((path) => source === path || source.startsWith(path + "/")));
     assert.deepEqual(uncovered, [], `${binary}'s roots in tooling/cli/source-roots.txt miss path dependencies of ${crate}`);
     for (const file of ["Cargo.toml", "Cargo.lock"]) assert.ok(roots.includes(file), `${binary} covers ${file}`);
   }
@@ -56,6 +59,9 @@ for (const { binary } of BINARIES) test(`${binary}: source identity uses file pa
   const env = fixtureEnvironment(t);
   const git = (args: string[]) => execFileSync("git", gitArguments(args), { cwd: repository, env, encoding: "utf8" }).trim();
   mkdirSync(join(repository, "compiler"));
+  mkdirSync(join(repository, "tooling/cli"),{recursive:true});
+  const recipe=join(repository,"tooling/cli/source-roots.txt");
+  writeFileSync(recipe,`${binary}: compiler\npinned: third_party/node-source\n`);
   const source = join(repository, "compiler/source.rs"), original = "fn source() {}\n";
   const sibling = join(repository, "compiler/sibling.rs"), siblingBytes = "fn sibling() {}\n";
   writeFileSync(source, original); chmodSync(source, 0o644);
@@ -67,7 +73,7 @@ for (const { binary } of BINARIES) test(`${binary}: source identity uses file pa
   const head = git(["rev-parse", "HEAD"]);
   const onDisk = () => {
     // The working-tree side, as source_identity.rs reads it: tracked or untracked-not-ignored files that exist.
-    const listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...sourceRoots(binary)])
+    const listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...sourceRoots(binary,readFileSync(recipe,"utf8"))])
       .split("\0").filter(Boolean);
     const files = [...new Set(listed)].filter((path) => lstatSync(join(repository, path), { throwIfNoEntry: false }))
       .map((path) => ({ path, content: lstatSync(join(repository, path)).isSymbolicLink() ? Buffer.from(readlinkSync(join(repository, path))) : readFileSync(join(repository, path)) }));
@@ -105,6 +111,12 @@ for (const { binary } of BINARIES) test(`${binary}: source identity uses file pa
   assert.notEqual(sourceDigest(repository, next, binary), atHead, "a commit with edited sources has a different digest");
   assert.equal(sourceDigest(repository, head, binary), atHead, "the original revision retains its digest");
   assert.equal(onDisk(), sourceDigest(repository, next, binary), "the edited checkout agrees with its new commit");
+
+  writeFileSync(recipe,`${binary}: compiler/source.rs\npinned: third_party/node-source\n`);
+  git(["add",recipe]);
+  git(["commit","--quiet","-m","narrow the identity recipe"]);
+  assert.equal(sourceDigest(repository,head,binary),atHead,"old pins keep the recipe in their own commit");
+  assert.notEqual(sourceDigest(repository,git(["rev-parse","HEAD"]),binary),sourceDigest(repository,next,binary));
 });
 
 test("source digests use the Rust build script's format and byte order of path", () => {
@@ -125,9 +137,4 @@ test("every repository file a binary's dep-info names lies under its roots or a 
   assert.deepEqual(uncoveredDepInfo(info(read), "nts", without), ["tooling/config/src/profiles/data.json"]);
   assert.deepEqual(uncoveredDepInfo(info(["Cargo.lock", "tooling/bootstrap/awfy.pin"]), "nts-bench", roots.replace(" tooling/bootstrap/awfy.pin", "")), ["tooling/bootstrap/awfy.pin"]);
   assert.throws(() => uncoveredDepInfo("target/release/nts: /x/y.rs\n", "nts", roots), /names no Cargo.lock/);
-  // The tree's own builds, where they exist: what Cargo recorded for each binary.
-  for (const profile of ["nts-dev", "release"]) for (const { binary } of BINARIES) {
-    const file = join(root, "target", profile, binary + ".d");
-    if (existsSync(file)) assert.deepEqual(uncoveredDepInfo(readFileSync(file, "utf8"), binary), [], `${profile}/${binary}.d`);
-  }
 });

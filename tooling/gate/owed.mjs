@@ -1,7 +1,7 @@
 import {ToolingInstrumentError} from './step-result.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {cargoRustRuntimeTargets} from "./rust-runtime-declarations.ts";
-import {cargoMetadata,cargoRuntimeLinkageFromMetadata} from './cargo-inputs.ts';
+import {cargoMetadata,cargoBuildTargets,cargoRuntimeLinkageFromMetadata} from './cargo-inputs.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 // Which checks does this change owe? Takes the change, not the author's
 // reading of it, and prints the checklist.
@@ -105,6 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
+import {cargoBuildInputs,rustIncludes} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -1433,18 +1434,15 @@ const ALL_RUST_TARGETS = "every Rust test target: no Cargo source, manifest or r
 /** Cargo inputs every target compiles with: the workspace manifest, lock and configuration, and the toolchain. */
 const WORKSPACE_CARGO_INPUT = /^(?:Cargo\.toml|Cargo\.lock|\.cargo\/.*|rust-toolchain(?:\.toml)?|\.?rustfmt\.toml|\.?clippy\.toml)$/;
 /**
- * A path Cargo compiles or configures: the compiler and its runtime, any
- * workspace package's directory (tooling/cli, tooling/bench, ...), Rust
- * source, Cargo's manifests, lock and configuration, the toolchain pin and
- * the format and lint configuration. What a Rust test reads at run time is
- * not here: it owes `tests` through the declarations' reach.
+ * The compiler and runtime policies, Rust sources, and Cargo/toolchain
+ * configuration. Non-Rust data a crate actually compiles is attributed by
+ * rustCompileInputs; a runtime read is attributed by its reader declaration.
  * @param {string} path
  */
 export function rustInput(path) {
   return /^(?:compiler|runtime)\//.test(path) || /\.rs$/.test(path)
     || /(?:^|\/)(?:Cargo\.toml|Cargo\.lock|build\.rs)$/.test(path) || path.startsWith(".cargo/")
-    || /^(?:rust-toolchain(?:\.toml)?|\.?rustfmt\.toml|\.?clippy\.toml)$/.test(path)
-    || crateOf(path) !== null;
+    || /^(?:rust-toolchain(?:\.toml)?|\.?rustfmt\.toml|\.?clippy\.toml)$/.test(path);
 }
 
 /**
@@ -1543,17 +1541,6 @@ export function crateOf(path) {
     const slash=input.lastIndexOf("/");if(slash<0)return null;
     input=input.slice(0,slash);
   }
-}
-
-/**
- * The nearest directory above `path` with a Cargo.toml, the workspace root's
- * aside: a crate found without asking cargo, for when cargo cannot answer.
- */
-export function cargoDirOf(path) {
-  for (let d = dirname(path); d !== "." && d !== "" && d !== "/"; d = dirname(d)) {
-    if (existsSync(join(selectorTree(), d, "Cargo.toml"))) return d;
-  }
-  return null;
 }
 
 /**
@@ -2288,43 +2275,33 @@ class InputMap extends Map {
   }
 }
 
-/**
- * Directory (repo-relative) -> Set of crate directories that compile files
- * from it in: `include_str!`, `include_bytes!` and `include!`, with a literal
- * path or `concat!(env!("CARGO_MANIFEST_DIR"), "...")`. runtime/c is compiled
- * into the C backend this way, so a change there is a change to that crate --
- * and a new file beside the included ones is owed the same, which is why the
- * key is the directory.
- */
-export function embedded() {
-  return once("embedded", () => {
-    const map = new InputMap();
-    let text = "";
-    try {
-      text = execFileSync("git",gitArguments( ["grep", "-nE", "include(_str|_bytes)?!|CARGO_MANIFEST_DIR\"\\),", "--", "*.rs"]), { cwd: selectorTree(), encoding: "utf8", maxBuffer: 1 << 26 });
-    } catch {
-      return map;
-    }
-    for (const line of text.split("\n")) {
-      const m = /^([^:]+):\d+:(.*)$/.exec(line);
-      if (!m) continue;
-      const [, file, src] = m;
-      // By Cargo.toml when cargo cannot be asked: the directory still has to be
-      // known to be compiled in, so owed() can send it to the full gate.
-      const crate = crateOf(file) ?? cargoDirOf(file);
-      if (!crate) continue;
-      const targets = [
-        ...[...src.matchAll(/include(?:_str|_bytes)?!\(\s*"([^"]+)"/g)].map((x) => resolve(selectorTree(), dirname(file), x[1])),
-        ...[...src.matchAll(/env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"/g)].map((x) => resolve(selectorTree(), crate, x[1].replace(/^\//, ""))),
-      ];
-      for (const t of targets) {
-        const dir = dirname(rel(t));
-        if (dir === crate || dir.startsWith(`${crate}/`) || dir.startsWith("..")) continue;
-        map.add(dir, crate);
-      }
+/** Package owners of exact Rust embeds and declared Cargo build watches.
+ * An include owns the named file. A directory is a compile input only when
+ * the builder's own watcher declares it, including Cargo's default watch. */
+export function rustCompileInputs() {
+  return once("rust-compile-inputs", () => {
+    const root=selectorTree(),map=new InputMap();
+    const builds=cargoBuildTargets(cargoMetadata(root),root);
+    const built=new Set(builds.map(row=>row.directory));
+    for(const {source,directory} of builds)for(const input of cargoBuildInputs(root,source,directory))
+      map.add(input,directory);
+    const marked=spawnSync("git",gitArguments(["grep","-lwE","include(_str|_bytes)?", "--","*.rs"]),
+      {cwd:root,encoding:"utf8",maxBuffer:1<<26});
+    if (marked.status!==0&&marked.status!==1)throw new SelectionInfrastructureError("git grep for Rust includes exited "+marked.status+": "+marked.stderr);
+    for(const file of marked.stdout.split("\n").filter(Boolean)){
+      const crate=crateOf(file);
+      if(!crate)continue;
+      const {paths,generated}=rustIncludes(file,readFileSync(join(root,file),"utf8"),crate);
+      if(generated&&!built.has(crate))throw Error("Rust compile input: "+file+" uses OUT_DIR without a Cargo build owner");
+      for(const path of paths)map.add(path,crate);
     }
     return map;
   });
+}
+
+/** File location attributes Rust sources and package manifests only. */
+export function rustSourceCrate(/** @type {string} */ path){
+  return path.endsWith(".rs")||path.endsWith("/Cargo.toml")?crateOf(path):null;
 }
 
 /**
@@ -2333,8 +2310,8 @@ export function embedded() {
  * every source below adds to what a path owes and none replaces another:
  *
  *   - the hand-written rules a path matches;
- *   - the crate graph: a path in a crate (or in a directory a crate compiles
- *     in, see `embedded`) owes the rules of that crate and of every crate that
+ *   - the crate graph: a Rust source, manifest or actual compile input
+ *     owes the rules of that crate and of every crate that
  *     depends on it -- a crate's own rule adds to its dependents', never
  *     stands in for them -- and a crate in that closure with no rule owes the
  *     full gate;
@@ -2391,7 +2368,7 @@ export function selectorObservations(options) {
     graph,
     rustReach:()=>rustReachOf(graph),
     declared: (/** @type {string} */ path) => declaredInput(path,trust),
-    rules:rulesFor, rustInput, crates, crateOf, embedded, dependents, testDependents, interopInputs, corpusInputs,
+    rules:rulesFor, rustInput, crates, rustSourceCrate, rustCompileInputs, dependents, testDependents, interopInputs, corpusInputs,
     toolingTestStep: (/** @type {string} */ path) => toolingTestStep(path,once("tooling-test-exclusions",()=>readToolingTestExclusions(selectorTree(),allSteps()))),
     removedProjects: (/** @type {Iterable<StepProjectMatch>} */ matches,/** @type {readonly import('./reader-metadata.ts').MetadataChange[]} */ changes) => {
       const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source) =>
@@ -2442,9 +2419,9 @@ export function owed(changes,options,observations=selectorObservations(options))
     if (WORKSPACE_CARGO_INPUT.test(path) || reach.problem) return "all";
     const merge = (/** @type {Set<string>|"all"|null} */ targets) => { if (!targets || targets === "all") return false; for (const target of targets) out.add(target); return true; };
     if (path.endsWith(".rs") && !merge(reach.ofSource(path))) return "all";
-    const own = observations.crateOf(path);
+    const own = observations.rustSourceCrate(path);
     if (own && path === `${own}/Cargo.toml`) merge(reach.ofPackage(own));
-    for (const crate of covering(observations.embedded(), path)) merge(reach.ofPackage(crate));
+    for (const crate of covering(observations.rustCompileInputs(), path)) merge(reach.ofPackage(crate));
     if (!merge(sourceTargets(metadataGraph.rustReach.covering(path)))) return "all";
     return out.size ? [...out].sort() : "all";
   };
@@ -2526,15 +2503,15 @@ export function owed(changes,options,observations=selectorObservations(options))
       const fullReader = observations.rules(path, added).some(rule => rule.full);
       // A future compiled include or corpus input keeps its full ordinary
       // reach. Only an output with no execution reader owes just the tree checks.
-      if (!fullReader && !observations.crateOf(path) && !covering(observations.embedded(), path).size && [...readers].every(step => TREE_CHECKS.includes(step))) {
+      if (!fullReader && !observations.rustSourceCrate(path) && !covering(observations.rustCompileInputs(), path).size && [...readers].every(step => TREE_CHECKS.includes(step))) {
         add(benchmarkRecord(path) ? "benchmark run records" : "tool-written results", path, [...readers], {precise:true});
         continue;
       }
     }
     let precise = preciseChange(change);
-    const ownCrate = observations.crateOf(path);
+    const ownCrate = observations.rustSourceCrate(path);
     // include_str!/build inputs observe prose bytes too, not just tokens.
-    if (precise === "comments" && (covering(observations.embedded(), path).size || (path.endsWith(".rs") && !ownCrate))) precise = null;
+    if (precise === "comments" && (covering(observations.rustCompileInputs(), path).size || (path.endsWith(".rs") && !ownCrate))) precise = null;
     if (precise) {
       const records = ["test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"];
       // A changed/removed feature also owes the full metadata selection: it
@@ -2582,9 +2559,9 @@ export function owed(changes,options,observations=selectorObservations(options))
 
     // The crate graph.
     const roots = new Set();
-    const own = observations.crateOf(path);
+    const own = observations.rustSourceCrate(path);
     if (own) roots.add(own);
-    for (const c of covering(observations.embedded(), path)) roots.add(c);
+    for (const c of covering(observations.rustCompileInputs(), path)) roots.add(c);
     // The tests and doc tests of every crate that links the root by any Cargo
     // kind, a dev-dependency included; the rules of the crates whose
     // production code depends on it.

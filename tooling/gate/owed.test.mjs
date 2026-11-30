@@ -32,6 +32,7 @@ import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture
 import {fullSelectorRepository} from './selector-repository-fixture.ts';
 import {withCommittedSelectorSource} from './owed-range.ts';
 import {linkTree} from '../inputs/linker.ts';
+import {cargoBuildInputs,rustIncludes} from './rust-compile-inputs.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
@@ -984,6 +985,42 @@ test("a runtime input owes the targets whose declarations read it",()=>{
   assert.equal(policy.rustOwed(owed([{path:"runtime/node/buffer/buffer.c",added:false}],trust)),"all");
 });
 
+test("tooling beside Cargo owes the tests only through an actual reader",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
+  assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,'current');
+  const ask=(/** @type {string} */ path)=>owed([{path,added:false}],trust);
+  for(const path of ['tooling/bench/build-records.ts','tooling/gate/tree-writes.ts']){
+    assert.ok(gateSteps(ask(path)).includes('tooling'),path);
+    assert.equal(policy.rustOwed(ask(path)),null,path);
+  }
+  const leaf='tooling/bench/layouts-native-result.ts',runner='tooling/bench/tests/integration.rs';
+  assert.deepEqual(policy.rustOwed(ask(leaf)),[runner]);
+  assert.ok(gateSteps(ask('tooling/gate/active-command.ts')).includes('tests'));
+  const oracle='tooling/differential/oracle-runtime.ts';
+  assert.ok(covering(policy.rustCompileInputs(),oracle).has('tooling/differential'),'the native build reads the oracle recipe');
+  const execution='tooling/differential/oracle-execution.ts',reader='tooling/differential/src/oracle_run.rs';
+  assert.ok(selectorObservations(trust).graph.rustReach.covering(execution).has(reader));
+  for(const path of [oracle,execution]){
+    const targets=policy.rustOwed(ask(path));
+    assert.ok(Array.isArray(targets)&&targets.includes('tooling/differential/src/lib.rs'),path);
+  }
+});
+
+test("Cargo's default watch survives, and computed includes resolve or refuse by name",t=>{
+  const root=testScratch(t,'cargo-build-inputs'),crate='tooling/fixture',script=crate+'/build.rs';
+  mkdirSync(join(root,crate),{recursive:true});
+  writeFileSync(join(root,script),'fn main() { println!("cargo:rustc-env=FIXTURE=yes"); }\n');
+  const watch=()=>new Map(cargoBuildInputs(root,script,crate).map(path=>[path,new Set([crate])]));
+  assert.deepEqual([...covering(watch(),crate+'/data.json')],[crate]);
+  writeFileSync(join(root,script),'fn main() { println!("cargo:rerun-if-changed=data.json"); }\n');
+  assert.deepEqual([...covering(watch(),crate+'/data.json')],[crate]);
+  assert.equal(covering(watch(),crate+'/neighbour.json').size,0);
+  const source=crate+'/src/main.rs';
+  assert.deepEqual(rustIncludes(source,'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.ts"))',crate),
+    {paths:[crate+'/x.ts'],generated:false});
+  assert.throws(()=>rustIncludes(source,'include_bytes!(fixture_path!())',crate),/unsupported include_bytes! path in tooling\/fixture\/src\/main\.rs:1/);
+});
+
 test("rust-inputs' reach counts a test's open only for a change that owes that test's target",async()=>{
   const {testReach}=await import("./rust-input-coverage.ts");
   const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
@@ -1088,7 +1125,7 @@ test('the TypeScript and test262 data pins owe their suite readers',()=>{
     const path='tooling/bootstrap/'+family+'.pin',rules=owed([{path,added}]);
     assert.ok(!rules.some(rule=>rule.full),path+' is declared data');
     superset(gateSteps(rules),['tests',...(family==='typescript'?['corpus','typescript-c','typescript-llvm','typescript-jvm']:['test262','test262-cases','test262-builtins-cases','test262-rest-cases'])],path);
-    assert.ok(covering(policy.embedded(),path).has('tooling/suite'),'Rust include_str owns '+path+' through nts-suite');
+    assert.ok(covering(policy.rustCompileInputs(),path).has('tooling/suite'),'Rust include_str owns '+path+' through nts-suite');
     assert.ok([...covering(stepInputs(),path)].includes('tooling'),'the real linker controls consume '+path);
   }
 });

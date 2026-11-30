@@ -543,7 +543,7 @@ export function ntsIdentity(binary: string, root: string, commit: string): { bin
   if (version.status !== 0) throw new ToolingInstrumentError("tooling-setup", `${binary} version failed: ${version.stderr}`);
   const named = /^source digest ([0-9a-f]{64})$/m.exec(version.stdout)?.[1];
   if (!named) throw new ToolingInstrumentError("tooling-setup", `${binary} names no source digest; rebuild it with cargo build --release`);
-  requireCoveredDepInfo(binary, "nts");
+  requireCoveredDepInfo(binary, "nts", root, commit);
   requireSourceDigest(root, commit, "nts", named, binary);
   return { binary, sha256: sha256(binary), version: version.stdout.trim(), sourceDigest: named };
 }

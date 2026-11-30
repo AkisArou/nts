@@ -9,7 +9,7 @@ import { gitArguments } from "../gate/git-arguments/main.ts";
 import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
 import { isToolingTest } from "../gate/tooling-discovery.ts";
 import { selectRange } from "../gate/owed-range.ts";
-import { covering, crateOf, embedded, inCorpus, LANDING } from "../gate/owed.mjs";
+import { covering, rustSourceCrate, rustCompileInputs, inCorpus, LANDING } from "../gate/owed.mjs";
 import { STEPS } from "../gate/step-table.mjs";
 import type { Selected } from "./service.ts";
 import { costLookup, landingSelection, owedReach, owedToolingScope, readBaseline, readLandingCosts, readToolingSlow, recompilesRust, testsShare, type Budget, type StepRow, type Table, type ToolingScope } from "./selection.ts";
@@ -18,7 +18,7 @@ const ROWS = new Map<string, StepRow>((STEPS as StepRow[]).map(row => [row.name,
 
 /** Whether a path is compiled into a crate: in one, or in a directory one includes. */
 export function inCrate(path: string): boolean {
-  return crateOf(path) !== null || covering(embedded(), path).size > 0;
+  return rustSourceCrate(path) !== null || covering(rustCompileInputs(), path).size > 0;
 }
 
 /** A committed file's text, or null when the commit has none. */

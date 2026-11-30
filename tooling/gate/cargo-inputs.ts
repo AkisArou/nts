@@ -76,6 +76,22 @@ export function cargoRuntimeTargets(root:string){
   return structuredClone([...cargoRustRuntimeTargets(cargoMetadata(root),resolve(root)).values()].flat());
 }
 
+/** The custom build's identity is independent of the package's test targets. */
+export function cargoBuildTargets(metadata:CargoMetadata,root:string):{source:string;directory:string}[]{
+  const workspace=new Set(metadata.workspace_members);
+  const local=(path:string)=>relative(root,path).split(sep).join('/');
+  return metadata.packages.filter(row=>workspace.has(row.id)).flatMap(row=>{
+    const directory=local(dirname(row.manifest_path));
+    return row.targets.flatMap(value=>{
+      if(!value||typeof value!=='object'||!('kind' in value)||!Array.isArray(value.kind)||!value.kind.includes('custom-build'))return [];
+      if(!('src_path' in value)||typeof value.src_path!=='string')throw Error('Cargo build target has no source: '+row.name);
+      const source=local(value.src_path);
+      if(!source||source==='..'||source.startsWith('../'))throw Error('Cargo build target leaves the workspace: '+row.name);
+      return [{source,directory}];
+    });
+  });
+}
+
 export type CargoRuntimePackage={directory:string;name:string;targets:RustInputTarget[];dependencies:{directory:string;kind:'normal'|'dev'|'build';name:string;rename?:string;target?:string|null}[]};
 export type CargoRuntimeLinkage={packages:CargoRuntimePackage[]};
 export type CargoRuntimeRoot={target:RustInputTarget;package:string;via:string;reason:'target'|'same-package-library'|'test-binary'|'normal'|'dev'};

@@ -11,15 +11,23 @@ import { fileURLToPath } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
+import {binarySourceRoots,type SourceBinary} from "../gate/source-root-recipe.ts";
 
 export const SOURCE_ROOTS = fileInput(new URL("../cli/source-roots.txt", import.meta.url));
-export type SourceBinary = "nts" | "nts-bench";
+const ORACLE_RECIPE = fileInput(new URL("../differential/oracle-runtime.ts", import.meta.url));
+const SOURCE = fileURLToPath(new URL('../..',import.meta.url));
+const ROOTS_PATH=relative(SOURCE,fileURLToPath(SOURCE_ROOTS)).split(sep).join('/');
+export type {SourceBinary} from "../gate/source-root-recipe.ts";
 
 /** The roots one binary's digest covers, from the one list both build scripts read; "pinned" names content-pinned reads. */
-export function sourceRoots(binary: SourceBinary | "pinned", text = readFileSync(fileURLToPath(SOURCE_ROOTS), "utf8")): string[] {
-  const line = text.split("\n").find((entry) => entry.startsWith(binary + ":"));
-  if (!line) throw new ToolingInstrumentError("tooling-setup", `tooling/cli/source-roots.txt names no roots for ${binary}`);
-  return line.slice(binary.length + 1).trim().split(/\s+/);
+export function sourceRoots(binary: SourceBinary | "pinned", text = readFileSync(fileURLToPath(SOURCE_ROOTS), "utf8"),
+  read: (path:string)=>string = () => readFileSync(fileURLToPath(ORACLE_RECIPE),"utf8")): string[] {
+  return binarySourceRoots(binary,text,read);
+}
+
+function committedRecipe(root:string,commit:string){
+  const read=(path:string)=>execFileSync("git",gitArguments(["show",commit+":"+path]),{cwd:root,encoding:"utf8"});
+  return {text:read(ROOTS_PATH),read};
 }
 
 const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -34,7 +42,8 @@ export function digestOf(files: readonly { path: string; content: Uint8Array }[]
 
 /** `binary`'s source digest at `commit`, from the commit's blobs under its roots. */
 export function sourceDigest(root: string, commit: string, binary: SourceBinary): string {
-  const roots = sourceRoots(binary);
+  const {text,read}=committedRecipe(root,commit);
+  const roots = sourceRoots(binary,text,read);
   const listing = execFileSync("git", gitArguments(["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...roots]), { cwd: root, maxBuffer: 1 << 28 }).toString("utf8");
   const entries = listing.split("\0").filter(Boolean).map((line) => {
     const match = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(line);
@@ -73,23 +82,25 @@ const within = (path: string, roots: readonly string[]) => roots.some((root) => 
  * directory of the Cargo.lock it names, and what the build wrote under
  * `target/` is output, not source.
  */
-export function uncoveredDepInfo(depInfo: string, binary: SourceBinary, text = readFileSync(fileURLToPath(SOURCE_ROOTS), "utf8")): string[] {
+export function uncoveredDepInfo(depInfo: string, binary: SourceBinary, text = readFileSync(fileURLToPath(SOURCE_ROOTS), "utf8"),
+  read?: (path:string)=>string): string[] {
   const colon = depInfo.search(/(?<!\\):\s/);
   if (colon < 0) throw new ToolingInstrumentError("tooling-setup", "unreadable dep-info");
   const paths = depInfo.slice(colon + 1).split("\n")[0]!.trim().split(/(?<!\\)\s+/).filter(Boolean).map((path) => normalize(path.replaceAll("\\ ", " ")));
   const lock = paths.find((path) => path.endsWith(sep + "Cargo.lock"));
   if (!lock) throw new ToolingInstrumentError("tooling-setup", "dep-info names no Cargo.lock, so its workspace is unknown");
-  const workspace = dirname(lock), roots = sourceRoots(binary, text), pinned = sourceRoots("pinned", text);
+  const workspace = dirname(lock), roots = sourceRoots(binary, text, read), pinned = sourceRoots("pinned", text, read);
   return [...new Set(paths.map((path) => relative(workspace, path).split(sep).join("/")))]
     .filter((path) => !path.startsWith("../") && path !== ".." && !path.startsWith("target/"))
     .filter((path) => !within(path, roots) && !within(path, pinned)).sort();
 }
 
 /** A binary's own dep-info (`<binary>.d` beside it) must name nothing its digest misses. */
-export function requireCoveredDepInfo(binary: string, which: SourceBinary): void {
+export function requireCoveredDepInfo(binary: string, which: SourceBinary, root:string, commit:string): void {
   const file = binary + ".d";
   if (!existsSync(file)) throw new ToolingInstrumentError("tooling-setup", `${file} is missing: the dep-info Cargo writes beside ${which} says what its digest must cover`);
-  const uncovered = uncoveredDepInfo(readFileSync(file, "utf8"), which);
+  const {text,read}=committedRecipe(root,commit);
+  const uncovered = uncoveredDepInfo(readFileSync(file, "utf8"), which,text,read);
   if (uncovered.length) throw new ToolingInstrumentError("tooling-setup",
     `${which} reads files outside its source roots (tooling/cli/source-roots.txt): ${uncovered.slice(0, 8).join(", ")}${uncovered.length > 8 ? ", ..." : ""}`);
 }

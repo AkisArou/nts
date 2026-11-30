@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {nativeResult} from './layouts-native.ts';
+import {nativeResult} from './layouts-native-result.ts';
 import {heapCommand} from './layouts-heap.ts';
 
 test('native interval adapter retains exact work and output checks',()=>{

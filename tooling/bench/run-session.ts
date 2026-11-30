@@ -61,7 +61,7 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
     startedAt = new Date().toISOString();
   assert.match(sourceDigest, /^[a-f0-9]{64}$/, "nts-bench names no source digest; rebuild it");
   // nts-bench is the compiler this run records: exactly HEAD's sources under its roots.
-  requireCoveredDepInfo(binary, "nts-bench");
+  requireCoveredDepInfo(binary, "nts-bench", root, commit);
   requireSourceDigest(root, commit, "nts-bench", sourceDigest, "nts-bench");
   const compilerCommit = commit;
   const inventory = readdirSync(join(root, CASES), { withFileTypes: true })

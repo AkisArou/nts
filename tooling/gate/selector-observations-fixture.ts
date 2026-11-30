@@ -85,7 +85,7 @@ export function selectorFixture(readers:Readonly<Record<string,readonly string[]
     graph:{reach,byteReaders:empty(),toolingReach:noReads,toolingHarness:noReads,rustReach:noReads,projectMatches:empty(),
       unavailableInputs:empty(),observationIndex:undefined,projectedIndex:undefined,membershipIndex:undefined,memberships:empty()},
     declared:path=>reach.has(path),rules:rulesFor,rustInput,
-    crates:empty,crateOf:()=>null,embedded:empty,dependents:unexpected('dependents'),testDependents:unexpected('test dependents'),
+    crates:empty,rustSourceCrate:()=>null,rustCompileInputs:empty,dependents:unexpected('dependents'),testDependents:unexpected('test dependents'),
     rustReach:()=>rustTargetReach({packages:[],harnessFiles:empty(),includers:empty(),binaryRuns:empty()}),
     interopInputs:empty,corpusInputs:empty,
     toolingTestStep:unexpected('tooling test placement'),removedProjects:unexpected('removed project inputs'),

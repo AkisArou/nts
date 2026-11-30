@@ -15,6 +15,9 @@
 // SHA-256 of its bytes in hex (a symbolic link's: its target), and a newline,
 // after the line `nts-source-v1`.
 
+#[path = "../differential/oracle-recipe-paths.rs"]
+mod oracle_recipe_paths;
+
 fn source_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
@@ -33,7 +36,30 @@ fn source_roots(root: &std::path::Path, binary: &str) -> Vec<String> {
         .lines()
         .find_map(|line| line.strip_prefix(binary)?.strip_prefix(':'))
         .unwrap_or_else(|| panic!("{} names no roots for {binary}", list.display()));
-    line.split_whitespace().map(str::to_owned).collect()
+    let mut roots = Vec::new();
+    for input in line.split_whitespace() {
+        let Some(recipe) = input.strip_prefix('@') else {
+            roots.push(input.to_owned());
+            continue;
+        };
+        assert_eq!(recipe, "tooling/differential/oracle-runtime.ts");
+        let path = root.join(recipe);
+        let source = std::fs::read_to_string(&path).expect("reading the oracle recipe");
+        let directory = path.parent().expect("oracle recipe parent");
+        let mut paths = std::collections::BTreeSet::new();
+        oracle_recipe_paths::inputs(directory, &source, "EXECUTION_INPUTS", '[', ']', &mut paths);
+        oracle_recipe_paths::inputs(directory, &source, "RECIPE_INPUTS", '{', '}', &mut paths);
+        roots.push(recipe.to_owned());
+        roots.extend(paths.into_iter().map(|name| {
+            directory
+                .join(name)
+                .strip_prefix(root)
+                .expect("oracle recipe input is inside the workspace")
+                .to_string_lossy()
+                .into_owned()
+        }));
+    }
+    roots
 }
 
 fn source_files(root: &std::path::Path, roots: &[String]) -> Vec<String> {

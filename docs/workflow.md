@@ -145,13 +145,13 @@ A Chromium change never waits for the compiler's suites, and a compiler
 change never runs Chromium's.
 
 **Only a Rust input owes the Rust checks.** clippy, rustfmt and the Rust
-tests are owed by `compiler/`, `runtime/`, any Cargo package's directory
-(`tooling/cli`, `tooling/bench`, `tooling/differential`, ...), Rust source,
-Cargo's manifests, lock and configuration, the toolchain pin and the format
-and lint configuration. A path the Rust tests read at run time owes the
-tests alone: the reach of `tooling/gate/rust-runtime-inputs.json`'s
-declarations and the modules they import, walked fresh like any step's
-entries, and the crates' `include_str!` reads. No stored record decides it.
+tests are owed by `compiler/`, `runtime/`, Rust sources, Cargo's manifests,
+lock and configuration, the toolchain pin, format and lint configuration, and
+files named by a Cargo build or Rust include. An explicit build watch covers
+its declared paths. Cargo's default watch covers its package when its build
+emits no path watch. A path the Rust tests read at run time owes the tests
+alone, through `tooling/gate/rust-runtime-inputs.json`'s declarations and the
+modules they import, walked fresh like any step's entries.
 Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
@@ -1361,6 +1361,10 @@ absent path a commit could add when it is added. A path that fails this is
 named and fails the step. Present untracked bytes (installed packages, output
 the validator could not attribute), absent paths the commit's own rules ignore
 and absent directories crossed toward another lookup are reported, never owed.
+An unclaimed test-runtime endpoint on a tracked file in a tooling Cargo
+package fails by name even if another rule owes that Rust target. The audit
+runs in the full check's wide cycle on `verified`. The culprit search
+attributes a wide red to the change that introduced the read.
 The ignored namespace is the tracked `.gitignore` files' positive patterns
 alone, as `git check-ignore --verbose` names the deciding one: the
 repository's `info/exclude` and a user's excludes file are the host's, so a
@@ -2641,6 +2645,13 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **Cargo data is attributed to its readers.** A Rust include names its
+  exact file. A non-Rust file in a tooling package owes Rust checks through
+  its build or runtime reader. Cargo's default package watch still applies
+  when a build emits no path watch. Package-local runtime endpoints need a
+  declaration even when another rule owes their target.
+  ([log](records/notebooks/decisions-log.md#cargo-data-follows-its-readers-11-30)).
 
 - **Derived gate inventories follow their check owners** (11-30). The landing
   publishes strict diagnostic counts and the full check records the census

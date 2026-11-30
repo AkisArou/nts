@@ -5502,3 +5502,14 @@ forward authenticated, removal-only retirements while the measured census
 baseline is still accepted. Policy updates still require the measured source.
 The full check caches the exact historical revert delta by culprit SHA so it
 can reuse the two historical observations across core runs and probes.
+
+## Cargo data follows its readers (11-30)
+
+The landing cohort showed that package location selected Rust tests for
+tooling-only edits without a Rust reader. The coordinator approved exact
+include and build-watch ownership and retained Cargo's default watch for a
+package whose build emits no path watch. The benchmark and compiler source
+digests use the production source recipes, with historical pins checked
+against the recipe at their measured revision. The wide Rust input audit
+requires package-local runtime declarations independently of other selection
+rules. A wide red goes to culprit search.
