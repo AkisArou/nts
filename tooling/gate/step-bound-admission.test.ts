@@ -10,6 +10,7 @@ import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {test,type TestContext} from "node:test";
+import {observeWorkerStartups} from "../census/worker-memory.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
@@ -28,7 +29,7 @@ import {newToolingSlice,stopToolingSlice,toolingSlice} from "./tooling-slice.ts"
 const ALL_SH=fileInput(new URL("./all.sh",import.meta.url));
 const CENSUS="test262-census-c", GiB=2**30;
 type Observation={now:number;sample:number;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
-type EntryReceipt={scope:string};
+type EntryReceipt={scope:string;lease:string};
 type EntryMode="release-entry"|"wedge-entry"|"mixed-entry"|"interrupt-entry"|"interrupt-runtime-entry";
 
 function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling"|EntryMode) {
@@ -56,8 +57,9 @@ function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling"|Entry
   });
   const launcherEnv=fixtureEnvironment(t);
   const delayedEntry=mode.endsWith("-entry");
+  const counted=mode==="interrupt-runtime-entry";
   const admissionWait=mode==="memory"||mode==="priority"||mode==="ceiling";
-  const step=mode==="interrupt-runtime-entry"?"integrity-runtime":delayedEntry?"integrity":CENSUS;
+  const step=counted?"integrity-runtime":delayedEntry?"integrity":CENSUS;
   copyModuleClosure(["tooling/gate/run.mjs","tooling/gate/tokens.mjs",
     ...(delayedEntry?[{kind:"file",url:ALL_SH} as const,"tooling/conformance/integrity-command.ts"]:[])],root);
   const table=join(gate,"step-table.mjs");
@@ -84,6 +86,7 @@ fi
   const clock=join(own,"clock"),observed=join(own,"observed");
   const ready=join(own,"ready"),go=join(own,"go"),entered=join(own,"entered");
   const attached=join(own,"attached"),ack=join(own,"ack"),runningListing=join(own,"running-listing"),runningScope=join(own,"running-scope");
+  const counterFile=counted?join(own,"counters","runtime-node-fs.perf"):undefined;
   writeFileSync(clock,"0");
   // Only this runner reads the controlled clock. Record its actual bound
   // observations before allowing the test to advance beyond an admission wait.
@@ -111,29 +114,32 @@ import {CaseMemoryBroker} from "./case-memory-broker.ts";
 const attach=CaseMemoryBroker.prototype.attach;
 CaseMemoryBroker.prototype.attach=async function(request,worker){
   await attach.call(this,request,worker);
+  const receipt={scope:worker.scope,lease:request.lease};
   if(request.memory.identity.path==="running-control"){
-    durableRecord(${JSON.stringify(runningScope)},{scope:worker.scope});
+    durableRecord(${JSON.stringify(runningScope)},receipt);
     return;
   }
   await new Promise(resolve=>{
     const watcher=watch(${JSON.stringify(own)},()=>{
       if(existsSync(${JSON.stringify(ack)})){watcher.close();resolve();}
     }).unref();
-    durableRecord(${JSON.stringify(attached)},{scope:worker.scope});
+    durableRecord(${JSON.stringify(attached)},receipt);
   });
 };`:""}
 `);
   const delayedPayload=`
 const env=${testEnvironmentHandoff(["NTS_CENSUS_MEMORY_CAP_KB"])};
-const listing=(project,args)=>withToken(()=>runIntegrityListing(process.execPath,args,{cwd:process.cwd(),env}),{project,backend:"c"});
+${counted?'if(!process.argv.includes("--runtime"))throw Error("the runtime integrity handler did not select runtime listings");':""}
+const listing=(project,args,counterFile)=>withToken(()=>runIntegrityListing(process.execPath,args,{cwd:process.cwd(),env,counterFile}),{project,backend:"c"});
 ${mode==="mixed-entry"?`
 const running=listing("running-control",["-e",
   "const fs=require('node:fs');fs.watch(process.argv[2],()=>{});fs.writeFileSync(process.argv[1],'running-listing-control')",
   ${JSON.stringify(runningListing)},${JSON.stringify(own)}]);
 `:""}
-const pending=listing("bound-control",[
+const pending=listing(${JSON.stringify(counted?"runtime/node/fs":"bound-control")},[
   "-e","require('node:fs').writeFileSync(process.argv[1],'entered');process.stdout.write('bounded-entry-control')",${JSON.stringify(entered)}
-]);
+  ${counted?', "hir", "--prepared", "runtime/node/fs"':""}
+],${JSON.stringify(counterFile)});
 const [result]=await Promise.all([${mode==="mixed-entry"?"pending,running":"pending"}]);
 if(result.status!==0)throw Error(result.stderr);
 console.log(result.stdout);
@@ -172,7 +178,7 @@ ${mode==="active"
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   assert.equal(writeCostHistory(historyFile(memory),{steps:[{name:step,memory:{unit:"token",peak:Math.floor(2*GiB/1.25)}}],
     jobs:[{key:"oracle-dependency-capture",basis:"job",width:1,peak:1}]}),undefined);
-  const cases=mode==="mixed-entry"?["bound-control","running-control"]:["bound-control"];
+  const cases=mode==="mixed-entry"?["bound-control","running-control"]:[counted?"runtime/node/fs":"bound-control"];
   assert.equal(writeCaseHistory(caseHistoryFile(step,memory,root),cases.map(path=>({
     key:caseMemoryKey({step,backend:delayedEntry?'c':'',path}),peak:Math.floor(2*GiB/1.25),
   }))),undefined);
@@ -219,7 +225,8 @@ ${mode==="active"
     await wait(what,()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>select(row)&&row.fits===true));
     assert.ok(blocker?.active(),"the attainable ticket waits while the blocker holds its promise");
   };
-  return {run,step,go,entered,memory,wait,observation,evidence,finish,resume,log,ack,attached,runningListing,runningScope,
+  const startupRoot=join(planned.temporary.path,"worker-startup",step);
+  return {run,step,go,entered,memory,wait,observation,evidence,finish,resume,log,ack,attached,runningListing,runningScope,counterFile,startupRoot,
     interrupt:()=>{
       const sent=testUserManager("systemctl",["kill","--kill-whom=main","--signal=SIGTERM",unit],{env:launcherEnv});
       assert.equal(sent.status,0,sent.stderr);
@@ -286,15 +293,19 @@ const entryCases=[
   ["wedge-entry","integrity names and drains a wedged launch at the step bound"],
   ["mixed-entry","integrity charges mixed startup and execution and names only the pending scope"],
   ["interrupt-entry","integrity retains the live startup warning on interruption"],
-  ["interrupt-runtime-entry","integrity-runtime retains the live startup warning on interruption"],
+  ["interrupt-runtime-entry","integrity-runtime retains a counted listing's live startup warning on interruption"],
 ] as const satisfies readonly (readonly [EntryMode,string])[];
 
 for(const [mode,title] of entryCases)test(title,async t=>{
   const f=fixture(t,mode);await f.start();writeFileSync(f.go,"go");
   await f.wait("the broker to register and hold the worker's acknowledgement",()=>existsSync(f.attached));
-  const {scope}:EntryReceipt=JSON.parse(readFileSync(f.attached,"utf8"));
+  const {scope,lease}:EntryReceipt=JSON.parse(readFileSync(f.attached,"utf8"));
   const unit=scope.split("/").at(-1)!;
+  const phase=`(scope ${unit}): waiting for the case memory broker acknowledgement`;
   assert.doesNotThrow(()=>readCgroupIdentity(scope),f.evidence());
+  // The broker can receive attach before the shell publishes this phase.
+  await f.wait("the pending worker to publish its broker-ack marker",()=>
+    observeWorkerStartups(f.startupRoot,lease).pending.some(description=>description.endsWith(phase)));
   const mixed=mode==="mixed-entry", interrupted=mode.startsWith("interrupt-");
   let runningScope:string|undefined;
   if(mixed){
@@ -310,10 +321,14 @@ for(const [mode,title] of entryCases)test(title,async t=>{
   assert.equal(delayed.used_s,61);
   assert.equal(delayed.startup_s,mixed?0:61);
   assert.equal(delayed.expired,null);
-  const phase=`(scope ${unit}): waiting for the case memory broker acknowledgement`;
   const warned=()=>readFileSync(f.log,"utf8").split("\n").some(line=>
     line.startsWith("bounded worker startup delayed by at least 60000 ms")&&line.includes(phase));
   await f.wait("the live integrity log to diagnose the crossed 60 s threshold",warned);
+  if(f.counterFile){
+    const warning=readFileSync(f.log,"utf8").split("\n").find(line=>line.startsWith("bounded worker startup delayed")&&line.includes(phase));
+    assert.ok(warning?.includes("perf stat")&&warning.includes(f.counterFile),f.evidence());
+    assert.equal(existsSync(f.counterFile),false,f.evidence());
+  }
   assert.equal(existsSync(f.entered),false,f.evidence());
   if(mode==="release-entry"){
     writeFileSync(f.ack,"acknowledge");
@@ -356,6 +371,7 @@ for(const [mode,title] of entryCases)test(title,async t=>{
     }
     assert.equal(existsSync(f.entered),false,f.evidence());
   }
+  if(f.counterFile)assert.equal(existsSync(f.counterFile),false,f.evidence());
   assert.throws(()=>readCgroupIdentity(scope),{code:"ENOENT"},f.evidence());
   assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
 });

@@ -11,6 +11,16 @@ export type CommandDecision={kind:'hung'|'runaway'|'timeout'|'startup'|'startup-
 const positive=(value:number,name:string)=>{if(!Number.isFinite(value)||value<=0)throw Error(name+' must be positive');return value;};
 const observation=(value:number,name:string)=>{if(!Number.isFinite(value)||value<0)throw Error('command observation '+name+' is missing or invalid');return value;};
 
+/** A step-owned launch reports its delay once while the worker is still entering. */
+export function stepStartupDelay(began:number,startupMs:number):(now:number)=>string|undefined{
+  let reported=false;
+  return now=>{
+    if(reported||now-began<startupMs)return;
+    reported=true;
+    return `bounded worker startup delayed by at least ${startupMs} ms`;
+  };
+}
+
 export function validateCommandPolicy(policy:CommandPolicy):void{
   if(policy.budgetOwner!==undefined&&(policy.budgetOwner!=='enclosing-step'||policy.cpuBudgetSeconds!==undefined||policy.ownCpuSeconds!==undefined||policy.eachProcessCpuSeconds!==undefined))
     throw Error('delegated command budget must be owned only by its enclosing step');
@@ -36,12 +46,12 @@ export class CommandLiveness {
   private used=0;
   private entered:boolean;
   private readonly startup:number|undefined;
-  private readonly startupOwner:CommandPolicy['startupOwner'];
-  private reportedStartupDelay=false;
+  private readonly startupDelay:ReturnType<typeof stepStartupDelay>|undefined;
   get cpu():number{return this.used;}
   constructor(command:string,policy:CommandPolicy,began:number,frequency:number){
     validateCommandPolicy(policy);
-    this.startup=policy.startupMs;this.startupOwner=policy.startupOwner;this.entered=this.startup===undefined;
+    this.startup=policy.startupMs;this.entered=this.startup===undefined;
+    if(policy.startupOwner==='enclosing-step'&&this.startup!==undefined)this.startupDelay=stepStartupDelay(began,this.startup);
     this.command=command;this.began=observation(began,'clock');this.last=began;this.clock=began;
     this.frequency=positive(frequency,'command observation CPU clock frequency');
     this.idle=policy.idleMs??COMMAND_IDLE_GUARD_MS;
@@ -65,13 +75,12 @@ export class CommandLiveness {
       if(typeof reading.entered!=='boolean')throw Error('command observation bounded entry is missing or invalid');
       if(!reading.entered){
         this.used=measured;
-        if(now-this.began<this.startup!)return;
-        if(this.startupOwner!=='enclosing-step')return {kind:'startup',reason:`${this.command}: bounded worker did not enter within its ${this.startup} ms startup bound`};
-        if(!this.reportedStartupDelay){
-          this.reportedStartupDelay=true;
-          return {kind:'startup-delay',reason:`bounded worker startup delayed by at least ${this.startup} ms`};
+        if(this.startupDelay){
+          const reason=this.startupDelay(now);
+          return reason===undefined?undefined:{kind:'startup-delay',reason};
         }
-        return;
+        if(now-this.began<this.startup!)return;
+        return {kind:'startup',reason:`${this.command}: bounded worker did not enter within its ${this.startup} ms startup bound`};
       }
       this.entered=true;this.last=now;this.used=measured;
     }

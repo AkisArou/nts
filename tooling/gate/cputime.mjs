@@ -14,6 +14,8 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { dirname } from "node:path";
 import { COUNTER_SCOPE, counterProblem } from "./compile-counter.ts";
+import { COMMAND_STARTUP_BOUND_MS, stepStartupDelay } from "./command-liveness.ts";
+import { hostObservations } from "./host-observations.ts";
 import { readProcessStat, unreadableIsAbsent } from "../differential/process-stat/main.ts";
 
 let TICK = 100;
@@ -148,6 +150,36 @@ export function instructionsWork() {
   return probed;
 }
 
+/** Counted commands observe bounded entry without adding an execution sampler.
+ * The warning belongs to the enclosing step's stderr, outside perf's pipes.
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {ReturnType<typeof commandWorker>} worker
+ */
+function watchCountedStartup(child, worker) {
+  const describe = worker?.stepStartup;
+  if (!worker || !describe) return;
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer;
+  const stop = () => clearInterval(timer);
+  const failed = (/** @type {unknown} */ error) => {
+    stop();
+    process.stderr.write(`cannot observe counted worker startup for ${worker.scope.unit}: ${String(error)}\n`);
+  };
+  try {
+    const now = hostObservations(worker.scope.env).now;
+    const delayed = stepStartupDelay(now(), COMMAND_STARTUP_BOUND_MS);
+    timer = setInterval(() => {
+      try {
+        if (worker.ready()) { stop(); return; }
+        const reason = delayed(now());
+        if (reason) { stop(); process.stderr.write(`${reason}: ${describe()}\n`); }
+      } catch (error) { failed(error); }
+    }, SAMPLE_MS).unref();
+    child.once("exit", stop);
+    child.once("error", stop);
+  } catch (error) { failed(error); }
+}
+
 /**
  * Launch under perf before exec can create a thread. GNU timeout owns its child
  * process group and forwards termination to the whole run; killing a wrapper
@@ -168,6 +200,7 @@ export function spawnCounted(command, args, { counterFile, timeoutMs = 900_000, 
     child = spawn(worker ? "systemd-run" : launch.command, worker?.scope.argv ?? argsWithCounter,
       { ...options, env: { ...(worker?.scope.env ?? options.env ?? process.env), ...FIXED_AMBIENT } });
   } catch (error) { worker?.close(); throw error; }
+  watchCountedStartup(child, worker);
   const measurement = new Promise((resolve) => {
     /** @type {string | undefined} */
     let launchError;
