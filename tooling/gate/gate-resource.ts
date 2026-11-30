@@ -6,10 +6,12 @@ import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } fro
 import { dirname, join,relative } from "node:path";
 import {fileURLToPath} from 'node:url';
 import {lockDescriptorSync} from '../differential/file-lock.ts';
+import {fileInput} from './reader-inputs/main.ts';
 
 const HANDOFF = 8;
+const handoffScript = fileInput(new URL('./pinned.sh', import.meta.url));
 export function supportsResourceHandoff(root: string): boolean {
-  const script=relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(new URL('./pinned.sh',import.meta.url)));
+  const script=relative(fileURLToPath(new URL('../..',import.meta.url)),fileURLToPath(handoffScript));
   return readFileSync(join(root,script),"utf8").includes("\n# nts-gate-tree-lock-handoff: 8\n");
 }
 export class GateResource {
