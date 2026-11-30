@@ -159,6 +159,7 @@ impl<'a> Recorder<'a> {
             self.session.next.fetch_add(1, Ordering::Relaxed)
         ));
         let result = supervised(
+            Command::new("node"),
             &self.session.root,
             tool,
             Some((&self.session.directory, &report)),
@@ -270,17 +271,12 @@ impl std::error::Error for NotMeasured {}
 
 /// Keep the tool's arguments, cwd and explicit environment intact. The shared
 /// supervisor owns the build session, including a driver's linker children.
-#[cfg(test)]
-pub(super) fn output(root: &Utf8Path, tool: &mut Command) -> Result<Output> {
-    supervised(root, tool, None)
-}
-
 fn supervised(
+    mut command: Command,
     root: &Utf8Path,
     tool: &mut Command,
     usage: Option<(&Utf8Path, &Utf8Path)>,
 ) -> Result<Output> {
-    let mut command = Command::new("node");
     command
         .arg(root.join("tooling/gate/case-bound.ts"))
         .arg("--build");
@@ -342,11 +338,6 @@ fn supervised(
     Ok(result)
 }
 
-#[cfg(test)]
-pub(super) fn link_output(root: &Utf8Path, tool: &mut Command) -> Result<Output> {
-    with_link_directory(tool, |tool| output(root, tool))
-}
-
 /// GNU ld's libgcc script probes cwd for `libgcc_s.so.1`. This lookup belongs
 /// to a fresh owned directory, including outside a test runner. All object,
 /// library and output arguments are absolute when the benchmark calls this.
@@ -367,7 +358,8 @@ mod tests {
     struct Fixture {
         root: Utf8PathBuf,
         dir: crate::scratch::ScratchDir,
-        bin: Utf8PathBuf,
+        node: String,
+        preload: Utf8PathBuf,
         driver: Utf8PathBuf,
     }
 
@@ -378,12 +370,6 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir)?;
-        let own = Fixture {
-            root: root.clone(),
-            dir: dir.share(),
-            bin: dir.join("bin"),
-            driver: dir.join("fake-toolchain.py"),
-        };
         let active = root
             .join("tooling/gate/active-command.ts")
             .canonicalize_utf8()?;
@@ -428,22 +414,6 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
             .output()?;
         assert!(node.status.success());
         let node = String::from_utf8(node.stdout)?.trim().to_owned();
-        let bin = dir.join("bin");
-        std::fs::create_dir(&bin)?;
-        let wrapper = bin.join("node");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/usr/bin/python3\nimport os,sys\nos.execv({node},[{node},'--experimental-test-module-mocks','--import',{preload},*sys.argv[1:]])\n",
-                node = serde_json::to_string(&node)?,
-                preload = serde_json::to_string(preload.as_str())?
-            ),
-        )?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
-        }
         let driver = dir.join("fake-toolchain.py");
         // Decision fixtures never execute a tool: the shared liveness model
         // consumes their supplied counters and clock above.
@@ -451,24 +421,37 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
             &driver,
             "raise RuntimeError('decision fixture executed a real tool')\n",
         )?;
-        Ok(own)
+        Ok(Fixture {
+            root,
+            dir,
+            node,
+            preload,
+            driver,
+        })
     }
 
     impl Fixture {
-        fn tool(&self, mode: &str) -> Result<Command> {
+        fn tool(&self, mode: &str) -> Command {
             let mut tool = Command::new("python3");
             tool.arg(&self.driver)
                 .arg(self.dir.join("next built"))
                 .arg(mode)
                 .current_dir(&self.dir)
-                .env("PATH", format!("{}:{}", self.bin, std::env::var("PATH")?))
                 .env_remove("NODE_OPTIONS")
                 .env("NTS_GATE_STEP_RESULT", self.dir.join("result.json"))
                 .env("NTS_GATE_STEP", "benches")
                 .env("NTS_GATE_STEP_ATTEMPT", "bound")
                 .env("BUILD_SENTINEL", "kept")
                 .env_remove("HOME");
-            Ok(tool)
+            tool
+        }
+
+        fn output(&self, tool: &mut Command) -> Result<Output> {
+            let mut node = Command::new(&self.node);
+            node.arg("--experimental-test-module-mocks")
+                .arg("--import")
+                .arg(&self.preload);
+            supervised(node, &self.root, tool, None)
         }
     }
 
@@ -476,8 +459,12 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
     fn link_cwd_is_owned_and_removed_with_and_without_the_test_runner() -> Result<()> {
         let own = fixture()?;
         let marker = own.dir.join("next built");
-        let mut tool = own.tool("complete")?;
-        assert!(link_output(&own.root, &mut tool)?.status.success());
+        let mut tool = own.tool("complete");
+        assert!(
+            with_link_directory(&mut tool, |tool| own.output(tool))?
+                .status
+                .success()
+        );
         let text = std::fs::read_to_string(marker)?;
         let cwd = Utf8PathBuf::from(text.split('|').nth(1).expect("recorded cwd"));
         let parent = crate::scratch::target_parent();
@@ -499,14 +486,13 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
     #[test]
     fn a_spinning_linker_records_a_build_failure_and_the_next_case_runs() -> Result<()> {
         let own = fixture()?;
-        let Fixture { root, dir, .. } = &own;
+        let dir = &own.dir;
         let marker = dir.join("next built");
         let mut failures = std::collections::BTreeMap::new();
         let mut failed = Vec::new();
         let mut completed = Vec::new();
         for (name, mode) in [("a-spin", "spin"), ("b-next", "complete")] {
-            let mut tool = own.tool(mode)?;
-            let result = output(root, &mut tool);
+            let result = own.output(&mut own.tool(mode));
             if mode == "spin" {
                 assert!(
                     result
@@ -560,7 +546,7 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
     fn bare_reserved_exits_are_ordinary_tool_failures() -> Result<()> {
         let own = fixture()?;
         for code in [124, 125] {
-            let result = output(&own.root, &mut own.tool(&format!("exit{code}"))?)?;
+            let result = own.output(&mut own.tool(&format!("exit{code}")))?;
             assert_eq!(result.status.code(), Some(code));
             assert!(String::from_utf8_lossy(&result.stderr).contains("ordinary compiler failure"));
         }
@@ -571,7 +557,9 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
     #[test]
     fn a_silent_build_is_unmeasured_and_never_becomes_a_row() -> Result<()> {
         let own = fixture()?;
-        let result = output(&own.root, &mut own.tool("idle")?).context("running fake compiler");
+        let result = own
+            .output(&mut own.tool("idle"))
+            .context("running fake compiler");
         assert!(
             result
                 .as_ref()
