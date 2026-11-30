@@ -2896,7 +2896,8 @@ function main() {
     // The census asks every tracked path, the corpus region's included, so it
     // reads every corpus Program, checked.
     /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} accepted */
-    const collect=accepted=>{const trust={...accepted,corpusProjects:/** @type {const} */ ("checked")};return runFullGateCensus(selectorTree(),()=>{
+    const collect=accepted=>{
+      const trust={...accepted,corpusProjects:/** @type {const} */ ("checked")};
       const paths=trackedFiles();
       const census=collectFullGateCensus(paths,path=>{
         const rules=owed([{path,added:false}],trust);
@@ -2905,10 +2906,11 @@ function main() {
       const graph=stepInputGraph(trust);
       if(graph.unavailableInputs.size)census.unavailableInputs=inputMetadataDeclarations(trust).unavailableInputs;
       return census;
-    },{record:argv.includes("--record"),initialize:argv.includes("--initialize")});};
-    const {census,problems}=readsRustInputs(allSteps())
+    };
+    // Finish the source fence before the record owner changes a tracked input.
+    const {census,problems}=runFullGateCensus(selectorTree(),()=>readsRustInputs(allSteps())
       ?withRustSelectorSource(selectorTree(),source=>collect(rustSelectorTrust(selectorTree(),{...accepted,committedSource:source})))
-      :collect(accepted);
+      :collect(accepted),{record:argv.includes("--record"),initialize:argv.includes("--initialize")});
     if(argv.includes("--json"))console.log(JSON.stringify({census,problems},null,2));
     else console.log(`gate input placement: ${census.full.length} of ${census.tracked} tracked files owe the full gate; ${census.unplaced.length} unplaced fallback, ${census.policy.length} full by policy; ${census.directories.length} directory declarations, ${census.conservative.length} paths under conservative dependencies`);
     if(problems.length){console.error(problems.join("\n"));process.exitCode=1;}
