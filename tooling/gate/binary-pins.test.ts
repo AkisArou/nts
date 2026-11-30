@@ -48,11 +48,11 @@ test('the nightly build selection builds nts-bench and the pin includes its dige
       assert.equal(cwd,f.cache);
       assert.match(stdout,/compiler-artifact/);
     },
-    cargo:args=>{
+    cargo:async args=>{
       assert.deepEqual(args,['build','--profile','release','--message-format=json-render-diagnostics'],'the complete release workspace supplies the nightly pair');
       writeFileSync(bench,'count executable');
       const artifact={reason:'compiler-artifact',target:{name:'nts-bench',kind:['bin']},executable:bench};
-      return {status:0,signal:null,pid:1,stdout:JSON.stringify(artifact),stderr:'',output:[]};
+      return {status:0,signal:null,error:undefined,stdout:JSON.stringify(artifact)};
     },
   };
   assert.equal(existsSync(bench),false);

@@ -1,13 +1,15 @@
 // Compiler builds and doctest prerequisite compilation share one admitted
 // build lifetime. Listing examples builds their exact Cargo graph without
 // executing or compiling the examples themselves.
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {rmSync} from 'node:fs';
 import {isAbsolute,join,resolve} from 'node:path';
-import {cargoSync} from './cargo.ts';
+import {createInterface} from 'node:readline';
+import {CARGO_OWNER} from './cargo.ts';
 import {DiskCapacity} from './disk-capacity.ts';
 import {runTestProfile} from './test-profile.ts';
-import {runAsCommand,isCommandExit} from '../differential/command-entry/main.ts';
+import {runAsCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
+import {ownedProcessGroup} from './process-group.ts';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {requireCoveredDepInfo,UncoveredBinaryInputs} from '../bench/source-identity.ts';
@@ -15,10 +17,38 @@ import {requireCoveredDepInfo,UncoveredBinaryInputs} from '../bench/source-ident
 type BuildEffects = {
   remove: (file:string)=>void;
   admit:(target:string,what:string,env:NodeJS.ProcessEnv)=>Promise<void>;
-  cargo:typeof cargoSync;
+  cargo:typeof captureCargo;
   verifySources:(cwd:string,stdout:string)=>void;
   runTests:typeof runTestProfile;
 };
+async function captureCargo(args:readonly string[],options:{cwd:string;env:NodeJS.ProcessEnv}){
+  const child=spawn(process.execPath,[CARGO_OWNER,...args],{...options,detached:true,stdio:['inherit','pipe','inherit']});
+  let fault:Error|undefined,cleanup:unknown;
+  const completed=new Promise<{status:number|null;signal:NodeJS.Signals|null}>(resolve=>{
+    child.once('error',error=>{fault=error;});
+    child.once('close',(status,signal)=>resolve({status,signal}));
+  });
+  const group=ownedProcessGroup(child);
+  const stop=()=>group?.signal('SIGKILL');
+  child.once('exit',()=>{try{stop();}catch(error){cleanup=error;}});
+  const unregister=registerCommandCloser('Cargo compiler build',{cancel:stop,close:async()=>{await completed;group?.assertEmpty();}});
+  const receipts:string[]=[];
+  let bytes=0;
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity});
+  lines.on('line',line=>{
+    if(!line.startsWith('{')){process.stdout.write(line+'\n');return;}
+    bytes+=Buffer.byteLength(line)+1;
+    if(bytes<=(64<<20)){receipts.push(line);return;}
+    fault??=new Error('Cargo artifact receipt exceeds 64 MiB');
+    try{stop();}catch(error){cleanup??=error;}
+  });
+  try{
+    const result=await completed;
+    if(cleanup)throw cleanup;
+    group?.assertEmpty();
+    return {...result,error:fault,stdout:receipts.join('\n')};
+  }finally{lines.close();unregister();}
+}
 function verifySources(cwd:string,stdout:string):void{
   const revision=execFileSync('git',gitArguments(['rev-parse','HEAD']),{cwd,encoding:'utf8'}).trim();
   const names=['nts','nts-bench'] as const;
@@ -42,7 +72,7 @@ function verifySources(cwd:string,stdout:string):void{
 const liveBuildEffects: BuildEffects = {
   remove: file => rmSync(file,{force:true}),
   admit: (target,what,env) => new DiskCapacity({env}).admit(target,what),
-  cargo:cargoSync, verifySources, runTests:runTestProfile,
+  cargo:captureCargo, verifySources, runTests:runTestProfile,
 };
 
 export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),effects=liveBuildEffects):Promise<number>{
@@ -64,10 +94,8 @@ export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process
   // The build's target filesystem must be above its floor (statfs).
   if(profile==='nts-dev'||preparation)await effects.admit(resolve(cwd,env.CARGO_TARGET_DIR??'target'),'the '+profile+' build',env);
   if(!rest.includes('--no-compiler')){
-    const ran=effects.cargo(['build','--profile',profile!,'--message-format=json-render-diagnostics'],
-      {cwd,env,encoding:'utf8',stdio:['inherit','pipe','inherit'],maxBuffer:64<<20});
+    const ran=await effects.cargo(['build','--profile',profile!,'--message-format=json-render-diagnostics'],{cwd,env});
     if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
-    for(const line of ran.stdout.split('\n'))if(line&&!line.startsWith('{'))console.log(line);
     if(ran.status!==0)return ran.status??2;
     try{effects.verifySources(cwd,ran.stdout);}
     catch(error){
