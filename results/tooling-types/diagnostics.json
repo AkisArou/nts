@@ -227,6 +227,7 @@
         "tooling/bench/layouts-interval.test.ts",
         "tooling/bench/layouts-interval.ts",
         "tooling/bench/layouts-link.ts",
+        "tooling/bench/layouts-native-result.ts",
         "tooling/bench/layouts-native.test.ts",
         "tooling/bench/layouts-native.ts",
         "tooling/bench/layouts-plan.ts",
@@ -756,6 +757,7 @@
         "tooling/gate/cargo-inputs.test.ts",
         "tooling/gate/cargo-inputs.ts",
         "tooling/gate/cargo-runtime-linkage.test.ts",
+        "tooling/gate/cargo-watch-parity.ts",
         "tooling/gate/cargo.test.ts",
         "tooling/gate/cargo.ts",
         "tooling/gate/case-admission.test.ts",
@@ -941,6 +943,7 @@
         "tooling/gate/oracle-entry-audit.ts",
         "tooling/gate/oracle-entry-options.ts",
         "tooling/gate/oracle-entry-sessions.test.ts",
+        "tooling/gate/oracle-recipe-paths.ts",
         "tooling/gate/oracle-record-identities.test.ts",
         "tooling/gate/oracle-record-identities.ts",
         "tooling/gate/oracle-record-owed.test.ts",
@@ -1001,6 +1004,7 @@
         "tooling/gate/run.mjs",
         "tooling/gate/rust-cargo.ts",
         "tooling/gate/rust-child-loader.ts",
+        "tooling/gate/rust-compile-inputs.ts",
         "tooling/gate/rust-input-abi.ts",
         "tooling/gate/rust-input-authentication.test.ts",
         "tooling/gate/rust-input-authentication.ts",
@@ -1078,6 +1082,7 @@
         "tooling/gate/source-containment.ts",
         "tooling/gate/source-facts.test.ts",
         "tooling/gate/source-facts.ts",
+        "tooling/gate/source-root-recipe.ts",
         "tooling/gate/source-unavailable.test.ts",
         "tooling/gate/state-file.ts",
         "tooling/gate/state-version.test.ts",
@@ -1487,7 +1492,7 @@
         "tooling/gate/oracle-records.test.ts": 2,
         "tooling/gate/owed-range.test.ts": 12,
         "tooling/gate/owed-range.ts": 18,
-        "tooling/gate/owed.mjs": 174,
+        "tooling/gate/owed.mjs": 168,
         "tooling/gate/owed.test.mjs": 83,
         "tooling/gate/precise-changes.test.ts": 1,
         "tooling/gate/run.mjs": 133,
@@ -1504,7 +1509,6 @@
         "tooling/jvm/launch.ts": 1,
         "tooling/jvm/launcher-audit.ts": 34,
         "tooling/landing/rules.ts": 1,
-        "tooling/landing/selection.test.ts": 1,
         "tooling/licenses/licenses.ts": 16,
         "tooling/migrate/old-paths.ts": 2,
         "tooling/migrate/table.ts": 7,
@@ -1518,7 +1522,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:b9b5b5d827258cff2abfee26f6b4ffe29d41e636d17b7bf8d40975594fa89cc6"
+      "source": "sha256:4e61fef2e2081e9c9793029a889ab9b6a7cf4e0d11ba9ebd273ac7d81519636b"
     }
   }
 }
