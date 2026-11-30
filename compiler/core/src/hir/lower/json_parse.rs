@@ -1474,8 +1474,6 @@ impl FuncBuilder<'_> {
     }
 
     /// `message` into the parse's `failure` cell.
-    /// Every reader receives the same one-element array allocated by the
-    /// parse, so writing index zero cannot grow it.
     fn read_store_failure(&mut self, context: Reading, message: ValueId, origin: &Origin) {
         let zero = self.read_number(0.0, origin);
         self.push(
@@ -1483,7 +1481,7 @@ impl FuncBuilder<'_> {
                 array: context.failure,
                 index: zero,
                 value: message,
-                checked: false,
+                checked: true,
             },
             HirType::Void,
             origin.clone(),

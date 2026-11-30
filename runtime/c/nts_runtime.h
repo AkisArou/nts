@@ -3892,8 +3892,11 @@ static inline uint32_t nts_index(const NtsArray *array, double index) {
  * them with the element's zero would be a silent wrong answer, so a sparse
  * write still aborts exactly as it does today.
  *
- * Under reference counting, the append initializes a new counted slot before
- * the store's ownership sequence loads its previous contents. */
+ * **Not for an array of references**, and the caller decides that rather than
+ * this: reference counting pairs every store with a load of what the slot held,
+ * so that it can be released, and at `index == length` there is nothing to
+ * load. `hir::array_write_may_grow` is the one place that rule is written down.
+ */
 uint32_t nts_append_slot(NtsArray *array, double index);
 
 static inline uint32_t nts_slot_or_grow(NtsArray *array, double index) {

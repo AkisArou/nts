@@ -2022,7 +2022,8 @@ pub enum OpKind {
     ///
     /// A `checked` store may also **grow the array by one**, where the index is
     /// exactly the current length — `xs[xs.length] = v` extends an array in
-    /// JavaScript. Views keep their fixed length.
+    /// JavaScript. See [`array_write_may_grow`] for the element types that
+    /// holds for, and `nts_slot_or_grow` in the runtime for the shape.
     ArraySet {
         array: ValueId,
         index: ValueId,
@@ -2094,22 +2095,72 @@ pub fn zero_of(ty: &HirType) -> OpKind {
     }
 }
 
-/// Whether a checked write can append at the array's current length.
-/// Views are windows onto buffers with a fixed extent. Native reference
-/// counting resolves the writable slot before reading the old contents.
+/// Whether a checked write to this array may extend it rather than abort.
+///
+/// **One derivation, asked by three backends.** Each emitter picks the runtime
+/// helper for a store, and three copies of this rule would be three chances to
+/// disagree about when a program grows an array — which is a difference no test
+/// comparing one backend against node could see.
+///
+/// The rule is reference counting's. `rc.rs` pairs every store of a value that
+/// `may_hold_a_reference` with a **load of what the slot held**, so that the old
+/// reference can be released; at `index == length` there is no such slot and
+/// nothing to load.
+///
+/// **The obstacle is the load's *bounds*, not the slot's contents**, and reading
+/// it the other way cost a day. A counted element keeps today's abort, which is
+/// bad -- `const xs: string[] = []; xs[0] = "ab"` aborts with
+///
+/// ```text
+///   nts: refused: index 0 is outside [0, 0)
+/// ```
+///
+/// in a program that compiled clean, and ten arms give the boundary: number and
+/// boolean grow, string, object and array abort, annotated or evolving, empty or
+/// not, while `xs.push("ab")` grows the same array correctly.
+///
+/// The attempt that does not work is to give the appended slot a null so the
+/// load finds one. That fixes the *contents* and the load never gets that far:
+/// `rc::load_slot` emits its `ArrayGet` with the store's own `checked` flag and
+/// **before** the store, so at `index == length` the read itself is out of range
+/// and traps. The append has not happened yet. Visible in the counted HIR:
+///
+/// ```text
+///   %26 = array.get %2[%4] : managed<str>
+///   array.set %2[%4] = %9
+///   release %26
+/// ```
+///
+/// What it needs is a read that answers *nothing* out of range rather than
+/// faulting -- the semantics a detached view already has -- expressed as an op
+/// all three backends render, or a store that releases the old value inside the
+/// helper that resolves the slot. `tests/programs/a-growing-write-of-a-counted-element`
+/// carries the measurements and both designs.
+///
+/// **`holds_a_pointer` would be the predicate, not `may_hold_a_reference`**,
+/// when that lands. `HirType::Erased` answers yes to the wider question and no
+/// to the narrower: an erased slot is a tagged value whose zero is `undefined`
+/// rather than a null pointer. `zero_of` holds both zeroes and
+/// `holds_a_pointer`'s own doc holds the crash that taught the distinction.
+///
+/// Asked of the array's element type rather than of the stored value: the
+/// stored value may be a narrower type than the slot, and it is the slot that
+/// decides whether a release is owed.
+///
+/// The length claim this invalidates is [`allocated_length_is_exact`]'s, and
+/// that function carries which stores cost it.
 #[must_use]
 pub fn array_write_may_grow(func: &Func, array: ValueId) -> bool {
-    matches!(
-        func.values[array.0 as usize].ty,
-        HirType::Managed(ManagedType::Array(_))
-    )
-}
-
-/// A growing write may use the integer bounds check only when the index
-/// cannot wrap to the current length on conversion to the runtime's word.
-#[must_use]
-pub fn array_index_fits_word(ty: &HirType) -> bool {
-    matches!(ty, HirType::Int { bits, .. } if *bits <= 32)
+    let HirType::Managed(ManagedType::Array(element)) = &func.values[array.0 as usize].ty else {
+        // A view is a window onto a buffer with a fixed extent. Growing one
+        // would mean growing the buffer underneath every other view of it,
+        // which is not what an index write means.
+        return false;
+    };
+    // A counted element -- a reference, or a foreign object the array owns a
+    // count of -- is stored after reading the old value out to release it,
+    // which is a read the slot at `length` does not have.
+    !element.may_hold_a_reference() && element.counting().is_none()
 }
 
 /// What a call reaches.
@@ -4873,8 +4924,6 @@ fn changes_array_length(name: &str) -> bool {
         // representation that cannot change length.
         "nts_array_set_length",
         "nts_array_sort_writeback_ref",
-        "nts_check_or_grow_fn",
-        "nts_slot_or_grow_fn",
     ]
     .iter()
     .any(|family| name.starts_with(family))
