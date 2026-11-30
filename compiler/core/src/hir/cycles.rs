@@ -43,8 +43,8 @@
 //! answers for one layout. See [`ForeignReleases`].
 
 use super::{
-    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, SlotSources,
-    is_closure_type, native, reachable, runtime, strongly_connected,
+    Callee, Cycles, Field, Func, HirType, ManagedType, Op, OpKind, Program, is_closure_type,
+    native, reachable, runtime, strongly_connected,
 };
 use nts_semantic_schema::{PropertyKey, TypeId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -345,15 +345,26 @@ impl<'a> Graph<'a> {
             }
         }
         graph.structural_prefixes();
-        let opaque =
-            casts.opaque_erasure || boundary.is_some_and(|boundary| graph.exposes_erased(boundary));
+        let known = if casts.unerased.is_empty() {
+            Vec::new()
+        } else if casts.opaque_erasure || casts.erased.contains(&None) {
+            (0..count).collect()
+        } else {
+            graph.known_erasable_layouts(&casts.erased)
+        };
+        graph.unerasures(&casts.unerased, &known);
+        let exposed = boundary.is_some_and(|boundary| graph.exposes_erased(boundary));
+        if exposed && !casts.unerased.is_empty() && known.len() != count {
+            let remaining: Vec<_> = (0..count)
+                .filter(|at| known.binary_search(at).is_err())
+                .collect();
+            graph.unerasures(&casts.unerased, &remaining);
+        }
+        let opaque = casts.opaque_erasure || exposed;
         if opaque && let Some(erased) = graph.erased {
             let any = graph.any_layout();
             graph.edges[erased].push(any);
         }
-        // Last: what an erased value can hold is read from the slot edges
-        // above, and adds none that change it (see `unerasures`).
-        graph.unerasures(&casts, opaque);
         #[cfg(test)]
         super::cycles_oracle::record_work(
             graph.edges.len() + graph.edges.iter().map(Vec::len).sum::<usize>(),
@@ -363,9 +374,12 @@ impl<'a> Graph<'a> {
 
     /// The ABI can read and write the layouts of the objects it actually
     /// gets, including e.g. a derived object's fields through a base-typed
-    /// return. Follow the ordinary slot and field edges to the erased node.
-    /// Unerase edges are unnecessary here: when traversal reaches an erased
-    /// slot, the ABI already has a place to introduce an arbitrary tag.
+    /// return or an unchecked unerase. Follow the slot and field edges after
+    /// adding every unerase of a known erasure. This is a fixed point: if the
+    /// walk cannot reach an erased slot, the ABI introduces no additional
+    /// sources. If it can, all layouts become sources, including every layout
+    /// any new unerase edge could expose. A further exposure walk could only
+    /// find more erased slots with that same answer.
     fn exposes_erased(&self, boundary: usize) -> bool {
         let Some(erased) = self.erased else {
             return false;
@@ -533,18 +547,37 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// What an `Unerase` to each type the program unerases to can produce:
-    /// an object an erased value can hold, which can be read as that type.
-    ///
     /// **Held by an erased value** is the slot closure of the types the program
     /// erases: a `Base` erased can be any layout a `Base` slot holds, so its
     /// subclasses, prefix layouts and cast sources too. Only slot and prefix
     /// nodes are followed, never a layout's reference fields: those lead to
     /// what an object *points at*, not to what it *is*. An erased type with no
-    /// layout here could be anything. The edges this adds go from an unerased
-    /// type's slot to layouts already in that closure, so the closure they
-    /// would give, computed again, is the same: an unerased value erased again
-    /// is one of the objects that were erased.
+    /// layout here could be anything. The edges [`Self::unerasures`] adds from
+    /// these go from an unerased type's slot to layouts already in that
+    /// closure, so the closure they would give, computed again, is the same:
+    /// an unerased value erased again is one of the objects that were erased.
+    fn known_erasable_layouts(&self, erased: &[Option<usize>]) -> Vec<usize> {
+        if erased.is_empty() {
+            return Vec::new();
+        }
+        let count = self.program.layouts.len();
+        let mut seen = vec![false; self.edges.len()];
+        let mut work: Vec<usize> = erased.iter().flatten().map(|at| count + at).collect();
+        for &at in &work {
+            seen[at] = true;
+        }
+        while let Some(at) = work.pop() {
+            for &next in &self.edges[at] {
+                if next >= count && !std::mem::replace(&mut seen[next], true) {
+                    work.push(next);
+                }
+            }
+        }
+        (0..count).filter(|&at| seen[count + at]).collect()
+    }
+
+    /// What an `Unerase` to each type the program unerases to can produce,
+    /// given the possible layouts of an erased object.
     ///
     /// **Read as the type** is supplying every member it requires: as a field
     /// with the same member identity, or as an owner of the type's interface
@@ -558,32 +591,12 @@ impl<'a> Graph<'a> {
     /// An assignment from `any` can unerase to a function slot without a tag
     /// check. It can then store a non-callable, so the erasure sources still
     /// supply those edges even though record prefixes cannot supply them.
-    fn unerasures(&mut self, casts: &SlotSources<'_>, opaque: bool) {
+    fn unerasures(&mut self, targets: &[Option<usize>], erasable: &[usize]) {
         let program = self.program;
         let count = program.layouts.len();
-        let targets: Vec<usize> = casts.unerased.iter().flatten().copied().collect();
-        if targets.is_empty() || (!opaque && casts.erased.is_empty()) {
+        if erasable.is_empty() || !targets.iter().any(Option::is_some) {
             return;
         }
-        // The erasable layouts, ascending, listed once: each target filters
-        // this list, so the work is targets times erasable layouts.
-        let erasable: Vec<usize> = if opaque || casts.erased.contains(&None) {
-            (0..count).collect()
-        } else {
-            let mut seen = vec![false; self.edges.len()];
-            let mut work: Vec<usize> = casts.erased.iter().flatten().map(|at| count + at).collect();
-            for &at in &work {
-                seen[at] = true;
-            }
-            while let Some(at) = work.pop() {
-                for &next in &self.edges[at] {
-                    if next >= count && !std::mem::replace(&mut seen[next], true) {
-                        work.push(next);
-                    }
-                }
-            }
-            (0..count).filter(|&at| seen[count + at]).collect()
-        };
         // Who supplies each member, ascending by layout so a membership test
         // is a binary search: as a field, by member identity, and as an owner
         // of a face's family, by face layout and member name.
@@ -613,7 +626,7 @@ impl<'a> Graph<'a> {
             owners.dedup();
         }
         let none: &[usize] = &[];
-        for target in targets {
+        for &target in targets.iter().flatten() {
             let mut candidates: Vec<usize> = erasable
                 .iter()
                 .copied()

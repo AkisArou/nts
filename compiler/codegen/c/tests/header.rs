@@ -143,6 +143,61 @@ int main(void) {
     );
 }
 
+/// `isBase` reads an erased `Box` as a `Base` unchecked, so the published
+/// `Base` can be a `Box`, and a C caller can store any object in its erased
+/// field: here a `Holder` whose `back` holds the same `Box`.
+#[test]
+fn a_c_caller_can_cycle_an_erased_field_reached_through_an_unerase() {
+    require_clang();
+    let (dir, _) = emit_with_provider(
+        "published-unerased-erased-field",
+        r"
+class Base { value: number = 0; }
+class Box {
+  data: unknown = null;
+  value: number;
+  constructor(n: number) { this.value = n; }
+}
+class Holder { back: Base | null = null; }
+function isBase(x: unknown): x is Base { return x !== null; }
+export function make(n: number): Base {
+  const x: unknown = new Box(n);
+  if (isBase(x)) return x;
+  return new Base();
+}
+export function makeHolder(): Holder { return new Holder(); }
+",
+        hir::Memory::ReferenceCounting,
+    );
+    run_with_runtime(
+        &dir,
+        r#"#include "program.h"
+static int collects(int link) {
+    size_t before = nts_live_count();
+    NtsObj_Box *box = (NtsObj_Box *)make(7);
+    if (box->value != 7) return 0;
+    NtsObj_Holder *holder = (NtsObj_Holder *)makeHolder();
+    nts_retain(&box->header);
+    holder->back = (NtsObj_Base *)box;
+    if (link) nts_retain(&holder->header);
+    box->data = link ? nts_value_of_reference(&holder->header, NTS_TAG_OBJECT)
+                     : nts_value_of_null();
+    nts_release(&box->header);
+    nts_collect_cycles();
+    nts_release(&holder->header);
+    nts_collect_cycles();
+    return nts_live_count() == before;
+}
+int main(void) {
+    if (!collects(0)) return 1;
+    if (!collects(1)) return 2;
+    return 0;
+}
+"#,
+        Some(hir::Memory::ReferenceCounting),
+    );
+}
+
 #[test]
 fn scalar_header_links_without_runtime_and_rejects_wrong_prototypes() {
     require_clang();

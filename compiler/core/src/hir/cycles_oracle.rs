@@ -57,38 +57,8 @@ impl Program {
                 }
             }
         }
-        // **A subclass is not the only thing a slot holds, and treating it as
-        // one leaked.** A structural prefix cast stores a `Node` where a `Leaf`
-        // is wanted when `Node` holds `Leaf`'s fields first, and an `Unerase`
-        // makes whatever was erased into whatever it is narrowed to, unchecked.
-        // `class Node { value: number; kids: Leaf[] }` with `n.kids.push(n)`
-        // reached only `Leaf` from `Node`, so `Node` was emitted acyclic and the
-        // cycle was found only while the array happened to be retained around
-        // the `push`; elide that pair and five nodes leaked. So a layout's slot
-        // holds what the program actually casts into it, as well as what
-        // derives from it.
-        let mut held: rustc_hash::FxHashSet<(usize, usize)> = subtypes
-            .iter()
-            .enumerate()
-            .flat_map(|(above, below)| below.iter().map(move |at| (above, *at)))
-            .collect();
-        let (casts, mut erasable, unerased, mut erased) = self.cast_sources_by_scan();
-        for (target, source) in casts {
-            if held.insert((target, source)) {
-                subtypes[target].push(source);
-            }
-        }
         let reactions = self.reactions_by_scan();
-        erased.opaque =
-            erased.opaque || self.exposed_erasure_by_scan(&erased, &subtypes, &reactions);
-        if erased.opaque {
-            erasable.push(None);
-        }
-        for (target, source) in self.unerase_sources_by_scan(&subtypes, &erasable, &unerased) {
-            if held.insert((target, source)) {
-                subtypes[target].push(source);
-            }
-        }
+        let erased = self.slot_sources_by_scan(&mut subtypes, &reactions);
 
         // The layouts a promise's reactions can hold: each frame suspended on
         // one and each closure subscribed to one, read off the operations.
@@ -171,6 +141,54 @@ impl Program {
             layout_of,
             reaches_a_cycle,
         }
+    }
+
+    /// What each layout's slot holds beyond its subtypes.
+    ///
+    /// **A subclass is not the only thing a slot holds, and treating it as
+    /// one leaked.** A structural prefix cast stores a `Node` where a `Leaf`
+    /// is wanted when `Node` holds `Leaf`'s fields first, and an `Unerase`
+    /// makes whatever was erased into whatever it is narrowed to, unchecked.
+    /// `class Node { value: number; kids: Leaf[] }` with `n.kids.push(n)`
+    /// reached only `Leaf` from `Node`, so `Node` was emitted acyclic and the
+    /// cycle was found only while the array happened to be retained around
+    /// the `push`; elide that pair and five nodes leaked. So a layout's slot
+    /// holds what the program actually casts into it, as well as what
+    /// derives from it.
+    fn slot_sources_by_scan(
+        &self,
+        subtypes: &mut [Vec<usize>],
+        reactions: &[usize],
+    ) -> cycles::ErasedSources<'_> {
+        let mut held: rustc_hash::FxHashSet<(usize, usize)> = subtypes
+            .iter()
+            .enumerate()
+            .flat_map(|(above, below)| below.iter().map(move |at| (above, *at)))
+            .collect();
+        let (casts, mut erasable, unerased, mut erased) = self.cast_sources_by_scan();
+        for (target, source) in casts {
+            if held.insert((target, source)) {
+                subtypes[target].push(source);
+            }
+        }
+        if erased.opaque {
+            erasable.push(None);
+        }
+        let mut unerase = |subtypes: &mut [Vec<usize>], erasable: &[Option<usize>]| {
+            for (target, source) in self.unerase_sources_by_scan(subtypes, erasable, &unerased) {
+                if held.insert((target, source)) {
+                    subtypes[target].push(source);
+                }
+            }
+        };
+        unerase(subtypes, &erasable);
+        // An erased slot the ABI reaches, through those unerases too, can
+        // hold anything, which every unerase can then produce.
+        if !erased.opaque && self.exposed_erasure_by_scan(&erased, subtypes, reactions) {
+            erased.opaque = true;
+            unerase(subtypes, &[None]);
+        }
+        erased
     }
 
     /// Expand the reachable layouts starting at the boundary types. The
@@ -981,6 +999,102 @@ fn native_exposure_follows_the_layouts_a_nested_slot_can_hold() {
     program.funcs.pop();
     program.layouts[1].fields[0].name = "value".into();
     assert_eq!(equivalent(&program).cyclic, [false, true, true]);
+}
+
+#[test]
+fn known_unerase_exposes_an_erased_source_for_another_unerase() {
+    // The first unerase exposes Box.data through Base. The caller supplies
+    // a Holder there, and a second unerase reads it as Link. Holder.next can
+    // then hold that same Holder. Box and Holder each have a non-prefix view.
+    let mut publish = cast(object(2), object(1), true);
+    publish.return_type = object(1);
+    publish.blocks[0].terminator = Terminator::Return(Some(ValueId(2)));
+    let mut read_link = func(
+        "read_link",
+        vec![
+            Op {
+                kind: OpKind::ConstNull,
+                ty: object(2),
+                origin: origin(),
+            },
+            Op {
+                kind: OpKind::FieldGet {
+                    object: ValueId(0),
+                    field: 0,
+                },
+                ty: HirType::Erased,
+                origin: origin(),
+            },
+            Op {
+                kind: OpKind::unerase(ValueId(1)),
+                ty: object(3),
+                origin: origin(),
+            },
+        ],
+    );
+    read_link.return_type = object(3);
+    read_link.blocks[0].terminator = Terminator::Return(Some(ValueId(2)));
+    let mut program = Program {
+        funcs: vec![publish, read_link],
+        layouts: vec![
+            layout(1, vec![field("value", HirType::NUMBER)]),
+            layout(
+                2,
+                vec![
+                    field("data", HirType::Erased),
+                    field("value", HirType::NUMBER),
+                ],
+            ),
+            layout(3, vec![field("next", object(3))]),
+            layout(
+                4,
+                vec![field("padding", HirType::NUMBER), field("next", object(3))],
+            ),
+        ],
+        ..Program::default()
+    };
+    assert!(equivalent(&program).cyclic[3]);
+    program.funcs[0].exported = false;
+    assert!(!equivalent(&program).cyclic[3]);
+}
+
+#[test]
+fn known_unerases_chain_to_an_exposed_erased_slot() {
+    // Holder erased and read as Base is published. Holder.inner is a Link,
+    // and Box erased and read as Link holds an erased field. Only both
+    // unerase edges together lead the ABI to Box.data, so a caller can store
+    // Lone there, and Lone.more can then hold that same Lone.
+    let mut publish = cast(object(2), object(1), true);
+    publish.return_type = object(1);
+    publish.blocks[0].terminator = Terminator::Return(Some(ValueId(2)));
+    let mut link = cast(object(4), object(3), true);
+    link.exported = false;
+    let mut program = Program {
+        funcs: vec![publish, link],
+        layouts: vec![
+            layout(1, vec![field("value", HirType::NUMBER)]),
+            layout(
+                2,
+                vec![field("inner", object(3)), field("value", HirType::NUMBER)],
+            ),
+            layout(3, vec![field("tag", HirType::NUMBER)]),
+            layout(
+                4,
+                vec![
+                    field("data", HirType::Erased),
+                    field("tag", HirType::NUMBER),
+                ],
+            ),
+            layout(5, vec![field("more", HirType::Erased)]),
+        ],
+        ..Program::default()
+    };
+    assert!(equivalent(&program).cyclic[4]);
+    program.funcs[0].exported = false;
+    assert!(!equivalent(&program).cyclic[4]);
+    program.funcs[0].exported = true;
+    program.layouts[3].fields[1].name = "other".into();
+    assert!(!equivalent(&program).cyclic[4]);
 }
 
 /// An erased `Base` can be any layout a `Base` slot holds, so an `Unerase` to
