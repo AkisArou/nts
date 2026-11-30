@@ -123,6 +123,13 @@ export function trackedFrom(list:readonly string[],untracked:Pick<TrackedPaths,'
   return {kind:path=>files.has(path)?'file':directories.has(path)?'directory':null,beneath:directory=>directories.get(directory)??[],...untracked};
 }
 
+function inToolingCargoPackage(path:string,tracked:TrackedPaths):boolean{
+  if(!path.startsWith('tooling/'))return false;
+  for(let directory=dirname(path);directory!=='tooling'&&directory!=='.';directory=dirname(directory))
+    if(tracked.kind(directory+'/Cargo.toml')==='file')return true;
+  return false;
+}
+
 /** The candidates of one validation report, by path and target. */
 async function candidates(root:string,report:string,tracked:TrackedPaths,into:Map<string,CoverageCandidate>):Promise<void>{
   await readRustInputValidation(report,(value,resolve)=>{
@@ -192,6 +199,14 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
   for(const candidate of candidates){
     target=candidate.phase==='test-runtime'?candidate.source:undefined;
     let reachedBy:string|null=null,via:string|null=null;
+    // An unrelated rule owing this test cannot stand in for its actual
+    // package-local runtime declaration. Candidates here have already failed
+    // the target's canonical claim check.
+    if(target&&candidate.kind==='endpoint'&&candidate.tracked==='file'&&inToolingCargoPackage(candidate.path,tracked)){
+      const reason='unclaimed package-local Rust test input; declare it in '+RUST_RUNTIME_DECLARATIONS;
+      missed.push({...candidate,reason:candidate.reason?reason+': '+candidate.reason:reason,reachedBy,via});
+      continue;
+    }
     if(!candidate.tracked){
       const present=tracked.present(candidate.path);
       if(present||ignored.has(candidate.path)){untracked.push({...candidate,state:present?(ignored.has(candidate.path)?'ignored':'untracked'):'absent-ignored'});continue;}
@@ -296,7 +311,7 @@ export function describeCoverage(result:CoverageResult,limit=40):string[]{
   const lines=[`  ${result.captures.length} captures; ${result.reached.length+result.missed.length} candidate(s) a commit can change: ${result.reached.length} reached by selection, ${result.missed.length} missed;`
     +` ${result.untracked.length} outside every commit (${[...states].map(([state,count])=>count+' '+state).join(', ')||'none'})`];
   if(result.missed.length){
-    lines.push('  paths a Rust test opened that a commit can change without owing the tests (declare them in '+RUST_RUNTIME_DECLARATIONS+'):');
+    lines.push('  missing Rust test input coverage (declare the inputs in '+RUST_RUNTIME_DECLARATIONS+'):');
     for(const gap of result.missed.slice(0,limit))lines.push(line(gap));
     if(result.missed.length>limit)lines.push(`    ... and ${result.missed.length-limit} more`);
   }

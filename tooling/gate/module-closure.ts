@@ -21,7 +21,7 @@ import {captureReaderObservations,projectObservationCapture,readerBatchValidatio
 import type {ProjectEnvironmentAbsence} from './project-environment.ts';
 import type {InstalledProjectDependency} from './project-dependencies.ts';
 import {readDependencyCatalog,type DependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
-import {cargoInputNames} from './cargo-input-population.ts';
+import {cargoInputNames,cargoToolingDiscoveryPaths} from './cargo-input-population.ts';
 import {dependencySourceNames} from '../inputs/dependency-source-candidates.ts';
 import {gitStatusInputPopulation,installationStatusCandidates} from '../inputs/dependency-input-names.ts';
 import type {GeneratedProjectCapability} from './generated-project.ts';
@@ -276,6 +276,9 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
           statusPopulation(installationStatusCandidates(sourceFiles(),path=>readFileSync(resolve(root,path),'utf8')));
         }else if(kind==='cargo-inputs'){
           for(const name of cargoInputNames(sourceFiles().map(path=>({path}))))visit(context,resolve(root,name),false,false,false);
+          const filesystem=new OracleFilesystem();
+          for(const name of cargoToolingDiscoveryPaths(sourceFiles()))filesystem.stat(resolve(root,name));
+          observe(context,reader,'filesystem',filesystem.captured());
         }else{
           const installed=readDependencyCatalog(options.dependencyCatalog??null,root);
           if(installed.state!=='current'){
@@ -469,7 +472,14 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
       if (!lstatSync(path).isDirectory()) {
         if(kind==='data'||kind==='inspection')throw Error('declared '+kind+' input is not a directory: '+nameOf(path));
         if(kind==='members')throw Error('declared module members input is not a directory: '+nameOf(path));
-        if(kind==='file')reportByteInput?.({reader,path:nameOf(path)});
+        if(kind==='file'){
+          reportByteInput?.({reader,path:nameOf(path)});
+          if(options.nodeMajor!==undefined){
+            const filesystem=new OracleFilesystem();
+            filesystem.readlink(path);
+            observe(context,reader,'filesystem',filesystem.captured());
+          }
+        }
         visit(context,path,kind!=='file',true,host);return;
       }
       if(kind==='file')throw Error('declared file input is not a file: '+nameOf(path));

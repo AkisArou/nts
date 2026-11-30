@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
@@ -19,7 +19,11 @@ const bytes=(text:string)=>({hex:Buffer.from(text).toString('hex'),error:0,trunc
  * those in `byChild` are opened only by a process the test binary started. */
 async function opened(t:Parameters<typeof testScratch>[0],name:string,declared:string[],reads:string[],byChild:readonly string[]=[]){
   const root=testScratch(t,name),trace=join(root,'.trace');mkdirSync(trace);
-  for(const file of [...declared,...reads])writeFileSync(join(root,file),file);
+  for(const file of [...declared,...reads]){
+    const path=join(root,file);
+    mkdirSync(dirname(path),{recursive:true});
+    writeFileSync(path,file);
+  }
   const observer:FileObserverReceipt={version:1,observedPath:process.execPath,artifactPath:process.execPath,abi:'linux-x86_64-v1',
     sourceSha256:'1'.repeat(64),sha256:createHash('sha256').update(readFileSync(process.execPath)).digest('hex')};
   const attempts=reads.map((file,i)=>({kind:'attempt',id:String(i+1),...(byChild.includes(file)?{tid:2,tgid:2,ppid:1,birth:'2',parentBirth:'1'}:{tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0'}),
@@ -69,6 +73,24 @@ test('a read made only by a process the test started is the test\'s: undeclared,
   const control=await coverageOfCaptures({root:declared.root,captures:[{file:'binary-0.raw.gz',capture:declared.capture}],
     reports:join(declared.trace,'reports'),targets:declared.targets,tracked,reach:reachOf(['fixture.ts','child.json'])});
   assert.deepEqual(control.missed,[]);assert.deepEqual(control.untracked,[]);
+});
+
+test('a package-local Rust test read needs its own declaration even when selection owes the target',async t=>{
+  const path='tooling/fixture/data.json';
+  const tracked=trackedFrom(['tooling/fixture/Cargo.toml',path],none);
+  const reach=each(()=>['an unrelated rule owes every test']);
+  const run=await opened(t,'coverage-package-read',[],[path]);
+  const capture={file:'binary-0.raw.gz',capture:run.capture};
+  const check=(targets:typeof run.targets,name:string)=>coverageOfCaptures({
+    root:run.root,captures:[capture],reports:join(run.trace,name),targets,tracked,reach,
+  });
+  const missing=await check(run.targets,'undeclared');
+  assert.deepEqual(missing.missed.map(gap=>[gap.path,gap.requirements]),[[path,['content']]]);
+  assert.match(describeCoverage(missing).join('\n'),/tooling\/fixture\/data\.json .*unclaimed package-local Rust test input/);
+  const target=run.capture.target.source;
+  const declared=new Map(run.targets);
+  declared.set(target,{...declared.get(target)!,snapshot:snapshot([path])});
+  assert.deepEqual((await check(declared,'declared')).missed,[]);
 });
 
 test('an operation the validator cannot claim is still covered when a change to its path owes the tests',async t=>{

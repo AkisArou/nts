@@ -7,3 +7,11 @@ export function changedCargoInputName(before:readonly string[],files:readonly {p
   const current=cargoInputNames(files),old=new Set(before),now=new Set(current);
   return [...new Set([...before,...current])].sort().find(path=>old.has(path)!==now.has(path));
 }
+
+/** Cargo metadata probes the conventional targets and readme of each package
+ * while discovering its manifest. These are metadata inputs, not file bytes. */
+export function cargoToolingDiscoveryPaths(files:readonly string[]):string[]{
+  const candidates=['build.rs','src/lib.rs','src/main.rs','README.md','README.txt','README'];
+  return files.filter(path=>path.startsWith('tooling/')&&path.endsWith('/Cargo.toml'))
+    .flatMap(manifest=>candidates.map(candidate=>manifest.slice(0,-'Cargo.toml'.length)+candidate));
+}
