@@ -33,7 +33,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
   const environment=(overrides:NodeJS.ProcessEnv)=>oracleWorkspaceEnvironment(t,cache,fixtureEnvironment(t,overrides));
   mkdirSync(join(fixture,'tests/typescript/private'),{recursive:true});
   for(const value of [1,2])writeFileSync(join(fixture,'tests/typescript/private',value+'.ts'),`assert.sameValue(${value},${value});\n`);
-  copyModuleClosure(['tooling/census/conformance262.ts'],fixture,{reuseSourceLinks:true,dataNamespaces:{'tests/typescript':'sampling CLI fixture'}});
+  copyModuleClosure(['tooling/census/conformance262.ts'],fixture,{dataNamespaces:{'tests/typescript':'sampling CLI fixture'}});
   const git=(args:string[])=>{const result=spawnSync('git',gitArguments(args),{env:fixtureEnvironment(t),cwd:fixture,encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
   git(['init','--quiet']);git(['add','tests']);git(['-c','user.name=Fixture','-c','user.email=fixture@invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','--quiet','-m','Private sample']);
   const selected=selectTypescript(fixture,'tests/typescript'),sampled=populationOf(selected,{sample:1});
@@ -72,7 +72,7 @@ test('sampled record comparisons distinguish omitted, pending and compared cases
   });
   await t.test('test262 recorded mode does not call its sampled-out row missing',()=>{
     // This private suite has no excluded includes or evidence overrides.
-    // Replace the fixture's links, never the repository's ledgers.
+    // Replace the staged fixture's ledgers.
     for(const [name,value] of [['test262-exclusions.json',{exclusions:[]}],['test262-evidence-overrides.json',{overrides:[]}]] as const){
       rmSync(join(census,name));writeFileSync(join(census,name),JSON.stringify(value)+'\n');
     }

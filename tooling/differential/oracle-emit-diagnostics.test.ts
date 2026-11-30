@@ -2,11 +2,12 @@
 // parity with the pinned compiler, compiler exit status, and complete
 // diagnostics for implicit roots. Shared helpers are in oracle-emit-fixture.ts.
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,readFileSync,readdirSync,symlinkSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,readdirSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {dirname,join} from "node:path";
 import {test} from "node:test";
 import {OracleWorker} from "./oracle-emit.ts";
+import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
 import {REPOSITORY} from "./oracle-services.ts";
 import {removeOracleSnapshot} from "./oracle-snapshot.ts";
 import {toolchain,oracleExecution,workspace,execute,ordinaryProject,diagnostics,boundedCompiler} from './oracle-emit-fixture.ts';
@@ -16,7 +17,7 @@ test("oracle diagnostics match captured tsgo in the original project context",as
   // retain the original project's lookup context, even with no typeRoots.
   for(const typed of [false,true]){
     const root=workspace(t,{'src/main.ts':'console.log(process.pid);\n'});
-    symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
+    linkFixtureInputs(REPOSITORY,root,['node_modules']);
     const file=join(root,'tsconfig.json'),config=JSON.parse(readFileSync(file,'utf8'));
     delete config.compilerOptions.typeRoots;
     if(!typed)delete config.compilerOptions.types;

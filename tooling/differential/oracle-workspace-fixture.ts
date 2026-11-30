@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 // A synthetic gate is an independent source for its oracle. Its package
 // graph is committed locally; only acquired registry bytes are shared.
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {copyAcquiredDependencyStore,dependencyRecipeModules,fixtureDependencyCache,installationCatalogState,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {dependencyHash,installationCatalogBytes} from '../inputs/dependency-catalog.ts';
+import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {RECIPE_SOURCES} from './oracle-runtime.ts';
 import {installationInputs,installationStatusInputs} from '../gate/reader-inputs/main.ts';
@@ -65,9 +66,8 @@ export function oracleWorkspaceFixture(t:Fixture,tree:string,{source=fileURLToPa
   // Preparation validates the selection population as well as selected pins.
   // This fixture explicitly reproduces both through their production owners.
   const metadata=copyModuleClosure([{...pins,url:pathToFileURL(source)},installationStatusInputs(pathToFileURL(source))],tree,{sourceRoot:source,dependencyCatalog});
-  const modules=join(tree,'node_modules');
-  symlinkSync(join(source,'node_modules'),modules,'dir');
-  t.after(()=>rmSync(modules,{force:true}));
+  linkFixtureInputs(source,tree,['node_modules']);
+  t.after(()=>rmSync(join(tree,'node_modules'),{force:true}));
   // Runtime-read assets are not static imports. The reader's own bundle
   // declaration supplies the same recipe files to copied synthetic runners.
   copyModuleClosure(RECIPE_SOURCES.map(name=>'tooling/differential/'+name),tree,{sourceRoot:source,dependencyCatalog});

@@ -18,7 +18,7 @@ function fixture(t: TestContext) {
   return {source, destination, write};
 }
 
-test('copied, linked and reused runner closures preserve every product source byte',t=>{
+test('copied and linked runner closures preserve every product source byte',t=>{
   const root=testScratch(t,'runner-members-copy'),entry='tooling/gate/run.mjs',scope='tooling/gate/scopes/step-scope.ts';
   const source=readFileSync(new URL('./scopes/step-scope.ts',import.meta.url),'utf8');
   const files=copyModuleClosure([entry],join(root,'private'));
@@ -29,7 +29,6 @@ test('copied, linked and reused runner closures preserve every product source by
   copyModuleClosure([entry],join(root,'private'));
   assert.equal(readFileSync(join(root,'private',scope),'utf8'),staged);
   copyModuleClosure([entry],join(root,'linked'),{link:true});
-  copyModuleClosure([entry],join(root,'linked'),{reuseSourceLinks:true});
   assert.equal(readFileSync(join(root,'linked',scope),'utf8'),source);
   assert.equal(readFileSync(new URL('./scopes/step-scope.ts',import.meta.url),'utf8'),source);
 });
@@ -217,31 +216,19 @@ test('repeated linked staging retains production module identity inside private 
   assert.equal(readFileSync(join(f.destination,'data/case.ts'),'utf8'),'fixture data');
 });
 
-test('unsubstituted data links are reusable only with the explicit source-link options',t=>{
-  for(const second of [{link:true},{reuseSourceLinks:true}]){
-    const f=dataFixture(t),before=readFileSync(join(f.source,'data/case.ts'));
-    copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,link:true});
-    const files=copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,...second});
-    assert.equal(lstatSync(join(f.destination,'data/case.ts')).isSymbolicLink(),true);
-    assert.deepEqual(readFileSync(join(f.destination,'data/case.ts')),before);
-    assert.equal(files.includes('data/nested/second.txt'),true);
-    assert.equal(existsSync(join(f.destination,FIXTURE_INPUT_MANIFEST)),false,'production links are not private data substitutions');
-    assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source}),/unowned path/);
-    assert.deepEqual(readFileSync(join(f.source,'data/case.ts')),before);
-  }
-});
-
-test('an exact production data-directory link is read-only and retains complete membership',t=>{
+test('unsubstituted data links are reusable only with the explicit link option',t=>{
   const f=dataFixture(t),before=readFileSync(join(f.source,'data/case.ts'));
-  mkdirSync(f.destination);symlinkSync(join(f.source,'data'),join(f.destination,'data'),'dir');
-  const options={sourceRoot:f.source,reuseSourceLinks:true};
-  for(let pass=0;pass<2;pass++)assert.deepEqual(copyModuleClosure(['entry.ts'],f.destination,options),['data/case.ts','data/nested/second.txt','entry.ts','tooling/gate/reader-inputs/main.ts']);
-  assert.equal(lstatSync(join(f.destination,'data')).isSymbolicLink(),true);
+  copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,link:true});
+  const files=copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,link:true});
+  assert.equal(lstatSync(join(f.destination,'data/case.ts')).isSymbolicLink(),true);
+  assert.deepEqual(readFileSync(join(f.destination,'data/case.ts')),before);
+  assert.equal(files.includes('data/nested/second.txt'),true);
+  assert.equal(existsSync(join(f.destination,FIXTURE_INPUT_MANIFEST)),false,'production links are not private data substitutions');
+  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source}),/unowned path/);
   assert.deepEqual(readFileSync(join(f.source,'data/case.ts')),before);
-  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{...options,dataNamespaces:{data:'private cases'}}),/not an owned directory/);
 });
 
-test('source-link reuse rejects wrong data links and cannot bless private namespace links',t=>{
+test('linked staging rejects wrong data links and private namespace links',t=>{
   for(const shape of ['directory','file','private-file','private-child']as const){
     const f=dataFixture(t),before=readFileSync(join(f.source,'data/case.ts')),foreign=join(dirname(f.destination),'foreign');
     mkdirSync(foreign);writeFileSync(join(foreign,'case.ts'),'wrong source');mkdirSync(f.destination);
@@ -249,7 +236,7 @@ test('source-link reuse rejects wrong data links and cannot bless private namesp
     if(shape==='directory'||shape==='private-child')symlinkSync(shape==='private-child'?join(f.source,'data'):foreign,join(f.destination,'data'),'dir');
     else{mkdirSync(join(f.destination,'data'));symlinkSync(shape==='private-file'?join(f.source,'data/case.ts'):join(foreign,'case.ts'),join(f.destination,'data/case.ts'));}
     const dataNamespaces:Record<string,string>|undefined=shape==='private-child'?{'data/nested':'private child'}:shape==='private-file'?{data:'private cases'}:undefined;
-    const options={sourceRoot:f.source,link:true,reuseSourceLinks:true,...(dataNamespaces?{dataNamespaces}:{})};
+    const options={sourceRoot:f.source,link:true,...(dataNamespaces?{dataNamespaces}:{})};
     assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,options),/unowned parent|unowned path/);
     assert.equal(existsSync(join(f.destination,'entry.ts')),false);
     assert.deepEqual(readFileSync(join(f.source,'data/case.ts')),before);
@@ -257,32 +244,14 @@ test('source-link reuse rejects wrong data links and cannot bless private namesp
   }
 });
 
-test('a missing declared child under a source link fails before staging or writing through it',t=>{
-  const f=dataFixture(t),before=readFileSync(join(f.source,'data/case.ts'));
-  mkdirSync(f.destination);symlinkSync(join(f.source,'data'),join(f.destination,'data'),'dir');
-  rmSync(join(f.source,'data/nested/second.txt'));
-  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,reuseSourceLinks:true}),/ENOENT/);
-  assert.equal(existsSync(join(f.destination,'entry.ts')),false);
-  assert.equal(existsSync(join(f.source,'data/nested/second.txt')),false);
-  assert.deepEqual(readFileSync(join(f.source,'data/case.ts')),before);
-});
-
-test('a source-directory link never admits undeclared source members',t=>{
-  const f=dataFixture(t);mkdirSync(f.destination);symlinkSync(join(f.source,'data'),join(f.destination,'data'),'dir');
-  writeFileSync(join(f.source,'data/untracked.txt'),'not a declared input');
-  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,reuseSourceLinks:true}),/explicit namespace grant: data\/untracked.txt/);
-  assert.equal(existsSync(join(f.destination,'entry.ts')),false);
-  assert.equal(readFileSync(join(f.source,'data/untracked.txt'),'utf8'),'not a declared input');
-});
-
 test('exact source file and directory links cannot declare untracked input membership',t=>{
-  for(const mode of [{link:true},{reuseSourceLinks:true}])for(const shape of ['file','directory']as const){
+  for(const shape of ['file','directory']as const){
     const f=dataFixture(t),name=shape==='file'?'data/extra.txt':'data/extra';
     if(shape==='directory')mkdirSync(join(f.source,name));
     else writeFileSync(join(f.source,name),'untracked source bytes');
     f.privateData();rmSync(join(f.destination,'data/case.ts'));
     symlinkSync(join(f.source,name),join(f.destination,name),shape==='directory'?'dir':'file');
-    assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,...mode}),/explicit namespace grant|unowned path/);
+    assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,link:true}),/explicit namespace grant|unowned path/);
     assert.equal(existsSync(join(f.destination,'entry.ts')),false,'membership is checked before any module is copied');
     if(shape==='file')assert.equal(readFileSync(join(f.source,name),'utf8'),'untracked source bytes');
   }
@@ -331,25 +300,12 @@ test('a non-JavaScript reader adapter supplies the same data declarations',t=>{
   assert.deepEqual(JSON.parse(readFileSync(join(f.destination,FIXTURE_INPUT_MANIFEST),'utf8')),{version:1,data:[{directory:'data',fixtureOwner:'foreign harness cases',readers:['harness.json']}]});
 });
 
-test('a namespace mirror reuses exact source links and copies declared assets outside it',t=>{
-  const f=fixture(t);
-  f.write('tooling/entry.ts',"export const input=new URL('../results/input.json',import.meta.url);");
-  f.write('results/input.json','{"owned":true}\n');
-  mkdirSync(f.destination);symlinkSync(join(f.source,'tooling'),join(f.destination,'tooling'),'dir');
-  const before=readFileSync(join(f.source,'tooling/entry.ts'));
-  assert.throws(()=>copyModuleClosure(['tooling/entry.ts'],f.destination,{sourceRoot:f.source}),/parent is not a directory/);
-  assert.deepEqual(copyModuleClosure(['tooling/entry.ts'],f.destination,{sourceRoot:f.source,reuseSourceLinks:true}),['results/input.json','tooling/entry.ts']);
-  assert.equal(lstatSync(join(f.destination,'results/input.json')).isSymbolicLink(),false);
-  assert.deepEqual(readFileSync(join(f.destination,'results/input.json')),readFileSync(join(f.source,'results/input.json')));
-  assert.deepEqual(readFileSync(join(f.source,'tooling/entry.ts')),before,'the linked source was never written');
-});
-
-test('namespace reuse never writes a missing input through a linked parent',t=>{
+test('staging never writes a missing input through a linked parent',t=>{
   const f=fixture(t),foreign=join(dirname(f.destination),'foreign');
   f.write('entry.ts',"export const input=new URL('./results/input.json',import.meta.url);");
   f.write('results/input.json','{}');
   mkdirSync(f.destination);mkdirSync(foreign);symlinkSync(foreign,join(f.destination,'results'),'dir');
-  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source,reuseSourceLinks:true}),/parent is not a directory/);
+  assert.throws(()=>copyModuleClosure(['entry.ts'],f.destination,{sourceRoot:f.source}),/parent is not a directory/);
   assert.equal(existsSync(join(foreign,'input.json')),false);
 });
 

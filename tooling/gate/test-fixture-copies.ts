@@ -6,14 +6,9 @@ import {moduleClosure} from './module-closure.ts';
 import type {Node} from 'typescript/ast';
 import {SourceFacts} from './source-facts.ts';
 
-// These fixtures copy a complete discovered namespace or compare bytes without
-// executing the copies. They have no selected dependency list to go stale.
+// These fixtures copy bytes without executing the copies.
 export const FIXTURE_COPY_EXCLUSIONS:Readonly<Record<string,string>>={
  'tooling/bench/compile-producer.test.ts':'Digest-input byte copies; copied modules are never executed.',
- 'tooling/census/sampling-cli.test.ts':'Discovers every tooling directory and mirrors the whole namespace.',
- 'tooling/census/typescript-record-cli.test.ts':'Mirrors the entire tooling namespace.',
- 'tooling/bench/build-records.test.ts':'Discovers every tooling directory; no selected dependency list.',
- 'tooling/differential/oracle-dependencies.test.ts':'Mirrors the entire tooling namespace.',
 };
 // Single entry scripts are checked, not assumed, to have no relative imports
 // or named assets. Adding a dependency makes their raw copy an audit failure.
@@ -25,7 +20,7 @@ export type FixtureCopy={file:string;line:number;source:string;input:string};
 export function inspectFixtureCopies(rootDirectory:string,file:string,text:string,tree:Node|SourceFacts):FixtureCopy[]{
  if(file==='tooling/gate/module-closure-fixture.ts')return [];
  const facts=tree instanceof SourceFacts?tree:new SourceFacts(file,text,tree),ast=facts.ast;
- const {parents,calls}=facts;
+ const {calls}=facts;
  const code=(node:Node)=>facts.code(node);
  const binding=(node:Node)=>facts.binding(node,false);
  const unwrap=(node:Node)=>facts.unwrap(node);
@@ -100,29 +95,10 @@ export function inspectFixtureCopies(rootDirectory:string,file:string,text:strin
    const module=/\.[cm]?[jt]sx?$/.test(part);
    if(extname(part)&&!module&&!part.includes('__unknown__'))continue;
    if(called.includes('writeFile')&&!module&&!part.includes('__unknown__'))continue;
-   // Data, shell entry scripts, package installs and whole-namespace mirrors
-   // are explicit inputs. Relative JS imports are the closure owner's job.
+   // Data, shell entry scripts and package installs are explicit inputs.
+   // Relative JS imports are the closure owner's job.
    if(/\.(?:json|sh|txt|tsv|md)$/.test(part)||part.includes('/node_modules/'))continue;
-   const reason=FIXTURE_COPY_EXCLUSIONS[file];
-   if(reason){
-    if(file==='tooling/bench/compile-producer.test.ts')continue;
-    // Only a loop over the complete discovered namespace gets this exemption.
-    // A selected array in the same fixture remains an error.
-    let at:Node|undefined=call,whole=false;
-    while(at){
-     if(ast.isForOfStatement(at)){
-      let entries=unwrap(at.expression);
-      for(let n=0;n<12&&ast.isIdentifier(entries);n++){const value=binding(entries);if(!value)break;entries=unwrap(value.value);}
-      if(ast.isCallExpression(entries)&&name(entries.expression)==='fs.readdirSync'&&entries.arguments[0])
-       for(const directory of paths(entries.arguments[0])){
-        const prefix=relative(rootDirectory,directory).split(sep).join('/');
-        if((prefix==='tooling'||prefix.startsWith('tooling/'))&&part.startsWith(prefix+'/'))whole=true;
-       }
-     }
-     at=parents.get(at);
-    }
-    if(whole)continue;
-   }
+   if(Object.hasOwn(FIXTURE_COPY_EXCLUSIONS,file))continue;
    const key=String(call.pos)+':'+input;if(seen.has(key))continue;seen.add(key);
    found.push({file,line:facts.line(call.pos),source:code(call).replace(/\s+/g,' ').slice(0,240),input:part});
   }

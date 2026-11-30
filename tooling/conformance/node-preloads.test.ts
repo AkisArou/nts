@@ -1,9 +1,11 @@
 import {ORACLE_EXECUTION_FILES} from '../differential/oracle-runtime.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
+import {fileInput} from '../gate/reader-inputs/main.ts';
+import {linkFixtureInputs} from './fixture-workspace.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import * as oracleOwner from '../differential/oracle-emit.ts';
 import assert from 'node:assert/strict';
-import {chmodSync,readdirSync,cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {chmodSync,readdirSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {spawnSync,type SpawnSyncOptionsWithStringEncoding,type SpawnSyncReturns} from 'node:child_process';
 import {OracleWorker,prepareOracle,oracleExecution as newOracleExecution,oracleLoaderReady,oracleRuntimeFile,finishOracleSnapshot} from '../differential/oracle-emit.ts';
 import {REPOSITORY} from '../differential/oracle-services.ts';
@@ -42,12 +44,24 @@ const executions=new Set<ReturnType<typeof newOracleExecution>>();
 function oracleExecution(...args:Parameters<typeof newOracleExecution>){const execution=newOracleExecution(...args);executions.add(execution);return execution;}
 afterEach(()=>{const close=Reflect.get(oracleOwner,'closeOracleExecution');if(typeof close==='function')for(const execution of executions)close(execution);executions.clear();});
 
-function fixture(t:TestContext,{runner=false}:{runner?:boolean}={}){
+function fixture(t:TestContext,{runner=false,upstreamText=false}:{runner?:boolean;upstreamText?:boolean}={}){
   const root=mkdtempSync(join(tmpdir(),'nts-node-preloads-'));t.after(()=>removeOracleSnapshot(root));
   const write=(file:string,body:string)=>{file=join(root,file);mkdirSync(dirname(file),{recursive:true});writeFileSync(file,body);};
   if(runner){
-    copyModuleClosure([relative(REPOSITORY,fileURLToPath(new URL('./run.mjs',import.meta.url)))],root);
-    copyModuleClosure(ORACLE_EXECUTION_FILES.map(name=>'tooling/differential/'+name),root);
+    copyModuleClosure([
+      relative(REPOSITORY,fileURLToPath(new URL('./run.mjs',import.meta.url))),
+      ...ORACLE_EXECUTION_FILES.map(name=>'tooling/differential/'+name),
+      {kind:'file',url:fileInput(new URL('../../package.json',import.meta.url))},
+      {kind:'file',url:fileInput(new URL('../../tsconfig.fixtures.json',import.meta.url))},
+      {kind:'file',url:fileInput(new URL('../../tsconfig.base.json',import.meta.url))},
+    ],root);
+    linkFixtureInputs(REPOSITORY,root,['node_modules']);
+    mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
+    if(upstreamText){
+      const file='third_party/node/test/fixtures/utf8_test_text.txt';
+      mkdirSync(dirname(join(root,file)),{recursive:true});
+      copyFileSync(join(REPOSITORY,file),join(root,file));
+    }
   }else write('tooling/conformance/run-one.mjs',"export {};\n");
   for(const name of ['subject','sibling']){write(`runtime/node/${name}/src/main.ts`,'export const value:number=1;\n');write(`runtime/node/${name}/tsconfig.json`,'{"files":["src/main.ts"]}');}
   return {root,write};
@@ -125,19 +139,13 @@ test('unknown global groups retain the runtime error and are rejected by prepara
 
 
 test('the actual runner drains nested loader events and keeps the following file independent',t=>{
-  const {root,write}=fixture(t,{runner:true});
+  const {root,write}=fixture(t,{runner:true,upstreamText:true});
   // A closed failure is an evictable cache. This fixture owns its registry;
   // concurrent real runs must never decide whether its retained image exists.
   const home=join(root,'home'),neighbor=join(root,'neighbor-home');
   mkdirSync(home);mkdirSync(neighbor);
   const env={...fixtureEnvironment(t),HOME:home};
   // These are the production consumers, not a fake launcher or status reader.
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
-  mkdirSync(join(root,'third_party/node/test/fixtures'),{recursive:true});
-  cpSync(join(REPOSITORY,'third_party/node/test/fixtures/utf8_test_text.txt'),join(root,'third_party/node/test/fixtures/utf8_test_text.txt'));
   write('runtime/node/subject/src/main.ts','enum E {Answer=42} export function answer():number{return E.Answer;}\n');
   write('runtime/node/subject/tsconfig.json',JSON.stringify({extends:join(root,'tsconfig.fixtures.json'),files:['src/main.ts']}));
   write('runtime/node/subject/test/00-child.js',`
@@ -220,12 +228,7 @@ test('a newly nearer project config invalidates the prepared discovery decision'
 });
 
 test('a no-execArgv child validates copied infrastructure before its top-level code runs',async t=>{
-  const {root,write}=fixture(t,{runner:true});
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});mkdirSync(join(root,'third_party/node/test/fixtures'),{recursive:true});
-  cpSync(join(REPOSITORY,'third_party/node/test/fixtures/utf8_test_text.txt'),join(root,'third_party/node/test/fixtures/utf8_test_text.txt'));
+  const {root,write}=fixture(t,{runner:true,upstreamText:true});
   write('runtime/node/subject/src/main.ts','export const value:number=1;\n');
   write('runtime/node/subject/tsconfig.json',JSON.stringify({extends:join(root,'tsconfig.fixtures.json'),files:['src/main.ts']}));
   write('runtime/node/subject/test/control.js',"const assert=require('node:assert/strict'),fixtures=require('../common/fixtures');assert.equal(require('subject').value,1);assert.equal(fixtures.utf8TestText,fixtures.readSync('utf8_test_text.txt','utf8'));assert.equal(fixtures.utf8TestTextPath,fixtures.path('utf8_test_text.txt'));\n");
@@ -302,12 +305,7 @@ test('all Node harness plans enroll each declared TS entry in its nearest ordina
 
 
 test('a distinct sibling child receives exact scope through its private parent handle',async t=>{
-  const {root,write}=fixture(t,{runner:true});
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});mkdirSync(join(root,'third_party/node/test/fixtures'),{recursive:true});
-  cpSync(join(REPOSITORY,'third_party/node/test/fixtures/utf8_test_text.txt'),join(root,'third_party/node/test/fixtures/utf8_test_text.txt'));
+  const {root,write}=fixture(t,{runner:true,upstreamText:true});
   write('runtime/node/subject/src/main.ts','export const value:number=19;\n');
   write('runtime/node/subject/tsconfig.json',JSON.stringify({extends:join(root,'tsconfig.fixtures.json'),files:['src/main.ts']}));
   const child="require('node:assert/strict').equal(require('subject').value,19);console.log('delegated child executed');require('node:fs').appendFileSync(process.env.NTS_ORACLE_EMIT_STATUS,JSON.stringify({version:1,status:'instrument',reason:'delegated child control'})+'\\n');\n";
@@ -332,10 +330,6 @@ test('a distinct sibling child receives exact scope through its private parent h
 
 test('the actual runner retains a complete pre-result failure beside its short summary',t=>{
   const {root,write}=fixture(t,{runner:true}),message='pre-result cause '+'.'.repeat(160)+' exact-terminal-cause';
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
   write('tooling/conformance/run-one.mjs','throw Error('+JSON.stringify(message)+');\n');
   write('runtime/node/subject/src/main.ts','export const value:number=19;\n');
   write('runtime/node/subject/tsconfig.json',JSON.stringify({extends:join(root,'tsconfig.fixtures.json'),files:['src/main.ts']}));
@@ -348,13 +342,7 @@ test('the actual runner retains a complete pre-result failure beside its short s
 
 
 test('the prepared runner preserves authored origins and infrastructure source identity',t=>{
-  const {root,write}=fixture(t,{runner:true});
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
-  mkdirSync(join(root,'third_party/node/test/fixtures'),{recursive:true});
-  cpSync(join(REPOSITORY,'third_party/node/test/fixtures/utf8_test_text.txt'),join(root,'third_party/node/test/fixtures/utf8_test_text.txt'));
+  const {root,write}=fixture(t,{runner:true,upstreamText:true});
   write('third_party/node/test/common/index.js',"throw Error('the original common helper must be substituted');\n");
   write('third_party/node/test/common/index.mjs',"import './index.js'; export const mustCall=()=>{throw Error('original common helper executed');};\n");
   write('runtime/node/subject/src/main.ts','export function answer():number{return 42;}\n');
@@ -379,13 +367,7 @@ test('the prepared runner preserves authored origins and infrastructure source i
 
 test('the module runner finalizes the original snapshot before any measured report',async t=>{
   for(const mutation of ['none','original-source','original-listing','omit-finalizer'] as const)await t.test(mutation,()=>{
-    const {root,write}=fixture(t,{runner:true});
-
-    for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-    symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-    mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
-    mkdirSync(join(root,'third_party/node/test/fixtures'),{recursive:true});
-    cpSync(join(REPOSITORY,'third_party/node/test/fixtures/utf8_test_text.txt'),join(root,'third_party/node/test/fixtures/utf8_test_text.txt'));
+    const {root,write}=fixture(t,{runner:true,upstreamText:true});
     write('runtime/node/subject/src/main.ts','export const value=19;\n');
     write('runtime/node/subject/tsconfig.json',JSON.stringify({extends:join(root,'tsconfig.fixtures.json'),files:['src/main.ts']}));
     const change=mutation==='original-source'
@@ -416,10 +398,6 @@ test('the module runner finalizes the original snapshot before any measured repo
 
 function workerFixture(t:TestContext){
   const {root,write}=fixture(t,{runner:true});
-
-  for(const file of ['package.json','tsconfig.fixtures.json','tsconfig.base.json'])cpSync(join(REPOSITORY,file),join(root,file));
-  symlinkSync(join(REPOSITORY,'node_modules'),join(root,'node_modules'));
-  mkdirSync(join(root,'third_party/node/test/parallel'),{recursive:true});
   write('third_party/node/package.json','{"type":"commonjs"}\n');
   write('third_party/node/test/fixtures/utf8_test_text.txt','owned guard data\n');
   write('third_party/node/test/common/index.js','module.exports={value:19};\n');

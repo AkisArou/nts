@@ -47,9 +47,9 @@ test('data, package installs and already-staged mutations stay explicit inputs',
  assert.deepEqual(inspect(imports+`copyFileSync(join(ROOT,'tooling/gate/data.json'),'/fixture/data.json');copyFileSync('/toolchains/node/index.js','/fixture/node_modules/x/index.js');copyModuleClosure(['tooling/gate/entry.ts'],'/fixture');const source=readFileSync('/fixture/tooling/gate/entry.ts','utf8');writeFileSync('/fixture/tooling/gate/entry.ts',source.replace('one','two'));`),[]);
 });
 
-test('a whole-namespace exclusion cannot authorize a selected dependency list',()=>{
+test('the source audit rejects a whole tooling namespace mirror',()=>{
  const file='tooling/census/sampling-cli.test.ts';
- assert.deepEqual(inspect(imports+`for(const name of readdirSync(join(ROOT,'tooling')))symlinkSync(join(ROOT,'tooling',name),join('/fixture/tooling',name));`,file),[]);
+ assert.equal(inspect(imports+`for(const name of readdirSync(join(ROOT,'tooling')))symlinkSync(join(ROOT,'tooling',name),join('/fixture/tooling',name));`,file).length,1);
  assert.equal(inspect(imports+`for(const name of ['gate','census'])symlinkSync(join(ROOT,'tooling',name),join('/fixture/tooling',name));`,file).length,2);
 });
 

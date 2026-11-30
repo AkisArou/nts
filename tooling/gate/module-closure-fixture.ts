@@ -52,10 +52,7 @@ export type FixtureClosureOptions = ModuleClosureOptions & {link?: boolean;
   /** These already-populated directories belong to this fixture, at the same
    * relative position as a production-declared data input. Values name owners,
    * never another source path or a list of module dependencies. */
-  dataNamespaces?:Readonly<Record<string,string>>;
-  /** A whole namespace mirror already links these exact source inputs. Reuse
-   * them read-only; missing inputs still require owned, real parent folders. */
-  reuseSourceLinks?:boolean};
+  dataNamespaces?:Readonly<Record<string,string>>};
 
 export const FIXTURE_INPUT_MANIFEST='.nts-fixture-inputs.json';
 type FixtureDataInput={directory:string;fixtureOwner:string;readers:string[]};
@@ -82,7 +79,7 @@ function readFixtureInputs(destination:string):FixtureInputManifest{
   return {version:1,data};
 }
 
-function fixtureData(snapshot:InputSnapshot,destination:string,source:string,options:Pick<FixtureClosureOptions,'dataNamespaces'|'link'|'reuseSourceLinks'>,fixtureEntries:Set<string>){
+function fixtureData(snapshot:InputSnapshot,destination:string,source:string,options:Pick<FixtureClosureOptions,'dataNamespaces'|'link'>,fixtureEntries:Set<string>){
   const declared=new Map<string,Set<string>>();
   for(const row of snapshot.directories)if(row.kind==='data'){
     // An AST declaration can describe a child fixture's own destination. Only
@@ -105,15 +102,11 @@ function fixtureData(snapshot:InputSnapshot,destination:string,source:string,opt
     if((under(previous,directory)||under(directory,previous))&&!selected.has(previous))throw Error('fixture data namespace already has an owner; repeat its explicit grant: '+previous);
   }
   const granted=(name:string)=>names.some(directory=>under(directory,name));
-  const overlapsGrant=(name:string)=>names.some(directory=>under(directory,name)||under(name,directory));
-  const sourceDirectory=(name:string,path:string)=>options.reuseSourceLinks&&!overlapsGrant(name)
-    &&realpathSync(path)===join(source,name)&&info(join(source,name))?.isDirectory();
   function privateTree(directory:string):void{
     let parent=destination;
     for(const part of ['',...directory.split('/')]){
       parent=join(parent,part);const stat=info(parent);
-      if(stat&&(!stat.isDirectory()||stat.isSymbolicLink())
-        &&!(stat.isSymbolicLink()&&sourceDirectory(relative(destination,parent).split(sep).join('/'),parent)))throw Error('fixture data namespace has an unowned parent: '+directory);
+      if(stat&&!stat.isDirectory())throw Error('fixture data namespace has an unowned parent: '+directory);
     }
     const expected=new Set(snapshot.files.filter(file=>under(directory,file))),allowedDirectories=new Set<string>([directory]);
     for(const file of expected)for(let parent=dirname(file);under(directory,parent);parent=dirname(parent)){allowedDirectories.add(parent);if(parent===directory)break;}
@@ -121,17 +114,16 @@ function fixtureData(snapshot:InputSnapshot,destination:string,source:string,opt
       const path=join(destination,name),stat=info(path);if(!stat)return;
       // Module links always retain their production identity. Unsubstituted
       // data may reuse that exact identity only through the explicit linking
-      // options; a private data grant still owns real paths, never data links.
-      const linkedDirectory=stat.isSymbolicLink()&&sourceDirectory(name,path);
-      if(stat.isSymbolicLink()&&!linkedDirectory){
-        if((owned.has(name)||!granted(name)&&(options.link||options.reuseSourceLinks))
+      // option; a private data grant still owns real paths, never data links.
+      if(stat.isSymbolicLink()){
+        if((owned.has(name)||!granted(name)&&options.link)
           &&realpathSync(path)===join(source,name)&&info(join(source,name))?.isFile()){
           if(!expected.has(name))throw Error('fixture data input needs an explicit namespace grant: '+name);
           return;
         }
         throw Error('fixture data namespace contains an unowned path: '+name);
       }
-      const isDirectory=stat.isDirectory()||linkedDirectory;
+      const isDirectory=stat.isDirectory();
       if(!stat.isFile()&&!isDirectory)throw Error('fixture data namespace contains an unowned path: '+name);
       if(!granted(name)&&!(isDirectory?allowedDirectories:expected).has(name))throw Error('fixture data input needs an explicit namespace grant: '+name);
       if(isDirectory){for(const entry of readdirSync(path))walk(name+'/'+entry);return;}
@@ -225,7 +217,6 @@ export function copyModuleClosure(entries: readonly InputEntry[], root: string, 
     return {name,from,to};
   });
   for(const {name,from,to}of inputs){
-    if(options.reuseSourceLinks&&info(to)&&realpathSync(to)===from)continue;
     let parent = destination;
     for (const part of ["", ...relative(destination, dirname(to)).split(sep).filter(Boolean)]) {
       parent = join(parent, part);
@@ -243,7 +234,7 @@ export function copyModuleClosure(entries: readonly InputEntry[], root: string, 
   }
   fixtureMetadata(staged,destination,dataNamespaces,fixtureEntries,data.publish||data.manifest.data.length>0);
   if(data.publish)durableRecord(join(destination,FIXTURE_INPUT_MANIFEST),data.manifest);
-  replayFixtureReaderObservations(staged,source,destination,fixtureEntries,!!(options.link||options.reuseSourceLinks));
+  replayFixtureReaderObservations(staged,source,destination,fixtureEntries,!!options.link);
   return files;
 }
 

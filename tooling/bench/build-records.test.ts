@@ -1,3 +1,4 @@
+import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {assertFramedSearch} from "../full-check/culprit-history-fixture.ts";
 import {framedFailureIdentity} from "../gate/failure-identity.ts";
@@ -5,7 +6,7 @@ import {fixtureInput} from '../gate/reader-inputs/main.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,20 +84,15 @@ test("compile observations retain defects and reject incomplete instruments", as
 test("the compile CLI records one compile at a time and four at once alike, checks changed outcomes, and refuses non-pins and resource stops", async t => {
   const repository = fileURLToPath(new URL("../../", import.meta.url));
   const scratch = testScratch(t, "benchmark-record-cli");
-  const root = join(scratch, "fixture"); mkdirSync(join(root, "tooling/bench"), { recursive: true });
-  for (const entry of readdirSync(join(repository, "tooling"))) if (entry !== "bench") symlinkSync(join(repository, "tooling", entry), join(root, "tooling", entry));
-  for (const entry of readdirSync(join(repository, "tooling/bench"))) {
-    if (entry === "build-records.ts") copyFileSync(join(repository, "tooling/bench", entry), join(root, "tooling/bench", entry));
-    else symlinkSync(join(repository, "tooling/bench", entry), join(root, "tooling/bench", entry));
-  }
-  symlinkSync(join(repository, "node_modules"), join(root, "node_modules"));
+  const root = join(scratch, "fixture");
+  linkFixtureInputs(repository, root, ["node_modules"]);
   writeFileSync(join(root, "tsconfig.fixtures.json"), '{"compilerOptions":{"target":"ESNext","noEmit":true}}');
   for (const name of ["control", "subject", "root-coverage"]) {
     mkdirSync(join(root, "benchmarks/cases", name), { recursive: true });
     writeFileSync(join(root, "benchmarks/cases", name, "case.ts"), "export function run() { return 1; }");
   }
   writeFileSync(join(root, "benchmarks/cases/root-coverage/unimported.ts"), "export const sibling = 1;\n");
-  copyModuleClosure([fixtureInput(new URL('./build-records.ts',import.meta.url),{dataNamespaces:{"benchmarks/cases":"benchmark compile CLI control"}})],root,{reuseSourceLinks:true});
+  copyModuleClosure([fixtureInput(new URL('./build-records.ts',import.meta.url),{dataNamespaces:{"benchmarks/cases":"benchmark compile CLI control"}})],root);
   assert.deepEqual(readdirSync(join(root,"benchmarks/cases")).sort(),["control","root-coverage","subject"]);
   const git = (args: string[]) => {
     const result = spawnSync("git", gitArguments(args), {env:fixtureEnvironment(t), cwd: root, encoding: "utf8" }); assert.equal(result.status, 0, result.stdout + result.stderr); return result.stdout.trim();
@@ -454,7 +450,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   write("runtime/control.ts","export const input=1;\n");
   assert.deepEqual(readdirSync(join(root,'benchmarks/cases')).sort(),['control','subject'],'the fixture has no production case population');
   assert.ok(placed.includes('tooling/bench/build-records.ts'));
-  symlinkSync(fileURLToPath(new URL('../../node_modules',import.meta.url)),join(root,"node_modules"));
+  linkFixtureInputs(fileURLToPath(new URL('../../',import.meta.url)),root,["node_modules"]);
   const {benchmarkIdentities,CASE_INPUTS}=await import('./build-records.ts'),{compileKey}=await import('./compile-producer.ts');
   const {moduleGraph}=await import('../gate/module-closure.ts');
   const {pathToFileURL}=await import('node:url');
