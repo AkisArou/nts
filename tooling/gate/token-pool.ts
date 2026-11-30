@@ -30,6 +30,8 @@ type TokenOptions={
 export type TokenPool={
   addr:string|null;server:Server|null;held:Map<string,number>;sized:Map<string,{count:number;bytes:number}>;
   peak:Map<string,number>;used:Map<string,number>;total:number;waiting:TokenRequest[];active:Set<TokenRequest>;last:number;
+  /** Requests through each step's first exhausted bypass barrier, inclusive. */
+  offers():Iterable<TokenRequest>;
   account():void;grant():void;start():Promise<string|null>;cancel():void;close():void;closed:Promise<void>;
 };
 
@@ -42,6 +44,14 @@ export function createTokenPool({width,free,claim,eligible=()=>true,answering=()
   const backfills=new WeakMap<TokenRequest,number>();
   const barriersActive=new Set<TokenRequest>();
   const pool:TokenPool={addr:null,server:null,held:new Map(),sized:new Map(),peak:new Map(),used:new Map(),total:0,waiting:[],active:new Set(),last:now(),
+    *offers(){
+      const blocked=new Set<string>();
+      for(const request of pool.waiting){
+        if(blocked.has(request.step))continue;
+        yield request;
+        if(backfills.get(request)===0)blocked.add(request.step);
+      }
+    },
     account:()=>{},grant:()=>{},start:async()=>null,closed,
     cancel:()=>{if(cancelled)return;cancelled=true;for(const request of pool.waiting){
       endBarrier(request,'shutdown');request.sock.end('error: token pool is shutting down\n');
@@ -76,17 +86,14 @@ export function createTokenPool({width,free,claim,eligible=()=>true,answering=()
     return left;
   };
   const candidates=()=>{
-    const oldest=new Map<string,number>(),chosen=new Map<string,TokenRequest>(),asked=new Map<string,boolean>(),barriers=new Set<string>();
-    for(const w of pool.waiting){
+    const oldest=new Map<string,number>(),chosen=new Map<string,TokenRequest>(),asked=new Map<string,boolean>();
+    for(const w of pool.offers()){
       if(!oldest.has(w.step))oldest.set(w.step,w.since);
-      if(chosen.has(w.step)||barriers.has(w.step))continue;
+      if(chosen.has(w.step))continue;
       const key=`${w.step}\0${w.bytes??''}`;
       if(!asked.has(key))asked.set(key,eligible(w.step,w.bytes,w));
       if(asked.get(key))chosen.set(w.step,w);
-      else if(cohort(w)===0){
-        barriers.add(w.step);
-        if(!barriersActive.has(w)){barriersActive.add(w);trace('token.barrier.begin',w);}
-      }
+      else if(cohort(w)===0&&!barriersActive.has(w)){barriersActive.add(w);trace('token.barrier.begin',w);}
     }
     return {oldest,chosen};
   };

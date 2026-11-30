@@ -293,14 +293,28 @@ type MemoryStep = { name: string; verdict: string; reason?: string; started_at: 
 /** The peak a history holds for a step to reserve `bytes`, a whole MiB of at least 128: 1.25 times it, rounded up to a MiB. */
 const peakFor = (bytes: number) => Math.floor(bytes / 1.25);
 
-// Exits once its argument exists, or, with --entry, once the ledger directory
-// it names holds a request: the fixture's steps wait on events, never on time.
-const UNTIL = `import { existsSync, mkdirSync, readdirSync, watch } from "node:fs";
+// Exits once its argument exists, the directory holds a live --entry, or
+// --growth-record sees the ledger's durable observation of a growth wait.
+const UNTIL = `import { existsSync, mkdirSync, readFileSync, readdirSync, watch } from "node:fs";
 import { dirname } from "node:path";
-const [path, kind] = process.argv.slice(2), dir = kind === "--entry" ? path : dirname(path);
+import { waitFor } from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
+const [path, kind] = process.argv.slice(2), dir = kind ? path : dirname(path);
 mkdirSync(dir, { recursive: true });
-const ready = () => kind === "--entry" ? readdirSync(path).some(name => name.endsWith(".json")) : existsSync(path);
-await new Promise(resolve => { const watcher = watch(dir, () => { if (ready()) { watcher.close(); resolve(); } }); if (ready()) { watcher.close(); resolve(); } });
+const ready = () => {
+  if (kind === "--entry") return readdirSync(dir).some(name => name.endsWith(".json"));
+  if (kind !== "--growth-record") return existsSync(path);
+  return readdirSync(dir).some(name => name.endsWith(".jsonl") &&
+    readFileSync(dir + "/" + name, "utf8").split("\\n").slice(0, -1).some(line => {
+      const row = JSON.parse(line);
+      return row.kind === "wait" && row.request.grows !== null && !row.request.fits;
+    }));
+};
+if (kind === "--growth-record") await waitFor("an unfittable growth wait record", ready, { timeoutMs: 15_000 });
+else await new Promise(resolve => {
+  const check = () => { if (ready()) { watcher.close(); resolve(); } };
+  const watcher = watch(dir, check);
+  check();
+});
 `;
 
 type MemoryFixture = {
@@ -374,8 +388,15 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
       if(excessGrowth){
         const condition='(bytes < growth.bytes || yielding && !growth.draining) && !growth.withdrawn';
         const end='    return;\n  }\n  if (bytes <= 0 || yielding && !draining) return;';
-        assert.ok(source.includes(condition)&&source.includes(end),'the growth replay follows the current ticket owner');
-        if(excessGrowth==='before')source=source.replace(condition,'(need <= 0 || yielding && !growth.draining) && !growth.withdrawn');
+        const entry='async function reserveMemory() {';
+        assert.ok(source.includes(condition)&&source.includes(end)&&source.includes(entry),'the growth replay follows the current ticket owner');
+        if(excessGrowth==='before')source=source.replace(condition,'(target <= reserved() || yielding && !growth.draining) && !growth.withdrawn');
+        // The full ticket is attainable, but a different admitted job has a
+        // promise in front of it. The smaller replacement still fits now.
+        source=source.replace(entry,entry+`
+  const competing = await reserve({bytes:3*GiB,what:"fixture competing reservation",priority:PRIORITY},{env});
+  registerCommandCloser("fixture competing reservation",{close:async()=>{competing.release();await competing.closed;}});
+`);
         source=source.replace(end,`    if(u.bytes===0 && bytes>0 && growth.bytes>bytes){
       process.stdout.write('control: growth observed '+JSON.stringify({reserved:reserved(),wanted:memoryWanted,queued:growth.bytes,useful:bytes,withdrawn:growth.withdrawn})+'\\n');
       if(!growth.withdrawn)stop('control: stale queued growth exceeds current demand');
@@ -383,8 +404,8 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
 `+end);
       }
       if(handoffBarrier){
-        const entry='function adjustMemory() {',shrink='reservation.shrink(back).catch',growth='  let need = yielding ? drainTarget - reserved()\n    : Math.max(memoryWanted - reserved(), tokenShort(u),u.bytes+withholdBytes-reserved());';
-        const protectedBack='Math.floor((reserved() - Math.max(memoryWanted, drainTarget + withholdBytes, u.bytes + withholdBytes + 2 * BLOCK)) / BLOCK) * BLOCK';
+        const entry='function adjustMemory() {',shrink='reservation.shrink(back).catch',growth='  const target = yielding ? drainTarget';
+        const protectedBack='Math.floor((reserved() - keep) / BLOCK) * BLOCK';
         assert.ok(source.includes(entry)&&source.includes(shrink)&&source.includes(growth)&&source.includes(protectedBack),'handoff control follows the real retention and growth');
         // The before arm mutates this private closure copy, never the tree's
         // runner. Commit the fix before running the retained negative control.
@@ -509,9 +530,9 @@ test("steps whose memory together is more than the run can reserve run one after
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
-  # Started first, it keeps its memory until the run has asked the ledger for
-  # records' as well, and been told to wait.
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/ledger/waiting" --entry ;;
+  # Keep format's memory until the ledger records the unattainable request.
+  # The ticket itself can disappear before the child reads the directory.
+  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/ledger/history" --growth-record ;;
 esac
 ` });
   assert.equal(result.status, 0, output);
@@ -527,7 +548,7 @@ esac
 
 for(const arm of ['before','after']as const)test(`excess queued growth is replaced after running work drains (${arm})`,t=>{
   const {result,summary,output}=memoryRun(t,{
-    steps:'format records',availableKiB:22.5*2**20,excessGrowth:arm,
+    steps:'format records',availableKiB:24*2**20,excessGrowth:arm,
     rows:{format:{slots:1,reserve:10,bound:60},records:{slots:1,reserve:11,bound:60}},
     times:'format\t100\t200\t1\nrecords\t100\t100\t1\n',
     payload:`case $1 in

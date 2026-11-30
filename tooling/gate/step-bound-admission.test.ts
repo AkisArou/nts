@@ -1,5 +1,5 @@
 import { startTestUnit, testUserManager } from "./test-unit.ts";
-import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
+import {declareOwnMembers,fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
 // A real tokened step waits past its execution allowance without spending
@@ -31,11 +31,13 @@ function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling") {
   const owner=requireOwnUnit();
   const own=newTestScratch("bound-admission"),root=join(own,"repo"),gate=join(root,"tooling/gate");
   const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit=`nts-test-bound-admission-${randomUUID()}.service`;
-  let cancel:AbortController|undefined,holder:Reservation|undefined;
+  let cancel:AbortController|undefined,holder:Reservation|undefined,blocker:Reservation|undefined;
   let stopRunner:(()=>Promise<void>)|undefined;
+  const resume=async()=>{blocker?.release();await blocker?.closed;};
   t.after(async()=>{
     try {
       cancel?.abort();holder?.release();await holder?.closed;
+      await resume();
     } finally {
       try {
         await stopRunner?.();
@@ -104,10 +106,11 @@ ${mode==="active"
 `);
   const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const memoryDir=join(own,"memory");
-  const setAvailable=(availableGiB:number)=>gateFixtureMemory(memoryDir,root,{
-    availableKiB:availableGiB*2**20,totalKiB:16*2**20,clock:{kind:"file",file:clock},
+  const memory=gateFixtureMemory(memoryDir,root,{
+    availableKiB:(mode==="active"?16:4.25)*2**20,totalKiB:16*2**20,clock:{kind:"file",file:clock},
   });
-  const memory=setAvailable(mode==="active"?16:3.25);
+  // The blocker belongs to this test file's scope, outside the fixture runner.
+  declareOwnMembers(memory,[process.pid]);
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   assert.equal(writeCostHistory(historyFile(memory),{steps:[{name:STEP,memory:{unit:"token",peak:Math.floor(2*GiB/1.25)}}],
     jobs:[{key:"oracle-dependency-capture",basis:"job",width:1,peak:1}]}),undefined);
@@ -150,11 +153,20 @@ ${mode==="active"
     assert.ok(stop.status===0||stop.stderr.includes(`Unit ${unit} not loaded.`),stop.stderr);
     await finish();
   };
-  return {run,go,entered,memory,wait,observation,evidence,finish,resume:()=>setAvailable(16),
+  const waitForTicket=async(what:string,select:(row:ReturnType<typeof readLedger>["waiting"][number])=>boolean)=>{
+    await wait(what,()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>select(row)&&row.fits===true));
+    assert.ok(blocker?.active(),"the attainable ticket waits while the blocker holds its promise");
+  };
+  return {run,go,entered,memory,wait,observation,evidence,finish,resume,
+    waitForGrowth:()=>waitForTicket("the attainable growth request to wait",row=>row.grows!==null),
     start:async()=>{
       await wait("the paused payload's ready event",()=>existsSync(ready));
       await wait("the runner's initial bound observation",()=>observation()?.now===0);
       assert.equal(observation()?.used_s,0);
+      if(mode!=="active"){
+        // The 2 GiB lease fits beyond the floor once this promise is returned.
+        blocker=await reserve({bytes:GiB,priority:mode==="priority"?"landing":"agent",what:"admission blocker"},{env:memory,used:()=>0,report:()=>{}});
+      }
     },
     advance:async(now:number)=>{
       writeFileSync(clock+".next",String(now));renameSync(clock+".next",clock);
@@ -163,11 +175,10 @@ ${mode==="active"
     },
     preempt:async()=>{
       cancel=new AbortController();
-      // This fits when the run gives its unused forecast back, but not
-      // beside its live use and margin. An impossible request cannot outrank.
-      const pending=reserve({bytes:1.25*GiB,priority:"landing",what:"priority control"},{env:memory,signal:cancel.signal,used:()=>0,report:()=>{}})
+      // The admitted landing promise keeps this ticket queued even if the runner yields.
+      const pending=reserve({bytes:2*GiB,priority:"landing",what:"priority control"},{env:memory,signal:cancel.signal,used:()=>0,report:()=>{}})
         .then(value=>{holder=value;},error=>{if(!cancel!.signal.aborted)throw error;});
-      await wait("the higher priority request to wait",()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(r=>r.what==="priority control"));
+      await waitForTicket("the attainable higher priority request to wait",row=>row.what==="priority control");
       return async()=>{cancel!.abort();await pending;holder?.release();await holder?.closed;};
     }};
 }
@@ -178,11 +189,12 @@ for(const mode of ["memory","priority"] as const)test(`a census resumes after a 
   const release=mode==="priority"?await f.preempt():async()=>{};
   writeFileSync(f.go,"go");
   await f.wait(`the broker's ${mode} admission wait`,()=>f.observation()?.waiting===mode);
+  if(mode==="memory")await f.waitForGrowth();
   const elapsed=await f.advance(4500);
   assert.equal(elapsed.used_s,0);
   assert.equal(elapsed.waited_s[mode],4.5);
   assert.equal(elapsed.expired,null);
-  await release();f.resume();
+  await release();await f.resume();
   assert.deepEqual(await f.finish(),[0,null],f.evidence());
   const summary=JSON.parse(readFileSync(join(f.run,"summary.json"),"utf8"));
   assert.equal(summary.steps[0].verdict,"PASS",f.evidence());
@@ -195,7 +207,10 @@ for(const mode of ["memory","priority"] as const)test(`a census resumes after a 
 for(const mode of ["active","ceiling"] as const)test(`${mode==="active"?"a census holding a case":"a waiting census under a landing wall ceiling"} still reaches its bound`,async t=>{
   const f=fixture(t,mode);await f.start();writeFileSync(f.go,"go");
   if(mode==="active")await f.wait("the case's entered event",()=>existsSync(f.entered));
-  else await f.wait("the broker's memory admission wait",()=>f.observation()?.waiting==="memory");
+  else {
+    await f.wait("the broker's memory admission wait",()=>f.observation()?.waiting==="memory");
+    await f.waitForGrowth();
+  }
   const elapsed=await f.advance(mode==="active"?4000:4500);
   assert.equal(elapsed.expired,mode==="active"?"execution_s":"wall_s");
   assert.equal(elapsed.used_s,mode==="active"?4:0);

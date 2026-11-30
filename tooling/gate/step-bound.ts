@@ -68,16 +68,20 @@ export type BoundWait = "memory" | "priority" | "slots" | "frontends" | "disk";
  * landing's ceiling and the full check's run bound still spend its time,
  * since what holds the disk may never end on its own. */
 export function stepBoundWait(state: {
-  elastic: boolean; held: number; outranked: boolean; requests: readonly number[];
+  elastic: boolean; held: number; outranked: boolean; requests: Iterable<number>;
   freeSlots: number; freeFrontends: number; freeBytes: number; disk: boolean;
 }): BoundWait | undefined {
   if (state.disk && (!state.elastic || state.held === 0)) return "disk";
   if (!state.elastic || state.held > 0) return;
   if (state.outranked) return "priority";
-  if (!state.requests.length) return;
-  if (state.freeSlots <= 0) return "slots";
-  if (state.freeFrontends <= 0) return "frontends";
-  if (state.requests.every(bytes => bytes > state.freeBytes)) return "memory";
+  let waitingForMemory = false;
+  for (const bytes of state.requests) {
+    if (state.freeSlots <= 0) return "slots";
+    if (state.freeFrontends <= 0) return "frontends";
+    if (bytes <= state.freeBytes) return;
+    waitingForMemory = true;
+  }
+  if (waitingForMemory) return "memory";
 }
 
 /** A cgroup's CPU counters at one moment: what it ran (cpu.stat usage_usec)

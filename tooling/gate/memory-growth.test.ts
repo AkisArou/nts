@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {readFileSync,rmSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {test} from 'node:test';
+import {test, type TestContext} from 'node:test';
 import {createContext,runInContext} from 'node:vm';
 import {SourceFacts} from './source-facts.ts';
 import {testEnvironment} from './test-environment.ts';
+import {newTestScratch} from './test-scratch.ts';
+import {ownMemory} from './test-memory.ts';
+import {declareOwnMembers} from './test-cgroup-members.ts';
+import {gib,readLedger,reserve,type Decision,type Reservation} from './memory-ledger.ts';
+import {fixedReservation} from './reservation.ts';
+import {waitFor} from './test-wait.ts';
+import {createTokenPool} from './token-pool.ts';
+import {tokenClient} from './tokens.mjs';
 import {peakReservation} from './step-scheduling.ts';
-import {reportMemoryFailure,sampleCgroup,CgroupDeparted,HostObservationError} from './host-observations.ts';
+import {ProgressBound,stepBoundWait} from './step-bound.ts';
+import {reportMemoryFailure,sampleCgroup,CgroupDeparted,HostObservationError,hostObservations} from './host-observations.ts';
 
 const GiB=2**30;
+const MiB=2**20;
 const {API}=createRequire(import.meta.url)('typescript/sync') as typeof import('typescript/sync');
 
 // Execute the production policy with supplied observations and a controlled
@@ -23,6 +33,9 @@ function policy(name='adjustMemory'){
     if(node)return facts.code(node);
     const value=facts.ofKind(facts.ast.SyntaxKind.VariableDeclaration).find(node=>facts.ast.isVariableDeclaration(node)&&facts.ast.isIdentifier(node.name)&&node.name.text===name);
     if(value&&facts.ast.isVariableDeclaration(value)&&value.initializer)return facts.code(value.initializer);
+    const assignment=facts.ofKind(facts.ast.SyntaxKind.BinaryExpression).find(node=>facts.ast.isBinaryExpression(node)
+      &&node.operatorToken.kind===facts.ast.SyntaxKind.EqualsToken&&facts.code(node.left)===name);
+    if(assignment&&facts.ast.isBinaryExpression(assignment))return facts.code(assignment.right);
     const field=facts.ofKind(facts.ast.SyntaxKind.PropertyAssignment).find(node=>facts.ast.isPropertyAssignment(node)&&facts.ast.isIdentifier(node.name)&&node.name.text===name);
     assert.ok(field&&facts.ast.isPropertyAssignment(field));return facts.code(field.initializer);
   }finally{lease.dispose();api.close();}
@@ -38,7 +51,7 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
     stopping:false,summaryWritten:false,yielding:false,outrankedNow:false,drainReturn:null as Promise<void>|null,withholdBytes:0,memoryWanted:21*GiB,phaseReturnBytes:0,
     capacity:32*GiB,BLOCK:GiB,running:new Map<string,{draining:boolean;want:number}>(),auditPending:new Set<string>(),growth:null as null|{bytes:number;draining:boolean;controller:AbortController;withdrawn:boolean},
     memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
-    used:()=>({bytes:0}),outranked:():boolean=>state.yielding,reserved:()=>allocated,tokenShort:()=>0,
+    used:()=>({bytes:0}),outranked:():boolean=>state.yielding,reserved:()=>allocated,growthCeiling:():number=>state.capacity,
     tokenDemand:(u:{bytes:number})=>u.bytes,
     gib:(bytes:number)=>String(bytes),AbortController,Date:{now:()=>0},reportMemoryFailure,
     process:{stderr:{write:(message:string)=>reports.push(message)}},
@@ -160,8 +173,10 @@ test('yielding forbids a new step while keeping the started cohort eligible for 
     used:()=>({bytes:0,slots:0,fe:0,locks:new Set()}),admit:()=>({slots:1,rider:false}),
     start:(step:{name:string})=>{calls.push(step.name);},grant:()=>{},adjustMemory:()=>{},done:()=>{},lookAgain:()=>{},
     SLOTS:24,FRONTENDS:4,reserved:()=>GiB,tokenBytes:()=>GiB,wantMemory:()=>calls.push('memory'),
+    rejectUnfittableCases:()=>{},rejectBlockedControllers:()=>false,growthCeiling:()=>32*GiB,tokenSlots:()=>24,tokenAdmission:()=>({ceiling:32*GiB}),
   };
   const context=createContext(state),schedule=runInContext('('+policy('schedule')+')',context) as ()=>void;
+  context.tokenFreeBytes=runInContext('('+policy('tokenFreeBytes')+')',context);
   schedule();assert.deepEqual(calls,[]);assert.deepEqual(state.pending,['new']);
   const eligible=runInContext('('+policy('eligible')+')',context) as (step:string,bytes?:number)=>boolean;
   assert.equal(eligible('new'),false);assert.equal(eligible('started'),true);
@@ -186,7 +201,8 @@ async function equalRankDrain(){
     blockedBy:()=>null,preflight:()=>null,fixedReservation:()=>0,
     diskAdmissions:new Map(),endDiskWait:()=>{},
     start:(step:typeof row):void=>{starts.push(step.name);state.running.set(step.name,{draining:false,want:0});},
-    grant:()=>{},adjustMemory:()=>{},done:()=>{},lookAgain:()=>{},
+    grant:()=>{},adjustMemory:()=>{},done:()=>{},lookAgain:()=>{},rejectUnfittableCases:()=>{},rejectBlockedControllers:()=>false,
+    fittingWidth:(_step:typeof row,slots:number)=>slots,width:()=>1,
   };
   const context=createContext(state);
   state.admit=runInContext('('+policy('admit')+')',context) as typeof state.admit;
@@ -228,12 +244,477 @@ test('an unresolved cohort return owns repeated scheduling until its rewrite and
 test('token demand comes only from live started steps and excludes pending-step withhold when draining',()=>{
   const state={tokenAddr:'owned',SLOTS:24,FRONTENDS:4,withhold:20,withholdBytes:8*GiB,
     running:new Map([['started',{draining:false}],['closing',{draining:true}]]),
-    tok:{waiting:[{step:'new',bytes:12*GiB},{step:'closing',bytes:10*GiB},{step:'started',bytes:2*GiB}]},
-    BY_NAME:new Map(['new','closing','started'].map(name=>[name,{name,fe:false}])),tokenBytes:()=>GiB};
-  const demand=runInContext('('+policy('tokenDemand')+')',createContext(state)) as (u:{bytes:number;slots:number;fe:number},withheld?:number,slots?:number)=>number;
+    tok:{waiting:[{step:'new',bytes:12*GiB},{step:'closing',bytes:10*GiB},{step:'started',bytes:2*GiB}],offers(){return this.waiting.values();}},
+    BY_NAME:new Map(['new','closing','started'].map(name=>[name,{name,fe:false}])),tokenBytes:()=>GiB,growthCeiling:()=>32*GiB,outrankedNow:false};
+  const context=createContext(state);
+  for(const name of ['tokenSlots','tokenAdmission','caseFootprint'])context[name]=runInContext('('+policy(name)+')',context);
+  const demand=runInContext('('+policy('tokenDemand')+')',context) as (u:{bytes:number;slots:number;fe:number},withheld?:number,slots?:number)=>number;
   const used={bytes:4*GiB,slots:4,fe:0};
   assert.equal(demand(used),4*GiB,'the pending fixed step withholds all free slots');
   assert.equal(demand(used,0,0),6*GiB,'only the running step case is completion demand');
+  state.growthCeiling=()=>8*GiB;
+  state.tok.waiting.unshift({step:'started',bytes:5*GiB});
+  assert.equal(demand(used,0,0),6*GiB,'a case that cannot fit beside this cohort leaves the smaller demand visible');
+});
+
+for(const barrier of [false,true])test(`a census waiting at the enforcing ceiling${barrier?' behind an exhausted bypass barrier':''} spends no execution allowance`,async t=>{
+  const step={name:'test262-census-c',fe:false}, independent='tests';
+  const owned={want:0,draining:false}, fixed={want:0,draining:false};
+  const running=new Map([[step.name,owned],[independent,fixed]]);
+  const cpu={usageUsec:0,waitingUsec:0}, boundClock=new ProgressBound({execution_s:3},0);
+  const heavy=1.75*GiB, light=128*MiB, ending=new AbortController();
+  let requests=0;
+  const pool=createTokenPool({width:2,now:()=>0,claim:()=>1,
+    free:():number=>context.tokenSlots(used().slots),eligible:(name,bytes):boolean=>context.eligible(name,bytes),
+    observe:event=>{if(event.event==='token.request')requests++;}});
+  const used=()=>({bytes:128*MiB+(running.has(independent)?18*GiB:0)+(pool.sized.get(step.name)?.bytes??0),
+    slots:Number(running.has(independent))+pool.total,fe:0});
+  const pending:Promise<unknown>[]=[],leases:(()=>void)[]=[];
+  t.after(async()=>{
+    ending.abort();await Promise.allSettled(pending);
+    for(const release of leases)release();
+    pool.close();await pool.closed;
+  });
+  const context=createContext({
+    step,owned,elastic:true,scope:{group:'/fixture/census'},boundClock,boundState:boundClock.observe(0,undefined,cpu),stepBoundWait,
+    running,used,capacity:29*GiB,observedGrowthCapacity:19.75*GiB,BLOCK:GiB,
+    SLOTS:2,FRONTENDS:2,withhold:0,withholdBytes:0,outrankedNow:false,outranked:()=>false,
+    reservation:{bytes:20*GiB,drained:0,grow:()=>assert.fail('the ceiling prevents further growth'),
+      shrink:()=>assert.fail('a quarter GiB excess does not return a block')},
+    BY_NAME:new Map([[step.name,step]]),tokenAddr:'owned',tok:pool,
+    tokenBytes:()=>GiB,tokensOf:()=>pool.held.get(step.name)??0,diskWaitsNow:()=>[],wantMemory:()=>{},
+    stopping:false,summaryWritten:false,drainReturn:null,growth:null,phaseReturnBytes:0,memoryWanted:0,auditPending:new Set(),
+  });
+  for(const name of ['reserved','growthCeiling','tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand',
+    'eligible','adjustMemory'])context[name]=runInContext('('+policy(name)+')',context);
+  const observe=runInContext('('+policy('owned.observeBound')+')',context) as (now:number,u:ReturnType<typeof used>,sample:typeof cpu)=>void;
+  const address=await pool.start();assert.ok(address);
+  const client=tokenClient(address,step.name);
+  const ask=(project:string,bytes:number)=>{
+    const promise=client.acquire({project},ending.signal,bytes).then(release=>{if(release)leases.push(release);return release;});
+    pending.push(promise);void promise.catch(()=>{});return promise;
+  };
+  const guard={timeoutMs:10_000};
+  assert.equal(context.eligible(step.name,heavy),false);
+  const head=ask('head.test.ts',heavy);
+  await waitFor('the census head to queue',()=>pool.waiting.length===1,guard);
+  let tail;
+  if(barrier){
+    for(let index=0;index<2;index++){
+      const bypass=ask(`bypass-${index}.test.ts`,light);
+      await waitFor('the small case to bypass the head',()=>pool.total===1,guard);
+      const release=await bypass;assert.ok(release);release();await release.closed;
+    }
+    tail=ask('tail.test.ts',light);
+    await waitFor('the third small case to reach the pool',()=>requests===4,guard);
+    assert.deepEqual(pool.waiting.map(request=>request.bytes),[heavy,light]);
+  }
+  assert.equal(pool.total,0);
+  assert.deepEqual(Array.from(pool.offers(),request=>request.bytes),[heavy]);
+  assert.equal(context.tokenFreeBytes(used().bytes),1664*MiB);
+  context.adjustMemory();
+  observe(0,used(),cpu);
+  observe(4500,used(),cpu);
+  const {used_s,waited_s,expired}=context.boundState;
+  assert.deepEqual({used_s,waited_s,expired},{used_s:0,waited_s:{memory:4.5},expired:undefined});
+  running.delete(independent);
+  pool.grant();
+  assert.equal(pool.total,barrier?2:1,'the independent grant return admits every remaining lease');
+  assert.deepEqual(Array.from(pool.active,request=>request.bytes),barrier?[heavy,light]:[heavy]);
+  assert.ok(await head);
+  if(tail)assert.ok(await tail);
+});
+
+// Run the production scheduling functions against an enforcing ledger with
+// owned observations. Synthetic children only supply lifecycle transitions;
+// the runner and ledger decide every width, ticket, withdrawal and verdict.
+async function ownedGrowth(t:TestContext,{
+  holder=false,caseLease,standing=0,controllers=['tooling'],
+}:{holder?:boolean;caseLease?:number;standing?:number;controllers?:string[]}={}){
+  const root=newTestScratch('unfittable-gate-growth');
+  const available=(gibibytes:number)=>ownMemory(root,{totalKiB:31*2**20,availableKiB:gibibytes*2**20});
+  const env=available(31);
+  declareOwnMembers(env,[process.pid]);
+  const host=hostObservations(env);
+  const ending=new AbortController(), reports:string[]=[];
+  let firstWait:Decision|undefined,completed=false,failure:string|undefined;
+  let reservation:Reservation|undefined,blocker:Reservation|undefined;
+  t.after(async()=>{
+    ending.abort();reservation?.release();blocker?.release();
+    await Promise.all([reservation?.closed,blocker?.closed]);
+    rmSync(root,{recursive:true,force:true});
+  });
+  const options={env,everyMs:10,signal:ending.signal,report:(line:string)=>reports.push(line),
+    used:(entry:{what:string})=>entry.what==='holder'?5*GiB:4*GiB};
+  const row={name:'tests',slots:8,min:4,fe:false,elastic:false};
+  const starts:number[]=[],failures:string[]=[],cases:number[]=[];
+  const tok={waiting:caseLease===undefined?[]:controllers.map(step=>({step,bytes:caseLease,memory:{identity:{path:'large.test.ts'}}})),
+    offers(){return this.waiting.values();}};
+  const running=new Map(controllers.map(name=>[name,{elastic:true,draining:false,want:0,extra:caseLease===undefined?4*GiB:standing,charge:standing}]));
+  const context=createContext({
+    BY_NAME:new Map([row,...controllers.map(name=>({name,slots:8,min:1,fe:false,elastic:true}))].map(step=>[step.name,step])),
+    SLOTS:24,FRONTENDS:24,ELASTIC_CAP:6,FAIL_FAST:false,
+    tokenAddr:'owned',tok,gib,host,capacity:29*GiB,observedGrowthCapacity:undefined,growthCapacityAt:-Infinity,BLOCK:GiB,
+    stopping:false,preparing:false,summaryWritten:false,outrankedNow:false,drainReturn:null,growth:null,
+    pending:caseLease===undefined?[row.name]:[],running,auditPending:new Set(),diskAdmissions:new Map(),
+    withhold:0,withholdBytes:0,memoryWanted:0,phaseReturnBytes:0,memoryCheck:null,
+    memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
+    blockedBy:()=>null,preflight:()=>null,tiny:()=>false,width:()=>8,fixedReservation,
+    stepBytes:(_step:typeof row,slots:number)=>slots*2.5*GiB,tokenBytes:()=>GiB,
+    used:()=>({bytes:[...running.values()].reduce((sum,r)=>sum+r.extra,0),slots:0,elastic:running.size,riding:0,fe:0,locks:new Set()}),
+    tokensOf:()=>0,sampleStep:()=>{},peakReservation,
+    outranked:()=>false,noteSize:()=>{},lookAgain:()=>{},report:()=>{},setImmediate,Date,AbortController,reportMemoryFailure,
+    process:{stderr:{write:(line:string)=>reports.push(line)}},
+    done:()=>{context.summaryWritten=true;completed=true;},
+    stop:(reason:string)=>{context.stopping=true;failure=reason;},
+    start:(_step:typeof row,slots:number)=>{
+      starts.push(slots);
+      running.set(row.name,{elastic:false,draining:false,want:0,extra:0,charge:0});
+      setImmediate(()=>{running.clear();schedule();});
+    },
+    finish:(_name:string,_verdict:string,reason:string)=>failures.push(reason),
+    grant:()=>{
+      const w=tok.waiting[0];
+      if(w&&running.has(w.step)&&eligible(w.step,w.bytes)){
+        cases.push(w.bytes);tok.waiting.shift();
+        setImmediate(()=>{running.delete(w.step);schedule();});
+      }
+    },
+  });
+  for(const name of ['growthCeiling','observeGrowth','reserved','reservedForStarts','memoryRefusal','fittingWidth','admit',
+    'tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','adjustMemory','schedule','wantMemory',
+    'standingGrant','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission','eligible']){
+    context[name]=runInContext('('+policy(name)+')',context);
+  }
+  const schedule=context.schedule as ()=>void;
+  const eligible=context.eligible as (step:string,bytes:number)=>boolean;
+  for(const [name,controller] of running)Object.assign(controller,{scope:{kill:()=>{
+    failures.push(String((controller as {admissionFailure?:string}).admissionFailure));
+    setImmediate(()=>{
+      running.delete(name);tok.waiting=tok.waiting.filter(w=>w.step!==name);schedule();
+    });
+  }}});
+  reservation=await reserve({what:'gate runner',bytes:(caseLease===undefined?20:18)*GiB,priority:'culprit-search'},{
+    ...options,observe:decision=>{
+      if(decision.grows&&!decision.admitted)firstWait??=decision;
+      context.observeGrowth(decision);
+    },
+  });
+  context.reservation=reservation;
+  if(holder)blocker=await reserve({what:'holder',bytes:6*GiB,priority:'culprit-search'},options);
+  available(holder?20:17);
+  schedule();
+  const guard={timeoutMs:10_000,stopped:()=>failure};
+  return {starts,failures,cases,context,env,
+    async wait(){await waitFor('the owned growth ticket to wait',()=>firstWait!==undefined,guard);assert.ok(firstWait);return firstWait;},
+    async completed(){
+      try{await waitFor('the owned gate runner to finish',()=>completed,guard);}
+      catch(error){throw Error(`owned runner still holds ${reservation?.bytes} bytes for ${[...running.keys()]}\n${reports.slice(-10).join('\n')}`,{cause:error});}
+    },
+    async endHolder(){blocker?.release();await blocker?.closed;available(25);}};
+}
+
+test('an unfittable 20 + 4 GiB growth runs the Rust tests at a narrower width and completes',async t=>{
+  const run=await ownedGrowth(t);
+  const decision=await run.wait();
+  assert.equal(decision.fits,false);
+  assert.equal(decision.capacityBytes,19*GiB);
+  await run.completed();
+  assert.deepEqual(run.starts,[6]);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.withdrawn,1);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+test('a growth that fits after an admitted holder ends waits and starts at its original width',async t=>{
+  const run=await ownedGrowth(t,{holder:true});
+  const decision=await run.wait();
+  assert.equal(decision.fits,true);
+  assert.equal(decision.capacityBytes,27*GiB);
+  assert.deepEqual(run.starts,[]);
+  assert.equal(readLedger(run.env.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.id===decision.id)?.bytes,4*GiB);
+  await run.endHolder();
+  await run.completed();
+  assert.deepEqual(run.starts,[8]);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.withdrawn,0);
+});
+
+test('a single case above the ceiling fails its step by name with both sizes',async t=>{
+  const run=await ownedGrowth(t,{caseLease:22*GiB});
+  assert.equal((await run.wait()).fits,false);
+  await run.completed();
+  assert.deepEqual(run.starts,[]);
+  assert.deepEqual(run.failures,[
+    `memory: tooling case large.test.ts needs ${gib(22*GiB)} (${22*GiB} bytes) at its narrowest; only ${gib(19*GiB)} (${19*GiB} bytes) can fit after admitted work ends`,
+  ]);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+test('a 19 GiB case with a 128 MiB controller fails by its total footprint',async t=>{
+  const run=await ownedGrowth(t,{caseLease:19*GiB,standing:128*MiB});
+  assert.equal((await run.wait()).capacityBytes,19*GiB);
+  await run.completed();
+  assert.deepEqual(run.cases,[]);
+  assert.deepEqual(run.failures,[
+    `memory: tooling case large.test.ts needs ${gib(19*GiB+128*MiB)} (${19*GiB+128*MiB} bytes) at its narrowest (19.0 GiB lease, 128.0 MiB standing grant); only ${gib(19*GiB)} (${19*GiB} bytes) can fit after admitted work ends`,
+  ]);
+});
+
+test('a case starts when its lease and controller together equal the ceiling',async t=>{
+  const run=await ownedGrowth(t,{caseLease:19*GiB-128*MiB,standing:128*MiB});
+  await run.completed();
+  assert.deepEqual(run.cases,[19*GiB-128*MiB]);
+  assert.deepEqual(run.failures,[]);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+test('two idle controllers above the ceiling release one footprint and run the surviving lease',async t=>{
+  const lease=19*GiB-128*MiB;
+  const run=await ownedGrowth(t,{caseLease:lease,standing:128*MiB,controllers:['tooling','program-oracles']});
+  assert.equal((await run.wait()).capacityBytes,19*GiB);
+  await run.completed();
+  assert.deepEqual(run.cases,[lease]);
+  assert.equal(run.failures.length,1);
+  assert.match(run.failures[0]!,/tooling case large\.test\.ts with 2 idle controllers.*256\.0 MiB standing grant/);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+for(const spent of [false,true])test(`combined controller admission ${spent?'excludes an exhausted bypass tail':'keeps an available bypass'}`,async t=>{
+  const normal=new AbortController(),toolingStop=new AbortController();
+  const names=['tooling','program-oracles'];
+  const rows=new Map(names.map(name=>[name,{name,fe:false}]));
+  const failures:string[]=[];
+  const running=new Map(names.map(name=>[name,{
+    elastic:true,draining:false,extra:128*MiB,charge:128*MiB,want:0,scope:{kill:()=>{failures.push(name);toolingStop.abort();}},
+  }]));
+  let requests=0;
+  const pool=createTokenPool({
+    width:2,now:()=>0,claim:()=>1,free:()=>2-pool.total,
+    eligible:(step,bytes):boolean=>context.eligible(step,bytes),
+    observe:event=>{if(event.event==='token.request')requests++;},
+  });
+  const pending:Promise<unknown>[]=[],leases:(()=>void)[]=[];
+  t.after(async()=>{
+    toolingStop.abort();normal.abort();
+    await Promise.allSettled(pending);
+    for(const release of leases)release();
+    pool.close();await pool.closed;
+  });
+  const used=()=>({
+    bytes:[...running.keys()].reduce((sum,name)=>sum+128*MiB+(pool.sized.get(name)?.bytes??0),0),
+    slots:pool.total,fe:0,
+  });
+  const context=createContext({
+    running,used,BY_NAME:rows,tok:pool,growthCeiling:()=>19*GiB,reserved:()=>19*GiB,
+    SLOTS:2,FRONTENDS:2,outranked:()=>false,outrankedNow:false,withhold:0,withholdBytes:0,tokenAddr:'owned',
+    tokenBytes:()=>128*MiB,tokensOf:(name:string)=>pool.held.get(name)??0,sampleStep:()=>{},peakReservation,
+    stopping:false,gib,process:{stderr:{write:()=>{}}},wantMemory:()=>{},
+  });
+  for(const name of ['tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible','memoryRefusal',
+    'failAdmission','standingGrant','returnIdleMargin','rejectBlockedControllers'])context[name]=runInContext('('+policy(name)+')',context);
+  const address=await pool.start();assert.ok(address);
+  const ask=(step:string,project:string,bytes:number,signal:AbortSignal)=>{
+    const promise=tokenClient(address,step).acquire({project},signal,bytes).then(release=>{if(release)leases.push(release);return release;});
+    pending.push(promise);void promise.catch(()=>{});return promise;
+  };
+  const heavy=19*GiB-128*MiB;
+  const head=ask('tooling','head.test.ts',heavy,toolingStop.signal);
+  await waitFor('the tooling head to queue first',()=>pool.waiting.length===1,{timeoutMs:10_000});
+  const survivor=ask('program-oracles','survivor',heavy,normal.signal);
+  await waitFor('both controller heads to wait',()=>pool.waiting.length===2,{timeoutMs:10_000});
+  const bypasses=spent?2:1;
+  for(let index=0;index<bypasses;index++){
+    const light=ask('tooling',`small-${index}.test.ts`,128*MiB,toolingStop.signal);
+    await waitFor('the light lease to bypass the head',()=>pool.total===1,{timeoutMs:10_000});
+    const release=await light;assert.ok(release);release();await release.closed;
+  }
+  const tail=ask('tooling','tail.test.ts',128*MiB,toolingStop.signal);
+  await waitFor('the tail to reach the token pool',()=>requests===3+bypasses,{timeoutMs:10_000});
+  if(spent){
+    assert.equal(pool.total,0);
+    assert.equal(pool.waiting.length,3,'the small tail remains queued');
+    assert.deepEqual(Array.from(pool.offers(),request=>request.bytes),[heavy,heavy]);
+    assert.equal(context.tokenDemand(used()),256*MiB,'the queue has no offer that could use more memory');
+    context.rejectBlockedControllers();
+    assert.deepEqual(failures,['tooling']);
+    await Promise.all([head,tail]);
+    running.delete('tooling');pool.grant();
+    await waitFor('the remaining controller lease',()=>pool.total===1,{timeoutMs:10_000});
+    assert.ok(await survivor);
+  }else{
+    assert.equal(pool.total,1);
+    assert.ok(await tail);
+    context.rejectBlockedControllers();
+    assert.deepEqual(failures,[]);
+  }
+});
+
+for(const shortfall of [1,2])test(`a 1 GiB lease ${shortfall===1?'waits behind':'can precede'} a landing short by ${shortfall} GiB`,async t=>{
+  const root=newTestScratch('yielding-gate-case'),ending=new AbortController();
+  const env=ownMemory(root,{availableKiB:12*2**20,totalKiB:31*2**20});
+  declareOwnMembers(env,[process.pid]);
+  const held:Reservation[]=[];
+  t.after(async()=>{
+    ending.abort();
+    for(const reservation of held)reservation.release();
+    await Promise.all(held.map(reservation=>reservation.closed));
+    rmSync(root,{recursive:true,force:true});
+  });
+  const options={env,signal:ending.signal,used:()=>0,everyMs:10,report:()=>{}};
+  const blocker=await reserve({bytes:8*GiB,what:'other landing job',priority:'landing'},options);
+  held.push(blocker);
+  const reservation=await reserve({bytes:2*GiB,what:'gate runner',priority:'full-check'},options);
+  held.push(reservation);
+  const order:string[]=[];
+  const landing=reserve({bytes:(2+shortfall)*GiB,what:'waiting landing',priority:'landing'},options)
+    .then(owner=>{held.push(owner);order.push('landing');});
+  void landing.catch(()=>{});
+  await waitFor('the landing ticket in the owned ledger',()=>reservation.outranked(),{timeoutMs:10_000});
+  const wait=reservation.higherPriorityWait?.();
+  assert.equal(wait?.shortfallBytes,shortfall*GiB);
+  assert.equal(wait?.waitsForCharge,false);
+  let occupied=0;
+  const row={name:'tooling',fe:false},used=()=>({bytes:occupied*GiB,slots:occupied,fe:0});
+  const context=createContext({
+    reservation,used,growthCeiling:()=>29*GiB,reserved:()=>reservation.bytes,outranked:()=>reservation.outranked(),
+    outrankedNow:true,withhold:0,withholdBytes:0,SLOTS:24,FRONTENDS:24,tokenAddr:'owned',
+    running:new Map([[row.name,{draining:false}]]),BY_NAME:new Map([[row.name,row]]),
+    tok:{waiting:[{step:row.name,bytes:GiB}],offers(){return this.waiting.values();}},tokenBytes:()=>GiB,wantMemory:()=>assert.fail('covered case asked to grow'),
+  });
+  for(const name of ['tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible'])context[name]=runInContext('('+policy(name)+')',context);
+  const offer=()=>{if(context.eligible(row.name,GiB))order.push('case');};
+  const before=shortfall>1;
+  assert.equal(context.tokenDemand(used()),before?GiB:0);
+  offer();
+  assert.deepEqual(order,before?['case']:[]);
+  occupied=1;
+  assert.equal(context.tokenSlots(occupied),0,'while one lease runs, a higher rank sees every return');
+  assert.equal(context.eligible(row.name,GiB),false);
+  occupied=0;
+  blocker.release();
+  await blocker.closed;
+  await landing;
+  context.outrankedNow=reservation.outranked();
+  offer();
+  assert.deepEqual(order,before?['case','landing','case']:['landing','case']);
+});
+
+for(const mode of ['slack','cohort','exact','select'] as const)test({
+  slack:'a landing waiting on unused promise gets the returned grant first',
+  cohort:'a landing waiting on live charge gets the finite started cohort',
+  exact:'a charge-dependent completion lease grows by exactly its 128 MiB gap',
+  select:'a yielding runner backfills 128 MiB beside a larger attainable 640 MiB lease',
+}[mode],async t=>{
+  const needsCharge=mode!=='slack',exact=mode==='exact'||mode==='select',multiple=mode==='select';
+  const root=newTestScratch('landing-waits-for-runner'),ending=new AbortController();
+  const available=(mibibytes:number)=>ownMemory(root,{availableKiB:mibibytes*1024,totalKiB:31*2**20});
+  const initialRoom=exact?2560:6144,controllerCharge=(exact?192:512)*MiB,initialGrant=(exact?192:640)*MiB;
+  const env=available(initialRoom);
+  declareOwnMembers(env,[process.pid]);
+  const held:Reservation[]=[];
+  t.after(async()=>{
+    ending.abort();
+    for(const reservation of held)reservation.release();
+    await Promise.all(held.map(reservation=>reservation.closed));
+    rmSync(root,{recursive:true,force:true});
+  });
+  const options={env,signal:ending.signal,used:(entry:{what:string})=>entry.what==='gate runner'?512*MiB:0,everyMs:10,report:()=>{}};
+  const reservation=await reserve({bytes:initialGrant,what:'gate runner',priority:'full-check'},options);
+  held.push(reservation);
+  const gaps:number[]=[];
+  const grow=reservation.grow.bind(reservation);
+  reservation.grow=(bytes,options)=>{gaps.push(bytes);return grow(bytes,options);};
+  const events:string[]=[];
+  const landing=reserve({bytes:(exact?768:needsCharge?4352:4096)*MiB,what:'waiting landing',priority:'landing'},options)
+    .then(owner=>{held.push(owner);events.push('landing');});
+  void landing.catch(()=>{});
+  await waitFor('the landing to queue behind the lower runner',()=>reservation.outranked(),{timeoutMs:10_000});
+  const wait=reservation.higherPriorityWait?.();
+  assert.equal(wait?.shortfallBytes,0);
+  assert.equal(wait?.waitsForCharge,needsCharge);
+
+  const controller={elastic:true,draining:false,extra:initialGrant,charge:controllerCharge,want:0};
+  const running=new Map([['tooling',controller]]);
+  const waiting=[{step:'tooling',bytes:128*MiB}];
+  const row={name:'tooling',fe:false},successor={name:'successor',fe:false};
+  const other={name:'program-oracles',fe:false};
+  if(multiple){
+    running.set(other.name,{...controller,extra:0,charge:0});
+    waiting.unshift({step:other.name,bytes:640*MiB});
+  }
+  let occupied=0;
+  const used=()=>({bytes:(running.get(row.name)?.extra??0)+occupied*128*MiB,slots:occupied,fe:0});
+  const context=createContext({
+    reservation,running,used,growthCeiling:()=>exact?GiB:29*GiB,reserved:()=>reservation.bytes,peakReservation,
+    outrankedNow:false,outrankedRead:0,yieldingCohort:null,outrankedSince:0,Date,
+    withhold:0,withholdBytes:0,memoryWanted:0,SLOTS:24,FRONTENDS:24,tokenAddr:'owned',
+    stopping:false,preparing:false,summaryWritten:false,drainReturn:null,observedGrowthCapacity:undefined,
+    BY_NAME:new Map([row,other,successor].map(step=>[step.name,step])),pending:[successor.name],
+    tok:{waiting,offers:()=>waiting.values()},tokenBytes:()=>128*MiB,memoryRecord:{outranked:0,outranked_s:0,shrinks:0,growths:0,withdrawn:0,waited_s:0},
+    account:()=>{},sampleStep:()=>{},tokensOf:()=>occupied,feedSteps:()=>{},publishToCome:()=>{},applyBound:()=>{},
+    rejectUnfittableCases:()=>{},rejectBlockedControllers:()=>false,advancePhases:()=>{},adjustMemory:()=>{},lookAgain:()=>{},
+    auditPending:new Set(),phaseReturnBytes:0,growth:null,BLOCK:GiB,noteSize:()=>{},setImmediate,AbortController,reportMemoryFailure,
+    blockedBy:()=>null,preflight:()=>null,diskAdmissions:new Map(),admit:()=>({slots:1}),
+    start:(step:{name:string})=>events.push(step.name),stop:assert.fail,
+    process:{stdout:{write:()=>{}},stderr:{write:()=>{}}},wantMemory:()=>{},
+    grant:()=>{
+      const index=waiting.findIndex(request=>context.eligible(request.step,request.bytes));
+      if(index>=0){
+        occupied++;waiting.splice(index,1);events.push('case');
+      }
+    },
+  });
+  for(const name of ['outranked','tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible','schedule',
+    'standingGrant','returnIdleMargin','watchMemory'])context[name]=runInContext('('+policy(name)+')',context);
+  if(exact)context.adjustMemory=runInContext('('+policy('adjustMemory')+')',context);
+  context.schedule();
+  assert.deepEqual(Array.from(context.yieldingCohort),multiple?['tooling',other.name]:['tooling']);
+  assert.deepEqual(context.pending,['successor']);
+  assert.deepEqual(events,[]);
+  assert.equal(context.tokenDemand(used()),initialGrant+(needsCharge?128*MiB:0));
+  if(exact){
+    assert.deepEqual(gaps,[128*MiB]);
+    await waitFor('the exact draining lease to start',()=>events.length>0,{timeoutMs:10_000});
+    assert.equal(reservation.drained,128*MiB);
+  }
+  if(multiple){
+    assert.deepEqual(waiting,[{step:other.name,bytes:640*MiB}]);
+    assert.deepEqual(events,['case']);
+    return;
+  }
+  if(!exact)context.watchMemory();
+  assert.equal(controller.extra,controllerCharge);
+
+  if(needsCharge){
+    // The remaining two leases arrive serially from the same started step.
+    // Each release is visible to the higher rank before the next is offered.
+    const remaining=2;
+    for(let index=0;index<remaining;index++){
+      context.schedule();
+      assert.equal(occupied,1);
+      assert.equal(context.tokenSlots(occupied),0);
+      assert.equal(readLedger(env.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.id===wait?.id),true);
+      occupied=0;
+      if(index+1<remaining)waiting.push({step:'tooling',bytes:128*MiB});
+    }
+    running.delete('tooling');
+    // Model retirement for this policy fixture. A live runner whose own
+    // charge still blocks the head after the cohort has gone is #1261.
+    available(initialRoom+512);
+    reservation.release();
+    await reservation.closed;
+    await landing;
+    assert.deepEqual(events,['case','case','landing']);
+    assert.equal(events.filter(event=>event==='case').length,remaining);
+  }else{
+    assert.deepEqual(events,[]);
+    await reservation.shrink(128*MiB);
+    await landing;
+    assert.deepEqual(events,['landing']);
+    assert.equal(reservation.active(),true,'the live controller did not have to exit');
+  }
+  assert.deepEqual(context.pending,['successor']);
 });
 
 for(const yielding of [false,true])test(`sampling and child close run while a following ${yielding?'draining ':''}growth remains pending`,async()=>{
@@ -272,9 +753,12 @@ test('yielding sampling returns only idle elastic history and keeps live case gr
  const state={stopping:false,summaryWritten:false,reservation:{active:()=>true},account:()=>{},outranked:()=>true,outrankedNow:true,
   running:new Map([['idle',idle],['active',active],['fixed',fixed]]),sampleStep:()=>{samples++;},
   tokensOf:(name:string)=>name==='active'?1:0,peakReservation,limitOf:()=>4*GiB,nearGrant:()=>GiB/16,growthOf:()=>GiB,MIB:2**20,
-  feedSteps:()=>{},publishToCome:()=>{published++;},applyBound:(name:string)=>bounds.push(name),adjustMemory:()=>{adjustments++;},stop:()=>assert.fail('active reservation rejected'),
+  feedSteps:()=>{},publishToCome:()=>{published++;},applyBound:(name:string)=>bounds.push(name),
+  adjustMemory:()=>{adjustments++;},schedule:()=>{adjustments++;},observedGrowthCapacity:undefined,stop:()=>assert.fail('active reservation rejected'),
  };
- const sample=runInContext('('+policy('watchMemory')+')',createContext(state)) as ()=>void;
+ const context=createContext(state);
+ for(const name of ['standingGrant','returnIdleMargin'])context[name]=runInContext('('+policy(name)+')',context);
+ const sample=runInContext('('+policy('watchMemory')+')',context) as ()=>void;
  sample();assert.equal(idle.extra,peakReservation([128*2**20]));assert.equal(idle.want,0);
  assert.equal(published,1,'each sample publishes the run\'s growth still to come when it has moved');
  assert.equal(active.extra,3*GiB);assert.equal(fixed.extra,3*GiB);assert.equal(adjustments,1);assert.equal(samples,3);
@@ -332,7 +816,7 @@ test('phase growth is acknowledged only after admission and verified kernel boun
     running:new Map([['step',running]]), sampleStep:()=>{}, grantOf:grant, runawayBound:(bytes:number)=>2 * bytes,
     nearGrant:()=>0, used:()=>({bytes:grant()}), reserved:()=>reserved, stopping:false,
     phaseRecord:()=>({ended_at:'verified'}), phaseReturnBytes:0, process:{stderr:{write:()=>{}}},
-    gib:String, caseCosts:null, stop:assert.fail, isCommandExit:()=>false, setImmediate:()=>{}, schedule:()=>{},
+    gib:String, caseCosts:null, stop:assert.fail, isCommandExit:()=>false, setImmediate:()=>{}, schedule:()=>{},growthCeiling:()=>32*GiB,
   });
   const advance = runInContext('('+policy('advancePhases')+')', context) as () => void;
   advance();

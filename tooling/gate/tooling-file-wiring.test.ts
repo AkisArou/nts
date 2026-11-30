@@ -145,7 +145,9 @@ await new Promise(resolve=>{const check=()=>{if(existsSync(${JSON.stringify(go)}
 const child=spawn(process.execPath,[${JSON.stringify(join(gate,'tooling-runner.ts'))},...${JSON.stringify(paths.map(path=>join(root,path)))}],{stdio:'inherit'});
 process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(code??2)));`));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\nexec node ${JSON.stringify(driver)}\nfi\n`);
-  const memoryDir=join(own,'memory'),reading={totalKiB:31*2**20,availableKiB:20*2**20,
+  // With 12 GiB available the runner can start, and per-file growth needs
+  // room currently promised to the two agent jobs.
+  const memoryDir=join(own,'memory'),reading={totalKiB:31*2**20,availableKiB:(full?12:20)*2**20,
     resident:{kind:'fixed' as const,defaultBytes:128*2**20},scopePeak:{kind:'fixed' as const,bytes:128*2**20,resettable:true}};
   const memory=gateFixtureMemory(memoryDir,root,reading),holders:Reservation[]=[];
   declareOwnMembers(memory,[process.pid]);
@@ -163,15 +165,12 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
   const planned=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run,oracleRoot:root,owned:{...memory,...cache.owned,CARGO_TARGET_DIR:target}});
   const child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
   await waitFor('the elastic tooling payload to start',()=>existsSync(ready),{stopped:child.stopped});
-  const updateMemory=(availableKiB:number)=>{
-    ownMemory(memoryDir,{...reading,availableKiB});
-  };
-  if(full)updateMemory(2*2**20);
   writeFileSync(go,'go');
   if(full){
-    await waitFor('the runner to queue per-file memory growth',()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>row.grows!==null),{stopped:child.stopped});
+    await waitFor('the runner to queue attainable per-file memory growth',()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>row.grows!==null&&row.fits===true),{stopped:child.stopped});
+    assert.ok(holders.every(holder=>holder.active()&&holder.bytes===4*GiB),'both jobs still hold their promises');
     assert.ok(paths.every((_,index)=>!existsSync(join(own,'entered-'+index))),'no file starts before its memory grant');
-    updateMemory(reading.availableKiB);
+    await Promise.all(holders.map(holder=>holder.shrink(3*GiB)));
   }
   const code=await child.closed;
   if(oversized){

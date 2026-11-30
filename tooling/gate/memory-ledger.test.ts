@@ -21,6 +21,7 @@ import {
   type Decision, type LedgerEntry, type Queued, type Reservation, type ReserveOptions, type ReserveRequest,
 } from "./memory-ledger.ts";
 import { LEDGER_HISTORY_DIR, type LedgerHistoryRecord } from "./ledger-history-record.ts";
+import { ProgressBound } from "./step-bound.ts";
 import { peakReservation, readCostHistory, historyFile, writeCostHistory, type JobBasis } from "./step-scheduling.ts";
 import { spawnTest, waitFor } from "./test-wait.ts";
 import { testScratch } from "./test-scratch.ts";
@@ -954,6 +955,57 @@ test("a run yields to a queue the decision would not admit even were the run gon
   rmSync(join(dir, "waiting", `${landing.id}.json`));
   assert.equal(read(), null, "without the head, the small job would be admitted, so the run's yield is no wait");
   assert.ok(small);
+});
+
+for (const attainable of [false, true]) test(`a core departure counts its charge once with an ${attainable ? "attainable" : "unattainable"} higher growth`, async t => {
+  const root = testScratch(t, "memory-ledger-core-departure"), run = "/fixture.slice/nts-run.slice";
+  const coreGroup = `${run}/nts-run-w.slice`, growthGroup = "/fixture.slice/growing.slice", otherGroup = "/fixture.slice/other.slice";
+  const machine = (availableGiB: number) => ownMemory(root, { availableKiB: availableGiB * 2 ** 20,
+    resident: { kind: "fixed", defaultBytes: 0, cgroups: { [coreGroup]: GiB, [growthGroup]: 2.75 * GiB, [otherGroup]: GiB / 4 } } });
+  const env = machine(2), dir = env.NTS_MEMORY_LEDGER;
+  declareOwnMembers(env, [process.pid]);
+  for (const state of ["waiting", "admitted"]) mkdirSync(join(dir, state), { recursive: true });
+  const me = processIdentity(process.pid)!;
+  let seq = 0;
+  const put = (state: "waiting" | "admitted", fields: Partial<LedgerEntry>) => {
+    const entry = { version: 2, id: randomUUID(), seq: seq++, bytes: GiB, what: "job", priority: "landing", owner: me, waiter: me,
+      measure: { tree: false, cgroup: null }, since: new Date(0).toISOString(), grows: null, ...fields };
+    writeFileSync(join(dir, state, `${entry.id}.json`), JSON.stringify(entry));
+    return entry;
+  };
+  const measure = (path: string) => ({ tree: false, cgroup: { path, inode: "1" } });
+  const core = put("admitted", { what: "core run", priority: "full-check", measure: measure(coreGroup) });
+  const holder = put("admitted", { what: "higher job", bytes: 3 * GiB, measure: measure(growthGroup) });
+  // The control adds charged work with no unused promise: the same 768 MiB of
+  // room after departure, with an eventual ceiling of 4 GiB instead of 3.75.
+  if (attainable) put("admitted", { what: "other admitted job", bytes: GiB / 4, measure: measure(otherGroup) });
+  // Keep the growth's prior fit stamp while the observer takes a new reading.
+  const growth = put("waiting", { what: holder.what, grows: holder.id, measure: holder.measure, fits: true });
+  const small = put("waiting", { what: "fresh higher job", bytes: GiB / 2, fits: true });
+  const wait = ledgerWait(dir, run, "full-check", env);
+  const clock = new ProgressBound({ stall_s: 30 }, 0), cpu = { usageUsec: 0, waitingUsec: 0 };
+  clock.observe(0, wait?.kind, cpu);
+  const { stalled_s, waited_s } = clock.observe(1000, wait?.kind, cpu);
+  assert.deepEqual({ wait: wait?.id, stalled_s, waited_s }, attainable
+    ? { wait: growth.id, stalled_s: 0, waited_s: { priority: 1 } }
+    : { wait: undefined, stalled_s: 1, waited_s: {} });
+  if (attainable) return;
+
+  // Observe the fresh request's next decision with the core's departure applied.
+  rmSync(join(dir, "admitted", `${core.id}.json`));
+  rmSync(join(dir, "waiting", `${small.id}.json`));
+  machine(3);
+  const controller = new AbortController(), decisions: Decision[] = [];
+  const admitted = await reserve({ what: small.what, bytes: small.bytes, priority: "landing" }, {
+    env, signal: controller.signal, report: () => {}, observe: decision => {
+      decisions.push(decision);
+      if (!decision.admitted) controller.abort();
+    },
+  });
+  admitted.release();
+  await admitted.closed;
+  assert.deepEqual(decisions.map(({ admitted, backfilled, roomBytes, capacityBytes }) => ({ admitted, backfilled, roomBytes, capacityBytes })),
+    [{ admitted: true, backfilled: false, roomBytes: 0.75 * GiB, capacityBytes: 3.75 * GiB }]);
 });
 
 test("an entry an older admit.ts wrote, version 1 without a growth, counts as a reservation of its own", async t => {

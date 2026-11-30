@@ -694,6 +694,8 @@ export type Decision = {
   ahead: number;
   /** Whether it could fit were every admitted job to end: one that could not holds nobody behind it. */
   fits: boolean;
+  /** Maximum whole reservation for this decision, including the bytes it can draw from an ancestor. */
+  capacityBytes: number;
   /** What it draws on the unused part of the reservation it draws on (`drawsOn`): the queue is asked only for the rest. */
   drawnBytes: number;
 };
@@ -760,6 +762,10 @@ export type Reservation = {
   readonly bytes: number;
   /** Outstanding grant protected for already-started work, returned first by shrink. */
   readonly drained: number;
+  /** A new observation of the enforcing ledger's whole-reservation ceiling, after an unfittable growth. */
+  growthCapacity?(): number;
+  /** Whether the higher head is blocked by this owner's live charge or other work. */
+  higherPriorityWait?(): { id:string; shortfallBytes:number; waitsForCharge:boolean } | null;
   /**
    * Waits until `bytes` more may start, ordinarily as a new request of `bytes`
    * at this reservation's priority and admission order would, then holds them in this
@@ -898,8 +904,15 @@ export function ledgerWait(dir: string, group: string, priority: Priority, env: 
     let table: Table | undefined;
     const read = () => table ??= processTable();
     const accounts = accountsOf(admitted, (entry, exclude) => measuredParts(entry, read, exclude, host, false), read, host);
-    const freed = [...admitted.values()].filter(inGroup).reduce((sum, entry) => sum + accounts.get(entry.id)!.used, 0);
-    const others = new Map([...admitted].filter(([, entry]) => !inGroup(entry)));
+    const others = new Map(admitted);
+    // Move the departing group's charge from the admitted accounts to available memory.
+    let freed = 0;
+    for (const [id, entry] of admitted) {
+      if (!inGroup(entry)) continue;
+      freed += accounts.get(id)!.used;
+      accounts.delete(id);
+      others.delete(id);
+    }
     return yields.some(self=>admissionPlan({ admitted: others, waiting: queued.filter(entry => entry.id !== self.id), self: { ...self },
       accounts, availableBytes: availableBytes + freed, liveUse: entry => usedOf(measuredParts(entry, read, NONE, host, false)) }).memoryFits);
   });
@@ -1173,6 +1186,10 @@ function promisedBy({ entry, used, lent }: PendingInput, deciding: Pick<LedgerEn
 /** What an admitted reservation uses now, and what it has lent the reservations that draw on it. */
 type Account = { used: number; lent: number; drawn: number; parts: HeldPart[] };
 
+function availableAfterJobs(availableBytes: number, accounts: ReadonlyMap<string, Account>): number {
+  return availableBytes + [...accounts.values()].reduce((sum, account) => sum + account.used, 0) - SYSTEM_FLOOR_BYTES;
+}
+
 /**
  * Each admitted reservation's account. One that draws on another (`drawsOn`)
  * counts what its own measure holds, and the other's measure leaves those
@@ -1277,14 +1294,13 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
     if (entry.id === self.id) self.bytes = charged;
     liveMargins.set(entry.id, Math.max(0, charged - used));
   }
-  const usedBytes = [...admitted.keys()].reduce((sum, id) => sum + accounts.get(id)!.used, 0);
   const holders = [...admitted.values()].map(entry => ({ entry: {...entry, ...reservationOrder(entry, admitted)}, ...accounts.get(entry.id)! }));
   const pendingBytes = pendingFor(holders, self);
   // Each holder's part of it, as the history records it.
   const promised = new Map(holders.map(holder => [holder.entry.id, promisedBy(holder, self)]));
   const roomBytes = availableBytes - pendingBytes - SYSTEM_FLOOR_BYTES;
   // What the queue could be given were every admitted job to end.
-  const freeBytes = availableBytes + usedBytes - SYSTEM_FLOOR_BYTES;
+  const freeBytes = availableAfterJobs(availableBytes, accounts);
   const everyone = [...waiting, self].map(entry => ({...entry, ...reservationOrder(entry, admitted)})).sort(queueOrder);
   // What each request draws on the unused part of the reservation it draws
   // on, in the queue's order: it asks the queue only for the rest.
@@ -1311,7 +1327,9 @@ function admissionPlan(input: { admitted: ReadonlyMap<string, LedgerEntry>; wait
   // nobody: a holder whose child needs memory never waits for itself.
   const queue = everyone.filter(entry => ask(entry) > 0 && whole(entry) <= freeBytes).map(entry => ({ ...entry, bytes: ask(entry) }));
   const plan = queuePlan(roomBytes,queue);
-  return { pendingBytes, promised, roomBytes, everyone, draws, fits, plan, memoryFits: fits && (ask(self) === 0 || plan.admitted.has(self.id)) };
+  const askedBytes = ask(self);
+  return { askedBytes, pendingBytes, promised, roomBytes, freeBytes, everyone, draws, fits, plan,
+    memoryFits: fits && (askedBytes === 0 || plan.admitted.has(self.id)) };
 }
 
 /** What a history record says of one decision, apart from its kind, time and wait (ledger-history-record.ts). */
@@ -1357,7 +1375,7 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
   let table: Table | undefined;
   const read = () => table ??= processTable();
   const accounts = accountsOf(admitted, (entry, exclude) => context.measure(entry, read, exclude, false), read, context.host);
-  const { pendingBytes, promised, roomBytes, everyone, draws, fits, plan, memoryFits } = admissionPlan({ admitted, waiting, self, accounts, availableBytes,
+  const { pendingBytes, promised, roomBytes, freeBytes, everyone, draws, fits, plan, memoryFits } = admissionPlan({ admitted, waiting, self, accounts, availableBytes,
     liveUse: entry => usedOf(context.measure(entry, read, NONE, false)) });
   const drawnBytes = draws.get(self.id) ?? 0;
   // Live, the line has already let it start: the ledger admits it, and what
@@ -1415,7 +1433,8 @@ function decide(context: Context, self: LedgerEntry, registered: boolean, joint?
     }),
   });
   return {
-    decision: { id: self.id, what: self.what, admitted: go, backfilled, grows: self.grows, availableBytes, pendingBytes, roomBytes, ahead, fits, drawnBytes },
+    decision: { id: self.id, what: self.what, admitted: go, backfilled, grows: self.grows, availableBytes, pendingBytes, roomBytes, ahead, fits, drawnBytes,
+      capacityBytes: freeBytes + (grown?.drawn ?? 0) + drawnBytes },
     registered: !go && !resourceBusy && !lineRefused, state, counterfactual: go && context.live && !memoryFits,
   };
 }
@@ -1552,6 +1571,64 @@ function holding(self: LedgerEntry, context: Context): Reservation {
     active: () => !released && admittedEntry(dir, self.id) !== null,
     get bytes() { return self.liveUse ? peakReservation([Math.max(1, usedOf(context.measure(self, processTable, NONE, false)))]) : bytes; },
     get drained() { return drained; },
+    ...(context.live ? {} : { growthCapacity() {
+      const { availableBytes } = context.host.memory();
+      const admitted = liveReservations(dir);
+      let table: Table | undefined;
+      const read = () => table ??= processTable();
+      const accounts = accountsOf(admitted, (entry, exclude) => context.measure(entry, read, exclude, false), read, context.host);
+      const on = drawnOn(self, admitted);
+      const ancestor = on === undefined ? undefined : admitted.get(on);
+      const account = on === undefined ? undefined : accounts.get(on);
+      const drawable = ancestor && account && !ancestor.liveUse
+        ? Math.max(0, ancestor.bytes - (ancestor.drained ?? 0) - account.used - account.lent) : 0;
+      return availableAfterJobs(availableBytes, accounts) + (admitted.get(self.id)?.drawn ?? 0) + drawable;
+    } }),
+    higherPriorityWait() {
+      const lock = lockLedger(dir);
+      if (lock === null) return null;
+      try {
+        const admitted = liveReservations(dir), {priority} = reservationOrder(self, admitted);
+        const waiting = readEntries(dir, "waiting")
+          .filter(entry => outranks(entry, admitted, priority))
+          .map(entry => ({ ...entry, ...reservationOrder(entry, admitted) }))
+          .sort(queueOrder);
+        const head = waiting.shift();
+        if (head === undefined) return null;
+        const { availableBytes } = context.host.memory();
+        let table: Table | undefined;
+        const read = () => table ??= processTable();
+        const accounts = accountsOf(admitted, (entry, exclude) => context.measure(entry, read, exclude, false), read, context.host);
+        const freed = accounts.get(self.id)?.used ?? 0;
+        admitted.delete(self.id);
+        accounts.delete(self.id);
+        const liveUse = (entry: LedgerEntry) => usedOf(context.measure(entry, read, NONE, false));
+        const withoutRun = admissionPlan({ admitted, waiting, self: {...head}, accounts, availableBytes: availableBytes + freed, liveUse });
+        const shortfallBytes = withoutRun.askedBytes === 0 ? 0 : Math.max(0, withoutRun.askedBytes - withoutRun.roomBytes);
+        if (!withoutRun.memoryFits || freed === 0) return {id:head.id,shortfallBytes,waitsForCharge:false};
+
+        // Give the head every unrelated holder's charge and promise, and
+        // return this run's entire unused promise. Keep its live charge and
+        // the reservations the head needs for its growth or handoff.
+        const required = new Map<string, LedgerEntry>();
+        const requiredAccounts = new Map<string, Account>();
+        for (let id = head.grows ?? drawnOn(head, admitted); id !== undefined;) {
+          const entry = admitted.get(id);
+          if (!entry) break;
+          required.set(id, entry);
+          requiredAccounts.set(id, {...accounts.get(id)!, lent:0});
+          id = drawnOn(entry, admitted);
+        }
+        for (const [id, entry] of required) {
+          const parent = entry.drawsOn === undefined ? undefined : requiredAccounts.get(entry.drawsOn);
+          if (parent) parent.lent += requiredAccounts.get(id)!.drawn;
+        }
+        const returned = [...accounts].reduce((sum, [id, account]) => sum + (required.has(id) ? 0 : account.used), 0);
+        const withCharge = admissionPlan({admitted:required,waiting:[],self:{...head},accounts:requiredAccounts,
+          availableBytes:availableBytes+returned,liveUse});
+        return {id:head.id,shortfallBytes,waitsForCharge:!withCharge.memoryFits};
+      } finally { lock.release(); }
+    },
     async grow(more, { signal, draining = false }: { signal?: AbortSignal; draining?: boolean } = {}) {
       amount(more, self.what, "grows by");
       if (typeof draining !== 'boolean') throw new TypeError(`memory: ${self.what}'s draining growth option must be boolean`);

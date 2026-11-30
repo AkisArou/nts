@@ -28,6 +28,7 @@ import { removable } from "./run-temporary.ts";
 import { randomUUID } from "node:crypto";
 import { hostObservations } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
+import { processIdentity, type LedgerEntry } from "./memory-ledger.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
 import { cpuList, effectiveCeiling, gateCpus, inheritedCpus } from "./affinity.ts";
 import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
@@ -277,6 +278,16 @@ export { stepTableProblem };
   const counters = live ? { cpu: { kind: "live" as const }, pressure: { kind: "live" as const } } : advance ? { clock: { kind: "fixed" as const, now: 0 } } : {};
   const memory = gateFixtureMemory(join(own, "memory"), root, { ...counters, ...observations });
   if (history !== undefined) { mkdirSync(memory.NTS_GATE_COSTS_DIR, { recursive: true }); writeFileSync(join(memory.NTS_GATE_COSTS_DIR, COST_HISTORY_NAME), JSON.stringify(history)); }
+  const blocker = phaseFixture === "runaway" ? { id: randomUUID(), bytes: 4 * 2 ** 30, what: "phase fixture admission blocker" } : null;
+  if (blocker) {
+    // Another admitted job has an unused promise in this fixture's ledger.
+    const owner = processIdentity(process.pid)!;
+    const entry: LedgerEntry = { ...blocker, version: 2, seq: 0, priority: "agent", owner, waiter: owner,
+      measure: { tree: false, cgroup: null }, since: new Date().toISOString(), grows: null };
+    const admitted = join(memory.NTS_MEMORY_LEDGER, "admitted");
+    mkdirSync(admitted, { recursive: true });
+    writeFileSync(join(admitted, blocker.id + ".json"), JSON.stringify(entry));
+  }
   writeFileSync(join(gate, "payload.mjs"), `
 import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -285,6 +296,7 @@ import { durableRecord } from ${JSON.stringify(pathToFileURL(join(source, "durab
 const own = ${JSON.stringify(own)}, format = ${JSON.stringify(format ?? null)}, advance = ${JSON.stringify(advance ?? null)}, recordsFreesDisk = ${JSON.stringify(recordsFreesDisk)}, diskFlips = ${JSON.stringify(diskFlips)}, recordsTokenPairs = ${JSON.stringify(recordsTokenPairs)};
 const observations = ${JSON.stringify(memory.NTS_HOST_OBSERVATIONS)};
 const phaseFixture = ${JSON.stringify(phaseFixture ?? null)};
+const blocker = ${JSON.stringify(blocker)};
 const step = process.env.NTS_GATE_STEP;
 if (phaseFixture) {
   const waitFor = (directory, condition) => new Promise(resolve => {
@@ -297,14 +309,18 @@ if (phaseFixture) {
     await stepPhaseClient()("tail");
     if (phaseFixture === "runaway") {
       await waitFor(own, () => existsSync(own + "/neighbor-ready.json"));
+      const {readLedger, SYSTEM_FLOOR_BYTES} = await import("./memory-ledger.ts");
       const meminfo = ${JSON.stringify(memory.NTS_MEMINFO)};
-      const low = readFileSync(meminfo, "utf8").replace(/^MemAvailable:.*$/m, "MemAvailable: 2097152 kB");
+      const availableKiB = (SYSTEM_FLOOR_BYTES + blocker.bytes) / 1024;
+      const low = readFileSync(meminfo, "utf8").replace(/^MemAvailable:.*$/m, "MemAvailable: " + availableKiB + " kB");
       writeFileSync(meminfo + ".next", low);
       renameSync(meminfo + ".next", meminfo);
-      const {readLedger} = await import("./memory-ledger.ts");
       const ledger = ${JSON.stringify(memory.NTS_MEMORY_LEDGER)};
       const live = Buffer.alloc(200 * 2 ** 20, 1);
-      await waitFor(ledger + "/waiting", () => readLedger(ledger).waiting.some(row => row.grows !== null));
+      await waitFor(ledger + "/waiting", () => {
+        const { admitted, waiting } = readLedger(ledger);
+        return admitted.some(row => row.id === blocker.id && row.live) && waiting.some(row => row.grows !== null && row.fits === true);
+      });
       durableRecord(own + "/growth-denied.json", {live:live[0]});
       // The child touches more than the acknowledged MemoryMax. Ignore its
       // exit code so that only the runner's own OOM evidence holds this step.
@@ -467,7 +483,7 @@ for (const mode of ["empty", "measured", "runaway"] as const) test(`memory phase
     return;
   }
   assert.equal(f.format.verdict, "INSTRUMENT", f.result.stdout + f.result.stderr);
-  assert.equal(f.format.instrument?.kind, "memory-pressure");
+  assert.equal(f.format.instrument?.kind, "memory-pressure", f.result.stdout + f.result.stderr);
   assert.match(f.format.reason, /phase tail at its runaway bound/);
   assert.equal(phases?.at(-1)?.over, true);
   assert.equal(phases?.at(-1)?.killed, 1);

@@ -702,7 +702,11 @@ function used(includeElastic = true) {
     const s = BY_NAME.get(name);
     if (s.lock) locks.add(s.lock);
     if (r.elastic) {
-      if (!includeElastic) continue;
+      if (!includeElastic) {
+        // Returned tokens do not return the controller's standing grant.
+        bytes += r.extra;
+        continue;
+      }
       // What it holds right now: a token is one process of its workers.
       const held = tokensOf(name, r);
       elastic += 1;
@@ -759,6 +763,22 @@ const width = (name) => usableWidth(BY_NAME.get(name) ?? {}, { slots: SLOTS, fro
 // budget at t=0 by checks that would have finished almost at once.
 const tiny = (step) => estimate(step.name) <= 90 && !BY_NAME.get(step.name).favoured;
 
+// Width can change the forecast (Rust test replays and fixed-width pools).
+/** @param {typeof STEPS[number]} step @param {number} slots @param {number} bytes */
+function fittingWidth(step, slots, bytes) {
+  while (slots > 0 && stepBytes(step, slots) > bytes) slots--;
+  return slots;
+}
+
+/** @param {string} step @param {number} bytes @param {number} ceiling */
+function memoryRefusal(step, bytes, ceiling, subject = "", standing = 0) {
+  const footprint = standing ? ` (${gib(bytes - standing)} lease, ${gib(standing)} standing grant)` : "";
+  return `memory: ${step}${subject ? ` ${subject}` : ""} needs ${gib(bytes)} (${bytes} bytes) at its narrowest${footprint}; only ${gib(ceiling)} (${ceiling} bytes) can fit after admitted work ends`;
+}
+
+/** @param {typeof STEPS[number]} step @param {number | undefined} request @param {number} standing */
+const caseFootprint = (step, request, standing) => standing + (request ?? tokenBytes(step));
+
 // What a step may start with now: `slots` (a rider's are counted apart), or
 // none while it waits. `short` is what the run's reservation lacks for a step
 // that waits only for memory.
@@ -774,6 +794,8 @@ function admit(step, u) {
     // or node each) to a few hundred megabytes.
     return { slots: u.elastic >= ELASTIC_CAP ? 0 : step.slots };
   }
+  const ceiling = growthCeiling(), minimum = stepBytes(step, 1);
+  if (minimum > ceiling) return { slots: 0, impossible: memoryRefusal(step.name, minimum, ceiling) };
   let slots = 0, rider = false;
   if (running.size === 0) slots = want; // always make progress
   else {
@@ -789,6 +811,7 @@ function admit(step, u) {
       if (u.riding + ride <= Math.max(1, Math.ceil(SLOTS * 0.25))) { slots = ride; rider = true; }
     }
   }
+  slots = fittingWidth(step, slots, ceiling - u.bytes - (reservation?.drained ?? 0));
   if (slots === 0) return { slots: 0 };
   // Memory is granted before slots are used, rider or not: the step's whole
   // reservation within the run's.
@@ -854,6 +877,33 @@ const caseMemory=new CaseMemoryBroker({root:ROOT,env,host,
     const owned=running.get(name);if(!owned)throw Error(`case memory: ${name} has no running step`);
     return {group:owned.scope.workerGroup,raise:bytes=>owned.scope.caseLimit(Math.max(bytes,Math.min(owned.scope.workerLimit,Math.ceil((owned.charge??0)*1.25))))};
   },report:message=>process.stderr.write(message+'\n')});
+
+/** @param {number} occupied */
+function tokenSlots(occupied, withheld = withhold) {
+  const available = SLOTS - occupied - withheld;
+  // A higher rank gets the returns from active work before an elastic step
+  // can refill them. With the slots empty, one case may help the cohort drain.
+  return outrankedNow ? Math.min(available, 1 - occupied) : available;
+}
+
+/** Memory available to a new case under both the grant and the enforcing ceiling. @param {number} held */
+function tokenFreeBytes(held) {
+  return Math.min(reserved(), growthCeiling()) - held - withholdBytes;
+}
+
+/** @param {number} held */
+function tokenAdmission(held) {
+  const ceiling = growthCeiling();
+  if (!outrankedNow) return {ceiling};
+  const wait = reservation?.higherPriorityWait?.();
+  // Only the frozen steps may spend the single lease to release the live
+  // charge that holds the higher head. Requests from newly started steps
+  // cannot extend this cohort.
+  if (wait?.waitsForCharge && yieldingCohort) return {ceiling, cohort:yieldingCohort};
+  // Otherwise a case must leave the higher head waiting even without us.
+  return {ceiling:Math.min(ceiling, held + Math.max(0, (wait?.shortfallBytes ?? 0) - 1))};
+}
+
 const tok = createTokenPool({
   width:SLOTS,
   now:()=>host.now(),
@@ -866,7 +916,7 @@ const tok = createTokenPool({
   completed:request=>caseMemory.completed(request),
   failed:error=>stop(`case memory: final observation failed: ${String(error)}`),
   // `used()` counts the tokens held in an elastic step's share.
-  free: () => stopping ? 0 : SLOTS - used().slots - withhold,
+  free: () => stopping ? 0 : tokenSlots(used().slots),
   claim: (step, { held, used: spent, waitedS }) => {
     const left = Math.max(10, workEstimate(step) - spent);
     const c = left / (held + 1) + waitedS;
@@ -884,8 +934,15 @@ const tok = createTokenPool({
     const row = BY_NAME.get(step);
     if (!row) return true;
     const u = used();
+    if (tokenSlots(u.slots) <= 0) return false;
     if (row.fe && u.fe >= FRONTENDS) return false;
-    if (u.bytes + withholdBytes + (bytes ?? tokenBytes(row)) <= reserved()) return true;
+    if (active?.admissionFailure) return false;
+    const needed = bytes ?? tokenBytes(row);
+    const target = u.bytes + withholdBytes + needed;
+    if (target > growthCeiling()) { wantMemory(); return false; }
+    const {ceiling, cohort} = tokenAdmission(u.bytes);
+    if (target > ceiling || cohort && !cohort.has(step)) return false;
+    if (needed <= tokenFreeBytes(u.bytes)) return true;
     wantMemory();
     return false;
   },
@@ -929,6 +986,7 @@ costClock.unref();
 // Only lower the others when a favoured step is in this run at all.
 const FAVOURED_PLANNED = () => plan.some((n) => BY_NAME.get(n).favoured);
 
+/** @type {string[]} */
 let pending = [];
 
 // ---------------------------------------------------------------------------
@@ -936,8 +994,8 @@ let pending = [];
 //
 // **The run holds one reservation in the machine's memory ledger**
 // (memory-ledger.ts), at the priority its launcher gave it, and the ledger
-// is the only thing that decides whether there is memory for it: no step and
-// no token reads the host's free memory. The reservation is measured as the
+// is the only thing that admits memory for it. Steps and tokens use its
+// grant and the enforcing ledger's whole-reservation ceiling. The reservation is measured as the
 // run's own slice cgroup, which holds every step's slice, so the ledger sees
 // the whole run as one job. A running step is counted for its grant: a fixed
 // step its reservation, an elastic step its held tokens' -- each its own size
@@ -979,10 +1037,10 @@ let pending = [];
 // **It grows by what waits.** When a step that has its slots, or a token that
 // has a free slot, does not fit beside what runs, the run asks the ledger for
 // the shortfall, rounded up to a whole BLOCK, one growth at a time, and only
-// when the whole shortfall fits within what the machine could ever give it
-// (`capacity`); once it is admitted, scheduling and token grants run again. A
-// growth no longer needed while it waits is withdrawn, so it never holds the
-// ledger's queue for nothing.
+// when the whole shortfall fits. An enforcing ledger's unfittable decision
+// withdraws the ticket and tells the runner how much could fit after admitted
+// jobs end. The runner then narrows widths and considers smaller demand. A
+// growth still attainable after those jobs end keeps its normal queue order.
 //
 // **It gives back what it does not use.** Whatever the reservation holds
 // beyond two blocks above what runs and what a waiting step has claimed goes
@@ -1027,6 +1085,19 @@ let runPeaks;
 // ledger keeps for the system. No step reserves more: one that needs it all
 // runs alone.
 let capacity = 0, totalBytes = 0;
+/** @type {number | undefined} */
+let observedGrowthCapacity;
+let growthCapacityAt = -Infinity;
+const growthCeiling = () => Math.max(0, Math.min(capacity, observedGrowthCapacity ?? capacity));
+
+/** @param {import('./memory-ledger.ts').Decision} decision */
+function observeGrowth(decision) {
+  if (decision.grows === null || decision.admitted || decision.fits || !growth || growth.withdrawn) return;
+  observedGrowthCapacity = decision.capacityBytes;
+  growthCapacityAt = host.now();
+  growth.withdrawn = true;
+  growth.controller.abort();
+}
 // What each step reserves per unit, and why: name -> { unit, bytes, basis }.
 const MEMORY = new Map();
 // What each step that ran to its own end held at most, per unit, for the history: name -> { unit, peak }.
@@ -1193,7 +1264,8 @@ function limitOf(name, r) {
   const step = BY_NAME.get(name);
   return r.elastic ? Math.max(heldBytes(name, r), tokenBytes(step)) + r.extra : grantOf(name, r);
 }
-let growth = null; // { bytes, draining, controller, withdrawn } while a growth waits
+/** @type {{bytes:number, draining:boolean, controller:AbortController, withdrawn:boolean} | null} */
+let growth = null;
 /** @type {Promise<void> | null} */
 let drainReturn = null;
 // What the run must hold for the first step that waits only for memory to
@@ -1206,29 +1278,34 @@ const memoryRecord = { peak_bytes: 0, waited_s: 0, growths: 0, withdrawn: 0, shr
   steps_grown: 0, steps_killed: 0 };
 // The ledger's last answer to `outranked`, when it was read, and since when it has been yes.
 let outrankedNow = false, outrankedRead = 0, outrankedSince = 0, outrankedLook = null;
+/** @type {ReadonlySet<string> | null} */
+let yieldingCohort = null;
 const reserved = () => reservation?.bytes ?? 0;
 // Draining grants belong to running work, even when an equal-rank waiter
 // makes no priority-yield signal. New starts use only the ordinary promise.
 const reservedForStarts = () => Math.max(0, reserved() - (reservation?.drained ?? 0));
 
-// What a waiting token lacks in the reservation, beside what runs and what a
-// waiting step has claimed: the most among the steps whose workers wait while
-// a slot is free for them, each for its oldest request -- its size, else its
-// step's token share.
+// What could use a larger reservation beside what runs and what a waiting
+// step has claimed. Ordinary growth considers the oldest fitting offer per
+// step. One slot while yielding needs only the smallest attainable offer.
 /** @param {ReturnType<typeof used>} u */
 function tokenDemand(u, withheld = withholdBytes, withheldSlots = withhold) {
-  if (!tokenAddr || SLOTS - u.slots - withheldSlots <= 0) return u.bytes;
-  let target = u.bytes;
-  const oldest = new Map();
-  for (const w of tok.waiting) if (!oldest.has(w.step)) oldest.set(w.step, w);
-  for (const [step, w] of oldest) {
-    const active = running.get(step);
-    if (!active || active.draining) continue;
-    const row = BY_NAME.get(step);
+  if (!tokenAddr || tokenSlots(u.slots, withheldSlots) <= 0) return u.bytes;
+  let target, admission;
+  const considered = new Set();
+  for (const w of tok.offers()) {
+    const {ceiling, cohort} = admission ??= tokenAdmission(u.bytes);
+    if (considered.has(w.step) || cohort && !cohort.has(w.step)) continue;
+    const active = running.get(w.step);
+    if (!active || active.draining || active.admissionFailure) continue;
+    const row = BY_NAME.get(w.step);
     if (!row || (row.fe && u.fe >= FRONTENDS)) continue;
-    target = Math.max(target, u.bytes + withheld + (w.bytes ?? tokenBytes(row)));
+    const bytes = caseFootprint(row, w.bytes, u.bytes + withheld);
+    if (bytes > ceiling) continue;
+    if (!outrankedNow) considered.add(w.step);
+    target = target === undefined ? bytes : outrankedNow ? Math.min(target, bytes) : Math.max(target, bytes);
   }
-  return target;
+  return target ?? u.bytes;
 }
 /** @param {ReturnType<typeof used>} u */
 const tokenShort = u => Math.max(0, tokenDemand(u) - reserved());
@@ -1244,7 +1321,83 @@ const memoryState = () => {
 // A token the pool could not grant for memory: look again once the grant is
 // over, outside the pool's own loop.
 function wantMemory() {
-  memoryCheck ??= setImmediate(() => { memoryCheck = null; adjustMemory(); });
+  memoryCheck ??= setImmediate(() => {
+    memoryCheck = null;
+    const returned = rejectUnfittableCases();
+    const cohortReturned = rejectBlockedControllers();
+    if (returned || cohortReturned) schedule();
+    else adjustMemory();
+  });
+}
+
+/** @param {string} name @param {{admissionFailure?:string, draining:boolean, want:number, scope:{kill():void}}} r @param {string} reason */
+function failAdmission(name, r, reason) {
+  if (r.admissionFailure || r.draining || stopping) return;
+  r.admissionFailure = reason;
+  r.want = 0;
+  process.stderr.write(`-- ${name}: ${reason}\n`);
+  r.scope.kill();
+}
+
+function rejectUnfittableCases() {
+  const ceiling = growthCeiling();
+  let returned = false;
+  for (const w of tok.offers()) {
+    const r = running.get(w.step), row = BY_NAME.get(w.step);
+    if (!r || !row || r.draining || r.admissionFailure) continue;
+    if (caseFootprint(row, w.bytes, r.extra) <= ceiling) continue;
+    // A case can only be terminally over budget once its own controller's
+    // non-returnable charge is known. Active cases can still return memory.
+    const idle = tokensOf(w.step, r) === 0;
+    if (idle && r.extra > 0) sampleStep(r);
+    const standing = idle ? standingGrant(r, returnIdleMargin()) : 0;
+    const bytes = caseFootprint(row, w.bytes, standing);
+    const path = w.memory?.identity.path;
+    if (bytes > ceiling) {
+      failAdmission(w.step, r, memoryRefusal(w.step, bytes, ceiling, path ? `case ${path}` : "case", standing));
+    } else if (idle && standing < r.extra) {
+      r.extra = standing;
+      r.want = 0;
+      returned = true;
+    }
+  }
+  return returned;
+}
+
+function rejectBlockedControllers() {
+  if (running.size < 2) return false;
+  const waiting = Array.from(tok.offers()).flatMap(w => {
+    const step = BY_NAME.get(w.step);
+    return step && running.has(w.step) ? [{w, step}] : [];
+  });
+  const names = new Set(waiting.map(({w}) => w.step));
+  if (names.size !== running.size || [...running].some(([name, r]) =>
+    !r.elastic || r.draining || r.admissionFailure || tokensOf(name, r) !== 0)) return false;
+  const ceiling = growthCeiling(), current = used().bytes;
+  if (waiting.some(({w, step}) => caseFootprint(step, w.bytes, current) <= ceiling)) return false;
+
+  // All controllers are stopped at lease admission. Return obsolete
+  // forecasts before deciding whether any case fits around their live grants.
+  let standing = 0, returned = false;
+  const returnMargin = returnIdleMargin();
+  for (const r of running.values()) {
+    sampleStep(r);
+    const bytes = standingGrant(r, returnMargin);
+    returned ||= bytes < r.extra;
+    r.extra = bytes;
+    r.want = 0;
+    standing += bytes;
+  }
+  if (waiting.some(({w, step}) => caseFootprint(step, w.bytes, standing) <= ceiling)) return returned;
+
+  // Remove one controller's footprint first. The remaining leases may fit
+  // when that scope closes, so their verdicts remain open.
+  const {w, step} = waiting[0];
+  const bytes = caseFootprint(step, w.bytes, standing);
+  const path = w.memory?.identity.path;
+  const subject = `${path ? `case ${path}` : "case"} with ${running.size} idle controllers`;
+  failAdmission(w.step, running.get(w.step), memoryRefusal(w.step, bytes, ceiling, subject, standing));
+  return false;
 }
 
 // What a step's slice holds now, on the ledger's own basis.
@@ -1286,13 +1439,17 @@ function advancePhases() {
   for (const [name, r] of running) {
     /** @type {StepPhases | undefined} */
     const phases = r.phase;
-    if (!phases?.next || phases.applying || r.draining) continue;
+    if (!phases?.next || phases.applying || r.draining || r.admissionFailure) continue;
     const next = phases.next;
     sampleStep(r);
     const grant = grantOf(name, r), oldBound = r.scope.workerLimit;
     // Old work can still be draining. Retain its promise until the lower
     // boundary can accommodate the charge, without forcing an OOM at handoff.
     const bytes = next.phaseSized ? next.bytes : Math.max(next.bytes, grant);
+    if (bytes > grant && bytes > growthCeiling()) {
+      failAdmission(name, r, memoryRefusal(name, bytes, growthCeiling(), `phase ${next.name}`));
+      continue;
+    }
     const max = runawayBound(bytes);
     if (max < oldBound && r.charge + nearGrant(max) > max) continue;
     const more = Math.max(0, bytes - grant);
@@ -1341,6 +1498,9 @@ function advancePhases() {
 // (live-admission.ts's RunPeakSampler), for the trial log.
 const memoryClock = setInterval(() => { runPeaks?.sample(); watchMemory(); }, SAMPLE_MS);
 memoryClock.unref();
+/** @param {{extra:number,charge:number}} r */
+const standingGrant = (r, returnMargin = false) => Math.min(r.extra, returnMargin ? r.charge : peakReservation([Math.max(1, r.charge)]));
+const returnIdleMargin = () => outrankedNow && reservation?.higherPriorityWait?.()?.shortfallBytes === 0;
 function watchMemory() {
   if (stopping || summaryWritten) return;
   if (reservation && !reservation.active()) {
@@ -1349,16 +1509,24 @@ function watchMemory() {
   }
   account();
   if (reservation) outranked();
-  let idleReturned=false;
+  let ceilingChanged = false;
+  if (observedGrowthCapacity !== undefined && reservation?.growthCapacity && host.now() - growthCapacityAt >= 1000) {
+    const previous = growthCeiling();
+    observedGrowthCapacity = reservation.growthCapacity();
+    growthCapacityAt = host.now();
+    ceilingChanged = previous !== growthCeiling();
+  }
+  let idleReturned=false, returnMargin;
   for (const [name, r] of running) {
-    if (r.draining) continue;
+    if (r.draining || r.admissionFailure) continue;
     sampleStep(r);
     if (r.phase?.next) continue;
     // Idle pooled workers have no case promise while priority yields. Their
     // actual charge retains the same margin; historic extras may return only
     // as those resources drain. Active cases keep their complete grant.
-    if(outrankedNow&&r.elastic&&tokensOf(name,r)===0){
-      const retained=Math.min(r.extra,peakReservation([Math.max(1,r.charge)]));
+    if((outrankedNow||observedGrowthCapacity!==undefined&&growthCeiling()<capacity)&&r.elastic&&tokensOf(name,r)===0){
+      returnMargin ??= returnIdleMargin();
+      const retained=standingGrant(r,returnMargin);
       idleReturned ||= retained<r.extra||r.want>0;r.extra=retained;r.want=0;
       continue;
     }
@@ -1368,9 +1536,9 @@ function watchMemory() {
   }
   feedSteps();
   publishToCome();
-  for (const [name, r] of running) if (!r.draining && !r.phase?.next) applyBound(name, r);
-  if ([...running.values()].some(r => r.phase?.next)) schedule();
-  else if (idleReturned||[...running.values()].some(r => r.want > 0)) adjustMemory();
+  for (const [name, r] of running) if (!r.draining && !r.admissionFailure && !r.phase?.next) applyBound(name, r);
+  if (ceilingChanged || idleReturned || [...running.values()].some(r => r.phase?.next)) schedule();
+  else if ([...running.values()].some(r => r.want > 0)) adjustMemory();
 }
 // The run's growth still to come, for the live line, from its running steps
 // (step-scheduling.ts's partsToCome).
@@ -1435,10 +1603,12 @@ function outranked() {
   catch (error) {if(isCommandExit(error))throw error; process.stderr.write(`run.mjs: cannot read the memory ledger's queue: ${error.message}\n`); }
   if (answer && !outrankedNow) {
     outrankedSince = now;
+    yieldingCohort = new Set(running.keys());
     memoryRecord.outranked++;
     process.stdout.write("  memory: a request of higher priority than the run's waits in the ledger: the run starts no new steps and gives back what it does not use\n");
   } else if (!answer && outrankedNow) {
     memoryRecord.outranked_s += (now - outrankedSince) / 1000;
+    yieldingCohort = null;
     process.stdout.write(`  memory: no request of higher priority waits any more: the run goes on after ${Math.round((now - outrankedSince) / 1000)} s\n`);
   }
   outrankedNow = answer;
@@ -1489,7 +1659,7 @@ async function reserveMemory() {
   reservation = await reserve({ bytes: BLOCK, what: `gate run ${RUN_DIR}`, priority: PRIORITY, owner: { cgroup: scopes.group, tree: true }, unmeasured: unmeasured(), replaces,
     toCome: Math.floor(BLOCK / RESERVATION_PER_PEAK),
     drawsOn: LAUNCHER_RESERVATION },
-    { env: own, signal: startupAbort.signal, report: (line) => process.stdout.write(`  ${line}\n`) });
+    { env: own, signal: startupAbort.signal, observe: observeGrowth, report: (line) => process.stdout.write(`  ${line}\n`) });
   memoryRecord.waited_s += (Date.now() - asked) / 1000;
   // Its end, under the id its start was given: the reservation's (live-admission.ts).
   runFollow = trialFollow(reservation.ledger, reservation.id, env, { settle: false, report: (line) => process.stderr.write(`run.mjs: ${line}\n`) });
@@ -1523,35 +1693,35 @@ function adjustMemory() {
     });
     return;
   }
-  const u = used(), yielding = outranked();
+  const u = used(), yielding = outranked(), ceiling = growthCeiling();
   const wanted = [...running.values()].reduce((sum, r) => sum + (r.draining ? 0 : r.want), 0);
-  const drainTarget = Math.max(u.bytes + wanted, tokenDemand(u, 0, 0));
+  const drainTarget = Math.max(Math.min(ceiling, u.bytes + wanted), tokenDemand(u, 0, 0));
   // Keep pending step wants until sampling feeds them into grants, and the
   // next step's known need until its growth ticket is published.
   // Releasing first lets a later neighbour decide inside the handoff gap,
   // before the ledger can give this admitted run's growth its existing place.
-  const normalBack = yielding ? reserved() - Math.max(1, drainTarget)
-    : Math.floor((reserved() - Math.max(memoryWanted, drainTarget + withholdBytes, u.bytes + withholdBytes + 2 * BLOCK)) / BLOCK) * BLOCK;
+  const keep = Math.max(1, u.bytes, memoryWanted, Math.min(ceiling, Math.max(drainTarget + withholdBytes, u.bytes + withholdBytes + 2 * BLOCK)));
+  const normalBack = yielding ? reserved() - Math.max(1, u.bytes, drainTarget) : Math.floor((reserved() - keep) / BLOCK) * BLOCK;
   // A verified phase change can return its obsolete promise even within the
   // ordinary slack window. Preserve any already claimed demand in this run.
   const phaseBack = Math.min(phaseReturnBytes,
     reserved() - Math.max(1, memoryWanted, drainTarget + withholdBytes));
   const back = Math.max(normalBack, phaseBack);
   phaseReturnBytes = 0;
-  if (back > 0 && !listing) {
+  // A controller stopped for the combined footprint has yet to return its
+  // live charge. Keep the grant for the smaller cohort until that scope closes.
+  if (back > 0 && !listing && ![...running.values()].some(r => r.admissionFailure)) {
     memoryRecord.shrinks++;
     reservation.shrink(back).catch(error => process.stderr.write(`run.mjs: the memory ledger kept the ${gib(back)} the run gave back: ${error.message}\n`));
   }
-  let need = yielding ? drainTarget - reserved()
-    : Math.max(memoryWanted - reserved(), tokenShort(u),u.bytes+withholdBytes-reserved());
-  // Past what the machine could ever give, what waits fits only once running
-  // work ends: a growth toward it would be slack the next pass gives back, and
-  // asking again would spin.
-  if (need > capacity - reserved()) need = 0;
-  // What running steps want beyond their grants: as much as the machine
-  // could give.
-  if (wanted) need = Math.max(need, Math.min(u.bytes + (yielding ? 0 : withholdBytes) + wanted - reserved(), capacity - reserved()));
-  const bytes = Math.min(Math.ceil(need / BLOCK) * BLOCK, capacity - reserved());
+  // All candidates below have been checked individually for attainability.
+  // #1118's idle-retention rule can use this demand without a second growth owner.
+  const target = yielding ? drainTarget
+    : Math.max(memoryWanted, tokenDemand(u), Math.min(ceiling, u.bytes + withholdBytes + wanted));
+  const gap = target - reserved();
+  // A higher head can need the live charge of this cohort back. A block of
+  // slack can keep its completion lease queued even when that lease fits now.
+  const bytes = Math.min(yielding ? gap : Math.ceil(gap / BLOCK) * BLOCK, ceiling - reserved());
   const draining = bytes > 0 && bytes <= Math.ceil(Math.max(0, drainTarget - reserved()) / BLOCK) * BLOCK;
   if (growth) {
     // Running work can drain while this ticket waits. Keep a useful partial
@@ -1584,6 +1754,7 @@ function schedule() {
   // The empty queue during startup does not mean that every step has drained.
   if (preparing || stopping || summaryWritten || drainReturn) return;
   if (running.size === 0 && (reservation?.drained ?? 0) > 0) { adjustMemory(); return; }
+  rejectUnfittableCases();
   if ([...running.values()].some(r => r.phase?.next)) advancePhases();
   const yielding = outranked();
   let progressed = true;
@@ -1594,6 +1765,7 @@ function schedule() {
     memoryWanted = 0;
     for (const name of pending) {
       const step = BY_NAME.get(name);
+      if (!step) throw Error(`unknown gate step ${name}`);
       const b = blockedBy(step);
       if (b?.notRun) {
         finish(name, "NOT RUN", b.notRun);
@@ -1624,6 +1796,15 @@ function schedule() {
       if (yielding) continue;
       const u = used();
       const granted = admit(step, u);
+      if (granted.impossible) {
+        finish(name, "FAIL", granted.impossible);
+        pending = pending.filter((n) => n !== name);
+        process.stderr.write(`-- ${name}: ${granted.impossible}\n`);
+        report(name);
+        if (FAIL_FAST) { stop(FAIL_FAST_STOP); return; }
+        progressed = true;
+        break;
+      }
       if (granted.slots === 0) {
         // Short of slots or memory, it no longer waits for disk.
         const refused = diskAdmissions.get(name);
@@ -1639,9 +1820,14 @@ function schedule() {
         // Returning elastic grants cannot free resources held by fixed steps.
         // Reserve only if those returns could make the candidate fit.
         if (!step.elastic && !withhold && !(step.lock && u.locks.has(step.lock))) {
-          const fixed = used(false), bytes = stepBytes(step);
-          withhold = fixedReservation(step, bytes, fixed, { slots: SLOTS, bytes: capacity, fe: FRONTENDS });
-          withholdBytes = withhold && fixed.bytes + bytes <= reservedForStarts() ? bytes : 0;
+          const fixed = used(false), ceiling = growthCeiling() - (reservation?.drained ?? 0);
+          const slots = fittingWidth(step, Math.min(width(name), SLOTS - fixed.slots, step.fe ? FRONTENDS - fixed.fe : Infinity), ceiling - fixed.bytes);
+          if (slots > 0) {
+            const bytes = stepBytes(step, slots);
+            withhold = fixedReservation({ ...step, min: Math.min(slots, step.min ?? Math.max(1, Math.ceil(step.slots / 2))) }, bytes, fixed,
+              { slots: SLOTS, bytes: ceiling, fe: FRONTENDS });
+            withholdBytes = withhold && fixed.bytes + bytes <= reservedForStarts() ? bytes : 0;
+          }
         }
         continue;
       }
@@ -1658,6 +1844,7 @@ function schedule() {
     }
   }
   grant();
+  if (rejectBlockedControllers()) grant();
   adjustMemory();
   if (pending.length === 0 && running.size === 0 && auditPending.size === 0) done();
   else if (outrankedNow && !summaryWritten) lookAgain();
@@ -1717,7 +1904,7 @@ function start(step, slots, rider = false) {
   // `extra`: what it grew by while it ran; `want`: what it waits to grow by;
   // `grown`: what it grew by in all.
   const owned = { child, slots, started, rider, elastic, scope, phase, draining: false, overBound: false, peakCharge: undefined,
-    charge: 0, extra: 0, want: 0, grown: 0 };
+    charge: 0, extra: 0, want: 0, grown: 0, admissionFailure: /** @type {string | undefined} */ (undefined) };
   running.set(step.name, owned);
   lifecycle?.started(step.name);
   // **Past its bound the step is stopped through its own scope** and held: its
@@ -1736,9 +1923,9 @@ function start(step, slots, rider = false) {
   let boundFailure;
   owned.observeBound = (now, u, /** @type {import("./step-bound.ts").CpuSample | undefined} */ cpu) => {
     const waiting = stepBoundWait({ elastic, held: tokensOf(step.name, owned), outranked: outrankedNow,
-      requests: tok.waiting.filter(request => request.step === step.name).map(request => request.bytes ?? tokenBytes(step)),
+      requests: Iterator.from(tok.offers()).filter(request => request.step === step.name).map(request => request.bytes ?? tokenBytes(step)),
       freeSlots: SLOTS - u.slots - withhold, freeFrontends: step.fe ? FRONTENDS - u.fe : Infinity,
-      freeBytes: reserved() - u.bytes - withholdBytes,
+      freeBytes: tokenFreeBytes(u.bytes),
       disk: diskWaitsNow().some(wait => wait.cgroup === scope.group || wait.cgroup.startsWith(`${scope.group}/`)) });
     boundState = boundClock.observe(now, waiting, cpu);
   };
@@ -1888,6 +2075,8 @@ function start(step, slots, rider = false) {
     if (cleanupError || spawnError) {
       const reason = cleanupError ?? `step scope launch failed: ${spawnError.message}`;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "tooling-cleanup", verdict: "INSTRUMENT", reason } });
+    } else if (owned.admissionFailure) {
+      finish(step.name, "FAIL", owned.admissionFailure, extra);
     } else if (owned.overBound) {
       const reason = boundFailure;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "step-bound", verdict: "INSTRUMENT", reason } });
@@ -1917,7 +2106,7 @@ function start(step, slots, rider = false) {
     auditPending.delete(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
-    if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
+    if (peak > 0 && !owned.overBound && !owned.admissionFailure && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
       observations.set(step.name, { unit: sized.unit, peak: Math.ceil(peak / units) });
     }
     if (phases && !cleanupError && !spawnError) {
