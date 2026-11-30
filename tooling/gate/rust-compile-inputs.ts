@@ -135,14 +135,33 @@ function staticString(operand:readonly RustToken[]):string|undefined{
   return parts.some(part=>part===undefined)?undefined:parts.join('');
 }
 
-function watchFormat(tokens:readonly RustToken[],index:number,file:string,source:string):string|undefined{
-  if(tokens[index]?.text!=='println'&&tokens[index]?.text!=='print')return;
+function stdoutDestination(operand:readonly RustToken[]):boolean{
+  const destination=operand[0]?.text==='&'?operand.slice(operand[1]?.text==='mut'?2:1):operand;
+  const call=destination.findIndex(token=>token.text==='(');
+  if(call<0||destination[call]!.children?.length!==0)return false;
+  const name=destination.slice(0,call).map(token=>token.text).join('');
+  if(!['stdout','io::stdout','std::io::stdout','::std::io::stdout'].includes(name))return false;
+  const tail=destination.slice(call+1);
+  return tail.length===0||sameTokens(tail,'.lock()');
+}
+
+function watchFormat(tokens:readonly RustToken[],index:number,file:string,source:string):{path:string;computed:boolean}|undefined{
+  const method=tokens[index]?.text;
+  const writes=method==='writeln'||method==='write';
+  if(!writes&&method!=='println'&&method!=='print')return;
   const args=macro(tokens,index);
   if(!args?.length)return;
-  const operand=commaOperands(args)[0]!,format=staticString(operand);
-  const unresolved=()=>Error('Rust build input: unresolved Cargo output format in '+file+':'+
-    source.slice(0,tokens[index]!.start).split('\n').length+' at '+source.slice(operand[0]?.start,operand.at(-1)?.end));
-  if(format===undefined)throw unresolved();
+  const operands=commaOperands(args),formatIndex=writes?1:0;
+  const operand=operands[formatIndex];
+  if(!operand)return;
+  const format=staticString(operand),destination=writes?operands[0]:undefined;
+  const stdout=destination===undefined||stdoutDestination(destination);
+  const unresolved=(subject:string,part:readonly RustToken[])=>Error('Rust build input: unresolved Cargo output '+subject+' in '+file+':'+
+    source.slice(0,tokens[index]!.start).split('\n').length+' at '+source.slice(part[0]?.start,part.at(-1)?.end));
+  if(format===undefined){
+    if(stdout)throw unresolved('format',operand);
+    return;
+  }
   const [first,...later]=format.split(/\r?\n/);
   const names=['cargo:rerun-if-changed=','cargo::rerun-if-changed='];
   // If interpolation can supply the directive name, absence cannot be
@@ -151,10 +170,14 @@ function watchFormat(tokens:readonly RustToken[],index:number,file:string,source
     const field=line.indexOf('{');
     return field>=0&&names.some(name=>name.startsWith(line.slice(0,field)));
   };
-  if(later.some(line=>opaque(line)||names.some(name=>line.startsWith(name))))throw unresolved();
+  if(later.some(line=>(stdout&&opaque(line))||names.some(name=>line.startsWith(name))))throw unresolved('format',operand);
   const name=names.find(name=>first!.startsWith(name));
-  if(name)return first!.slice(name.length);
-  if(opaque(first!))throw unresolved();
+  if(name){
+    if(!stdout)throw unresolved('destination',destination!);
+    const path=first!.slice(name.length);
+    return {path,computed:operands.length>formatIndex+1||/[{}]/.test(path)};
+  }
+  if(stdout&&opaque(first!))throw unresolved('format',operand);
   return undefined;
 }
 
@@ -163,7 +186,7 @@ function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
   for(const [path,source] of sources)walk(rustTokens(source),(tokens,index)=>{
     const watch=watchFormat(tokens,index,path,source);
     if(watch===undefined)return;
-    if(commaOperands(macro(tokens,index)!).length===1&&!/[{}]/.test(watch))literal.push(normalized(crate,watch,path));
+    if(!watch.computed)literal.push(normalized(crate,watch.path,path));
     else computed++;
   });
   return {literal,computed};
@@ -174,12 +197,15 @@ function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
 function startsWithWatch(file:string,source:string):boolean{
   const body=rustFunction(rustTokens(source),'main');
   const watch=body&&watchFormat(body,0,file,source);
-  return watch!==undefined&&!!body&&commaOperands(macro(body,0)!).length===1&&!/[{}]/.test(watch);
+  // An unchecked write can return an error while the builder continues.
+  return (body?.[0]?.text==='println'||body?.[0]?.text==='print')&&watch!==undefined&&!watch.computed;
 }
 
 function rustFunction(tokens:readonly RustToken[],name:string):readonly RustToken[]|undefined{
   const start=tokens.findIndex((token,index)=>token.text==='fn'&&tokens[index+1]?.text===name);
-  return start<0?undefined:tokens[start+3]?.children;
+  if(start<0)return;
+  const body=tokens.find((token,index)=>index>start+1&&(token.text==='{'||token.text===';'));
+  return body?.children;
 }
 
 function tokenShape(tokens:readonly RustToken[]):unknown[]{
@@ -377,8 +403,60 @@ function depsInputs(read:Read):string[]{
   return paths;
 }
 
+/** Verify which values the build watches and embeds before projecting its
+ * shared recipe. Every use of a producer or its output must be accounted for. */
 function oracleInputs(read:Read):string[]{
-  return [oracleRecipe,...oracleRecipePaths(read(oracleRecipe),oracleRecipe).map(path=>posix.join('tooling/differential',path))];
+  const crate=posix.dirname(oracleRecipe),file=crate+'/build.rs',source=read(file),tokens=rustTokens(source);
+  const fail=(purpose:string,token?:RustToken):never=>{
+    const line=source.slice(0,token?.start??0).split('\n').length;
+    throw Error('Rust build input: unmodeled oracle '+purpose+' in '+file+':'+line+(token?' at '+token.text:''));
+  };
+  const matches=(scope:readonly RustToken[],pattern:string):RustToken[][]=>{
+    const shape=rustTokens(pattern),key=JSON.stringify(tokenShape(shape));
+    return scope.flatMap((_,index)=>{
+      const candidate=scope.slice(index,index+shape.length);
+      return JSON.stringify(tokenShape(candidate))===key?[candidate]:[];
+    });
+  };
+  const recipeModule='oracle-recipe-paths.rs';
+  if(matches(tokens,'#[path = "oracle-recipe-paths.rs"] mod oracle_recipe_paths; use oracle_recipe_paths::{SOURCE, inputs};').length!==1)
+    fail('recipe module',tokens.find(token=>token.text==='oracle_recipe_paths'));
+  const moduleTokens=rustTokens(read(crate+'/'+recipeModule));
+  if(matches(moduleTokens,'pub(crate) const SOURCE: &str = "oracle-runtime.ts";').length!==1)
+    throw Error('Rust build input: unmodeled oracle SOURCE declaration in '+crate+'/'+recipeModule);
+  const main=rustFunction(tokens,'main')??fail('main');
+  const allowed=new Set<RustToken>();
+  const forms:ReadonlyArray<readonly [subject:string,pattern:string]>=[
+    ['root','let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory"));'],
+    ['source','let source = fs::read_to_string(root.join(SOURCE)).expect("read oracle-runtime.ts");'],
+    ['paths','let mut paths = BTreeSet::new();'],
+    ['execution',`let execution = inputs(&root, &source, "EXECUTION_INPUTS", '[', ']', &mut paths);`],
+    ['recipe',`let recipe = inputs(&root, &source, "RECIPE_INPUTS", '{', '}', &mut paths);`],
+    ['rust','let mut rust = String::from("pub(super) const EXECUTION_FILES: &[(&str, &[u8])] = &[\\n");'],
+    ['execution','for (_, asset) in execution { writeln!(rust, "    {},", embedded(asset)).expect("write Rust source"); }'],
+    ['recipe','for (role, asset) in &recipe { writeln!(rust, "pub(super) const {role}: (&str, &[u8]) = {};", embedded(asset)).expect("write Rust source"); }'],
+    ['recipe','for (role, _) in recipe { writeln!(rust, "    {role},").expect("write Rust source"); }'],
+    ['rust','rust.push_str("];\\n");'],
+    ['rust','rust.push_str("pub(super) const RECIPE_FILES: &[(&str, &[u8])] = &[\\n");'],
+    ['SOURCE','paths.insert(SOURCE);'],
+    ['paths','for path in paths { println!("cargo:rerun-if-changed={path}"); }'],
+    ['rust','fs::write(output.join("oracle_inputs.rs"), rust).expect("write generated oracle inputs");'],
+  ];
+  for(const [subject,pattern] of forms){
+    const sites=matches(main,pattern);
+    const expected=pattern==='rust.push_str("];\\n");'?2:1;
+    if(sites.length!==expected)fail(subject+' producer or consumer',main.find(token=>token.text===subject));
+    for(const site of sites)walk(site,(list,index)=>{allowed.add(list[index]!);});
+  }
+  const owners=new Set(['root','source','paths','execution','recipe','inputs','SOURCE','rust','embedded']);
+  walk(main,(list,index)=>{
+    const token=list[index]!;
+    if(owners.has(token.text)&&!allowed.has(token))fail('input producer',token);
+  });
+  const embedded=rustFunction(tokens,'embedded');
+  if(!embedded||!sameTokens(embedded,'format!("({asset:?}, include_bytes!(concat!(env!(\\"CARGO_MANIFEST_DIR\\"), \\"/{asset}\\")))")'))
+    fail('embedded path operand',embedded?.[0]);
+  return [oracleRecipe,...oracleRecipePaths(read(oracleRecipe),oracleRecipe).map(path=>posix.join(crate,path))];
 }
 
 function emittedRoots(binary:SourceBinary,read:Read):string[]{

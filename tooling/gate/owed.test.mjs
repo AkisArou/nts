@@ -1041,10 +1041,37 @@ test("the dependency report watches every literal operand in its actual files ve
   const directive='println!(concat!("cargo:rerun-", "if-changed=", "../bench/build-records.ts"));';
   writeFileSync(path,recipe.replace('fn main() {','fn main() {\n'+directive));
   assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'));
+  for(const destination of ['std::io::stdout()','io::stdout().lock()']){
+    const write='use std::io::Write as _;\nwriteln!('+destination+', "cargo:rerun-if-changed=../bench/build-records.ts").unwrap();';
+    writeFileSync(path,recipe.replace('fn main() {','fn main() {\n'+write));
+    assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'),destination);
+  }
+  writeFileSync(path,recipe.replace('fn main() {','fn main() {\nwriteln!(unknown_writer, "cargo:rerun-if-changed=../bench/build-records.ts").unwrap();'));
+  assert.throws(()=>cargoBuildInputs(root,entry,crate),/unresolved Cargo output destination in tooling\/deps\/build\.rs:\d+ at unknown_writer/);
   writeFileSync(path,recipe.replace('fn main() {','fn main() {\nprintln!(directive_format!());'));
   assert.throws(()=>cargoBuildInputs(root,entry,crate),/unresolved Cargo output format in tooling\/deps\/build\.rs:\d+ at directive_format!/);
   writeFileSync(path,recipe.replace(old,old+'\nroot.join(a_computed_path()),'));
   assert.throws(()=>cargoBuildInputs(root,entry,crate),/unmodeled dependency report path operand in tooling\/deps\/build\.rs:\d+ at a_computed_path/);
+});
+
+test("differential watches and embeds its shared recipe and refuses another producer",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url)),crate='tooling/differential',entry=crate+'/build.rs',recipe=crate+'/oracle-runtime.ts';
+  const builder=readFileSync(fileInput(new URL('../differential/build.rs',import.meta.url)),'utf8');
+  const source=readFileSync(fileInput(new URL('../differential/oracle-runtime.ts',import.meta.url)),'utf8');
+  const decode=(/** @type {string} */ build,/** @type {string} */ inputs)=>cargoBuildInputs(root,entry,crate,path=>
+    path===entry?build:path===recipe?inputs:readFileSync(join(root,path),'utf8'));
+  const extra='let extra = "../bench/build-records.ts"; paths.insert(extra); execution.push((String::new(), extra));';
+  const anchor='let mut rust =';
+  assert.ok(builder.includes('let execution =')&&builder.includes(anchor));
+  assert.ok(decode(builder,source).includes(recipe));
+  assert.throws(()=>decode(builder.replace('let execution =','let mut execution =').replace(anchor,extra+'\n'+anchor),source),
+    /unmodeled oracle execution producer or consumer in tooling\/differential\/build\.rs:\d+ at execution/);
+  assert.throws(()=>decode(builder.replace(anchor,'paths.insert("../bench/build-records.ts");\n'+anchor),source),
+    /unmodeled oracle input producer in tooling\/differential\/build\.rs:\d+ at paths/);
+  const declaration='const EXECUTION_INPUTS=[';
+  assert.ok(source.includes(declaration));
+  const added=source.replace(declaration,declaration+"\n  new URL('./compile-reader-fixture.ts',import.meta.url),");
+  assert.ok(decode(builder,added).includes(crate+'/compile-reader-fixture.ts'));
 });
 
 test("the frontend-tsrs build watches the operands it reads and refuses an opaque path",()=>{
