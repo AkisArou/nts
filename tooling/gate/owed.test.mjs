@@ -1020,8 +1020,32 @@ test("Cargo's default watch survives, and computed includes resolve or refuse by
   assert.equal(covering(watch(),crate+'/neighbour.json').size,0);
   const source=crate+'/src/main.rs';
   assert.deepEqual(rustIncludes(source,'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.ts"))',crate),
-    {paths:[crate+'/x.ts'],sources:[],generated:false});
+    {paths:[crate+'/x.ts'],sources:[],directories:[],generated:false});
   assert.throws(()=>rustIncludes(source,'include_bytes!(fixture_path!())',crate),/unsupported include_bytes! path in tooling\/fixture\/src\/main\.rs:1/);
+});
+
+test('the Node timers include macro owes frontend Rust checks for its literal directory',()=>{
+  const crate='compiler/frontend-ts',source=crate+'/src/node_timers.rs',directory='runtime/node/timers';
+  const rust=readFileSync(fileInput(new URL('../../compiler/frontend-ts/src/node_timers.rs',import.meta.url)),'utf8');
+  assert.deepEqual(rustIncludes(source,rust,crate),{paths:[],sources:[],directories:[directory],generated:false});
+  for(const operands of [
+    'env!("CARGO_MANIFEST_DIR"), "/../../runtime/node/timers", $path',
+    'env!("CARGO_MANIFEST_DIR"), "/../../runtime/node/timers/", $path, ".ts"',
+    'env!("OUT_DIR"), "/timers/", $path',
+    '"../../runtime/node/timers/", $path',
+  ])assert.throws(()=>rustIncludes(source,`include_str!(concat!(${operands}))`,crate),
+    /unsupported include_str! path in compiler\/frontend-ts\/src\/node_timers\.rs:1/);
+
+  const inputs=policy.rustCompileInputs(),trust=rustSelectorTrust(fileURLToPath(new URL('../..',import.meta.url)));
+  for(const path of [directory+'/src/timeout.ts',directory+'/tsconfig.json']){
+    assert.ok(covering(inputs,path).has(crate),path);
+    const rules=owed([{path,added:false}],trust);
+    assert.ok(rules.some(rule=>rule.name==='a Rust compile input through Cargo'),path);
+    assert.ok(gateSteps(rules).includes('clippy'),path);
+    const targets=policy.rustOwed(rules);
+    assert.ok(Array.isArray(targets)&&targets.includes(crate+'/tests/integration.rs'),path);
+  }
+  assert.ok(!covering(inputs,directory+'-sibling/src/timeout.ts').has(crate));
 });
 
 test("Cargo default watch depends on path directives, independent of their order",()=>{

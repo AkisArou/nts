@@ -105,7 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
-import {cargoBuildInputs,cargoBuildProducers,cargoIncludeInputs} from './rust-compile-inputs.ts';
+import {cargoBuildInputs,cargoBuildProducers,cargoIncludeInputs,coversCompileInput} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -2279,9 +2279,9 @@ class InputMap extends Map {
   }
 }
 
-/** Package owners of exact Rust embeds and declared Cargo build watches.
- * An include owns the named file. A directory is a compile input only when
- * the builder's own watcher declares it, including Cargo's default watch. */
+/** Package owners of Rust embeds and declared Cargo build watches.
+ * An include owns its named file or its literal macro-parameter directory.
+ * A Cargo watch owns its requested path, including Cargo's default watch. */
 export function rustCompileInputs() {
   return once("rust-compile-inputs", () => {
     const root=selectorTree(),map=new InputMap();
@@ -2506,7 +2506,7 @@ export function owed(changes,options,observations=selectorObservations(options))
   let ordinary = false;
   for (const change of changes) {
     const { path, added = false } = change;
-    if (/(?:^|\/)Cargo\.toml$/.test(path)||observations.cargoWatchProducers().has(path))
+    if (/(?:^|\/)Cargo\.toml$/.test(path)||coversCompileInput(observations.cargoWatchProducers(),path))
       add("a Cargo watch producer",path,["cargo-watch-parity"],{precise:true,wide:true});
     const ownCrate = observations.rustSourceCrate(path);
     const compileReaders = covering(observations.rustCompileInputs(), path);

@@ -2,7 +2,7 @@ import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs';
 import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {cargoCompileTargets,cargoMetadata} from './cargo-inputs.ts';
-import {cargoBuildInventory,cargoCompileInventory} from './rust-compile-inputs.ts';
+import {cargoBuildInventory,cargoCompileInventory,coversCompileInput as covers} from './rust-compile-inputs.ts';
 import {runTestProfile} from './test-profile.ts';
 import {durableRecord} from './durable-record.ts';
 
@@ -13,14 +13,6 @@ type CargoReceipt={version:number;status:number;buildFinished:boolean;buildNames
 function local(root:string,path:string):string|undefined{
   const file=relative(root,resolve(path));
   return isAbsolute(file)||file==='..'||file.startsWith('..'+sep)?undefined:file.split(sep).join('/')||'.';
-}
-
-function covers(paths:ReadonlySet<string>,path:string):boolean{
-  if(paths.has('.'))return true;
-  for(let part=path;;part=dirname(part)){
-    if(paths.has(part))return true;
-    if(dirname(part)===part)return false;
-  }
 }
 
 /** A directory watch already contains every explicit watch below it. */
@@ -75,8 +67,9 @@ function depInfoInputs(root:string,file:string):Set<string>{
   }));
 }
 
-function compare(owner:string,expected:ReadonlySet<string>,actual:ReadonlySet<string>,what:string,problems:string[]):void{
-  for(const path of actual)if(!expected.has(path))problems.push(owner+' '+what+' emitted but not decoded: '+path);
+function compare(owner:string,expected:ReadonlySet<string>,actual:ReadonlySet<string>,what:string,problems:string[],directories?:ReadonlySet<string>):void{
+  for(const path of actual)if(!expected.has(path)&&!(directories&&covers(directories,path)))
+    problems.push(owner+' '+what+' emitted but not decoded: '+path);
   for(const path of expected)if(!actual.has(path))problems.push(owner+' '+what+' decoded but not emitted: '+path);
 }
 
@@ -113,7 +106,7 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
       if(!files.length)throw Error('Cargo did not write build-script dep-info for '+source);
       for(const file of files){
         depFiles++;
-        compare(source,decoded.compiles,depInfoInputs(root,file),'build-script dep-info',problems);
+        compare(source,decoded.compiles,depInfoInputs(root,file),'build-script dep-info',problems,decoded.directories);
       }
     }
   }
@@ -123,6 +116,7 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
     const source=local(root,artifact.target.src_path);
     if(packageDirectory===undefined||source===undefined||artifact.target.kind.includes('custom-build'))continue;
     const directory=packageDirectory==='.'?'':packageDirectory;
+    const embeds=includes.get(directory);
     const files=depInfo(artifact);
     if(!files.length)throw Error('Cargo did not write target dep-info for '+source);
     for(const file of files){
@@ -131,7 +125,7 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
         // Build outputs belong to Cargo's receipt. Everything else in the
         // repository must be a module, include or watch of this package.
         if(namespace&&(path===namespace||path.startsWith(namespace+'/')))continue;
-        if(!modules.get(directory)?.has(path)&&!includes.get(directory)?.has(path)&&!covers(owned.get(directory)??new Set(),path))
+        if(!modules.get(directory)?.has(path)&&!(embeds&&covers(embeds,path))&&!covers(owned.get(directory)??new Set(),path))
           problems.push(source+' target dep-info emitted but not decoded: '+path);
       }
     }

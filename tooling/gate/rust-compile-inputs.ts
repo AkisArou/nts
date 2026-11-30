@@ -36,12 +36,13 @@ function normalized(base:string,path:string,owner:string):string{
   return result;
 }
 
-export type RustIncludes={paths:string[];sources:string[];generated:boolean};
+export type RustIncludes={paths:string[];sources:string[];directories:string[];generated:boolean};
 /** Literal paths, concat of literals, and Cargo's two directory variables.
+ * A final macro parameter after a manifest-relative directory owns that prefix.
  * An unsupported macro operand names the source and line instead of losing
  * its dependency. Only an actual Cargo build may own an OUT_DIR include. */
 export function rustIncludes(file:string,source:string,crate:string):RustIncludes{
-  const paths=new Set<string>(),sources=new Set<string>();
+  const paths=new Set<string>(),sources=new Set<string>(),directories=new Set<string>();
   let generated=false;
   walk(rustTokens(source),(tokens,index)=>{
     const name=tokens[index]!.text,args=macro(tokens,index);
@@ -68,6 +69,13 @@ export function rustIncludes(file:string,source:string,crate:string):RustInclude
       outDir=name==='OUT_DIR';
     }
     for(let at=offset;at<parts.length;at+=2){
+      // A trailing parameter can choose a descendant of this literal directory.
+      // Cargo's dep-info checks that the expanded path falls within the claim.
+      if(variable&&!outDir&&suffix.startsWith('/')&&suffix.endsWith('/')&&parts[at]?.text==='$'&&
+        /^[A-Za-z_]\w*$/.test(parts[at+1]?.text??'')&&
+        (parts.length===at+2||parts.length===at+3&&parts[at+2]?.text===',')){
+        directories.add(normalized(base,suffix.slice(1)||'.',file));return;
+      }
       const part=rustString(parts[at]);
       if(part===undefined||at+1<parts.length&&parts[at+1]!.text!==',')throw failure();
       suffix+=part;
@@ -79,13 +87,13 @@ export function rustIncludes(file:string,source:string,crate:string):RustInclude
     }
     add(normalized(base,variable?suffix.slice(1):suffix,file));
   });
-  return {paths:[...paths],sources:[...sources],generated};
+  return {paths:[...paths],sources:[...sources],directories:[...directories],generated};
 }
 
 type Read=(path:string)=>string;
 type CompileTarget={source:string;directory:string};
 function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(path:string)=>boolean,generatedOwned:boolean,seen=new Set<string>()){
-  const files=new Map<string,string>(),inputs=new Set<string>();
+  const files=new Map<string,string>(),inputs=new Set<string>(),directories=new Set<string>();
   const pending=[{path:entry,directory:posix.dirname(entry)}];
   while(pending.length){
     const {path,directory}=pending.pop()!;
@@ -96,6 +104,7 @@ function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(pat
     const includes=rustIncludes(path,source,crate);
     if(includes.generated&&!generatedOwned)throw Error('Rust compile input: '+path+' uses OUT_DIR without a Cargo build owner in '+crate);
     for(const input of includes.paths)inputs.add(input);
+    for(const input of includes.directories)directories.add(input);
     for(const included of includes.sources)
       pending.push({path:included,directory:posix.dirname(included)});
     for(const edge of rustModuleEdges(path,source,directory)){
@@ -104,7 +113,7 @@ function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(pat
       pending.push({path:found[0]!,directory:rustChildDirectory(found[0]!,edge.explicitPath)});
     }
   }
-  return {files,inputs};
+  return {files,inputs,directories};
 }
 
 /** A shared source is visited under each compiling package's manifest and
@@ -123,6 +132,7 @@ export function cargoCompileInventory(root:string,targets:readonly CompileTarget
     seenByCrate.set(directory,seen);inputs.set(directory,includes);modules.set(directory,compiled);
     const reached=compileSourcePopulation(source,directory,read,exists,generated.has(directory),seen);
     for(const path of reached.inputs)includes.add(path);
+    for(const path of reached.directories)includes.add(path);
     for(const path of reached.files.keys())compiled.add(path);
   }
   return {includes:inputs,modules};
@@ -497,15 +507,15 @@ export function cargoBuildProducers(root:string,builds:readonly CompileTarget[])
   const producers=new Set<string>();
   const read=(path:string)=>readFileSync(resolve(root,path),'utf8'),exists=(path:string)=>existsSync(resolve(root,path));
   for(const {source,directory} of builds){
-    const {files,inputs}=compileSourcePopulation(source,directory,read,exists,false);
-    for(const path of [...files.keys(),...inputs,...(buildRecipe(source)?.recipeInputs??[])])producers.add(path);
+    const {files,inputs,directories}=compileSourcePopulation(source,directory,read,exists,false);
+    for(const path of [...files.keys(),...inputs,...directories,...(buildRecipe(source)?.recipeInputs??[])])producers.add(path);
   }
   return producers;
 }
 
 /** Keep compiler inputs separate from Cargo's emitted watch population. */
 export function cargoBuildInventory(root:string,entry:string,crate:string,read:Read=path=>readFileSync(resolve(root,path),'utf8')){
-  const {files:sources,inputs}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
+  const {files:sources,inputs,directories}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
   const {literal,computed}=rerunDirectives(sources,crate);
   const recipe=buildRecipe(entry);
   if(computed!==(recipe?.computed??0))
@@ -513,10 +523,17 @@ export function cargoBuildInventory(root:string,entry:string,crate:string,read:R
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
   // Cargo's default package scan applies when the script emits no path watch.
   const watches=new Set(recipe?[...literal,...recipe.paths(read)]:literal);
-  return {compiles:new Set([...sources.keys(),...inputs]),watches,defaultWatch:watches.size===0};
+  return {compiles:new Set([...sources.keys(),...inputs]),directories,watches,defaultWatch:watches.size===0};
 }
 
 export function cargoBuildInputs(root:string,entry:string,crate:string,read?:Read):string[]{
-  const {compiles,watches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
-  return [...new Set([...compiles,...watches,...defaultWatch?[crate||'.']:[]])];
+  const {compiles,directories,watches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
+  return [...new Set([...compiles,...directories,...watches,...defaultWatch?[crate||'.']:[]])];
+}
+
+export function coversCompileInput(paths:ReadonlySet<string>,path:string):boolean{
+  for(let part=path;;part=posix.dirname(part)){
+    if(paths.has(part))return true;
+    if(posix.dirname(part)===part)return false;
+  }
 }
