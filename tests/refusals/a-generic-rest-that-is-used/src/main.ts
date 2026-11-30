@@ -32,7 +32,7 @@
 //       ...args: A
 //     ): Timeout<A>
 //
-// and it is not compiled. `next-pass.mjs` against the compiled `timers` addon:
+// and it is not compiled. A measurement of the compiled `timers` addon found
 // 57 failing files, **25 of them stopping at `setTimeout is not a function`**
 // and 30 naming `setTimeout` somewhere in the line. That is the largest single
 // concentration in any module on the axis -- larger than `querystring.parse`

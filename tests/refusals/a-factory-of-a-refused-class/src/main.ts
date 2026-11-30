@@ -24,8 +24,7 @@
 //
 // # What it is standing in front of
 //
-// `next-pass.mjs` against the compiled addons, grouping each module's failures
-// by the reason they stop at:
+// A measurement grouped each compiled addon's failing tests by what blocked them.
 //
 //     http    405 failing, 241 stop at `http.createServer is not a function`
 //     net     148 failing,  91 stop at `net.createServer is not a function`

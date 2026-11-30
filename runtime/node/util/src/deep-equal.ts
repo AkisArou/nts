@@ -350,7 +350,7 @@ const wellKnownConstructors: ReadonlySet<unknown> = new Set<unknown>([
  *
  * The corpus never asked. `assert`'s differential ran 36,207 comparisons without
  * a divergence because every pair it built shared a prototype. The gap surfaced
- * only once `corpus-reach.mjs` reported `isDeepStrictEqual` as never called and a
+ * only once a coverage audit reported `isDeepStrictEqual` as never called and a
  * spec was written whose pairs differ in their prototype and in nothing else.
  */
 function constructorsMatch(a: IndexableObject, b: IndexableObject): boolean {

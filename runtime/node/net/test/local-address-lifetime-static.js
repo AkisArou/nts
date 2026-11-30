@@ -21,8 +21,8 @@
 // `_getsockname()`, which is also why `_getsockname` and `_getpeername` are published: they were
 // node's surface already, and they are the single source these read from.
 //
-// Found by adding a socket round trip to `differential-corpora.mjs`. It is **not** compared there:
-// read in a `close` handler, node answers these in a standalone program and answers nothing under
+// Found by adding a socket round trip to the differential corpus.
+// Read in a `close` handler, node answers these in a standalone program and answers nothing under
 // the differential — same code, same input, different arrangement, because its post-destroy
 // reporting depends on when the handler runs relative to internal cleanup. A field that is not a
 // function of the input cannot be compared against another implementation. So the fuzz dropped

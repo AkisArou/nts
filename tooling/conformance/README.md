@@ -30,7 +30,6 @@ the first column is the more urgent of the two by a distance.
 | `shape-blindspot.mjs` | does a `shape.mjs` supply a value it should pass through? |
 | `honours-addon-out.mjs` | which instruments measure the shared artifact directory by accident? |
 | `refusal-census.mjs` | which lowering roots are worth the most, counted by cause? |
-| `next-pass.mjs` | what stands in front of the next compiled pass in each module? |
 | `interpreted-lane.sh` | does the implementation still pass everything it runs? |
 
 ## Interpreting results

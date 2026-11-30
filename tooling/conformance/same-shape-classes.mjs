@@ -147,7 +147,7 @@ for (const m of MODULES) {
     // empty object; three of those pairs were pure noise.
     //
     // A class has more than `constructor` on its prototype; a plain function's
-    // prototype has only that. Same test `corpus-reach.mjs` uses.
+    // prototype has only that.
     if (typeof C !== "function" || C.prototype === undefined || C.prototype === null) continue;
     if (Object.getOwnPropertyNames(C.prototype).length <= 1) continue;
     let inst;

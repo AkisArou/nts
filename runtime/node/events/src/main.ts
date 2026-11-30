@@ -199,7 +199,7 @@ type Registered = ListenerRecord | ListenerList;
  *
  * Found by making `events`' differential spec *call* `EventEmitter.init` rather than
  * check its `typeof`: the initialiser installs the store, so what the store is became
- * comparable for the first time. `corpus-reach.mjs` was already reporting `init` as
+ * comparable for the first time. A coverage audit had already reported `init` as
  * never called while the spec asserted it existed.
  */
 type EventStore = Map<EventName, Registered | undefined>;

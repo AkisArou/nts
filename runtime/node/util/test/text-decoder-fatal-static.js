@@ -15,7 +15,7 @@
 // play.
 //
 // Found by the differential rather than by a test: nothing here compared `.code`,
-// because nothing here called `TextDecoder` at all until `corpus-reach.mjs` reported
+// because nothing here called `TextDecoder` at all until a coverage audit reported
 // it as published and uncalled.
 "use strict";
 

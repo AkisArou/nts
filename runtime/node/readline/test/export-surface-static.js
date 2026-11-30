@@ -11,9 +11,8 @@
 // not here, and this file said the surface was complete the whole time. The claim
 // was true of the eight module keys; "complete" was the word that was wrong.
 //
-// What found it was `corpus-reach.mjs`, which counts *published functions* and so
-// walks one level into published objects -- it reported 26 of readline's 38 as
-// never called, and 21 of those turned out to be never called because they were
+// A coverage audit counted *published functions* one level into published objects.
+// It reported 26 of readline's 38 as never called, and 21 of those were
 // never there. A surface test that enumerates one level shallower than the
 // instrument measuring it will keep reporting complete.
 //

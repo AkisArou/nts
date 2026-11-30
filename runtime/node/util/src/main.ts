@@ -284,7 +284,7 @@ export interface CallSite {
  * and **no `getScriptId`**. Measured, not assumed.
  *
  * So the choice was to omit the key or to invent a number for it, and omitting is
- * the safer of the two for the same reason `corpus-reach.mjs`'s wrapper reporting
+ * the safer of the two for the same reason the coverage audit's wrapper reporting
  * `name: "value"` was worse than reporting no name: a plausible wrong value survives
  * review, a missing one does not. `scriptId` exists to correlate a frame with the
  * inspector's `Debugger.scriptParsed`, and a locally invented id would answer that
