@@ -1024,6 +1024,22 @@ test("Cargo's default watch survives, and computed includes resolve or refuse by
   assert.throws(()=>rustIncludes(source,'include_bytes!(fixture_path!())',crate),/unsupported include_bytes! path in tooling\/fixture\/src\/main\.rs:1/);
 });
 
+test("Cargo default watch depends on path directives, independent of their order",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url));
+  const crate='third_party/tsrs/crates/tsrs_core',entry=crate+'/build.rs';
+  const recipe=readFileSync(fileInput(new URL('../../third_party/tsrs/crates/tsrs_core/build.rs',import.meta.url)),'utf8');
+  const first='fn main() {\n',check='    println!("cargo:rustc-check-cfg=cfg(compressed_ptrs)");\n';
+  const watch='    println!("cargo:rerun-if-changed=../../../../tooling/bench/build-records.ts");\n';
+  assert.ok(recipe.includes(first+check));
+  const decode=(/** @type {string} */ source)=>cargoBuildInputs(root,entry,crate,path=>
+    path===entry?source:readFileSync(join(root,path),'utf8'));
+  assert.ok(decode(recipe).includes(crate));
+  const before=decode(recipe.replace(first,first+watch));
+  const after=decode(recipe.replace(check,check+watch));
+  assert.deepEqual(before,[entry,'tooling/bench/build-records.ts']);
+  assert.deepEqual(after,before);
+});
+
 test("the dependency report watches every literal operand in its actual files vector",t=>{
   const root=testScratch(t,'deps-build-inputs'),crate='tooling/deps',entry=crate+'/build.rs';
   const recipe=readFileSync(fileInput(new URL('../deps/build.rs',import.meta.url)),'utf8');

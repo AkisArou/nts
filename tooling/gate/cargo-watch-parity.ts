@@ -2,7 +2,7 @@ import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs';
 import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {cargoCompileTargets,cargoMetadata} from './cargo-inputs.ts';
-import {cargoBuildInventory,cargoIncludeInputs} from './rust-compile-inputs.ts';
+import {cargoBuildInventory,cargoCompileInventory} from './rust-compile-inputs.ts';
 import {runTestProfile} from './test-profile.ts';
 import {durableRecord} from './durable-record.ts';
 
@@ -86,7 +86,8 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
     throw Error('Cargo watch parity needs a complete workspace Cargo invocation from '+root);
   const metadata=cargoMetadata(root),{builds,sources}=cargoCompileTargets(metadata,root);
   const packages=new Map(metadata.packages.map(pkg=>[pkg.id,local(root,dirname(pkg.manifest_path))]));
-  const includes=cargoIncludeInputs(root,sources,builds),owned=new Map<string,ReadonlySet<string>>();
+  const {includes,modules}=cargoCompileInventory(root,sources,builds);
+  const owned=new Map<string,ReadonlySet<string>>();
   const problems:string[]=[];
   let watches=0,depFiles=0;
   for(const {source,directory} of builds){
@@ -127,11 +128,10 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
     for(const file of files){
       depFiles++;
       for(const path of depInfoInputs(root,file)){
-        // Rust sources follow their compile targets; build outputs belong to
-        // Cargo's receipts. Repository data (including generated embeds) must
-        // be in the owning package's decoded include or watch inventory.
-        if(path.endsWith('.rs')||namespace&&(path===namespace||path.startsWith(namespace+'/')))continue;
-        if(!includes.get(directory)?.has(path)&&!covers(owned.get(directory)??new Set(),path))
+        // Build outputs belong to Cargo's receipt. Everything else in the
+        // repository must be a module, include or watch of this package.
+        if(namespace&&(path===namespace||path.startsWith(namespace+'/')))continue;
+        if(!modules.get(directory)?.has(path)&&!includes.get(directory)?.has(path)&&!covers(owned.get(directory)??new Set(),path))
           problems.push(source+' target dep-info emitted but not decoded: '+path);
       }
     }

@@ -107,23 +107,29 @@ function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(pat
   return {files,inputs};
 }
 
-/** Only Cargo-owned sources can contribute include inputs. A shared source
- * is visited under each compiling package's manifest and build context. */
-export function cargoIncludeInputs(root:string,targets:readonly CompileTarget[],builds:readonly CompileTarget[]){
-  const generated=new Set(builds.map(target=>target.directory)),sources=new Map<string,string>();
-  const seenByCrate=new Map<string,Set<string>>(),inputs=new Map<string,Set<string>>();
+/** A shared source is visited under each compiling package's manifest and
+ * build context. Retain the package's real modules separately from embeds. */
+export function cargoCompileInventory(root:string,targets:readonly CompileTarget[],builds:readonly CompileTarget[]){
+  const generated=new Set(builds.map(target=>target.directory)),text=new Map<string,string>();
+  const seenByCrate=new Map<string,Set<string>>(),inputs=new Map<string,Set<string>>(),modules=new Map<string,Set<string>>();
   const read=(path:string)=>{
-    const known=sources.get(path);if(known!==undefined)return known;
-    const source=readFileSync(resolve(root,path),'utf8');sources.set(path,source);return source;
+    const known=text.get(path);if(known!==undefined)return known;
+    const source=readFileSync(resolve(root,path),'utf8');text.set(path,source);return source;
   };
+  const exists=(path:string)=>existsSync(resolve(root,path));
   for(const {source,directory} of targets){
     const seen=seenByCrate.get(directory)??new Set<string>();
-    const owned=inputs.get(directory)??new Set<string>();
-    seenByCrate.set(directory,seen);inputs.set(directory,owned);
-    const {inputs:reached}=compileSourcePopulation(source,directory,read,path=>existsSync(resolve(root,path)),generated.has(directory),seen);
-    for(const path of reached)owned.add(path);
+    const includes=inputs.get(directory)??new Set<string>(),compiled=modules.get(directory)??new Set<string>();
+    seenByCrate.set(directory,seen);inputs.set(directory,includes);modules.set(directory,compiled);
+    const reached=compileSourcePopulation(source,directory,read,exists,generated.has(directory),seen);
+    for(const path of reached.inputs)includes.add(path);
+    for(const path of reached.files.keys())compiled.add(path);
   }
-  return inputs;
+  return {includes:inputs,modules};
+}
+
+export function cargoIncludeInputs(root:string,targets:readonly CompileTarget[],builds:readonly CompileTarget[]){
+  return cargoCompileInventory(root,targets,builds).includes;
 }
 
 type Watch={literal:string[];computed:number};
@@ -190,15 +196,6 @@ function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
     else computed++;
   });
   return {literal,computed};
-}
-
-/** An unregistered script may take a branch that emits nothing. Only a
- * literal initial directive in main proves Cargo never uses its default. */
-function startsWithWatch(file:string,source:string):boolean{
-  const body=rustFunction(rustTokens(source),'main');
-  const watch=body&&watchFormat(body,0,file,source);
-  // An unchecked write can return an error while the builder continues.
-  return (body?.[0]?.text==='println'||body?.[0]?.text==='print')&&watch!==undefined&&!watch.computed;
 }
 
 function rustFunction(tokens:readonly RustToken[],name:string):readonly RustToken[]|undefined{
@@ -497,11 +494,11 @@ function buildRecipe(entry:string):BuildRecipe|undefined{
 
 /** Sources or data that can alter the build program's watch population. */
 export function cargoBuildProducers(root:string,builds:readonly CompileTarget[]):Set<string>{
-  const producers=new Set([sourceRoots]);
+  const producers=new Set<string>();
   const read=(path:string)=>readFileSync(resolve(root,path),'utf8'),exists=(path:string)=>existsSync(resolve(root,path));
   for(const {source,directory} of builds){
     const {files,inputs}=compileSourcePopulation(source,directory,read,exists,false);
-    for(const path of [...files.keys(),...inputs,...buildRecipe(source)?.recipeInputs??[]])producers.add(path);
+    for(const path of [...files.keys(),...inputs,...(buildRecipe(source)?.recipeInputs??[])])producers.add(path);
   }
   return producers;
 }
@@ -515,9 +512,8 @@ export function cargoBuildInventory(root:string,entry:string,crate:string,read:R
     throw Error('Rust build input: unresolved computed cargo:rerun-if-changed in '+entry+
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
   // Cargo's default package scan applies when the script emits no path watch.
-  const watches=recipe?[...literal,...recipe.paths(read)]:literal;
-  const defaultWatch=!recipe&&!startsWithWatch(entry,sources.get(entry)!);
-  return {compiles:new Set([...sources.keys(),...inputs]),watches:new Set(watches),defaultWatch};
+  const watches=new Set(recipe?[...literal,...recipe.paths(read)]:literal);
+  return {compiles:new Set([...sources.keys(),...inputs]),watches,defaultWatch:watches.size===0};
 }
 
 export function cargoBuildInputs(root:string,entry:string,crate:string,read?:Read):string[]{
