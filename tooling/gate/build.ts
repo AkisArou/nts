@@ -35,19 +35,26 @@ async function captureCargo(args:readonly string[],options:{cwd:string;env:NodeJ
   const receipts:string[]=[];
   let bytes=0;
   const lines=createInterface({input:child.stdout,crlfDelay:Infinity});
-  lines.on('line',line=>{
-    if(!line.startsWith('{')){process.stdout.write(line+'\n');return;}
-    bytes+=Buffer.byteLength(line)+1;
-    if(bytes<=(64<<20)){receipts.push(line);return;}
-    fault??=new Error('Cargo artifact receipt exceeds 64 MiB');
+  // Meter raw bytes before readline can retain an unterminated record.
+  const countOutput=(chunk:Buffer)=>{
+    bytes+=chunk.length;
+    if(bytes<=(64<<20)||fault)return;
+    fault=new Error('Cargo artifact receipt exceeds 64 MiB');
     try{stop();}catch(error){cleanup??=error;}
+    lines.close();
+  };
+  child.stdout.prependListener('data',countOutput);
+  lines.on('line',line=>{
+    if(fault)return;
+    if(line.startsWith('{'))receipts.push(line);
+    else process.stdout.write(line+'\n');
   });
   try{
     const result=await completed;
     if(cleanup)throw cleanup;
     group?.assertEmpty();
-    return {...result,error:fault,stdout:receipts.join('\n')};
-  }finally{lines.close();unregister();}
+    return {...result,error:fault,stdout:fault?'':receipts.join('\n')};
+  }finally{child.stdout.off('data',countOutput);lines.close();unregister();}
 }
 function verifySources(cwd:string,stdout:string):void{
   const revision=execFileSync('git',gitArguments(['rev-parse','HEAD']),{cwd,encoding:'utf8'}).trim();

@@ -67,9 +67,9 @@ for (const refuses of [false, true]) for (const inherited of [false,true]) {
   });
 }
 
-for (const outcome of [0,23,'missing receipt'] as const) for(const docs of outcome==='missing receipt'?[false]:[false,true])test(`pinned Cargo owns admission until ${outcome}, before the gate${docs?' including doctest preparation':''}`, async t => {
-  const status=outcome==='missing receipt'?2:outcome;
-  const cargoStatus=outcome==='missing receipt'?0:outcome;
+for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as const) for(const docs of typeof outcome==='string'?[false]:[false,true])test(`pinned Cargo owns admission until ${outcome}, before the gate${docs?' including doctest preparation':''}`, async t => {
+  const status=typeof outcome==='string'?2:outcome;
+  const cargoStatus=typeof outcome==='string'?0:outcome;
   const directory = testScratch(t, "pinned-admission"), root = join(directory, "repo"), tree = join(directory, "tree");
   const target = join(directory, "target"), bin = join(directory, "bin");
   mkdirSync(join(root, "tooling/gate"), {recursive:true});mkdirSync(bin);
@@ -108,6 +108,13 @@ for (const outcome of [0,23,'missing receipt'] as const) for(const docs of outco
   assert.ok(process.argv.includes('--message-format=json-render-diagnostics'));
   fs.writeSync(1,'BUILD '+JSON.stringify({id,owner:entry.owner.pid,cargo:process.pid})+'\\n');
   const release=Buffer.alloc(1);assert.equal(fs.readSync(0,release,0,1,null),1);
+  if(${outcome==='oversized partial receipt'}){
+    fs.writeSync(1,'{"padding":"');
+    const megabyte=Buffer.alloc(1<<20,120);
+    for(let i=0;i<65;i++)fs.writeSync(1,megabyte);
+    fs.readSync(0,release,0,1,null);
+    return;
+  }
   if(${cargoStatus}===0){
     const directory=${JSON.stringify(join(target,'release'))};
     fs.mkdirSync(directory,{recursive:true});
@@ -145,7 +152,12 @@ JS
     const row=JSON.parse(/^BUILD (.*)$/m.exec(stdout)![1]!) as {id:string;owner:number;cargo:number};
     assert.equal(admittedEntry(owned.NTS_MEMORY_LEDGER,row.id)?.owner.pid,row.owner);
     assert.doesNotMatch(stdout,/GATE after build owner exited/);assert.equal(readLedger(owned.NTS_MEMORY_LEDGER).admitted.length,1);
-    child.stdin.end("x");assert.deepEqual(await done,{status,signal:null},stdout+stderr);
+    if(outcome==='oversized partial receipt'){
+      child.stdin.write('x');
+      await waitFor('Cargo refuses the partial receipt before stdin closes',()=>closed);
+      assert.match(stderr,/Cargo artifact receipt exceeds 64 MiB/);
+    }else child.stdin.end('x');
+    assert.deepEqual(await done,{status,signal:null},stdout+stderr);
     assert.equal(stdout.includes("GATE after build owner exited"),status===0);
     assert.equal(admittedEntry(owned.NTS_MEMORY_LEDGER,row.id),null,'the preparation owner is gone before the route returns');
     if(status===0)assert.match(stdout,/GATE after build owner exited/);
