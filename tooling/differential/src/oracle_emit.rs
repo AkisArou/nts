@@ -1,5 +1,6 @@
 //! The JavaScript entry owns TypeScript options, program emit and identity.
 //! This adapter retains the existing oracle supervisor and actual Node argv.
+use super::oracle_run as sealed;
 use anyhow::{Context as _, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
@@ -18,57 +19,21 @@ pub(super) struct Prepared {
     pub(super) assets: Utf8PathBuf,
 }
 
-// Execution files have one inventory in oracle_run. Preparation adds its own
-// assets; both source validation and materialization consume this union.
-const PREPARATION_FILES: &[(&str, &str)] = &[
-    (
-        "oracle-result-publisher.ts",
-        include_str!("../oracle-result-publisher.ts"),
-    ),
-    (
-        "oracle-runtime-modules.ts",
-        include_str!("../oracle-runtime-modules.ts"),
-    ),
-    (
-        "oracle-child-bootstrap.ts",
-        include_str!("../oracle-child-bootstrap.ts"),
-    ),
-    ("oracle-emit.ts", include_str!("../oracle-emit.ts")),
-    ("oracle-services.ts", include_str!("../oracle-services.ts")),
-    ("oracle-snapshot.ts", include_str!("../oracle-snapshot.ts")),
-    (
-        "oracle-toolchain.ts",
-        include_str!("../oracle-toolchain.ts"),
-    ),
-    ("oracle-loader.ts", include_str!("../oracle-loader.ts")),
-    ("oracle-assets.ts", include_str!("../oracle-assets.ts")),
-    (
-        "oracle-filesystem.ts",
-        include_str!("../oracle-filesystem.ts"),
-    ),
-    ("oracle-runtime.ts", include_str!("../oracle-runtime.ts")),
-    ("oracle-results.ts", include_str!("../oracle-results.ts")),
-    (
-        "oracle-resolution.ts",
-        include_str!("../oracle-resolution.ts"),
-    ),
-    (
-        "oracle-toolchain.json",
-        include_str!("../oracle-toolchain.json"),
-    ),
-    ("package.json", "{\"type\":\"module\"}\n"),
-];
+const ORACLE_RESULTS: (&str, &[u8]) = ("oracle-results.ts", include_bytes!("../oracle-results.ts"));
+pub(super) const PACKAGE_JSON: (&str, &[u8]) = ("package.json", b"{\"type\":\"module\"}\n");
+const PREPARATION_EXTRAS: [(&str, &[u8]); 2] = [ORACLE_RESULTS, PACKAGE_JSON];
 
 fn implementation_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
-    PREPARATION_FILES
+    sealed::RECIPE_FILES
         .iter()
-        .map(|&(name, bytes)| (name, bytes.as_bytes()))
-        .chain(super::oracle_run::EXECUTION_FILES.iter().copied())
+        .copied()
+        .chain(PREPARATION_EXTRAS)
+        .chain(sealed::EXECUTION_FILES.iter().copied())
 }
 
 pub(super) fn verify_source(root: &Utf8Path) -> Result<()> {
     for (name, bytes) in implementation_files() {
-        if name == "package.json" {
+        if name == PACKAGE_JSON.0 {
             continue;
         }
         anyhow::ensure!(
@@ -364,7 +329,7 @@ fn program_reader_arguments(root: &Value) -> Result<Vec<String>> {
     );
     verify_implementation(&root["identity"], &reader)?;
     anyhow::ensure!(
-        std::fs::read(reader.join("oracle-results.ts"))? == include_bytes!("../oracle-results.ts")
+        std::fs::read(reader.join(ORACLE_RESULTS.0))? == ORACLE_RESULTS.1
             && std::fs::read(reader.join("oracle-result-bootstrap.ts"))? == BOOTSTRAP.as_bytes(),
         "program oracle reader source identity changed"
     );
@@ -419,7 +384,7 @@ pub(super) fn program_reference(
     }
     let root: Value = serde_json::from_slice(&bytes)?;
     let arguments = program_reader_arguments(&root)?;
-    if root["readerSha256"] != digest(include_bytes!("../oracle-results.ts")) {
+    if root["readerSha256"] != digest(ORACLE_RESULTS.1) {
         bail!("program oracle reader identity changed");
     }
     let request = serde_json::json!({"handoff":handoff,"project":project.canonicalize_utf8()?,
@@ -1282,16 +1247,16 @@ pub(super) fn read_prepared(
 
 /// Implementation identity is independent of the current request's contents.
 fn verify_implementation(identity: &Value, assets: &Utf8Path) -> Result<Execution> {
-    let record: Value = serde_json::from_str(include_str!("../oracle-toolchain.json"))?;
+    let record: Value = serde_json::from_slice(sealed::RECIPE_TOOLCHAIN.1)?;
     let execution: Execution = serde_json::from_value(record["execution"].clone())?;
     let expected = &record["platforms"][platform_key()];
     if identity["version"] != 1 || expected.is_null() || identity["options"] != execution.options {
         bail!("prepared oracle implementation identity mismatch");
     }
-    if identity["executionSha256"] != super::oracle_run::execution_identity()? {
+    if identity["executionSha256"] != sealed::execution_identity()? {
         bail!("prepared oracle execution policy identity mismatch");
     }
-    for &(file, expected) in super::oracle_run::EXECUTION_FILES {
+    for &(file, expected) in sealed::EXECUTION_FILES {
         if std::fs::read(assets.join(file))? != expected {
             bail!("prepared oracle embedded {file} identity mismatch");
         }
@@ -1307,70 +1272,24 @@ fn verify_implementation(identity: &Value, assets: &Utf8Path) -> Result<Executio
             bail!("prepared oracle TypeScript {key} identity mismatch");
         }
     }
-    for (file, key, bytes) in [
-        (
-            "oracle-toolchain.ts",
-            "toolchainCaptureSha256",
-            include_str!("../oracle-toolchain.ts"),
-        ),
-        (
-            "oracle-emit.ts",
-            "emitterSha256",
-            include_str!("../oracle-emit.ts"),
-        ),
-        (
-            "oracle-loader.ts",
-            "loaderSha256",
-            include_str!("../oracle-loader.ts"),
-        ),
-        (
-            "oracle-assets.ts",
-            "assetsSha256",
-            include_str!("../oracle-assets.ts"),
-        ),
-        (
-            "oracle-filesystem.ts",
-            "filesystemSha256",
-            include_str!("../oracle-filesystem.ts"),
-        ),
-        (
-            "oracle-runtime.ts",
-            "runtimeSha256",
-            include_str!("../oracle-runtime.ts"),
-        ),
-        (
-            "oracle-resolution.ts",
-            "resolutionSha256",
-            include_str!("../oracle-resolution.ts"),
-        ),
-        (
-            "oracle-result-publisher.ts",
-            "publisherSha256",
-            include_str!("../oracle-result-publisher.ts"),
-        ),
-        (
-            "oracle-runtime-modules.ts",
-            "runtimeModulesSha256",
-            include_str!("../oracle-runtime-modules.ts"),
-        ),
-        (
-            "oracle-child-bootstrap.ts",
-            "childBootstrapSha256",
-            include_str!("../oracle-child-bootstrap.ts"),
-        ),
-        (
-            "oracle-toolchain.json",
-            "toolchainRecordSha256",
-            include_str!("../oracle-toolchain.json"),
-        ),
+    for ((file, bytes), key) in [
+        (sealed::RECIPE_TOOLCHAIN_CAPTURE, "toolchainCaptureSha256"),
+        (sealed::RECIPE_EMITTER, "emitterSha256"),
+        (sealed::RECIPE_LOADER, "loaderSha256"),
+        (sealed::RECIPE_ASSETS, "assetsSha256"),
+        (sealed::RECIPE_FILESYSTEM, "filesystemSha256"),
+        (sealed::RECIPE_RUNTIME, "runtimeSha256"),
+        (sealed::RECIPE_RESOLUTION, "resolutionSha256"),
+        (sealed::RECIPE_PUBLISHER, "publisherSha256"),
+        (sealed::RECIPE_RUNTIME_MODULES, "runtimeModulesSha256"),
+        (sealed::RECIPE_CHILD_BOOTSTRAP, "childBootstrapSha256"),
+        (sealed::RECIPE_TOOLCHAIN, "toolchainRecordSha256"),
     ] {
-        if identity[key] != digest(bytes.as_bytes())
-            || std::fs::read(assets.join(file))? != bytes.as_bytes()
-        {
+        if identity[key] != digest(bytes) || std::fs::read(assets.join(file))? != bytes {
             bail!("prepared oracle embedded {file} identity mismatch");
         }
     }
-    if std::fs::read(assets.join("package.json"))? != b"{\"type\":\"module\"}\n" {
+    if std::fs::read(assets.join(PACKAGE_JSON.0))? != PACKAGE_JSON.1 {
         bail!("prepared oracle module goal identity mismatch");
     }
     Ok(execution)

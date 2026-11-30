@@ -2,18 +2,18 @@ import { startTestUnit, testUserManager } from "./test-unit.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {existsSync,readFileSync,writeFileSync,symlinkSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
+import {existsSync,mkdirSync,readFileSync,writeFileSync,symlinkSync} from 'node:fs';
+import {createHash,randomUUID} from 'node:crypto';
 import {join,relative} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {testScratch} from './test-scratch.ts';
-import {testEnvironment} from './test-environment.ts';
+import {fixtureEnvironment,testEnvironment} from './test-environment.ts';
 import {CommandLifetime,COMMAND_CLOSE_MS} from '../differential/command-entry/main.ts';
-import {waitFor} from './test-wait.ts';
+import {spawnTest,waitFor} from './test-wait.ts';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {moduleClosure} from './module-closure.ts';
 import {readStepInstrument} from './step-result.ts';
-import {ORACLE_EXECUTION_FILES} from '../differential/oracle-runtime.ts';
+import {ORACLE_EXECUTION_FILES,oracleRecipeIdentity} from '../differential/oracle-runtime.ts';
 
 const helper=new URL('../differential/command-entry/main.ts',import.meta.url).href;
 function run(file:string){return spawnSync(process.execPath,[file],{env:testEnvironment(),encoding:'utf8'});}
@@ -28,17 +28,55 @@ test('sealed execution owns the exact command-entry module closure',()=>{
  assert.deepEqual(declared,actual,'every command-entry import must be a sealed execution asset');
 });
 
-test('the native executable embeds the same ordered inputs the oracle seals',()=>{
- const source=readFileSync(new URL('../differential/src/oracle_run.rs',import.meta.url),'utf8');
- const inventory=/^pub\(super\) const EXECUTION_FILES:[^=]+?=\s*&\[([\s\S]*?)^\];/m.exec(source)?.[1];
- assert.ok(inventory,'the native execution asset table is declared');
- const entry=/\(\s*"([^"]+)"\s*,\s*include_bytes!\("\.\.\/([^"]+)"\)\s*,?\s*\)\s*,/g;
- const embedded=[...inventory.matchAll(entry)].map(([,name,input])=>{
-  assert.equal(name,input,'each execution asset embeds the source it names');
-  return name;
- });
- assert.equal(inventory.replace(entry,'').trim(),'','every native execution asset is a literal include');
- assert.deepEqual(embedded,ORACLE_EXECUTION_FILES,'both execution identities hash their inputs in the same order');
+test('the native oracle seal grows from a new TypeScript reader alone',t=>{
+ const root=testScratch(t,'native-oracle-inputs'),assets=join(root,'tooling/differential'),out=join(root,'out');
+ const executable=join(root,process.platform==='win32'?'generate.exe':'generate');
+ const generator=fileURLToPath(new URL('../differential/build.rs',import.meta.url));
+ const env=fixtureEnvironment(t),cwd=fileURLToPath(new URL('../..',import.meta.url));
+ const built=spawnTest('rustc',['--edition=2024',generator,'-o',executable],{cwd,env,encoding:'utf8'},'compile the oracle inventory generator');
+ assert.equal(built.status,0,built.stderr);
+ copyModuleClosure(['tooling/differential/oracle-runtime.ts'],root);
+ mkdirSync(out);
+ const generate=()=>spawnTest(executable,[],{env:{...env,CARGO_MANIFEST_DIR:assets,OUT_DIR:out},encoding:'utf8'},'generate the native oracle inventory');
+ const table=()=>{
+  const result=generate();assert.equal(result.status,0,result.stderr);
+  const generated=readFileSync(join(out,'oracle_inputs.rs'),'utf8');
+  const execution=/^pub\(super\) const EXECUTION_FILES:[^=]+?= &\[\n([\s\S]*?)^\];/m.exec(generated)?.[1];
+  assert.ok(execution,'the generated native execution table exists');
+  return execution.trimEnd().split('\n').map(row=>{
+   const entry=/^    \("([^"]+)", include_bytes!\(concat!\(env!\("CARGO_MANIFEST_DIR"\), "\/([^"]+)"\)\)\),$/.exec(row);
+   assert.ok(entry,row);
+   const [,name,input]=entry;
+   assert.equal(name,input,'each execution row embeds its named input');
+   return input!;
+  });
+ };
+ const hash=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
+ const identity=(paths:readonly string[])=>hash(JSON.stringify(paths.map(path=>hash(readFileSync(join(assets,path))))));
+ const before=table();
+ assert.deepEqual(before,ORACLE_EXECUTION_FILES);
+ assert.equal(identity(before),oracleRecipeIdentity().executionSha256);
+
+ const runtime=join(assets,'oracle-runtime.ts'),source=readFileSync(runtime,'utf8');
+ const name='private-execution-input.ts',opening='const EXECUTION_INPUTS=[\n';
+ const withReader=(file:string)=>source.replace(opening,opening+`  new URL('./${file}',import.meta.url),\n`);
+ writeFileSync(join(assets,name),'export {};\n');
+ writeFileSync(runtime,withReader(name));
+ const after=table();
+ assert.deepEqual(after,[name,...before]);
+ assert.notEqual(identity(after),identity(before));
+
+ const output=join(out,'oracle_inputs.rs'),complete=readFileSync(output);
+ const malformed=withReader(name).replace(`new URL('./${name}',import.meta.url)`,`new URL('./${name}',base)`);
+ for(const [invalid,expected] of [
+  [malformed,/oracle-runtime\.ts:\d+: invalid EXECUTION_INPUTS entry/],
+  [withReader(before[0]!),/oracle-runtime\.ts:\d+: duplicate oracle input/],
+  [source.replace(opening,'const EXECUTION_INPUTS = [\n'),/oracle-runtime\.ts:\d+: invalid EXECUTION_INPUTS opening/],
+ ] as const){
+  writeFileSync(runtime,invalid);
+  const result=generate();assert.notEqual(result.status,0);assert.match(result.stderr,expected);
+  assert.deepEqual(readFileSync(output),complete,'a refused declaration cannot publish a partial inventory');
+ }
 });
 
 test('the shared entry accepts sync and async statuses and preserves a command-owned status',t=>{

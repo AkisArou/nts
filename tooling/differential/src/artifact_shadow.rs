@@ -2,6 +2,7 @@
 //! Inputs are measured before execution and rechecked afterwards. Fresh results
 //! always remain authoritative; the observer never supplies an execution result.
 
+use super::{oracle_emit::PACKAGE_JSON, oracle_run as sealed};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -140,27 +141,21 @@ pub(crate) fn oracle(
 }
 
 fn oracle_assets(emitted: &super::oracle_emit::Prepared) -> Vec<(String, Utf8PathBuf)> {
-    let mut files = [
-        ("oracle-emitter", "oracle-emit.ts"),
-        ("oracle-loader", "oracle-loader.ts"),
-        ("oracle-assets", "oracle-assets.ts"),
-        ("oracle-filesystem", "oracle-filesystem.ts"),
-        ("oracle-toolchain-record", "oracle-toolchain.json"),
-        ("oracle-package", "package.json"),
-    ]
-    .into_iter()
-    .map(|(name, file)| (name.into(), emitted.assets.join(file)))
-    .collect::<Vec<_>>();
+    let selected = [
+        ("oracle-emitter", sealed::RECIPE_EMITTER.0),
+        ("oracle-loader", sealed::RECIPE_LOADER.0),
+        ("oracle-assets", sealed::RECIPE_ASSETS.0),
+        ("oracle-filesystem", sealed::RECIPE_FILESYSTEM.0),
+        ("oracle-toolchain-record", sealed::RECIPE_TOOLCHAIN.0),
+        ("oracle-package", PACKAGE_JSON.0),
+    ];
+    let mut files = selected
+        .iter()
+        .map(|&(name, file)| (name.into(), emitted.assets.join(file)))
+        .collect::<Vec<_>>();
     // Bind preparation assets and the bytes the relative --import executes.
     if let Some(session) = emitted.manifest.parent() {
-        for file in [
-            "oracle-emit.ts",
-            "oracle-loader.ts",
-            "oracle-assets.ts",
-            "oracle-filesystem.ts",
-            "oracle-toolchain.json",
-            "package.json",
-        ] {
+        for (_, file) in selected {
             files.push((
                 format!("oracle-execution:{file}"),
                 session.join("assets").join(file),

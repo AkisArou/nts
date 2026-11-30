@@ -53,50 +53,7 @@ pub(super) fn execute(command: &Command, source: &Utf8Path) -> Result<Finished> 
     execute_owned(command, Utf8Path::new(&population), &root)
 }
 
-pub(super) const EXECUTION_FILES: &[(&str, &[u8])] = &[
-    (
-        "oracle-node-harness.ts",
-        include_bytes!("../oracle-node-harness.ts"),
-    ),
-    (
-        "oracle-execution.ts",
-        include_bytes!("../oracle-execution.ts"),
-    ),
-    ("oracle-budget.ts", include_bytes!("../oracle-budget.ts")),
-    (
-        "oracle-execution-policy.ts",
-        include_bytes!("../oracle-execution-policy.ts"),
-    ),
-    ("oracle-batch.ts", include_bytes!("../oracle-batch.ts")),
-    (
-        "command-entry/main.ts",
-        include_bytes!("../command-entry/main.ts"),
-    ),
-    (
-        "command-entry/instrument.ts",
-        include_bytes!("../command-entry/instrument.ts"),
-    ),
-    (
-        "command-entry/host-state.ts",
-        include_bytes!("../command-entry/host-state.ts"),
-    ),
-    (
-        "command-entry/host-state-receipt.ts",
-        include_bytes!("../command-entry/host-state-receipt.ts"),
-    ),
-    (
-        "oracle-seal/main.ts",
-        include_bytes!("../oracle-seal/main.ts"),
-    ),
-    (
-        "runtime-paths/main.ts",
-        include_bytes!("../runtime-paths/main.ts"),
-    ),
-    (
-        "process-stat/main.ts",
-        include_bytes!("../process-stat/main.ts"),
-    ),
-];
+include!(concat!(env!("OUT_DIR"), "/oracle_inputs.rs"));
 
 pub(super) fn execution_identity() -> Result<String> {
     let hashes: Vec<_> = EXECUTION_FILES
