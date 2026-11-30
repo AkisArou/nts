@@ -14624,6 +14624,13 @@
       }
     },
     {
+      "source": "tooling/differential/src/native_teardown.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "tooling/differential/src/objects.rs",
       "declarations": {
         "imports": [],
