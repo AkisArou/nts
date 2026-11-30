@@ -36,21 +36,25 @@ function normalized(base:string,path:string,owner:string):string{
   return result==='.'?'':result;
 }
 
-export type RustIncludes={paths:string[];generated:boolean};
+export type RustIncludes={paths:string[];sources:string[];generated:boolean};
 /** Literal paths, concat of literals, and Cargo's two directory variables.
  * An unsupported macro operand names the source and line instead of losing
  * its dependency. Only an actual Cargo build may own an OUT_DIR include. */
 export function rustIncludes(file:string,source:string,crate:string):RustIncludes{
-  const paths=new Set<string>();
+  const paths=new Set<string>(),sources=new Set<string>();
   let generated=false;
   walk(rustTokens(source),(tokens,index)=>{
     const name=tokens[index]!.text,args=macro(tokens,index);
     if(!includes.has(name)||!args)return;
+    const add=(path:string)=>{
+      paths.add(path);
+      if(name==='include')sources.add(path);
+    };
     const failure=()=>Error('Rust compile input: unsupported '+name+'! path in '+file+':'+
       source.slice(0,tokens[index]!.start).split('\n').length);
     const literal=rustString(args[0]);
     if(literal!==undefined&&(args.length===1||args.length===2&&args[1]!.text===',')){
-      paths.add(normalized(posix.dirname(file),literal,file));return;
+      add(normalized(posix.dirname(file),literal,file));return;
     }
     const parts=args[0]?.text==='concat'?macro(args,0):undefined;
     if(!parts||args.length!==3&&!(args.length===4&&args[3]?.text===','))throw failure();
@@ -73,28 +77,53 @@ export function rustIncludes(file:string,source:string,crate:string):RustInclude
       if(suffix.slice(1).split('/').some(part=>!part||part==='.'||part==='..')||suffix.includes('\\'))throw failure();
       generated=true;return;
     }
-    paths.add(normalized(base,variable?suffix.slice(1):suffix,file));
+    add(normalized(base,variable?suffix.slice(1):suffix,file));
   });
-  return {paths:[...paths],generated};
+  return {paths:[...paths],sources:[...sources],generated};
 }
 
 type Read=(path:string)=>string;
-function buildSourcePopulation(entry:string,crate:string,read:Read,exists:(path:string)=>boolean):Map<string,string>{
-  const files=new Map<string,string>();
+type CompileTarget={source:string;directory:string};
+function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(path:string)=>boolean,generatedOwned:boolean,seen=new Set<string>()){
+  const files=new Map<string,string>(),inputs=new Set<string>();
   const pending=[{path:entry,directory:posix.dirname(entry)}];
   while(pending.length){
     const {path,directory}=pending.pop()!;
-    if(files.has(path))continue;
+    const key=JSON.stringify([path,directory]);
+    if(seen.has(key))continue;
+    seen.add(key);
     const source=read(path);files.set(path,source);
-    for(const included of rustIncludes(path,source,crate).paths.filter(name=>name.endsWith('.rs')))
+    const includes=rustIncludes(path,source,crate);
+    if(includes.generated&&!generatedOwned)throw Error('Rust compile input: '+path+' uses OUT_DIR without a Cargo build owner in '+crate);
+    for(const input of includes.paths)inputs.add(input);
+    for(const included of includes.sources)
       pending.push({path:included,directory:posix.dirname(included)});
     for(const edge of rustModuleEdges(path,source,directory)){
-      const found=edge.candidates.filter(exists);
-      if(found.length!==1)throw Error('Rust build input: ambiguous module '+path+': '+edge.name);
+      const found=edge.candidates.map(candidate=>normalized('',candidate,path)).filter(exists);
+      if(found.length!==1)throw Error('Rust compile input: module '+edge.name+' in '+path+' has '+found.length+' source candidates: '+edge.candidates.join(', '));
       pending.push({path:found[0]!,directory:rustChildDirectory(found[0]!,edge.explicitPath)});
     }
   }
-  return files;
+  return {files,inputs};
+}
+
+/** Only Cargo-owned sources can contribute include inputs. A shared source
+ * is visited under each compiling package's manifest and build context. */
+export function cargoIncludeInputs(root:string,targets:readonly CompileTarget[],builds:readonly CompileTarget[]){
+  const generated=new Set(builds.map(target=>target.directory)),sources=new Map<string,string>();
+  const seenByCrate=new Map<string,Set<string>>(),inputs=new Map<string,Set<string>>();
+  const read=(path:string)=>{
+    const known=sources.get(path);if(known!==undefined)return known;
+    const source=readFileSync(resolve(root,path),'utf8');sources.set(path,source);return source;
+  };
+  for(const {source,directory} of targets){
+    const seen=seenByCrate.get(directory)??new Set<string>();
+    const owned=inputs.get(directory)??new Set<string>();
+    seenByCrate.set(directory,seen);inputs.set(directory,owned);
+    const {inputs:reached}=compileSourcePopulation(source,directory,read,path=>existsSync(resolve(root,path)),generated.has(directory),seen);
+    for(const path of reached)owned.add(path);
+  }
+  return inputs;
 }
 
 type Watch={literal:string[];computed:number};
@@ -118,11 +147,76 @@ function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
 /** An unregistered script may take a branch that emits nothing. Only a
  * literal initial directive in main proves Cargo never uses its default. */
 function startsWithWatch(source:string):boolean{
-  const tokens=rustTokens(source);
-  const start=tokens.findIndex((token,index)=>token.text==='fn'&&tokens[index+1]?.text==='main');
-  const body=start<0?undefined:tokens[start+3]?.children;
+  const body=rustFunction(rustTokens(source),'main');
   const watch=body&&watchFormat(body,0);
   return watch!==undefined&&!!body&&macro(body,0)?.length===1&&!/[{}]/.test(watch);
+}
+
+function rustFunction(tokens:readonly RustToken[],name:string):readonly RustToken[]|undefined{
+  const start=tokens.findIndex((token,index)=>token.text==='fn'&&tokens[index+1]?.text===name);
+  return start<0?undefined:tokens[start+3]?.children;
+}
+
+function tokenShape(tokens:readonly RustToken[]):unknown[]{
+  return tokens.map(token=>token.children?[token.text,tokenShape(token.children)]:token.text);
+}
+function sameTokens(tokens:readonly RustToken[],pattern:string):boolean{
+  return JSON.stringify(tokenShape(tokens))===JSON.stringify(tokenShape(rustTokens(pattern)));
+}
+
+/** This builder hashes a literal vector and a recursively collected subtree.
+ * Derive both operands from the builder, and refuse a new mutation or an
+ * unrecognized producer of the watched vector. */
+function depsInputs(read:Read):string[]{
+  const file='tooling/deps/build.rs',crate=posix.dirname(file),source=read(file),tokens=rustTokens(source);
+  const fail=(purpose:string,token?:RustToken):never=>{
+    const line=source.slice(0,token?.start??0).split('\n').length;
+    throw Error('Rust build input: unmodeled '+purpose+' in '+file+':'+line+(token?' at '+token.text:''));
+  };
+  const main=rustFunction(tokens,'main')??fail('dependency report main');
+  const collector=rustFunction(tokens,'collect')??fail('dependency report collector');
+  if(!sameTokens(collector,`if path.is_dir() {
+    for entry in std::fs::read_dir(path).expect("dependency report inputs") {
+      collect(&entry.expect("input entry").path(), files);
+    }
+  } else { files.push(path.to_owned()); }`))fail('dependency report collector',collector[0]);
+  const binding=main.findIndex((token,index)=>token.text==='let'&&main[index+2]?.text==='files');
+  if(binding<0)fail('dependency report files binding');
+  if(!sameTokens(main.slice(0,binding),'let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("crate root"));'))
+    fail('dependency report crate root',main[0]);
+  if(!sameTokens(main.slice(binding,binding+6),'let mut files = vec!'))fail('dependency report files vector',main[binding]);
+  const vector=main[binding+6];
+  if(vector?.text!=='['||!vector.children||main[binding+7]?.text!==';')return fail('dependency report files vector',vector);
+  const join=(operand:readonly RustToken[]):string=>{
+    const args=operand[3]?.children,path=rustString(args?.[0]);
+    if(operand.length!==4||operand[0]?.text!=='root'||operand[1]?.text!=='.'||operand[2]?.text!=='join'||args?.length!==1||path===undefined)
+      return fail('dependency report path operand',operand[0]);
+    return normalized(crate,path,file);
+  };
+  const paths:string[]=[];
+  let start=0;
+  for(let index=0;index<=vector.children.length;index++){
+    if(index!==vector.children.length&&vector.children[index]?.text!==',')continue;
+    if(index>start)paths.push(join(vector.children.slice(start,index)));
+    start=index+1;
+  }
+  const collect=main[binding+9]?.children??fail('dependency report collect call',main[binding+8]);
+  if(main[binding+8]?.text!=='collect'||collect[0]?.text!=='&'||!sameTokens(collect.slice(5),', &mut files'))
+    fail('dependency report collect call',main[binding+8]);
+  paths.push(join(collect.slice(1,5)));
+  const sort=main.findIndex((token,index)=>token.text==='files'&&main[index+2]?.text==='sort');
+  if(sort<0||!sameTokens(main.slice(sort,sort+5),'files.sort();'))fail('dependency report sort',main[sort]);
+  const loop=main.findIndex((token,index)=>token.text==='for'&&main[index+3]?.text==='files');
+  const body=main[loop+4]?.children;
+  if(loop<0||!sameTokens(main.slice(loop,loop+4),'for path in files')||
+    !body||!sameTokens(body.slice(0,4),'println!("cargo:rerun-if-changed={}", path.display());'))
+    fail('dependency report watch loop',main[loop]);
+  const known=new Set([main[binding+2],collect[8],main[sort],main[loop+3]]);
+  walk(main,(list,index)=>{
+    const token=list[index]!;
+    if(token.text==='files'&&!known.has(token))fail('dependency report files operand',token);
+  });
+  return paths;
 }
 
 function oracleInputs(read:Read):string[]{
@@ -167,13 +261,13 @@ const recipes:Readonly<Record<string,BuildRecipe>>={
     return [...paths,...emittedRoots('nts',read)];
   }},
   'tooling/bench/build.rs':{computed:2,paths:read=>emittedRoots('nts-bench',read)},
-  'tooling/deps/build.rs':{computed:1,paths:()=>['tooling/deps/Cargo.toml','tooling/deps/build.rs','Cargo.lock']},
+  'tooling/deps/build.rs':{computed:1,paths:depsInputs},
   'tooling/differential/build.rs':{computed:1,paths:oracleInputs},
 };
 
 export function cargoBuildInputs(root:string,entry:string,crate:string):string[]{
   const read=(path:string)=>readFileSync(resolve(root,path),'utf8');
-  const sources=buildSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)));
+  const {files:sources,inputs}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
   const {literal,computed}=rerunDirectives(sources,crate);
   const recipe=Object.hasOwn(recipes,entry)?recipes[entry]:undefined;
   if(computed!==(recipe?.computed??0))
@@ -182,5 +276,5 @@ export function cargoBuildInputs(root:string,entry:string,crate:string):string[]
   // Cargo's default package scan applies when the script emits no path watch.
   const watches=recipe?[...literal,...recipe.paths(read)]
     :startsWithWatch(sources.get(entry)!)?literal:[crate,...literal];
-  return [...new Set([...sources.keys(),...watches])];
+  return [...new Set([...sources.keys(),...inputs,...watches])];
 }

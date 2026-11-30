@@ -32,7 +32,8 @@ import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture
 import {fullSelectorRepository} from './selector-repository-fixture.ts';
 import {withCommittedSelectorSource} from './owed-range.ts';
 import {linkTree} from '../inputs/linker.ts';
-import {cargoBuildInputs,rustIncludes} from './rust-compile-inputs.ts';
+import {cargoBuildInputs,cargoIncludeInputs,rustIncludes} from './rust-compile-inputs.ts';
+import {fileInput} from './reader-inputs/main.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
   class InferenceSnapshot {}
@@ -1017,8 +1018,66 @@ test("Cargo's default watch survives, and computed includes resolve or refuse by
   assert.equal(covering(watch(),crate+'/neighbour.json').size,0);
   const source=crate+'/src/main.rs';
   assert.deepEqual(rustIncludes(source,'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.ts"))',crate),
-    {paths:[crate+'/x.ts'],generated:false});
+    {paths:[crate+'/x.ts'],sources:[],generated:false});
   assert.throws(()=>rustIncludes(source,'include_bytes!(fixture_path!())',crate),/unsupported include_bytes! path in tooling\/fixture\/src\/main\.rs:1/);
+});
+
+test("the dependency report watches every literal operand in its actual files vector",t=>{
+  const root=testScratch(t,'deps-build-inputs'),crate='tooling/deps',entry=crate+'/build.rs';
+  const recipe=readFileSync(fileInput(new URL('../deps/build.rs',import.meta.url)),'utf8');
+  mkdirSync(join(root,crate),{recursive:true});
+  const path=join(root,entry),old='root.join("../../Cargo.lock"),';
+  assert.ok(recipe.includes(old));
+  const additional='root.join("../bench/build-records.ts"),';
+  writeFileSync(path,recipe.replace(old,old+'\n'+additional));
+  assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'));
+  writeFileSync(path,recipe.replace(old,old+'\nroot.join(a_computed_path()),'));
+  assert.throws(()=>cargoBuildInputs(root,entry,crate),/unmodeled dependency report path operand in tooling\/deps\/build\.rs:\d+/);
+});
+
+test("shared Rust module includes use each Cargo target's manifest and build context",t=>{
+  const root=testScratch(t,'shared-rust-include');
+  const put=(/** @type {string} */ path,/** @type {string} */ source)=>{
+    const file=join(root,path);mkdirSync(join(file,'..'),{recursive:true});writeFileSync(file,source);
+  };
+  const targets=['bench','cli'].map(packageName=>({directory:'tooling/'+packageName,source:'tooling/'+packageName+'/tests/integration.rs'}));
+  for(const {source,directory} of targets){
+    put(source,'#[path = "../../../compiler/test-support/shared.rs"] mod shared;');
+    put(directory+'/data.json','{}');
+  }
+  put('tooling/bench/build-records.ts','export {};');
+  put('compiler/test-support/shared.rs',[
+    'const README: &str = include_str!("../../tooling/bench/build-records.ts");',
+    'const DATA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.json"));',
+    'include!("more.inc");',
+  ].join('\n'));
+  put('compiler/test-support/more.inc','const ROOT: &str = include_str!("../../docs/README.md");');
+  put('docs/README.md','old');
+  const includes=cargoIncludeInputs(root,targets,[]);
+  for(const {directory} of targets){
+    assert.deepEqual(includes.get(directory),new Set(['tooling/bench/build-records.ts',directory+'/data.json','compiler/test-support/more.inc','docs/README.md']));
+  }
+  put('compiler/test-support/more.inc','include!(concat!(env!("OUT_DIR"), "/generated.rs"));');
+  const builds=[{source:'tooling/bench/build.rs',directory:'tooling/bench'}];
+  assert.doesNotThrow(()=>cargoIncludeInputs(root,targets.slice(0,1),builds));
+  assert.throws(()=>cargoIncludeInputs(root,targets,builds),/more\.inc uses OUT_DIR without a Cargo build owner in tooling\/cli/);
+});
+
+test("Rust compile readers survive documentation, classification and result precision",()=>{
+  const crate='tooling/bench';
+  const paths=['docs/README.md','tooling/census/features.json','results/example.json'];
+  const observations=selectorFixture();
+  observations.rustCompileInputs=()=>new Map(paths.map(path=>[path,new Set([crate])]));
+  observations.crates=()=>new Map([[crate,{name:'nts-bench',runtimeTargets:[{unitTests:true}],doctests:false}]]);
+  observations.dependents=directory=>[directory];
+  observations.testDependents=observations.dependents;
+  for(const path of paths){
+    const change={path,added:false,sameMode:true,least:true};
+    const rules=owed([change],undefined,observations);
+    assert.ok(gateSteps(rules).includes('tests'),path);
+    assert.ok(rules.some(row=>row.name==='a Rust compile input through Cargo'&&row.paths.includes(path)));
+  }
+  assert.ok(!gateSteps(owed([{path:'docs/unrelated.md',added:false}],undefined,observations)).includes('tests'));
 });
 
 test("rust-inputs' reach counts a test's open only for a change that owes that test's target",async()=>{

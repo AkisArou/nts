@@ -97,7 +97,7 @@ import { installationPins } from "../inputs/dependency-inputs.ts";
 import {readerObservationDependency,readerObservationIndex,readerDependencyIndex} from './reader-observations.ts';
 import {removedProjectMatches} from './project-discovery.ts';
 import {rustSelectorTrust,RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
-import {bindRustRuntimeDeclarations,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
+import {bindRustRuntimeDeclarations,cargoRustTargetInventory,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {withRustSelectorSource} from './rust-selector-write.ts';
 import {sameOracleObservation} from '../differential/oracle-runtime.ts';
 import {matchesModuleMember,selectionInput} from "./reader-inputs/main.ts";
@@ -105,7 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
-import {cargoBuildInputs,rustIncludes} from './rust-compile-inputs.ts';
+import {cargoBuildInputs,cargoIncludeInputs} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -2281,20 +2281,14 @@ class InputMap extends Map {
 export function rustCompileInputs() {
   return once("rust-compile-inputs", () => {
     const root=selectorTree(),map=new InputMap();
-    const builds=cargoBuildTargets(cargoMetadata(root),root);
-    const built=new Set(builds.map(row=>row.directory));
+    const metadata=cargoMetadata(root);
+    const builds=cargoBuildTargets(metadata,root);
     for(const {source,directory} of builds)for(const input of cargoBuildInputs(root,source,directory))
       map.add(input,directory);
-    const marked=spawnSync("git",gitArguments(["grep","-lwE","include(_str|_bytes)?", "--","*.rs"]),
-      {cwd:root,encoding:"utf8",maxBuffer:1<<26});
-    if (marked.status!==0&&marked.status!==1)throw new SelectionInfrastructureError("git grep for Rust includes exited "+marked.status+": "+marked.stderr);
-    for(const file of marked.stdout.split("\n").filter(Boolean)){
-      const crate=crateOf(file);
-      if(!crate)continue;
-      const {paths,generated}=rustIncludes(file,readFileSync(join(root,file),"utf8"),crate);
-      if(generated&&!built.has(crate))throw Error("Rust compile input: "+file+" uses OUT_DIR without a Cargo build owner");
-      for(const path of paths)map.add(path,crate);
-    }
+    const targets=[...cargoRustTargetInventory(metadata,root,'repository')].flatMap(([directory,entries])=>
+      entries.filter(entry=>!entry.kind.includes('custom-build')).map(({source})=>({source,directory})));
+    for(const [directory,inputs] of cargoIncludeInputs(root,targets,builds))
+      for(const input of inputs)map.add(input,directory);
     return map;
   });
 }
@@ -2496,6 +2490,8 @@ export function owed(changes,options,observations=selectorObservations(options))
   let ordinary = false;
   for (const change of changes) {
     const { path, added = false } = change;
+    const ownCrate = observations.rustSourceCrate(path);
+    const compileReaders = covering(observations.rustCompileInputs(), path);
     if (path.startsWith("results/") && all) {
       const readers = new Set([...covering(metadataGraph.reach, path)]);
       for (const name of covering(observations.corpusInputs(), path)) for (const step of CORPORA.find(c => c.name === name).steps) readers.add(step);
@@ -2503,15 +2499,15 @@ export function owed(changes,options,observations=selectorObservations(options))
       const fullReader = observations.rules(path, added).some(rule => rule.full);
       // A future compiled include or corpus input keeps its full ordinary
       // reach. Only an output with no execution reader owes just the tree checks.
-      if (!fullReader && !observations.rustSourceCrate(path) && !covering(observations.rustCompileInputs(), path).size && [...readers].every(step => TREE_CHECKS.includes(step))) {
+      if (!fullReader && !ownCrate && !compileReaders.size && [...readers].every(step => TREE_CHECKS.includes(step))) {
         add(benchmarkRecord(path) ? "benchmark run records" : "tool-written results", path, [...readers], {precise:true});
         continue;
       }
     }
-    let precise = preciseChange(change);
-    const ownCrate = observations.rustSourceCrate(path);
-    // include_str!/build inputs observe prose bytes too, not just tokens.
-    if (precise === "comments" && (covering(observations.rustCompileInputs(), path).size || (path.endsWith(".rs") && !ownCrate))) precise = null;
+    // Compile readers see the bytes of an input even when prose, comments or
+    // classification are the only change. Their crate rules always apply.
+    let precise = compileReaders.size ? null : preciseChange(change);
+    if (precise === "comments" && path.endsWith(".rs") && !ownCrate) precise = null;
     if (precise) {
       const records = ["test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"];
       // A changed/removed feature also owes the full metadata selection: it
@@ -2559,9 +2555,8 @@ export function owed(changes,options,observations=selectorObservations(options))
 
     // The crate graph.
     const roots = new Set();
-    const own = observations.rustSourceCrate(path);
-    if (own) roots.add(own);
-    for (const c of covering(observations.rustCompileInputs(), path)) roots.add(c);
+    if (ownCrate) roots.add(ownCrate);
+    for (const c of compileReaders) roots.add(c);
     // The tests and doc tests of every crate that links the root by any Cargo
     // kind, a dev-dependency included; the rules of the crates whose
     // production code depends on it.

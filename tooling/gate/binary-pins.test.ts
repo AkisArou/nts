@@ -85,10 +85,10 @@ exec node tooling/bench/native-counts.ts
   const previous=old.commit({
     'tooling/gate/run.mjs':'throw Error("the historical runner cannot pin nts-bench");\n',
     'tooling/gate/build.ts':'throw Error("the historical build recipe cannot prepare a seed");\n',
-    'tooling/bench/count-driver.ts':'// The count executable supplies the counts for this fixture.\n',
+    'tooling/bench/src/main.rs':'// The count executable supplies the counts for this fixture.\n',
     'tsconfig.fixtures.json':'{"compilerOptions":{"target":"ESNext","types":[],"noEmit":true}}',
   },'historical native counts',history);
-  const measured=old.commit({'tooling/bench/count-driver.ts':'// The measured count driver.\n'},'update the count source',history);
+  const measured=old.commit({'tooling/bench/src/main.rs':'// The measured count source.\n'},'update the count source',history);
   const controller=join(f.cache,'controller'),tree=join(f.cache,'tree'),target=join(f.cache,'target');
   mkdirSync(controller);
   old.git(['init','-q','-b','main'],controller);
@@ -156,7 +156,9 @@ writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(va
 `));
     return execute(name,['sh',join(gate,'pinned.sh'),'--environment-ready','--count-seed',measured]);
   };
-  const seeded=measure('seed',sourceDigest(tree,measured,'nts-bench'));
+  const measuredDigest=sourceDigest(tree,measured,'nts-bench'),previousDigest=sourceDigest(tree,previous,'nts-bench');
+  assert.notEqual(measuredDigest,previousDigest);
+  const seeded=measure('seed',measuredDigest);
   assert.equal(seeded.result.status,0,seeded.result.stdout+seeded.result.stderr);
   const summary=JSON.parse(readFileSync(join(seeded.run,'summary.json'),'utf8'));
   assert.deepEqual(summary.requested,['native-counts']);
@@ -169,7 +171,7 @@ writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(va
   assert.equal(snapshot.revision,measured);
   for(const backend of snapshot.snapshots.values())
     assert.deepEqual(backend.rows.map(row=>[row.path,row.value.commit]),[['benchmarks/cases/symbol-keyed-map',measured]]);
-  const refused=measure('wrong-binary',sourceDigest(tree,previous,'nts-bench'));
+  const refused=measure('wrong-binary',previousDigest);
   assert.notEqual(refused.result.status,0,refused.result.stdout+refused.result.stderr);
   assert.match(readFileSync(join(refused.run,'native-counts.log'),'utf8'),/symbol-keyed-map: nts-bench was built from sources other than this commit's/);
   assert.equal(existsSync(join(refused.run,'native-counts','snapshot')),false);
