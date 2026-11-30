@@ -118,14 +118,16 @@ test('Cargo metadata inputs follow the existing tracked population as a crate is
   const before=describe();assert.ok(before.runtimeFiles!.includes('first/Cargo.toml'));assert.ok(!before.files.includes('unrelated.txt'));
   const firstBench=join(root,'first/benches');
   assert.ok(before.observations.some(row=>row.observation.kind==='directoryExists'&&row.observation.path===firstBench&&row.observation.value===false));
-  put('first/benches/probe.rs','fn main() {}\n');
   put('second/Cargo.toml','[package]\nname="second"\nversion="0.1.0"\nautotests=false\n');put('Cargo.toml','[workspace]\nmembers=["first","second"]\n');git('add','.');
   const after=describe();assert.ok(after.runtimeFiles!.includes('second/Cargo.toml'));
-  assert.ok(after.observations.some(row=>row.observation.kind==='runtimeEntries'&&row.observation.path===firstBench));
-  assert.ok(!after.runtimeFiles!.includes('first/benches/probe.rs'));
   assert.ok(!after.observations.some(row=>row.observation.path===join(root,'second/tests')));
   copyModuleClosure([entry],destination,{sourceRoot:root});
   assert.equal(readFileSync(join(destination,'second/Cargo.toml'),'utf8'),readFileSync(join(root,'second/Cargo.toml'),'utf8'));
+  put('first/benches/probe.rs','fn main() {}\n');git('add','.');
+  const present=describe();
+  assert.ok(present.observations.some(row=>row.observation.kind==='runtimeEntries'&&row.observation.path===firstBench));
+  assert.ok(!present.runtimeFiles!.includes('first/benches/probe.rs'));
+  assert.throws(()=>copyModuleClosure([entry],destination,{sourceRoot:root}),/fixture reader observation is not portable: .*first\/benches/);
 });
 
 test('verified installation pins acquire a new workspace manifest without a declaration edit',async t=>{
