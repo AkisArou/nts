@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-pub const SOURCE: &str = "oracle-runtime.ts";
+pub(crate) const SOURCE: &str = "oracle-runtime.ts";
 
 // These two declaration blocks use one literal reader per line. Refuse any
 // other form so a new TypeScript declaration cannot silently lose its seal.
-pub fn inputs<'a>(
+pub(crate) fn inputs<'a>(
     root: &Path,
     source: &'a str,
     name: &str,
