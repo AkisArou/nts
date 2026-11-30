@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:a5e337ca0bff34f2e17b56d4a3b9d5886c86b38a12d34bc34555a2aa12368723"
+      "source": "sha256:caa1a0ff1098659dec9c71b8b69bbb2a5da26fcb048384c2f11c7a23efdc1d1b"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -587,6 +587,7 @@
         "tooling/differential/command-entry/instrument.ts",
         "tooling/differential/command-entry/main.ts",
         "tooling/differential/comparison-failures.ts",
+        "tooling/differential/file-lock.ts",
         "tooling/differential/launch-agree.test.ts",
         "tooling/differential/launch-agree.ts",
         "tooling/differential/legacy-oracle-root.ts",
@@ -860,6 +861,7 @@
         "tooling/gate/file-input-observer-session.ts",
         "tooling/gate/file-input-observer.test.ts",
         "tooling/gate/file-input-observer.ts",
+        "tooling/gate/file-lock.test.ts",
         "tooling/gate/fixed-members-fixture.ts",
         "tooling/gate/fixed-members-probe.ts",
         "tooling/gate/fixed-members.test.ts",
@@ -976,10 +978,6 @@
         "tooling/gate/rank-slices.ts",
         "tooling/gate/ranks.test.ts",
         "tooling/gate/ranks.ts",
-        "tooling/gate/reader-census-analysis.ts",
-        "tooling/gate/reader-census-graph.ts",
-        "tooling/gate/reader-census.test.ts",
-        "tooling/gate/reader-census.ts",
         "tooling/gate/reader-inputs/main.ts",
         "tooling/gate/reader-metadata.test.ts",
         "tooling/gate/reader-metadata.ts",
@@ -1529,7 +1527,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:96e63a0dd6e3a7d3950bfa41e046d1ab1f953cfbfc4fbe6c88e081d8b9ceb912"
+      "source": "sha256:26c4db972e0a509b1b0b0e782b9aedfc64dd450abca722623ee382545780cb0c"
     }
   }
 }
