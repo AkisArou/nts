@@ -1,35 +1,87 @@
-import {gitArguments} from "./git-arguments/main.ts";
-import {fixtureEnvironment} from "./test-environment.ts";
 import assert from "node:assert/strict";
-import {copyModuleClosure} from "./module-closure-fixture.ts";
-import {execFileSync} from "node:child_process";
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
-import {join} from "node:path";
-import {tmpdir} from "node:os";
 import test from "node:test";
-import {spawnTest} from "./test-wait.ts";
+import {backendExamples} from "../differential/backend-examples.ts";
+import {decodeCheck, Outcome} from "../differential/check-report.ts";
+import type {DecodedCheck} from "../differential/check-report-types.ts";
 
-test("backend policy separates named unavailable populations from defects and partial coverage", t => {
-  const root=mkdtempSync(join(tmpdir(),"nts-source-unavailable-"));t.after(()=>rmSync(root,{recursive:true,force:true}));
-  copyModuleClosure(['tooling/gate/verdict-policy.ts'],root);
-  for(const name of ["control","calls"]){const dir=join(root,"tests/programs",name);mkdirSync(dir,{recursive:true});writeFileSync(join(dir,"tsconfig.json"),"{}");}
-  const diff=join(root,"tooling/differential");mkdirSync(diff,{recursive:true});
-  writeFileSync(join(diff,"agree.mjs"),`import {copyFileSync} from 'node:fs';const out=process.argv.find(arg=>arg.startsWith('--verdicts=')).slice('--verdicts='.length);copyFileSync(process.env.SOURCE_VERDICTS,out);`);
-  execFileSync("git",gitArguments(["init","--quiet"]),{env:fixtureEnvironment(t),cwd:root});execFileSync("git",gitArguments(["add","."]),{env:fixtureEnvironment(t),cwd:root});
-  const source=readFileSync(new URL("./all.sh",import.meta.url),"utf8"),start=source.indexOf("backend_examples() {"),end=source.indexOf("\n}\n",start)+2;
-  assert.ok(start>=0&&end>start,"the production backend policy is present");
-  const script=join(root,"policy.sh"),rows=join(root,"verdicts.txt");
-  writeFileSync(script,`#!/bin/sh\nset -eu\nroot=${JSON.stringify(root)}\njobs=1\ncd "$root"\n${source.slice(start,end)}\nbackend_examples 1 control exact 23\n`);
-  const run=(lines:string[])=>{writeFileSync(rows,lines.join("\n")+"\n");return spawnTest("sh",[script],{cwd:root,encoding:"utf8",env:{...fixtureEnvironment(t),SOURCE_VERDICTS:rows,NTS_BIN:"/not-executed"}});};
-  const accepted=run(["ok control","unavailable calls\t29 calls without compiled bindings; 29 Node calls measured"]);
-  assert.equal(accepted.status,0,accepted.stdout+accepted.stderr);
-  assert.match(accepted.stdout,/1 of 1 examples agree/);assert.match(accepted.stdout,/1 Node populations measured without compiled bindings/);
-  for(const finding of ["wrong","abort","backend error"]){const changed=run(["ok control",`no calls\t${finding}`]);assert.notEqual(changed.status,0,changed.stdout+changed.stderr);assert.match(changed.stderr,/not allowed by name/);}
-  const unknown=run(["ok control","unavailable unexpected\t29 unavailable calls"]);
-  assert.notEqual(unknown.status,0);assert.match(unknown.stderr,/unrecorded unavailable source bindings: unexpected/);
-  const held=run(["ok control","unmeasured calls\tbroken observer"]);
-  assert.notEqual(held.status,0);assert.match(held.stdout,/could not be measured/);
-  const partial=(count:number)=>Array.from({length:count},(_,at)=>`partial p${at}\t1 declined, 28 of 29 compared`);
-  const within=run(partial(23));assert.equal(within.status,0,within.stdout+within.stderr);
-  const exceeded=run(partial(24));assert.notEqual(exceeded.status,0);assert.match(exceeded.stderr,/24 example\(s\).*ceiling is 23/);
+const agrees = decodeCheck("legacy", 0, "checked 29 cases across 1 function(s)\nagreed on every case");
+const unavailable = {...agrees, outcome: Outcome.UNAVAILABLE, checked: 0, expected: 29, unavailable: 29};
+const partial = {...agrees, outcome: Outcome.PARTIAL, checked: 28, expected: 29, declined: 1};
+const run = (rows: [string, DecodedCheck][], floor = 1) => {
+  const stdout: string[] = [], stderr: string[] = [];
+  const result = backendExamples(rows, {backend: "llvm", floor, ceiling: 23, label: "control"},
+    line => stdout.push(line), line => stderr.push(line));
+  return {...result, stdout: stdout.join("\n"), stderr: stderr.join("\n")};
+};
+
+test("backend policy separates named unavailable populations from defects and partial coverage", () => {
+  const accepted = run([["control", agrees], ["calls", unavailable]]);
+  assert.equal(accepted.status, 0);
+  assert.match(accepted.stdout, /1 of 1 examples agree/);
+  assert.match(accepted.stdout, /1 Node populations measured without compiled bindings/);
+  assert.equal(accepted.failures, undefined);
+  for (const outcome of [Outcome.DISAGREES, Outcome.ABORTED, Outcome.BACKEND_DECLINED]) {
+    const changed = run([["control", agrees], ["calls", {...unavailable, outcome}]]);
+    assert.equal(changed.status, 1);
+    assert.match(changed.stderr, /not allowed by name: calls/);
+    assert.match(changed.stderr, /requires exact agreement/);
+  }
+  const unknown = run([["control", agrees], ["unexpected", unavailable]]);
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /unrecorded unavailable source bindings: unexpected/);
+  const held = run([["control", agrees], ["calls", {...unavailable, outcome: Outcome.NOT_MEASURED}]]);
+  assert.equal(held.status, 1);
+  assert.match(held.stdout, /could not be measured/);
+  const partials = (count: number): [string, DecodedCheck][] => Array.from({length: count}, (_, at) => [`p${at}`, partial]);
+  assert.equal(run(partials(23)).status, 0);
+  const exceeded = run(partials(24));
+  assert.equal(exceeded.status, 1);
+  assert.match(exceeded.stderr, /24 example\(s\).*ceiling is 23/);
+  assert.match(exceeded.stderr, /ceiling catches lost coverage/);
+  assert.equal(exceeded.failures, undefined);
 });
+
+test("a recorded timeout has an identity when the aggregate guards pass", () => {
+  const timeout = {stage: "compile", reason: "run-local timing"} as const;
+  const timedOut = {...agrees, outcome: Outcome.TIMEOUT, timeout};
+  const rows: [string, DecodedCheck][] = [["control", agrees], ["timed", timedOut]];
+  const result = run(rows);
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.failures, [["timeout", "tests/programs/timed", "llvm", "compile"]]);
+  const shortfall = run(rows, 2);
+  assert.equal(shortfall.status, 1);
+  assert.match(shortfall.stderr, /fell from 2 to 1/);
+  assert.equal(shortfall.failures, undefined);
+  assert.equal(run([...partialsForBreach(), ["timed", timedOut]]).failures, undefined);
+  assert.equal(run([["control", agrees], ["typed-array-aliasing", timedOut]]).failures, undefined);
+});
+
+test("a newly compared wrong answer cannot account for a separate floor breach", () => {
+  const bare = decodeCheck("legacy", 0, "nothing to check");
+  const wrong = decodeCheck("json-v1", 1, JSON.stringify({
+    version: 1, status: "disagrees",
+    counts: {functions: 1, expected: 1, compared: 1, unavailable: 0, runtime_declined: 0,
+      timeouts: 0, approximated: 0, disagreements: 1, aborts: 0},
+    oracle: {expected: 1, received: 1, complete: true}, refusals: [], aborts: [], error: null,
+    disagreements: [{compiled: "f 0 3", node: "f 0 2"}],
+  }));
+  const prior: [string, DecodedCheck][] = [["a", agrees], ["b", agrees], ["c", agrees]];
+  const first = run([...prior, ["x", wrong]], 3);
+  const combined = run([["a", bare], ["b", agrees], ["c", agrees], ["x", wrong]], 3);
+  const mismatch = ["disagrees", "tests/programs/x", "llvm", JSON.stringify(["f 0 3", "f 0 2"])];
+  assert.equal(run([...prior, ["x", bare]], 3).status, 0);
+  assert.equal(first.status, 1);
+  assert.deepEqual(first.failures, [mismatch]);
+  assert.equal(combined.status, 1);
+  assert.equal(combined.completedFailures, 1);
+  assert.match(combined.stderr, /fell from 3 to 2/);
+  assert.equal(combined.failures, undefined);
+  const reverted = run([["a", bare], ["b", agrees], ["c", agrees], ["x", bare]], 3);
+  assert.equal(reverted.status, 1);
+  assert.match(reverted.stderr, /fell from 3 to 2/);
+  assert.equal(reverted.failures, undefined);
+});
+
+function partialsForBreach(): [string, DecodedCheck][] {
+  return Array.from({length: 24}, (_, at) => [`p${at}`, partial]);
+}

@@ -97,10 +97,11 @@ import { armLines, oneChange } from "../conformance/pin.ts";
 import { candidateAddedProjects, fullyMeasuredAgreement } from "./new-projects.ts";
 import {runCheck} from "./check-command.ts";
 import {reportCheckFailure,checkFailurePolicy,decodeCheck,Outcome} from "./check-report.ts";
+import {backendExamples, exampleVerdict} from "./backend-examples.ts";
+import {failureIdentityFrame} from "../gate/failure-identity.ts";
 export { Outcome } from "./check-report.ts";
 import { comparisonOracleRoot } from "./legacy-oracle-root.ts";
-import { pendingContradiction, recordPath } from "./oracle-records.ts";
-import { pendingLine } from "../records/pending.ts";
+import { pendingContradiction } from "./oracle-records.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
 import { reserveJob } from "../gate/memory-ledger.ts";
 import {childTemporary} from '../gate/host-environment.ts';
@@ -135,51 +136,10 @@ function unmeasuredRecord(status, error) {
     first: String(error).slice(0, 120), incomplete: error};
 }
 
-/**
- * The line `tooling/gate/all.sh`'s `backend_examples` reads for one example:
- * `ok`, `partial <tab> why`, `bare`, `no`, `pending <tab> why` or
- * `unmeasured <tab> why`, each followed by the name. `pending` is in no count:
- * the example has no oracle record yet, so nothing was compared.
- *
- * A projection of the record, and deliberately no more permissive than the
- * shell classifier it replaced. `no` counts against a floor that may have
- * slack, while `unmeasured` fails the step outright, so every outcome that
- * classifier failed outright stays `unmeasured` here. That means every case
- * declined, and any text it did not recognise.
- * `partial` keeps its gate meaning -- the program *declined* cases -- so the
- * step's ceiling counts what it always counted; a comparison short only of
- * timeouts or unreached cases is `ok` there, as it was.
- */
-export function verdict(name, r) {
-  switch (r.outcome) {
-    case Outcome.AGREES:
-      return `ok ${name}`;
-    case Outcome.PARTIAL:
-      return r.declined > 0
-        ? `partial ${name}\t${[
-          ...((r.report?.counts?.runtime_declined ?? r.declined - (r.unavailable ?? 0)) > 0
-            ? [`${r.report?.counts?.runtime_declined ?? r.declined - (r.unavailable ?? 0)} runtime declines`] : []),
-          ...(r.unavailable > 0 ? [`${r.unavailable} calls without compiled bindings`] : []),
-          `${r.checked} of ${r.expected} compared`,
-        ].join(", ")}`
-        : `ok ${name}`;
-    case Outcome.NOTHING:
-      return `bare ${name}`;
-    case Outcome.PENDING:
-      return `pending ${name}\t${pendingLine(`tests/programs/${name}`, recordPath(`tests/programs/${name}`))}`;
-    case Outcome.UNAVAILABLE:
-      return `unavailable ${name}\t${r.unavailable} calls without compiled bindings; ${r.expected} Node calls measured`;
-    case Outcome.DISAGREES:
-    case Outcome.ABORTED:
-    case Outcome.BACKEND_DECLINED:
-    case Outcome.INVALID_HIR:
-    case Outcome.NO_TYPECHECK:
-      return `no ${name}`;
-    case Outcome.TIMEOUT:
-      return `no ${name}\ttimed out (${r.timeout.stage}): ${r.timeout.reason.slice(0, 90)}`;
-    default:
-      return `unmeasured ${name}\t${r.outcome === Outcome.ALL_DECLINED ? "no case was checked: every case declined" : r.first.slice(0, 90)}`;
-  }
+/** The standalone projection uses the same verdicts as the backend gate. */
+export function verdict(name, record) {
+  const view = exampleVerdict(name, record);
+  return view.kind + " " + name + (view.detail === undefined ? "" : "\t" + view.detail);
 }
 
 /** Whether two records are the same answer. */
@@ -290,6 +250,22 @@ const verdictsFile = args.find((a) => a.startsWith("--verdicts="))?.slice("--ver
 const only = args.find((a) => a.startsWith("--only="))?.slice("--only=".length).split(",").filter(Boolean);
 const comparisonBase = args.find((a) => a.startsWith("--base="))?.slice("--base=".length);
 const binaries = args.filter((a) => !a.startsWith("--"));
+const gateFloor = args.find(a => a.startsWith("--gate-floor="))?.slice("--gate-floor=".length);
+const gateCeiling = args.find(a => a.startsWith("--gate-partial-ceiling="))?.slice("--gate-partial-ceiling=".length);
+const gateLabel = args.find(a => a.startsWith("--gate-label="))?.slice("--gate-label=".length);
+const gate = gateFloor !== undefined || gateCeiling !== undefined || gateLabel !== undefined;
+if (gate && (binaries.length !== 1 || only || !gateLabel || !/^\d+$/.test(gateFloor ?? "") ||
+  !/^\d+$/.test(gateCeiling ?? "") || !Number.isSafeInteger(Number(gateFloor)) || !Number.isSafeInteger(Number(gateCeiling)))) {
+  console.error("backend examples gate requires one binary, a floor, a partial ceiling, and a label");
+  exitCommand(2);
+}
+/** @type {string | undefined} */
+let gateFrame;
+if (gate) registerCommandCloser("backend examples failure identity", {
+  close({reason, code, failures}) {
+    if (reason.kind === "completion" && code === 1 && !failures.length && gateFrame) process.stdout.write(gateFrame);
+  },
+});
 if (binaries.length < 1 || binaries.length > 2) {
   console.log("  usage: agree.mjs <nts> [<nts-after>] [--only=example,...] [--verdicts=<file>] [--one-change] [--base=<before-commit>]");
   exitCommand(2);
@@ -470,7 +446,10 @@ pins.forEach((p, at) => {
 if (pins.length === 2) for (const line of armLines(pins[0].source, pins[1].source)) console.log(`  ${line}`);
 console.log("  frontend compiled into each binary");
 console.log(`  ${examples.length} example(s), ${JOBS} at a time, ${configuration}`);
-if (untracked.length > 0) console.log(`  untracked, in this tree only: ${untracked.join(" ")}`);
+if (untracked.length > 0) {
+  console.log(`  untracked, in this tree only: ${untracked.join(" ")}`);
+  if (gate) console.log("  do not raise a floor from this run");
+}
 
 const started = Date.now();
 /** example -> [record under each binary] */
@@ -512,7 +491,17 @@ const seconds = () => Math.round((Date.now() - started) / 1000);
 if (verdictsFile) writeFileSync(verdictsFile, examples.map((e) => `${verdict(e, runs.get(e).at(-1))}\n`).join(""));
 
 if (pins.length === 1) {
-  const all = examples.map((e) => [e, runs.get(e)[0]]);
+  const all = examples.map((e) => /** @type {const} */ ([e, runs.get(e)[0]]));
+  if (gate) {
+    const {status, failures, completedFailures} = backendExamples(all, {
+      backend: process.env.NTS_BACKEND ?? "c", floor: Number(gateFloor), ceiling: Number(gateCeiling),
+      label: gateLabel ?? "",
+    }, console.log, console.error);
+    const step = process.env.NTS_GATE_STEP;
+    if (step && failures?.length) gateFrame = failureIdentityFrame(step, failures);
+    const unfinished = all.map(([, record]) => record).filter(record => record.outcome === Outcome.NOT_MEASURED);
+    exitCommand(unfinished.length ? incompleteExit(unfinished, completedFailures) : status);
+  }
   for (const [example, r] of all) {
     if (WRONG.has(r.outcome)) {
       print("WRONG", example, describe(r));

@@ -897,249 +897,8 @@ jobs=${NTS_GATE_JOBS:-$( [ "$cores" -lt "$crowded" ] && echo "$cores" || echo "$
 # night, each found by forcing the answer rather than by reading the fixture.
 #
 backend_examples() {
-  floor=$1
-  said=$2
-  # **`exact` means the floor is meant to *equal* the corpus, and enforces it.**
-  #
-  # Without this the only failure is `passed < floor`, so a floor written as
-  # "equal to the corpus" stops being one the moment the corpus grows: a run
-  # reading `198 of 199 ... not agreeing: <name>` **passes** on a floor of 198.
-  # That happened on 2026-09-13 and a peer caught it, on a line whose own
-  # comment claims the opposite -- "a floor equal to the corpus cannot ratchet,
-  # only hold, and an example that does not agree fails this step on the day it
-  # lands". The prose was the invariant; the code was a constant.
-  #
-  # Opt-in because the two LLVM floors are deliberately *below* their corpus and
-  # are ratcheting, which is a different instrument and still the right one
-  # there.
-  exact=${3:-}
-  # **A ceiling, because a count an instrument prints every run and nobody
-  # reads stops being a question.** That is this file saying so about itself:
-  # the `bare` comment records a figure that "had read `Six` since before
-  # anyone counted", printed on every run and never expanded. A number with no
-  # ratchet is a number with no reader.
-  #
-  # It is a *ceiling* rather than a floor because the right direction is down.
-  # Deterministic across runs, checked twice on two backends before it was
-  # written here.
-  # The source-plan audit adds thirteen partial subjects whose refused
-  # exports were previously omitted. The ten existing partial subjects keep
-  # every prior comparison; the measured combined ceiling is now twenty-three.
-  ceiling=${4:-}
-  # **Under `exact`, the examples allowed not to agree, each by name.** An
-  # anonymous slack is what a ratcheting floor is, and it absorbs the next wrong
-  # answer as a printed name in a green run: the llvm floor of 327 took a hypot
-  # sabotage that way on 2026-09-27, with every example agreeing. A named
-  # allowance absorbs only itself. When it agrees again the step says to remove
-  # it rather than failing, since going red on a fix is the wrong direction.
-  # The policy also serves the C and RC program consumers. The getter
-  # control (#1196) and empty AsyncIterable fixture (#995) are JVM-only.
-  allowed=${5:-$(node --input-type=module -e 'import {pathToFileURL} from "node:url"; const {programDisagreements}=await import(pathToFileURL(process.argv[1])); console.log(Object.keys(programDisagreements(process.argv[2])).join(" "));' "$root/tooling/gate/verdict-policy.ts" "${NTS_BACKEND:-c}")}
-  # Source-owned plans retain these deliberate lowering boundaries instead
-  # of reporting an empty compiled-body population. This allowance applies
-  # only to typed all-unavailable observations, never to wrong answers,
-  # aborts, backend failures or incomplete checks for the same names.
-  unavailable_allowed="array-from-unsupported calls dates-unsupported enum-reverse-map-unsupported generator-unsupported generic-classes-unsupported mathops-unsupported using-unsupported"
-
-  # **A count from this glob is a fact about the working tree, not about a
-  # commit.** `ls tests/programs/*/tsconfig.json` sees another session's *untracked*
-  # directory, so a floor set from such a run trips the moment that session
-  # reverts -- and it trips in the direction nobody watches, because the number
-  # went up first and that looked like progress.
-  #
-  # 2026-09-13: the jvm floor went 203 -> 204 on a run that counted an untracked
-  # `tests/programs/a-promise-with-resolvers`, then went red when its author reverted.
-  # The hazard had been described in a message an hour earlier and the floor was
-  # still set from one of those instants.
-  #
-  # So say so at the moment the count is taken. Not fatal -- the count is still
-  # correct *about that tree*, and a session iterating on a new example needs it
-  # to run -- but a floor must never be raised off a run that printed this.
-  untracked=$(for d in tests/programs/*/tsconfig.json; do
-                git --no-optional-locks ls-files --error-unmatch "$d" >/dev/null 2>&1 || echo "$d"
-              done)
-  if [ -n "$untracked" ]; then
-    echo "  NOT A COMMIT: untracked example(s) are in this count --"
-    echo "$untracked" | sed 's|/tsconfig.json||; s|^|    |'
-    echo "  do not move a floor from this run"
-  fi
-
-  results=$(mktemp)
-  # **One classifier, in `tooling/differential/agree.mjs`.** This step reads its
-  # `--verdicts` projection, one line per example:
-  #
-  #   ok <name>                  agreed on every case it compared
-  #   partial <name> TAB why     agreed, and the program *declined* some cases
-  #   bare <name>                nothing to check
-  #   unavailable <name> TAB why measured Node calls, no compiled bindings
-  #   no <name>                  disagreed, aborted, declined by the backend,
-  #                              invalid HIR, or does not typecheck
-  #   unmeasured <name> TAB why  anything else; the step fails outright
-  #
-  # It used to be a 155-line `sh -c` here, a second derivation of what
-  # `nts check` means beside the one `agree` needs for attribution. Before it
-  # went, both ran over one clean tree (81ca51a21) on llvm, llvm+rc and jvm, a
-  # hypot sabotage, and a frontend that fails to start, and agreed line for
-  # line, every reason text included. The projection is held to be no more
-  # permissive than that classifier was: whatever it sent to `unmeasured` stays
-  # there rather than becoming a `no` a floor with slack could absorb.
-  #
-  # The decisions its comments recorded still hold, and are the reasons for the
-  # lines above:
-  #
-  # **`bare` is in neither `passed` nor `total`.** Nothing to drive, so `check`
-  # exits 0 without comparing an answer. Classes and type-only exports
-  # without a scalar surface stay here. A scalar export whose lowering is
-  # unavailable instead retains its measured Node population and is printed
-  # under the separate named boundary above.
-  #
-  # **`partial` passes and has a ceiling.** A decline is often the designed
-  # answer (`x!` on `undefined` aborts here where node answers `undefined`), but
-  # `agreed on every case` prints over a tenth of a comparison just as over all
-  # of it, and reading only that line reported three hollow passes in one night.
-  #
-  # **"checked N of M" is deliberately not ratcheted** (decided 2026-09-18): `M`
-  # is a fact about the hostile pool, not the compiler, and the defect that
-  # prompted it -- a fixed view over a resizable buffer -- was an input the pool
-  # never generated, which no count over run cases can see. Map the input onto
-  # the corners you mean to test; do not hope the pool visits them.
-  #
-  # **An unresolvable workspace is `unmeasured`, not `no`**: `tests/programs/library`
-  # needs its ignored `node_modules`, so a worktree cannot build it (TS2307, or
-  # TS6059 if the directory is symlinked back). As `no` it cost three lanes an
-  # evening blaming two commits for an example never measurable there.
-  log=$(mktemp)
   NTS_AGREE_JOBS=$jobs node "$root/tooling/differential/agree.mjs" \
-    "${NTS_BIN:-$root/target/release/nts}" --verdicts="$results" >"$log" 2>&1
-  if [ ! -s "$results" ]; then
-    # No verdicts at all: the instrument did not run, which is not a floor
-    # question. Its own report says why (a missing compiler or frontend).
-    echo "  NOT MEASURED: agree.mjs wrote no verdicts --"
-    tail -5 "$log" | sed 's/^/  /'
-    rm -f "$results" "$log"
-    return 1
-  fi
-  rm -f "$log"
-  # `partial` is a pass -- see the verdicts above -- so it belongs in `passed`,
-  # which keeps every floor in this file meaning what it meant before.
-  passed=$(grep -c -e '^ok ' -e '^partial ' "$results" || true)
-  partial=$(grep -c '^partial ' "$results" || true)
-  bare=$(grep -c '^bare ' "$results" || true)
-  unmeasured=$(grep -c '^unmeasured ' "$results" || true)
-  unavailable=$(grep -c '^unavailable ' "$results" || true)
-  unavailable_names=$(awk '/^unavailable /{printf " %s", $2}' "$results")
-  total=$((passed + $(grep -c '^no ' "$results" || true)))
-  behind=$(awk '/^no /{printf " %s", $2}' "$results")
-  printf '  %s of %s examples agree with node %s\n' "$passed" "$total" "$said"
-  [ "$bare" -gt 0 ] && printf '  %s compared nothing\n' "$bare"
-  if [ "$unavailable" -gt 0 ]; then
-    printf '  %s Node populations measured without compiled bindings:\n' "$unavailable"
-    awk -F'\t' '/^unavailable /{ sub(/^unavailable /, "", $1); printf "    %-40s %s\n", $1, $2 }' "$results"
-  fi
-  if [ "$partial" -gt 0 ]; then
-    printf '  %s compared only part of their cases:\n' "$partial"
-    awk -F'\t' '/^partial /{ sub(/^partial /, "", $1); printf "    %-40s %s\n", $1, $2 }' \
-      "$results"
-  fi
-  # **`pending` is in no count, and passes.** An example with no oracle record
-  # yet compared nothing at landing; the full check records its population
-  # (tooling/records/record-pending.ts) and holds it from then on. agree.mjs
-  # holds the claim to the record store, so a recorded example cannot get here.
-  pending=$(grep -c '^pending ' "$results" || true)
-  if [ "$pending" -gt 0 ]; then
-    printf '  %s not compared until the full check records them:\n' "$pending"
-    awk -F'\t' '/^pending /{ printf "    %s\n", $2 }' "$results"
-  fi
-  if [ "$unmeasured" -gt 0 ]; then
-    # **Not counted against the floor, and the step fails anyway.** A case that
-    # could not be run is not evidence in either direction, and scoring it as a
-    # regression is how sixty-six contiguous plausible names appeared once and
-    # `0 of 128` appeared another time -- the second because the frontend
-    # never started, which read as every example
-    # disagreeing at once.
-    printf '  %s could not be measured, so the floor below says nothing:\n' "$unmeasured"
-    awk -F'\t' '/^unmeasured /{ sub(/^unmeasured /, "", $1); printf "    %-24s %s\n", $1, $2 }' \
-      "$results"
-    rm -f "$results"
-    return 1
-  fi
-  unexpected_unavailable=""
-  for name in $unavailable_names; do
-    case " $unavailable_allowed " in
-      *" $name "*) ;;
-      *) unexpected_unavailable="$unexpected_unavailable $name" ;;
-    esac
-  done
-  if [ -n "$unexpected_unavailable" ]; then
-    printf '  ^ unrecorded unavailable source bindings:%s\n' "$unexpected_unavailable" >&2
-    rm -f "$results"
-    return 1
-  fi
-  for name in $unavailable_allowed; do
-    if [ -f "tests/programs/$name/tsconfig.json" ] && ! grep -q "^unavailable $name[[:space:]]" "$results"; then
-      printf '  ^ %s no longer has an all-unavailable population: review its named boundary\n' "$name"
-    fi
-  done
-  rm -f "$results"
-  # The names, whenever there are any -- not only when the floor is breached.
-  #
-  # The floor answers "did we regress"; the names answer "against what", and
-  # those are different questions. A run sitting exactly *on* its floor printed
-  # nothing at all, so one example failing for an unrelated reason -- a missing
-  # `node_modules` in a fresh worktree, which makes `tests/programs/library` fail to
-  # typecheck -- was indistinguishable from a clean run unless you read the
-  # `of N`. That cost three runs to find once and would have cost one.
-  [ -n "$behind" ] && printf '  not agreeing:%s\n' "$behind"
-  if [ "$passed" -lt "$floor" ]; then
-    echo "  ^ fell from $floor to $passed"
-    return 1
-  fi
-  if [ -n "$exact" ]; then
-    unexpected=""
-    for n in $behind; do
-      case " $allowed " in
-        *" $n "*) ;;
-        *) unexpected="$unexpected $n" ;;
-      esac
-    done
-    for a in $allowed; do
-      case " $behind " in
-        *" $a "*) printf '  allowed not to agree, and named here: %s\n' "$a" ;;
-        *) printf '  ^ %s agrees now (or is gone): remove its allowance in tooling/gate/verdict-policy.ts\n' "$a" ;;
-      esac
-    done
-    if [ -n "$unexpected" ]; then
-      echo "  ^ not agreeing, and not allowed by name:$unexpected --" >&2
-      echo "    this step is exact, so an example that stops agreeing fails on the" >&2
-      echo "    day it lands. Allowing it here records the disagreement; raising a" >&2
-      echo "    floor instead would hide it." >&2
-      return 1
-    fi
-  fi
-  # **Raise it from a run, and never above what the tree can produce on its
-  # own.** The companion to "never lower it to make a run pass", and the one
-  # nobody had written down because it only bites across sessions.
-  #
-  # On 2026-09-12 this printed `raise the floor to 189` from a run whose 189th
-  # example was *uncommitted* in another session's working tree. Taking the
-  # number would have put a floor of 189 into a gate that every other checkout
-  # answers with 188 -- red for everyone, for the one reason a floor exists to
-  # be immune to, and not reproducible by the person who landed it.
-  #
-  # Both halves are the same rule: **the floor describes the tree, not the
-  # run.** A number is only ready when the fixture that produces it is
-  # committed, which is why this message says what the run saw rather than
-  # editing anything itself.
-  if [ -n "$ceiling" ] && [ "$partial" -gt "$ceiling" ]; then
-    echo "  ^ $partial example(s) compared only part of their cases, ceiling is $ceiling" >&2
-    echo "    An example that stops comparing some of its cases still prints" >&2
-    echo "    \`agreed on every case\`, so this is the only place it is visible." >&2
-    return 1
-  fi
-  [ -n "$ceiling" ] && [ "$partial" -lt "$ceiling" ] &&
-    printf '  ^ lower the partial ceiling in tooling/gate/all.sh to %s\n' "$partial"
-  [ "$passed" -gt "$floor" ] && printf '  ^ raise the floor in tooling/gate/all.sh to %s\n' "$passed"
-  return 0
+    "${NTS_BIN:-$root/target/release/nts}" --gate-floor="$1" --gate-label="$2" --gate-partial-ceiling="$3"
 }
 
 # 80 of 89 for the same reason its sibling below was: six examples that compare
@@ -1215,7 +974,9 @@ llvm_rc() { ( NTS_BACKEND=llvm NTS_RC=1; export NTS_BACKEND NTS_RC
   # 392 -> 393, no allowance, on 2026-10-07: `this-in-a-field-initializer`
   # agrees under counting since a kept parameter is released where it dies
   # (a2), so the counting floor equals its sibling's again.
-  backend_examples 393 "through the LLVM backend, counting" exact 23 ); }
+  # The source-plan audit revealed 13 partial subjects whose refused exports
+  # were previously omitted. The same 10 existing partials kept their comparisons.
+  backend_examples 393 "through the LLVM backend, counting" 23 ); }
 
 # The floor was 80 of 89 until six examples that *compare nothing* stopped being
 # counted as agreements -- `advanced`, `calls`, `classes`, `jsx`,
@@ -1274,7 +1035,8 @@ llvm() { ( NTS_BACKEND=llvm; export NTS_BACKEND
   # 393 -> 663, 2026-10-21: the official LLVM step in landing gate
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/llvm.log.
-  backend_examples 676 "through the LLVM backend" exact 23 ); }
+  # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
+  backend_examples 676 "through the LLVM backend" 23 ); }
 # The third backend, against the same oracle and with the same ratchet.
 #
 # No `jvm-rc` sibling: TypeScript objects live in the platform collector's
@@ -1588,7 +1350,8 @@ jvm() { ( NTS_BACKEND=jvm; export NTS_BACKEND
   # 622 -> 663, 2026-10-21: the official JVM step in landing gate
   # b535ed908510 measured 663 of 663, the same ten partials.
   # Evidence: ~/.cache/nts-scratch/jvm/floors-b535ed908/jvm.log.
-  backend_examples 676 "through the JVM backend" exact 23 ); }
+  # The 23 partials are the original 10 plus 13 exposed by the source-plan audit.
+  backend_examples 676 "through the JVM backend" 23 ); }
 # Everything it writes goes into the run's folder, or the tree's own target/
 # for a run by hand: the tree under check is only read (#1182).
 corpus() {

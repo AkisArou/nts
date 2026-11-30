@@ -11,6 +11,7 @@ import {commandSample,scriptedCommand} from './command-observations-fixture.ts';
 import {rejectLiveTestEffects} from './reject-live-test-effects.ts';
 import {environmentFixture,source} from './canonical-environment-fixture.ts';
 import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
+import {framedFailureIdentity} from './failure-identity.ts';
 
 const binary='/virtual/compiler',cwd='/virtual',frame='/virtual/instrument.json';
 const decoy='  nts  decoy text answer\n  not emitted: NTS4999 decoy text refusal\n';
@@ -73,6 +74,9 @@ function report(mutation:string,name:string,backend?:string):{status:number;stdo
     report.status='disagrees'; report.counts.disagreements=1;
     const changed=mutation==='wrong-jvm' && backend==='jvm';
     report.disagreements=[{compiled:'control at 0 '+(changed?'different':'same'),node:'node answer'}]; status=1;
+  } else if (mutation === 'wrong-before-timeout') {
+    report.status='disagrees';report.counts.compared=1;report.counts.timeouts=1;report.counts.disagreements=1;
+    report.disagreements=[{compiled:'control at 0 wrong',node:'control at 0 right'}];status=1;
   } else if (mutation === 'mixed' && name === 'control') {
     report.status='disagrees'; report.counts.disagreements=1;
     report.disagreements=[{compiled:'control at 0 wrong',node:'control at 0 right'}]; status=1;
@@ -117,7 +121,7 @@ function batch(t:TestContext){
       let stdout='',stderr='';
       const commands:string[]=[],run=command(mutation,commands);
       const status=await runBatch(mode,config.only,config.recordPending,{
-        env:{...runOptions.env,NTS_BIN:binary,NTS_GATE_STEP:'examples',NTS_GATE_STEP_ATTEMPT:'batch',NTS_GATE_STEP_RESULT:frame},
+        env:{...runOptions.env,NTS_BIN:binary,NTS_GATE_STEP:mode==='rc'?'rc':'examples',NTS_GATE_STEP_ATTEMPT:'batch',NTS_GATE_STEP_RESULT:frame},
         entries(actual,only,scratch){
           assert.equal(actual,mode);assert.equal(scratch,'/virtual/scratch');assert.equal(only,config.only);
           if(mode==='compiled-web')return compiledWeb.map(entry=>({...entry,consumer:'program',project:'/virtual/control/tsconfig.json'}));
@@ -157,6 +161,17 @@ test('a named program disagreement stays loud and cannot accept another fixture 
     assert.match(accepted.stdout,/allowed disagreement typed-array-aliasing: node 26 answers 302/);
     assert.equal((await run(mode,'wrong',['control'],{only:'control'})).status,1);
     assert.equal((await run(mode,'typecheck',['typed-array-aliasing'],{only:'typed-array-aliasing'})).status,1);
+    const step = mode === 'rc' ? 'rc' : 'examples';
+    const red = await run(mode,'wrong',['control','typed-array-aliasing','unsupported']);
+    assert.deepEqual(framedFailureIdentity(step,red.stdout), [
+      JSON.stringify(['disagrees','tests/programs/control','c',JSON.stringify(['control at 0 same','node answer'])]),
+    ]);
+    for (const selected of [
+      await run(mode,'wrong',['control'],{only:'control'}),
+      await run(mode,'wrong',['control'],{failure:'cleanup'}),
+      await run(mode,'supervisor-wrong-hung',['control']),
+      await run(mode,'wrong-before-timeout',['control']),
+    ]) assert.equal(framedFailureIdentity(step,selected.stdout),undefined);
   }
 });
 
@@ -315,6 +330,7 @@ test('the gate holds a hung check and retains a completed failure before a hang'
   const mixed=await run('programs','mixed',['control','hang']);
   assert.equal(mixed.status,1);assert.match(mixed.stdout,/DIS  control/);assert.match(mixed.stdout,/NOT MEASURED hang/);
   assert.deepEqual([mixed.receipt?.kind,mixed.receipt?.verdict,mixed.receipt?.completedFailures],['hung','FAIL',1]);
+  assert.equal(framedFailureIdentity('examples',mixed.stdout),undefined);
   const malformed=await run('programs','legacy-text',['control']);
   assert.equal(malformed.status,124);
   assert.deepEqual([malformed.receipt?.kind,malformed.receipt?.verdict],['tooling-setup','INSTRUMENT']);
@@ -329,6 +345,7 @@ test('the gate owns typed per-call stops including cleanup after all answers',as
   const timedOut=await run('programs','supervisor-runaway',['control']);
   assert.equal(timedOut.status,1);
   assert.match(timedOut.stdout,/^TIMEOUT  control \(run\): owned compiled child stopped$/m);assert.equal(timedOut.receipt,undefined);
+  assert.deepEqual(framedFailureIdentity('examples',timedOut.stdout),['["timeout","tests/programs/control","c","run","1"]']);
   const red=await run('programs','supervisor-wrong-hung',['control']);
   assert.equal(red.status,1);
   assert.match(red.stdout,/owned compiled child stopped/);assert.equal(red.receipt,undefined);

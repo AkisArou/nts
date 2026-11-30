@@ -12,11 +12,15 @@ import {join} from "node:path";
 import { test, type TestContext } from "node:test";
 import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
 import {failureIdentityFrame} from "../gate/failure-identity.ts";
+import {backendExamples} from "../differential/backend-examples.ts";
+import {decodeCheck} from "../differential/check-report.ts";
+import {comparisonFailureFrame} from "../differential/comparison-failures.ts";
+import type {DecodedCheck} from "../differential/check-report-types.ts";
 import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, aimedAt, bisect, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { assertFramedSearch, elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
 
 /** Existing histories keep main at their tip unless a control moves it. */
@@ -469,6 +473,78 @@ for (const [step, path] of [
       failureIdentityFrame(step, [["path", "other/file"]]), frame.slice(0, -1), [["path", path]]);
   });
 }
+
+function differentialCheck(answers: {compiled: string; node: string}[]): DecodedCheck {
+  return decodeCheck("json-v1", answers.length ? 1 : 0, JSON.stringify({
+    version: 1, status: answers.length ? "disagrees" : "agrees",
+    counts: {functions: 1, expected: 2, compared: 2, unavailable: 0, runtime_declined: 0,
+      timeouts: 0, approximated: 0, disagreements: answers.length, aborts: 0},
+    oracle: {expected: 2, received: 2, complete: true}, refusals: [], disagreements: answers, aborts: [], error: null,
+  }));
+}
+
+for (const step of ["rc", "llvm-rc", "examples", "llvm", "jvm"] as const) {
+  test(`${step} attributes a precise differential regression across passing fixture changes`, () => {
+    const backend = step === "llvm-rc" ? "llvm" : step === "llvm" || step === "jvm" ? step : "c";
+    const answers = [{compiled: "f 0 4", node: "f 0 3"}, {compiled: "f 1 5", node: "f 1 3"}];
+    const frame = (findings: typeof answers, passing: string): string => {
+      const failing = differentialCheck(findings);
+      if (backend === "c") return comparisonFailureFrame(step, backend, [{fixture: "tests/programs/subject", record: failing}])!;
+      const rows: [string, DecodedCheck][] = [
+        ["subject", failing], ["typed-array-aliasing", differentialCheck([{compiled: passing, node: "allowed"}])],
+        [passing, differentialCheck([])],
+      ];
+      const result = backendExamples(rows, {backend, floor: 1, ceiling: 23, label: "control"}, () => {}, () => {});
+      return failureIdentityFrame(step, result.failures!);
+    };
+    const original = frame(answers, "old-pass");
+    const same = frame([...answers].reverse(), "new-pass");
+    const changed = frame([answers[0]!, {compiled: "f 1 6", node: "f 1 3"}], "new-pass");
+    assertFramedSearch(step, `first worker\n${original}`, `different run\n${same}`, changed,
+      original.slice(0, -1), answers.map(({compiled, node}) =>
+        ["disagrees", "tests/programs/subject", backend, JSON.stringify([compiled, node])]));
+    assert.deepEqual(readFailureIdentities("fixture", [step], () => original + same), {});
+  });
+}
+
+test("a new floor breach holds the search even when the earlier wrong answer persists", () => {
+  const step = "llvm", m = model(7, {});
+  const first = m.candidates[2]!, breach = m.candidates[5]!, pendingAdded = m.candidates[6]!;
+  const agrees = differentialCheck([]), wrong = differentialCheck([{compiled: "f 0 3", node: "f 0 2"}]);
+  const bare = decodeCheck("legacy", 0, "nothing to check");
+  const pending = decodeCheck("json-v1", 0, '{"version":1,"status":"pending","counts":null,"oracle":null,"refusals":[],"disagreements":[],"aborts":[],"error":null}');
+  const measure: Measure = (base, reverts, steps, fresh) => {
+    const p = m.measure(base, reverts, steps, fresh);
+    const index = m.candidates.indexOf(base);
+    const disagrees = index >= 2 && !reverts.includes(first);
+    const examples: [string, DecodedCheck][] = [
+      ["a", index >= 5 ? bare : agrees], ["b", agrees], ["c", agrees], ["x", disagrees ? wrong : bare],
+    ];
+    if (base === pendingAdded) examples.push(["new", pending]);
+    const result = backendExamples(examples, {backend: step, floor: 3, ceiling: 23, label: "control"}, () => {}, () => {});
+    const log = result.failures ? failureIdentityFrame(step, result.failures) : "";
+    return {...p, verdict: result.status ? "red" : "green", failed: result.status ? [step] : [],
+      failures: readFailureIdentities("fixture", steps, () => log)};
+  };
+  const original = measure(first, [], [step], false);
+  const input = {...m.input([step]), start: first, candidates: m.candidates.slice(0, 3), failures: original.failures};
+  const result = search(input, measure, {commit: () => breach, reaches: () => true});
+  assert.equal(result.kind, "held");
+  assert.equal(result.reason, "failure identity unavailable: no failure identity for llvm: range not extended");
+  assert.deepEqual(result.probes.find(probe => probe.base === breach)?.failures, {});
+  const reverted = measure(breach, [first], [step], true);
+  assert.equal(reverted.verdict, "red");
+  assert.deepEqual(reverted.failures, {});
+  for (const base of [breach, pendingAdded]) {
+    const probe = measure(base, [], [step], true);
+    assert.equal(probe.verdict, "red");
+    assert.deepEqual(aim(probe.failed, probe.failures, [{commit: first, steps: [step], failures: original.failures}]),
+      {steps: [], targets: {}, awaiting: [{step, culprit: first}]});
+    const aimed = aimedAt(probe, original.failures);
+    assert.equal(aimed.verdict, "skip");
+    assert.match(aimed.reason ?? "", /no failure identity for llvm/);
+  }
+});
 
 test("example-refusals attributes a new refusal across changes to passing projects", t => {
   const step = "example-refusals", root = testScratch(t, step);

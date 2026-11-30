@@ -14,6 +14,7 @@ import { testScratch } from "./test-scratch.ts";
 import { ownMemory } from "./test-memory.ts";
 import { gateEnvironment } from "./canonical-environment.ts";
 import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
+import {framedFailureIdentity} from "./failure-identity.ts";
 
 function fixture(t:{after(fn:()=>void):void},coldInstall=true) {
   const directory=testScratch(t, "agree-new-project-case");
@@ -98,6 +99,31 @@ test("a new fixture's before population is not comparable, while the complete af
   assert.equal(result.status,0,result.stdout+result.stderr);
   assert.match(result.stdout,/NEW\s+new-fixture\s+before: not comparable \(new\)/);
   assert.match(result.stdout,/1 unchanged, 0 fixed, 0 regressed, 0 changed, 0 unstable, 1 not comparable \(new\), 0 not measured/);
+});
+
+test("the production backend wrapper retains typed answers for named failures", t => {
+  const f = fixture(t);
+  const source = readFileSync(new URL("./all.sh", import.meta.url), "utf8");
+  const start = source.indexOf("backend_examples() {"), end = source.indexOf("\n}\n", start) + 2;
+  assert.ok(start >= 0 && end > start);
+  const args = ["-c", `set -eu\nroot=$PWD\njobs=1\n${source.slice(start, end)}\nbackend_examples 1 control 23`];
+  const run = (step: string, backend: string, extra: NodeJS.ProcessEnv = {}) => {
+    const env = {...f.env};
+    assignTestValues(env, {NTS_BIN: f.after, NTS_BACKEND: backend, NTS_GATE_STEP: step,
+      NTS_RC: step === "llvm-rc" ? "1" : undefined, ...extra});
+    return spawnTest("sh", args, {cwd: f.root, env, encoding: "utf8"});
+  };
+  assert.equal(run("llvm", "llvm").status, 0);
+  for (const [step, backend] of [["llvm", "llvm"], ["llvm-rc", "llvm"], ["jvm", "jvm"]] as const) {
+    const red = run(step, backend, {TEST_EXISTING_AFTER: "wrong"});
+    assert.equal(red.status, 1, red.stdout + red.stderr);
+    assert.deepEqual(framedFailureIdentity(step, red.stdout),
+      ["existing", "previously-no-config", "previously-unrecorded"].map(name =>
+        JSON.stringify(["disagrees", `tests/programs/${name}`, backend, JSON.stringify(["f 1 -> 2", "f 1 -> 3"])])));
+  }
+  const mixed = run("llvm", "llvm", {TEST_EXISTING_AFTER: "wrong", TEST_NEW_AFTER: "panic"});
+  assert.notEqual(mixed.status, 0, mixed.stdout + mixed.stderr);
+  assert.equal(framedFailureIdentity("llvm", mixed.stdout), undefined);
 });
 
 test("an existing fixture made unmeasurable remains a failure beside a new fixture",t=>{
