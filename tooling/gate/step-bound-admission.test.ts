@@ -15,6 +15,7 @@ import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
 import {readLedger,reserve,type Reservation} from "./memory-ledger.ts";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
+import {fileInput} from "./reader-inputs/main.ts";
 import {removable} from "./run-temporary.ts";
 import {requireOwnUnit} from "./scopes/bound-slice.ts";
 import {readCgroupIdentity} from "./scopes/memory-limits.ts";
@@ -24,12 +25,13 @@ import {newTestScratch} from "./test-scratch.ts";
 import {spawnTest,waitFor} from "./test-wait.ts";
 import {newToolingSlice,stopToolingSlice,toolingSlice} from "./tooling-slice.ts";
 
-const SOURCE=fileURLToPath(new URL("../../",import.meta.url));
+const ALL_SH=fileInput(new URL("./all.sh",import.meta.url));
 const CENSUS="test262-census-c", GiB=2**30;
-type Observation={now:number;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
+type Observation={now:number;sample:number;waiting:BoundWait|null;starting:boolean;used_s:number;startup_s:number;waited_s:Partial<Record<BoundWait,number>>;expired:string|null};
 type EntryReceipt={scope:string};
+type EntryMode="release-entry"|"wedge-entry"|"mixed-entry"|"interrupt-entry"|"interrupt-runtime-entry";
 
-function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling"|"release-entry"|"wedge-entry") {
+function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling"|EntryMode) {
   const owner=requireOwnUnit();
   const own=newTestScratch("bound-admission"),root=join(own,"repo"),gate=join(root,"tooling/gate");
   const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit=`nts-test-bound-admission-${randomUUID()}.service`;
@@ -53,18 +55,19 @@ function fixture(t:TestContext,mode:"memory"|"priority"|"active"|"ceiling"|"rele
     }
   });
   const launcherEnv=fixtureEnvironment(t);
-  const delayedEntry=mode==="release-entry"||mode==="wedge-entry";
+  const delayedEntry=mode.endsWith("-entry");
   const admissionWait=mode==="memory"||mode==="priority"||mode==="ceiling";
-  const step=delayedEntry?"integrity":CENSUS;
+  const step=mode==="interrupt-runtime-entry"?"integrity-runtime":delayedEntry?"integrity":CENSUS;
   copyModuleClosure(["tooling/gate/run.mjs","tooling/gate/tokens.mjs",
-    ...(delayedEntry?["tooling/conformance/integrity-command.ts"]:[])],root);
+    ...(delayedEntry?[{kind:"file",url:ALL_SH} as const,"tooling/conformance/integrity-command.ts"]:[])],root);
   const table=join(gate,"step-table.mjs");
   const seconds=delayedEntry?90:3;
   writeFileSync(table,readFileSync(table,"utf8").replace(`name: "${step}",`,`name: "${step}", bound: ${seconds},`));
   assert.ok(readFileSync(table,"utf8").includes(`name: "${step}", bound: ${seconds},`));
-  const listed=spawnTest("sh",[join(SOURCE,"tooling/gate/all.sh"),"--list"],{env:launcherEnv,encoding:"utf8"});
-  assert.equal(listed.status,0,listed.stderr);
-  writeGateFixtureScript(join(gate,"all.sh"),`#!/bin/sh
+  if(!delayedEntry){
+    const listed=spawnTest("sh",[fileURLToPath(ALL_SH),"--list"],{env:launcherEnv,encoding:"utf8"});
+    assert.equal(listed.status,0,listed.stderr);
+    writeGateFixtureScript(join(gate,"all.sh"),`#!/bin/sh
 if [ "$1" = --list ];then
 cat <<'NAMES'
 ${listed.stdout.trim()}
@@ -73,9 +76,14 @@ else
 exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(gate,"payload.mjs"))}
 fi
 `);
+  } else {
+    // The production shell owns capture and exit status. Only the two step
+    // payloads are private, so the exact integrity stderr route is exercised.
+    writeFileSync(join(gate,"tooling-runner.ts"),'');
+  }
   const clock=join(own,"clock"),observed=join(own,"observed");
   const ready=join(own,"ready"),go=join(own,"go"),entered=join(own,"entered");
-  const attached=join(own,"attached"),ack=join(own,"ack");
+  const attached=join(own,"attached"),ack=join(own,"ack"),runningListing=join(own,"running-listing"),runningScope=join(own,"running-scope");
   writeFileSync(clock,"0");
   // Only this runner reads the controlled clock. Record its actual bound
   // observations before allowing the test to advance beyond an admission wait.
@@ -90,9 +98,11 @@ fs.statfsSync=()=>{throw Error("fixture reached host disk");};
 syncBuiltinESMExports();
 import {ProgressBound} from "./step-bound.ts";
 const observe=ProgressBound.prototype.observe;
+let sample=0;
 ProgressBound.prototype.observe=function(now,waiting,cpu,steps,starting=false){
   const result=observe.call(this,now,waiting,cpu,steps,starting);
-  durableRecord(${JSON.stringify(observed)},{now,waiting:waiting??null,starting,...result,expired:result.expired??null});
+  if(cpu)sample++;
+  durableRecord(${JSON.stringify(observed)},{now,sample,waiting:waiting??null,starting,...result,expired:result.expired??null});
   return result;
 };
 ${delayedEntry?`
@@ -101,6 +111,10 @@ import {CaseMemoryBroker} from "./case-memory-broker.ts";
 const attach=CaseMemoryBroker.prototype.attach;
 CaseMemoryBroker.prototype.attach=async function(request,worker){
   await attach.call(this,request,worker);
+  if(request.memory.identity.path==="running-control"){
+    durableRecord(${JSON.stringify(runningScope)},{scope:worker.scope});
+    return;
+  }
   await new Promise(resolve=>{
     const watcher=watch(${JSON.stringify(own)},()=>{
       if(existsSync(${JSON.stringify(ack)})){watcher.close();resolve();}
@@ -109,21 +123,30 @@ CaseMemoryBroker.prototype.attach=async function(request,worker){
   });
 };`:""}
 `);
-  // The wedge arm leaves the acknowledgement pending while the runner
-  // kills the worker and drains its scope.
   const delayedPayload=`
-const result=await withToken(()=>runIntegrityListing(process.execPath,[
+const env=${testEnvironmentHandoff(["NTS_CENSUS_MEMORY_CAP_KB"])};
+const listing=(project,args)=>withToken(()=>runIntegrityListing(process.execPath,args,{cwd:process.cwd(),env}),{project,backend:"c"});
+${mode==="mixed-entry"?`
+const running=listing("running-control",["-e",
+  "const fs=require('node:fs');fs.watch(process.argv[2],()=>{});fs.writeFileSync(process.argv[1],'running-listing-control')",
+  ${JSON.stringify(runningListing)},${JSON.stringify(own)}]);
+`:""}
+const pending=listing("bound-control",[
   "-e","require('node:fs').writeFileSync(process.argv[1],'entered');process.stdout.write('bounded-entry-control')",${JSON.stringify(entered)}
-],{cwd:process.cwd(),env:${testEnvironmentHandoff(["NTS_CENSUS_MEMORY_CAP_KB"])} }),{project:"bound-control",backend:"c"});
+]);
+const [result]=await Promise.all([${mode==="mixed-entry"?"pending,running":"pending"}]);
 if(result.status!==0)throw Error(result.stderr);
 console.log(result.stdout);
 await closeMemoryRun();
 `;
-  writeFileSync(join(gate,"payload.mjs"),`
+  const payload=delayedEntry?join(root,"tooling/conformance/integrity.ts"):join(gate,"payload.mjs");
+  writeFileSync(payload,`
 import {existsSync,watch,writeFileSync} from "node:fs";
-import {acquireToken,withToken} from "./tokens.mjs";
-${delayedEntry?`import {runIntegrityListing} from "../conformance/integrity-command.ts";
-import {closeMemoryRun} from "../census/worker-memory.ts";`:""}
+${delayedEntry?`import {withToken} from "../gate/tokens.mjs";
+import {runIntegrityListing} from "./integrity-command.ts";
+import {closeMemoryRun} from "../census/worker-memory.ts";
+import {declareOwnMembers} from ${JSON.stringify(new URL("./test-cgroup-members.ts",import.meta.url).href)};
+declareOwnMembers(${testEnvironmentHandoff()},[process.pid]);`:`import {acquireToken} from "./tokens.mjs";`}
 await new Promise(resolve=>{
   const watcher=watch(${JSON.stringify(own)},()=>{
     if(existsSync(${JSON.stringify(go)})){watcher.close();resolve();}
@@ -149,7 +172,10 @@ ${mode==="active"
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   assert.equal(writeCostHistory(historyFile(memory),{steps:[{name:step,memory:{unit:"token",peak:Math.floor(2*GiB/1.25)}}],
     jobs:[{key:"oracle-dependency-capture",basis:"job",width:1,peak:1}]}),undefined);
-  assert.equal(writeCaseHistory(caseHistoryFile(step,memory,root),[{key:caseMemoryKey({step,backend:delayedEntry?'c':'',path:'bound-control'}),peak:Math.floor(2*GiB/1.25)}]),undefined);
+  const cases=mode==="mixed-entry"?["bound-control","running-control"]:["bound-control"];
+  assert.equal(writeCaseHistory(caseHistoryFile(step,memory,root),cases.map(path=>({
+    key:caseMemoryKey({step,backend:delayedEntry?'c':'',path}),peak:Math.floor(2*GiB/1.25),
+  }))),undefined);
   mkdirSync(join(own,"target/release"),{recursive:true});
   writeFileSync(join(own,"target/release/nts"),"#!/bin/sh\nexit 0\n",{mode:0o755});
   const run=join(own,"run"),planned=gateEnvironment({...hostEnvironment(process.env),HOME:join(own,"home")},{run,owned:{
@@ -169,7 +195,7 @@ ${mode==="active"
   const observation=():Observation|undefined=>existsSync(observed)?JSON.parse(readFileSync(observed,"utf8")):undefined;
   const log=join(run,`${step}.log`);
   const evidence=()=>{
-    const events={ready:existsSync(ready),go:existsSync(go),attached:existsSync(attached),entered:existsSync(entered),bound:observation(),exit:closed};
+    const events={ready:existsSync(ready),go:existsSync(go),attached:existsSync(attached),entered:existsSync(entered),running:existsSync(runningListing),bound:observation(),exit:closed};
     return `${unit} (${run})\nLast events: ${JSON.stringify(events)}\n${output.slice(-8192)}`
       +(existsSync(log)?`\n${step}.log:\n${readFileSync(log,"utf8").slice(-4096)}`:"");
   };
@@ -193,7 +219,11 @@ ${mode==="active"
     await wait(what,()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>select(row)&&row.fits===true));
     assert.ok(blocker?.active(),"the attainable ticket waits while the blocker holds its promise");
   };
-  return {run,go,entered,memory,wait,observation,evidence,finish,resume,log,ack,attached,
+  return {run,step,go,entered,memory,wait,observation,evidence,finish,resume,log,ack,attached,runningListing,runningScope,
+    interrupt:()=>{
+      const sent=testUserManager("systemctl",["kill","--kill-whom=main","--signal=SIGTERM",unit],{env:launcherEnv});
+      assert.equal(sent.status,0,sent.stderr);
+    },
     waitForGrowth:()=>waitForTicket("the attainable growth request to wait",row=>row.grows!==null),
     start:async()=>{
       await wait("the paused payload's ready event",()=>existsSync(ready));
@@ -251,44 +281,79 @@ test("startup and execution share the allowance and CPU pressure discount",()=>{
   assert.equal(state.expired,"execution_s");
 });
 
-for(const mode of ["release-entry","wedge-entry"] as const)test(`integrity attributes a delayed broker acknowledgement and ${mode==="release-entry"?"runs the worker on release":"drains a wedged launch"}`,async t=>{
+const entryCases=[
+  ["release-entry","integrity runs the worker after a delayed broker acknowledgement"],
+  ["wedge-entry","integrity names and drains a wedged launch at the step bound"],
+  ["mixed-entry","integrity charges mixed startup and execution and names only the pending scope"],
+  ["interrupt-entry","integrity retains the live startup warning on interruption"],
+  ["interrupt-runtime-entry","integrity-runtime retains the live startup warning on interruption"],
+] as const satisfies readonly (readonly [EntryMode,string])[];
+
+for(const [mode,title] of entryCases)test(title,async t=>{
   const f=fixture(t,mode);await f.start();writeFileSync(f.go,"go");
   await f.wait("the broker to register and hold the worker's acknowledgement",()=>existsSync(f.attached));
   const {scope}:EntryReceipt=JSON.parse(readFileSync(f.attached,"utf8"));
   const unit=scope.split("/").at(-1)!;
   assert.doesNotThrow(()=>readCgroupIdentity(scope),f.evidence());
-  await f.wait("the runner to observe bounded startup",()=>f.observation()?.starting===true);
+  const mixed=mode==="mixed-entry", interrupted=mode.startsWith("interrupt-");
+  let runningScope:string|undefined;
+  if(mixed){
+    await f.wait("the second listing to enter and stay live",()=>existsSync(f.runningListing));
+    const receipt:EntryReceipt=JSON.parse(readFileSync(f.runningScope,"utf8"));
+    runningScope=receipt.scope;
+    assert.doesNotThrow(()=>readCgroupIdentity(receipt.scope),f.evidence());
+  }
+  const sample=f.observation()!.sample;
+  await f.wait("the runner to sample the held workers",()=>(f.observation()?.sample??0)>sample);
+  assert.equal(f.observation()?.starting,!mixed,f.evidence());
   const delayed=await f.advance(61_000);
-  assert.equal(delayed.startup_s,61);
+  assert.equal(delayed.used_s,61);
+  assert.equal(delayed.startup_s,mixed?0:61);
   assert.equal(delayed.expired,null);
-  await f.wait("the command to diagnose the crossed 60 s threshold",()=>readFileSync(f.log,"utf8").includes("bounded worker startup delayed by at least 60000 ms"));
-  const log=readFileSync(f.log,"utf8");
-  assert.ok(log.includes(`(scope ${unit}): waiting for the case memory broker acknowledgement`),f.evidence());
+  const phase=`(scope ${unit}): waiting for the case memory broker acknowledgement`;
+  const warned=()=>readFileSync(f.log,"utf8").split("\n").some(line=>
+    line.startsWith("bounded worker startup delayed by at least 60000 ms")&&line.includes(phase));
+  await f.wait("the live integrity log to diagnose the crossed 60 s threshold",warned);
   assert.equal(existsSync(f.entered),false,f.evidence());
   if(mode==="release-entry"){
     writeFileSync(f.ack,"acknowledge");
     assert.deepEqual(await f.finish(),[0,null],f.evidence());
+  }else if(interrupted){
+    f.interrupt();
+    assert.deepEqual(await f.finish(),[143,null],f.evidence());
   }else{
     const expired=await f.advance(91_000);
     assert.equal(expired.expired,"execution_s");
-    assert.equal(expired.startup_s,91);
+    assert.equal(expired.used_s,91);
+    assert.equal(expired.startup_s,mixed?0:91);
     assert.deepEqual(await f.finish(),[1,null],f.evidence());
   }
-  const row=JSON.parse(readFileSync(join(f.run,"summary.json"),"utf8")).steps[0];
-  assert.equal(row.name,"integrity");
-  assert.equal(row.bound_clock.execution_s,0);
+  const summary=JSON.parse(readFileSync(join(f.run,"summary.json"),"utf8")),row=summary.steps[0];
+  assert.equal(row.name,f.step);
+  assert.equal(row.bound_clock.execution_s,mixed?91:0);
   assert.ok(Object.values(row.bound_clock.admission_wait_s).every(seconds=>seconds===0),f.evidence());
+  assert.ok(warned(),f.evidence());
   if(mode==="release-entry"){
     assert.equal(row.verdict,"PASS",f.evidence());
     assert.equal(row.bound_clock.startup_s,61);
     assert.equal(existsSync(f.entered),true,f.evidence());
     assert.match(readFileSync(f.log,"utf8"),/^bounded-entry-control$/m);
+  }else if(interrupted){
+    assert.equal(summary.interrupted,"signal SIGTERM");
+    assert.equal(row.verdict,"NOT RUN",f.evidence());
+    assert.equal(row.bound_clock.startup_s,61);
+    assert.equal(existsSync(f.entered),false,f.evidence());
   }else{
     assert.equal(row.verdict,"INSTRUMENT",f.evidence());
     assert.equal(row.instrument.kind,"step-bound");
-    assert.equal(row.bound_clock.startup_s,91);
+    assert.equal(row.bound_clock.startup_s,mixed?0:91);
     assert.match(row.reason,/step exceeded its bound of 90 s.*bounded-entry-control/);
-    assert.ok(row.reason.includes(`(scope ${unit}): waiting for the case memory broker acknowledgement`),row.reason);
+    assert.ok(row.reason.includes(phase),row.reason);
+    if(runningScope){
+      assert.deepEqual([...row.reason.matchAll(/\(scope ([^)]+)\)/g)].map(match=>match[1]),[unit],row.reason);
+      assert.doesNotMatch(row.reason,/running-listing-control/);
+      assert.throws(()=>readCgroupIdentity(runningScope!),{code:"ENOENT"},f.evidence());
+    }
     assert.equal(existsSync(f.entered),false,f.evidence());
   }
   assert.throws(()=>readCgroupIdentity(scope),{code:"ENOENT"},f.evidence());

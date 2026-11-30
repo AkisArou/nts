@@ -1737,7 +1737,8 @@ expect_ir() {
 # runtime). tooling/conformance/phantoms.mjs stays as the standalone probe:
 # it takes any project directory and runs in seconds.
 integrity() {
-  out=$(node tooling/conformance/integrity.ts 2>&1)
+  # Keep stderr live so an interrupted run retains worker startup diagnostics.
+  out=$(node tooling/conformance/integrity.ts)
   status=$?
   printf '%s\n' "$out" | awk '!/^$/'
   # The discovery table assigns this complete source population to the wide
@@ -1755,7 +1756,7 @@ integrity() {
 # cascade, so a new caller of a known root is not a new failure). About 6 min
 # at four workers: every module is lowered twice, prepared and plain.
 integrity_runtime() {
-  out=$(node tooling/conformance/integrity.ts --runtime 2>&1)
+  out=$(node tooling/conformance/integrity.ts --runtime)
   status=$?
   # One line per open root is still a hundred lines; the verdict and anything
   # new or expired are what a gate reader needs.

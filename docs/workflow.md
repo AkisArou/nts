@@ -459,8 +459,8 @@ landing.
 ([`tooling/gate/step-bound.ts`](../tooling/gate/step-bound.ts)): the one its
 row states, else three times its recorded cost and the run's over their
 slots, at least an hour; in a landing check, at most max(15 minutes, three
-times the change's estimate). A tokened step spends this execution allowance
-while a case runs or its script works; a known admission wait with no case
+times the change's estimate). A tokened step spends this allowance
+while a case starts or runs or its script works. A known admission wait with no case
 running spends none. This includes memory, priority, slots and frontend
 admission. Nor does CPU that other work takes from the step: the runner
 samples the step slice's `cpu.stat` and `cpu.pressure` `full` (time it had
@@ -479,8 +479,12 @@ disk may never end on its own. Each sample
 is one observation: the counters and the moment they describe. A sleeping or
 hung step spends its bound at wall rate. A CPU bound backs it: the bound times the slots the step may hold, which
 stops a step whose threads outrun its width. The log and summary name the
-waits, the lost CPU and the CPU it ran. A landing's ceiling always bounds wall
-time, including waits.
+waits, the lost CPU and the CPU it ran. The runner reports charged time as
+worker startup when every held lease has a pending bounded launch and none
+has a ready worker. A mixture of startup and execution spends execution time.
+If the step reaches its bound, the reason names the command, scope and
+observed phase of each pending worker belonging to a live lease. A landing's
+ceiling always bounds wall time, including waits.
 
 **A step's own temporary is admitted before its slots and memory.** A step
 whose row names `ownTemporary` has a temporary of its own,
@@ -2454,10 +2458,15 @@ the tooling strict checker owns the source's type checking.
   busy/sleep state and monotonic time. `active-process.ts` owns the process
   group and pipes and supplies one complete `CommandObservations` capability:
   clock, CPU frequency, initial CPU baseline, activity watch and bounded-entry
-  readiness. Startup has its own wedged-launcher guard; execution inactivity
-  begins only after the worker enters its kernel boundary. Startup exhaustion
-  is a tooling-setup failure with no measured case outcome. A pre-entry failure
-  retains its actual launcher diagnostic. An injected
+  readiness. Execution inactivity begins after the worker enters its kernel
+  boundary. A step-owned launch spends its step's allowance after the
+  step's CPU-pressure discount. Crossing 60 seconds before entry emits a
+  diagnostic with the command, scope and observed startup phase. The wide
+  integrity steps keep that diagnostic in their live logs, including on
+  interruption. The enclosing step owns the bound and scope drain. A
+  standalone bounded launch has a wedged-launcher guard whose expiry is a
+  tooling-setup failure. A pre-entry failure retains its actual launcher
+  diagnostic. An injected
   capability supplies every field; none falls back to the live sampler. Group
   birth identity remains a live safety check. Decision tests replay fixed
   sequences without children. Real-process controls prove sampling, pipes and
@@ -3479,9 +3488,11 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#tests-own-their-view-of-the-host-11-11)).
   Command liveness is a pure decision over a complete supplied activity/clock
   capability; kernel group identity and readiness-based wiring stay separate.
-  Bounded launch and execution are separate phases: readiness arms inactivity,
-  and an exhausted startup guard fails the instrument rather than a case
-  ([log](records/notebooks/decisions-log.md#bounded-entry-precedes-execution-inactivity-11-12)).
+  Readiness arms execution inactivity. A runner-owned launch shares the
+  step's pressure-adjusted allowance with execution, and a delayed launch
+  emits its observed entry phase while the step runs. A standalone launch
+  retains its wedged-launcher instrument guard
+  ([log](records/notebooks/decisions-log.md#step-owned-worker-startup-spends-the-step-allowance-12-01)).
   The gate checks ownership across dependencies and generated launches, and
   runs tooling entries with strict fixture observations and ambient poison.
 

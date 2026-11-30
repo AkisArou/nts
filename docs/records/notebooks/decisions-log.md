@@ -5517,3 +5517,17 @@ ownership reported by the two committed endpoints of the selection.
 The landing's Cargo watch parity step checks a producer change against the
 build's actual output and dep-info. Static decoding remains the selection
 path. The checker reports disagreement in either watch set by path.
+
+## Step-owned worker startup spends the step allowance (12-01)
+
+#1255 revises the bounded-entry decision for runner-owned case launches.
+The failed wide integrity run created both HIR scopes within 14 seconds of
+the first matching token grant. Its journal could place the 60-second miss
+after scope creation, with the exact startup phase unresolved.
+
+Startup spends the same pressure-adjusted allowance as step execution.
+The runner counts an interval as startup when every live lease it holds is
+still entering. A step-bound hold names the command, scope and current
+phase of each pending worker. The 60-second observation emits a diagnostic
+while the integrity step runs. A standalone bounded launch retains its own
+wedged-launcher guard.
