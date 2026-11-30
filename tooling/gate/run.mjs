@@ -908,7 +908,9 @@ const tok = createTokenPool({
   width:SLOTS,
   now:()=>host.now(),
   prepare:request=>{
-    caseMemory.prepare(request);
+    const step = BY_NAME.get(request.step);
+    const base = step?.bootstrapCaseMemory ? sizing(step) : undefined;
+    caseMemory.prepare(request, base?.basis === "measured" ? base.bytes : undefined);
     if(request.memory&&request.memory.bytes>capacity)throw Error(`case memory: ${request.memory.identity.path} asks for ${request.memory.bytes} bytes, which cannot fit the run's maximum reservation of ${capacity} bytes`);
   },
   attach:(request,scope)=>caseMemory.attach(request,scope),

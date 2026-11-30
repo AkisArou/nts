@@ -51,7 +51,7 @@ export class CaseMemoryBroker {
   #workers=new Map<string,Map<string,RegisteredWorker>>();
   #options:BrokerOptions;
   constructor(options:BrokerOptions){this.#options=options;}
-  prepare(request:CaseTokenRequest):void{
+  prepare(request:CaseTokenRequest,bootstrapBytes?:number):void{
     if(!request.lease)throw Error('case memory: a token request requires an explicit case or step lease');
     const {root,env,host}=this.#options;
     const identity=caseIdentity(request.step,decoded(request.context),root);
@@ -67,7 +67,7 @@ export class CaseMemoryBroker {
         meter.reset();
         return {charge:()=>host.cgroupCharge(group),peak:()=>meter.read(),close:()=>meter.close()};
       },
-    });
+    },bootstrapBytes);
   }
   caps(step:string):number{
     const workers=this.#workers.get(step);

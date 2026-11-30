@@ -39,18 +39,20 @@ export class CaseMemoryLease {
   readonly identity:CaseIdentity;
   readonly key:string;
   readonly forecast:number|undefined;
+  readonly #bootstrapBytes:number;
   #effects:CaseMemoryEffects;
   #scopes=new Map<string,{cap:number;meter:CaseMemoryMeter}>();
   #charge=0;
   #peak=0;
   #closed=false;
-  constructor(identity:CaseIdentity,effects:CaseMemoryEffects){
+  constructor(identity:CaseIdentity,effects:CaseMemoryEffects,bootstrapBytes=0){
     this.identity=identity;this.key=caseMemoryKey(identity);this.#effects=effects;
     this.forecast=caseReservation(effects.history(identity.step),this.key);
+    this.#bootstrapBytes=bootstrapBytes;
   }
-  /** Known cases keep their forecast; growth beyond it and unknown cases
-   * use exactly the ledger's live-use-plus-margin arithmetic. */
-  get bytes(){return Math.max(this.forecast??0,peakReservation([Math.max(1,this.#charge)]));}
+  /** Seed an unmeasured case when its step has a measured forecast. Live use
+   * and margin can outgrow either forecast. */
+  get bytes(){return Math.max(this.forecast??this.#bootstrapBytes,peakReservation([Math.max(1,this.#charge)]));}
   get measured(){return this.forecast!==undefined;}
   get closed(){return this.#closed;}
   get charge(){return this.#charge;}

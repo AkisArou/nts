@@ -9,12 +9,14 @@ import {testEnvironment} from './test-environment.ts';
 import {newTestScratch} from './test-scratch.ts';
 import {ownMemory} from './test-memory.ts';
 import {declareOwnMembers} from './test-cgroup-members.ts';
-import {gib,readLedger,reserve,type Decision,type Reservation} from './memory-ledger.ts';
+import {gib,readLedger,reserve,SYSTEM_FLOOR_BYTES,type Decision,type Reservation} from './memory-ledger.ts';
 import {fixedReservation} from './reservation.ts';
 import {waitFor} from './test-wait.ts';
 import {createTokenPool} from './token-pool.ts';
 import {tokenClient} from './tokens.mjs';
-import {peakReservation} from './step-scheduling.ts';
+import {CaseMemoryBroker} from './case-memory-broker.ts';
+import {STEPS} from './step-table.mjs';
+import {caseHistoryFile,caseMemoryKey,elasticHeldBytes,historyFile,LEAST_RESERVATION_BYTES,machineShare,peakReservation,readCostHistory,RESERVATION_PER_PEAK,unitReservation,unmeasuredLimit,writeCaseHistory,writeCostHistory} from './step-scheduling.ts';
 import {ProgressBound,stepBoundWait} from './step-bound.ts';
 import {reportMemoryFailure,sampleCgroup,CgroupDeparted,HostObservationError,hostObservations} from './host-observations.ts';
 
@@ -794,6 +796,118 @@ test('a rejected growth retains the observation stack before the runner stops',a
   const stopped=assert.rejects(run.closed,/memory: supplied memory read EIO/);
   run.adjust();run.rejectFirst(error);await stopped;
   assert.equal(run.state.stopping,true);assert.deepEqual(run.reports,[error.stack+'\n']);
+});
+
+const countStep = STEPS.find(step => step.name === 'native-counts')!;
+const countRows = Array.from({length: 8}, (_, index) => 'benchmarks/cases/count-' + index);
+const eightRowPeak = 5_718_533_216; // Full-check count seed at eight tokens.
+for (const {label, peak, width, rowPeak} of [
+  {label: 'uses the measured eight-row peak for an eight-row bound', peak: eightRowPeak, width: 8},
+  {label: 'uses a single-row sample as a token forecast at width eight', peak: 400 * MiB, width: 1},
+  {label: 'prefers a row forecast to the step forecast', peak: eightRowPeak, width: 8, rowPeak: 256 * MiB},
+  {label: 'keeps the cold-case floor for a new step', peak: 0, width: 8},
+]) test('native-counts ' + label, async t => {
+  const root = newTestScratch('count-token-memory');
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const env = ownMemory(root, {availableKiB: 32 * MiB, totalKiB: 32 * MiB, clock: {kind: 'fixed', now: 0}});
+  const unitPeak = Math.ceil(peak / width);
+  if (peak) assert.equal(writeCostHistory(historyFile(env), {
+    steps: [{name: countStep.name, memory: {unit: 'token', peak: unitPeak}}],
+  }), undefined);
+  if (rowPeak) assert.equal(writeCaseHistory(caseHistoryFile(countStep.name, env, root), [{
+    key: caseMemoryKey({step: countStep.name, backend: countStep.name, path: countRows[0]!}), peak: rowPeak,
+  }]), undefined);
+  const host = hostObservations(env);
+  const caseMemory = new CaseMemoryBroker({root, env, host, report: assert.fail,
+    boundary: () => assert.fail('this fixture runs no worker commands')});
+  const BY_NAME = new Map([[countStep.name, countStep]]);
+  const install = Promise.withResolvers<void>();
+  const limits = {max: 0};
+  let wantedMax = 0;
+  const step = {elastic: true, slots: countRows.length, draining: false, extra: 0,
+    scope: {limits, async limit({max}: {max: number}) {
+      wantedMax = Math.max(wantedMax, max);
+      await install.promise;
+      limits.max = wantedMax;
+    }},
+  };
+  const capacity = host.memory().totalBytes - SYSTEM_FLOOR_BYTES;
+  const context = createContext({BY_NAME, caseMemory, capacity, SLOTS: 24, BLOCK: GiB, PAGE: 4096,
+    MEMORY: new Map(), HISTORY: readCostHistory(historyFile(env)), width: () => countRows.length,
+    machineShare, unitReservation, unmeasuredLimit, elasticHeldBytes, RESERVATION_PER_PEAK,
+    running: new Map([[countStep.name, step]]), gib, process: {stderr: {write: assert.fail}},
+  });
+  for (const name of ['shareOf', 'pages', 'withMargin', 'runawayBound', 'tokensOf', 'heldBytes', 'tokenBytes'])
+    context[name] = runInContext('(' + policy(name) + ')', context);
+  for (const name of ['sizing', 'limitOf']) runInContext(policy(name), context);
+  const prepare = runInContext('(' + policy('prepare') + ')', context);
+  const answering = runInContext('(' + policy('answering') + ')', context);
+  const runawayBound = context.runawayBound as (grant: number) => number;
+  const tokenFloor: number = context.tokenBytes(countStep);
+  const initialBound = runawayBound(tokenFloor);
+  limits.max = wantedMax = initialBound;
+  const grants = new Map<string, number>();
+  const pool = createTokenPool({width: countRows.length, now: host.now, claim: () => 1,
+    free: () => countRows.length - pool.total, prepare, answering,
+    observe: event => {
+      if (event.event === 'token.grant' && event.context && event.bytes !== undefined)
+        grants.set(event.context, event.bytes);
+    },
+  });
+  context.tok = pool;
+  const address = await pool.start();
+  assert.ok(address);
+  const client = tokenClient(address, countStep.name);
+  const leases: (() => void)[] = [];
+  const received = new Map<string, number>();
+  const acquisitions = countRows.map(async project => {
+    const release = await client.acquire({project, backend: countStep.name});
+    assert.ok(release);
+    leases.push(release);
+    assert.ok(release.case);
+    received.set(release.case.id, limits.max);
+  });
+  const acquired = Promise.all(acquisitions);
+  void acquired.catch(() => {});
+  try {
+    await waitFor('the pool to grant all eight count tokens', () => pool.total === countRows.length, {timeoutMs: 10_000});
+    assert.equal(pool.held.get(countStep.name), countRows.length);
+    assert.equal(limits.max, initialBound);
+    let grantedBytes = 0;
+    const requiredBounds = new Map<string, number>();
+    for (const request of pool.active) {
+      assert.ok(request.lease && request.bytes !== undefined);
+      grantedBytes += request.bytes;
+      const required = runawayBound(Math.max(tokenFloor, grantedBytes));
+      requiredBounds.set(request.lease, required);
+      if (required <= initialBound) continue;
+      // Check the server socket so delayed client I/O cannot hide an early reply.
+      assert.equal(request.sock.bytesWritten, 0, 'the pool replied before the MemoryMax write finished');
+      assert.equal(received.has(request.lease), false);
+    }
+    install.resolve();
+    await acquired;
+    for (const [lease, required] of requiredBounds) {
+      const atReceipt = received.get(lease);
+      assert.ok(atReceipt !== undefined && atReceipt >= required, 'the client received a lease before its bound was installed');
+    }
+    if (width === 8 && peak && !rowPeak)
+      assert.ok(limits.max >= peak, `eight rows received ${gib(limits.max)} for a measured ${gib(peak)} peak`);
+    const tokenForecast = peak ? peakReservation([unitPeak]) : LEAST_RESERVATION_BYTES;
+    const first = rowPeak ? peakReservation([rowPeak]) : tokenForecast;
+    const expected = [first, ...countRows.slice(1).map(() => tokenForecast)].sort((a, b) => a - b);
+    assert.deepEqual([...grants.values()].sort((a, b) => a - b), expected);
+    const expectedBound = runawayBound(Math.max(tokenFloor, expected.reduce((sum, bytes) => sum + bytes, 0)));
+    assert.equal(limits.max, expectedBound);
+    if (width === 1) assert.ok(limits.max > runawayBound(tokenForecast), 'the single-row grant sizes each token');
+  } finally {
+    install.resolve();
+    pool.cancel();
+    await Promise.allSettled(acquisitions);
+    for (const release of leases) release();
+    pool.close();
+    await pool.closed;
+  }
 });
 
 test('phase growth is acknowledged only after admission and verified kernel bounds', async () => {

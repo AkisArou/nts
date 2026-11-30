@@ -2,6 +2,7 @@
 // table; the fields are the ones its header comment defines.
 export type StepRow = {
   memoryPhases?: readonly string[];
+  bootstrapCaseMemory?: true;
   name: string;
   slots: number;
   min?: number;

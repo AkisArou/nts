@@ -19,7 +19,7 @@
 // commit's snapshot only once its whole core run is green.
 // Exit 77 (skipped): no explicit flag and no protocol declaration from the controller.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,6 +27,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAsCommand } from "../differential/command-entry/main.ts";
 import { caseCohort } from "../gate/case-cohort.ts";
+import { scopedSpawn } from "../gate/case-spawn.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { reserveJob } from "../gate/memory-ledger.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
@@ -135,7 +136,7 @@ async function countRow(bench: string, path: string, output: string, digest: str
   mkdirSync(rows, { recursive: true });
   const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = clock();
   const status = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>((done, fail) => {
-    const child = spawn(bench, ["--root", ROOT, "--count", "--out", build, "--counts", counts, name],
+    const child = scopedSpawn(bench, ["--root", ROOT, "--count", "--out", build, "--counts", counts, name],
       { cwd: ROOT, env: { ...env, NTS_BENCH_LANES: COUNT_BACKENDS.join(",") }, stdio: ["ignore", "pipe", "pipe"], timeout: ROW_WALL_S * 1000 });
     let text = "";
     child.stdout.on("data", part => { text += part; }); child.stderr.on("data", part => { text += part; });

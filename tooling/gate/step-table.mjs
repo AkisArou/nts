@@ -34,6 +34,8 @@
 //          a fixed step may declare one (stepTableProblem)
 //   memoryPhases  ordered phases of a fixed step. After joining the previous
 //          phase's work, the step waits for the runner to admit the next phase.
+//   bootstrapCaseMemory  use an elastic step's measured token forecast for
+//          a case until that case has a measured forecast of its own.
 //   doc    what it proves, for the summary's reader
 //
 // No row says how much memory its step needs: what the run reserves for a
@@ -148,7 +150,7 @@ export const STEPS = [
   // Each benchmark row's count holds a token: one nts-bench --count of its
   // own build directory (native-counts.ts). Its bound is stated until a
   // committed baseline derives one.
-  { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
+  { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, bootstrapCaseMemory: true, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
   { name: "example-refusals", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "per-example refusal counts match the table" },
   { name: "config", slots: 1, treeOnly: true, doc: "nts.config.ts files coherent" },
   { name: "react-sources", slots: 1, doc: "vendored React sources match the manifest" },
@@ -211,7 +213,10 @@ export const STEPS = [
 export function stepTableProblem(steps = STEPS) {
   for (const s of steps) { const problem = statedBoundProblem(s); if (problem) return problem; }
   for (const row of steps) {
-    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean, memoryPhases?: string[] }} */ (row);
+    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean, memoryPhases?: string[], bootstrapCaseMemory?: unknown }} */ (row);
+    if (s.bootstrapCaseMemory !== undefined && (s.bootstrapCaseMemory !== true || !s.elastic)) {
+      return `${s.name} declares bootstrapCaseMemory, which must be true and belongs to an elastic step`;
+    }
     const phases = s.memoryPhases;
     if (phases !== undefined && (s.elastic || !Array.isArray(phases) || phases.length < 2 ||
         new Set(phases).size !== phases.length || !phases.every(phase => typeof phase === "string" && KEY.test(phase)))) {
