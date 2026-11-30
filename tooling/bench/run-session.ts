@@ -73,6 +73,7 @@ export function begin(root: string, binary: string, sourceDigest: string): Metad
     new URL("../../benchmarks/common/main.cpp",import.meta.url),
     new URL("../../benchmarks/common/harness.h",import.meta.url),
     new URL("../../benchmarks/common/Bench.java",import.meta.url),
+    new URL("../../benchmarks/common/BenchPromise.java",import.meta.url),
     new URL("./src/main.rs",import.meta.url),
     new URL("./host-columns.ts",import.meta.url),
     new URL("./typed-timer.ts",import.meta.url),

@@ -992,8 +992,7 @@ enum JvmAbsence {
     RuntimeAbort,
     /// The backend declined a construct, by name, at emit time.
     Refused,
-    /// The backend emitted it and the harness has no way to drive it: a
-    /// promised workload, which `Bench.java` cannot join (#941).
+    /// Historical absence for promised workloads before the JVM join existed.
     NoDriver,
     /// `NTS_BENCH_LANES` left the lane out, so nothing was asked.
     ///
@@ -1276,12 +1275,7 @@ fn emit_row(
             })
         })
         .and_then(Result::ok);
-    // `Bench.java` has no promise join, so a promised workload's JVM cell is
-    // absent without anything to emit (`variants`).
-    let promised = workload
-        .numeric()
-        .is_ok_and(|numeric| numeric.answer == workload::Answer::Promised);
-    let jvm = (wants(Generated::Jvm) && !promised).then(|| {
+    let jvm = wants(Generated::Jvm).then(|| {
         builds.thread("nts JVM", "prepare/emit", || {
             jvm_program(&snapshot, entry, provider)
         })
@@ -1554,19 +1548,12 @@ fn variants(
             // this loop rather than joining the command line below. A refused
             // program has no classes, which empties the column and leaves the
             // row -- the same bargain the LLVM column keeps.
-            // `Bench.java` has no promise join: it cannot wait for a call's
-            // promise on the JVM's queue, so the row's JVM cell says so
-            // rather than timing a call that returned before its work ran.
             Generated::Jvm => {
-                let (measured, absence) = if promised {
-                    (None, Some(JvmAbsence::NoDriver))
-                } else {
-                    let program = jvm
-                        .take()
-                        .context("the JVM column runs, so its program was emitted")?;
-                    let run = jvm_case(root, case, out, name, program, workload, counting, builds);
-                    jvm_observed(run, &mut absences.outcomes)?
-                };
+                let program = jvm
+                    .take()
+                    .context("the JVM column runs, so its program was emitted")?;
+                let run = jvm_case(root, case, out, name, program, workload, counting, builds);
+                let (measured, absence) = jvm_observed(run, &mut absences.outcomes)?;
                 absences.jvm = absence;
                 results.push(measured);
                 continue;
@@ -2599,7 +2586,7 @@ fn jvm_case(
             std::fs::read_to_string(&supplied).with_context(|| format!("reading {supplied}"))?;
         let driver_path = dir.join("Case.java");
         std::fs::write(&driver_path, text)?;
-        return run_driver(root, &dir, &jar, &driver_path, counting, name, builds);
+        return run_driver(root, &dir, &jar, &[&driver_path], counting, name, builds);
     };
     // The driver, from the workload the C shim already declares. Every input is
     // a `volatile` field for the reason the C shim makes them `volatile`: a
@@ -2607,7 +2594,12 @@ fn jvm_case(
     // loop and report an impressive zero.
     let callee = &numeric.callee;
     let arguments = [numeric.input()];
-    let mut driver = String::from("public final class Case {\n");
+    let promised = numeric.answer == workload::Answer::Promised;
+    let mut driver = String::new();
+    if promised {
+        driver.push_str("import nts.rt.NtsEnv;\n\n");
+    }
+    driver.push_str("public final class Case {\n");
     // Top-level code, before anything is timed.
     //
     // The native driver has called `module__init` since the day the defect was
@@ -2625,7 +2617,7 @@ fn jvm_case(
     // A static initialiser rather than the native lane's `if (!ready)`: class
     // initialisation runs once, before `main`, and outside the measured region
     // entirely.
-    if initializes {
+    if initializes && !promised {
         let _ = writeln!(
             driver,
             "    static {{ nts.gen.Program.{}(); }}",
@@ -2641,19 +2633,52 @@ fn jvm_case(
         passed.push(format!("in{at}"));
     }
     let _ = writeln!(driver, "    public static void main(String[] argv) {{");
-    let _ = writeln!(driver, "        Bench.measure(new Bench.Work() {{");
-    let _ = writeln!(driver, "            @Override public double run() {{");
-    let _ = writeln!(
-        driver,
-        "                return nts.gen.Program.{}({});",
+    let indent = if promised { "            " } else { "        " };
+    if promised {
+        // Module evaluation and its checkpoint run on the same lane as work,
+        // before the harness takes its checksum or starts a measurement.
+        driver.push_str(concat!(
+            "        NtsEnv env = NtsEnv.create(NtsEnv.MONOTONIC);\n",
+            "        NtsEnv previous = NtsEnv.enterEnv(env);\n",
+            "        try {\n",
+        ));
+        if initializes {
+            let _ = writeln!(driver, "{indent}NtsEnv.enter(env);");
+            let _ = writeln!(
+                driver,
+                "{indent}nts.gen.Program.{}();",
+                nts_codegen_jvm::module_init_method()
+            );
+            let _ = writeln!(driver, "{indent}NtsEnv.leave(env);");
+        }
+    }
+    let call = format!(
+        "nts.gen.Program.{}({})",
         nts_codegen_jvm::body::method_name(callee),
         passed.join(", ")
     );
-    let _ = writeln!(driver, "            }}\n        }});\n    }}\n}}");
+    let answer = if promised {
+        format!("BenchPromise.settle({call})")
+    } else {
+        call
+    };
+    let _ = writeln!(driver, "{indent}Bench.measure(new Bench.Work() {{");
+    let _ = writeln!(driver, "{indent}    @Override public double run() {{");
+    let _ = writeln!(driver, "{indent}        return {answer};");
+    let _ = writeln!(driver, "{indent}    }}\n{indent}}});");
+    if promised {
+        let _ = writeln!(
+            driver,
+            "        }} finally {{\n{indent}NtsEnv.leaveEnv(env, previous);\n        }}"
+        );
+    }
+    let _ = writeln!(driver, "    }}\n}}");
     let driver_path = dir.join("Case.java");
     std::fs::write(&driver_path, driver)?;
-
-    run_driver(root, &dir, &jar, &driver_path, counting, name, builds)
+    let promise_adapter = root.join("benchmarks/common/BenchPromise.java");
+    let mut sources: Vec<&Utf8Path> = vec![&driver_path];
+    sources.extend(promised.then_some(promise_adapter.as_path()));
+    run_driver(root, &dir, &jar, &sources, counting, name, builds)
 }
 
 /// Compile a driver against the emitted classes and time it.
@@ -2665,7 +2690,7 @@ fn run_driver(
     root: &Utf8Path,
     dir: &Utf8Path,
     jar: &Utf8Path,
-    driver_path: &Utf8Path,
+    driver_sources: &[&Utf8Path],
     counting: Option<&Counting>,
     name: &str,
     builds: &mut build::Recorder<'_>,
@@ -2677,11 +2702,11 @@ fn run_driver(
             "javac driver",
             nts_codegen_jvm::toolchain::command(javac)
                 .arg("-cp")
-                .arg(dir)
+                .arg(format!("{dir}:{jar}"))
                 .arg("-d")
                 .arg(dir)
                 .arg(root.join("benchmarks/common/Bench.java"))
-                .arg(driver_path),
+                .args(driver_sources),
         )
         .context("running javac")?;
     if !built.status.success() {

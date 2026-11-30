@@ -96,6 +96,7 @@ public final class NtsEnv {
     /** Promises rejected with nothing listening, reported after the turn; see {@link #checkpoint}. */
     private final java.util.ArrayList<NtsPromise> rejected = new java.util.ArrayList<NtsPromise>();
     private boolean checkpointing;
+    private boolean joining;
     private int depth;
 
     private Timer[] heap = EMPTY_TIMERS;
@@ -527,22 +528,47 @@ public final class NtsEnv {
     public static void drain(NtsEnv env) {
         env.depth = 1;
         leave(env);
-        for (;;) {
-            if (deliver(env) > 0) { continue; }
-            if (env.fireEarliest()) {
-                env.depth = 1;
-                leave(env);
-                continue;
-            }
-            if (!env.monotonic) { return; }
-            // Quiescence in real time is "nothing queued, no timer pending,
-            // and nothing outstanding". Testing only the outstanding count
-            // returns immediately from a lane whose only work is a timer that
-            // is not due yet -- which reads as an idle environment and is a
-            // timer that never fires.
-            if (env.outstanding == 0 && env.size == 0) { return; }
-            env.waitUntilDue();
+        while (pump(env)) { }
+    }
+
+    /**
+     * Join a promise on the current lane. Returns whether it settled, leaving
+     * the caller to read the value or reason. A quiescent lane can leave a
+     * promise pending. As in the native join, each turn finishes its
+     * checkpoint, and settlement leaves subsequent host turns queued.
+     */
+    public static boolean join(NtsPromise promise) {
+        NtsEnv env = current();
+        if (env.depth != 0 || env.checkpointing || env.joining) {
+            throw new IllegalStateException("Cannot join a promise from inside a task or checkpoint");
         }
+        // Joining observes the rejection. Record that before running the
+        // checkpoint, which otherwise reports an unhandled rejection itself.
+        NtsPromise.markHandled(promise);
+        env.joining = true;
+        try {
+            checkpoint(env);
+            while (!NtsPromise.isSettled(promise)) {
+                if (!pump(env)) { return false; }
+            }
+            return true;
+        } finally {
+            env.joining = false;
+        }
+    }
+
+    private static boolean pump(NtsEnv env) {
+        if (deliver(env) > 0) { return true; }
+        if (env.fireEarliest()) {
+            env.depth = 1;
+            leave(env);
+            return true;
+        }
+        if (!env.monotonic || (env.outstanding == 0 && env.size == 0)) { return false; }
+        // A real-time lane can still have a timer that is not due yet, or a
+        // completion that has not been published. Wait for the next turn.
+        env.waitUntilDue();
+        return true;
     }
 
     /**

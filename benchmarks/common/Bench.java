@@ -12,7 +12,8 @@ public final class Bench {
     private Bench() {}
 
     /**
-     * The thing being timed.
+     * One completed operation. A promised JVM driver joins its result with
+     * BenchPromise before returning the number.
      *
      * <p>An abstract class rather than a {@code DoubleSupplier} lambda, for two
      * reasons that both matter. A lambda goes through {@code LambdaMetafactory},

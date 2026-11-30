@@ -17,7 +17,7 @@ public final class NtsPromise {
     private NtsResumable[] more;
     private int waitingCount;
     /**
-     * Whether anything ever subscribed to it, which is how an unhandled
+     * Whether anything subscribed to or joined it, which is how an unhandled
      * rejection is told from a handled one -- `runtime/c`'s field of the same
      * name, set the same way: by {@link #subscribe}, whether the promise is
      * pending or already settled. Until 2026-10-02 this lane had neither the
@@ -186,8 +186,9 @@ public final class NtsPromise {
         return true;
     }
     public static boolean isRejected(NtsPromise promise) { return promise.state == REJECTED; }
-    /** Rejected, and nothing ever subscribed: what the checkpoint reports. */
+    /** Rejected, and nothing observed it: what the checkpoint reports. */
     static boolean unhandled(NtsPromise promise) { return promise.state == REJECTED && !promise.handled; }
+    static void markHandled(NtsPromise promise) { promise.handled = true; }
     public static boolean isSettled(NtsPromise promise) { return promise.state != PENDING; }
     public static double number(NtsPromise promise) { return promise.settled.num; }
     public static Object reference(NtsPromise promise) { return promise.settled.ref; }
@@ -209,7 +210,7 @@ public final class NtsPromise {
         // Before the settled test: subscribing to an *already rejected*
         // promise handles it -- the `p.catch(...)` written on the line after
         // the rejection, inside the same turn.
-        promise.handled = true;
+        markHandled(promise);
         if (promise.state != PENDING) {
             NtsEnv.microtask(NtsEnv.current(), frame);
             return;

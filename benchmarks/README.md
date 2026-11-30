@@ -217,10 +217,10 @@ awaited; the native columns through `common/settle.c`, which installs the
 libuv host a standalone program's `main` installs and joins the promise on it,
 ending the run by name when it does not fulfil with a number. libuv is built
 from Node's bundled sources into the shared native dependency cache, with the
-harness's own flags, never taken from the system. The JVM column of such a row
-is `NOT_RUN`: `Bench.java` has no promise join. A promised row does a fixed
-amount of work per call and never waits on the clock, because a call's
-wall time is its cell: the `event-loop` group's rows
+harness's own flags. The JVM's `common/BenchPromise.java` joins each promise
+on `NtsEnv` and returns its number to the shared Java measurement loop.
+A promised row does a fixed amount of work per call and never waits on the
+clock, because a call's wall time is its cell: the `event-loop` group's rows
 ([async](../docs/language/async.md#rows)) say how each avoids the wait.
 
 **Everything is built with `-flto`.** Not for speed — for fairness. A reference

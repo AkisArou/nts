@@ -799,6 +799,7 @@ public final class RuntimeRegression {
     private static void testPromises() {
         testRejectedValues();
         testPromiseAllKinds();
+        testPromiseJoin();
         final StringBuilder out = new StringBuilder();
         NtsPromise p = NtsPromise.newPromise();
         for (int i = 0; i < 100; ++i) { NtsPromise.subscribe(p, record(out, i + ",")); }
@@ -841,6 +842,42 @@ public final class RuntimeRegression {
         NtsEnv.microtask(NtsEnv.current(), new NtsResumable() { public void @@RESUME@@() { out.append('M'); NtsEnv.tick(NtsEnv.current(), record(out, "t")); } });
         NtsEnv.microtask(NtsEnv.current(), record(out, "m")); NtsEnv.drain(NtsEnv.current());
         equal(out.toString(), "TMmt", "tick/microtask checkpoint ordering");
+    }
+    private static void testPromiseJoin() {
+        NtsEnv env = NtsEnv.create(NtsEnv.VIRTUAL);
+        NtsEnv previous = NtsEnv.enterEnv(env);
+        try {
+            NtsPromise fulfilled = NtsPromise.newPromise();
+            StringBuilder turns = new StringBuilder();
+            NtsEnv.postDelayed(env, new NtsCallback() {
+                public void call() {
+                    turns.append('T');
+                    NtsEnv.microtask(env, new NtsResumable() {
+                        public void @@RESUME@@() { NtsPromise.fulfillNumber(fulfilled, 42); }
+                    });
+                }
+            }, 1, false);
+            NtsEnv.postDelayed(env, new NtsCallback() {
+                public void call() { turns.append('L'); }
+            }, 2, false);
+            check(NtsEnv.join(fulfilled), "join drives a timer and its promise job");
+            number(NtsPromise.number(fulfilled), 42, "join returns the settled promise");
+            equal(turns.toString(), "T", "join leaves later host turns queued");
+            NtsEnv.drain(env);
+            equal(turns.toString(), "TL", "drain still drives the remaining timer");
+
+            NtsPromise rejected = NtsPromise.newPromise();
+            NtsPromise.reject(rejected, "joined rejection");
+            check(NtsEnv.join(rejected) && NtsPromise.isRejected(rejected),
+                "join observes an already rejected promise before reporting unhandled rejections");
+            equal(NtsPromise.reference(rejected), "joined rejection", "join preserves the rejection reason");
+
+            NtsPromise pending = NtsPromise.newPromise();
+            check(!NtsEnv.join(pending) && !NtsPromise.isSettled(pending),
+                "join reports a promise stranded on an empty lane");
+        } finally {
+            NtsEnv.leaveEnv(env, previous);
+        }
     }
     private static void testTimers() {
         Random random = new Random(18374);
