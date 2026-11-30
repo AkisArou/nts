@@ -1,10 +1,11 @@
-import { startTestUnit, testUserManager } from "./test-unit.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {chmodSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,statSync,utimesSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {test,type TestContext} from 'node:test';
-import {binaryPinDiagnostics,pinBinaries,observePinOwner,type PinOwnerObservation} from './binary-pins.ts';
+import {binaryPinDiagnostics,gateBinarySources,pinBinaries,observePinOwner,type PinOwnerObservation} from './binary-pins.ts';
+import {build} from './build.ts';
 import {processIdentity} from '../landing/lock.ts';
 import {testScratch} from './test-scratch.ts';
 import {count,type CountInput} from '../full-check/count.ts';
@@ -12,9 +13,17 @@ import {pathToFileURL} from 'node:url';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {lockChild} from '../landing/lock-fixture.ts';
-import {fixtureEnvironment} from './test-environment.ts';
+import {assignTestValues,fixtureEnvironment} from './test-environment.ts';
 import { waitFor } from './test-wait.ts';
 import {toolingSliceArgs} from './tooling-slice.ts';
+import {fileInput,fixtureInput} from './reader-inputs/main.ts';
+import {scratchRepo} from '../landing/scratch-repo.ts';
+import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
+import {sourceDigest} from '../bench/source-identity.ts';
+import {readSnapshots} from '../records/native-counts.ts';
+import {gateEnvironment} from './canonical-environment.ts';
+import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
+import {withoutHanded} from './test-memory.ts';
 
 function fixture(t:TestContext){
   const cache=testScratch(t,'binary-pins'),root=join(cache,'nts-gate','bin-v2');mkdirSync(root,{recursive:true});
@@ -28,6 +37,157 @@ function fixture(t:TestContext){
   });
   return {cache,root,source,hash,bundle,acquire,age,seed};
 }
+
+test('the nightly build selection builds nts-bench and the pin includes its digest',async t=>{
+  const f=fixture(t),suite=join(f.cache,'nts-suite'),bench=join(f.cache,'nts-bench');
+  const effects:NonNullable<Parameters<typeof build>[3]>={
+    remove:()=>assert.fail('no doctest receipt for these plans'),
+    admit:async()=>assert.fail('no doctest build to admit'),
+    runTests:async()=>assert.fail('no doctest prerequisites for these plans'),
+    cargo:args=>{
+      assert.deepEqual(args,['build','--profile','release'],'the complete release workspace supplies the nightly pair');
+      writeFileSync(bench,'count executable');
+      return {status:0,signal:null,pid:1,stdout:'',stderr:'',output:[]};
+    },
+  };
+  assert.equal(existsSync(bench),false);
+  assert.equal(await build(['--profile','release','--gate'],{NTS_GATE_STEPS:'build'},f.cache,effects),0);
+  const pin=pinBinaries({
+    root:f.root,hash:f.hash,run:join(f.cache,'run'),binaries:gateBinarySources(f.source,suite),
+    now:()=>0,wallNow:()=>100_000,
+  });
+
+  try{
+    assert.equal(pin.paths['nts-bench'],join(dirname(pin.paths.nts!),'nts-bench'));
+    assert.equal(readFileSync(pin.paths['nts-bench']!,'utf8'),'count executable');
+    assert.equal(pin.members['nts-bench'],createHash('sha256').update('count executable').digest('hex'));
+  }finally{pin.release();}
+});
+
+test('the controller prepares and runs a verified seed in the historical checkout',t=>{
+  const old=scratchRepo(t,'count-seed-old'),f=fixture(t),bench=join(f.cache,'nts-bench');
+  const history=join(old.dir,'history'),caseDir=join(history,'benchmarks/cases/symbol-keyed-map');
+  mkdirSync(caseDir,{recursive:true});
+  old.git(['init','-q','-b','main'],history);
+  writeFileSync(join(caseDir,'case.ts'),'export const run = () => 1;\n');
+  copyModuleClosure([fixtureInput(new URL('../bench/native-counts.ts',import.meta.url),{
+    dataNamespaces:{'benchmarks/cases':'historical seed fixture'},
+  })],history);
+  writeGateFixtureScript(join(history,'tooling/gate/all.sh'),`#!/bin/sh
+if [ "$1" = --list ]; then
+  printf '%s\\n' native-counts
+  exit 0
+fi
+[ "$1" = --call ] && [ "$2" = native-counts ] || exit 96
+exec node tooling/bench/native-counts.ts
+`);
+  old.git(['add','-A'],history);
+  const previous=old.commit({
+    'tooling/gate/run.mjs':'throw Error("the historical runner cannot pin nts-bench");\n',
+    'tooling/gate/build.ts':'throw Error("the historical build recipe cannot prepare a seed");\n',
+    'tooling/bench/count-driver.ts':'// The count executable supplies the counts for this fixture.\n',
+    'tsconfig.fixtures.json':'{"compilerOptions":{"target":"ESNext","types":[],"noEmit":true}}',
+  },'historical native counts',history);
+  const measured=old.commit({'tooling/bench/count-driver.ts':'// The measured count driver.\n'},'update the count source',history);
+  const controller=join(f.cache,'controller'),tree=join(f.cache,'tree'),target=join(f.cache,'target');
+  mkdirSync(controller);
+  old.git(['init','-q','-b','main'],controller);
+  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/admit.ts','tooling/gate/affinity/main.ts','tooling/inputs/linker.ts',
+    {kind:'file',url:fileInput(new URL('./pinned.sh',import.meta.url))}],controller);
+  // The fixture links its own declared inputs and inherits the unit's affinity.
+  writeFileSync(join(controller,'tooling/gate/affinity/main.ts'),'');
+  writeFileSync(join(controller,'tooling/inputs/linker.ts'),'');
+  old.git(['add','-A'],controller);
+  old.git(['commit','-qm','controller harness'],controller);
+  const harness=old.git(['rev-parse','HEAD'],controller);
+  old.git(['fetch','-q',history,measured],controller);
+  old.git(['worktree','add','--detach','-q',tree,measured],controller);
+  linkFixtureInputs(new URL('../../',import.meta.url).pathname,tree,['node_modules']);
+  linkFixtureInputs(new URL('../../',import.meta.url).pathname,controller,['node_modules']);
+  // Model the enclosing tooling step even when invoked as a standalone test.
+  const parent=gateEnvironment(old.env,{run:join(f.cache,'parent'),oracleRoot:tree,owned:{
+    NTS_GATE_STEP:'tooling',NTS_MEMORY_RESERVATION:'enclosing-tooling-run',
+  }});
+  const env=withoutHanded(parent.env);
+  assignTestValues(env,{NTS_GATE_STEP:undefined,NTS_GATE_STEP_ATTEMPT:undefined,NTS_GATE_STEP_RESULT:undefined,
+    NTS_GATE_STEP_MEMORY_BYTES:undefined,NTS_GATE_CASE_COSTS_DIR:undefined,NTS_GATE_SCOPE_EXPECTED:undefined});
+
+  const bin=join(f.cache,'bin'),cargo=join(bin,'cargo'),gate=join(controller,'tooling/gate');
+  mkdirSync(bin);
+  writeFileSync(cargo,`#!${process.execPath}\n`+generatedJavaScript(`
+import assert from 'node:assert/strict';
+import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {admittedEntry} from ${JSON.stringify(pathToFileURL(join(gate,'memory-ledger.ts')).href)};
+assert.equal(process.cwd(),${JSON.stringify(tree)});
+assert.deepEqual(process.argv.slice(2),['build','--profile','release']);
+assert.equal(process.env.NTS_GATE_STEP,undefined);
+const reservation=admittedEntry(process.env.NTS_MEMORY_LEDGER,process.env.NTS_MEMORY_RESERVATION);
+assert.match(reservation?.what??'',/^pinned compiler preparation /);
+const release=join(process.env.CARGO_TARGET_DIR,'release');
+mkdirSync(release,{recursive:true});
+writeFileSync(join(release,'nts'),'compiler');
+copyFileSync(${JSON.stringify(bench)},join(release,'nts-bench'));
+`));
+  chmodSync(cargo,0o755);
+
+  const execute=(name:string,command:string[],steps='native-counts',base='seed')=>{
+    const run=join(f.cache,name);
+    const planned=gateEnvironment(env,{run,oracleRoot:tree,owned:{
+      ...gateFixtureMemory(join(run,'observations'),tree),NTS_GATE_STEPS:steps,NTS_COUNT_BASE:base,NTS_COUNT_PROTOCOL:'1',
+      NTS_GATE_TREE:tree,NTS_GATE_TARGET:target,CARGO_TARGET_DIR:target,PATH:bin+':'+old.env.PATH,
+      NTS_BIN:join(target,'release/nts'),NTS_SUITE_BIN:join(target,'release/nts-suite'),
+    }});
+    const result=spawnTestUnit([...toolingSliceArgs(process.env,'agent'),`--unit=nts-test-count-seed-${randomUUID()}`,
+      '--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','RuntimeMaxSec=120',`--working-directory=${tree}`,
+      ...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([key,value])=>`--setenv=${key}=${value}`),
+      '--',...command]);
+    return {run,result};
+  };
+  const measure=(name:string,namedDigest:string)=>{
+    writeFileSync(bench,'#!/usr/bin/env node\n'+generatedJavaScript(`
+import {writeFileSync} from 'node:fs';
+const args=process.argv.slice(2),row=args.at(-1);
+const rows=[
+  {version:1,status:'header',source_digest:${JSON.stringify(namedDigest)}},
+  {version:1,status:'counted',row,cells:{'nts C':{instructions:12,reps:1},'nts LLVM':{instructions:9,reps:1}}}
+];
+writeFileSync(args[args.indexOf('--counts')+1],rows.map(value=>JSON.stringify(value)).join('\\n')+'\\n');
+`));
+    return execute(name,['sh',join(gate,'pinned.sh'),'--environment-ready','--count-seed',measured]);
+  };
+  const seeded=measure('seed',sourceDigest(tree,measured,'nts-bench'));
+  assert.equal(seeded.result.status,0,seeded.result.stdout+seeded.result.stderr);
+  const summary=JSON.parse(readFileSync(join(seeded.run,'summary.json'),'utf8'));
+  assert.deepEqual(summary.requested,['native-counts']);
+  assert.deepEqual(summary.identities.count_seed,{
+    commit:measured,harness,build_recipe_sha256:createHash('sha256').update(readFileSync(join(gate,'build.ts'))).digest('hex'),
+  });
+  const pinned=join(dirname(summary.identities.nts.pinned),'nts-bench');
+  assert.equal(summary.identities.nts.bundle.members['nts-bench'],createHash('sha256').update(readFileSync(pinned)).digest('hex'));
+  const snapshot=readSnapshots(join(seeded.run,'native-counts','snapshot',measured));
+  assert.equal(snapshot.revision,measured);
+  for(const backend of snapshot.snapshots.values())
+    assert.deepEqual(backend.rows.map(row=>[row.path,row.value.commit]),[['benchmarks/cases/symbol-keyed-map',measured]]);
+  const refused=measure('wrong-binary',sourceDigest(tree,previous,'nts-bench'));
+  assert.notEqual(refused.result.status,0,refused.result.stdout+refused.result.stderr);
+  assert.match(readFileSync(join(refused.run,'native-counts.log'),'utf8'),/symbol-keyed-map: nts-bench was built from sources other than this commit's/);
+  assert.equal(existsSync(join(refused.run,'native-counts','snapshot')),false);
+
+  const runner=[process.execPath,join(gate,'run.mjs'),'--count-seed'];
+  const wrong=execute('wrong-commit',[...runner,previous]);
+  assert.notEqual(wrong.result.status,0);
+  assert.match(wrong.result.stdout,new RegExp(`expected a clean checkout of ${previous}, found ${measured}`));
+  writeFileSync(join(tree,'benchmarks/cases/symbol-keyed-map/case.ts'),'export const run = () => 2;\n');
+  const dirty=execute('dirty',[...runner,measured]);
+  assert.notEqual(dirty.result.status,0);
+  assert.match(dirty.result.stdout,/with 1 tracked edits/);
+  for(const [steps,base] of [['build','seed'],['native-counts','wrong-base']] as const){
+    const invalid=execute('invalid-'+base,[...runner,measured],steps,base);
+    assert.equal(invalid.result.status,2);
+    assert.match(invalid.result.stderr,/--count-seed needs the measured commit and a native-counts seed request/);
+  }
+});
 
 function counted(f:ReturnType<typeof fixture>,observe?:PinOwnerObservation){
   return count({plan:'',local:[],remote:[],pulls:[],issues:[],worktrees:[],shared:f.cache,cache:f.cache,

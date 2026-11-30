@@ -5473,3 +5473,15 @@ the streak. Status names the fallback and failed main. The next landing
 gives main a fresh trial. The supervisor takes its own updates from
 verified. Measurements, records and benchmarks keep their independent
 unit lifetimes and are adopted by name.
+
+## Verified count seeds use the controller's recipe (11-30)
+
+#1240 records the count executable in the gate's leased bundle beside
+`nts`. Release preparation builds the whole workspace for every selection
+because the nightly benchmark route also needs both executables from one
+build. A seed derives the baseline from verified's sources with the
+controller's release preparation and runner. Preparation uses the existing
+`pinned-build` admission and the seed summary names the measured revision,
+controller recipe and executable bytes. The measured checkout's count
+step checks the executable's embedded source digest. A core uses its
+candidate's preparation and runner.

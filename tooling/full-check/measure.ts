@@ -1,6 +1,7 @@
 // A measurement: gate steps at one commit, run the way the full run runs them
-// -- pinned.sh in the full check's own tree and target, in the gate's
-// canonical environment -- and read back from the run's summary.json.
+// in the full check's own tree and target, in the gate's canonical environment.
+// The controller's runner handles historical count seeds. Other measurements
+// use pinned.sh and the candidate's runner.
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -415,7 +416,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   const pinned = join(controller, "tooling/gate/pinned.sh");
   const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
   const pin=options.pin??nodePin;
-  const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string) => {
+  const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countSeed = false) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
@@ -458,7 +459,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       }
       if (bounds === undefined) return prepared;
       // A runner older than its step lifecycle publishes none to bound.
-      if (!existsSync(join(layout.tree, "tooling/gate/run-lifecycle.ts"))) bounds = { ...bounds, lifecycle_s: null };
+      if (!countSeed && !existsSync(join(layout.tree, "tooling/gate/run-lifecycle.ts"))) bounds = { ...bounds, lifecycle_s: null };
       // A candidate's own ledger reads the rank: one that predates the rank
       // asked for would refuse it, so ask the candidate's own table first.
       let placed = rank;
@@ -526,7 +527,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
           ...countEnvironment }, standalone: true,
-        command: ['sh', pinned, '--environment-ready', commit],
+        command: ['sh', pinned, '--environment-ready', ...(countSeed ? ['--count-seed'] : []), commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
         bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed] });
       });
@@ -547,13 +548,14 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     try {
       const file = join(controller, "tooling/gate/times.tsv");
       const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
-      result = launch(commit, run, steps, bounds, false, rank, tooling, countBase);
+      const countSeed = label === "count-seed" && steps.length === 1 && steps[0] === NATIVE_COUNTS && countBase === "seed";
+      result = launch(commit, run, steps, bounds, false, rank, tooling, countBase, countSeed);
     }
     catch(error) {
       const reason=String(error);log(reason);
       return heldMeasurement(commit, run, steps, reason);
     }
-    if (result.error) log(`pinned.sh did not start: ${result.error.message}`);
+    if (result.error) log(`the measured gate did not start: ${result.error.message}`);
     const read = result.status === 124 && !existsSync(join(run, MEASUREMENT_HOLD))
       ? { steps: Object.fromEntries(steps.map(step => [step, "HELD" as const])),
           reasons: Object.fromEntries(steps.map(step => [step, "full check run stopped at its run bound, and its hold receipt could not be written"])) }

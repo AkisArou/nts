@@ -97,7 +97,7 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //   NTS_GATE_COSTS_DIR    the run's history and cost files (<target>/gate-costs,
 //                         unless the launcher's code owns another, as a test does)
 
-import {pinBinaries as leaseBinaries} from "./binary-pins.ts";
+import {gateBinarySources, NATIVE_COUNTS_STEP, pinBinaries as leaseBinaries} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
@@ -150,8 +150,14 @@ import {prepareGateDoctests} from './doctest-preparation.ts';
 import {TreeAuditError,TreeWriteAudit,knownWriteLines,sanctionedOutputs,sharedWriteLines,stepWriteLines,stepWriteReason} from './tree-writes.ts';
 import {startTreeWalker} from './tree-walker.ts';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, "../..");
+const HARNESS = dirname(fileURLToPath(import.meta.url));
+const BUILD = fileURLToPath(new URL('./build.ts',import.meta.url));
+const args = process.argv.slice(2);
+// The controller's seed runs its current build and pin recipe in the locked
+// historical checkout. The measured tree still supplies the count step.
+const seedCommit = args[0] === '--count-seed' ? args.splice(0,2)[1] ?? '' : undefined;
+const ROOT = seedCommit === undefined ? resolve(HARNESS, "../..") : process.cwd();
+const HERE = join(ROOT,'tooling/gate');
 process.chdir(ROOT);
 
 // ---------------------------------------------------------------------------
@@ -197,8 +203,9 @@ Environment (see the header of tooling/gate/run.mjs for the rest):
   NTS_GATE_TIME_STRICT=1  a step much slower than its baseline is a FAIL
   NTS_BIN, NTS_SUITE_BIN, NTS_CHECKERS, CARGO_TARGET_DIR   what is gated
 `;
+/** @type {string[]} */
 const argSteps = [];
-for (const a of process.argv.slice(2)) {
+for (const a of args) {
   if (a === "--help" || a === "-h") {
     process.stdout.write(USAGE);
     exitCommand(0);
@@ -302,7 +309,7 @@ const TIME_STRICT = (env.NTS_GATE_TIME_STRICT ?? "") === "1";
 const RECORD_TIMES = (env.NTS_GATE_RECORD_TIMES ?? "") === "1";
 // The landing check's ceiling on every step's bound (step-bound.ts); unset in the full check.
 const STEP_CEILING = intEnv("NTS_GATE_STEP_CEILING_S", undefined);
-const TIMES_FILE = join(HERE, "times.tsv");
+const TIMES_FILE = join(HARNESS, "times.tsv");
 
 /** @param {string} message @returns {never} */
 function usage(message) {
@@ -319,8 +326,8 @@ function checkTable() {
   if (listed.status !== 0) usage(`all.sh --list exited ${listed.status}:\n${listed.stderr}`);
   const names = listed.stdout.split("\n").filter(Boolean);
   const inShell = new Set(names);
-  const missingRow = names.filter((n) => !BY_NAME.has(n));
-  const missingStep = STEPS.map((s) => s.name).filter((n) => !inShell.has(n));
+  const missingRow = seedCommit === undefined ? names.filter((n) => !BY_NAME.has(n)) : [];
+  const missingStep = (seedCommit === undefined ? STEPS.map((s) => s.name) : [NATIVE_COUNTS_STEP]).filter((n) => !inShell.has(n));
   if (missingRow.length || missingStep.length) {
     usage(
       "all.sh and run.mjs disagree about the steps:\n" +
@@ -336,6 +343,11 @@ function checkTable() {
 
 function requested() {
   const raw = argSteps.length ? argSteps.join(" ") : env.NTS_GATE_STEPS;
+  if (seedCommit !== undefined) {
+    if (!/^[0-9a-f]{40}$/.test(seedCommit) || raw !== NATIVE_COUNTS_STEP || env.NTS_COUNT_BASE !== 'seed')
+      usage('--count-seed needs the measured commit and a native-counts seed request');
+    return [NATIVE_COUNTS_STEP];
+  }
   if (raw === undefined || raw.trim() === "") return STEPS.map((s) => s.name);
   const want = raw.split(/\s+/).filter(Boolean);
   const unknown = want.filter((n) => !BY_NAME.has(n));
@@ -432,7 +444,13 @@ let phaseChannel;
 /** @typedef {{current:ActivePhase, finished:ReturnType<typeof phaseRecord>[], next?:PendingPhase, applying?:Promise<void>}} StepPhases */
 let typeScriptOracleReference;
 let programOracleReference;
+/** @typedef {{path:string,sha256:string|null}} ExecutableIdentity */
+/** @typedef {ExecutableIdentity & {pinned?:string,pin_lock?:import('./binary-pins.ts').PinTiming,
+ * bundle?:{sha256:string,members:Record<string,string>}}} CompilerIdentity */
+/** @type {{commit?:string|null,dirty?:number|null,node?:string,nts?:CompilerIdentity,nts_suite?:ExecutableIdentity,
+ * count_seed?:{commit:string,harness:string,build_recipe_sha256:string}}} */
 const identities = {};
+/** @type {string[]} */
 let plan = [];
 /** @type {string[] | undefined} */
 let rustTests;
@@ -723,6 +741,8 @@ function blockedBy(step) {
 
 function preflight(step) {
   if (!step.nts) return null;
+  if (step.name === NATIVE_COUNTS_STEP)
+    return pinned.nts ? null : `native counts held: no compiler pin for ${ntsBin}`;
   if (!existsSync(ntsBin)) return `no compiler at ${ntsBin}`;
   return null;
 }
@@ -1942,26 +1962,23 @@ function stop(why) {
 // `target/release/nts` halfway through a run cannot change the compiler between
 // two steps. Every step and later run of the same binary therefore uses the
 // same immutable executable identity, even when a worktree rebuilds its output.
+/** @type {{nts?:string,suite?:string,protocol?:string,planner?:string}} */
 const pinned = {};
 const PIN_ROOT = join(env.XDG_CACHE_HOME ?? join(env.HOME ?? "/tmp", ".cache"), "nts-gate", "bin-v2");
 /** @type {import('./binary-pins.ts').BinaryPin | undefined} */
 let binaryPin;
 function pinBinaries() {
-  const hash = identities.nts?.sha256;
-  if (!hash || binaryPin) return;
+  const compiler = identities.nts;
+  if (!compiler?.sha256 || binaryPin) return;
   // The lease is acquired before any step can receive these paths.
-  binaryPin = leaseBinaries({root:PIN_ROOT,hash,run:RUN_DIR,binaries:{
-    nts:ntsBin,'nts-suite':suiteBin,
-    'nts-test262-protocol':join(dirname(ntsBin),'nts-test262-protocol'),
-    'oracle-plan':join(dirname(ntsBin),'oracle-plan'),
-  }});
+  binaryPin = leaseBinaries({root:PIN_ROOT,hash:compiler.sha256,run:RUN_DIR,binaries:gateBinarySources(ntsBin,suiteBin)});
   pinned.nts=binaryPin.paths.nts;
   pinned.suite=binaryPin.paths['nts-suite'];
   pinned.protocol=binaryPin.paths['nts-test262-protocol'];
   pinned.planner=binaryPin.paths['oracle-plan'];
-  identities.nts.pinned=pinned.nts;
-  identities.nts.pin_lock=binaryPin.timing;
-  identities.nts.bundle={sha256:binaryPin.bundleSha256,members:binaryPin.members};
+  compiler.pinned=pinned.nts;
+  compiler.pin_lock=binaryPin.timing;
+  compiler.bundle={sha256:binaryPin.bundleSha256,members:binaryPin.members};
 }
 
 function identify(acquirePin = true) {
@@ -2309,13 +2326,22 @@ identities.commit = git("rev-parse", "HEAD");
 const dirty = git("status", "--porcelain", "--untracked-files=no");
 identities.dirty = dirty === null ? null : dirty.split("\n").filter(Boolean).length;
 let doctestSetupFailure;
+let seedSetupFailure;
+if(seedCommit!==undefined){
+  const harness = git('-C',resolve(HARNESS,'../..'),'rev-parse','HEAD');
+  const recipe = sha256(BUILD);
+  if(identities.commit!==seedCommit || identities.dirty!==0)
+    seedSetupFailure=`native counts held: expected a clean checkout of ${seedCommit}, found ${identities.commit ?? 'no commit'} with ${identities.dirty ?? 'unknown'} tracked edits`;
+  else if(!harness || !recipe)seedSetupFailure='native counts held: the controller build recipe has no identity';
+  else identities.count_seed={commit:seedCommit,harness,build_recipe_sha256:recipe};
+}
 if(plan.includes('doctests')){
   try{
     const receipt=await prepareGateDoctests(plan,env,RUN_DIR,target,ROOT,startupAbort.signal);
     assignOwnedValues(env,{NTS_DOCTEST_PREPARATION:receipt});
   }catch(error){if(isCommandExit(error))throw error;doctestSetupFailure=String(error);}
 }
-if (!plan.includes("build")) identify();
+if (!seedSetupFailure && !plan.includes("build")) identify();
 // **Every setting that changes how hard a step runs, at the top of the log.**
 // On 2026-10-06 a wrapper exported NTS_JOBS=1-2 and RUST_TEST_THREADS=1-2 and
 // the logs never said so: `tests` took 690 s instead of 450 and `test262-cases`
@@ -2343,7 +2369,7 @@ function settings() {
 // step's slice is under the run's own, the run's reservation in the memory
 // ledger is measured as that slice, and the capture below runs inside the
 // reservation. Without either, no step can run.
-let setupFailure=doctestSetupFailure, dependencySealFailure;
+let setupFailure=seedSetupFailure??doctestSetupFailure, dependencySealFailure;
 try { if(!setupFailure)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json") }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
 if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;

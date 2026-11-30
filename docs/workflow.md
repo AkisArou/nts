@@ -762,8 +762,16 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
   with a neighbour; the seeding is a measurement in `nts-full-check-gate`
-  like the core's and is adopted the same way after a restart. Before anything
-  is verified, the first core seeds its own commit. A controller that predates
+  and is adopted the same way after a restart. A seed uses the controller's
+  runner and release build recipe to build the verified checkout under
+  `pinned-build`. Its summary binds the measured revision, controller recipe
+  and executable digests. The verified checkout supplies the count step,
+  which checks the count binary's embedded source identity against that
+  revision. A core uses the candidate's preparation recipe and runner.
+  Every release workspace build includes `nts-bench`, including the nightly
+  benchmark preparation. The gate leases it beside `nts` and records its
+  digest as a bundle member. Before anything is verified, the first core
+  seeds its own commit. A controller that predates
   the protocol gets a visible, accepted `SKIPPED` and writes no snapshot.
   A controller that declares the protocol without a base holds by name. A hand
   run supplies a base with `--base` or requests a seed with `--seed`.
@@ -3707,6 +3715,10 @@ death; an absent timestamp remains explicit after forced termination.
   built, as a core step against verified's snapshot in the full check's own
   storage
   ([log](records/notebooks/decisions-log.md#native-counts-against-verifieds-snapshot-11-29)).
+- **Verified count seeds use the controller's recipe.** The controller
+  builds the measured checkout in admitted preparation and runs its own
+  pin owner. Core candidates own their preparation and runner
+  ([log](records/notebooks/decisions-log.md#verified-count-seeds-use-the-controllers-recipe-11-30)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

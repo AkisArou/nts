@@ -69,9 +69,21 @@ fi
 # own copies (missing node_modules, a dangling submodule link) gated three steps
 # red for nothing the change did.
 root=$(dirname -- "$(git --no-optional-locks -C "$(dirname -- "$0")" rev-parse --path-format=absolute --git-common-dir)")
+count_seed=
+if [ "${1:-}" = --count-seed ]; then
+  count_seed=1
+  shift
+fi
 commit=${1:-HEAD}
 # The rest are passed to all.sh (step names); the commit is not one.
 [ $# -gt 0 ] && shift
+if [ -n "$count_seed" ]; then
+  if [ "$#" -ne 0 ] || [ "${NTS_GATE_STEPS:-}" != native-counts ] || [ "${NTS_COUNT_BASE:-}" != seed ]; then
+    echo 'gate: --count-seed needs the measured commit and a native-counts seed request' >&2
+    exit 2
+  fi
+  commit=$(git --no-optional-locks -C "$pinned_launcher" rev-parse --verify "$commit^{commit}")
+fi
 # Resolved where the script runs, so `HEAD` is that tree's: object ids are
 # shared by every worktree, branch names and HEAD are not.
 sha=$(git --no-optional-locks -C "$(dirname -- "$0")" rev-parse --short "$commit")
@@ -150,18 +162,21 @@ prepare_compiler() {
     CARGO_TARGET_DIR="$target" node "$pinned_launcher/tooling/gate/admit.ts" --key pinned-build --what "pinned compiler preparation $sha" -- "$@"
   fi
 }
-# The candidate owns the preparation recipe, including its selected doctest
-# graph. Older candidates retain their original release-only preparation.
-if [ -f "$tree/tooling/gate/build.ts" ]; then
+# A seed measures verified as a baseline under the controller's recipe.
+# Candidates otherwise own their preparation recipe and selected doctest graph.
+if [ -n "$count_seed" ]; then
+  prepare_compiler node "$pinned_launcher/tooling/gate/build.ts" --profile release --gate
+elif [ -f "$tree/tooling/gate/build.ts" ]; then
   prepare_compiler node "$tree/tooling/gate/build.ts" --profile release --gate "$@"
 else
   prepare_compiler node "$pinned_launcher/tooling/gate/cargo.ts" build --release -q
 fi
-NTS_CHECKERS=1 \
-NTS_BIN="$target/release/nts" \
-NTS_SUITE_BIN="$target/release/nts-suite" \
-CARGO_TARGET_DIR="$target" \
+export NTS_CHECKERS=1 NTS_BIN="$target/release/nts" NTS_SUITE_BIN="$target/release/nts-suite" CARGO_TARGET_DIR="$target"
+if [ -n "$count_seed" ]; then
+  node "$pinned_launcher/tooling/gate/run.mjs" --count-seed "$commit"
+else
   sh tooling/gate/all.sh "$@"
+fi
 status=$?
 echo "gate: $sha above"
 exit $status

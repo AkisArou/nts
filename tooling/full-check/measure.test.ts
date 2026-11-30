@@ -352,7 +352,7 @@ function observedGate(t:TestContext,parentSlice?:string){
       return spawnResult(0);
     }
     launches.push({kind:"run",commit:at,node,request,supervisor:args});
-    assert.equal(request.command[3],at);
+    assert.equal(request.command.at(-1),at);
     const outcome=variants.get(at)?.run?.(request)??0;
     const completed=typeof outcome==="number"?spawnResult(outcome):outcome;
     if(completed.status!==null&&completed.status!==124&&completed.signal===null)writeFileSync(join(request.run,"summary.json"),JSON.stringify({
@@ -381,7 +381,7 @@ function observedGate(t:TestContext,parentSlice?:string){
     env:{HOME:repo.root,CARGO_HOME:join(repo.root,"cargo"),RUSTUP_HOME:join(repo.root,"rustup"),NTS_TOOLING_SLICE:parentSlice},
   });
   return {
-    gate,lines,paths,launches,
+    gate,lines,paths,launches,controller:repo.dir,
     add(version:string,options:ObservedCandidate&{available?:boolean}={}){
       const commit=repo.commit({".tool-versions":"nodejs "+version+"\n"},"candidate "+variants.size);
       variants.set(commit,{node:version,...options});
@@ -510,6 +510,14 @@ test("full-check measurements declare the native count protocol independently of
     assert.equal(launch?.kind, "run");
     const owned = launch?.request?.owned;
     assert.deepEqual([owned?.NTS_COUNT_PROTOCOL, owned?.NTS_COUNT_BASE], expected);
+    const command = launch?.request?.command;
+    if (label === "count-seed") {
+      assert.deepEqual(command?.slice(1), [join(f.controller, "tooling/gate/pinned.sh"), "--environment-ready", "--count-seed", commit]);
+      assert.equal(launch?.request?.tree, f.paths.tree);
+      assert.equal(owned?.NTS_BIN, join(f.paths.target, "release/nts"));
+    } else {
+      assert.deepEqual(command?.slice(1), [join(f.controller, "tooling/gate/pinned.sh"), "--environment-ready", commit]);
+    }
   }
 });
 
