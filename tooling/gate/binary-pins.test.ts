@@ -85,6 +85,7 @@ exec node tooling/bench/native-counts.ts
   const previous=old.commit({
     'tooling/gate/run.mjs':'throw Error("the historical runner cannot pin nts-bench");\n',
     'tooling/gate/build.ts':'throw Error("the historical build recipe cannot prepare a seed");\n',
+    'tooling/bench/count-driver.ts':'// The count executable supplies the counts for this fixture.\n',
     'tooling/bench/src/main.rs':'// The count executable supplies the counts for this fixture.\n',
     'tsconfig.fixtures.json':'{"compilerOptions":{"target":"ESNext","types":[],"noEmit":true}}',
   },'historical native counts',history);
