@@ -509,7 +509,8 @@ export class OracleResolutionDomain{
       if(key===null)return fail('cyclic direct module');
       // A runtime-rewritten TS route is not an observed missing JS module.
       if(!this.files.has(key)&&!this.directories.has(key)&&!this.absent.has(key))return fail('unprepared direct module request: '+path);
-      if(!complete(path))return fail('incomplete direct module domain: '+path);
+      // An exact observed absence suffices for ESM's direct file lookup.
+      if(!complete(path)&&(!this.absent.has(key)||this.excluded.has(key)))return fail('incomplete direct module domain: '+path);
       return !this.files.has(key)||scopes(path).complete&&scopes(key).complete;
     };
     // Node26 legacyMainResolve: main itself, three extensions, three

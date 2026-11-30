@@ -20,7 +20,10 @@ export function nodePreloadPlan(root:string,name:string,compiled:boolean,addon?:
   const host=new OracleFilesystem(),subject=nodeModuleFiles(root,name),siblings=nodeSiblingModules(root,subject.dir,host),globals=nodeGlobalGroups(subject.dir,host);
   const files:Record<string,string>={},absent:string[]=[],edges:{from:string;to:string;kind:string}[]=[];
   const preloads:{entry:string;project:string|null}[]=[];
-  const observe=(file:string)=>{if(host.fileExists(file)){const bytes=host.readBytes(file)!;files[file]=createHash('sha256').update(bytes).digest('hex');}else absent.push(file);};
+  const observe=(file:string)=>{
+    if(!host.fileExists(file)){absent.push(file);return null;}
+    const bytes=host.readBytes(file)!;files[file]=createHash('sha256').update(bytes).digest('hex');return bytes;
+  };
   const typed=(entry:string,from:string,kind:string)=>{
     if(!host.fileExists(entry))throw Error('node declared TypeScript root is missing: '+entry);
     entry=host.realpath(entry);
@@ -29,8 +32,14 @@ export function nodePreloadPlan(root:string,name:string,compiled:boolean,addon?:
   };
   const visited=new Set<string>(),roles=new Set<string>();
   function javascript(file:string,role:'infrastructure'|'program'){
-    file=host.realpath(file);const key=JSON.stringify([file,role]);if(roles.has(key))return;roles.add(key);visited.add(file);observe(file);
-    const source=host.readFile(file)!;let text=source;
+    file=host.realpath(file);const key=JSON.stringify([file,role]);if(roles.has(key))return;roles.add(key);
+    const bytes=observe(file);
+    if(bytes===null){
+      if(role==='infrastructure')throw Error('Node infrastructure module is missing: '+file);
+      return;
+    }
+    visited.add(file);
+    const source=bytes.toString('utf8');let text=source;
     if(role==='infrastructure')try{text=stripRuntimeSource(source);}catch(error){throw Error('Node infrastructure cannot strip '+file+': '+String(error),{cause:error});}
     const ast=parse(text,{ecmaVersion:'latest',sourceType:'module'});
     function visit(node:any):void{

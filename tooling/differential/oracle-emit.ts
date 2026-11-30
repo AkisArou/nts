@@ -1316,6 +1316,7 @@ export class OracleWorker{
     const excluded=(path:string)=>this.outputRoots.has(path)||localExcluded.has(path);
     const inside=(path:string,root:string)=>path===root||path.startsWith(root+sep);
     const destination=(source:string)=>join(tree,relative(parse(source).root,source));
+    const original=(file:string)=>resolve(parse(job.entry).root,relative(tree,file));
     const roots=new Set(job.groups.map(group=>group.project&&dirname(group.project)!==REPOSITORY&&inside(group.entry,dirname(group.project))?dirname(group.project):dirname(group.entry)));
     if(!job.groups.length)roots.add(dirname(job.entry));
     const declared=name==='application'?[...new Set(job.request.runtimeRoots??[])].map(root=>{
@@ -1324,7 +1325,8 @@ export class OracleWorker{
       const physical=this.filesystem.realpath(source);roots.add(physical);return {source,physical};
     }):[];
     for(const file of job.groups.flatMap(group=>job.files.get(group)??[]))if(![...roots].some(root=>inside(file,root))&&!file.includes(sep+'node_modules'+sep))roots.add(dirname(file));
-    const copyRoots=new Set(roots);
+    const declaredAbsences=job.request.declarations?.absent??[];
+    const coverageInputs=new Set([...roots,...declaredAbsences]);
     const unobserved=new Set<string>();
     const packages=new Set<string>(),moduleNamespaces=new Map<string,Set<string>>(),completeNamespaces=new Set<string>();
     for(const {source} of declared){
@@ -1497,7 +1499,7 @@ export class OracleWorker{
       for(let directory=this.filesystem.directoryExists(source)?source:dirname(source);;directory=dirname(directory)){
         if(scopes.has(directory))break;scopes.add(directory);
         const modules=join(directory,'node_modules');
-        if(this.filesystem.directoryExists(modules)&&!links.some(link=>link.output===relative(job.directory,destination(modules)))){copyRoots.add(modules);copy(modules);}
+        if(this.filesystem.directoryExists(modules)&&!links.some(link=>link.output===relative(job.directory,destination(modules)))){coverageInputs.add(modules);copy(modules);}
         const file=join(directory,'package.json');
         if(this.filesystem.fileExists(file)){
           const bytes=this.filesystem.readBytes(file);
@@ -1520,7 +1522,19 @@ export class OracleWorker{
     for(const source of moduleNamespaces.keys())if(!visited.has(source))unobserved.add(source);
     {
       const emitted=job.groups.flatMap(group=>Object.entries(group.emitted).map(([source,output])=>source.slice(0,-extname(source).length)+extname(output)));
-      const captured=new Set([...emitted,...directories,...[...copied.keys()].map(file=>resolve(parse(job.entry).root,relative(tree,file))),...links.map(link=>resolve(parse(job.entry).root,relative(tree,join(job.directory,link.output))))]);
+      const linkPaths=links.map(link=>original(join(job.directory,link.output)));
+      const captured=new Set([...emitted,...directories,...declaredAbsences,...[...copied.keys()].map(original),...linkPaths]);
+      // A directory within a captured namespace can prove absence only after
+      // its existing, uncaptured children have each been excluded.
+      const covered=new OraclePathPrefixes(directories),parents=new Set<string>();
+      for(const path of captured)
+        for(let parent=dirname(path);covered.has(parent)&&!directories.has(parent)&&!parents.has(parent);parent=dirname(parent))parents.add(parent);
+      const unavailable=new OraclePathPrefixes([...unobserved,...linkPaths]);
+      for(const parent of [...parents].sort()){
+        if(!directories.has(dirname(parent))||excluded(parent)||unavailable.has(parent)||this.filesystem.runtimeKind(parent)!=='directory')continue;
+        this.io.files.mkdir(destination(parent),{recursive:true});
+        directories.add(parent);captured.add(parent);
+      }
       for(const directory of directories)for(const name of this.filesystem.runtimeEntries(directory)){
         const file=join(directory,name);if(!captured.has(file))unobserved.add(file);
       }
@@ -1556,7 +1570,6 @@ export class OracleWorker{
     if(dependency){
       this.filesystem.readBytes(join(dependency.source,'pnpm-lock.yaml'));
     }
-    const original=(file:string)=>resolve(parse(job.entry).root,relative(tree,file));
     const aliases=links.filter(link=>link.target.startsWith('@runtime/')).map(link=>({path:original(join(job.directory,link.output)),target:original(join(job.directory,link.target.slice('@runtime/'.length)))}));
     const identity=capturedModuleIdentity(aliases),owner=(path:string)=>{const key=identity(path);if(key===null)throw Error('oracle coverage has a cyclic module identity: '+path);return key;};
     const packageFacts=new Map<CapturedModulePath,RuntimeCoverage['packages'][number]>();
@@ -1566,7 +1579,7 @@ export class OracleWorker{
       packageFacts.set(directory,fact);
     }
     const canonical=(paths:Iterable<string>)=>[...new Set([...paths].map(owner))].sort();
-    const relevantExcluded=new OraclePathPrefixes([...this.outputRoots.overlapping(copyRoots),...localExcluded.overlapping(copyRoots),...unobserved]);
+    const relevantExcluded=new OraclePathPrefixes([...this.outputRoots.overlapping(coverageInputs),...localExcluded.overlapping(coverageInputs),...unobserved]);
     const coverage:RuntimeCoverage={version:3,recipe:ORACLE_NODE_RESOLUTION_RECIPE,aliases,roots:canonical([...roots].filter(root=>directories.has(root))),excluded:canonical(relevantExcluded.paths),directories:canonical(directories),packages:[...packageFacts.values()].sort((a,b)=>a.directory.localeCompare(b.directory,'en'))};
     const usage=this.io.cpu(cpu);
     return {root,files,sources,paths,links,coverage,dependency,cost:{wallMs:this.io.now()-began,cpuUsec:usage.user+usage.system,bytes,allocatedBytes,regularFiles}};

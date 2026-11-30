@@ -102,6 +102,13 @@ test('static shim imports add their TypeScript roots transitively and capture ev
   for(const path of ['subject/bindings.node.mjs','shared/first.mjs','shared/second.mjs'])assert.ok(plan.declarations.files[join(root,'runtime/node',path)]);
   assert.ok(plan.declarations.absent.includes(join(root,'runtime/node/subject/shape.mjs')));
 });
+test('a missing sibling shim is an exact absence in the preload plan',t=>{
+  const {root,write}=fixture(t),target=join(root,'runtime/node/sibling/optional.mjs');
+  write('runtime/node/subject/bindings.node.mjs',"import '../sibling/optional.mjs';\n");
+  const plan=nodePreloadPlan(root,'subject',false);
+  assert.ok(plan.declarations.absent.includes(target));
+  assert.ok(!plan.runtimeRoots.includes(target));
+});
 test('infrastructure TypeScript stays strip-only while a program import retains its own project',t=>{
   const {root,write}=fixture(t),entry=join(root,'tooling/conformance/infrastructure.ts'),config=join(root,'tooling/conformance/tsconfig.json');
   write('tooling/conformance/run-one.mjs',"import './infrastructure.ts';");
@@ -116,6 +123,8 @@ test('infrastructure TypeScript stays strip-only while a program import retains 
   assert.ok(selected,'a prior infrastructure visit cannot suppress the program role');assert.equal(selected.project,config);
   write('tooling/conformance/infrastructure.ts','export enum NonErasable {Value=1}');
   assert.throws(()=>nodePreloadPlan(root,'subject',false),/Node infrastructure cannot strip .*infrastructure\.ts:.*TypeScript enum is not supported/s);
+  write('tooling/conformance/run-one.mjs',"import './missing.ts';");
+  assert.throws(()=>nodePreloadPlan(root,'subject',false),/Node infrastructure module is missing: .*missing\.ts/);
 });
 test('changed declared data changes the plan; missing required roots never produce a fallback',t=>{
   const {root,write}=fixture(t),before=nodePreloadPlan(root,'subject',false);

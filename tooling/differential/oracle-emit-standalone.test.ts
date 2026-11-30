@@ -9,14 +9,14 @@ import {activeCommand} from "../gate/active-command.ts";
 import {spawnTest} from "../gate/test-wait.ts";
 import {spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {chmodSync,appendFileSync,existsSync,mkdirSync,readFileSync,writeFileSync} from "node:fs";
+import {chmodSync,appendFileSync,existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from "node:fs";
 import {dirname,join} from "node:path";
 import {test} from "node:test";
 import {pathToFileURL} from "node:url";
 import {OracleWorker,TypeScriptDiagnosticError,oracleLoaderReady,oracleRuntimeFile} from "./oracle-emit.ts";
 import {REPOSITORY,verifyToolchain} from "./oracle-services.ts";
 import {type HostObservation} from './oracle-filesystem.ts';
-import {toolchain,oracleExecution,prepareOracle,workspace,execute,prepare,changedSnapshot} from './oracle-emit-fixture.ts';
+import {toolchain,oracleExecution,prepareOracle,workspace,execute,prepare,changedSnapshot,snapshotRecords} from './oracle-emit-fixture.ts';
 
 test('the finalizer CLI publishes a verdict from the portable oracle assets',async t=>{
   const root=workspace(t,{'src/main.ts':'console.log(19);\n'});
@@ -145,6 +145,65 @@ test('a TypeScript import of an emitted mjs sibling has a complete owned domain'
     },typed?{}:{allowJs:true,checkJs:false});
     const prepared=await prepare(root),actual=execute(root,prepared);
     assert.equal(actual.status,0,actual.stderr);assert.equal(actual.stdout,'19\n');
+    assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
+    assert.deepEqual(oracleOwner.finishOracleSnapshot(prepared),{ready:true});
+  });
+});
+
+test('a runtime module resolves an exact grant in a sibling directory',async t=>{
+  for(const arm of ['present sibling','missing sibling','missing sibling outside a directory grant'] as const)await t.test(arm,async()=>{
+    const missing=arm!=='present sibling',outside=arm==='missing sibling outside a directory grant';
+    const entry=outside?'runtime/driver/main.mjs':'runtime/main.mjs',importer='runtime/fs/bindings.mjs',target='runtime/readline/bindings.mjs';
+    const deep='runtime/readline/deep/asset.mjs',absent='runtime/readline/deep/absent.mjs';
+    const linkDirectory='runtime/link-owner',linkTarget='runtime/linked/deep/target.mjs';
+    const omitted=[
+      'runtime/readline/omitted.mjs','runtime/readline/deep/omitted.mjs',
+      'runtime/readline/uncopied/child.mjs','runtime/linked/omitted.mjs','runtime/linked/deep/omitted.mjs',
+    ];
+    const outsideCapture='throw Error("omitted sibling ran");\n';
+    const root=workspace(t,{
+      [entry]:`const shim='bindings';await import(\`${outside?'..':'.'}/fs/\${shim}.mjs\`);\n`,
+      [importer]:"import {value} from '../readline/bindings.mjs';console.log(value);\n",
+      [omitted[0]!]:outsideCapture,
+      ...(missing?{}:{[target]:'export const value=19;\n',[deep]:'export {};\n',[linkTarget]:'export {};\n',
+        ...Object.fromEntries(omitted.map(file=>[file,outsideCapture]))}),
+    });
+    if(!missing){
+      mkdirSync(join(root,linkDirectory));
+      symlinkSync('../linked/deep/target.mjs',join(root,linkDirectory,'alias.mjs'));
+    }
+    const declaration={descriptor:{},files:{},absent:[join(root,missing?target:absent)],observations:[]};
+    const prepared=await prepare(root,entry,{project:null,declarations:declaration,
+      runtimeRoots:['runtime/fs',...(missing?[]:[target,deep,linkDirectory])].map(file=>join(root,file))});
+    const captured=oracleRuntimeFile(prepared,join(root,importer));
+    assert.equal(existsSync(join(dirname(captured),'../readline/omitted.mjs')),false);
+
+    const plain=spawnTest(process.execPath,[join(root,entry)],{cwd:root,env:fixtureEnvironment(t),encoding:'utf8'},'resolve the sibling from the source tree');
+    const actual=execute(root,prepared,entry);
+    assert.equal(plain.status,missing?1:0,plain.stderr);
+    assert.equal(actual.status,plain.status,actual.stderr);
+    assert.equal(actual.stdout,plain.stdout);
+    if(missing){
+      for(const result of [plain,actual])assert.match(result.stderr,/ERR_MODULE_NOT_FOUND.*readline\/bindings\.mjs/s);
+    }else{
+      const route=snapshotRecords(prepared).get('resolve\0'+JSON.stringify([captured,'../readline/bindings.mjs',{}]));
+      const output=oracleRuntimeFile(prepared,join(root,target));
+      assert.deepEqual(route,{url:pathToFileURL(output).href,format:'module'});
+      assert.equal(actual.stdout,'19\n');
+
+      const lookup=oracleExecution(prepared);
+      const loader=pathToFileURL(join(dirname(prepared.manifest),'assets/oracle-loader.ts')).href;
+      const sources=[...omitted,'runtime/readline/uncopied'].map(file=>join(root,file));
+      const code=`import assert from 'node:assert/strict';
+        const {oracleCapturedFile}=await import(${JSON.stringify(loader)});
+        assert.equal(oracleCapturedFile(${JSON.stringify(join(root,absent))}),null);
+        assert.ok(oracleCapturedFile(${JSON.stringify(join(root,linkTarget))}));
+        for(const file of ${JSON.stringify(sources)})assert.throws(()=>oracleCapturedFile(file),
+          {message:'oracle captured asset query was not observed: '+file});`;
+      const result=spawnTest(process.execPath,[...lookup.args,'--input-type=module','--eval',code],
+        {cwd:root,env:{...fixtureEnvironment(t),...lookup.env},encoding:'utf8'},'query sparse directory members via the prepared loader');
+      assert.equal(result.status,0,result.stderr);
+    }
     assert.deepEqual(oracleLoaderReady(prepared),{ready:true});
     assert.deepEqual(oracleOwner.finishOracleSnapshot(prepared),{ready:true});
   });
