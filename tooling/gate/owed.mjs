@@ -2216,7 +2216,7 @@ export function inputMetadataDeclarations(options){
 export function covering(map, path) {
   if (map instanceof InputMap) return map.covering(path);
   const out = new Set();
-  for (const [input, names] of map) if (path === input || path.startsWith(`${input}/`)) for (const n of names) out.add(n);
+  for (const [input, names] of map) if (input === "." || path === input || path.startsWith(`${input}/`)) for (const n of names) out.add(n);
   return out;
 }
 
@@ -2261,6 +2261,7 @@ class InputMap extends Map {
   clear() { this.#positions.clear(); this.#members.clear(); super.clear(); }
   covering(/** @type {string} */ path) {
     const inputs = [];
+    if (path !== "." && this.has(".")) inputs.push(".");
     for (let input = path;;) {
       if (this.has(input)) inputs.push(input);
       const slash = input.lastIndexOf("/");

@@ -33,7 +33,7 @@ function normalized(base:string,path:string,owner:string):string{
   const result=posix.join(base,path).replace(/\/+$/,'');
   if(!path||path.startsWith('/')||/[\\\x00-\x1f]/.test(path)||result==='..'||result.startsWith('../'))
     throw Error('Rust compile input escapes the repository: '+owner+': '+path);
-  return result==='.'?'':result;
+  return result;
 }
 
 export type RustIncludes={paths:string[];sources:string[];generated:boolean};
@@ -326,6 +326,6 @@ export function cargoBuildInputs(root:string,entry:string,crate:string,read:Read
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
   // Cargo's default package scan applies when the script emits no path watch.
   const watches=recipe?[...literal,...recipe.paths(read)]
-    :startsWithWatch(sources.get(entry)!)?literal:[crate,...literal];
+    :startsWithWatch(sources.get(entry)!)?literal:[crate||'.',...literal];
   return [...new Set([...sources.keys(),...inputs,...watches])];
 }

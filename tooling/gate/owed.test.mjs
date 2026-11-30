@@ -1033,7 +1033,7 @@ test("the dependency report watches every literal operand in its actual files ve
   const additional='root.join("../bench/build-records.ts"),';
   writeFileSync(path,recipe.replace(old,old+'\n'+additional));
   assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'));
-  for(const spelling of ['../bench','../bench/']){
+  for(const spelling of ['../bench','../bench/','../..','../../']){
     writeFileSync(path,recipe.replace('fn main() {','fn main() {\nprintln!("cargo:rerun-if-changed='+spelling+'");'));
     const watches=new Map(cargoBuildInputs(root,entry,crate).map(input=>[input,new Set([crate])]));
     assert.deepEqual([...covering(watches,'tooling/bench/build-records.ts')],[crate],spelling);
