@@ -729,7 +729,7 @@ for(const known of [true,false])test('unreadable nts process '+(known?'owned by 
   const a=p.take('fix/owner'),tip=s.git(['rev-parse','HEAD'],a.path);
   s.git(['push','-q','origin','fix/owner'],a.path);
   writeFileSync(join(a.path,'left.txt'),'keep landed tree');assert.equal(p.release('fix/owner',tip).state,'kept');rmSync(join(a.path,'left.txt'));
-  const group='/user.slice/nts-r12345678.slice',scope=join(cgroups,group);mkdirSync(scope,{recursive:true});
+  const group='/user.slice/user-1000.slice/user@1000.service/nts.slice/nts-rlandings.slice/nts-rlandings-r12345678.slice',scope=join(cgroups,group);mkdirSync(scope,{recursive:true});
   const info=statSync(scope),boot='11111111-1111-1111-1111-111111111111';
   mkdirSync(join(f.proc,'sys/kernel/random'),{recursive:true});writeFileSync(join(f.proc,'sys/kernel/random/boot_id'),boot);
   const runner=join(f.proc,'43');mkdirSync(runner);
@@ -738,7 +738,7 @@ for(const known of [true,false])test('unreadable nts process '+(known?'owned by 
   // Only a registered pool tree's receipt attributes the run.
   if(known){
     mkdirSync(join(a.path,'target'),{recursive:true});
-    writeFileSync(join(a.path,'target/gate-scope-owner.json'),JSON.stringify({version:1,nonce:boot,boot,pid:43,start:'88',slice:'nts-r12345678.slice',scope:{group,device:String(info.dev),inode:String(info.ino)}}));
+    writeFileSync(join(a.path,'target/gate-scope-owner.json'),JSON.stringify({version:1,nonce:boot,boot,pid:43,start:'88',slice:'nts-rlandings-r12345678.slice',scope:{group,device:String(info.dev),inode:String(info.ino)}}));
   }
   writeFileSync(join(f.task,'cgroup'),'0::'+group+'/nts-test-inner-compiler-private.service\n');
   chmodSync(join(f.task,'fd'),0);

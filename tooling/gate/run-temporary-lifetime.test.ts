@@ -2,10 +2,10 @@ import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
-import {chmodSync,closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,readFileSync,renameSync,symlinkSync,writeFileSync} from 'node:fs';
+import {chmodSync,closeSync,constants,existsSync,lstatSync,mkdirSync,openSync,readFileSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {captureRunTemporary,createRunOracleImage} from './run-temporary.ts';
+import {captureRunTemporary,createRunOracleImage,discardRunTemporary} from './run-temporary.ts';
 import {adoptPreparedRunTemporary,closeRunTemporary,ownRunTemporary} from './run-temporary-lifetime.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
@@ -290,6 +290,33 @@ test('live process users and unregistered historical scratch remain untouched',t
   const old=captureRunTemporary(oldRun,undefined,f.home);
   assert.throws(()=>ownRunTemporary(old,f.env,f.host),/not created for this lifetime/);
   assert.equal(readFileSync(join(old.path,'keep'),'utf8'),'old bytes');
+});
+test('private run scratch applies and logs foreign-rank attribution for its registered image',t=>{
+  const f=fixture(t),processes=treeProcessFixture(t),observer=join(processes.proc,String(process.pid));
+  const imageParent=join(f.temporary.path,'oracle-dependencies');mkdirSync(imageParent);
+  const image=createRunOracleImage(f.temporary,f.home,join(imageParent,'tree'));
+  const parent='/user.slice/user-1000.slice/user@1000.service/nts.slice';
+  const landing=`${parent}/nts-rlandings.slice/nts-rlandings-r12345678.slice/nts-test-step-memory.service`;
+  mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${parent}/nts-rculprits.slice/nts-full-check-gate.service\n`);
+  writeFileSync(join(processes.task,'cgroup'),`0::${landing}\n`);
+  ownMemory(join(f.home,'observations'),{processUsers:{kind:'proc',root:processes.proc}});
+  const descriptors=join(processes.task,'fd'),cwd=join(processes.task,'cwd');chmodSync(descriptors,0);
+  try{
+    rmSync(cwd);symlinkSync(image,cwd);
+    assert.throws(()=>f.close(true),{message:`process 42 owns cwd in ${image}`});
+    assert.equal(existsSync(image),true);
+    rmSync(cwd);symlinkSync('/outside',cwd);
+    assert.throws(()=>discardRunTemporary(f.temporary,f.home,f.host),/keeps unreadable process 42.*EACCES/);
+    assert.equal(existsSync(image),true);
+    assert.equal(f.close(true).state,'removed after green');
+    assert.equal(existsSync(f.temporary.path),false);
+    const removing=f.log.findIndex(line=>line.startsWith('gate tmp: removing run='));
+    assert.ok(removing>0);
+    const excluded=f.log[removing+1]!;
+    assert.match(excluded,/excluded foreign rank pid 42 "worker".*EACCES.*scandir/);
+    assert.ok(excluded.includes(landing)&&excluded.includes(descriptors),excluded);
+    assert.ok(f.log.at(-1)?.startsWith('gate tmp: removed run='));
+  }finally{chmodSync(descriptors,0o700);}
 });
 for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`the real unit's ${mode} exit removes tmp and preserves red diagnostics`,async t=>{
   // Kernel wiring control: the allocated-byte view is explicitly live, while

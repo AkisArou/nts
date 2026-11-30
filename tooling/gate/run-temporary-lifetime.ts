@@ -254,8 +254,15 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
     }
     sameTemporary(r,home);
     host??=hostObservations();
+    const processUsers:HostObservations['processUsers']=roots=>{
+      const reading=host!.processUsers(roots,options.backstop?undefined:'private-run-temporary');
+      for(const row of reading.foreignRank??[]){
+        log(`gate tmp: excluded foreign rank pid ${row.pid} ${JSON.stringify(row.command)}; birth ${row.birth}; cgroup ${row.group}; denied ${JSON.stringify(row.denied)}`);
+      }
+      return reading;
+    };
     const assertUnused=()=>{
-      assertNoObservedProcessUsers(host!.processUsers([r.temporary.path]));
+      assertNoObservedProcessUsers(processUsers([r.temporary.path]));
       if(options.units)for(const unit of options.units)assertUnitTreeUnused([r.temporary.path],unit);
       else{
         const units=host!.unitUsers();
@@ -273,7 +280,7 @@ export function closeRunTemporary(file:string,token:string,home:string,green:boo
     const bytes=host.allocatedBytes(r.temporary.path);if(!Number.isSafeInteger(bytes)||bytes<0)throw Error('invalid run temporary bytes: '+r.run);
     sameTemporary(r,home);assertUnused();
     log(`gate tmp: removing run=${r.run} path=${r.temporary.path} bytes=${bytes}`);
-    discardRunTemporary(r.temporary,home,host);
+    discardRunTemporary(r.temporary,home,{processUsers});
     const closed:TemporaryDisposition={path:r.temporary.path,state:green?'removed after green':'removed after red',bytes,run:r.run,...(r.temporary.enclosing?{enclosing:r.temporary.enclosing.path}:{}),...(diagnostics?{diagnostics}:{})};
     durableRecord(file,{...r,closed});
     log(`gate tmp: removed run=${r.run} path=${r.temporary.path} bytes=${bytes}`);return closed;

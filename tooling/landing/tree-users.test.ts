@@ -206,14 +206,14 @@ test('only a failed process or cgroup observation is an observation failure',t=>
   assert.equal(observedFailure(Object.assign(new TypeError('bad argument'),{code:'ERR_INVALID_ARG_TYPE'}),{proc:f.proc}),false);
 });
 
-type ControlledReader=typeof import('./tree-users.ts')&{failures:Map<string,()=>never>};
+type ControlledReader=typeof import('./tree-users.ts')&{failures:Map<string,()=>void>};
 
 async function controlledProcReader(t:TestContext):Promise<ControlledReader>{
   const stage=testScratch(t,'controlled-proc-reader');
   copyModuleClosure(['tooling/landing/tree-users.ts'],stage);
   const module=join(stage,'tooling/landing/tree-users.ts'),source=readFileSync(module,'utf8');
   // Inject at the filesystem call so a Linux read error can omit error.path.
-  writeFileSync(module,`export const failures=new Map<string,()=>never>();
+  writeFileSync(module,`export const failures=new Map<string,()=>void>();
 const readFileSync=(path:string,encoding:'utf8')=>{failures.get(path)?.();return readText(path,encoding);};
 const readlinkSync=(path:string)=>{failures.get(path)?.();return readLink(path);};
 const readdirSync=(path:string)=>{failures.get(path)?.();return readDirectory(path);};
@@ -247,6 +247,60 @@ function failedProcRead(reader:ControlledReader,t:TestContext,field:string,code:
   if(field==='fd/3')symlinkSync(f.tree,join(f.task,'fd/3'));
   return {...f,file,reads,options:owner?.options??f.options};
 }
+
+test('only private run scratch can exclude a denied process in a foreign rank',async t=>{
+  const f=treeProcessFixture(t),reader=await controlledProcReader(t),observer=join(f.proc,'43');
+  const parent='/user.slice/user-1000.slice/user@1000.service/nts.slice';
+  const landing=`${parent}/nts-rlandings.slice/nts-rlandings-r12345678.slice/nts-test-step-memory.service`;
+  const probe=`${parent}/nts-rculprits.slice/nts-full-check-gate.service`;
+  mkdirSync(observer);writeFileSync(join(observer,'cgroup'),`0::${probe}\n`);
+  const cgroup=join(f.task,'cgroup'),cwd=join(f.task,'cwd'),fd=join(f.task,'fd');
+  writeFileSync(cgroup,`0::${landing}\n`);
+  const options={...f.options,self:43,pids:[42]};
+  const observeScratch=()=>reader.observeTreeProcesses([f.tree],options,'private-run-temporary');
+  const checkScratch=()=>reader.assertNoObservedProcessUsers(observeScratch());
+  const deny=(path:string,syscall:string)=>reader.failures.set(path,()=>{
+    throw Object.assign(Error(`EACCES: supplied ${path}`),{code:'EACCES',syscall,path});
+  });
+  deny(fd,'scandir');
+  const reading=observeScratch();
+  assert.deepEqual(reading.unreadable,[]);
+  assert.deepEqual(reading.foreignRank,[{pid:42,birth:'99',command:'worker',group:landing,denied:[`EACCES: supplied ${fd}`]}]);
+  assert.deepEqual(checkScratch(),[]);
+  assert.throws(()=>reader.treeUsers(f.tree,options),/unreadable process 42.*EACCES/,'pool reset keeps the same root');
+
+  rmSync(cwd);symlinkSync(f.tree,cwd);
+  assert.throws(checkScratch,{message:`process 42 owns cwd in ${f.tree}`});
+  rmSync(cwd);symlinkSync('/outside',cwd);
+
+  deny(cwd,'readlink');
+  assert.deepEqual(observeScratch().foreignRank?.[0]?.denied,[`EACCES: supplied ${cwd}`,`EACCES: supplied ${fd}`]);
+  assert.deepEqual(checkScratch(),[],'a denied cwd in the landing rank permits probe scratch');
+  rmSync(join(f.task,'exe'));symlinkSync(join(f.tree,'program'),join(f.task,'exe'));
+  assert.throws(checkScratch,{message:`process 42 owns exe in ${join(f.tree,'program')}`});
+  rmSync(join(f.task,'exe'));symlinkSync('/outside/program',join(f.task,'exe'));
+
+  for(const group of [probe,`${parent}/nts-rlandings.slice/tmux-spawn-42.scope`,
+    '/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-42.scope',
+    '/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope','/']){
+    writeFileSync(cgroup,`0::${group}\n`);
+    assert.throws(checkScratch,/unreadable process 42.*EACCES/,group);
+  }
+  writeFileSync(cgroup,'0::missing-absolute-path\n');
+  assert.throws(checkScratch,/unreadable process 42: invalid unified cgroup identity/);
+  const daemon='/user.slice/user-1000.slice/user@1000.service/init.scope';
+  writeFileSync(cgroup,`0::${daemon}\n`);
+  assert.deepEqual(checkScratch(),[`ignored non-dumpable outside nts: pid 42 worker; birth 99; cgroup ${daemon}`]);
+
+  writeFileSync(cgroup,`0::${landing}\n`);
+  reader.failures.set(join(f.task,'comm'),()=>writeFileSync(cgroup,`0::${probe}\n`));
+  assert.throws(checkScratch,/process cgroup changed during attribution 42/);
+  writeFileSync(cgroup,`0::${landing}\n`);
+  const stat=join(f.task,'stat'),originalStat=readFileSync(stat,'utf8');
+  reader.failures.set(join(f.task,'comm'),()=>writeFileSync(stat,originalStat.replace(/99$/,'100')));
+  const reused=observeScratch();
+  assert.deepEqual(reused,{users:[],ignored:[],unreadable:[]},'the replacement process has no attribution to log');
+});
 
 test('supplied per-process read failures',async t=>{
   const reader=await controlledProcReader(t);

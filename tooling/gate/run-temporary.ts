@@ -176,12 +176,6 @@ function registeredImage(file:string,owned:RunTemporary,home:string,receipt=imag
     }
     return {file,dropped,receipt,present:Boolean(info),...(prior?{prior}:{})};
 }
-function registeredImages(owned:RunTemporary,home:string,host?:HostObservations):RegisteredImage[] {
-  const entries=registeredImageFiles(owned,home).flatMap(file=>{const entry=registeredImage(file,owned,home);return entry?[entry]:[];});
-  const live=entries.filter(entry=>entry.present).map(entry=>entry.receipt.image.path);
-  if(live.length)assertNoObservedProcessUsers((host??hostObservations()).processUsers(live));
-  return entries;
-}
 /** Diagnostic retention excludes only authenticated image payloads. Capture
  * stdout/stderr and failure metadata beside those trees remain evidence. */
 export function runTemporaryImageRoots(owned:RunTemporary,home:string):string[]{
@@ -268,9 +262,11 @@ export function pruneRunTemporaries(home:string,options:PruneOptions={}) {
 }
 
 /** A command which has drained may discard its temporary on any verdict. */
-export function discardRunTemporary(owned:RunTemporary,home:string,host?:HostObservations):void {
+export function discardRunTemporary(owned:RunTemporary,home:string,host?:Pick<HostObservations,'processUsers'>):void {
   assertRunTemporary(owned,home);
-  const images=registeredImages(owned,home,host);
+  const images=registeredImageFiles(owned,home).flatMap(file=>{const entry=registeredImage(file,owned,home);return entry?[entry]:[];});
+  const live=images.filter(image=>image.present).map(image=>image.receipt.image.path);
+  if(live.length)assertNoObservedProcessUsers((host??hostObservations()).processUsers(live));
   removable(owned.path);rmSync(owned.path,{recursive:true});
   // A nested green temporary leaves its enclosing run's index intact.
   for(const image of images)for(const file of [image.file,image.dropped])rmSync(file,{force:true});

@@ -12,7 +12,7 @@ import {availableParallelism,cpus,loadavg} from 'node:os';
 import {FIXTURE_ENVIRONMENT} from './cache-capabilities.ts';
 import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
-import {observeTreeProcesses,type TreeProcessObservation} from '../landing/tree-users.ts';
+import {observeTreeProcesses,type TreeProcessObservation,type TreeProcessScope} from '../landing/tree-users.ts';
 import {parseRunOwner,type RunOwner} from './scopes/run-owner.ts';
 
 export const HOST_OBSERVATIONS = 'NTS_HOST_OBSERVATIONS';
@@ -221,7 +221,7 @@ export interface HostObservations {
   cgroupPressure(group:string):PressureReading;
   cgroupCpuSample(group:string):CgroupCpuSample;
   loopDelay():LoopDelayMeter;
-  processUsers(roots:readonly string[]):TreeProcessObservation;
+  processUsers(roots:readonly string[],scope?:TreeProcessScope):TreeProcessObservation;
   /** The consumer applies its ownership guard to this explicit unit view. */
   unitUsers():UnitOwnershipObservation;
 }
@@ -608,9 +608,9 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       swap:()=>swap(read().memory.file),
       load:()=>read().load,
       paging:()=>paging(read().paging?.file??''),
-      processUsers:roots=>{
+      processUsers:(roots,scope)=>{
         const value=read().processUsers;
-        try{return observeTreeProcesses(roots,{self:process.pid,...(value.kind==='proc'?{proc:value.root}:{pids:value.pids})});}
+        try{return observeTreeProcesses(roots,{self:process.pid,...(value.kind==='proc'?{proc:value.root}:{pids:value.pids})},scope);}
         catch(error){throw new HostObservationError('host observation processUsers failed: '+String(error));}
       },
       unitUsers:()=>read().unitUsers,
@@ -662,7 +662,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
   return {
     memory:()=>memory('/proc/meminfo'),
     paging:()=>paging('/proc/vmstat'),
-    processUsers:roots=>observeTreeProcesses(roots,{self:process.pid}),
+    processUsers:(roots,scope)=>observeTreeProcesses(roots,{self:process.pid},scope),
     unitUsers:()=>({kind:'live'}),
     swap:()=>swap('/proc/meminfo'),
     load:()=>loadavg() as [number,number,number],
