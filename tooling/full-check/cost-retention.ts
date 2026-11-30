@@ -9,6 +9,7 @@ import {readSummaryFacts,summaryDigest} from './summary-facts.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {liveReclaimOwnership,type ReclaimOwnership} from '../gate/disk-reclamation.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
+import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.ts';
 
 export const RAW_COST_COMPLETED_RUNS=3;
 export type CostRetention={removed:{run:string;allocatedBytes:number}[];kept:{run:string;reason:string;routine:boolean}[]};
@@ -38,12 +39,12 @@ function terminalState(run:string){
     throw Error('unknown or unfinished terminal lifecycle');
   let progressText:string|null=null;
   try{
-    progressText=regular(join(run,'measurement-progress.json'));
+    progressText=regular(join(run,MEASUREMENT_PROGRESS));
     const progress=JSON.parse(progressText) as Record<string,unknown>;
     if(progress?.version!==1||progress.live!==false)throw Error('unknown or live measurement terminal state');
   }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-  try{lstatSync(join(run,'measurement-hold.txt'));throw Error('held measurement');}
-  catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  if(lstatExists(join(run,MEASUREMENT_HOLD)))throw Error('held measurement');
+  if(lstatExists(join(run,MEASUREMENT_INTERRUPTION)))throw Error('interrupted measurement');
   return {lifecycleDigest:createHash('sha256').update(lifecycleText).digest('hex'),
     progressDigest:progressText===null?null:createHash('sha256').update(progressText).digest('hex')};
 }

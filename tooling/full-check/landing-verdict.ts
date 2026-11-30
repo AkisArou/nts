@@ -56,6 +56,7 @@ export function measureWithLanding(options: {
   options.log(`core landing reuse: ${plan.reused.length} checked step(s) from ${plan.receipt.landing}; executing ${plan.execute.join(" ") || "none"}`);
   if (!plan.reused.length) return options.measure(options.requested, options.lastGreen);
   const fresh = plan.execute.length ? options.measure(plan.execute, options.lastGreen) : undefined;
+  if (fresh?.verdict === "interrupted") return fresh;
   const run = fresh?.run ?? options.evidenceRun;
   mkdirSync(run, { recursive: true });
   const summary: Summary = fresh ? summaryOf(run) : { wall_s: 0 };

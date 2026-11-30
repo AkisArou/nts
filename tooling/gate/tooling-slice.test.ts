@@ -1,15 +1,16 @@
-import { startTestUnit, testUserManager } from "./test-unit.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
+import type {SpawnSyncReturns} from 'node:child_process';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {killedScopedToolingOwner} from './tooling-slice-fixture.ts';
-import {requireOwnUnit} from './scopes/bound-slice.ts';
+import {bindsToProperties,requireOwnUnit} from './scopes/bound-slice.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import { waitFor } from './test-wait.ts';
-import {stopToolingSlice,toolingSliceArgs,unitComponent} from './tooling-slice.ts';
+import {newToolingSlice,settleToolingSliceDeparture,stopToolingSlice,toolingSliceArgs,toolingSliceDeparture,unitComponent} from './tooling-slice.ts';
 
 const BOUND=new URL('./scopes/bound-slice.ts',import.meta.url),NAMING=new URL('./tooling-slice.ts',import.meta.url),ENTRY=new URL('../differential/command-entry/main.ts',import.meta.url),PUBLISH=new URL('./durable-record.ts',import.meta.url);
 const RUNNER=new URL('./tooling-runner.ts',import.meta.url);
@@ -25,6 +26,114 @@ test('a shell outside the user manager gets a named scope command instead of an 
     assert.match(String(error),/systemd-run --user --scope --unit=nts-tooling-r[a-z0-9]{8} -- /);
     return true;
   });
+});
+
+test('a failed stop of an absent slice succeeds from its manager properties',()=>{
+  const slice='nts-t00000000.slice';
+  for(const load of ['loaded','not-found']){
+    const calls:string[][]=[];
+    stopToolingSlice(slice,(command,args)=>{
+      assert.equal(command,'systemctl');calls.push(args);
+      return args[1]==='stop' ? systemctlResult({status:1}) : systemctlResult({stdout:`LoadState=${load}\nActiveState=inactive\nControlGroup=\n`});
+    });
+    assert.deepEqual(calls,[['--user','stop',slice],['--user','show',slice,'-p','LoadState','-p','ActiveState','-p','ControlGroup']]);
+  }
+});
+
+const systemctlResult=(fields:Partial<SpawnSyncReturns<string>>):SpawnSyncReturns<string>=>
+  ({pid:0,output:[],status:0,signal:null,stdout:'',stderr:'',...fields});
+
+test('departure follows the owned empty slice’s stop job within the drain budget', async () => {
+  const slice = 'nts-t00000000.slice', group = '/owned/' + slice;
+  const active = (job = '') => `LoadState=loaded\nActiveState=active\nControlGroup=${group}\nJob=${job}\n`;
+  const stopped = 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=\n';
+  const queued = active('17');
+  for (const arm of [
+    { name: 'stop settles', states: [queued, stopped], job: 'stop', members: 0, departed: true },
+    { name: 'stop settles after a missed answer', states: [queued, null, stopped], job: 'stop', members: 0, departed: true },
+    { name: 'job left before lookup', states: [queued, stopped], job: null, members: 0, departed: true },
+    { name: 'empty job reply', states: [queued, stopped], lookup: { stdout: '' }, members: 0, departed: true },
+    { name: 'bus connection reset during job lookup', states: [queued, stopped],
+      lookup: { status: 1, stderr: 'Call failed: Connection reset by peer' }, members: 0, departed: true },
+    { name: 'job lookup client killed by SIGTERM', states: [queued, stopped],
+      lookup: { status: null, signal: 'SIGTERM' }, members: 0, departed: true },
+    { name: 'stop canceled', states: [queued, active()], job: 'stop', members: 0, departed: false },
+    { name: 'stop still pending at the deadline', states: [queued], job: 'stop', members: 0, departed: true, deadline: true },
+    { name: 'unrelated job', states: [queued], job: 'start', members: 0, departed: false },
+    { name: 'active with no job', states: [active()], job: null, members: 1, departed: false },
+    { name: 'active and empty with no job', states: [active()], job: null, members: 0, departed: false },
+    { name: 'missed answer with no job observed', states: [null], job: null, members: 0, departed: false },
+  ] as const) {
+    let remaining = 20, reads = 0, jobReads = 0;
+    const departed = await settleToolingSliceDeparture(slice, {
+      group, remaining: () => remaining,
+      populated: () => {
+        if ('deadline' in arm) remaining = 0;
+        return arm.members;
+      },
+    }, (command, args, options) => {
+      assert.equal(options.timeout, 20, arm.name);
+      if (command === 'systemctl') {
+        assert.deepEqual(args, ['--user', 'show', slice, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'ControlGroup', '-p', 'Job']);
+        const stdout = arm.states[reads++];
+        assert.notEqual(stdout, undefined, arm.name);
+        if (stdout === null) return systemctlResult({ status: 1 });
+        return systemctlResult({ stdout });
+      }
+      assert.equal(command, 'busctl');
+      assert.equal(args.at(-1), 'ListJobs');
+      jobReads++;
+      if ('lookup' in arm && arm.lookup) return systemctlResult(arm.lookup);
+      const jobs = arm.job ? [[17, slice, arm.job, 'waiting', '/unit', '/job']] : [];
+      return systemctlResult({ stdout: JSON.stringify({ type: 'a(usssoo)', data: [jobs] }) });
+    });
+    assert.equal(departed, arm.departed, arm.name);
+    assert.equal(reads, arm.states.length, arm.name);
+    assert.equal(jobReads, arm.states[0] === queued ? 1 : 0, arm.name);
+  }
+});
+
+test('a stop without stderr names its exit, signal or spawn error when departure is unproven',()=>{
+  const slice='nts-t00000000.slice';
+  const cases=[
+    [systemctlResult({status:3}),/no stderr \(exit status 3\)/],
+    [systemctlResult({status:null,signal:'SIGTERM'}),/ended by signal SIGTERM/],
+    [systemctlResult({status:null,error:Error('systemctl could not start')}),/spawn error: systemctl could not start/],
+  ] as const;
+  for(const [stop,why] of cases){
+    assert.throws(()=>stopToolingSlice(slice,(_command,args)=>args[1]==='stop' ? stop
+      : systemctlResult({stdout:`LoadState=loaded\nActiveState=active\nControlGroup=/${slice}\n`})),why);
+  }
+});
+
+test('a live slice that refuses a manual stop preserves the systemd error',async t=>{
+  const env=fixtureEnvironment(t),slice=newToolingSlice(true,env),owner=`nts-test-slice-refusal-${unitComponent('t')}.service`;
+  const ctl=(verb:string,...args:string[])=>testUserManager('systemctl',[verb,...args],{env});
+  const fixture=requireOwnUnit();
+  try{
+    const started=spawnTestUnit(['--collect','--service-type=oneshot','--remain-after-exit','--unit='+owner,...toolingSliceArgs(env,'agent'),
+      '--property=BindsTo='+fixture,'--property=After='+fixture,'--','/usr/bin/true'],{env});
+    assert.equal(started.status,0,started.stderr);
+    assert.match(ctl('show',owner,'-p','ActiveState').stdout,/^ActiveState=active$/m);
+    const created=testUserManager('busctl',['call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
+      'StartTransientUnit','ssa(sv)a(sa(sv))',slice,'fail','4','RefuseManualStop','b','true',
+      'CollectMode','s','inactive-or-failed',...bindsToProperties(owner),'0'],{env});
+    assert.equal(created.status,0,created.stderr);
+    await waitFor('the refusing slice to activate',()=>/^ActiveState=active$/m.test(ctl('show',slice,'-p','ActiveState').stdout),{
+      stopped:()=>/^ActiveState=active$/m.test(ctl('show',owner,'-p','ActiveState').stdout)?undefined:'the slice owner stopped',
+    });
+    const refusal=ctl('stop',slice);
+    assert.notEqual(refusal.status,0);
+    assert.ok(refusal.stderr.trim());
+    assert.throws(()=>stopToolingSlice(slice),error=>{
+      assert.ok(String(error).includes(refusal.stderr.trim()),String(error));
+      return true;
+    });
+    assert.equal(toolingSliceDeparture(slice),undefined);
+  }finally{
+    const stopped=ctl('stop',owner);assert.equal(stopped.status,0,stopped.stderr);
+    await waitFor('the refusing slice to stop with its owner',()=>toolingSliceDeparture(slice)==='stopped');
+  }
 });
 
 for(const ownerKind of ['service','scope'] as const)for(const end of ['return','kill'] as const){

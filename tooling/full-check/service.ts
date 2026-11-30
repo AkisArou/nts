@@ -391,7 +391,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   fx.log(error ? `measurement unit ${active.job.unit} did not start: ${error}; logs ${spec.log}`
     : `${work.label} at ${short(work.commit)} measures in ${active.job.unit}; logs ${spec.log}`);
   for (;;) {
-    const result = measurementResult(active, fx.units, fx.now());
+    const result = measurementResult(active, fx.units, fx.now(), error ?? undefined);
     if (result) return result;
     beforeRun(fx);
     await worker.wait();
@@ -412,6 +412,14 @@ function consumeMeasurement(state: State): void {
  */
 async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement, countBase: string | undefined): Promise<void> {
   const { commit } = m;
+  if (m.verdict === "interrupted") {
+    const reason = `interrupted: ${m.reason}`;
+    state[part].last_run = { commit, run: m.run, verdict: "held", at, failed: [], interrupted: true, reason };
+    consumeMeasurement(state);
+    writeState(fx.layout.state, state);
+    fx.log(`${part} at ${short(commit)} ${reason}; logs ${m.run}`);
+    return;
+  }
   const end = part === "wide" ? state.measurement?.job.ended ?? fx.now().toISOString() : undefined;
   const failed = steps.filter(step => m.steps[step] === "FAIL");
   const record: RunRecord = { commit, run: m.run, verdict: m.verdict, at, failed, ...(end?{ended_at:end}:{}) };
@@ -473,7 +481,7 @@ function finishSeed(fx: Effects, state: State, verified: string, m: Measurement)
   if (m.verdict === "green") {
     try { fx.log(acceptCounts(fx.layout, verified, m.run, [])); }
     catch (error) { fx.log(`native counts not seeded at ${short(verified)}: ${message(error)}`); }
-  } else fx.log(`native counts: seeding verified ${short(verified)} was ${m.verdict} (${m.reasons[NATIVE_COUNTS] ?? "no reason"}); logs ${m.run}`);
+  } else fx.log(`native counts: seeding verified ${short(verified)} was ${m.verdict}: ${m.reason ?? m.reasons[NATIVE_COUNTS] ?? "no reason"}; logs ${m.run}`);
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
 }
@@ -1037,8 +1045,10 @@ function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present
   const probe = { base, reverts, steps, failed, run: m.run };
   const result: Probe = failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
     : m.verdict === "green" ? { ...probe, verdict: "green" }
+    : m.verdict === "interrupted" ? { ...probe, verdict: "skip", reason: `interrupted: ${m.reason}` }
     : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
-  if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
+  if (m.verdict === "interrupted") fx.log(`probe at ${short(base)} interrupted: ${m.reason}; logs ${m.run}`);
+  else if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
   if (state.searching) state.searching.probes[slot] = result;
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
@@ -1516,6 +1526,7 @@ function askLater(fx: Effects, state: State, commit: string, why: string): "wait
 function startBenchmarks(fx: Effects, state: State, verified: string): "waiting" | "done" | "started" {
   const due = state.benchmarks_due!, at = fx.now().toISOString();
   const built = doing(fx, state, "benchmarks", verified, () => fx.gate.run(verified, ["build"], "bench-build"), at);
+  if (built.verdict === "interrupted") return askLater(fx, state, verified, `build at verified interrupted: ${built.reason}; see ${built.run}`);
   if (built.verdict === "held") return askLater(fx, state, verified, `the build at verified was held (${built.reasons.build ?? "no reason given"}); see ${built.run}`);
   if (built.verdict !== "green") return endNight(fx, state, { commit: verified, at, run: built.run, result: `not run: the build at verified is ${built.verdict}`, outcome: "not-run" });
   const run = join(fx.layout.runs, `bench-${short(verified)}-${Date.parse(at)}`), bench = join(run, "nts-bench");
@@ -2132,7 +2143,11 @@ export function liveMeasurement(runs: string, commit: string | undefined, active
 
 /** The status as `--status` prints it, from the same model `--json` prints. */
 export function statusText(s: FullCheckStatus): string {
-  const run = (r: RunRecord | null) => r ? `${r.verdict} at ${short(r.commit)} (${r.at})${r.failed.length ? `: ${r.failed.join(", ")}` : ""}${r.reason ? `: ${r.reason}` : ""}; ${r.run}` : "none";
+  const run = (r: RunRecord | null) => {
+    if (!r) return "none";
+    if (r.verdict === "held" && r.interrupted) return `${r.reason ?? "interrupted"}; ${short(r.commit)} (${r.at}); ${r.run}`;
+    return `${r.verdict} at ${short(r.commit)} (${r.at})${r.failed.length ? `: ${r.failed.join(", ")}` : ""}${r.reason ? `: ${r.reason}` : ""}; ${r.run}`;
+  };
   const records = (r: PartStatus["records"]) => `${r.listed ? `${r.listed.pending} pending and ${r.listed.accepted} accepted${r.listed.refresh?` and ${r.listed.refresh} refresh requests`:""} listed` : "none listed"}`
     + `; last ${r.last ? `${short(r.last.commit)} ${r.last.outcome ? `${r.last.outcome}: ` : ""}${r.last.result}` : "none"}`;
   const doing = s.now ? `${s.now.doing} at ${short(s.now.commit)} for ${minutes(s.now.seconds)}` : "between cycles";

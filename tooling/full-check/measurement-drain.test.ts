@@ -1,8 +1,9 @@
-import { startTestUnit, testUserManager } from "../gate/test-unit.ts";
+import { spawnTestUnit, startTestUnit, testUserManager } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import {GateResource} from '../gate/gate-resource.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
@@ -10,20 +11,25 @@ import {hostEnvironment} from '../gate/host-environment.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import { waitFor } from '../gate/test-wait.ts';
 import {nodeInstallation} from '../gate/toolchain-fixture.ts';
-import {stopToolingSlice} from '../gate/tooling-slice.ts';
+import {newToolingSlice,stopToolingSlice,toolingSliceArgs} from '../gate/tooling-slice.ts';
 import {fixtureToolingSlice} from '../gate/tooling-slice-fixture.ts';
+import {fixtureEnvironment} from '../gate/test-environment.ts';
+import {testScratch} from '../gate/test-scratch.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {candidateEnvironmentFixture} from './run-environment-fixture.ts';
 import {layout} from './state.ts';
+import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,readMeasurementProgress} from './measure-command.ts';
 
-test('a named controller stop interrupts an active synchronous pinned measurement',async t=>{
+for(const target of ['controller','scope'] as const)test(`a named ${target} stop interrupts an active synchronous pinned measurement`,async t=>{
   const repo=scratchRepo(t,'full-check-active-stop'),paths=layout(repo.dir),installations=join(repo.dir,'installed');
   candidateEnvironmentFixture(repo.root);
   nodeInstallation(installations,process.versions.node,join(repo.dir,'nodes.jsonl'));
   const ready=join(repo.dir,'active.json'),outcome=join(repo.dir,'interrupted.json');
   const body=generatedJavaScript(`import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {MessageChannel} from 'node:worker_threads';
 import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
+import {requireOwnUnit} from ${JSON.stringify(new URL('../gate/scopes/bound-slice.ts',import.meta.url).href)};
 import {runAsCommand,registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
 runAsCommand(import.meta.url,async()=>{
   const {port1,port2}=new MessageChannel();
@@ -31,7 +37,11 @@ runAsCommand(import.meta.url,async()=>{
   registerCommandCloser('active measurement child',{close:()=>{
     port1.close();port2.close();writeFileSync(${JSON.stringify(ready)}+'.closed','closed');
   }});
-  durableRecord(${JSON.stringify(ready)},{slice:process.env.NTS_TOOLING_SLICE});
+  const run=process.env.NTS_GATE_RUN_DIR;
+  durableRecord(join(run,'summary.json'),{schema:1,identities:{commit:process.argv[2]},environment:{canonical:true},
+    verdict:'green',interrupted:null,scope_cleanup:{state:'complete'},steps:[{name:'tooling',verdict:'PASS'}]});
+  durableRecord(join(run,'run-lifecycle.json'),{version:1,events:2,running:[]});
+  durableRecord(${JSON.stringify(ready)},{slice:process.env.NTS_TOOLING_SLICE,scope:requireOwnUnit()});
   await new Promise(()=>{});
 });`);
   const script=`#!/bin/sh
@@ -41,7 +51,7 @@ if [ -n "$NTS_GATE_SETUP_ONLY" ];then
   exit 0
 fi
 [ "$1" = --environment-ready ] && shift
-exec node "$NTS_GATE_TREE/subject.ts"
+exec node "$NTS_GATE_TREE/subject.ts" "$1"
 `;
   repo.git(['add','-f','tooling','.tool-versions']);repo.git(['commit','-qm','private active-stop environment']);
   const commit=repo.commit({'tooling/gate/pinned.sh':script,'subject.ts':body},'active measurement');
@@ -68,20 +78,46 @@ runAsCommand(import.meta.url,async()=>{
     await waitFor('the actual pinned measurement to enter its body',()=>existsSync(ready),{
       stopped:()=>{const ended=unitStopped();return existsSync(outcome)?readFileSync(outcome,'utf8')+output:ended;},
     });
-    slice=(JSON.parse(readFileSync(ready,'utf8')) as {slice:string}).slice;
+    const membership=JSON.parse(readFileSync(ready,'utf8')) as {slice:string;scope:string};
+    slice=membership.slice;
     const active=testUserManager('systemctl', ['show',slice,'-p','ActiveState']);
     assert.equal(active.status,0,active.stderr);
     assert.match(active.stdout,/^ActiveState=active$/m,'the measurement owns a live slice');
-    const stopped=testUserManager('systemctl', ['stop',unit]);assert.equal(stopped.status,0,stopped.stderr);
+    const stopped=testUserManager('systemctl', ['stop',target==='controller'?unit:membership.scope]);assert.equal(stopped.status,0,stopped.stderr);
+    if(target==='scope'){
+      await waitFor('the measurement to record the candidate launcher signal',()=>existsSync(outcome),{stopped:unitStopped});
+      const controllerStopped=testUserManager('systemctl',['stop',unit]);assert.equal(controllerStopped.status,0,controllerStopped.stderr);
+    }
     assert.equal((await ended).status,143,output);
     assert.equal(readFileSync(ready+'.closed','utf8'),'closed','the measured child drains on the unit stop');
-    assert.equal((JSON.parse(readFileSync(outcome,'utf8')) as {verdict:string}).verdict,'held','interruption never becomes a product verdict');
+    const result=JSON.parse(readFileSync(outcome,'utf8')) as {verdict:string;reason:string;steps:unknown;run:string};
+    assert.equal(result.verdict,'interrupted');
+    assert.match(result.reason,/signal SIGTERM/);
+    if(target==='scope')assert.equal(result.reason,`measurement scope ${membership.scope} ended by signal SIGTERM`);
+    assert.deepEqual(result.steps,{});
+    assert.equal(readFileSync(join(result.run,MEASUREMENT_INTERRUPTION),'utf8').trim(),result.reason);
+    assert.equal(readMeasurementProgress(result.run)?.live,false);
     const state=testUserManager('systemctl', ['show',slice,'-p','ActiveState']);
     assert.match(state.stdout,/^ActiveState=inactive$/m,'the owned measurement slice stops with its controller');
-    console.log('active measurement stop drained '+unit+'; controller exit143; interrupted verdict held; slice inactive');
+    console.log('active measurement stop drained '+unit+'; controller exit143; interruption recorded; slice inactive');
     const lock=GateResource.tryAcquire(paths.tree+'.lock');assert.ok(lock,'synchronous launch releases its tree lock');lock.close();
     assert.doesNotMatch(output,/wedged drain|timed out|Killing/);
   }finally{
     testUserManager('systemctl', ['stop',unit]);if(slice)stopToolingSlice(slice);await ended;
+  }
+});
+
+test('ordinary shell exits 130 and 143 finish the scope without an interruption receipt',t=>{
+  const root=testScratch(t,'measurement-numeric-exits'),{slice: parent}=fixtureToolingSlice(t);
+  const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent});
+  const command=fileURLToPath(new URL('./measure-command.ts',import.meta.url));
+  for(const status of [130,143]){
+    const run=join(root,String(status)),slice=newToolingSlice(true,env);mkdirSync(run);
+    const result=spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,'agent'),
+      '--property=RuntimeMaxSec=90','--property=LimitCORE=0',
+      '--',process.execPath,command,'60','none','none',run,slice,'agent','sh','-c',`exit ${status}`],{env});
+    assert.equal(result.status,status,result.stderr);
+    assert.equal(existsSync(join(run,MEASUREMENT_HOLD)),false);
+    assert.equal(existsSync(join(run,MEASUREMENT_INTERRUPTION)),false);
   }
 });

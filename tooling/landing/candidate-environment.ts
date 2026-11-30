@@ -1,4 +1,4 @@
-import {registerCommandCloser,runAsCommand} from "../differential/command-entry/main.ts";
+import {registerCommandCloser,runAsCommand,type CommandSignal} from "../differential/command-entry/main.ts";
 // Cross-version contract: the candidate's tooling/gate/canonical-environment.ts
 // exports gateEnvironment. No other version creates its environment or grants.
 // Keep this process alive while the command runs: it owns resolutionOwner.
@@ -60,11 +60,14 @@ function candidateLaunch(node:string,request:CandidateCommand,env:NodeJS.Process
     stdio,
   },input:JSON.stringify({...request,node,treeLock:options.treeLock!==undefined})};
 }
+type CandidateExitReceipt={signal:NodeJS.Signals|null;error:{message:string;code?:string}|null};
+export const candidateExitReceipt=(output:string):CandidateExitReceipt=>JSON.parse(output) as CandidateExitReceipt;
+
 function candidateReceipt<T extends {signal:NodeJS.Signals|null;error?:Error;output:readonly (string|null)[]}>(result:T):T{
   // Keep a killed/not-started command distinct from its ordinary nonzero exit.
   if(result.output?.[3]){
-    const receipt:{signal:NodeJS.Signals|null;error:{message:string;code?:string}|null}=JSON.parse(result.output[3]);
-    result.signal=receipt.signal;
+    const receipt=candidateExitReceipt(result.output[3]);
+    result.signal??=receipt.signal;
     if(receipt.error)result.error=Object.assign(new Error(receipt.error.message),{code:receipt.error.code});
   }
   return result;
@@ -160,7 +163,8 @@ type PayloadEffects = {
   ownTemporary:(...args:Parameters<typeof ownRunTemporary>)=>{close(green:boolean):unknown};
   finishTemporary:typeof finishRunTemporary;
   start(command:string,args:readonly string[],options:import("node:child_process").SpawnOptions):Pick<ChildProcess,'on'|'once'>;
-  receipt(value:unknown):void;
+  receipt(value:CandidateExitReceipt):void;
+  interruption?():CommandSignal|undefined;
 };
 const livePayloadEffects:PayloadEffects={
   load:module=>import(pathToFileURL(module).href), acquire:acquireHostObservations,
@@ -204,9 +208,10 @@ async function launch(request:LaunchRequest,env:NodeJS.ProcessEnv,effects:Payloa
     // child instead of forwarding another signal or exiting ahead of it.
     const unregister=registerCommandCloser('candidate payload',{close:async()=>{await closed;}});
     const result=await closed;unregister();
-    green=result.status===0&&!result.signal&&!error;
+    const signal=effects.interruption?.()??result.signal;
+    green=result.status===0&&!signal&&!error;
     finishTemporary();
-    effects.receipt({signal:result.signal,error:error?{message:error.message,code:(error as NodeJS.ErrnoException).code}:null});
+    effects.receipt({signal,error:error?{message:error.message,code:(error as NodeJS.ErrnoException).code}:null});
     return result.status??1;
   }finally{
     // Recorder evidence lives in its own run files, as before. Its run-owned
@@ -226,5 +231,17 @@ export async function candidateEntry(read:()=>string,env:NodeJS.ProcessEnv,repor
 }
 
 runAsCommand(import.meta.url,async()=>{
-  process.exitCode=await candidateEntry(()=>readFileSync(0,'utf8'),process.env,line=>console.error(line));
+  let observed:CommandSignal|undefined,receipt:CandidateExitReceipt|undefined;
+  // This is acquired before the payload and its resources, so the final
+  // receipt is sent after they drain. Include signals handled by this entry.
+  registerCommandCloser('candidate exit receipt',{
+    cancel:reason=>{if(reason.kind==='signal')observed=reason.signal;},
+    close:({reason})=>{
+      const signal=reason.kind==='signal'?reason.signal:receipt?.signal??null;
+      if(receipt||signal)livePayloadEffects.receipt({signal,error:receipt?.error??null});
+    },
+  });
+  process.exitCode=await candidateEntry(()=>readFileSync(0,'utf8'),process.env,line=>console.error(line),{
+    ...livePayloadEffects,receipt:value=>{receipt=value;},interruption:()=>observed,
+  });
 });

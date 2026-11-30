@@ -127,11 +127,16 @@ function reapPreviousRoot(previous: RunOwner): void {
 /** The runner owns the warm-tree lock here, before checkout or cache cleanup. */
 export function reapGateRoot(ownerFile: string): void { reapRunOwner(ownerFile, reapPreviousRoot); }
 
+export function cgroupDrainBudget(now: () => number): () => number {
+  const deadline = now() + DRAIN_HANG_MS;
+  return () => deadline - now();
+}
+
 /** The timeout is a failed cleanup instrument, never evidence of emptiness. */
-export async function waitForEmptyCgroup(read: () => 0 | 1, effects = { now: () => performance.now(), wait: () => pause(10) }): Promise<void> {
-  const began = effects.now();
+export async function waitForEmptyCgroup(read: () => 0 | 1, effects = { now: () => performance.now(), wait: () => pause(10) },
+  remaining = cgroupDrainBudget(effects.now)): Promise<void> {
   while (read()) {
-    if (effects.now() - began > DRAIN_HANG_MS) throw new Error("step cgroup drain timed out");
+    if (remaining() < 0) throw new Error("step cgroup drain timed out");
     await effects.wait();
   }
 }

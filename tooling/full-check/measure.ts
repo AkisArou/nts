@@ -13,7 +13,7 @@ import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
 import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
-import { MEASUREMENT_HOLD, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
+import { MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {hostTool, nodeToolchain} from "../gate/toolchain.ts";
@@ -35,8 +35,8 @@ import { PRIORITIES, RANK_SLICES, rankOfSlice, type Priority } from "../gate/ran
 import { versionedRecord } from "../gate/state-file.ts";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { framedFailureIdentity } from "../gate/failure-identity.ts";
-import { runAsCommand } from "../differential/command-entry/main.ts";
-import { look, newJob, writeOutcome, type Job, type Units, type UnitSpec } from "./background.ts";
+import { isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
+import { newJob, readOutcome, writeOutcome, type Job, type Outcome, type Units, type UnitSpec } from "./background.ts";
 import { Git } from "./git.ts";
 import { layout as defaultLayout } from "./layout.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
@@ -77,18 +77,19 @@ export function candidateDiskCapacity(owned: Readonly<Record<string, string>> | 
  */
 export type StepResult = "PASS" | "FAIL" | "HELD";
 
+type StepVerdict = "green" | "red" | "held";
+
 export type Measurement = {
   commit: string;
   run: string;
   steps: Record<string, StepResult>;
   reasons: Record<string, string>;
-  verdict: "green" | "red" | "held";
   reused?: string[];
   /** Complete canonical failure details, absent when unavailable. */
   failures?: Record<string, string[]>;
-};
+} & ({ verdict: StepVerdict; reason?: never } | { verdict: "interrupted"; reason: string });
 
-export function verdictOf(steps: Record<string, StepResult>): Measurement["verdict"] {
+export function verdictOf(steps: Record<string, StepResult>): StepVerdict {
   const values = Object.values(steps);
   return values.includes("FAIL") ? "red" : values.every(v => v === "PASS") ? "green" : "held";
 }
@@ -228,16 +229,17 @@ function readToolingIdentity(run: string, read: RunText): string[] | undefined {
   try { return toolingFailureIdentity(read(join(run, TOOLING_RAW_LOG)) ?? ""); } catch { return undefined; }
 }
 
+function readMeasurementHold(run: string, read: RunText): string | null {
+  try { return read(join(run, MEASUREMENT_HOLD))?.trim() ?? null; }
+  catch { return "the measurement hold receipt is unreadable"; }
+}
+
 /** What a run's summary says of each requested step; anything it cannot vouch for is held. */
 export function readSummary(run: string, commit: string, requested: readonly string[], unrun: UnrunPolicy = PLATFORMS_UNRUN_OK, read: RunText = runText): Pick<Measurement, "steps" | "reasons" | "failures"> {
   const steps: Record<string, StepResult> = {}, reasons: Record<string, string> = {};
   const hold = (why: string) => { for (const name of requested) { steps[name] = "HELD"; reasons[name] = why; } return { steps, reasons }; };
-  try {
-    const ceiling = read(join(run, MEASUREMENT_HOLD));
-    if (ceiling !== null) return hold(ceiling.trim());
-  } catch {
-    return hold("the measurement hold receipt is unreadable");
-  }
+  const held = readMeasurementHold(run, read);
+  if (held !== null) return hold(held);
   let summary: Summary;
   try {
     const text = read(join(run, "summary.json"));
@@ -268,6 +270,23 @@ export function readSummary(run: string, commit: string, requested: readonly str
   }
   const failures = readFailureIdentities(run, requested.filter(name => steps[name] === "FAIL"), read);
   return { steps, reasons, ...(Object.keys(failures).length ? { failures } : {}) };
+}
+
+/** The supervisor's terminal result takes precedence over any partial gate summary. */
+export function readMeasuredRun(run: string, commit: string, steps: readonly string[], result: Pick<ReturnType<typeof spawnSync>, "status" | "signal">): Measurement {
+  const held = readMeasurementHold(run, runText);
+  if (held !== null) return heldMeasurement(commit, run, steps, held);
+  if (result.status === 124) {
+    return heldMeasurement(commit, run, steps, "full check run stopped at its run bound, and its hold receipt could not be written");
+  }
+  let interruption: string | null;
+  try { interruption = runText(join(run, MEASUREMENT_INTERRUPTION))?.trim() ?? null; }
+  catch { interruption = "the measurement interruption receipt is unreadable"; }
+  if (interruption !== null || result.status === MEASUREMENT_INTERRUPTED_STATUS)
+    return interruptedMeasurement(commit, run, interruption || "the measurement ended before its interruption cause could be recorded");
+  if (result.signal) return interruptedMeasurement(commit, run, `measurement command ended by signal ${result.signal}`);
+  const read = readSummary(run, commit, steps);
+  return { commit, run, ...read, verdict: verdictOf(read.steps) };
 }
 
 export type Gate = {
@@ -305,6 +324,12 @@ export type MeasurementRequest = {
   options: RunOptions & { rank: Priority };
 };
 export type MeasurementJob = { job: Job; request: MeasurementRequest };
+type RecordedInterruption = Pick<Measurement, "commit" | "run" | "steps" | "reasons"> & {
+  verdict: "held"; interrupted: true; reason: string; reused?: never; failures?: never;
+};
+type MeasurementOutcome = Outcome & { request: MeasurementRequest } & (
+  { measurement: Measurement | RecordedInterruption; failure?: never } | { failure: string; measurement?: never }
+);
 
 const REQUEST = "measurement.request.json";
 const OUTCOME = "measurement.outcome.json";
@@ -329,38 +354,100 @@ export function measurementUnit(controller: string, active: MeasurementJob, node
   };
 }
 
-/** A worker publishes only after the gate has returned and drained under its own unit. */
-export function runMeasurementJob(active: MeasurementJob, controller: string | null, gate: Gate): void {
+/** Publish a result or a worker error under the same request identity. */
+function completeMeasurementJob(active: MeasurementJob, work: () => Measurement): void {
   const { job, request } = active;
-  if (!controller || controller !== request.controller) throw Error(`measurement controller code ${controller} does not match request ${request.controller}`);
-  const measurement = gate.run(request.commit, request.steps, request.label, request.lastGreen, request.options);
-  writeOutcome(job.outcome, { status: 0, request, measurement });
+  let measurement: Measurement;
+  try { measurement = work(); }
+  catch (error) {
+    if (isCommandExit(error)) throw error;
+    const failure = String(error);
+    try { writeOutcome(job.outcome, { status: 1, request, failure: failure.trim() ? failure : "worker failed without a diagnostic" }); }
+    catch (publication) { throw new AggregateError([error, publication], `could not publish measurement failure at ${job.outcome}`); }
+    throw error;
+  }
+  // Keep the v1 step list and held verdict. The reader at 56a232013ff8
+  // requires a verdict for each requested step and prints its held reason as
+  // "<step>: interrupted: <cause>". The marker lets current readers recover
+  // the run-level interruption from the same receipt.
+  const recorded = measurement.verdict === "interrupted"
+    ? recordInterruption(measurement.commit, measurement.run, request.steps, measurement.reason) : measurement;
+  writeOutcome(job.outcome, { status: 0, request, measurement: recorded });
 }
 
-/** The unit boundary is authoritative. Incomplete or conflicting receipts hold every requested step. */
-export function measurementResult(active: MeasurementJob, units: Units, now: Date): Measurement | null {
+function measureRequest(request: MeasurementRequest, controller: string | null, gate: Gate): Measurement {
+  if (!controller || controller !== request.controller) throw Error(`measurement controller code ${controller} does not match request ${request.controller}`);
+  return gate.run(request.commit, request.steps, request.label, request.lastGreen, request.options);
+}
+
+/** A worker publishes only after the gate has returned and drained under its own unit. */
+export function runMeasurementJob(active: MeasurementJob, controller: string | null, gate: Gate): void {
+  completeMeasurementJob(active, () => measureRequest(active.request, controller, gate));
+}
+
+/** The unit boundary is authoritative. Conflicting receipts hold every requested step. */
+export function measurementResult(active: MeasurementJob, units: Units, now: Date, startError?: string): Measurement | null {
   const { job, request } = active;
-  const seen = look<{ request: MeasurementRequest; measurement: Measurement }>(job, units, now);
-  if (seen.state === "running") return null;
-  if (seen.state === "lost") {
-    const reason = seen.again ? `measurement unit ${job.unit} ended without an outcome` : `measurement unit ${job.unit}: ${seen.why}`;
-    return heldMeasurement(request.commit, dirname(job.outcome), request.steps, reason);
+  if (units.running(job.unit)) return null;
+  const run = dirname(job.outcome);
+  const hold = (reason: string) => heldMeasurement(request.commit, run, request.steps, `measurement unit ${job.unit} ${reason}`);
+  const malformed = (reason: string) => hold(`has malformed outcome ${job.outcome}: ${reason}`);
+  let outcome: MeasurementOutcome | null;
+  try { outcome = readOutcome<MeasurementOutcome>(job.outcome); }
+  catch (error) { return malformed(String(error)); }
+  if (!outcome) {
+    if (startError) return hold(`did not start: ${startError}`);
+    return interruptedMeasurement(request.commit, run, `measurement unit ${job.unit} is gone and wrote no outcome`);
   }
-  const { outcome } = seen;
+  job.ended = now.toISOString();
+  if (!isDeepStrictEqual(outcome.request, request)) return malformed(`outcome that does not match request ${request.id}`);
+  if (typeof outcome.at !== "string" || !Number.isFinite(Date.parse(outcome.at))) return malformed("invalid completion timestamp");
+  if (outcome.status === 1 && outcome.measurement === undefined && typeof outcome.failure === "string" && outcome.failure.trim()) {
+    job.ended = outcome.at;
+    return hold(`failed: ${outcome.failure}`);
+  }
   const m = outcome.measurement;
-  if (outcome.status !== 0 || !Number.isFinite(Date.parse(outcome.at)) || !isDeepStrictEqual(outcome.request, request) || !m || m.commit !== request.commit
-    || typeof m.run !== "string" || !m.steps || !m.reasons || Object.keys(m.steps).length !== request.steps.length
-    || !request.steps.every(step => ["PASS", "FAIL", "HELD"].includes(m.steps[step]!)) || m.verdict !== verdictOf(m.steps)) {
-    return heldMeasurement(request.commit, dirname(job.outcome), request.steps,
-      `measurement unit ${job.unit} wrote an outcome that does not match request ${request.id}`);
+  const record = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
+  const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === "string");
+  const incomplete = () => malformed(`incomplete worker result for request ${request.id}`);
+  if (outcome.status !== 0 || outcome.failure !== undefined || !m || m.commit !== request.commit
+      || typeof m.run !== "string" || !record(m.steps) || !record(m.reasons)) return incomplete();
+  if ("interrupted" in m) {
+    const invalid = () => malformed(`invalid interruption for request ${request.id}`);
+    if (m.interrupted !== true || m.verdict !== "held" || typeof m.reason !== "string" || !m.reason.trim()
+        || m.reused !== undefined || m.failures !== undefined) return invalid();
+    const expected = recordInterruption(m.commit, m.run, request.steps, m.reason);
+    if (!isDeepStrictEqual(m.steps, expected.steps) || !isDeepStrictEqual(m.reasons, expected.reasons)) return invalid();
+    job.ended = outcome.at;
+    return interruptedMeasurement(m.commit, m.run, m.reason);
+  }
+  const matches = m.verdict === "interrupted" ? typeof m.reason === "string" && !!m.reason.trim()
+      && !Object.keys(m.steps).length && !Object.keys(m.reasons).length && m.reused === undefined && m.failures === undefined
+      : m.reason === undefined && Object.keys(m.steps).length === request.steps.length
+        && request.steps.every(step => ["PASS", "FAIL", "HELD"].includes(m.steps[step]!)) && m.verdict === verdictOf(m.steps);
+  if (!matches) return incomplete();
+  if (Object.values(m.reasons).some(reason => typeof reason !== "string")) return malformed("measurement.reasons must contain string reasons");
+  if (m.reused !== undefined && (!strings(m.reused) || m.reused.some(step => m.steps[step] !== "PASS"))) {
+    return malformed("measurement.reused must be an array of passing step names");
+  }
+  if (m.failures !== undefined && (!record(m.failures) || !Object.values(m.failures).every(strings))) {
+    return malformed("measurement.failures must map step names to arrays of strings");
   }
   job.ended = outcome.at;
   return m;
 }
 
-function heldMeasurement(commit: string, run: string, steps: readonly string[], reason: string): Measurement {
-  return { commit, run, steps: Object.fromEntries(steps.map(step => [step, "HELD"])),
-    reasons: Object.fromEntries(steps.map(step => [step, reason])), verdict: "held" };
+function heldMeasurement(commit: string, run: string, steps: readonly string[], reason: string) {
+  return { commit, run, steps: Object.fromEntries(steps.map(step => [step, "HELD" as const])),
+    reasons: Object.fromEntries(steps.map(step => [step, reason])), verdict: "held" as const };
+}
+
+function recordInterruption(commit: string, run: string, steps: readonly string[], reason: string): RecordedInterruption {
+  return { ...heldMeasurement(commit, run, steps, `interrupted: ${reason}`), interrupted: true, reason };
+}
+
+function interruptedMeasurement(commit: string, run: string, reason: string): Measurement {
+  return { commit, run, steps: {}, reasons: {}, verdict: "interrupted", reason };
 }
 
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
@@ -588,11 +675,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       return heldMeasurement(commit, run, steps, reason);
     }
     if (result.error) log(`the measured gate did not start: ${result.error.message}`);
-    const read = result.status === 124 && !existsSync(join(run, MEASUREMENT_HOLD))
-      ? { steps: Object.fromEntries(steps.map(step => [step, "HELD" as const])),
-          reasons: Object.fromEntries(steps.map(step => [step, "full check run stopped at its run bound, and its hold receipt could not be written"])) }
-      : readSummary(run, commit, steps);
-    return { commit, run, ...read, verdict: verdictOf(read.steps) };
+    return readMeasuredRun(run, commit, steps, result);
   };
   const censusPolicy = (commit: string, culprits: readonly string[], rank: Priority): InventoryPolicy => {
     const source = { root: controller, env: options.env };
@@ -600,7 +683,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const baseline = committedInventory(source, revision, FULL_GATE_RECORD);
       const seen = measure(revision, ["gate-inputs"], "inventory-revert", undefined, rank, undefined, undefined,
         { baseline: { "gate-inputs": baseline }, emit: true, observe: true });
-      if (seen.verdict !== "green") throw Error(`could not observe gate-inputs at ${revision}: ${seen.reasons["gate-inputs"] ?? seen.verdict}; logs ${seen.run}`);
+      if (seen.verdict !== "green") throw Error(`could not observe gate-inputs at ${revision}: ${seen.reason ?? seen.reasons["gate-inputs"] ?? seen.verdict}; logs ${seen.run}`);
       try { return checkedInventoryOutput(seen.run, "gate-inputs").body; }
       catch (error) { throw Error(`no read-only census at ${revision}: ${String(error)}; logs ${seen.run}`); }
     };
@@ -654,7 +737,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       }
       const measureAt = (execute: readonly string[], previous?: RunRecord) => {
         const ran = measure(commit, execute, label, previous, rank, reuse?.tooling, reuse?.countBase, inventory);
-        if (inventory?.unavailableRevert && ran.steps["gate-inputs"] === "FAIL") {
+        if (ran.verdict !== "interrupted" && inventory?.unavailableRevert && ran.steps["gate-inputs"] === "FAIL") {
           ran.steps["gate-inputs"] = "HELD";
           ran.reasons["gate-inputs"] = inventory.unavailableRevert;
           ran.verdict = verdictOf(ran.steps);
@@ -687,10 +770,12 @@ runAsCommand(import.meta.url, () => {
   const [file, ...extra] = process.argv.slice(2);
   if (!file || extra.length) throw Error("measure.ts needs its measurement request file");
   const request = JSON.parse(readFileSync(file, "utf8")) as MeasurementRequest;
-  if (request.version !== 1 || !request.steps.length || !PRIORITIES.includes(request.options.rank)) {
-    throw Error(`invalid measurement request ${file}`);
-  }
-  const controller = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const job = newJob("", join(dirname(file), OUTCOME), new Date());
-  runMeasurementJob({ job, request }, new Git(controller).commit("HEAD"), pinnedGate(defaultLayout(), controller, console.log));
+  completeMeasurementJob({ job, request }, () => {
+    if (request.version !== 1 || !request.steps.length || !PRIORITIES.includes(request.options.rank)) {
+      throw Error(`invalid measurement request ${file}`);
+    }
+    const controller = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+    return measureRequest(request, new Git(controller).commit("HEAD"), pinnedGate(defaultLayout(), controller, console.log));
+  });
 });

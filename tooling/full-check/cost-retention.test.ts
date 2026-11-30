@@ -7,6 +7,7 @@ import {ownMemory} from '../gate/test-memory.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {GateResource} from '../gate/gate-resource.ts';
 import {pruneRawCosts} from './cost-retention.ts';
+import {MEASUREMENT_INTERRUPTION,MEASUREMENT_PROGRESS} from './measure-command.ts';
 import {declaredRunRoots,readKeep} from './keep.ts';
 
 function fixture(t:TestContext){
@@ -62,6 +63,24 @@ test('retains '+control,t=>{
   }
   if(control==='live measurement'||control==='future measurement')writeFileSync(join(run,'measurement-progress.json'),JSON.stringify({version:control==='future measurement'?99:1,live:control==='live measurement'}));
   assert.deepEqual(pruneRawCosts(f.options).removed,[]);assert.ok(existsSync(join(run,'costs','events.jsonl')));
+});
+
+for(const name of ['0','20'])test(`an externally interrupted measurement retains its costs and contributes no completion (${name})`,t=>{
+  const f=fixture(t),run=f.make(name);f.newer();
+  writeFileSync(join(run,MEASUREMENT_PROGRESS),JSON.stringify({version:1,live:false}));
+  writeFileSync(join(run,MEASUREMENT_INTERRUPTION),'scope ended by signal SIGTERM\n');
+  const report=pruneRawCosts(f.options);
+  assert.deepEqual(report.removed,[]);
+  assert.match(report.kept.find(row=>row.run===run)?.reason??'',/interrupted measurement/);
+  for(const kept of [run,...['10','11','12'].map(id=>join(f.runs,id))])assert.ok(existsSync(join(kept,'costs/events.jsonl')));
+});
+
+test('observes an interruption published after raw costs are ranked',t=>{
+  const f=fixture(t),run=f.make('1');f.newer();
+  const report=pruneRawCosts({...f.options,ownership:()=>writeFileSync(join(run,MEASUREMENT_INTERRUPTION),'scope ended by signal SIGTERM\n')});
+  assert.deepEqual(report.removed,[]);
+  assert.match(report.kept.find(row=>row.run===run)?.reason??'',/interrupted measurement/);
+  assert.ok(existsSync(join(run,'costs/events.jsonl')));
 });
 
 for(const guard of ['holder','replacement','summary change','lifecycle change','progress change','symlink','lock'])test('retains raw costs at '+guard+' boundary',t=>{

@@ -12,8 +12,8 @@ import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,uti
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
-import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
+import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admission.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
@@ -59,7 +59,9 @@ test("measurement adoption requires the exact request and a complete matching ve
   const run = join(root, "completed"), measurement = { commit: COMMIT, run, steps: { tests: "PASS" }, reasons: {}, verdict: "green" } as const;
   const gate: Gate = { steps: () => assert.fail("worker already has the steps"), run: () => measurement };
   assert.throws(() => runMeasurementJob(active, "b".repeat(40), gate), /does not match request/);
-  assert.equal(existsSync(job.outcome), false);
+  const failed = measurementResult(active, units, now)!;
+  assert.equal(failed.verdict, "held");
+  assert.match(failed.reasons.tests!, /failed: Error: measurement controller code .* does not match request/);
   const mismatches: Partial<MeasurementRequest>[] = [
     { id: "leftover" }, { controller: "b".repeat(40) }, { commit: "e".repeat(40) },
     { steps: ["tooling"] }, { options: { rank: "full-check", reuseLanding: true } },
@@ -72,8 +74,73 @@ test("measurement adoption requires the exact request and a complete matching ve
   }
   writeOutcome(job.outcome, { status: 0, request, measurement: { ...measurement, steps: {} } });
   assert.equal(measurementResult(active, units, now)?.verdict, "held");
+  for (const body of ['{"version":1,', JSON.stringify({ version: 1, at: now.toISOString(), status: 1, request, failure: {} })]) {
+    writeFileSync(job.outcome, body);
+    const malformed = measurementResult(active, units, now)!;
+    assert.equal(malformed.verdict, "held");
+    assert.ok(malformed.reasons.tests!.includes(`malformed outcome ${job.outcome}`));
+  }
+  const interrupted = { commit: COMMIT, run, verdict: "interrupted", steps: {}, reasons: {}, reason: "measurement scope ended by signal SIGTERM" };
+  writeOutcome(job.outcome, { status: 0, request, measurement: { ...interrupted, steps: { tests: "FAIL" } } });
+  assert.equal(measurementResult(active, units, now)?.verdict, "held");
+  writeOutcome(job.outcome, { status: 0, request, measurement: interrupted });
+  assert.deepEqual(measurementResult(active, units, now), interrupted);
   runMeasurementJob(active, request.controller, gate);
   assert.deepEqual(measurementResult(active, units, now), measurement);
+});
+
+test("an interrupted worker writes a v1 hold for fallback and is adopted at run scope", t => {
+  const { root } = observeFilesystem(t), units = stubUnits();
+  const now = new Date("2026-11-29T08:00:00Z");
+  const active = newMeasurement("nts-test-measurement", root, now, {
+    controller: "a".repeat(40), commit: COMMIT, steps: ["doctests"], label: "core", options: { rank: "full-check" },
+  });
+  const { job, request } = active;
+  const reason = "measurement scope ended by signal SIGTERM";
+  const interrupted = { commit: COMMIT, run: join(root, "completed"), verdict: "interrupted", steps: {}, reasons: {}, reason } as const;
+  runMeasurementJob(active, request.controller, { steps: () => assert.fail("worker already has the steps"), run: () => interrupted });
+  const receipt = JSON.parse(readFileSync(job.outcome, "utf8"));
+  const recorded = {
+    ...interrupted, interrupted: true, verdict: "held",
+    steps: { doctests: "HELD" }, reasons: { doctests: `interrupted: ${reason}` },
+  };
+  assert.deepEqual(receipt, { version: 1, at: receipt.at, status: 0, request, measurement: recorded });
+  assert.deepEqual(measurementResult(active, units, now), interrupted);
+
+  for (const malformed of [{ interrupted: false }, { reason: "" }, { steps: {} }, { reasons: {} }, { verdict: "green" }]) {
+    writeOutcome(job.outcome, { status: 0, request, measurement: { ...recorded, ...malformed } });
+    const result = measurementResult(active, units, now)!;
+    assert.equal(result.verdict, "held");
+    assert.ok(result.reasons.doctests!.includes(`malformed outcome ${job.outcome}: invalid interruption`));
+  }
+});
+
+test("measurement adoption validates optional step evidence before exposing it to probe consumers", t => {
+  const { root } = observeFilesystem(t), units = stubUnits();
+  const now = new Date("2026-11-29T08:00:00Z");
+  const active = newMeasurement("nts-test-tooling-probe", root, now, {
+    controller: "a".repeat(40), commit: COMMIT, steps: ["tooling"], label: "core-probe", options: { rank: "culprit-search", reuseLanding: true },
+  });
+  const { job, request } = active;
+  const pass = { commit: COMMIT, run: join(root, "completed"), steps: { tooling: "PASS" }, reasons: {}, verdict: "green" };
+  const fail = { ...pass, steps: { tooling: "FAIL" }, reasons: { tooling: "failed" }, verdict: "red" };
+  const publish = (measurement: object) => writeOutcome(job.outcome, { status: 0, request, measurement });
+  for (const [field, measurement] of [
+    ["reused", { ...pass, reused: {} }], ["reused", { ...pass, reused: "tooling" }],
+    ["reused", { ...pass, reused: [1] }], ["reused", { ...fail, reused: ["tooling"] }],
+    ["failures", { ...fail, failures: [] }], ["failures", { ...fail, failures: { tooling: "broken.ts" } }],
+    ["failures", { ...fail, failures: { tooling: [null] } }],
+    ["reasons", { ...fail, reasons: { tooling: {} } }],
+  ] as const) {
+    publish(measurement);
+    const result = measurementResult(active, units, now)!;
+    assert.equal(result.verdict, "held");
+    assert.ok(result.reasons.tooling!.includes(`malformed outcome ${job.outcome}: measurement.${field}`));
+  }
+  for (const measurement of [{ ...pass, reused: ["tooling"] }, { ...fail, failures: { tooling: ["broken.ts"] } }]) {
+    publish(measurement);
+    assert.deepEqual(measurementResult(active, units, now), measurement);
+  }
 });
 
 function summary(root:string,value:unknown):string{
@@ -281,9 +348,14 @@ for(const rank of ["culprit-search","full-check"] as const)test(`a ${rank} measu
   assert.equal(progress?.rank,rank);
 });
 
-function observedScope(){
+function observedScope(closeOnKill=false){
   let now=0,started=false,samples=0,killed=false,tick:(()=>void)|undefined;
-  const child=Object.assign(new EventEmitter(),{kill:(signal?:number|NodeJS.Signals)=>{assert.equal(signal,"SIGKILL");killed=true;return true;}});
+  const events=new EventEmitter();
+  const child=Object.assign(events,{kill:(signal?:number|NodeJS.Signals)=>{
+    assert.equal(signal,"SIGKILL");killed=true;
+    if(closeOnKill)events.emit("close",null,signal);
+    return true;
+  }});
   const ready=new PassThrough();
   const status=scopeStatus(child,ready,{
     now:()=>now,asked:0,expired:()=>false,onReady:()=>{started=true;},sample:()=>{samples++;},
@@ -297,7 +369,7 @@ function observedScope(){
 
 test("a scope that never brings the run's command into its slice holds the run at its setup bound, naming the stage, with nothing of the run measured",async t=>{
   rejectLiveTestEffects(t);
-  const scope=observedScope();
+  const scope=observedScope(true);
   scope.advance(MEASUREMENT_SETUP_HANG_MS-1);
   assert.equal(scope.killed(),false);
   scope.advance(MEASUREMENT_SETUP_HANG_MS);
@@ -306,16 +378,33 @@ test("a scope that never brings the run's command into its slice holds the run a
       /full check measurement setup, starting the run's scope nts-full-check-measure-fixture: HostStateError: the run's command did not reach its slice within 30 s/);
     return true;
   });
+  scope.ready();
   assert.deepEqual([scope.started(),scope.samples(),scope.killed()],[false,0,true]);
 });
 
-for(const [what,code,signal,status] of [["exits 3",3,null,3],["is killed by a signal",null,"SIGKILL",1]] as const)test(`a run whose command ${what} ends the measurement with ${status}, unheld`,async t=>{
+test("an external signal before scope readiness still reaches the supervisor",async t=>{
+  rejectLiveTestEffects(t);
+  const scope=observedScope();
+  scope.close(null,"SIGTERM");
+  assert.deepEqual(await scope.status,{code:null,signal:"SIGTERM"});
+  assert.deepEqual([scope.started(),scope.samples(),scope.killed()],[false,0,false]);
+});
+
+test("an ordinary exit before scope readiness still holds setup",async t=>{
+  rejectLiveTestEffects(t);
+  const scope=observedScope();
+  scope.close(143,null);
+  await assert.rejects(scope.status,/systemd-run ended \(exit 143\) before the run's command reached its slice/);
+  assert.deepEqual([scope.started(),scope.samples(),scope.killed()],[false,0,false]);
+});
+
+for(const [what,code,signal] of [["exits 3",3,null],["is killed by a signal",null,"SIGKILL"]] as const)test(`a run whose command ${what} preserves how the scope ended`,async t=>{
   rejectLiveTestEffects(t);
   const scope=observedScope();
   scope.ready();
   assert.ok(scope.started());
   scope.close(code,signal);
-  assert.equal(await scope.status,status);
+  assert.deepEqual(await scope.status,{code,signal});
   assert.deepEqual([scope.samples(),scope.killed()],[1,false]);
 });
 
@@ -650,14 +739,36 @@ test("a platform's programs left unrun pass while the policy lets it stay unrun,
 });
 
 
-test('an interrupted pinned measurement is held and releases its tree lock',t=>{
+test('an interrupted pinned measurement names its cause and releases its tree lock',t=>{
   const f=observedGate(t);
   const {commit}=f.add("99.1.0",{run:()=>spawnResult(null,"","SIGTERM")});
   const result=f.gate.run(commit,["tooling"],"interrupted");
-  assert.equal(result.verdict,"held");
-  assert.deepEqual(result.steps,{tooling:"HELD"});
-  assert.equal(result.reasons.tooling,"the run wrote no summary");
+  assert.equal(result.verdict,"interrupted");
+  assert.deepEqual(result.steps,{});
+  assert.equal(result.reason,"measurement command ended by signal SIGTERM");
   const lock=GateResource.tryAcquire(f.paths.tree+".lock");assert.ok(lock,"synchronous launch releases its tree lock");lock.close();
+});
+
+test('an interruption supersedes partial step failures, and a real cleanup refusal still holds',t=>{
+  const {root}=observeFilesystem(t);
+  const run=summary(root,{identities:{commit:COMMIT},environment:{canonical:true},steps:[{name:"tests",verdict:"FAIL"}]});
+  const reason="measurement scope ended by signal SIGTERM";
+  writeFileSync(join(run,MEASUREMENT_INTERRUPTION),reason+"\n");
+  assert.deepEqual(readMeasuredRun(run,COMMIT,["tests"],{status:MEASUREMENT_INTERRUPTED_STATUS,signal:null}),
+    {commit:COMMIT,run,verdict:"interrupted",steps:{},reasons:{},reason});
+  const refusal="full check measurement cleanup: could not stop slice: Operation refused";
+  writeFileSync(join(run,MEASUREMENT_HOLD),refusal+"\n");
+  for(const exit of [{status:124,signal:"SIGTERM"},{status:null,signal:"SIGTERM"},{status:143,signal:null},
+    {status:MEASUREMENT_INTERRUPTED_STATUS,signal:null}] as const){
+    assert.deepEqual(readMeasuredRun(run,COMMIT,["tests"],exit),
+      {commit:COMMIT,run,verdict:"held",steps:{tests:"HELD"},reasons:{tests:refusal}});
+  }
+});
+
+test('ordinary numeric 130 and 143 exits leave step adjudication to the summary',t=>{
+  const {root}=observeFilesystem(t);
+  const run=summary(root,{identities:{commit:COMMIT},environment:{canonical:true},steps:[{name:"tests",verdict:"FAIL"}]});
+  for(const status of [130,143])assert.equal(readMeasuredRun(run,COMMIT,["tests"],{status,signal:null}).verdict,"red");
 });
 
 test('a pinned measurement that reaches its run bound without a hold receipt is held',t=>{

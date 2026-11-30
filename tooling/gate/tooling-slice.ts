@@ -1,8 +1,9 @@
 // One tooling run owns this hierarchy, including services outside its process group.
-import { spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
+import { setImmediate as yieldToEvents } from "node:timers/promises";
 import { ToolingInstrumentError } from "./step-result.ts";
 import { CPU_WEIGHT, RANK_SLICES, priorityOf, type Priority } from "./ranks.ts";
+import { userManager, userManagerFailure, type UserManagerSpawn } from "./user-manager.ts";
 
 import {RESIDENT_WORKER_COMPONENT,isResidentWorkerComponent} from '../census/worker-identity.ts';
 
@@ -58,10 +59,75 @@ export function toolingSlicePrefix(prefix: string, env: NodeJS.ProcessEnv = proc
   return checkedUnitName(`${name}.service`).slice(0, -8);
 }
 
-export function stopToolingSlice(slice: string): void {
+const cleanup = { phase: "tooling-cleanup" } as const;
+type OwnedSlice = { group: string; populated: () => 0 | 1; remaining?: () => number };
+type SliceDeparture = "stopped" | "stopping" | "check-job" | "unavailable";
+
+/** A missing answer never proves departure. systemd can load an implicit, inactive slice by name. */
+export function toolingSliceDeparture(slice: string, spawn?: UserManagerSpawn, owned?: OwnedSlice): SliceDeparture | undefined {
   toolingSlice({ NTS_TOOLING_SLICE: slice });
-  const stopped = spawnSync("systemctl", ["--user", "stop", slice], { encoding: "utf8" });
-  if (stopped.status !== 0 && !stopped.stderr.includes(`Unit ${slice} not loaded.`)) {
-    throw new ToolingInstrumentError("tooling-cleanup",`tooling cleanup: could not stop ${slice}: ${stopped.stderr || stopped.error?.message}`);
+  const manager = (command: "systemctl" | "busctl", args: string[]) => {
+    const remaining = owned?.remaining ? Math.floor(owned.remaining()) : 30_000;
+    if (remaining <= 0) return;
+    const result = userManager(command, args, { ...cleanup, timeoutMs: remaining, ...(owned?.remaining ? { once: true } : {}) }, spawn);
+    return !result.error && result.status === 0 ? result.stdout : undefined;
+  };
+  try {
+    const state = manager("systemctl", ["show", slice, "-p", "LoadState", "-p", "ActiveState", "-p", "ControlGroup", ...(owned ? ["-p", "Job"] : [])]);
+    if (!state) return "unavailable";
+    const fields = state.trim().split("\n"), loaded = fields.includes("LoadState=loaded");
+    if ((loaded || fields.includes("LoadState=not-found"))
+        && fields.includes("ActiveState=inactive") && fields.includes("ControlGroup=")) return "stopped";
+    if (!loaded || (owned && !fields.includes(`ControlGroup=${owned.group}`) && !fields.includes("ControlGroup="))) return;
+    if (fields.includes("ActiveState=deactivating")) return "stopping";
+    if (!owned || !fields.includes("ActiveState=active") || !fields.includes(`ControlGroup=${owned.group}`)) return;
+    const id = Number(fields.find(field => field.startsWith("Job="))?.slice(4));
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    // The slice already reported a job. A lost lookup or a job that left the
+    // queue requires a fresh unit snapshot to distinguish completion from cancellation.
+    let job: unknown[] | undefined;
+    try {
+      const jobs = manager("busctl", ["--json=short", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager", "ListJobs"]);
+      if (!jobs) return "check-job";
+      const reply = JSON.parse(jobs) as { type: unknown; data: unknown } | null;
+      if (reply?.type !== "a(usssoo)" || !Array.isArray(reply.data) || !Array.isArray(reply.data[0])) return "check-job";
+      job = reply.data[0].find(row => Array.isArray(row) && row[0] === id && row[1] === slice);
+    } catch { return "check-job"; }
+    if (!job) return "check-job";
+    if (job[2] !== "stop") return;
+    try { if (owned.populated() === 0) return "stopping"; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "stopping"; }
+  } catch { return "unavailable"; }
+  return undefined;
+}
+
+/** Follow another caller's stop without adding a job or waiting past the drain budget. */
+export async function settleToolingSliceDeparture(slice: string, owned: OwnedSlice & { remaining: () => number }, spawn?: UserManagerSpawn): Promise<boolean> {
+  let watching = false, stopping = false;
+  while (owned.remaining() >= 1) {
+    const state = toolingSliceDeparture(slice, spawn, owned);
+    if (state === "stopped") return true;
+    if (state === "stopping") stopping = true;
+    if (state === "stopping" || state === "check-job") watching = true;
+    // Once a job was seen, a missed answer cannot settle it.
+    else if (state !== "unavailable" || !watching) return false;
+    await yieldToEvents();
   }
+  return stopping;
+}
+
+export function stopToolingSlice(slice: string, spawn?: UserManagerSpawn): void {
+  toolingSlice({ NTS_TOOLING_SLICE: slice });
+  let failure: string;
+  try {
+    const stopped = userManager("systemctl", ["stop", slice], cleanup, spawn);
+    if (!stopped.error && stopped.status === 0) return;
+    failure = userManagerFailure(stopped);
+  } catch (error) {
+    if (toolingSliceDeparture(slice, spawn) === "stopped") return;
+    throw error;
+  }
+  if (toolingSliceDeparture(slice, spawn) === "stopped") return;
+  throw new ToolingInstrumentError("tooling-cleanup", `tooling cleanup: could not stop ${slice}: ${failure}`);
 }

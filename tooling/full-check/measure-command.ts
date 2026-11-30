@@ -1,4 +1,4 @@
-import {runAsCommand} from "../differential/command-entry/main.ts";
+import {registerCommandCloser,runAsCommand} from "../differential/command-entry/main.ts";
 // The full check owns its run bound even when it measures an old runner.
 //
 // **The run is held when it stops progressing, never because it was slowed.**
@@ -56,9 +56,11 @@ import { isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
-import { populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
-import { stopToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
+import { cgroupDrainBudget, populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
+import { settleToolingSliceDeparture, stopToolingSlice, toolingSlice, toolingSliceDeparture } from "../gate/tooling-slice.ts";
 import { hostObservations } from "../gate/host-observations.ts";
+import { durableBytes } from "../gate/durable-record.ts";
+import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { alive, LEDGER_DIR, LEDGER_ENV, ledgerGrowth, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
@@ -70,6 +72,8 @@ import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/
 
 
 export const MEASUREMENT_HOLD = "measurement-hold.txt";
+export const MEASUREMENT_INTERRUPTION = "measurement-interruption.txt";
+export const MEASUREMENT_INTERRUPTED_STATUS = 125;
 export const MEASUREMENT_PROGRESS = "measurement-progress.json";
 const SAMPLE_MS = 1000;
 const RECEIPT_MS = 5000;
@@ -183,6 +187,8 @@ export class MeasurementBound {
   }
 }
 
+type ScopeExit = { code: number | null; signal: NodeJS.Signals | null };
+
 /** Ready is observed by the pipe, and the setup deadline belongs only to that pipe. */
 export async function scopeStatus(child:{
   once(event:"error",listener:(error:Error)=>void):unknown;
@@ -194,12 +200,13 @@ export async function scopeStatus(child:{
   sample:()=>void;
   expired:()=>boolean;
   watch:(sample:()=>void)=>()=>void;
-}):Promise<number>{
-  let running=false;
+}):Promise<ScopeExit>{
+  let running=false,timedOut=false;
   let stop=()=>{};
   try {
-    return await new Promise<number>((resolve,reject)=>{
+    return await new Promise<ScopeExit>((resolve,reject)=>{
       ready.once("data",()=>{
+        if(timedOut)return;
         running=true;
         fx.onReady();
         fx.sample();
@@ -209,13 +216,14 @@ export async function scopeStatus(child:{
         if(fx.expired())return;
         if(running){fx.sample();return;}
         if(fx.now()-fx.asked<MEASUREMENT_SETUP_HANG_MS)return;
+        timedOut=true;
         stop();
-        child.kill("SIGKILL");
         reject(new HostStateError("tooling-setup",`the run's command did not reach its slice within ${MEASUREMENT_SETUP_HANG_MS / 1000} s of asking the user manager for its scope`));
+        child.kill("SIGKILL");
       });
       child.once("error",reject);
-      child.once("close",(code,signal)=>running?resolve(code??1)
-        :reject(new ToolingInstrumentError("tooling-setup",`systemd-run ended (${signal??`exit ${code}`}) before the run's command reached its slice`)));
+      child.once("close",(code,signal)=>running||signal?resolve({code,signal})
+        :reject(new ToolingInstrumentError("tooling-setup",`systemd-run ended (exit ${code}) before the run's command reached its slice`)));
     });
   } finally { stop(); }
 }
@@ -232,15 +240,19 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   // The line this controller admits the run in, and the ledger the run's own code reserves in.
   const line = env[LEDGER_ENV] ?? LEDGER_DIR, ledger = env[LEDGER_ENV] ?? runLedger(run);
   const writer = processIdentity(process.pid)!;
+  const publish = (file: string, reason: string): boolean => {
+    try { durableBytes(join(run, file), reason + "\n"); return true; }
+    catch (error) { console.error(`full check measurement receipt ${file}:`, error); return false; }
+  };
+  let expired = false, held: string | null = null, holdWritten = false;
   const hold = (reason: string) => {
     console.error(reason);
-    try { writeFileSync(join(run, MEASUREMENT_HOLD), reason + "\n"); }
-    catch (error) { console.error("full check measurement receipt:", error); }
+    held = reason;
+    holdWritten = publish(MEASUREMENT_HOLD, reason) || holdWritten;
   };
-  let expired = false, held: string | null = null;
   const expire = (reason: string) => {
     if (expired) return;
-    expired = true; held = reason;
+    expired = true;
     hold(reason);
     try { stopToolingSlice(slice); }
     catch (error) { console.error("full check run bound could not stop its slice:", error); }
@@ -299,11 +311,30 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     // Each sample's cgroup reading and peak: a bound may stop the slice before the end is written.
     follow?.observe(group); followPeak();
     if (reason) expire(reason);
-    if (expired || now - written >= RECEIPT_MS) { receipt(!expired); written = now; }
+    if (expired || now - written >= RECEIPT_MS) { receipt(true); written = now; }
   };
   let acquired=false;
   let status = 124;
-  let cleanupFailed = false;
+  let failed = false;
+  let interruption: string | undefined;
+  let remaining: (() => number) | undefined;
+  const owned = () => ({ group, populated: () => populated(group) });
+  const noticeDeparture = () => {
+    interruption ??= `measurement slice ${slice} stopped before the measurement finished`;
+  };
+  const settleDeparture = async () => {
+    if (acquired && await settleToolingSliceDeparture(slice, { ...owned(), remaining: remaining ??= cgroupDrainBudget(host.now) })) noticeDeparture();
+    return interruption !== undefined;
+  };
+  const observe = () => {
+    if (interruption) return;
+    try { sample(); }
+    catch (error) {
+      const state = acquired ? toolingSliceDeparture(slice, undefined, owned()) : undefined;
+      if (state === "stopped") noticeDeparture();
+      else if (!state || state === "unavailable") expire(`full check run bound cannot observe its slice: ${String(error)}`);
+    }
+  };
   // The setup stage reached, which a setup that ends without the run names.
   let stage = "finding its own unit";
   // The trial's follow of the run's start, and the most its slice has held.
@@ -312,6 +343,34 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     try { if (group) peak = Math.max(peak ?? 0, host.cgroupMemoryPeak(group)); } catch { /* evidence only: the last reading stands */ }
     return peak;
   };
+  const stop = () => {
+    try { if (acquired) stopToolingSlice(slice); }
+    catch (error) {
+      failed = true;
+      if (!expired) hold(`full check measurement cleanup: ${String(error)}`);
+    }
+  };
+  const cancelled = new AbortController();
+  const closed = Promise.withResolvers<void>();
+  registerCommandCloser("full check measurement", {
+    cancel: reason => {
+      if (reason.kind !== "signal") return;
+      interruption ??= `measurement supervisor received signal ${reason.signal}`;
+      cancelled.abort(reason.signal);
+      stop();
+    },
+    close: async () => {
+      await closed.promise;
+      // Raw-cost retention can see progress turn terminal as soon as the
+      // writer leaves. Publish any contrary evidence before that transition.
+      let terminal = expired || failed ? holdWritten : true;
+      if (!expired && !failed && interruption) {
+        console.error(`full check measurement interrupted: ${interruption}`);
+        terminal = publish(MEASUREMENT_INTERRUPTION, interruption);
+      }
+      if (terminal) receipt(false);
+    },
+  });
   try {
     const owner = requireOwnUnit();
     // The run starts when the machine's line lets it, before anything of it exists.
@@ -319,7 +378,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     const machine = line === LEDGER_DIR;
     // Its start counts what the line's admitted jobs are still expected to
     // take; its own growth is in its run folder's ledger, which the line does not read (#1201).
-    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, growth: () => ledgerGrowth(line, host), report: message => console.error(message),
+    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, signal: cancelled.signal, growth: () => ledgerGrowth(line, host), report: message => console.error(message),
       ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
         sample: () => trialSample(host) } : {}) });
     // The measurement competes for CPU at its rank, and the scope's processes,
@@ -334,9 +393,9 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     stage = "placing its OOM score";
     placeForOom(rank, line => console.error(line));
     stage = `starting the run's scope ${unit}`;
-    // Preserve the candidate's receipt and its open description of the tree lock.
-    const inherited: (number | "inherit" | null)[] = process.env.NTS_GATE_LOCK_FD === "8"
-      ? ["inherit", "inherit", "inherit", 3, null, null, null, null, 8] : ["inherit", "inherit", "inherit"];
+    // Observe and relay the candidate's receipt. Preserve its tree lock.
+    const inherited: (number | "inherit" | "pipe" | null)[] = process.env.NTS_GATE_LOCK_FD === "8"
+      ? ["inherit", "inherit", "inherit", "pipe", null, null, null, null, 8] : ["inherit", "inherit", "inherit"];
     const stdio: (number | "inherit" | "pipe" | null)[] = [...inherited, ...Array<null>(READY_FD - inherited.length).fill(null), "pipe"];
     // The scope's process says it is in the slice, then becomes the command,
     // whose exit status and signals are its own.
@@ -347,41 +406,53 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
       `--property=BindsTo=${owner}`, `--property=After=${owner}`,
       "--", "sh", "-c", `printf r >&${READY_FD}; exec ${READY_FD}>&-; exec "$@"`, "sh", ...command], { stdio });
     const ready = (child.stdio as readonly (Readable | Writable | null | undefined)[])[READY_FD] as Readable;
-    status = await scopeStatus(child,ready,{
+    let candidate = "";
+    (child.stdio[3] as Readable | null | undefined)?.setEncoding("utf8").on("data", (text: string) => { candidate += text; });
+    const exit = await scopeStatus(child,ready,{
       now:()=>host.now(),asked,expired:()=>expired,
       onReady:()=>{
         bound = new MeasurementBound(bounds, host.now()); stage = "running";
       },
-      sample:()=>{
-        try { sample(); }
-        catch (error) { expire(`full check run bound cannot observe its slice: ${String(error)}`); }
-      },
+      sample:observe,
       watch:tick=>{const timer=setInterval(tick,SAMPLE_MS);return ()=>clearInterval(timer);},
     });
-    if (!expired) sample();
-    follow?.observe(group);
+    status = exit.code ?? 1;
+    const signal = exit.signal ?? (candidate ? candidateExitReceipt(candidate).signal : null);
+    if (signal) interruption ??= `measurement scope ${unit}.scope ended by signal ${signal}${bound ? "" : " before reporting readiness"}`;
+    if (candidate) writeFileSync(3, candidate);
+    remaining = cgroupDrainBudget(host.now);
+    if (!expired && !interruption) {
+      try { sample(); }
+      catch (error) {
+        if (!await settleDeparture()) expire(`full check run bound cannot observe its slice: ${String(error)}`);
+      }
+    }
     // The candidate process owns resolution services. Give them time to
     // observe its exit and publish their cleanup before removing the slice.
-    if (!expired) await waitForEmptyCgroup(() => expired ? 0 : populated(group));
-    if (status === 124) status = 1;
+    if (!expired && !interruption) {
+      await waitForEmptyCgroup(() => interruption ? 0 : populated(group), undefined, remaining);
+      if (!interruption) await settleDeparture();
+    }
   } catch (error) {
-    cleanupFailed = true;
-    if (!expired) hold(measurementFailure(stage,error));
+    if (!expired && !interruption && !await settleDeparture()) {
+      failed = true;
+      hold(measurementFailure(stage,error));
+    }
   } finally {
-    receipt(false);
-    // Before the slice goes, failed or held runs included; a slice a bound
-    // already stopped ends with what its samples last read.
-    follow?.observe(group);
-    follow?.end(followPeak());
-    try { if(acquired)stopToolingSlice(slice); }
-    catch (error) {
-      cleanupFailed = true;
-      if (!expired) hold(`full check measurement cleanup: ${String(error)}`);
+    try {
+      // Before the slice goes, failed or held runs included; a slice a bound
+      // already stopped ends with what its samples last read.
+      follow?.observe(group);
+      follow?.end(followPeak());
+      stop();
+    } finally {
+      closed.resolve();
     }
   }
   // 124 is reserved for a held measurement if its receipt could not be written.
-  if (expired || cleanupFailed) return 124;
-  return status;
+  if (expired || failed) return 124;
+  if (interruption) return MEASUREMENT_INTERRUPTED_STATUS;
+  return status === 124 || status === MEASUREMENT_INTERRUPTED_STATUS ? 1 : status;
 }
 
 runAsCommand(import.meta.url,async()=>{

@@ -757,10 +757,13 @@ A replacement controller adopts the measurement by name before starting work
 on the gate tree. It waits while the unit runs and applies a completed
 outcome to the original commit and step list when the receipt matches the
 saved request. A missing or mismatched outcome holds the run and is retried
-through the usual held-run route. The measurement holds a shared lock on its
-own source tree, pinned at the controller revision in the request. The hourly
-count names its owner or reports that the slot is available for reuse. The next
-measurement repins the same slot through Git after the previous unit is gone.
+through the usual held-run route. An outside stop is recorded as
+`interrupted: <cause>` with no step attribution, and a fallback controller
+that predates the interruption marker shows `<step>: interrupted: <cause>`.
+The measurement holds a shared lock on its own source tree, pinned at the
+controller revision in the request. The hourly count names its owner or reports
+that the slot is available for reuse. The next measurement repins the same slot
+through Git after the previous unit is gone.
 The controller and measurement code trees contain only sources and input links.
 Measurement uses the full check's existing build target.
 

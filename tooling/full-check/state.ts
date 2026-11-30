@@ -32,6 +32,8 @@ export type RunRecord = {
   ended_at?: string;
   failed: string[];
   reason?: string;
+  /** The run was interrupted. The v2 verdict stays held so older controllers retry it. */
+  interrupted?: true;
   /** What the culprit search made of a red run, and when. Held searches keep their probe history until resumed and decided. */
   search?: { result: string; at: string; probe_runs?: string[] };
   /** A green run's pending cases, accepted changes and native refresh requests, as its checks listed them (tooling/records/pending.ts's listedIn). */

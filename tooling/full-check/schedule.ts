@@ -2,6 +2,7 @@
 // A completed run of the same verified ending after the nightly slot answers
 // that night. All dates and observations come from the caller.
 import type { Priority } from "../gate/memory-ledger.ts";
+import type { RunRecord } from "./state.ts";
 
 export type Schedule = { nightly: string };
 
@@ -32,7 +33,7 @@ export function wideMemoryWaiter(waiting: readonly { priority: Priority; live: b
 
 /** Eligibility does not consume a start: only the actual run changes last. */
 export function wideDecision(options: {
-  schedule: Schedule; last?: { commit: string; at: string; ended_at?:string; verdict?:'green'|'red'|'held' }; verified: string | null;
+  schedule: Schedule; last?: Pick<RunRecord, "commit" | "at" | "ended_at"> & Partial<Pick<RunRecord, "verdict">>; verified: string | null;
   since: string; now: Date; busy: string | null; hardBusy?:string|null;
 }): WideDecision {
   const { schedule, last, verified, now, busy } = options;

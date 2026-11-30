@@ -39,7 +39,7 @@ import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
 import {Git} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
-import {censusFailureIdentity,readFailureIdentities,readSummary,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
+import {censusFailureIdentity,newMeasurement,readFailureIdentities,readSummary,runMeasurementJob,TOOLING_RAW_LOG,verdictOf} from './measure.ts';
 import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
@@ -53,7 +53,7 @@ import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
-import { systemdUnits } from "./background.ts";
+import { systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
@@ -174,7 +174,7 @@ for (const fault of ["submission", "notification"] as const) test(`a controller 
   assert.equal(final.tasks.some(task => task.line.includes("issue #42 was told and reopened")), fault === "notification");
 });
 
-test("a lost core unit is held and the normal core retry measures afresh", async t => {
+test("a lost core unit records an interruption and the normal core retry measures afresh", async t => {
   const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
   const original = repo.commit({"a.txt": "before"}, "before");
   repo.git.run(["update-ref", "refs/heads/verified", original]);
@@ -187,9 +187,11 @@ test("a lost core unit is held and the normal core retry measures afresh", async
   units.stop(TEST_MEASUREMENT);
   const restarted = detached(harness(repo, gate, { units, now }), original);
   assert.equal(await cycle(restarted), "core");
-  const held = readState(repo.layout.state).core.last_run!;
-  assert.equal(held.verdict, "held");
-  assert.match(held.reason!, /measurement unit nts-test-full-check-gate ended without an outcome/);
+  const wire = JSON.parse(readFileSync(repo.layout.state, "utf8")) as { core: { last_run: unknown } };
+  assert.deepEqual(wire.core.last_run, {
+    commit: candidate, run: dirname(active.job.outcome), at: now.toISOString(), verdict: "held", failed: [], interrupted: true,
+    reason: "interrupted: measurement unit nts-test-full-check-gate is gone and wrote no outcome",
+  });
   assert.equal(repo.git.commit("verified"), original);
   assert.equal(await cycle(restarted), "idle");
   assert.equal(units.specs.length, 1);
@@ -207,6 +209,31 @@ test("a lost core unit is held and the normal core retry measures afresh", async
   // wait has no timer and cannot publish from its obsolete state snapshot.
   void abandoned;
   void retried;
+});
+
+for (const restart of [false, true]) test(`a ${restart ? "restarted" : "live"} controller adopts the measurement worker's failure diagnostic`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const verified = repo.commit({ "a.txt": "before" }, "before");
+  repo.git.run(["update-ref", "refs/heads/verified", verified]);
+  const candidate = repo.commit({ "a.txt": "candidate" }, "candidate");
+  const now = new Date("2026-11-06T12:00:00Z"), resume = Promise.withResolvers<void>();
+  const fx = detached(harness(repo, gate, { units, now }), verified);
+  if (!restart) fx.measurement!.wait = () => resume.promise;
+  const live = cycle(fx);
+  await waitFor("the measurement unit to start", () => units.running(TEST_MEASUREMENT));
+  const active = readState(repo.layout.state).measurement!;
+  const failure = `measurement controller code ${candidate} does not match request ${verified}`;
+  units.finish(TEST_MEASUREMENT, () => assert.throws(() => runMeasurementJob(active, candidate, gate), { message: failure }));
+  resume.resolve();
+  const result = await (restart ? cycle(detached(harness(repo, gate, { units, now }), verified)) : live);
+  assert.equal(result, "core");
+  const final = readState(repo.layout.state);
+  assert.equal(final.core.last_run?.verdict, "held");
+  assert.ok(final.core.last_run?.reason?.includes(failure), JSON.stringify(final.core.last_run));
+  assert.deepEqual(final.core.last_run?.failed, []);
+  assert.deepEqual(gate.measured, []);
+  assert.equal(final.measurement, undefined);
+  assert.equal(repo.git.commit("verified"), verified);
 });
 
 test("a restarted culprit search adopts its exact fresh probe without measuring main again", async t => {
@@ -240,9 +267,39 @@ test("a restarted culprit search adopts its exact fresh probe without measuring 
   void abandoned;
 });
 
-for (const independent of [true, false]) test(independent
-  ? "a killed full-check controller leaves the promoted core running for its replacement to adopt"
-  : "the old controller-owned measurement boundary loses the promoted core when the controller is killed", async t => {
+test("a restarted controller consumes a tooling probe with malformed reuse evidence", async t => {
+  const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
+  const commit = repo.commit({ "a.txt": "candidate" }, "candidate");
+  const now = new Date("2026-11-06T12:00:00Z"), steps = ["tooling"];
+  const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, now, {
+    controller: commit, commit, steps, label: "core-probe", options: { rank: "culprit-search", reuseLanding: true },
+  });
+  const state = emptyState();
+  state.measurement = { ...active, owner: { slot: "fixture", base: commit, reverts: [], steps } };
+  state.now = { doing: "probe", commit, since: now.toISOString() };
+  writeState(repo.layout.state, state);
+  writeOutcome(active.job.outcome, { status: 0, request: active.request, measurement: {
+    commit, run: join(repo.layout.runs, "completed-probe"), steps: { tooling: "PASS" }, reasons: {}, verdict: "green", reused: {},
+  } });
+  const restarted = detached(harness(repo, gate, { units, now }), commit);
+  restarted.restartTarget = () => commit;
+  assert.equal(await cycle(restarted), "restart");
+  const after = readState(repo.layout.state);
+  assert.equal(after.measurement, undefined);
+  assert.equal(after.now, undefined);
+  assert.deepEqual(after.probes, []);
+  assert.equal(await cycle(restarted), "restart");
+  const diagnostics = restarted.lines.filter(line => line.includes(active.job.outcome));
+  assert.deepEqual(diagnostics, [`probe at ${commit.slice(0, 12)} held: tooling: measurement unit ${TEST_MEASUREMENT} has malformed outcome ${active.job.outcome}: measurement.reused must be an array of passing step names`]);
+  assert.deepEqual(gate.measured, []);
+});
+
+for (const mode of ["adopt", "controller-owned", "external-stop"] as const) test({
+  adopt: "a killed full-check controller leaves the promoted core running for its replacement to adopt",
+  "controller-owned": "the old controller-owned measurement boundary loses the promoted core when the controller is killed",
+  "external-stop": "a restarted full-check controller records an externally stopped measurement without blaming a step",
+}[mode], async t => {
+  const independent = mode !== "controller-owned";
   const repo = scratchRepo(t, "full-check-owner");
   const code = repo.git(["rev-parse", "HEAD"]);
   repo.git(["update-ref", "refs/heads/verified", code]);
@@ -262,15 +319,15 @@ for (const independent of [true, false]) test(independent
   const stop = (unit: string) => { ctl("stop", unit + ".service"); };
   t.after(() => { stop(controller); stop(worker); });
   const memory = ownMemory(join(repo.dir, "observations"));
-  writeFileSync(packet, JSON.stringify({ go, ready, done, adopted, applied, log, layout, slice, code, candidate, worker, independent, env, memory }));
+  writeFileSync(packet, JSON.stringify({ go, ready, done, adopted, applied, log, layout, slice, code, candidate, worker, independent, mode, env, memory }));
   writeFileSync(driver, generatedJavaScript(`
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAsCommand } from ${JSON.stringify(new URL("../differential/command-entry/main.ts", import.meta.url).href)};
-import { cycle, waitForControllerCycle } from ${JSON.stringify(new URL("./service.ts", import.meta.url).href)};
-import { runMeasurementJob, readSummary, verdictOf } from ${JSON.stringify(new URL("./measure.ts", import.meta.url).href)};
+import { cycle, fullCheckStatus, statusText, waitForControllerCycle } from ${JSON.stringify(new URL("./service.ts", import.meta.url).href)};
+import { runMeasurementJob, readMeasuredRun } from ${JSON.stringify(new URL("./measure.ts", import.meta.url).href)};
 import { Git } from ${JSON.stringify(new URL("./git.ts", import.meta.url).href)};
 import { readState } from ${JSON.stringify(new URL("./state.ts", import.meta.url).href)};
 import { systemdUnits } from ${JSON.stringify(new URL("./background.ts", import.meta.url).href)};
@@ -297,12 +354,10 @@ runAsCommand(import.meta.url, async () => {
         fileURLToPath(new URL(${JSON.stringify(new URL("./measure-command.ts", import.meta.url).href)})),
         "60", "none", "none", run, slice, options.rank, process.execPath, script, "payload", packet,
       ], { env: { ...p.env, ...p.memory }, stdio: "inherit" });
-      if (invoked.status !== 0) throw Error("fixture measurement stopped: " + (invoked.signal ?? invoked.status));
-      durableRecord(join(run, "summary.json"), {
+      if (invoked.status === 0) durableRecord(join(run, "summary.json"), {
         identities: { commit }, environment: { canonical: true }, steps: [{ name: "tests", verdict: "PASS" }],
       });
-      const summary = readSummary(run, commit, steps);
-      return { commit, run, ...summary, verdict: verdictOf(summary.steps) };
+      return readMeasuredRun(run, commit, steps, invoked);
     },
   };
   if (role === "payload") {
@@ -333,6 +388,14 @@ runAsCommand(import.meta.url, async () => {
   };
   let did = await cycle(fx);
   if (role === "restart") {
+    if (p.mode === "external-stop") {
+      const state = readState(layout.state);
+      console.log(statusText(fullCheckStatus(state, {
+        main: p.candidate, verified: p.code, unverified: null, landedAt: () => "", controller: null, count: null, now: fx.now(),
+      })));
+      writeFileSync(p.applied, did);
+      return;
+    }
     if (did !== "idle") throw Error("the in-flight unit must take precedence over new work: " + did);
     durableRecord(p.adopted, readState(layout.state).measurement);
     while (did === "idle") {
@@ -382,6 +445,30 @@ runAsCommand(import.meta.url, async () => {
   assert.equal(pid(), workerPid);
   assert.equal(ctl("show", payload.scope, "--property=ActiveState", "--value").stdout.trim(), "active");
   assert.equal(existsSync(active!.job.outcome), false);
+  if (mode === "external-stop") {
+    const measuredSlice = progress()!.group.split("/").at(-1)!;
+    const stopped = ctl("stop", measuredSlice);
+    assert.equal(stopped.status, 0, stopped.stderr);
+    await waitFor("the measurement unit to publish its interrupted outcome", () => !units.running(worker), { timeoutMs: 30_000 });
+    assert.equal(existsSync(active!.job.outcome), true, "the worker recorded the result of stopping the slice");
+    assert.equal(ctl("show", payload.scope, "--property=ActiveState", "--value").stdout.trim(), "inactive");
+    launch("restart");
+    await waitFor("the restarted controller to record the interruption", () => existsSync(applied), { timeoutMs: 30_000 });
+    const final = readState(layout.state);
+    assert.equal(readFileSync(applied, "utf8"), "core");
+    assert.equal(final.core.last_run?.verdict, "held", JSON.stringify(final.core.last_run));
+    assert.equal(final.core.last_run?.interrupted, true);
+    const reason = `measurement slice ${measuredSlice} stopped before the measurement finished`;
+    assert.equal(final.core.last_run?.reason, `interrupted: ${reason}`);
+    assert.deepEqual(final.core.last_run?.failed, []);
+    assert.equal(final.measurement, undefined);
+    assert.equal(existsSync(done), false);
+    assert.equal(repo.git(["rev-parse", "verified"]), code);
+    const output = readFileSync(log, "utf8");
+    assert.ok(output.includes(`core: last interrupted: ${reason}`), output);
+    assert.doesNotMatch(output, /tests:|core held|could not stop/);
+    return;
+  }
   const newer = repo.commit({ "candidate.txt": "second\n" }, "new main during adopted core");
   launch("restart");
   await until("the restarted controller to adopt the live unit", () => existsSync(adopted));
@@ -645,6 +732,7 @@ test('disk-full core results hold without a culprit and retry normally after own
   gate.steps=()=>({all:['tests','doctests'],wide:[]});
   gate.run=(...args)=>{
     const measurement=ordinary(...args);
+    assert(measurement.verdict !== "interrupted");
     // A step that met a full disk: its own error was ENOSPC.
     if(capacity.reading(join(repo.root,'target')).admitted)return measurement;
     {
@@ -846,6 +934,7 @@ for (const raced of [true, false]) test(raced
   gate.run = (...args) => {
     const [commit] = args;
     const ran = check(...args);
+    assert(ran.verdict !== "interrupted");
     const baseline = parseFullGateRecord(JSON.parse(repo.git.output(["show", `${commit}:${FULL_GATE_RECORD}`])));
     const tracked = repo.git.try(["show", `${commit}:${path}`]).status === 0;
     const census = collectFullGateCensus(tracked ? [path] : [], () => ({ full: true, reasons: ["fixture"] }), []);
@@ -889,6 +978,7 @@ test("a test262 records regression is reverted even when its commit carries cens
   const check = gate.run.bind(gate);
   gate.run = (...args) => {
     const ran = check(...args);
+    assert(ran.verdict !== "interrupted");
     const [commit, steps] = args;
     if (!steps.includes(step) || !repo.git.output(["show", `${commit}:${record}`]).includes("regressed")) return ran;
     return { ...ran, steps: { ...ran.steps, [step]: "FAIL" }, reasons: { [step]: "recorded row regressed" }, verdict: "red" };
@@ -1141,6 +1231,7 @@ test("a search that could not finish is taken up again half an hour later, keepi
   let calls = 0;
   gate.run = (commit, steps, label) => {
     const m = run(commit, steps, label);
+    assert(m.verdict !== "interrupted");
     if (++calls !== 2) return m;
     const held = Object.fromEntries(steps.map(step => [step, "HELD" as const]));
     return { ...m, steps: held, reasons: Object.fromEntries(steps.map(step => [step, "INSTRUMENT: memory"])), verdict: "held" };
@@ -1367,6 +1458,7 @@ test("every probe runs only the red run's failed tooling files, and narrowed ver
 function toolingFilesGate(repo: Repository, base: FakeGate, afterCore?: () => void): FakeGate {
   return { ...base, run(commit, steps, label, lastGreen, options) {
     const m = base.run(commit, steps, label, lastGreen, options);
+    assert(m.verdict !== "interrupted");
     if (label === "core" && afterCore) afterCore();
     if (!steps.includes("tooling")) return m;
     const present = repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", "tooling/"]).split("\n").filter(Boolean);
