@@ -9,17 +9,12 @@ import { gitArguments } from "../gate/git-arguments/main.ts";
 import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
 import { isToolingTest } from "../gate/tooling-discovery.ts";
 import { selectRange } from "../gate/owed-range.ts";
-import { covering, rustSourceCrate, rustCompileInputs, inCorpus, LANDING } from "../gate/owed.mjs";
+import { inCorpus, LANDING } from "../gate/owed.mjs";
 import { STEPS } from "../gate/step-table.mjs";
 import type { Selected } from "./service.ts";
 import { costLookup, landingSelection, owedReach, owedToolingScope, readBaseline, readLandingCosts, readToolingSlow, recompilesRust, testsShare, type Budget, type StepRow, type Table, type ToolingScope } from "./selection.ts";
 
 const ROWS = new Map<string, StepRow>((STEPS as StepRow[]).map(row => [row.name, row]));
-
-/** Whether a path is compiled into a crate: in one, or in a directory one includes. */
-export function inCrate(path: string): boolean {
-  return rustSourceCrate(path) !== null || covering(rustCompileInputs(), path).size > 0;
-}
 
 /** A committed file's text, or null when the commit has none. */
 function committedText(root: string, revision: string, path: string): string | null {
@@ -46,7 +41,8 @@ export function ruleSelect(root: string, costs: string, budget: Budget, testCost
     const range = selectRange(root, `${base}..${tip}`);
     const catalogue = range.views[range.views.length - 1]!.catalogue;
     const rules = range.views.flatMap(view => view.rules);
-    const kind = recompilesRust(paths, inCrate) ? "rust" as const : "other" as const;
+    const compilePaths = new Set(range.views.flatMap(view => view.rustCompilePaths ?? []));
+    const kind = recompilesRust(paths, path => compilePaths.has(path)) ? "rust" as const : "other" as const;
     const baseline = (() => { try { return readBaseline(readFileSync(join(root, "tooling/gate/times.tsv"), "utf8")); } catch { return new Map(); } })();
     // Only a change that owes the tooling step has a scope or slow deferrals.
     const tooling = landingToolingScope(root, base, tip, range.checks.steps, range.checks.tooling ?? null);

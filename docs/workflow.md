@@ -149,9 +149,10 @@ tests are owed by `compiler/`, `runtime/`, Rust sources, Cargo's manifests,
 lock and configuration, the toolchain pin, format and lint configuration, and
 files named by a Cargo build or Rust include. An explicit build watch covers
 its declared paths. Cargo's default watch covers its package when its build
-emits no path watch. A path the Rust tests read at run time owes the tests
-alone, through `tooling/gate/rust-runtime-inputs.json`'s declarations and the
-modules they import, walked fresh like any step's entries.
+emits no path watch. Landing estimates use compile readers from the same
+committed endpoints that select the checks. A path the Rust tests read at run
+time owes the tests alone, through `tooling/gate/rust-runtime-inputs.json`'s
+declarations and the modules they import, walked fresh like any step's entries.
 Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
@@ -2652,8 +2653,10 @@ the first node task.
 - **Cargo data is attributed to its readers.** A Rust include names its
   exact file. A non-Rust file in a tooling package owes Rust checks through
   its build or runtime reader. Cargo's default package watch still applies
-  when a build emits no path watch. Package-local runtime endpoints need a
-  declaration even when another rule owes their target.
+  when a build emits no path watch. An unmodeled build watch fails by name.
+  Landing cost buckets read compile ownership from the committed endpoints.
+  Package-local runtime endpoints need a declaration even when another rule
+  owes their target.
   ([log](records/notebooks/decisions-log.md#cargo-data-follows-its-readers-11-30)).
 
 - **Derived gate inventories follow their check owners** (11-30). The landing

@@ -5512,4 +5512,5 @@ package whose build emits no path watch. The benchmark and compiler source
 digests use the production source recipes, with historical pins checked
 against the recipe at their measured revision. The wide Rust input audit
 requires package-local runtime declarations independently of other selection
-rules. A wide red goes to culprit search.
+rules. A wide red goes to culprit search. Landing estimates use the compile
+ownership reported by the two committed endpoints of the selection.

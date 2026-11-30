@@ -356,13 +356,13 @@ export function costLookup(own: ReadonlyMap<string, Measured>, baseline: Readonl
 }
 
 /**
- * Whether a change recompiles Rust: a path in a crate, in a directory a crate
- * compiles in (`include_str!`), a Rust source, or the toolchain and lock
- * files. Third-party sources count: tsrs is a path dependency, not a member.
+ * Whether a change recompiles Rust: owned compile inputs from the committed
+ * endpoints, Rust sources, or the toolchain and lock files.
+ * Third-party sources count: tsrs is a path dependency, not a member.
  * Only the estimate reads this; what runs is the rules' answer.
  */
-export function recompilesRust(paths: readonly string[], inCrate: (path: string) => boolean): boolean {
-  return paths.some(path => inCrate(path) || path.endsWith(".rs") || /^(Cargo\.(toml|lock)|rust-toolchain\.toml)$/.test(path) || path.startsWith("third_party/"));
+export function recompilesRust(paths: readonly string[], ownsCompileInput: (path: string) => boolean): boolean {
+  return paths.some(path => ownsCompileInput(path) || path.endsWith(".rs") || /^(Cargo\.(toml|lock)|rust-toolchain\.toml)$/.test(path) || path.startsWith("third_party/"));
 }
 
 /** The machine's budget, as the gate sizes itself: three quarters of the cores (run.mjs). */

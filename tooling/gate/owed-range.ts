@@ -26,7 +26,7 @@ type Rule = { name: string; paths: string[]; steps: string[]; arms: Arm[]; full?
 export type StepSuccessors = Record<string, { steps: string[]; reason?: string }>;
 /** `corpusProjects`: how this endpoint's graph read the corpus projects; an
  * endpoint whose rules predate the corpus region omits it. */
-export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; corpusProjects?: CorpusProjects; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
+export type RuleView = { revision: string; checks: Checks; catalogue: string[]; successors?: StepSuccessors; rules: Rule[]; corpusProjects?: CorpusProjects; rustCompilePaths?: string[]; selector?: { identity: string | null; existing: RuleView; decision?:RustRecordDecision } };
 export type RangeSelection = { base: string; tip: string; checks: Checks; views: RuleView[]; candidateNewPaths?: { identity: string; paths: string[] }; acceptedRustRecord?: {revision:string;blob:string}|null;rustRecords?:RustRecordDecisionAtRevision[] };
 const SELF = fileURLToPath(import.meta.url);
 const INFRASTRUCTURE_CODE = "NTS_SELECTION_INFRASTRUCTURE";
@@ -185,6 +185,7 @@ function readView(text: string, revision: string): RuleView {
       || (view.checks.tooling != null && typeof view.checks.tooling !== "string")
       || (view.checks.rust != null && typeof view.checks.rust !== "string")
       || (view.corpusProjects !== undefined && view.corpusProjects !== "declared" && view.corpusProjects !== "checked")
+      || (view.rustCompilePaths !== undefined && !strings(view.rustCompilePaths))
       || !Array.isArray(view.rules) || view.rules.some(r => !r || typeof r.name !== "string" || !strings(r.paths) || !strings(r.steps) || !Array.isArray(r.arms))) {
     throw new Error(`invalid owed selection at ${revision}`);
   }
@@ -493,13 +494,15 @@ async function rulesAt(tree: string, revision: string, trust: EndpointTrust) {
     const tooling = typeof m.toolingOwed==="function"?m.toolingOwed(rules):null;
     // Older rules owe every Rust test target: no scope.
     const rust = typeof m.rustOwed==="function"?m.rustOwed(rules):null;
+    const rustCompilePaths = typeof m.rustCompilePaths==="function" ? m.rustCompilePaths(paths) : undefined;
     return { revision, checks: { steps: rules.some(r => r.full && r.wide) ? "all" : m.gateSteps(rules),
       interop: Array.isArray(projects) && projects.length ? projects.join(" ") : null,
       doctests: doctests.length ? doctests.join(" ") : null,
       tooling: Array.isArray(tooling) && tooling.length ? tooling.join("\n") : null,
       rust: Array.isArray(rust) && rust.length ? rust.join("\n") : null },
       catalogue: m.allSteps(), ...(m.STEP_SUCCESSORS === undefined ? {} : { successors: m.STEP_SUCCESSORS }),
-      ...(corpus ? { corpusProjects: corpus } : {}), rules };
+      ...(corpus ? { corpusProjects: corpus } : {}),
+      ...(rustCompilePaths === undefined ? {} : { rustCompilePaths }), rules };
   };
   return { m, select };
 }

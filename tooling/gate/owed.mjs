@@ -2297,6 +2297,12 @@ export function rustSourceCrate(/** @type {string} */ path){
   return path.endsWith(".rs")||path.endsWith("/Cargo.toml")?crateOf(path):null;
 }
 
+/** Which changed paths this source snapshot attributes to Rust compilation.
+ * @param {readonly {path:string}[]} changes */
+export function rustCompilePaths(changes){
+  return changes.map(change=>change.path).filter(path=>rustSourceCrate(path)!==null||covering(rustCompileInputs(),path).size>0);
+}
+
 /**
  * What a change owes. **When unsure, owe more**: the one failure that is not
  * acceptable is a change that needs a step being judged not to owe it. So

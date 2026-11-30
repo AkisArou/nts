@@ -1038,8 +1038,28 @@ test("the dependency report watches every literal operand in its actual files ve
     const watches=new Map(cargoBuildInputs(root,entry,crate).map(input=>[input,new Set([crate])]));
     assert.deepEqual([...covering(watches,'tooling/bench/build-records.ts')],[crate],spelling);
   }
+  const directive='println!(concat!("cargo:rerun-", "if-changed=", "../bench/build-records.ts"));';
+  writeFileSync(path,recipe.replace('fn main() {','fn main() {\n'+directive));
+  assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'));
+  writeFileSync(path,recipe.replace('fn main() {','fn main() {\nprintln!(directive_format!());'));
+  assert.throws(()=>cargoBuildInputs(root,entry,crate),/unresolved Cargo output format in tooling\/deps\/build\.rs:\d+ at directive_format!/);
   writeFileSync(path,recipe.replace(old,old+'\nroot.join(a_computed_path()),'));
   assert.throws(()=>cargoBuildInputs(root,entry,crate),/unmodeled dependency report path operand in tooling\/deps\/build\.rs:\d+ at a_computed_path/);
+});
+
+test("the frontend-tsrs build watches the operands it reads and refuses an opaque path",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url)),crate='compiler/frontend-tsrs',entry=crate+'/build.rs';
+  const recipe=readFileSync(fileInput(new URL('../../compiler/frontend-tsrs/build.rs',import.meta.url)),'utf8');
+  const original='root.join("third_party/tsrs/MANIFEST")',data='tooling/bench/build-records.ts';
+  assert.ok(recipe.includes(original));
+  const decode=(/** @type {string} */ source)=>cargoBuildInputs(root,entry,crate,path=>
+    path===entry?source:readFileSync(join(root,path),'utf8'));
+  assert.ok(decode(recipe).includes('third_party/tsrs/MANIFEST'));
+  const changed=decode(recipe.replace(original,`root.join("${data}")`));
+  assert.ok(changed.includes(data));
+  assert.ok(!changed.includes('third_party/tsrs/MANIFEST'));
+  assert.throws(()=>decode(recipe.replace(original,'root.join(new_manifest_path())')),
+    /unmodeled frontend-tsrs manifest path operand in compiler\/frontend-tsrs\/build\.rs:\d+ at new_manifest_path\(\)/);
 });
 
 test("CLI generator watches resolve referenced paths or name the unresolved operand",()=>{
