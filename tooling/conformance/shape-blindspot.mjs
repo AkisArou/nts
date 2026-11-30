@@ -220,11 +220,8 @@ for (const name of modules) {
   // saying the module has nothing there, which is true and is what the guards
   // are for.
   //
-  // They are still worth counting, separately: an absent leaf is the surface
-  // `vacuous-lane.mjs` searches, because `undefined === undefined` is the one
-  // comparison that passes without either side existing. So absence is reported
-  // as absence, and "supplies a value" keeps meaning what it says -- the shim
-  // hands back an answer nobody checked against the module.
+  // Count absent leaves separately. Comparing two missing values can pass as
+  // `undefined === undefined`, even though the shim supplied neither value.
   const candidates = out.filter(([, v]) => {
     if (sentinels.has(v)) return false;
     if (typeof v === "function" && delegates(v)) return false;

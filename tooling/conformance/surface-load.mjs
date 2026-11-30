@@ -1,11 +1,8 @@
 // Loading a module's two surfaces the way the harness does, for instruments that
 // difference them.
 //
-// Three instruments now compare our published surface against node's --
-// `identity-partition.mjs`, `name-arity-diff.mjs` and `descriptor-diff.mjs` --
-// and each needs the same two things: node's builtin, and ours built the way
-// `run-one.mjs` builds it. The preamble is not obvious and getting it wrong does
-// not look like an instrument bug:
+// Surface comparisons need node's builtin and our module loaded the way
+// `run-one.mjs` loads it. Two parts of that setup affect the result:
 //
 //   - `bindings.node.mjs` must be imported *before* `src/main.ts`, or the module
 //     fails on `nts_process_env_has is not defined`, which reads as a defect in
@@ -88,14 +85,8 @@ export function paths(root, depth, options = {}) {
   // identity to compare and nothing to recurse into -- and changing it under them
   // would be a silent change to what they measure.
   //
-  // It is not opt-in because primitives do not matter. `surface-absence.mjs`
-  // asks "what does node publish that this profile does not", and without this it
-  // could not see `process.domain`, `process.sourceMapsEnabled` or
-  // `process.debugPort` at all, nor that `process.title`, `ppid`, `exitCode` and
-  // `_exiting` are own properties on node and inherited here -- an
-  // `Object.keys(process)` difference, which is the exact thing that file's
-  // `KEYS` column exists to report. 32 primitive-valued names across node's 22
-  // surfaces were invisible to it.
+  // Include primitives when comparing published keys. For example, Node's own
+  // `process.title` property has a string value.
   const withPrimitives = options.primitives === true;
   const out = new Map();
   const walk = (value, prefix, level) => {

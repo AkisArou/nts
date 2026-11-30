@@ -3,22 +3,14 @@
 //
 //   node tooling/conformance/same-shape-classes.mjs <module> [module …]
 //
-// # The other half of `merged-layouts.mjs`
+// # Field-less classes
 //
 // Two classes whose fields match exactly share one layout and one descriptor, so
 // `new B() instanceof A` answers `true` where node answers `false`. Nothing
 // refuses; it compiles and answers wrongly.
 //
-// `merged-layouts.mjs` reads the answer out of the compiler and under-reports:
-// its signal is the `this` parameter of a lowered method, so a class with neither
-// constructor nor methods emits no line and **field-less siblings are invisible
-// to it**. Those are one of the two ways a layout gets shared. This file is that
-// half -- it sees them, because two field-less classes appear here as instances
-// with matching own keys.
-//
-//     merged-layouts   sees fields and the base; blind to field-less siblings
-//     this file        sees field-less siblings; blind to nothing it does not
-//                      then read out of the source
+// A class with neither constructor nor methods has no lowered `this` parameter
+// to inspect. Instances with matching own keys can still reveal these pairs.
 //
 // # One module per invocation, and why
 //

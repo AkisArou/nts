@@ -1,3 +1,5 @@
+/// <reference path="../../runtime/web-platform/host/environment-shim.ts" />
+
 // One test file, in its own process.
 //
 // Node's harness runs each file as a separate process, and so does this: a
@@ -373,9 +375,8 @@ const oracleMode = process.env["NTS_CONFORMANCE_ORACLE"] === "1";
  * `test-timers-promises.js`, whose whole body is
  * `deepStrictEqual(timerPromises, timer.promises)`; the addon publishes
  * `decRefCount` and `TIMEOUT_MAX` and no `promises`, so the shim's guard returns
- * `{}` and both sides are `undefined`. `vacuous-lane.mjs` misses it too, because
- * that lane asks whether the *module* published nothing and `timers` published
- * two things.
+ * `{}` and both sides are `undefined`. A check for empty modules misses this
+ * case because `timers` published two names.
  *
  * A file that passes under this passes without the module having supplied the
  * thing it names.

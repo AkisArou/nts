@@ -11,9 +11,7 @@
 // divergences". A large number beside a module says how hard the corpus worked,
 // not how much of the module it touched.
 //
-// `compiled-coverage.mjs` asks the neighbouring question -- how much of the
-// corpus the *addon* can reach -- and this one is its mirror: how much of *node*
-// the corpus reaches, on the lane where everything is published.
+// This measures how much of node's public surface the corpus reaches.
 //
 // # It counts calls, it does not read labels
 //
