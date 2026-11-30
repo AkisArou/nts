@@ -21,7 +21,7 @@ import {captureReaderObservations,projectObservationCapture,readerBatchValidatio
 import type {ProjectEnvironmentAbsence} from './project-environment.ts';
 import type {InstalledProjectDependency} from './project-dependencies.ts';
 import {readDependencyCatalog,type DependencyCatalogTrust} from '../inputs/dependency-catalog.ts';
-import {cargoInputNames,cargoToolingDiscoveryPaths} from './cargo-input-population.ts';
+import {cargoInputNames,cargoDiscoveryPaths} from './cargo-input-population.ts';
 import {dependencySourceNames} from '../inputs/dependency-source-candidates.ts';
 import {gitStatusInputPopulation,installationStatusCandidates} from '../inputs/dependency-input-names.ts';
 import type {GeneratedProjectCapability} from './generated-project.ts';
@@ -63,6 +63,7 @@ export type ModuleDescriptionRequest={entries:readonly InputEntry[];buildModules
 export type ModuleDescription={snapshot:InputSnapshot;byteInputs:ByteInputDeclaration[]};
 export type ModuleClosureOptions = {sourceRoot?: string; directory?: (declaration: DirectoryDeclaration) => void;
   dependencyCatalog?:DependencyCatalogTrust|null;
+  cargoWorkspaceManifests?:readonly string[];
   /** Fixture project roots whose local type source closure is reproduced in
    * addition to ordinary runtime inputs; never resolves installed packages. */
   localTypeEntries?:readonly string[];
@@ -230,6 +231,12 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         observations.push({reader,context:{entry:context.entry,dataNamespaces:context.namespaces},protocol,...captured});
       }
     };
+    const observeFileLink=(context:Context,reader:string,path:string)=>{
+      if(options.nodeMajor===undefined)return;
+      const filesystem=new OracleFilesystem();
+      filesystem.readlink(path);
+      observe(context,reader,'filesystem',filesystem.captured());
+    };
     function presence(path:string,name:string):boolean{
       const known=batching?presences.get(path):undefined;if(known!==undefined)return known;
       metadataParents(root,path,'optional file');
@@ -275,9 +282,24 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         }else if(kind==='installation-status-inputs'){
           statusPopulation(installationStatusCandidates(sourceFiles(),path=>readFileSync(resolve(root,path),'utf8')));
         }else if(kind==='cargo-inputs'){
-          for(const name of cargoInputNames(sourceFiles().map(path=>({path}))))visit(context,resolve(root,name),false,false,false);
+          const inputs=cargoInputNames(sourceFiles().map(path=>({path})));
+          for(const name of inputs)visit(context,resolve(root,name),false,false,false);
+          const manifests=options.cargoWorkspaceManifests??inputs.filter(path=>/(^|\/)Cargo\.toml$/.test(path));
+          const discovery=cargoDiscoveryPaths(manifests,path=>readFileSync(resolve(root,path),'utf8'));
           const filesystem=new OracleFilesystem();
-          for(const name of cargoToolingDiscoveryPaths(sourceFiles()))filesystem.stat(resolve(root,name));
+          for(const name of discovery.files){
+            const candidate=resolve(root,name);
+            filesystem.inputIdentity(candidate,root);
+            filesystem.stat(candidate);
+          }
+          for(const name of discovery.directories){
+            const candidate=resolve(root,name);
+            filesystem.inputIdentity(candidate,root);
+            if(filesystem.directoryExists(candidate)){
+              filesystem.stat(candidate);
+              filesystem.runtimeEntries(candidate);
+            }
+          }
           observe(context,reader,'filesystem',filesystem.captured());
         }else{
           const installed=readDependencyCatalog(options.dependencyCatalog??null,root);
@@ -396,7 +418,9 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         return;
       }
       if(kind==='optional-file'||kind==='optional-module'){
-        if(optionalPresence(context,reader,path)&&kind==='optional-module')visit(context,path,true,true,host||buildModules?.files.has(reader)===true);
+        const present=optionalPresence(context,reader,path);
+        if(kind==='optional-file')observeFileLink(context,reader,path);
+        else if(present)visit(context,path,true,true,host||buildModules?.files.has(reader)===true);
         return;
       }
       if(kind==='membership'){
@@ -474,11 +498,7 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         if(kind==='members')throw Error('declared module members input is not a directory: '+nameOf(path));
         if(kind==='file'){
           reportByteInput?.({reader,path:nameOf(path)});
-          if(options.nodeMajor!==undefined){
-            const filesystem=new OracleFilesystem();
-            filesystem.readlink(path);
-            observe(context,reader,'filesystem',filesystem.captured());
-          }
+          observeFileLink(context,reader,path);
         }
         visit(context,path,kind!=='file',true,host);return;
       }

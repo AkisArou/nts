@@ -16,7 +16,7 @@ import {
 } from "./selection.ts";
 
 const budget = machineBudget(32); // 24 slots, as the gate sizes itself on this machine
-const rows = new Map<string, StepRow>((STEPS as StepRow[]).map(row => [row.name, row]));
+const rows = new Map<string, StepRow>(STEPS.map(row => [row.name, row]));
 const table = LANDING as Table;
 const catalogue: string[] = STEPS.map(row => row.name);
 const measured = (cpu: number, wall?: number): StepCost => ({ cpu, ...(wall ? { wall } : {}), measured: true, source: "fixture" });
@@ -263,7 +263,7 @@ test("the rules and the table together: docs, a tool and the compiler's core", (
     ["tooling/cli", { name: "nts-cli", deps: ["compiler/core"], users: [], doctests: false, runtimeTargets: [] }],
   ]);
   observations.crates = () => crates;
-  observations.crateOf = path => [...crates.keys()].find(crate => path.startsWith(crate + "/")) ?? null;
+  observations.rustSourceCrate = path => path.endsWith(".rs") ? [...crates.keys()].find(crate => path.startsWith(crate + "/")) ?? null : null;
   observations.dependents = crate => [crate, ...crates.get(crate)!.users];
   observations.testDependents = observations.dependents;
   observations.graph.toolingReach = { covering: path => new Set(path === toolPath ? ["tooling/landing/service.test.ts"] : []) };
@@ -289,7 +289,7 @@ test("a comment-only Rust change owes its crate's doctests alone: they never bri
   const observations = selectorFixture({}, file => file.endsWith(".rs"));
   const crates = new Map([["compiler/core", { name: "nts-core", deps: [], users: [], doctests: true, runtimeTargets: [] }]]);
   observations.crates = () => crates;
-  observations.crateOf = file => [...crates.keys()].find(crate => file.startsWith(crate + "/")) ?? null;
+  observations.rustSourceCrate = file => file.endsWith(".rs") ? [...crates.keys()].find(crate => file.startsWith(crate + "/")) ?? null : null;
   observations.dependents = crate => [crate];
   observations.testDependents = observations.dependents;
   const selectFor = (change: { path: string; added?: boolean; before?: string; after?: string; sameMode?: boolean }) => {

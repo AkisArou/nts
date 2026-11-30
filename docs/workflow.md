@@ -1348,6 +1348,9 @@ reader rows. The structural Rust module owner retains module directories and
 literal path attributes; every traversed reader needs a row. Compile-source
 edges alone grant no runtime-byte authority. Unit and library-doctest routes
 remain independent, including doctest-only libraries.
+The Cargo metadata reader tracks conventional target discovery and README
+metadata in the workspace packages. Conditional compiler, linker and JVM
+paths are declared by the targets that probe them.
 
 The wide `rust-inputs` step checks those declarations against what the tests
 actually open. It runs the workspace tests once more under the file observer,

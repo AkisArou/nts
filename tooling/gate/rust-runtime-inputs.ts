@@ -14,7 +14,8 @@ export function rustRuntimeInputGraph(options:{sourceRoot:string;manifest:RustRu
   const linkage=structuredClone(options.linkage??cargoRuntimeLinkage(options.sourceRoot));
   const targets=new Map(options.inventory.map(row=>[row.source,structuredClone(row)]));
   const entered=new Set<string>(),described=new Set<string>();
-  const graph=moduleGraph({sourceRoot:options.sourceRoot,declarations,dependencyCatalog:options.dependencyCatalog??null,...(options.nodeMajor===undefined?{}:{nodeMajor:options.nodeMajor})});
+  const graph=moduleGraph({sourceRoot:options.sourceRoot,declarations,cargoWorkspaceManifests:linkage.workspaceManifests,
+    dependencyCatalog:options.dependencyCatalog??null,...(options.nodeMajor===undefined?{}:{nodeMajor:options.nodeMajor})});
   function prepare(source:string,buildRoot:(source:string)=>BuildModuleInputs){
     const target=targets.get(source);if(!target)throw Error('Rust runtime inputs: no Cargo owner for '+source);
     const roots=cargoRuntimeRoots(linkage,source),sources=[...new Set(roots.map(row=>row.target.source))];

@@ -93,7 +93,7 @@ export function cargoBuildTargets(metadata:CargoMetadata,root:string):{source:st
 }
 
 export type CargoRuntimePackage={directory:string;name:string;targets:RustInputTarget[];dependencies:{directory:string;kind:'normal'|'dev'|'build';name:string;rename?:string;target?:string|null}[]};
-export type CargoRuntimeLinkage={packages:CargoRuntimePackage[]};
+export type CargoRuntimeLinkage={packages:CargoRuntimePackage[];workspaceManifests?:string[]};
 export type CargoRuntimeRoot={target:RustInputTarget;package:string;via:string;reason:'target'|'same-package-library'|'test-binary'|'normal'|'dev'};
 const library=(target:RustInputTarget)=>target.kind.some(kind=>['lib','rlib','dylib','cdylib','staticlib','proc-macro'].includes(kind));
 
@@ -104,7 +104,9 @@ export function cargoRuntimeLinkageFromMetadata(metadata:CargoMetadata,root:stri
   root=resolve(root);const inventory=cargoRustTargetInventory(metadata,root,'repository');
   const local=(path:string)=>relative(root,path).split(sep).join('/');
   const packages=metadata.packages.filter(row=>inventory.has(local(dirname(row.manifest_path)))),byId=new Map(metadata.packages.map(row=>[row.id,row])),nodes=new Map(metadata.resolve.nodes.map(row=>[row.id,row]));
-  return {packages:packages.map(row=>{
+  const members=new Set(metadata.workspace_members);
+  const workspaceManifests=packages.filter(row=>members.has(row.id)).map(row=>local(row.manifest_path)).sort();
+  return {workspaceManifests,packages:packages.map(row=>{
     const directory=local(dirname(row.manifest_path)),dependencies:CargoRuntimePackage['dependencies']=[];
     const node=nodes.get(row.id);if(!node)throw Error('Cargo runtime linkage: missing resolved owner: '+row.id);
     for(const dependency of node.deps){

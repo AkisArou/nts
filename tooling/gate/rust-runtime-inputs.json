@@ -323,7 +323,24 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          }
+        ]
       }
     },
     {
@@ -349,7 +366,12 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../llvm-symbolizer"
+          }
+        ]
       }
     },
     {
@@ -362,7 +384,56 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-ldl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lm"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lpthread"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lresolv"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lrt"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../<stdin>"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../llvm-symbolizer"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../nts_runtime.h"
+          }
+        ]
       }
     },
     {
@@ -375,7 +446,12 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../nothing-is-here.json"
+          }
+        ]
       }
     },
     {
@@ -388,7 +464,136 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../--config"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-D__BASE_FILE__=\"unmapped\""
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-D__FILE__=\"unmapped\""
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-DNTS_CACHE_CONTROL=1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-DNTS_FLAG_CHANGED=1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-falign-loops=32"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-flto=thin"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-g"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-include"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-ldl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lm"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lpthread"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lrt"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-march=x86-64-v3"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-target"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../aarch64-linux-gnu"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../aarch64-linux-musl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../aarch64-macos"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../aarch64-windows-gnu"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../cc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "fixtures/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../x86_64-ios-simulator"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../x86_64-linux-gnu"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../x86_64-linux-musl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../x86_64-macos"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../x86_64-windows-gnu"
+          }
+        ]
       }
     },
     {
@@ -414,7 +619,48 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-ldl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lm"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lpthread"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lresolv"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lrt"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../llvm-symbolizer"
+          }
+        ]
       }
     },
     {
@@ -427,7 +673,16 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../.hotspot_compiler"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspotrc"
+          }
+        ]
       }
     },
     {
@@ -466,7 +721,20 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "membership",
+            "path": ".."
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspot_compiler"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspotrc"
+          }
+        ]
       }
     },
     {
@@ -492,7 +760,36 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lm"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../package.json"
+          }
+        ]
       }
     },
     {
@@ -794,6 +1091,26 @@
           {
             "kind": "cargo-inputs",
             "path": "../../../"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-latomic_asneeded"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-lgcc_s_asneeded"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
           }
         ]
       }
@@ -826,7 +1143,20 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../assets/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../assets/test262/package.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../package.json"
+          }
+        ]
       }
     },
     {
@@ -839,7 +1169,16 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../.hotspot_compiler"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspotrc"
+          }
+        ]
       }
     },
     {

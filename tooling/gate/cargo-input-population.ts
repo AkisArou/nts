@@ -8,10 +8,26 @@ export function changedCargoInputName(before:readonly string[],files:readonly {p
   return [...new Set([...before,...current])].sort().find(path=>old.has(path)!==now.has(path));
 }
 
-/** Cargo metadata probes the conventional targets and readme of each package
- * while discovering its manifest. These are metadata inputs, not file bytes. */
-export function cargoToolingDiscoveryPaths(files:readonly string[]):string[]{
-  const candidates=['build.rs','src/lib.rs','src/main.rs','README.md','README.txt','README'];
-  return files.filter(path=>path.startsWith('tooling/')&&path.endsWith('/Cargo.toml'))
-    .flatMap(manifest=>candidates.map(candidate=>manifest.slice(0,-'Cargo.toml'.length)+candidate));
+/** Cargo metadata probes conventional target directories and files in its
+ * workspace packages. The directory scans own membership and the file
+ * probes own metadata. */
+export function cargoDiscoveryPaths(manifests:readonly string[],read:(manifest:string)=>string){
+  const files:string[]=[],directories:string[]=[];
+  for(const manifest of manifests){
+    const source=read(manifest);
+    const start=/^[ \t]*\[package\][ \t]*(?:#[^\r\n]*)?\r?$/m.exec(source);
+    if(!start)continue;
+    const settings=source.slice(start.index+start[0].length).split(/^[ \t]*\[/m,1)[0]!;
+    const setting=(name:string)=>new RegExp('^[ \\t]*'+name+'[ \\t]*=[ \\t]*([^\\r\\n#]+)','m').exec(settings)?.[1]?.trim();
+    const prefix=manifest.slice(0,-'Cargo.toml'.length);
+    if(setting('build')===undefined||setting('build')==='true')files.push(prefix+'build.rs');
+    files.push(prefix+'src/lib.rs');
+    if(setting('autobins')!=='false'){files.push(prefix+'src/main.rs');directories.push(prefix+'src/bin');}
+    if(setting('autoexamples')!=='false')directories.push(prefix+'examples');
+    if(setting('autotests')!=='false')directories.push(prefix+'tests');
+    if(setting('autobenches')!=='false')directories.push(prefix+'benches');
+    if(setting('readme')===undefined||setting('readme')==='true')
+      files.push(prefix+'README',prefix+'README.md',prefix+'README.txt');
+  }
+  return {files,directories};
 }
