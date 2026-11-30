@@ -239,8 +239,6 @@
         "tooling/bench/layouts.ts",
         "tooling/bench/legacy-record.test.ts",
         "tooling/bench/legacy-record.ts",
-        "tooling/bench/migrate-workload-identities.test.ts",
-        "tooling/bench/migrate-workload-identities.ts",
         "tooling/bench/native-counts.test.ts",
         "tooling/bench/native-counts.ts",
         "tooling/bench/outcomes.test.ts",
@@ -1317,7 +1315,6 @@
         "tooling/landing/withdrawal-watch.ts",
         "tooling/licenses/benchmark-inputs.ts",
         "tooling/licenses/licenses.ts",
-        "tooling/migrate/corpora.ts",
         "tooling/migrate/old-paths.ts",
         "tooling/migrate/table.ts",
         "tooling/records/delta.ts",
@@ -1603,9 +1600,8 @@
         "tooling/landing/rules.ts": 1,
         "tooling/landing/selection.test.ts": 1,
         "tooling/licenses/licenses.ts": 16,
-        "tooling/migrate/corpora.ts": 2,
         "tooling/migrate/old-paths.ts": 2,
-        "tooling/migrate/table.ts": 8,
+        "tooling/migrate/table.ts": 7,
         "tooling/records/summary.test.ts": 4,
         "tooling/sweep/probe-harness.ts": 1,
         "tooling/sweep/sweep.mjs": 10,
@@ -1616,7 +1612,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:ef6e7cb4b4ccd5e1895a79d924f459f64245b6045323ac426c4eb49b71d6ab1f"
+      "source": "sha256:1f0bad4a91b2be8d8176bb6994d3fa70a14407e1529973907871e725c467383a"
     }
   }
 }

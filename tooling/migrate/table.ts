@@ -1,5 +1,4 @@
-// The corpora move's table, shared by the move (`corpora.ts`) and the guard
-// that says nothing still names an old place (`old-paths.ts`).
+// The old-to-new corpus path map used by the guard in `old-paths.ts`.
 
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -29,29 +28,6 @@ export const MOVES: Move[] = [
   { from: "benches", to: "benchmarks" },
 ].sort((a, b) => b.from.length - a.from.length);
 
-/** Where a repository path is after the move: the first row whose `from` is
- * it or contains it, or the path unchanged. */
-export function mapPath(path: string): string {
-  const clean = posix.normalize(path).replace(/\/$/, "");
-  for (const move of MOVES) {
-    if (clean === move.from) return move.each ? clean.replace(move.from, move.to) : move.to;
-    if (clean.startsWith(`${move.from}/`)) {
-      const rest = clean.slice(move.from.length + 1);
-      if (move.except?.includes(rest.split("/")[0])) continue;
-      return `${move.to}/${rest}`;
-    }
-  }
-  return clean;
-}
-
-/** Where an old root itself goes: a table lookup, never a path computed from
- * the text around it, which `posix.normalize` would shorten (`a/./b`). */
-export function newRootOf(old: string): string {
-  const move = MOVES.find((row) => row.from === old);
-  if (move === undefined) throw new Error(`${old} is not an old root`);
-  return move.to;
-}
-
 /** The old roots, longest first. */
 export const OLD_ROOTS: string[] = MOVES.map((move) => move.from);
 
@@ -79,15 +55,6 @@ export function oldPathPattern(): RegExp {
 export function quotedRootPattern(): RegExp {
   const roots = OLD_ROOTS.filter((path) => path.includes("/")).map((path) => path.replaceAll("/", "\\/")).join("|");
   return new RegExp(`(["'\\x60])(${roots})(?=\\1)`, "g");
-}
-
-/** A one-word old root written bare between quotes: `join(root, "examples")` is a
- * path and `"examples"` in a step list is the gate step of that name, and
- * nothing here can tell them apart. Listed for a person by the move; never
- * rewritten and never guarded. */
-export function bareRootPattern(): RegExp {
-  const roots = OLD_ROOTS.filter((path) => !path.includes("/")).map((path) => path.replaceAll("/", "\\/")).join("|");
-  return new RegExp(`(["'\\x60])(${roots})\\1`, "g");
 }
 
 /** One place a text names an old root: where the root starts, the root, and
@@ -150,9 +117,7 @@ export function references(text: string, file: string, repo: string): Reference[
   for (const match of text.matchAll(quotedRootPattern())) {
     found.push({ at: (match.index ?? 0) + 1, old: match[2], path: match[2] });
   }
-  // Two patterns can find one place -- `"examples/interop"` is a quoted root
-  // and a root before a `/` -- and a place rewritten twice is corrupted: keep
-  // one, the longest root.
+  // Two patterns can find the same place. Keep its longest root.
   const byPlace = new Map<number, Reference>();
   for (const reference of found) {
     const held = byPlace.get(reference.at);
