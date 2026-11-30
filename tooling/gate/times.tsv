@@ -52,6 +52,7 @@ dex	1030.7	1756.6	8
 on-device	0.0	0.0	1
 bench-agree	1569.6	3487.8	8
 examples	1445.2	409.1	8
+gjs-c	421.6	2165.2	6	cgroup-v2-scope-v1
 rc	1468.1	337.1	8
 memory	1242.5	45.9	8
 addons	78.1	325.1	8

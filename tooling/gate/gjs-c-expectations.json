@@ -1,0 +1,23 @@
+{
+  "refusals": {
+    "box": 15,
+    "carousel": 12,
+    "level-bars": 15,
+    "message-dialogs": 17,
+    "scale": 12,
+    "search": 15,
+    "stack": 12,
+    "text-colors": 13,
+    "text-view": 12
+  },
+  "checker": {
+    "accessibility": {
+      "issue": 1238,
+      "diagnostic": "TS2339 Property 'update_state' does not exist on type 'GtkWidget'."
+    },
+    "context-menu": {
+      "issue": 1239,
+      "diagnostic": "TS2554 Expected 0 arguments, but got 1."
+    }
+  }
+}

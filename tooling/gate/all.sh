@@ -2412,6 +2412,9 @@ step "bench-agree" ./tooling/gate/bench-agree.sh
 step "launch-agree" ./tooling/gate/launch-agree.sh
 step "program-oracles" program_oracles
 step "examples" ./tooling/gate/gate.sh
+# Link the GTK ports on C. Launching them requires a display and there is no
+# GJS comparison in this step.
+step "gjs-c" node tooling/gate/gjs-c.ts "$jobs"
 step "rc" ./tooling/gate/rc.sh
 step "memory" ./tooling/memory/run.sh
 step "addons" ./tooling/gate/addons.sh

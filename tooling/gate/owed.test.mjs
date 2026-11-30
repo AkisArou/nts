@@ -1306,6 +1306,34 @@ test("a compiler change runs the core and leaves the wide steps to the full run"
   superset(reach("compiler/core/src/hir/lower.rs"), ["integrity", "dex", "bench-agree"], "lowering, with the full run");
 });
 
+test("GTK port edits owe only the GTK build and config beyond standing checks", () => {
+  for (const path of [
+    "tests/gjs/button/src/main.ts",
+    "tests/gjs/button/nts.config.ts",
+    "tests/gjs/button/main.ui",
+    "tests/gjs/host/workbench.ts",
+    "tests/gjs/tsconfig.configs.json",
+  ]) {
+    const rules = owed([{path, added: false}]).filter(rule => rule.name !== "every change");
+    assert.ok(!rules.some(rule => rule.full), path);
+    assert.deepEqual([...new Set(rules.flatMap(rule => rule.steps))].sort(), ["config", "gjs-c"], path);
+  }
+});
+
+test("GTK builds follow the C compiler and its runtime inputs", () => {
+  for (const path of [
+    "compiler/core/src/hir/lower.rs",
+    "compiler/codegen/c/src/lib.rs",
+    "runtime/c/nts_runtime.c",
+    "runtime/gtk/gettext.ts",
+    "tooling/cli/src/main.rs",
+  ]) {
+    assert.ok(stepsFor(path).includes("gjs-c"), path);
+  }
+  assert.ok(!WIDE.has("gjs-c"), "the full check runs GTK builds in core");
+  assert.ok(!stepsFor("tooling/chromium/args.gn").includes("gjs-c"));
+});
+
 test("native compiler and runtime changes run shipping counting and allocation checks", () => {
   for (const path of [
     "compiler/core/src/hir/own.rs",

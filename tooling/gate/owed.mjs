@@ -305,6 +305,7 @@ export const LANDING = {
   outcomes: { form: "fixtures", corpora: ["the outcomes"] },
   blockers: { form: "fixtures", corpora: ["the blockers"] },
   examples: { form: "fixtures", corpora: ["the examples"] },
+  "gjs-c": { form: "fixtures", corpora: ["the GTK ports"] },
   llvm: { form: "fixtures", corpora: ["the examples"] },
   "llvm-rc": { form: "fixtures", corpora: ["the examples"] },
   jvm: { form: "fixtures", corpora: ["the examples"] },
@@ -392,6 +393,7 @@ export const ASKS = {
   format: ["hygiene", "is runtime/c formatted"],
   rustfmt: ["hygiene", "is the Rust tree formatted"],
   examples: ["answers", "does every example answer as node does, on C"],
+  "gjs-c": ["valid", "does every GTK port compile and link on C"],
   llvm: ["answers", "the same on LLVM"],
   "llvm-rc": ["answers", "the same on LLVM with reference counting"],
   jvm: ["answers", "the same on the JVM, whose verifier types what C (`T *`) and LLVM (`ptr`) agree on by construction"],
@@ -611,8 +613,14 @@ export const RULES = [
   },
   {
     name: "an example changed",
-    when: (p, added) => !added && /^tests\/(programs\/[^/]+|interop|gjs|workspace)\//.test(p),
+    when: (p, added) => !added && /^tests\/(programs\/[^/]+|interop|workspace)\//.test(p),
     steps: ["examples", "llvm", "llvm-rc", "jvm", "rc"],
+    arms: [],
+  },
+  {
+    name: "the GTK port configurations",
+    when: (/** @type {string} */ p) => /^tests\/gjs\//.test(p),
+    steps: ["config"],
     arms: [],
   },
   {
@@ -649,7 +657,7 @@ export const RULES = [
     // written for a lowering that got slower: a lowering change reaches every
     // program the gate compiles, so addons, profile, assembles, memory,
     // bench-agree, corpus and dex read its output as much as examples does.
-    steps: ["expect-ir", "examples", "llvm", "llvm-rc", "jvm", "rc", "outcomes", "integrity", "integrity-runtime", "definitions", "example-refusals", "blockers", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "benches", "jvm-verifies", "compile-time", "addons", "profile", "assembles", "memory", "bench-agree", "corpus", "dex", "native-counts"],
+    steps: ["expect-ir", "examples", "gjs-c", "llvm", "llvm-rc", "jvm", "rc", "outcomes", "integrity", "integrity-runtime", "definitions", "example-refusals", "blockers", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "benches", "jvm-verifies", "compile-time", "addons", "profile", "assembles", "memory", "bench-agree", "corpus", "dex", "native-counts"],
     arms: [
       ...COMPARE,
       { if: "a type rule", kind: "answers", asks: "a generic class with two live instantiations appears in the corpus, never in a hand-written fixture", run: "the emitted-diff --axis above, and a full census per-case diff (conformance262.ts --rows, both binaries)" },
@@ -758,7 +766,7 @@ export const RULES = [
     // memory/run.sh emits C with --rc and runs it through clang, and does
     // the same for LLVM (`emit-llvm --count-operations`): both backends' rules
     // list it.
-    steps: ["examples", "rc", "memory", "outcomes", "c-compiles", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "typescript-c", "benches", "native-counts"],
+    steps: ["examples", "gjs-c", "rc", "memory", "outcomes", "c-compiles", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "typescript-c", "benches", "native-counts"],
     arms: [COMPARE[0], COMPARE[2]],
   },
   {
@@ -795,7 +803,7 @@ export const RULES = [
   {
     name: "the frontend or the snapshot schema",
     when: (p) => /^compiler\/(frontend-ts|semantic-schema)\//.test(p),
-    steps: ["types", "examples", "expect-ir", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "native-counts"],
+    steps: ["types", "examples", "gjs-c", "expect-ir", "test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm", "native-counts"],
     arms: [
       { kind: "hygiene", asks: "does a cache written by the old schema get rejected", run: "bump SCHEMA_VERSION if a semantic-schema struct changed" },
       { kind: "valid", asks: "the examples' type tables too, not only the runtime's", run: "NTS_BIN=<after> node tooling/conformance/types-check.mjs --examples" },
@@ -813,7 +821,7 @@ export const RULES = [
   {
     name: "the C runtime",
     when: (p) => /^runtime\/c\//.test(p),
-    steps: ["format", "examples", "rc", "llvm", "llvm-rc", "memory", "assembles", "native-counts"],
+    steps: ["format", "examples", "gjs-c", "rc", "llvm", "llvm-rc", "memory", "assembles", "native-counts"],
     arms: [
       { kind: "hygiene", asks: "is the binary testing the new runtime", run: "rebuild nts: runtime/c is include_str!-ed, so an old binary tests the old runtime" },
       COMPARE[0],
@@ -1074,13 +1082,13 @@ export const RULES = [
     // nts.config.ts, targets, `nts build`: what interop and the Android steps build through.
     name: "the build driver",
     when: (p) => /^build\//.test(p),
-    steps: ["interop", "config", "dex", "on-device", "bench-agree", "jvm"],
+    steps: ["interop", "config", "gjs-c", "dex", "on-device", "bench-agree", "jvm"],
     arms: [],
   },
   {
     name: "the CLI",
     when: (p) => /^tooling\/cli\//.test(p),
-    steps: ["interop", "config", "addons", "profile", "dex", "bench-agree", "examples", "llvm", "jvm", "rc", "expect-ir", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"],
+    steps: ["interop", "config", "addons", "profile", "dex", "bench-agree", "examples", "gjs-c", "llvm", "jvm", "rc", "expect-ir", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"],
     arms: [],
   },
   {
@@ -1687,7 +1695,8 @@ export function dependents(dir) {
 // `member` decides membership by the path alone, so a deleted or renamed
 // program still owes its corpus: the tree no longer has it to list.
 const CORPORA = [
-  { name: "the examples", member: /^tests\/(programs\/[^/]+|gjs|workspace)\//, dirs: () => [...kids("tests/programs"), "tests/gjs", "tests/workspace"], steps: ["examples", "expect-ir", "llvm", "llvm-rc", "jvm", "rc", "integrity", "example-refusals", "dex"] },
+  { name: "the examples", member: /^tests\/(programs\/[^/]+|workspace)\//, dirs: () => [...kids("tests/programs"), "tests/workspace"], steps: ["examples", "expect-ir", "llvm", "llvm-rc", "jvm", "rc", "integrity", "example-refusals", "dex"] },
+  { name: "the GTK ports", member: /^tests\/gjs\//, dirs: () => kids("tests/gjs").filter(dir => existsSync(join(selectorTree(), dir, "tsconfig.json"))), steps: ["gjs-c"] },
   { name: "the interop projects", wide: true, member: /^tests\/interop\/[^/]+\//, dirs: () => kids("tests/interop"), steps: ["interop"] },
   { name: "the blockers", member: /^tests\/refusals\/[^/]+\//, dirs: () => kids("tests/refusals"), steps: ["blockers", "integrity"] },
   { name: "the outcomes", member: /^tests\/outcomes\/[^/]+\//, dirs: () => kids("tests/outcomes"), steps: ["outcomes", "integrity", "jvm-verifies"] },

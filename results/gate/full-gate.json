@@ -9,7 +9,6 @@
     ".oxlintrc.json",
     "license-queue-current.py",
     "rustfmt.toml",
-    "tooling/config/package.json",
     "tooling/config/tsconfig.json",
     "tooling/conformance/audit-incidental",
     "tooling/conformance/audit-keys.cjs",

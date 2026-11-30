@@ -177,6 +177,7 @@ export const STEPS = [
   },
   { name: "program-oracles", bound: 3600, elastic: true, slots: 2, min: 1, fe: true, doc: "one authenticated Node answer per program; bounded SDK workers drain before native execution" },
   { name: "examples", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees with node on C" },
+  { name: "gjs-c", elastic: true, slots: 6, min: 2, nts: true, fe: true, bound: 1800, doc: "the GTK ports link on C" },
   { name: "rc", needs: ["program-oracles"], elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every example agrees under RC, no leak" },
   { name: "memory", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "RC: no leak, same answer, counts at floors" },
   // After `profile` when both run: build.sh reuses its `emit-c --napi` output

@@ -15,7 +15,7 @@ program, a refusal that now compiles becomes a program. Its tsconfig's
 | [`outcomes/`](outcomes) | A recorded wrong answer or crash (`outcome.json`), then a guard once fixed. | `outcomes`, `integrity`, `jvm-verifies` |
 | [`memory/`](memory) | A program with the live-object counts it may reach (`expected`). | `memory` |
 | [`interop/`](interop) | A native platform project (GTK, Apple, Windows, Java, N-API...), each built by its `build.sh`. | `interop` |
-| [`gjs/`](gjs) | GNOME Workbench ports, written as GJS writes them. Their comparison with GJS is retired. | `config` (its `nts.config.ts` files); nothing compiles or runs the ports themselves |
+| [`gjs/`](gjs) | GNOME Workbench ports, written as GJS writes them and compiled to native GTK executables on C. | `gjs-c`, `config` |
 | [`workspace/`](workspace) | The build-system fixture: `nts.config.ts` products across packages. | `config` |
 
 ## Adding one
