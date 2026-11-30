@@ -155,6 +155,7 @@ function watchFormat(tokens:readonly RustToken[],index:number,file:string,source
   const name=names.find(name=>first!.startsWith(name));
   if(name)return first!.slice(name.length);
   if(opaque(first!))throw unresolved();
+  return undefined;
 }
 
 function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
