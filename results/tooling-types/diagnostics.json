@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:f74eecb8855dd9073b24655b5375409b1968a4b836e3556bcdc5663a0797257d"
+      "source": "sha256:4e48d390a1803fa5bcc9124796c7b705ec167892ab7b932bac28f9e192ecdc7e"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -58,7 +58,7 @@
         "runtime/node/util/bindings.node.mjs": 2,
         "runtime/node/zlib/bindings.node.mjs": 113
       },
-      "source": "sha256:9cb95af93bb4780ce44e2dd51eccf60de22adb841fa8dd6ad90838a16dca8af8"
+      "source": "sha256:0d80b0ac274868462aa92d6bb9fa9748cfd630708cc05785e5c4d86995df3f83"
     },
     "runtime/web-platform/test/wpt/tsconfig.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:d515d95e1aefc58435a5c349ba05a0ec416ebf4567bdaaef5a327140775ce631"
+      "source": "sha256:c4eacfd39beb20db1683690e9f5ea57b82fdc94b9b772f4cb4fbc7bf317bdbe9"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -160,7 +160,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/c.ts"
       ],
       "counts": {},
-      "source": "sha256:a72b32370f654716b4ffb5195f8c0faa936c886f1f93232187317b9dfcb2bc50"
+      "source": "sha256:4fe1df48b7790d8a60ad414578d7ec8cb25247027a7ada4f168b971e595de9d0"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.jvm.json": {
       "modules": [
@@ -180,7 +180,7 @@
         "tooling/conformance/ecmascript/icu-compiled/src/jvm.ts"
       ],
       "counts": {},
-      "source": "sha256:758b83f4af24be8834db5e5f35e87afff6ebd8e9434e9f9de2098ce5175c6283"
+      "source": "sha256:c247c6fa343042e3afbb655b4ea4aa898e2a63cbb79313e42d9d1d9caa6fad6e"
     },
     "tooling/tsconfig.json": {
       "modules": [
@@ -680,6 +680,8 @@
         "tooling/full-check/measure.test.ts",
         "tooling/full-check/measure.ts",
         "tooling/full-check/measurement-drain.test.ts",
+        "tooling/full-check/move-data.test.ts",
+        "tooling/full-check/move-data.ts",
         "tooling/full-check/node-cache-retention.test.ts",
         "tooling/full-check/node-cache-retention.ts",
         "tooling/full-check/node-cache-retention/typecheck.test.ts",
@@ -861,6 +863,7 @@
         "tooling/gate/frontend-cap.test.ts",
         "tooling/gate/full-gate-census.test.ts",
         "tooling/gate/full-gate-census.ts",
+        "tooling/gate/full-gate-record-family.ts",
         "tooling/gate/gate-resource.test.ts",
         "tooling/gate/gate-resource.ts",
         "tooling/gate/generated-javascript.ts",
@@ -901,6 +904,7 @@
         "tooling/gate/json-lines.ts",
         "tooling/gate/jvm-flags.test.ts",
         "tooling/gate/jvm-launcher-audit.test.ts",
+        "tooling/gate/landing-inventory-output.ts",
         "tooling/gate/ledger-history-record.ts",
         "tooling/gate/ledger-history.test.ts",
         "tooling/gate/ledger-history.ts",
@@ -1217,6 +1221,8 @@
         "tooling/landing/gate-drain.ts",
         "tooling/landing/git.test.ts",
         "tooling/landing/git.ts",
+        "tooling/landing/inventories.test.ts",
+        "tooling/landing/inventories.ts",
         "tooling/landing/layout.ts",
         "tooling/landing/lock-fixture.ts",
         "tooling/landing/lock.test.ts",
@@ -1512,7 +1518,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:6ae17d5710cc06b015ae28575b541e2d086442d813276bb09859a379a32c4cf2"
+      "source": "sha256:375592303b9319f6272b40ae48711d34421980f72d40ad06494105b957e64f9e"
     }
   }
 }
