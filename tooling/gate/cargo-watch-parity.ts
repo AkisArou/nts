@@ -7,7 +7,7 @@ import {runTestProfile} from './test-profile.ts';
 import {durableRecord} from './durable-record.ts';
 
 type BuildScript={package_id:string;out_dir:string};
-type Artifact={package_id:string;target:{kind:string[];src_path:string};filenames:string[]};
+type Artifact={package_id:string;target:{name:string;kind:string[];src_path:string};filenames:string[]};
 type CargoReceipt={version:number;status:number;buildFinished:boolean;buildNamespace:string;invocation:{cwd:string};artifacts:Artifact[];buildScripts:BuildScript[]};
 
 function local(root:string,path:string):string|undefined{
@@ -45,7 +45,7 @@ function depInfo(artifact:Artifact):string[]{
   for(const file of artifact.filenames){
     if(artifact.target.kind.includes('custom-build')){
       const hash=/-([a-f0-9]+)$/.exec(dirname(file))?.[1];
-      if(hash)paths.add(join(dirname(file),'build_script_build-'+hash+'.d'));
+      if(hash)paths.add(join(dirname(file),artifact.target.name.replaceAll('-','_')+'-'+hash+'.d'));
     }else if(basename(dirname(file))==='deps'){
       const name=basename(file);
       const stem=/^lib(.+)\.(?:rlib|rmeta|so|dylib|a|dll)$/.exec(name)?.[1]??name;
