@@ -311,7 +311,6 @@ impl FuncBuilder<'_> {
             let origin = self.origin(node);
             return Ok(self.push(OpKind::ConstUndefined, HirType::Erased, origin));
         }
-        self.check_caller_filled_default(node, callee)?;
         // A function-value call runs defaults in its uniform entry. Supplying
         // the initializer's result here would run it twice if that is undefined.
         if self.uniform_defaults_at(call) {
@@ -377,10 +376,10 @@ impl FuncBuilder<'_> {
         // default inherits from the call that evaluates it.
         let handled = self.a_default_inherits_the_handler(call, node);
         let want = self.parameter_representation(call, args.len());
-        let lowered = match &want {
-            Some(want) => self.lower_expecting(node, want),
-            None => self.lower_expression(node),
-        };
+        let lowered = self.with_caller_filled_default(node, callee, |this| match &want {
+            Some(want) => this.lower_expecting(node, want),
+            None => this.lower_expression(node),
+        });
         for call in handled {
             self.raising_calls.remove(&call);
         }

@@ -60,6 +60,7 @@ impl FuncBuilder<'_> {
     /// `this`: the receiver -- after a check where the receiver is one the
     /// language says was never bound.
     pub(super) fn lower_this(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        self.request_capture(super::THIS_CAPTURE);
         let this = self
             .this
             .ok_or_else(|| self.unsupported(id, "`this` outside a method"))?;
@@ -201,20 +202,7 @@ impl FuncBuilder<'_> {
     /// there is no `T#write` to emit. Asked by the literal that fills the slot
     /// and by the walk that emits member functions, so the two agree.
     pub(super) fn literal_member_is_storage(&self, ty: TypeId, name: &PropertyKey) -> bool {
-        if self.hierarchy.stores(ty, name) {
-            return true;
-        }
-        let Some(TypeKind::Object { properties }) = self
-            .snapshot
-            .types
-            .get(ty.0 as usize)
-            .map(|record| &record.kind)
-        else {
-            return false;
-        };
-        properties
-            .iter()
-            .any(|property| property.name == *name && property.kind.is_stored())
+        super::member_layouts::literal_member_is_storage(self.snapshot, self.hierarchy, ty, name)
     }
 
     /// Whether `id` sits inside `ancestor`'s subtree.

@@ -1093,6 +1093,7 @@ impl FuncBuilder<'_> {
         } else {
             fields = self.as_the_program_writes_them(fields);
         }
+        fields.extend(self.hierarchy.literal_environments.fields(ty));
 
         // The declared name where there is one. An anonymous object type —
         // `{ x: number }` written inline — has no symbol, so it is named after

@@ -1,0 +1,6 @@
+ideal 3
+allocated 1
+candidates 0
+because the getter reads the receiver's field directly. Publication keeps the
+because literal on the heap and takes one retain. The local and published
+because references each release it, and there is no cycle to collect.

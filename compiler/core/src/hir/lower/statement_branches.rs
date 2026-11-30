@@ -470,13 +470,8 @@ impl FuncBuilder<'_> {
         then_branch: NodeId,
         else_branch: Option<NodeId>,
     ) -> Result<bool, Diagnostic> {
-        let Some(taken) = self.statically_decided(condition) else {
+        let Some(taken) = self.decided_condition_value(condition) else {
             return Ok(false);
-        };
-        let live = if taken {
-            Some(then_branch)
-        } else {
-            else_branch
         };
         let dead = if taken {
             else_branch
@@ -486,6 +481,14 @@ impl FuncBuilder<'_> {
         if dead.is_some_and(|at| self.hoists_out_of(at)) {
             return Ok(false);
         }
+        if self.initialization.can_raise_at(condition) {
+            self.lower_expression(condition)?;
+        }
+        let live = if taken {
+            Some(then_branch)
+        } else {
+            else_branch
+        };
         if let Some(live) = live {
             self.lower_statement(live)?;
         }
@@ -577,7 +580,7 @@ impl FuncBuilder<'_> {
         if self.cell_of(symbol).is_some() {
             return None;
         }
-        let held = self.bindings.get(&symbol).copied()?;
+        let held = self.lookup_binding(symbol)?;
         let want = HirType::Managed(ManagedType::Object(class));
         if self.values[held.0 as usize].ty == want {
             return None;

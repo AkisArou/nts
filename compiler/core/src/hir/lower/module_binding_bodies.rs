@@ -152,6 +152,7 @@ impl FuncBuilder<'_> {
         if self.initialization.guards_capture(id, symbol)
             && let Some(cell) = self.class_cells.get(&symbol).copied()
         {
+            self.request_capture(symbol);
             let origin = self.origin(id);
             let ready = self.push(
                 OpKind::FieldGet {

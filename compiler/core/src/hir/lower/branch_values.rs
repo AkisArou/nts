@@ -197,7 +197,13 @@ impl FuncBuilder<'_> {
     /// could disagree is a program whose author widened the type *because* they
     /// intend to change the value.
     pub(super) fn statically_decided(&self, condition: NodeId) -> Option<bool> {
-        self.decided_value(condition, 0)
+        self.decided_value(condition, false, 0)
+    }
+
+    /// The result on normal completion, for callers that retain the
+    /// condition's evaluation if it can raise.
+    pub(super) fn decided_condition_value(&self, condition: NodeId) -> Option<bool> {
+        self.decided_value(condition, true, 0)
     }
 
     /// The value a condition is decided to have, reading only the operands the
@@ -227,7 +233,7 @@ impl FuncBuilder<'_> {
     ///
     /// `hasLoggedError && ...` on its own still declines, which is the case the
     /// guard exists for.
-    fn decided_value(&self, condition: NodeId, depth: u32) -> Option<bool> {
+    fn decided_value(&self, condition: NodeId, keeps_effects: bool, depth: u32) -> Option<bool> {
         if depth > 16 {
             return None;
         }
@@ -242,18 +248,18 @@ impl FuncBuilder<'_> {
                 _ => {
                     return self
                         .decided_typeof(condition)
-                        .or_else(|| self.the_checker_decided(condition));
+                        .or_else(|| self.the_checker_decided(condition, keeps_effects));
                 }
             };
             // `false && b` is `false` and `true || b` is `true`, and neither reads
             // `b`. Otherwise the answer *is* `b`'s.
-            return match self.decided_value(left, depth + 1) {
+            return match self.decided_value(left, keeps_effects, depth + 1) {
                 Some(known) if known != and => Some(known),
-                Some(_) => self.decided_value(right, depth + 1),
+                Some(_) => self.decided_value(right, keeps_effects, depth + 1),
                 None => None,
             };
         }
-        self.the_checker_decided(condition)
+        self.the_checker_decided(condition, keeps_effects)
     }
 
     /// `typeof value === "number"`, where this copy re-typed `value` to the one
@@ -327,8 +333,8 @@ impl FuncBuilder<'_> {
 
     /// The checker's literal answer for a condition, where the condition reads
     /// nothing that can change under it.
-    fn the_checker_decided(&self, condition: NodeId) -> Option<bool> {
-        if self.initialization.can_raise_at(condition) {
+    fn the_checker_decided(&self, condition: NodeId, keeps_effects: bool) -> Option<bool> {
+        if !keeps_effects && self.initialization.can_raise_at(condition) {
             return None;
         }
         let ty = self.snapshot.node_types.get(&condition)?;
@@ -875,7 +881,7 @@ impl FuncBuilder<'_> {
         // The condition is still lowered, for [`Self::lower_logical`]'s reason:
         // `f() ? a : b` where `f` returns `false` decides the arm and still makes
         // the call.
-        if let Some(taken) = self.statically_decided(condition) {
+        if let Some(taken) = self.decided_condition_value(condition) {
             self.lower_expression(condition)?;
             return self.lower_expression(if taken { when_true } else { when_false });
         }
@@ -959,7 +965,7 @@ impl FuncBuilder<'_> {
         // flag` is `flag`, and the other arm would be the object read as the
         // boolean the expression is typed (`blockers/an-object-and-a-boolean-as-a-value`).
         if let Some(known) = self
-            .statically_decided(left)
+            .decided_condition_value(left)
             .or_else(|| self.never_falsy(left).then_some(true))
         {
             let short_circuits = if and { !known } else { known };

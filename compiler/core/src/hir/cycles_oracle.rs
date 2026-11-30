@@ -483,6 +483,28 @@ fn equivalent(program: &Program) -> Cycles {
     actual
 }
 
+#[test]
+fn a_literal_environment_can_close_a_cycle_through_its_cell() {
+    let literal = 1;
+    let environment = SYNTHETIC_MEMBER_ENVIRONMENTS;
+    let cell = SYNTHETIC_CELLS;
+    let mut hidden = field("#@environment", object(environment));
+    hidden.name = PropertyKey::Private("#@environment".to_owned());
+    hidden.declared_by = Some(TypeId(literal));
+
+    let mut program = Program {
+        layouts: vec![
+            layout(literal, vec![field("marker", HirType::NUMBER), hidden]),
+            layout(environment, vec![field("captured", object(cell))]),
+            layout(cell, vec![field("value", object(literal))]),
+        ],
+        ..Program::default()
+    };
+    assert_eq!(equivalent(&program).cyclic, [true; 3]);
+    program.layouts[0].fields.truncate(1);
+    assert_eq!(equivalent(&program).cyclic, [false; 3]);
+}
+
 fn closures(count: u32, self_reference: bool) -> Program {
     let mut signature = layout(1, Vec::new());
     signature.name = "Fn__1".into();

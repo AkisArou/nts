@@ -440,6 +440,7 @@ fn closure_sources(
             })
             .unwrap_or(StaticDeclaration::Unavailable);
         let kind = match closure.source {
+            super::ClosureSource::LiteralEnvironment => continue,
             super::ClosureSource::Authored => Kind::Authored,
             super::ClosureSource::Function => Kind::Function,
             super::ClosureSource::Method => Kind::Method,

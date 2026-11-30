@@ -1,4 +1,4 @@
-// The control for tests/refusals/a-literal-setter-writing-an-enclosing-local
+// The control for tests/programs/a-literal-setter-writing-an-enclosing-local
 // and tests/refusals/a-local-class-method-writing-an-enclosing-local: the same
 // write to an enclosing local, made by an object literal's method called by
 // name rather than by a setter or a local class's method.
