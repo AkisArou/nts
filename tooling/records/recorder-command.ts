@@ -47,7 +47,8 @@ export function createRecorderCommand(table:RecordTable,env:NodeJS.ProcessEnv){
   const {after,delta}=request,kinds=request.kinds.filter(kind=>!after||recorder.partOf(kind)===after.part);
   const accepted=after?recorder.acceptedIn(root,after.run):{byKind:new Map<string,Pending[]>(),pendingByKind:new Map<string,Pending[]>(),unowned:[]};
   for(const record of accepted.unowned)console.log(`an accepted change names ${record}, which no kind records; skipped`);
-  return recorder.recordPending(root,kinds,run,line=>console.log(line),accepted.byKind,delta,accepted.pendingByKind);
+  const recording=after?createRecorder(table,run,{environment:env,recordingRun:after.run}):recorder;
+  return recording.recordPending(root,kinds,run,line=>console.log(line),accepted.byKind,delta,accepted.pendingByKind);
  }
  return {...recorder,command};
 }

@@ -2,7 +2,8 @@ import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {randomUUID} from 'node:crypto';
-import {chmodSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import {fixture} from './run-fixture.ts';
 import {fixtureEnvironment} from '../gate/test-environment.ts';
@@ -11,7 +12,16 @@ import {spawnTest} from '../gate/test-wait.ts';
 import {generatedJavaScript} from '../gate/generated-javascript.ts';
 import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {gitArguments} from '../gate/git-arguments/main.ts';
-import type {Ran} from './run.ts';
+import type {Ran,RunOptions} from './run.ts';
+import {fileInput} from "../gate/reader-inputs/main.ts";
+import {TOOLING_DIAGNOSTICS,TOOLING_PROJECT,parseDiagnosticRecord,serializeDiagnosticRecord} from "../gate/tooling-type-records.ts";
+import {checkedInventoryOutput} from "../gate/landing-inventory-output.ts";
+import {committedInventory} from "./git.ts";
+import {landingInventoryPolicy,publishInventories} from "./inventories.ts";
+import {Queue} from "./queue.ts";
+import {replaceOnce} from "./lock-fixture.ts";
+import {API} from "typescript/sync";
+import {SourceFacts} from "../gate/source-facts.ts";
 
 /** A waiter in the run's unit: once a disk wait is recorded, the disk returns to `freeBytes`. */
 const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
@@ -24,7 +34,7 @@ const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
       .then(()=>ownMemory(${JSON.stringify(join(f.own,'memory'))},{disk:{freeBytes:${freeBytes},freeInodes:100}}));
   `;
 
-function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:{build?:string[]}={},prelude=''):Ran{
+function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:Partial<RunOptions>={},prelude=''):Ran{
   const unit='nts-test-disk-run-'+randomUUID(),output=join(f.own,'drained.json');
   t.after(()=>{testUserManager('systemctl', ['stop',unit], { env:fixtureEnvironment(t) });});
   const code=generatedJavaScript(`
@@ -46,6 +56,73 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
   const terminal=JSON.parse(readFileSync(output,'utf8'));assert.deepEqual(terminal.ledger,{waiting:[],admitted:[]});assert.deepEqual(terminal.context.failures,[]);
   return terminal.result;
 }
+
+test("the real tooling-types gate rejects a forged baseline and publishes the emitter's bytes", t => {
+  const f = fixture(t, { coldInstall: false }), gate = join(f.tree, "tooling/gate"), runner = join(gate, "all.sh");
+  const stub = join(f.own, "fixture-all.sh"), nodePin = join(f.tree, ".tool-versions");
+  renameSync(runner, stub);
+  renameSync(nodePin, join(f.own, "fixture-node-pin"));
+  const registry = "tooling/gate/tooling-type-projects.ts";
+  const registrySource = readFileSync(fileInput(new URL("../gate/tooling-type-projects.ts", import.meta.url)), "utf8");
+  const api = new API({ cwd: f.tree }), syntax = api.createSourceFile(join(f.tree, registry), registrySource);
+  const declarations = new SourceFacts(registry, registrySource, syntax.sourceFile).moduleDeclarations();
+  syntax.dispose();
+  api.close();
+  // The fixture supplies its own strict Program. Its copied runtime modules
+  // still come from the production entry's parsed import and data graph.
+  const registryImports = { ...declarations, assets: declarations.assets.filter(asset => asset.kind !== "project-config") };
+  copyModuleClosure([{ kind: "file", url: fileInput(new URL("../gate/all.sh", import.meta.url)) },
+    { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) }, "tooling/gate/tooling-types.ts"],
+  f.tree, { declarations: new Map([[registry, registryImports]]) });
+  const real = join(gate, "inventory-all.sh");
+  renameSync(runner, real);
+  renameSync(stub, runner);
+  f.control("tooling-types", `exec sh ${JSON.stringify(real)} --call tooling-types`);
+  const projects = join(f.tree, registry);
+  const privateRegistry = replaceOnce(readFileSync(projects, "utf8"), "directory:'tooling',recursive:true", "directory:'fixture-types',recursive:true");
+  writeFileSync(projects, replaceOnce(privateRegistry, "];\n\nexport const typeProjectName", "].slice(0,1) as readonly TypeProject[];\n\nexport const typeProjectName"));
+  const module = "fixture-types/subject.ts";
+  mkdirSync(join(f.tree, "fixture-types"));
+  writeFileSync(join(f.tree, TOOLING_PROJECT), JSON.stringify({ extends: "../tsconfig.base.json", compilerOptions: {
+    rootDir: "..", types: [], allowJs: true, checkJs: true, noCheck: false, composite: false, incremental: false,
+    declaration: false, declarationMap: false, emitDeclarationOnly: false, noEmit: true,
+  }, files: ["../" + module] }));
+  const env = { ...f.options([]).env, GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@invalid",
+    GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@invalid" };
+  const git = (...args: string[]) => execFileSync("git", gitArguments(args), { cwd: f.tree, env, encoding: "utf8" }).trim();
+  const put = (file: string, bytes: string) => {
+    writeFileSync(join(f.tree, file), bytes);
+    git("add", "-f", "--", file);
+  };
+  mkdirSync(join(f.tree, "results/tooling-types"), { recursive: true });
+  const record = (count: number) => serializeDiagnosticRecord({version: 2, projects: { [TOOLING_PROJECT]: {
+    modules: [module], counts: count ? { [module]: count } : {}, source: "sha256:" + "a".repeat(64),
+  } } });
+  put(TOOLING_DIAGNOSTICS, record(0));
+  put(module, "export const value = 1;\n");
+  git("commit", "-qm", "accepted diagnostics");
+  const base = git("rev-parse", "HEAD"), source = { root: f.tree, env };
+  const queue = new Queue(join(f.own, "landing"));
+  put(TOOLING_DIAGNOSTICS, record(9));
+  put(module, 'export const value: number = "wrong";\n');
+  git("commit", "-qm", "forged allowance");
+  const run = (name: string) => {
+    const commit = git("rev-parse", "HEAD"), entry = queue.submit(commit);
+    return inUnit(t, f, ["tooling-types"], commit, { run: join(f.run, name), inventoryPolicy: landingInventoryPolicy(source, base, entry) });
+  };
+  const failed = run("red");
+  assert.equal(failed.state, "red", failed.message);
+  assert.match(readFileSync(join(failed.run, "tooling-types.log"), "utf8"), /fixture-types\/subject\.ts: strict diagnostics rose from 0 to 1/);
+  put(module, "export const value: number = 2;\n");
+  git("commit", "-qm", "repair the source");
+  const passed = run("green");
+  assert.equal(passed.state, "green", passed.message);
+  const { body } = checkedInventoryOutput(passed.run, "tooling-types");
+  const publication = publishInventories(source, git("rev-parse", "HEAD"), passed);
+  assert.equal(committedInventory(source, publication.tip, TOOLING_DIAGNOSTICS), body);
+  assert.deepEqual(parseDiagnosticRecord(JSON.parse(body)).projects[TOOLING_PROJECT]?.counts, {});
+  assert.equal(readFileSync(join(f.tree, TOOLING_DIAGNOSTICS), "utf8"), record(9));
+});
 
 test('a compiler or doctest preparation below the floor waits for statfs, then runs',t=>{
   for(const steps of [['build','tests'],['doctests']]){

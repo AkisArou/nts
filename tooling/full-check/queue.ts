@@ -19,6 +19,7 @@ export type LandingQueue = {
   answer(commit: string): LandingAnswer | "waiting" | null;
   /** A queued or running landing prevents new wide work, while held answers do not. */
   busy(): string | null;
+  censusReverts?(): { tip: string; culprit: string }[];
 };
 
 /**
@@ -38,6 +39,17 @@ export function landingQueue(where: { root?: string; home?: string } = {}): Land
     },
     withdraw: (commit, options) => new Queue(where.home ?? LANDING_HOME).withdraw(commit, options),
     answer: commit => answerOf(new Queue(where.home ?? LANDING_HOME), commit),
+    censusReverts: () => {
+      const queue = new Queue(where.home ?? LANDING_HOME), checking = queue.checking();
+      const reverts = queue.results().flatMap(result =>
+        result.state === "landed" && result.tip && result.censusRevert ? [{ tip: result.tip, culprit: result.censusRevert }] : []);
+      const publication = checking?.inventoryPublication;
+      // The full check tests ancestry against its measured commit. The queue's
+      // atomic publication binding already names the new tip before the CAS.
+      if (checking?.phase === "landing" && publication?.censusRevert)
+        reverts.push({ tip: publication.tip, culprit: publication.censusRevert });
+      return reverts;
+    },
     busy: () => {
       const queue = new Queue(where.home ?? LANDING_HOME);
       const checking = queue.checking();

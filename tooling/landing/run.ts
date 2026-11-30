@@ -86,6 +86,9 @@ import { STEPS } from "../gate/step-table.mjs";
 import { isListedLine, isRefreshLine } from "../records/pending.ts";
 import { LEDGER_DIR, LEDGER_ENV, reserveJob, type Priority, type Reservation } from "../gate/memory-ledger.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
+import { durableRecord } from "../gate/durable-record.ts";
+import { INVENTORY_POLICY, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { inventoryPolicyPath } from "./inventories.ts";
 import {readRustRecordDecisions,type RustRecordDecisionAtRevision} from '../gate/rust-selector-decision.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {fileURLToPath} from 'node:url';
@@ -122,6 +125,7 @@ export type Ran = { state: "green" | "red" | "held" | "cancelled"; message: stri
   contract?: VerdictContract; binaries?: BinaryIdentities };
 export type RunOptions = {
   tree: string; target: string; run: string; commit: string;
+  inventoryPolicy?: InventoryPolicy;
   rustRecords?:readonly RustRecordDecisionAtRevision[];
   /** The landing steps, as all.sh names them; `build` is the compiler's build. */
   steps: readonly string[];
@@ -386,6 +390,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
   const { tree, target, run } = options;
   const rustRecords=options.rustRecords===undefined?undefined:readRustRecordDecisions(options.rustRecords);
   mkdirSync(run, { recursive: true });
+  if (options.inventoryPolicy) durableRecord(inventoryPolicyPath(run), options.inventoryPolicy);
   const results: StepResult[] = [];
   let contract: VerdictContract | undefined;
   let probeContract: (() => Promise<VerdictContract | undefined>) | undefined;
@@ -422,6 +427,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       // A stuck step holds the queue for minutes, not the hour the full check allows.
       ...(options.ceiling !== undefined ? { NTS_GATE_STEP_CEILING_S: String(options.ceiling) } : {}),
       ...options.owned,
+      ...(options.inventoryPolicy ? { [INVENTORY_POLICY]: inventoryPolicyPath(run) } : {}),
     };
     probeContract = async () => {
       const helper = join(tree, "tooling/gate/verdict-contract.ts");

@@ -32,6 +32,7 @@ import { ensureService, LANDING_HOME, Queue, submit, withdrawChange, type Result
 import {landingStatus,reportLandingStatus} from "./status.ts";
 import {Pool,POOL_HOME,registeredRunTrees} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
+import { landingInventoryPolicy } from "./inventories.ts";
 import { describeSelection } from "./selection.ts";
 import { closeSelection, holdSelection, SELECTION_RANK } from "./selection-memory.ts";
 import type { Selected } from "./service.ts";
@@ -91,7 +92,8 @@ async function dryRun(root: string, sha: string, argv: string[]): Promise<number
     // The tree checks, in this pool tree at its HEAD: the selection's reservation is handed on to them.
     // Whatever keeps them from running here exits 3.
     if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { plan(new Set()); return notRun(`they run in a task's pool tree; ${tree || process.cwd()} is not one`); }
-    return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal, { handover: hold, plan }),
+    return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal,
+      { handover: hold, plan, inventoryPolicy: landingInventoryPolicy({ root }, base) }),
       reason => { plan(new Set()); return notRun(reason); });
   } finally { await closeSelection(hold); }
 }

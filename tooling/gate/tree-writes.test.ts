@@ -560,26 +560,28 @@ test('a write with a preserved old mtime is held against every step that ran, ne
   assert.match(output,/tree write: created copied inside the checked tree at 2001-01-01T00:00:00.000Z; written by one of: rustfmt/);
 });
 
+// The staged gate reads tracked records under results/. Give these writes
+// their own directory so the fixture controls which ancestors are new.
 test('a write a known writer covers is reported with its issue and passes the step',t=>{
-  const {status,output,step,summary}=gateRun(t,'tree-known',`fs.mkdirSync(root+'/results/suite',{recursive:true});fs.writeFileSync(root+'/results/suite/corpus.md','page');`,
-    {known:[{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]});
+  const {status,output,step,summary}=gateRun(t,'tree-known',`fs.mkdirSync(root+'/fixture-writes/suite',{recursive:true});fs.writeFileSync(root+'/fixture-writes/suite/corpus.md','page');`,
+    {known:[{issue:4242,steps:['rustfmt'],paths:['fixture-writes/suite/corpus.md']}]});
   assert.equal(status,0,output);
   assert.equal(step.verdict,'PASS',output);
-  assert.ok(summary.tree_writes.known.some((w:{path:string;issue:number})=>w.path==='results/suite/corpus.md'&&w.issue===4242),JSON.stringify(summary.tree_writes));
+  assert.ok(summary.tree_writes.known.some((w:{path:string;issue:number})=>w.path==='fixture-writes/suite/corpus.md'&&w.issue===4242),JSON.stringify(summary.tree_writes));
   assert.deepEqual(summary.tree_writes.shared,[]);
-  assert.match(output,/tree write, known \(#4242\): \d+ writes? inside the checked tree, such as results\/suite\/corpus\.md/);
+  assert.match(output,/tree write, known \(#4242\): \d+ writes? inside the checked tree, such as fixture-writes\/suite\/corpus\.md/);
   assert.equal(summary.verdict,'green');
 });
 
 test('an excepted step still fails by name for a write its entry does not cover',t=>{
-  const {status,output,step,summary}=gateRun(t,'tree-known-and-not',`fs.mkdirSync(root+'/results/suite',{recursive:true});fs.writeFileSync(root+'/results/suite/corpus.md','page');fs.writeFileSync(root+'/results/suite/other.md','stray');`,
-    {known:[{issue:4242,steps:['rustfmt'],paths:['results/suite/corpus.md']}]});
+  const {status,output,step,summary}=gateRun(t,'tree-known-and-not',`fs.mkdirSync(root+'/fixture-writes/suite',{recursive:true});fs.writeFileSync(root+'/fixture-writes/suite/corpus.md','page');fs.writeFileSync(root+'/fixture-writes/suite/other.md','stray');`,
+    {known:[{issue:4242,steps:['rustfmt'],paths:['fixture-writes/suite/corpus.md']}]});
   assert.equal(status,1,output);
   assert.equal(step.verdict,'FAIL',output);
   // The stray file, and the directories it keeps from being the known writer's alone.
-  assert.match(step.reason,/wrote inside the checked tree: created results and 3 more/);
-  assert.deepEqual(step.tree_writes!.map(w=>w.path).sort(),['.','results','results/suite','results/suite/other.md']);
-  assert.ok(summary.tree_writes.known.some((w:{path:string})=>w.path==='results/suite/corpus.md'),JSON.stringify(summary.tree_writes));
+  assert.match(step.reason,/wrote inside the checked tree: created fixture-writes and 3 more/);
+  assert.deepEqual(step.tree_writes!.map(w=>w.path).sort(),['.','fixture-writes','fixture-writes/suite','fixture-writes/suite/other.md']);
+  assert.ok(summary.tree_writes.known.some((w:{path:string})=>w.path==='fixture-writes/suite/corpus.md'),JSON.stringify(summary.tree_writes));
   assert.equal(summary.verdict,'red');
 });
 

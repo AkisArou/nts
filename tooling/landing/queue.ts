@@ -27,6 +27,7 @@ import { systemdEnvironment } from "../gate/environment.ts";
 import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
 import { holder } from "./lock.ts";
+import type { InventoryPublication } from "./inventories.ts";
 
 export type Entry = {
   version: 1; id: string; sha: string;
@@ -41,11 +42,11 @@ export type Entry = {
   /** The latest completed selection for this queue id. */
   selected_at?: string;
 };
-export type Checking = Entry & { started_at: string; base?: string; tip?: string; run?: string; phase?: "checking" | "landing" };
+export type Checking = Entry & { started_at: string; base?: string; tip?: string; run?: string; phase?: "checking" | "landing"; inventoryPublication?: InventoryPublication | null };
 /** The current run belongs to checking; its queue history follows the entry. */
 function entryOf(current:Entry | Checking):Entry{
   if (!("started_at" in current)) return current;
-  const {started_at,base:_b,tip:_t,run:_r,phase:_p,...entry}=current;
+  const {started_at,base:_b,tip:_t,run:_r,phase:_p,inventoryPublication:_inventory,...entry}=current;
   return {...entry,first_checking_at:entry.first_checking_at??started_at};
 }
 export type State = "landed" | "refused" | "withdrawn" | "held";
@@ -59,6 +60,8 @@ export type Result = {
   task?: string | null;
   /** main before and after; `commits` are base..tip, the change as it landed. */
   base?: string; tip?: string; commits?: string[]; run?: string;
+  /** The authenticated culprit that this landing reverted. */
+  censusRevert?: string;
   landing?: string[]; deferred?: string[]; estimate_s?: number; wall_s?: number;
   /** The slow-listed tooling test files this change reached, which only the full check runs. */
   deferred_tests?: string[];
@@ -191,7 +194,7 @@ export class Queue {
   /** Answer `entry`: its result is durable before it leaves `checking.json`. */
   answer(entry: Entry, result: Omit<Result, "version" | "id" | "sha" | "at" | "task" | "answerNonce" | "submitted_at" | "first_checking_at" | "selected_at">,options:{retainChecking?:boolean}={}): Result {
     return this.mutate(()=>{
-      if(options.retainChecking&&result.state!=='held')throw Error('only a held cancellation can retain its checking owner');
+      if(options.retainChecking&&result.state!=='held')throw Error('only a held check can retain its checking owner');
       // Validate every existing destination before publishing any part of a
       // transition; an incompatible checking/held record cannot leave an answer.
       const checking=this.checking();
@@ -291,14 +294,14 @@ export class Queue {
 
   /** The final withdrawal check and main's compare-and-swap are one queue
    * transition. A failed compare-and-swap restores the cancellable phase. */
-  publish<T extends {ok:boolean}>(id:string,advance:()=>T):{withdrawn:true}|{withdrawn:false;result:T}{
+  publish<T extends {ok:boolean}>(id:string,advance:()=>T,inventoryPublication?:InventoryPublication):{withdrawn:true}|{withdrawn:false;result:T}{
     return this.mutate(()=>{
       const current=this.checking();
       if(current?.id!==id||current.phase==='landing')throw Error(`no cancellable landing check ${id}`);
       if(this.withdrawRequested(id))return {withdrawn:true};
-      this.update({phase:'landing'});
+      this.update({phase:'landing',...(inventoryPublication?{tip:inventoryPublication.tip,inventoryPublication}:{})});
       const result=advance();
-      if(!result.ok)this.update({phase:'checking'});
+      if(!result.ok)this.update({phase:'checking',tip:current.tip,inventoryPublication:null});
       return {withdrawn:false,result};
     });
   }

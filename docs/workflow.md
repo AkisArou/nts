@@ -152,7 +152,7 @@ and lint configuration. A path the Rust tests read at run time owes the
 tests alone: the reach of `tooling/gate/rust-runtime-inputs.json`'s
 declarations and the modules they import, walked fresh like any step's
 entries, and the crates' `include_str!` reads. No stored record decides it.
-Every other ordinary change owes only `old-paths`, `test-host` and
+Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
 **Doctests do not bring the build.** A doc example compiles against its
@@ -205,7 +205,7 @@ refused. The slow list, `tooling/gate/tooling-slow.json`, holds the slowest
 files with their measured seconds; a file in both main's list and the
 change's runs only in the full check, and the landing names each one it
 deferred. A file leaves the list when its rewrite lands. The full check runs
-every file, and `gate-inputs`.
+every tooling test file. Its core also runs `gate-inputs`.
 
 **A change outside the corpus region builds no corpus Program.** A
 compiled-program project (a corpus fixture or benchmark case) may read only
@@ -409,9 +409,29 @@ tool-written inventory in `results/gate/full-gate.json`. Its unplaced fallback
 set can only shrink: a newly unplaced path fails by name even if another leaves
 in the same change. Full-by-policy paths are listed separately with their
 rule names. Those rules govern their reach, and changing `owed.mjs` itself
-owes the full gate. `node tooling/gate/owed.mjs --full-census --record` retires
-fallback entries and refreshes the policy inventory; it never admits a new
-fallback path.
+owes the full gate.
+
+The landing checks `tooling-types` on the merged candidate against its
+accepted main base. Replay discards submitted edits to both generated
+inventories. After green, the landing verifies the writer's SHA-256 and commits
+changed diagnostics on top of the checked candidate. Publication and recovery
+verify the checked parent and the exact inventory bytes. The portable receipt
+names the published tree and omits the diagnostic step when its input changed.
+
+The core's `gate-inputs` step checks the fallback ratchet after landing. A green
+core passes the writer's output to the ordinary records route. While the
+accepted census is still the measured baseline, replay can carry forward
+fallback retirements from that output after main advances. That publication
+only removes fallback rows. Policy rows and other census changes require the
+measured source tree to remain current. A rise fails the core by path and
+enters culprit search. If the search attributes that rise to a records commit
+carrying earlier fallback retirements, it holds and names the measured source
+for investigation.
+A full-check-owned culprit revert can restore only allowances that fell
+between the culprit's parent and the culprit. Each ratchet measures those
+revisions in its own private checkout at its owning rank. The full check
+reuses the measured census delta by culprit SHA. A revision from before the
+writer protocol grants zero allowance and is named if the check holds.
 
 Generated-output provenance owns a freshness check, not execution of the
 generator by the suites consuming its output. `unicode-freshness` checks the
@@ -553,16 +573,17 @@ the full check. `node tooling/landing/check.ts <commit> --dry-run` prints the
 landing steps, the deferred ones and the estimate from the submitted history.
 
 **A dry run runs the owed tree checks.** The landing steps a change owes
-whose step-table row is `treeOnly` (they read only the tree, build and run
-nothing, and take seconds: test-host, test-timing, tooling-types, old-paths
-and the rest) run in the dry run, through the landing's runner and the tree's
+whose step-table row is `treeOnly` run in the dry run. This includes the
+tooling diagnostic inventory check and the other checks that need no compiler build.
+They run through the landing's runner and the tree's
 own gate, as `rerun` runs a step (`tooling/landing/dry-run.ts`). They run in
 the caller's pool tree at its HEAD, which must be the commit, clean, on a
 current installation catalog and with no live gate runner (the preconditions
 `rerun` shares, `tooling/landing/own-tree.ts`), at an agent's rank, with the
 caller's host capabilities and the landing's ceiling, and the selection's
-reservation handed on to them. Unlike a landing, the first FAIL cancels
-nothing, so one dry run names every red tree check and prints its log. The
+reservation handed on to them. The diagnostic check uses the submitted range's
+accepted base and leaves the checkout untouched. The dry run continues after a
+FAIL, names every red tree check and prints its log. The
 step list marks the steps that run now; every other step is an estimate.
 The last line gives the tree checks' wall time, which is what they add to
 the dry run. It exits 0 only when they ran green, 1 when one is red, and 3
@@ -1487,7 +1508,10 @@ are keyed by project and module in `results/tooling-types/diagnostics.json`;
 diagnostic limits may only fall. A newly registered project without a row is
 pending and does not fail landing. After the green core run, the full check's
 ordinary `record-pending` cycle writes its first measured row. The existing
-`--record` writer refuses an increase in any established project or module.
+writer refuses an increase in any established project or module. The landing
+uses the merged candidate's fresh measurement for projects the full check
+nominates and that remain pending. An inventory-only submission with no
+generated changes is withdrawn.
 
 Each project's measurement identity covers the compiler's actual input reads,
 its options and population, and the checker recipe. A source edit is checked
@@ -2617,6 +2641,12 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **Derived gate inventories follow their check owners** (11-30). The landing
+  publishes strict diagnostic counts and the full check records the census
+  after its core run. Fallback retirements can carry forward while the
+  measured census baseline remains current.
+  [Decision record](records/notebooks/decisions-log.md#derived-gate-inventories-follow-their-check-owners-11-30)
 
 - **A Rust test read that selection does not reach is a red.** Selection owes
   the Rust tests only for what their declarations reach, so the wide

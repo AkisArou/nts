@@ -23,6 +23,7 @@ import { callerHost, environmentRefusal, ownTreeRefusal } from "./own-tree.ts";
 import { runLanding, type Ran } from "./run.ts";
 import { landingSteps, type Selection, type StepRow } from "./selection.ts";
 import { KEEP_DAYS, prune } from "./service.ts";
+import type { InventoryPolicy } from "../gate/landing-inventory-output.ts";
 
 const say = (line: string) => console.log(`landing: ${line}`);
 
@@ -52,6 +53,7 @@ export function describeTreeChecks(ran: Ran, read: (path: string) => string = pa
 
 export type TreeCheckOptions = {
   runSteps?: typeof runLanding; home?: string; owned?: Record<string, string>; caller?: NodeJS.ProcessEnv;
+  inventoryPolicy?: InventoryPolicy;
   /** The selection's reservation, handed on to the run's first request (run.ts). */
   handover?: Reservation;
   /** Told, before anything runs, which steps will run now: none when the tree refuses them. */
@@ -84,6 +86,7 @@ export async function runTreeChecks(root: string, tree: string, commit: string, 
     ran = await (options.runSteps ?? runLanding)({
       tree, target: join(tree, "target"), run, commit, steps, priority: "agent", signal, env,
       failFast: false, ceiling: landingCeiling(estimate_s),
+      ...(options.inventoryPolicy ? { inventoryPolicy: { ...options.inventoryPolicy, emit: false } } : {}),
       ...(options.handover ? { handover: options.handover } : {}),
       ...(options.owned ? { owned: options.owned } : {}),
       hold: reason => say(`held: ${reason}`),

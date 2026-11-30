@@ -29,7 +29,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { cpus } from "node:os";
 import { join, resolve } from "node:path";
-import { advanceMain, changedPaths, deleteBranch, hasCommit, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
+import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
 import { Queue, type Checking, type Entry, type Result } from "./queue.ts";
@@ -49,6 +49,8 @@ import {DiskCapacity,type DiskReading,type PacedDisk} from '../gate/disk-capacit
 import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {hostObservations} from '../gate/host-observations.ts';
+import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
+import { assertInventoryPublication, keepCheckedDiagnostics, observationInventoryPolicy, observedTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
 
 export const KEEP_DAYS = 3;
 
@@ -97,6 +99,7 @@ export type ServiceEffects = {
   closeRecovered: typeof recoverLandingCancellation;
   recordCosts: typeof recordCosts;
   verdict: typeof writeLandingVerdict;
+  inventories?: { policy: typeof prepareInventoryPolicy; publish: typeof publishInventories; assert: typeof assertInventoryPublication };
   prune: typeof prune;
 };
 const liveServiceEffects: ServiceEffects = {
@@ -117,6 +120,7 @@ const liveServiceEffects: ServiceEffects = {
   closeRecovered: recoverLandingCancellation,
   recordCosts,
   verdict: writeLandingVerdict,
+  inventories: { policy: prepareInventoryPolicy, publish: publishInventories, assert: assertInventoryPublication },
   prune,
 };
 const effectsOf = (config: Config) => config.effects ?? liveServiceEffects;
@@ -144,6 +148,10 @@ export async function drain(config: Config): Promise<Drained> {
     catch(error){watcherFailed(error as Error);throw error;}
     const recovered = await recover(config, queue,withdrawals,reportHold);
     if (recovered) answered.push(recovered);
+    if (recovered?.state === "held" && queue.checking()?.inventoryPublication) {
+      reportHold(recovered.message);
+      return { state: "held", answered };
+    }
     pushIfBehind(config);
     const disk=effectsOf(config).disk(config);
     for (;;) {
@@ -179,6 +187,10 @@ export async function drain(config: Config): Promise<Drained> {
       finally{cancellation.close();currentHold=undefined;}
       answered.push(result);
       config.log(`${result.state.toUpperCase()} ${short(entry.sha)}: ${result.message}`);
+      if (result.state === "held" && queue.checking()?.inventoryPublication) {
+        reportHold(result.message);
+        return { state: "held", answered };
+      }
       // Between runs, still under the drain lock every landing build runs in.
       // Retention never decides a landing: a failure is a log line.
       try { config.retain?.(); } catch (error) { config.log(`incremental retention failed: ${String(error)}; ${short(entry.sha)}'s answer stands`); }
@@ -201,12 +213,26 @@ export const DISK_RECHECK_MS=30_000;
 
 const git = (config: Config): Git => ({ root: config.root, env: config.env });
 
+function recoveredPublication(config: Config, queue: Queue, checking: Checking): Result | undefined {
+  if (!checking.inventoryPublication) return undefined;
+  try {
+    if (checking.inventoryPublication.tip !== checking.tip) throw Error("its publication does not name the recorded tip");
+    (effectsOf(config).inventories?.assert ?? assertInventoryPublication)(git(config), checking.inventoryPublication);
+  } catch (error) {
+    return queue.answer(checking, { state: "held", base: checking.base, tip: checking.tip, run: checking.run,
+      message: `held: cannot certify recovered inventory publication: ${(error as Error).message}` }, { retainChecking: true });
+  }
+  return undefined;
+}
+
 /** A change the service was checking when it stopped: landed already, or checked again from the front. */
 async function recover(config: Config, queue: Queue,withdrawals:WithdrawalWatch,reportHold:(reason:string)=>void): Promise<Result | null> {
   const checking = queue.checking();
   if (!checking) return null;
   const main = effectsOf(config).git.revParse(git(config), "refs/heads/main");
   if (checking.phase === "landing" && checking.base && checking.tip && effectsOf(config).git.isAncestor(git(config), checking.tip, main)) {
+    const invalid = recoveredPublication(config, queue, checking);
+    if (invalid) return invalid;
     config.log(`${short(checking.sha)} landed before the service stopped; finishing it`);
     return finishLanding(config, queue, checking, checking.base, checking.tip, null, null, null);
   }
@@ -239,6 +265,8 @@ function unfinished(config: Config, queue: Queue, error: unknown): Result {
   const checking = queue.checking()!;
   config.log(`checking ${short(checking.sha)} failed: ${String(error)}`);
   if (checking.phase === "landing" && checking.base && checking.tip && effectsOf(config).git.isAncestor(git(config), checking.tip, effectsOf(config).git.revParse(git(config), "refs/heads/main"))) {
+    const invalid = recoveredPublication(config, queue, checking);
+    if (invalid) return invalid;
     return finishLanding(config, queue, checking, checking.base, checking.tip, null, null, null);
   }
   return queue.answer(checking, { state: "held", message: `held: the check could not finish: ${(error as Error)?.message ?? String(error)}`,
@@ -269,34 +297,74 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const paths = effectsOf(config).git.changedPaths(g, base, tip);
     const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
-    const { selected, steps, run, ran } = checked;
+    const { selected, steps, run, ran, culprit, legacyTypes, unavailableRevert } = checked;
     const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection),
       ...(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? { deferred_tests: selected.tooling.deferred } : {}), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'});
-    if (ran.state === "red") return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
+    if (ran.state === "red") {
+      if (unavailableRevert && ran.steps.some(row => row.name === "tooling-types" && row.verdict === "FAIL"))
+        return queue.answer(entry, { state: "held", ...facts, message: `held: ${unavailableRevert}; ${ran.message}` });
+      return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
+    }
     if (ran.state === "held") return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}` });
     if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn while it was checked: green, and not landed" });
+    let inventoryPublication: ReturnType<typeof publishInventories> | undefined;
+    try {
+      if (legacyTypes && !ran.steps.some(row => row.name === "tooling-types" && row.verdict === "PASS"))
+        throw Error("the older tooling-types checker did not pass");
+      inventoryPublication = legacyTypes ? keepCheckedDiagnostics(g, tip, base) :
+        effectsOf(config).inventories?.publish(g, tip, ran, tip === base ? commitMessage(g, entry.sha) : undefined);
+    }
+    catch (error) { return queue.answer(entry, { state: "held", ...facts, message: `held: ${(error as Error).message}; logs ${run}` }); }
+    const published = inventoryPublication?.tip ?? tip;
+    if (inventoryPublication && !paths.length && published === tip)
+      return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn: nothing left after replay; no inventory rows regenerated" });
+    if (inventoryPublication && culprit) inventoryPublication.censusRevert = culprit;
     try {
       const receipt = effectsOf(config).verdict(config.home, {
-        commit: tip, tree: effectsOf(config).git.treeOf(g, tip), submission: entry.sha, landing: entry.id, base, selected, ran,
+        commit: published, tree: effectsOf(config).git.treeOf(g, published), submission: entry.sha, landing: entry.id, base, selected, ran,
+        toolingInventoryChanged: published !== tip,
       });
-      if (!receipt) config.log(`landing verdict ${short(tip)}: no portable contract; the core will execute its requested steps`);
-    } catch (error) { config.log(`landing verdict ${short(tip)} could not be recorded: ${String(error)}`); }
+      if (!receipt) config.log(`landing verdict ${short(published)}: no portable contract; the core will execute its requested steps`);
+    } catch (error) { config.log(`landing verdict ${short(published)} could not be recorded: ${String(error)}`); }
     const publication=queue.publish(entry.id,()=>{
-      queue.setStatus({ state: "landing", id: entry.id, sha: entry.sha, run, message: `main ${short(base)} -> ${short(tip)}` });
-      return effectsOf(config).git.advance(g,base,tip);
-    });
+      queue.setStatus({ state: "landing", id: entry.id, sha: entry.sha, run, message: `main ${short(base)} -> ${short(published)}` });
+      return effectsOf(config).git.advance(g,base,published);
+    }, inventoryPublication);
     if(publication.withdrawn)return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn after its check drained, before main advanced'});
     const advanced=publication.result;
     if (!advanced.ok && "moved" in advanced) { config.log(`main moved to ${short(advanced.moved)} during the check; checking ${short(entry.sha)} again on it`); continue; }
     if (!advanced.ok) return queue.answer(entry, { state: "held", ...facts, message: `held: green, but ${advanced.blocked}` });
-    return finishLanding(config, queue, entry, base, tip, selected.selection, ran, null);
+    return finishLanding(config, queue, entry, base, published, selected.selection, ran, null);
   }
   return queue.answer(entry, { state: "held", message: "main moved under three checks of it in a row" });
 }
 
-type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran };
+type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; legacyTypes: boolean; unavailableRevert?: string };
 type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; hold: (reason: string) => void };
+
+/** The historical checks share the service's private scratch checkout and
+ * leave evidence in separate run directories. Each run drains before checkout. */
+async function observeInventoriesAt(config: Config, queue: Queue, entry: Checking, base: string, tip: string, revision: string, cancellation?: Cancellation) {
+  const run = join(config.home, "runs", `inventory-revert-${short(revision)}-${effectsOf(config).wallNow()}`);
+  queue.update({ run });
+  queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `measuring the culprit's inventories at ${short(revision)}` });
+  try {
+    cancellation?.signal.throwIfAborted();
+    config.prepare(revision);
+    const ran = await config.runSteps({
+      tree: config.tree, target: config.target, run, commit: revision, steps: INVENTORY_STEPS, env: config.env,
+      inventoryPolicy: observationInventoryPolicy(git(config), revision), ceiling: landingCeiling(600),
+      signal: cancellation?.signal, drainRetry: cancellation?.waitForRetry,
+      cancellationHold: reason => retainCancellation(config, queue, { ...entry, base, tip }, run, reason, cancellation?.hold),
+      hold: reason => cancellation?.hold(reason),
+    });
+    if (ran.state !== "green") throw Error(ran.message);
+    return observedTypes(ran).body;
+  } catch (error) {
+    throw Error(`could not observe the culprit's inventory at ${short(revision)}: ${(error as Error).message}; logs ${run}`);
+  }
+}
 
 /**
  * Select `tip`'s landing steps and run them, inside the selection's own
@@ -305,6 +373,24 @@ type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; ho
  * build. An answer when the change stops before a verdict.
  */
 async function selectAndRun(config: Config, queue: Queue, entry: Checking, base: string, tip: string, paths: string[], cancellation?: Cancellation, disk?: PacedDisk): Promise<Checked | { answer: Result }> {
+  let inventoryPolicy: Awaited<ReturnType<typeof prepareInventoryPolicy>> | undefined;
+  let culprit: string | undefined;
+  let legacyTypes = false;
+  try {
+    const inventories = effectsOf(config).inventories;
+    if (inventories) {
+      const g = git(config);
+      culprit = ownedCulprit(g, base, entry);
+      legacyTypes = !!culprit && !hasInventoryWriters(g, tip);
+      inventoryPolicy = await inventories.policy(g, base, entry,
+        revision => observeInventoriesAt(config, queue, entry, base, tip, revision, cancellation));
+      if (inventoryPolicy.unavailableRevert) config.log(inventoryPolicy.unavailableRevert);
+    }
+  } catch (error) {
+    const run = queue.checking()?.run;
+    if (cancellation?.signal.aborted) return { answer: queue.answer(entry, { state: "withdrawn", base, tip, run, message: "withdrawn during inventory preparation" }) };
+    return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `held: ${(error as Error).message}` }) };
+  }
   queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, message: `selecting ${short(tip)}'s steps on main ${short(base)}` });
   let selectionHold: Reservation;
   try { selectionHold = await config.holdSelection(tip, cancellation?.signal); }
@@ -343,6 +429,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
         ...(selected.tooling ? { tooling: selected.tooling } : {}),
         ...(selected.rust ? { rust: selected.rust } : {}),
         rustRecords:selected.rustRecords,handover:selectionHold,
+        inventoryPolicy: legacyTypes ? undefined : inventoryPolicy,
         ceiling: landingCeiling(selected.selection.estimate.seconds),
         env: config.env,signal:cancellation?.signal,drainRetry:cancellation?.waitForRetry,
         cancellationHold:reason=>retainCancellation(config,queue,{...entry,base,tip},run,reason,cancellation?.hold),
@@ -350,13 +437,14 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       // What the steps cost is for the next estimate; it never decides this one.
       try { effectsOf(config).recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
     }
-    return { selected, steps, run, ran };
+    return { selected, steps, run, ran, culprit, legacyTypes, unavailableRevert: inventoryPolicy?.unavailableRevert };
   } finally { await closeSelection(selectionHold); }
 }
 
 /** After main moved to `tip`: push it, give the task's tree back, delete its branch, answer. */
 function finishLanding(config: Config, queue: Queue, entry: Entry, base: string, tip: string, selection: Selection | null, ran: Ran | null, note: string | null): Result {
   const g = git(config);
+  const censusRevert = queue.checking()?.inventoryPublication?.censusRevert;
   // Main has moved: what follows tidies up, and its failures are reported, never a reason to un-land.
   const pushed = config.remote ? effectsOf(config).git.push(g, config.remote) : { ok: true as const };
   let pool: ReturnType<Pool["release"]> | null = null;
@@ -377,6 +465,7 @@ function finishLanding(config: Config, queue: Queue, entry: Entry, base: string,
     ...kept, ran?.pending.length ? `${ran.pending.length} record row(s) pending, written after landing` : "",
     ran?.refresh.length ? `${ran.refresh.length} native refresh request(s), answered by the full check after landing` : ""].filter(Boolean);
   return queue.answer(entry, { state: "landed", message: parts.join("; "), base, tip, commits, pushed: pushed.ok, branch, pool: pool?.tree?.path ?? null,
+    ...(censusRevert ? { censusRevert } : {}),
     ...(ran ? { run: ran.run, wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh } : {}),
     ...(selection ? { landing: landingSteps(selection), deferred: deferredSteps(selection), estimate_s: Math.round(selection.estimate.seconds) } : {}) });
 }

@@ -25,6 +25,7 @@ import {spawnTest} from './test-wait.ts';
 import {testScratch} from './test-scratch.ts';
 import {RUST_RUNTIME_DECLARATIONS,rustSelectorTrust} from './rust-selector-selection.ts';
 import {FULL_GATE_RECORD,parseFullGateRecord} from './full-gate-census.ts';
+import {checkedInventoryOutput} from './landing-inventory-output.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 import {discoverToolingTests} from './tooling-discovery.ts';
 import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
@@ -167,9 +168,16 @@ test('the census CLI initializes and retires a tracked fallback path in an owned
   assert.match(census(),/gate input placement:.*tracked files/);
 
   git('rm',retired);git('commit','-qm','retire one fallback path');
+  const run=testScratch(t,'owed-census-output'),owned=fixtureEnvironment(t);
+  assignTestValues(owned,{NTS_GATE_STEP:'gate-inputs',NTS_GATE_RUN_DIR:run});
+  const measured=spawnTest(process.execPath,[fileURLToPath(new URL('./owed.mjs',import.meta.url)),'--full-census'],{cwd:root,env:owned,encoding:'utf8'});
+  assert.equal(measured.status,0,measured.stdout+measured.stderr);
+  assert.match(measured.stdout,/improved, record pending: full-gate inventory/);
+  assert.deepEqual(record(),before,'the step never rewrites the checkout');
   const recorded=JSON.parse(census('--record','--json'));
   assert.deepEqual(recorded.problems,[]);
   const after=record();
+  assert.equal(checkedInventoryOutput(run,'gate-inputs').body,readFileSync(join(root,FULL_GATE_RECORD),'utf8'));
   assert.equal(after.version,2);
   assert.deepEqual(after.files,before.files.filter(path=>path!==retired));
   assert.deepEqual(after.policy,recorded.census.policy);

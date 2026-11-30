@@ -34,6 +34,8 @@ import {reopenIssue, type Gh} from "./revert.ts";
 import {emptyState, readCount, readState, writeState, newTask, type CountRecord, type Part} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
+import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
+import {CENSUS_RETIREMENTS_TRAILER} from "../landing/git.ts";
 import {Git} from "./git.ts";
 import {ToolingInstrumentError,DiskFullError,publishToolingFailure,readStepInstrument} from '../gate/step-result.ts';
 import {DISK_CAPACITY,DiskCapacity} from '../gate/disk-capacity.ts';
@@ -833,6 +835,81 @@ function redHistory(repo: Repository) {
   const d = repo.commit({ "d.txt": "d\n" }, "d: harmless");
   return { a, b, c, d };
 }
+
+for (const raced of [true, false]) test(raced
+  ? "a census reintroduction before the retirement record holds instead of reverting records"
+  : "a census reintroduction after the retirement record reverts the source change", async t => {
+  const repo = repository(t), gate = fakeGate(repo, { all: ["gate-inputs"], wide: [] });
+  const check = gate.run.bind(gate);
+  const path = "unplaced.data";
+  const record = (files: string[]) => JSON.stringify({ version: 2, files, policy: [] }) + "\n";
+  gate.run = (...args) => {
+    const [commit] = args;
+    const ran = check(...args);
+    const baseline = parseFullGateRecord(JSON.parse(repo.git.output(["show", `${commit}:${FULL_GATE_RECORD}`])));
+    const tracked = repo.git.try(["show", `${commit}:${path}`]).status === 0;
+    const census = collectFullGateCensus(tracked ? [path] : [], () => ({ full: true, reasons: ["fixture"] }), []);
+    const problems = fullGateProblems(baseline, census);
+    if (!problems.length) return ran;
+    writeFileSync(join(ran.run, "gate-inputs.log"), problems.join("\n") + "\n");
+    return { ...ran, steps: { "gate-inputs": "FAIL" }, reasons: { "gate-inputs": problems[0]! }, verdict: "red" };
+  };
+  repo.commit({ [FULL_GATE_RECORD]: record([path]), [path]: "before\n" }, "accepted fallback");
+  const measured = repo.commit({ [path]: null }, "retire fallback");
+  const fx = harness(repo, gate);
+  assert.equal(await cycle(fx), "core");
+  const reintroduce = () => repo.commit({ [path]: "returned\n" }, "reintroduce fallback");
+  if (raced) {
+    const restored = reintroduce();
+    assert.equal(await cycle(fx), "core");
+    assert.equal(verified(repo), restored, "the old baseline still allows the path");
+  }
+  const title = `record census\n\nRecords-measured-at: ${measured}`;
+  const records = repo.commit({ [FULL_GATE_RECORD]: record([]) }, raced ? `${title}\n${CENSUS_RETIREMENTS_TRAILER}` : title);
+  repo.git.run(["update-ref", `refs/full-check/records/${measured.slice(0, 12)}`, records]);
+  const red = raced ? records : reintroduce();
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state);
+  assert.equal(state.core.last_run?.verdict, "red");
+  if (raced) {
+    assert.equal(state.core.last_run.search?.result,
+      `held: census reintroduction raced a retirement record; culprit is a source commit after ${measured.slice(0, 12)}`);
+    assert.deepEqual(state.culprits, []);
+    assert.deepEqual(fx.submitted, []);
+  } else {
+    assert.deepEqual(state.culprits.map(culprit => culprit.commit), [red]);
+    assert.equal(fx.submitted[0]?.first, true);
+  }
+});
+
+test("a test262 records regression is reverted even when its commit carries census retirements", async t => {
+  const repo = repository(t);
+  const step = "test262-cases", record = "results/test262/c/language.tsv";
+  const gate = fakeGate(repo, { all: [step, "gate-inputs"], wide: [] });
+  const check = gate.run.bind(gate);
+  gate.run = (...args) => {
+    const ran = check(...args);
+    const [commit, steps] = args;
+    if (!steps.includes(step) || !repo.git.output(["show", `${commit}:${record}`]).includes("regressed")) return ran;
+    return { ...ran, steps: { ...ran.steps, [step]: "FAIL" }, reasons: { [step]: "recorded row regressed" }, verdict: "red" };
+  };
+  const initialCensus = JSON.stringify({ version: 2, files: ["retired.data"], policy: [] }) + "\n";
+  const good = repo.commit({ [record]: "passing\n", [FULL_GATE_RECORD]: initialCensus }, "accepted records");
+  const fx = harness(repo, gate);
+  assert.equal(await cycle(fx), "core");
+  const records = repo.commit({
+    [record]: "regressed\n", [FULL_GATE_RECORD]: JSON.stringify({ version: 2, files: [], policy: [] }) + "\n",
+  }, `record test262 and carry census retirements\n\nRecords-measured-at: ${good}\n${CENSUS_RETIREMENTS_TRAILER}`);
+  repo.git.run(["update-ref", `refs/full-check/records/${good.slice(0, 12)}`, records]);
+
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state);
+  assert.deepEqual(state.core.last_run?.failed, [step]);
+  assert.deepEqual(state.culprits.map(culprit => culprit.commit), [records]);
+  const revert = state.culprits[0]!.revert!;
+  assert.deepEqual(fx.submitted, [{ commit: revert, first: true }]);
+  assert.equal(repo.git.output(["show", `${revert}:${record}`]), "passing\n");
+});
 
 test("a red core is searched, and the first red commit's revert is made on main and submitted first", async t => {
   const repo = repository(t);

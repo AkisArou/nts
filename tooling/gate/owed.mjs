@@ -101,7 +101,9 @@ import {bindRustRuntimeDeclarations,readRustRuntimeManifest} from './rust-runtim
 import {withRustSelectorSource} from './rust-selector-write.ts';
 import {sameOracleObservation} from '../differential/oracle-runtime.ts';
 import {matchesModuleMember,selectionInput} from "./reader-inputs/main.ts";
-import {collectFullGateCensus,runFullGateCensus} from "./full-gate-census.ts";
+import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-gate-census.ts";
+import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
+import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
@@ -2879,6 +2881,14 @@ function main() {
   const argv = process.argv.slice(2);
   if (argv.includes("--full-census")) {
     const accepted=rustSelectorTrust(selectorTree());
+    const inventory=inventoryPolicy("gate-inputs");
+    const output=inventory?.emit || process.env.NTS_GATE_STEP==="gate-inputs" && process.env.NTS_GATE_RUN_DIR
+      ? (/** @type {string} */ body)=>{
+          emitInventory("gate-inputs",body);
+          if(!inventory?.observe&&body!==readFileSync(join(selectorTree(),FULL_GATE_RECORD),"utf8"))
+            console.log(improvedLine("full-gate inventory",FULL_GATE_RECORD,"accepted inventory","current census"));
+        }
+      : undefined;
     // The census asks every tracked path, the corpus region's included, so it
     // reads every corpus Program, checked.
     /** @param {import('./rust-selector-selection.ts').RustSelectorOptions} accepted */
@@ -2896,7 +2906,8 @@ function main() {
     // Finish the source fence before the record owner changes a tracked input.
     const {census,problems}=runFullGateCensus(selectorTree(),()=>readsRustInputs(allSteps())
       ?withRustSelectorSource(selectorTree(),source=>collect(rustSelectorTrust(selectorTree(),{...accepted,committedSource:source})))
-      :collect(accepted),{record:argv.includes("--record"),initialize:argv.includes("--initialize")});
+      :collect(accepted),{record:argv.includes("--record"),initialize:argv.includes("--initialize"),
+        baseline:inventory?.baseline["gate-inputs"],observe:inventory?.observe,output});
     if(argv.includes("--json"))console.log(JSON.stringify({census,problems},null,2));
     else console.log(`gate input placement: ${census.full.length} of ${census.tracked} tracked files owe the full gate; ${census.unplaced.length} unplaced fallback, ${census.policy.length} full by policy; ${census.directories.length} directory declarations, ${census.conservative.length} paths under conservative dependencies`);
     if(problems.length){console.error(problems.join("\n"));process.exitCode=1;}

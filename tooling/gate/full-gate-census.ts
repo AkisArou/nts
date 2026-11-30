@@ -45,22 +45,43 @@ export function fullGateProblems(before:FullGateRecord,after:FullGateCensus):str
   const held=new Set(before.files);
   return after.unplaced.filter(row=>!held.has(row.path)).map(row=>`${row.path} newly owes the full gate: ${row.reasons.join('; ')}`);
 }
+
+const parseRecord = (body: string) => parseFullGateRecord(JSON.parse(body));
+
+export function fullGateRetirements(parent: string, measured: string): string[] {
+  const remaining = new Set(parseRecord(measured).files);
+  return parseRecord(parent).files.filter(path => !remaining.has(path));
+}
+
+export function retireFullGatePaths(current: string, measured: string): string {
+  const baseline = parseRecord(current), retired = new Set(fullGateRetirements(current, measured));
+  return retired.size ? JSON.stringify({ ...baseline, files: baseline.files.filter(path => !retired.has(path)) }, null, 2) + "\n" : current;
+}
+
+export function restoreFullGateAllowances(current: string, restored: readonly string[]): string {
+  const baseline = parseRecord(current);
+  return JSON.stringify({ ...baseline, files: [...new Set([...baseline.files, ...restored])].sort() });
+}
 /** Unknown reach can only shrink. Explicit full policies are listed, not
  * ratcheted: their source rules govern them and owe the full gate. */
-export function runFullGateCensus(root:string,collect:()=>FullGateCensus,{record=false,initialize=false}:{record?:boolean;initialize?:boolean}={}):{census:FullGateCensus;problems:string[]} {
+export function runFullGateCensus(root:string,collect:()=>FullGateCensus,
+    {record=false,initialize=false,baseline,output,observe=false}:{record?:boolean;initialize?:boolean;baseline?:string;output?:(body:string)=>void;observe?:boolean}={}):{census:FullGateCensus;problems:string[]} {
   const file=join(root,FULL_GATE_RECORD);
+  if((baseline!==undefined||observe)&&(record||initialize))throw Error('landing inventory checks cannot write to the source tree');
   if(initialize&&!record)throw Error('full-gate census --initialize requires --record');
   if(initialize&&existsSync(file))throw Error('full-gate census record already exists');
-  if(!initialize&&!existsSync(file))throw Error('full-gate census record is missing');
+  if(!initialize&&baseline===undefined&&!existsSync(file))throw Error('full-gate census record is missing');
   // Source closure discovery reads this declared leaf during initialization.
   // Only the initializer creates it; a failed collection removes its seed.
   if(initialize){mkdirSync(dirname(file),{recursive:true});writeFileSync(file,JSON.stringify({version:2,files:[],policy:[]})+'\n',{flag:'wx'});}
   try {
-    const before=parseFullGateRecord(JSON.parse(readFileSync(file,'utf8'))),census=collect();
-    const problems=initialize?[]:fullGateProblems(before,census);
-    if(record&&!problems.length){
+    const before=parseFullGateRecord(JSON.parse(baseline??readFileSync(file,'utf8'))),census=collect();
+    const problems=initialize||observe?[]:fullGateProblems(before,census);
+    if((record||output)&&!problems.length){
       const next:FullGateRecord={version:2,files:census.unplaced.map(row=>row.path).sort(),policy:census.policy};
-      const pending=file+'.next';writeFileSync(pending,JSON.stringify(next,null,2)+'\n');renameSync(pending,file);
+      const body=JSON.stringify(next,null,2)+'\n';
+      if(output)output(body);
+      else{const pending=file+'.next';writeFileSync(pending,body);renameSync(pending,file);}
     }
     return {census,problems};
   } catch(error) {if(initialize)rmSync(file,{force:true});throw error;}

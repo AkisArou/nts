@@ -19,7 +19,7 @@ export type RecordRun={readonly written:ReadonlyMap<string,string>};
 /** The context of a question asked outside any records run. */
 export const NO_RUN:RecordRun={written:new Map()};
 export type ApplyOptions={say?:(line:string)=>void;identities?:(root:string,paths:readonly string[])=>Promise<Map<string,{source:string;driver:string}>>};
-export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>};
+export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>;recordingRun?:string};
 export interface RecordFamily{
  /** Bind detached input observations to one record/apply transaction. */
  scope?(root:string,context?:RecordContext):RecordFamily;

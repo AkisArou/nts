@@ -5485,3 +5485,20 @@ controller's release preparation and runner. Preparation uses the existing
 controller recipe and executable bytes. The measured checkout's count
 step checks the executable's embedded source digest. A core uses its
 candidate's preparation and runner.
+
+## Derived gate inventories follow their check owners (11-30)
+
+#1241 removes contributor re-recording of the full-gate fallback and strict
+diagnostic inventories. The coordinator approved regenerating diagnostics in
+landing and collecting the census from the full check's core run. The dry run
+of the initial shared landing route measured `gate-inputs` at 206 s wall
+and 367 CPU seconds. Running it for every landing would also have required
+three censuses for a culprit revert. The split keeps the existing core census
+verdict and makes that run's writer bytes available to the records route.
+
+Review showed that tying fallback retirement to the whole measured tree would
+drop it whenever another landing moved main. The coordinator approved carrying
+forward authenticated, removal-only retirements while the measured census
+baseline is still accepted. Policy updates still require the measured source.
+The full check caches the exact historical revert delta by culprit SHA so it
+can reuse the two historical observations across core runs and probes.

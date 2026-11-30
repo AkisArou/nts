@@ -32,6 +32,7 @@ import { runLanding, type Ran } from "./run.ts";
 import { KEEP_DAYS, prune } from "./service.ts";
 import { treeOf, revParse, type Git } from "./git.ts";
 import { callerHost, DERIVED, environmentRefusal, ownTreeRefusal } from "./own-tree.ts";
+import { rerunInventoryPolicy } from "./inventories.ts";
 
 const say = (line: string) => console.log(`landing: ${line}`);
 
@@ -137,6 +138,7 @@ export async function rerunIn(root: string, tree: string, id: string, step: stri
   say(`${describeRerun(plan, step)}; runs ${plan.steps.join(" ")}; logs ${run}`);
   const ran = await (options.runSteps ?? runLanding)({
     tree, target: join(tree, "target"), run, commit: plan.commit, steps: plan.steps, interop: plan.interop, doctests: plan.doctests,
+    inventoryPolicy: rerunInventoryPolicy(plan.result.run!),
     ...(plan.recorded.scopes?.tooling ? { tooling: plan.recorded.scopes.tooling } : {}),
     ...(plan.recorded.scopes?.rust ? { rust: plan.recorded.scopes.rust } : {}),
     priority: "agent", signal, env: plan.env,

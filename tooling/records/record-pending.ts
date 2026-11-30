@@ -10,6 +10,7 @@ import {compileTimesFamily} from '../gate/compile-times-record-family.ts';
 import {typeChecksFamily} from '../gate/type-checks-record-family.ts';
 import {memoryCensusFamily} from './memory-census-record-family.ts';
 import {rustSelectorFamily} from '../gate/rust-selector-record-family.ts';
+import {fullGateFamily} from '../gate/full-gate-record-family.ts';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {WIDE} from '../gate/owed.mjs';
@@ -32,6 +33,7 @@ export const RECORD_FAMILIES={
 "compile-times":member(compileTimesFamily,["compile-time", "compile-time-rc"]),
 "type-checks":member(typeChecksFamily,["tooling-types"]),
 "rust-selector":member(rustSelectorFamily,["records"]),
+"full-gate":member(fullGateFamily,["gate-inputs"]),
 "memory-census":member(memoryCensusFamily,["records"]),
 } satisfies RecordTable;
 export type Kind=keyof typeof RECORD_FAMILIES;

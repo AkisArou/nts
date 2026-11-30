@@ -59,6 +59,7 @@ export function writeLandingVerdict(home: string, input: {
   commit: string; tree: string; submission: string; landing: string; base: string;
   selected: { selection: Selection; interop: string | null; doctests: string | null;rustRecords?:readonly RustRecordDecisionAtRevision[]; tooling?: import('./selection.ts').ToolingScope };
   ran: Ran;
+  toolingInventoryChanged?: boolean;
 }, store = liveVerdictStore): LandingVerdict | undefined {
   const { ran, selected } = input;
   if (!ran.contract) return undefined;
@@ -70,7 +71,7 @@ export function writeLandingVerdict(home: string, input: {
   if (names.size !== ran.steps.length || selected.selection.landing.some(step => !names.has(step.step))) {
     throw Error("landing verdict does not cover its selected steps");
   }
-  const steps: CheckedStep[] = ran.steps.map(outcome => {
+  const steps: CheckedStep[] = ran.steps.filter(outcome => !input.toolingInventoryChanged || outcome.name !== "tooling-types").map(outcome => {
     const selection = selected.selection.landing.find(step => step.step === outcome.name);
     if (!selection) throw Error("landing verdict has an unselected step: " + outcome.name);
     const log = store.read(outcome.log ?? join(ran.run, outcome.name + ".log"), "utf8");

@@ -83,7 +83,7 @@ import {nodePin} from '../bootstrap/node.ts';
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { readLedger, reserveJob, type Priority } from "../gate/memory-ledger.ts";
 import {nodeToolchain} from '../gate/toolchain.ts';
-import { sharedCheckout } from "../landing/git.ts";
+import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
 import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
@@ -100,6 +100,7 @@ import { measuring, readMeasurementProgress, type MeasurementProgress } from "./
 import { describeDiskWait } from "../gate/disk-capacity.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
+import { FULL_GATE_RECORD } from "../gate/full-gate-census.ts";
 import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
 import { listedIn, type Listed } from "../records/pending.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
@@ -361,6 +362,18 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
 
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
   work: Omit<MeasurementRequest, "id" | "version" | "controller">): Promise<Measurement> {
+  if (work.steps.includes("gate-inputs")) {
+    const reverts = fx.queue.censusReverts?.() ?? [];
+    if (reverts.length) {
+      // A carried retirement has not yet reconciled the census with the revert.
+      const recorded = fx.git.run(["log", "-1", "--invert-grep", "--grep=^" + CENSUS_RETIREMENTS_TRAILER + "$",
+        "--format=%H", work.commit, "--", FULL_GATE_RECORD]);
+      const pending = reverts.filter(({ tip }) => fx.git.isAncestor(tip, work.commit) && (!recorded || !fx.git.isAncestor(tip, recorded)));
+      if (pending.length) work = { ...work, options: { ...work.options, censusReverts: [...new Set([
+        ...work.options.censusReverts ?? [], ...pending.map(item => item.culprit),
+      ])] } };
+    }
+  }
   const what = typeof owner === "string" ? owner : "probe";
   const worker = fx.measurement;
   if (!worker) return doing(fx, state, what, work.commit,
@@ -552,6 +565,14 @@ function beginSearch(fx: Effects, part: Part, red: RunRecord): NonNullable<State
   return {part, commit: red.commit, run: red.run, probes: {}, start: fx.git.commit("refs/heads/main") ?? red.commit};
 }
 
+function carriedCensus(git: Git, commit: string, message: string): boolean {
+  if (!message.split("\n").includes(CENSUS_RETIREMENTS_TRAILER)) return false;
+  const before = git.try(["show", `${commit}^:${FULL_GATE_RECORD}`]);
+  const after = git.try(["show", `${commit}:${FULL_GATE_RECORD}`]);
+  // Only the authenticated records route can land a change to the census.
+  return before.status === 0 && after.status === 0 && before.stdout !== after.stdout;
+}
+
 /**
  * The search and what follows it; returns what it made of the red. `asked`:
  * the range reaches this red run's searches have selected, kept across its
@@ -684,6 +705,16 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       return `ambiguous: ${result.commits.map(short).join(" ")}`;
     case "culprit": {
       if (!evidence) return "held: the culprit has no newest-main probe";
+      if (result.failed.includes("gate-inputs")) {
+        const message = fx.git.run(["log", "-1", "--format=%B", result.commit]);
+        const measured = message.match(/^Records-measured-at: ([0-9a-f]{40,64})$/m)?.[1];
+        if (measured && carriedCensus(fx.git, result.commit, message)) {
+          const reason = `census reintroduction raced a retirement record; culprit is a source commit after ${short(measured)}`;
+          fx.log(`culprit search held: ${reason}`);
+          taskOnce(fx, state, `- ${reason} (${red.run}).`);
+          return `held: ${reason}`;
+        }
+      }
       const finding: Finding = {
         part, culprit: result.commit, subject: fx.git.subject(result.commit), steps: result.failed,
         run: result.range && result.range.tip !== red.commit ? evidence.run : red.run,
@@ -969,7 +1000,8 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
     if(part==="wide")beforeWideMeasurement(fx,state);
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
       lastGreen: state[part].last_green, options: { reuseLanding: part === "core" && !fresh, rank: CULPRIT_SEARCH_RANK,
-        ...(files?.length ? { tooling: files } : {}), ...(countBase ? { countBase } : {}) } });
+        ...(files?.length ? { tooling: files } : {}), ...(countBase ? { countBase } : {}),
+        ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) } });
     return finishProbe(fx, state, owner, present, files, countBase, m);
   };
 }
@@ -1862,6 +1894,8 @@ export function selectionReach(range: Pick<RangeSelection, "checks" | "views">):
     ...(range.checks.steps === "all" ? catalogue : range.checks.steps),
     ...owedReach(range.views.flatMap(view => view.rules), catalogue),
   ]);
+  // Losing a reader can unplace another path anywhere in the tracked tree.
+  if (catalogue.includes("gate-inputs")) reached.add("gate-inputs");
   if (!reached.has("tooling")) return { reached: [...reached].sort(), catalogue };
   const owes = (checks: RangeSelection["checks"]) => checks.steps === "all" || checks.steps.includes("tooling");
   const files = range.views.map(view => !owes(view.checks) && !owedReach(view.rules, view.catalogue).includes("tooling") ? []

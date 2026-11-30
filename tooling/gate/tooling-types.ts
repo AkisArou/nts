@@ -8,8 +8,9 @@ import {fileInput} from './reader-inputs/main.ts';
 import {TYPE_PROJECTS,typeProjectName,readTypeRecord,absentTypeModules,type TypeProject} from './tooling-type-projects.ts';
 import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
 import {pendingLine,improvedLine} from '../records/pending.ts';
-import {TOOLING_DIAGNOSTICS,projectTypeChanges,serializeDiagnosticRecord,
+import {TOOLING_DIAGNOSTICS,parseDiagnosticRecord,projectTypeChanges,serializeDiagnosticRecord,
   type DiagnosticCounts,type DiagnosticRecord,type ProjectTypeRecord} from './tooling-type-records.ts';
+import {emitInventory,inventoryPolicy} from './landing-inventory-output.ts';
 
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 export type TypeDiagnostic={fileName?:string;code:number;text:string;startPosition?:{line:number;character:number}};
@@ -114,24 +115,42 @@ export function typeProjectSourceKey(root:string,name:string):string|null {
 }
 export function writeTypeProjectRecord(path:string,result:TypeCheckResult,previous:DiagnosticRecord,pending=false):void {
   const changes=typeRecordChanges(result,previous);if(changes.problems.length)throw Error(changes.problems.join('\n'));
-  const next:DiagnosticRecord={version:2,projects:Object.fromEntries(Object.entries(result.projects).filter(([name])=>pending||previous.projects[name]!==undefined).map(([name,row])=>[name,typeRow(row)]))};
-  mkdirSync(dirname(path),{recursive:true});const temporary=path+'.'+process.pid;writeFileSync(temporary,serializeDiagnosticRecord(next));renameSync(temporary,path);
+  mkdirSync(dirname(path),{recursive:true});const temporary=path+'.'+process.pid;writeFileSync(temporary,renderTypeProjectRecord(result,previous,()=>pending));renameSync(temporary,path);
+}
+
+function renderTypeProjectRecord(result:TypeCheckResult,previous:DiagnosticRecord,includePending:(name:string,row:ToolingTypeResult)=>boolean):string {
+  return serializeDiagnosticRecord({version:2,projects:Object.fromEntries(Object.entries(result.projects)
+    .filter(([name,row])=>previous.projects[name]!==undefined||includePending(name,row)).map(([name,row])=>[name,typeRow(row)]))});
+}
+
+export function checkTypeInventory(result:TypeCheckResult,previous:DiagnosticRecord,pendingTypes:readonly string[]=[],observe=false) {
+  if(observe)return {problems:result.problems,pending:[],improved:[],stale:[],
+    body:result.problems.length?undefined:renderTypeProjectRecord(result,previous,()=>true)};
+  const changes=typeRecordChanges(result,previous);
+  const included=new Set(changes.pending.filter(name=>pendingTypes.includes(name)));
+  const body=changes.problems.length?undefined:renderTypeProjectRecord(result,previous,name=>included.has(name));
+  return {...changes,pending:changes.pending.filter(name=>!included.has(name)),body};
 }
 
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   try{
     const args=process.argv.slice(2);if(args.some(arg=>!['--record','--record-pending','--initialize','--json'].includes(arg)))throw Error('usage: tooling-types.ts [--record | --record-pending] [--json]');
     if(args.includes('--initialize')&&(!args.includes('--record')||existsSync(join(ROOT,TOOLING_DIAGNOSTICS))))throw Error('--initialize requires --record and an absent tooling diagnostic record');
-    if(!args.includes('--initialize')&&!existsSync(join(ROOT,TOOLING_DIAGNOSTICS)))throw Error('tooling diagnostic record is missing');
-    const root=ROOT,result=checkTypeProjects(root),previous=readTypeRecord(root),changes=typeRecordChanges(result,previous);
+    const landing=inventoryPolicy('tooling-types');
+    if(landing&&args.some(arg=>arg.startsWith('--record')))throw Error('landing inventory checks cannot write to the source tree');
+    if(!landing&&!args.includes('--initialize')&&!existsSync(join(ROOT,TOOLING_DIAGNOSTICS)))throw Error('tooling diagnostic record is missing');
+    const baseline=landing?.baseline['tooling-types'];
+    if(landing&&baseline===undefined)throw Error('landing tooling diagnostic baseline is missing');
+    const root=ROOT,result=checkTypeProjects(root),previous=baseline===undefined?readTypeRecord(root):parseDiagnosticRecord(JSON.parse(baseline)),changes=checkTypeInventory(result,previous,landing?.pendingTypes,landing?.observe);
     if(changes.problems.length){console.error(changes.problems.join('\n'));
       for(const [name,row]of Object.entries(result.projects))for(const diagnostic of row.diagnostics){
         const file=diagnostic.fileName?named(root,diagnostic.fileName):undefined;
         if(file&&previous.projects[name]&&(row.counts[file]??0)>(previous.projects[name]?.counts[file]??0))console.error(`${name}: ${file}:${(diagnostic.startPosition?.line??0)+1}:${(diagnostic.startPosition?.character??0)+1} TS${diagnostic.code}: ${diagnostic.text}`);
       }process.exitCode=1;}else{
       if(args.includes('--record')||args.includes('--record-pending'))writeTypeProjectRecord(join(root,TOOLING_DIAGNOSTICS),result,previous,args.includes('--record-pending')||args.includes('--initialize'));
+      if(landing?.emit&&changes.body!==undefined)emitInventory('tooling-types',changes.body);
       for(const name of changes.pending)console.log(pendingLine(name,TOOLING_DIAGNOSTICS));
-      for(const name of new Set([...changes.improved,...changes.stale]))console.log(improvedLine(name,TOOLING_DIAGNOSTICS,'previous measurement','rechecked current inputs without a diagnostic increase'));
+      if(!landing?.emit)for(const name of new Set([...changes.improved,...changes.stale]))console.log(improvedLine(name,TOOLING_DIAGNOSTICS,'previous measurement','rechecked current inputs without a diagnostic increase'));
       if(args.includes('--json'))console.log(JSON.stringify(result,null,2));
       else console.log(`strict types: ${Object.keys(result.projects).length} projects; ${Object.values(result.projects).reduce((n,row)=>n+row.modules.length,0)} checked modules; ${changes.pending.length} pending project(s)`);
     }

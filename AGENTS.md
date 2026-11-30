@@ -121,8 +121,8 @@ single case past its own bound (a compile past ten CPU minutes, a compiled
 call past its allowance) is a recorded `timeout`, a loud defect. Withdraw with `check.ts withdraw <id|commit>`,
 never by stopping a unit. `check.ts status` lists the queue, and
 `node tooling/full-check/service.ts --status` says what the full check is
-doing; with `--json`, each prints the same as JSON. Documentation
-and fixtures land the same way, in seconds. A new gate step needs a
+doing; with `--json`, each prints the same as JSON. Documentation and
+fixtures use the same queue. The full check runs the fallback census. A new gate step needs a
 `LANDING` row in `owed.mjs`, and a new tooling directory a rule, so that a
 change owes only what it reaches.
 
@@ -255,8 +255,10 @@ in `release`.
 **Every tooling module is checked strictly by the gate.** `tooling/tsconfig.json`
 owns all tooling TypeScript and the remaining `.mjs` modules with `checkJs`.
 New modules have zero diagnostics; existing per-module counts may only fall.
-`node tooling/gate/tooling-types.ts --record` writes improvements to the record;
-never edit counts by hand or suppress module checking. On 2026-11-11, most
+The landing regenerates the tooling diagnostic inventory. The dry run checks
+its ratchet without updating the checkout. The full check records the full-gate
+inventory from its core census.
+Never edit counts by hand or suppress module checking. On 2026-11-11, most
 tooling modules had no strict gate route while a base config's default glob
 made them appear covered, and unchecked code accumulated thousands of diagnostics.
 

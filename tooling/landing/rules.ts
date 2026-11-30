@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gitArguments } from "../gate/git-arguments/main.ts";
+import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
 import { isToolingTest } from "../gate/tooling-discovery.ts";
 import { selectRange } from "../gate/owed-range.ts";
 import { covering, crateOf, embedded, inCorpus, LANDING } from "../gate/owed.mjs";
@@ -55,7 +56,7 @@ export function ruleSelect(root: string, costs: string, budget: Budget, testCost
     const rust = range.checks.rust && (range.checks.steps === "all" || range.checks.steps.includes("tests")) ? range.checks.rust.split("\n") : undefined;
     const share = rust && testCosts ? testsShare((() => { try { return readFileSync(testCosts, "utf8"); } catch { return null; } })(), rust) : undefined;
     const selection = landingSelection({
-      owed: { steps: range.checks.steps, reach: owedReach(rules, catalogue) }, paths, catalogue, table: LANDING as Table, inCorpus, rows: ROWS,
+      owed: { steps: range.checks.steps === "all" ? "all" : [...new Set([...range.checks.steps, ...INVENTORY_STEPS])], reach: owedReach(rules, catalogue) }, paths, catalogue, table: LANDING as Table, inCorpus, rows: ROWS,
       cost: costLookup(readLandingCosts(costs), baseline, kind, ROWS, budget), budget,
       ...(tooling ? { tooling } : {}), ...(entries > 0 ? { toolingShare: Math.min(1, Math.max(0, runs) / entries) } : {}),
       ...(share ? { testsShare: share } : {}),

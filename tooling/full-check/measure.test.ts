@@ -12,7 +12,7 @@ import { existsSync,mkdirSync,mkdtempSync, readdirSync, readFileSync, rmSync,uti
 import { dirname, join } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
-import { candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
+import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admission.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
@@ -35,6 +35,18 @@ import { writeOutcome } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
 
 const COMMIT = "1234567890ab".padEnd(40, "c");
+
+test("census revert observations survive runs and belong to one culprit", t => {
+  const { root } = observeFilesystem(t);
+  const retired = { files: ["unplaced/a.data"] };
+  assert.deepEqual(cachedCensusRevert(root, COMMIT, () => retired), retired);
+  assert.deepEqual(cachedCensusRevert(root, COMMIT, () => assert.fail("remeasured the same culprit")), retired);
+  const earlier = "b".repeat(40);
+  const unavailable = { files: [], unavailable: "parent predates the census writer" };
+  assert.throws(() => cachedCensusRevert(root, earlier, () => { throw Error("interrupted"); }), /interrupted/);
+  assert.deepEqual(cachedCensusRevert(root, earlier, () => unavailable), unavailable);
+  assert.deepEqual(cachedCensusRevert(root, earlier, () => assert.fail("remeasured the pre-protocol culprit")), unavailable);
+});
 
 test("measurement adoption requires the exact request and a complete matching verdict", t => {
   const { root } = observeFilesystem(t);

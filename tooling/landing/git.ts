@@ -12,6 +12,12 @@ import {oracleSourceDigests} from '../differential/oracle-source-digests.ts';
 import {RECORDS,recordPath} from '../differential/oracle-record-paths.ts';
 import { issuesNamed, withFixes } from "../tasks/links.ts";
 import { issueOfBranch } from '../tasks/branch.ts';
+import { FULL_GATE_RECORD, retireFullGatePaths } from "../gate/full-gate-census.ts";
+import { TOOLING_DIAGNOSTICS } from "../gate/tooling-type-records.ts";
+import { inventoryDigest } from "../gate/landing-inventory-output.ts";
+
+export const INVENTORY_PATHS = { "gate-inputs": FULL_GATE_RECORD, "tooling-types": TOOLING_DIAGNOSTICS } as const;
+const inventories = Object.values(INVENTORY_PATHS);
 
 export type GitResult = { status: number; stdout: string; stderr: string };
 export type Git = { root: string; env?: NodeJS.ProcessEnv;
@@ -61,7 +67,73 @@ export function changedPaths(git: Git, base: string, tip: string): string[] {
   return checked(git, ["diff", "--name-only", "--no-renames", "-z", base, tip]).split("\0").filter(Boolean);
 }
 
-export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true } | { conflict: string; files: string[]; reason?: string };
+export function committedInventory(git: Git, commit: string, path: string): string {
+  const item = checked(git, ["ls-tree", "--full-tree", commit, "--", path]);
+  if (!item.startsWith("100644 blob ")) throw Error(`${commit}:${path}: expected a regular inventory blob`);
+  return checkedOutput(git, ["show", `${commit}:${path}`]);
+}
+
+function privateIndex<T>(git: Git, prefix: string, work: (env: NodeJS.ProcessEnv) => T): T {
+  const scratch = git.env?.TMPDIR ?? process.env.TMPDIR ?? join(homedir(), ".cache/nts-landing");
+  mkdirSync(scratch, { recursive: true });
+  const temporary = mkdtempSync(join(scratch, prefix));
+  try { return work({ ...(git.env ?? process.env), GIT_INDEX_FILE: join(temporary, "index") }); }
+  finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+
+function copyCommit(git: Git, commit: string, tree: string, parent: string, message: string, env = git.env ?? process.env): string {
+  const [name, email, date] = checked(git, ["log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", commit]).split("\0");
+  const author = { ...env, GIT_AUTHOR_NAME: name!, GIT_AUTHOR_EMAIL: email!, GIT_AUTHOR_DATE: date! };
+  return checked(git, ["commit-tree", tree, "-p", parent, "-F", "-"], git.root, author, message);
+}
+
+export function inventoryCommit(git: Git, candidate: string, records: Readonly<Record<string, string>>, message: string): string {
+  return privateIndex(git, "landing-inventory-", env => {
+    checked(git, ["read-tree", candidate], git.root, env);
+    for (const [path, bytes] of Object.entries(records)) {
+      stageInventory(git, env, path, bytes);
+    }
+    const tree = checked(git, ["write-tree"], git.root, env);
+    return tree === treeOf(git, candidate) ? candidate : checked(git, ["commit-tree", tree, "-p", candidate, "-F", "-"], git.root, {
+      ...env, GIT_AUTHOR_NAME: "nts landing check", GIT_AUTHOR_EMAIL: "landing@nts",
+      GIT_COMMITTER_NAME: "nts landing check", GIT_COMMITTER_EMAIL: "landing@nts",
+    }, message);
+  });
+}
+
+function stageInventory(git: Git, env: NodeJS.ProcessEnv, path: string, bytes: string): void {
+  if (!inventories.includes(path)) throw Error(`unexpected landing inventory path: ${path}`);
+  const blob = checked(git, ["hash-object", "-w", "--stdin"], git.root, env, bytes);
+  checked(git, ["update-index", "--add", "--cacheinfo", "100644", blob, path], git.root, env);
+}
+
+export function hasInventoryWriters(git: Git, revision: string): boolean {
+  const found = run(git, ["cat-file", "-t", `${revision}:tooling/gate/landing-inventory-output.ts`]);
+  return found.status === 0 && found.stdout.trim() === "blob";
+}
+
+export function commitParents(git: Git, commit: string): string[] {
+  return checked(git, ["log", "-1", "--format=%P", commit]).split(" ").filter(Boolean);
+}
+
+export function commitMessage(git: Git, commit: string): string {
+  return checkedOutput(git, ["log", "-1", "--format=%B", commit]);
+}
+
+export function fullCheckOwns(git: Git, kind: "records" | "reverts", owner: string, submitted: string): boolean {
+  if (!/^[a-f0-9]{40,64}$/.test(owner)) return false;
+  const ref = run(git, ["rev-parse", "--verify", `refs/full-check/${kind}/${owner.slice(0, 12)}`]);
+  return ref.status === 0 && ref.stdout.trim() === submitted;
+}
+
+export function inventorySourceKey(git: Git, commit: string): string {
+  const entries = checkedOutput(git, ["ls-tree", "-r", "-z", commit]).split("\0");
+  return inventoryDigest(entries.filter(entry => !inventories.includes(entry.slice(entry.indexOf("\t") + 1))).join("\0"));
+}
+
+export const CENSUS_RETIREMENTS_TRAILER = "Full-gate-retirements-only: yes";
+export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true; inventoriesDropped?:true;
+  pendingTypeNomination?:true; censusNotes?:string[] } | { conflict: string; files: string[]; reason?: string };
 
 /** Read the measured revision from the full-check records trailer. */
 function recordsMeasuredAt(git:Git,commit:string,message:string):string|null{
@@ -72,41 +144,63 @@ function recordsMeasuredAt(git:Git,commit:string,message:string):string|null{
   return revParse(git,measured[0]![1]!);
 }
 
-/** Remove stale oracle edits before replay, preserving even a newer base shard.
+/** Remove generated inventories and stale oracle edits before replay.
  * The private index never becomes a checkout's index or changes its files. */
-function filterOracleSubmission(git:Git,commit:string,base:string):{commit:string|null;leftPending:string[]}{
-  const message=checkedOutput(git,['log','-1','--format=%B',commit]).trimEnd();
+function filterSubmission(git:Git,commit:string,base:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;censusNote?:string}{
+  const message=commitMessage(git,commit).trimEnd();
   const measured=recordsMeasuredAt(git,commit,message);
-  if(measured===null)return {commit,leftPending:[]};
   const parent=revParse(git,`${commit}^`);
-  const paths=checked(git,['diff','--name-only','--no-renames','--diff-filter=AMT','-z',parent,commit,'--',RECORDS]).split('\0').filter(Boolean);
+  const changed=changedPaths(git,parent,commit),generated=changed.filter(path=>inventories.includes(path));
+  const owned=measured!==null&&fullCheckOwns(git,"records",measured,commit);
+  const census=owned&&generated.includes(FULL_GATE_RECORD)?censusReplay(git,measured,base,commit,parent,changed):undefined;
+  const discard=generated.filter(path=>path!==FULL_GATE_RECORD||!census?.keep);
+  const paths=measured===null?[]:checked(git,['diff','--name-only','--no-renames','--diff-filter=AMT','-z',parent,commit,'--',RECORDS]).split('\0').filter(Boolean);
   const shards=paths.flatMap(path=>{
     const fixture=path.startsWith(`${RECORDS}/`)?path.slice(RECORDS.length+1,-'.json'.length):'';
     try{return recordPath(fixture)===path?[{path,fixture}]:[];}catch{return [];}
   });
-  if(!shards.length)return {commit,leftPending:[]};
+  const stale=measured!==null&&shards.length?staleOracleEdits(git,shards,measured,base):[];
+  if(!stale.length&&!discard.length&&census?.replacement===undefined)return {commit,leftPending:[]};
+  return privateIndex(git,'landing-replay-',env=>{
+    checked(git,['read-tree',commit],git.root,env);
+    if(discard.length||stale.length)
+      checked(git,['--literal-pathspecs','restore',`--source=${parent}`,'--staged','--',...discard,...stale.map(one=>one.path)],git.root,env);
+    if(census?.replacement!==undefined)stageInventory(git,env,FULL_GATE_RECORD,census.replacement);
+    const tree=checked(git,['write-tree'],git.root,env);
+    const leftPending=stale.map(one=>one.fixture);
+    if(tree===treeOf(git,parent)){
+      if(owned&&discard.includes(TOOLING_DIAGNOSTICS))
+        return {commit:null,leftPending,pendingTypeNomination:true,censusNote:census?.note};
+      return {commit:null,leftPending,censusNote:census?.note,...(discard.length||census?.replacement!==undefined?{inventoriesDropped:true}:{})};
+    }
+    const notes=leftPending.map(fixture=>`Oracle-left-pending: ${fixture} (sources changed since ${measured!.slice(0,12)} at landing base ${base.slice(0,12)})`);
+    if(census?.replacement!==undefined)notes.push(CENSUS_RETIREMENTS_TRAILER);
+    const filtered=copyCommit(git,commit,tree,parent,notes.length?`${message}\n\n${notes.join('\n')}\n`:message+'\n',env);
+    return {commit:filtered,leftPending,censusNote:census?.note};
+  });
+}
+
+function censusReplay(git: Git, measured: string, base: string, commit: string, parent: string, changed: readonly string[]) {
+  const prior = committedInventory(git, measured, FULL_GATE_RECORD);
+  const label = `full-gate inventory measured at ${measured.slice(0, 12)}`;
+  if (!isAncestor(git, measured, base) || prior !== committedInventory(git, base, FULL_GATE_RECORD) ||
+      prior !== committedInventory(git, parent, FULL_GATE_RECORD))
+    return { keep: false, note: `${label}: accepted baseline changed; left pending` };
+  // Coapplied records can change the census inputs, including the set of tracked paths.
+  if (changed.every(path => inventories.includes(path)) && inventorySourceKey(git, measured) === inventorySourceKey(git, base))
+    return { keep: true };
+  const replacement = retireFullGatePaths(prior, committedInventory(git, commit, FULL_GATE_RECORD));
+  return { keep: true, replacement, note: replacement === prior
+    ? `${label}: source changed and no fallback retirements remain; refresh left pending`
+    : `${label}: carrying fallback retirements; policy refresh left pending` };
+}
+
+function staleOracleEdits(git:Git,shards:{path:string;fixture:string}[],measured:string,base:string) {
   const names=shards.map(one=>one.fixture);
   const sourceOptions={blobDigests:new Map<string,string>(),...(git.env?{env:git.env}:{})};
   const was=oracleSourceDigests(git.root,names,{...sourceOptions,commit:measured});
   const now=oracleSourceDigests(git.root,names,{...sourceOptions,commit:base});
-  const stale=shards.filter(one=>was.get(one.fixture)!==now.get(one.fixture));
-  if(!stale.length)return {commit,leftPending:[]};
-  const scratch=git.env?.TMPDIR??process.env.TMPDIR??join(homedir(),'.cache/nts-landing');
-  mkdirSync(scratch,{recursive:true});
-  const temporary=mkdtempSync(join(scratch,'oracle-replay-'));
-  try{
-    const env={...(git.env??process.env),GIT_INDEX_FILE:join(temporary,'index')};
-    checked(git,['read-tree',commit],git.root,env);
-    checked(git,['--literal-pathspecs','restore',`--source=${parent}`,'--staged','--',...stale.map(one=>one.path)],git.root,env);
-    const tree=checked(git,['write-tree'],git.root,env);
-    const leftPending=stale.map(one=>one.fixture);
-    if(tree===treeOf(git,parent))return {commit:null,leftPending};
-    const [name,email,date]=checked(git,['log','-1','--format=%an%x00%ae%x00%ad','--date=raw',commit]).split('\0');
-    const author={...env,GIT_AUTHOR_NAME:name!,GIT_AUTHOR_EMAIL:email!,GIT_AUTHOR_DATE:date!};
-    const note=leftPending.map(fixture=>`Oracle-left-pending: ${fixture} (sources changed since ${measured.slice(0,12)} at landing base ${base.slice(0,12)})`).join('\n');
-    const filtered=checked(git,['commit-tree',tree,'-p',parent,'-F','-'],git.root,author,`${message}\n${note}\n`);
-    return {commit:filtered,leftPending};
-  }finally{rmSync(temporary,{recursive:true,force:true});}
+  return shards.filter(one=>was.get(one.fixture)!==now.get(one.fixture));
 }
 
 /**
@@ -126,21 +220,27 @@ export function rebaseOnto(git: Git, onto: string, sha: string): Rebased {
   const pending = marks.filter(line => line.startsWith("+ ")).map(line => line.slice(2));
   let tip = onto;
   const leftPending:string[]=[];
-  let dropped=0;
+  const censusNotes:string[]=[];
+  let dropped=0,inventoriesDropped=false,pendingTypeNomination=false;
   for (const commit of pending) {
-    const filtered=filterOracleSubmission(git,commit,tip);
+    const filtered=filterSubmission(git,commit,tip);
     leftPending.push(...filtered.leftPending);
-    if(filtered.commit===null){dropped++;continue;}
+    if(filtered.censusNote)censusNotes.push(filtered.censusNote);
+    if(filtered.pendingTypeNomination)pendingTypeNomination=true;
+    if(filtered.commit===null){dropped++;inventoriesDropped||=filtered.inventoriesDropped===true;continue;}
     if(revParse(git,`${filtered.commit}^`)===tip){tip=filtered.commit;continue;}
     const replay = run(git, ["replay", "--onto", tip, "--ref", "refs/landing/replayed", "--ref-action", "print", `${filtered.commit}^..${filtered.commit}`]);
     const update = /^update \S+ ([0-9a-f]{40,64}) /m.exec(replay.stdout);
-    if (replay.status !== 0 || !update) return { conflict: commit, files: conflictedFiles(git, commit, tip) };
+    if (replay.status !== 0 || !update) return { conflict: commit, files: conflictedFiles(git, filtered.commit, tip) };
     tip = update[1]!;
   }
   return {
     tip, replayed: onLine?0:pending.length, skipped: marks.length - pending.length,
     ...(leftPending.length?{leftPending:[...new Set(leftPending)]}:{}),
-    ...(dropped>0&&dropped===marks.length?{allOracleEditsDropped:true}:{}),
+    ...(leftPending.length&&dropped===marks.length&&!inventoriesDropped?{allOracleEditsDropped:true}:{}),
+    ...(inventoriesDropped?{inventoriesDropped:true}:{}),
+    ...(pendingTypeNomination?{pendingTypeNomination:true}:{}),
+    ...(censusNotes.length?{censusNotes}:{}),
   };
 }
 
@@ -175,10 +275,14 @@ export function landingReplay(git: Git, base: string, sha: string, branch: strin
     return { state: 'refused', message };
   }
   for (const fixture of rebased.leftPending ?? []) report(`left pending: ${fixture}: oracle sources changed at landing base ${short(base)}; its recorded rows were dropped`);
+  for (const note of rebased.censusNotes ?? []) report(note);
+  if (rebased.pendingTypeNomination && treeOf(git, rebased.tip) === treeOf(git, base)) return { state: 'check', tip: base };
   if (rebased.leftPending?.length && (rebased.tip === base || treeOf(git, rebased.tip) === treeOf(git, base))) {
     const reason = rebased.allOracleEditsDropped ? 'all records were dropped' : 'nothing left after replay';
     return { state: 'withdrawn', message: `withdrawn: ${reason}; left pending: ${rebased.leftPending.join(', ')}` };
   }
+  if (rebased.inventoriesDropped && treeOf(git, rebased.tip) === treeOf(git, base))
+    return { state: 'withdrawn', message: `withdrawn: nothing left after replay; ${rebased.censusNotes?.join('; ') || 'submitted inventory edits were discarded'}` };
   if (isAncestor(git, rebased.tip, base)) {
     return { state: 'already', message: `${short(sha)} is on main already` };
   }

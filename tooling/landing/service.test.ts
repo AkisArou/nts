@@ -22,7 +22,7 @@ import { selectionJob } from "./selection-memory.ts";
 import { landingCpuMeasure, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
 import { describeLandingStatus, statusText } from "./status.ts";
 import { drain, machineConfig, ownCode, prune, updateLandingCosts, type Config, type ServiceEffects } from "./service.ts";
-import { verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
+import { readLandingVerdict, verdictPath, writeLandingVerdict, type LandingVerdict, type VerdictStore } from "./verdict.ts";
 
 function selection(steps: string[]): Selection {
   return landingSelection({ owed: { steps: [...steps, "integrity"] }, paths: [], catalogue: [...steps, "integrity"],
@@ -620,6 +620,28 @@ test("a service that stopped after moving main finishes the landing; one that st
   assert.ok(f.logs.some(line => /was being checked when the service stopped/.test(line)));
 });
 
+test("recovery holds an invalid inventory binding and leaves the remote at its base", async t => {
+  const f = service(t), base = f.main();
+  const { sha } = f.task("fix/inventory", { "src/a.txt": "a\n" });
+  const entry = f.submit("fix/inventory", sha);
+  f.queue.take();
+  f.queue.update({ base, tip: sha, phase: "landing", inventoryPublication: {
+    candidate: sha, tip: sha, digest: "wrong",
+  } });
+  f.s.git(["merge", "-q", "--ff-only", sha]);
+  f.effects.inventories = {
+    policy: async () => missingCall("inventory preparation on recovery"),
+    publish: () => missingCall("inventory publication on recovery"),
+    assert: () => { throw Error("unexpected tree"); },
+  };
+  const recovered = await drain(f.config);
+  assert.equal(recovered.state, "held");
+  assert.match(f.queue.result(entry.id)!.message, /cannot certify recovered inventory publication: unexpected tree/);
+  assert.equal(f.queue.checking()?.id, entry.id);
+  assert.equal(f.origin(), base);
+  assert.equal(f.trace.includes("push"), false);
+});
+
 test("a landing of the landing check's own code stops the service so the new code runs", async t => {
   const f = service(t, { restartAfter: ownCode });
   const a = f.task("fix/a", { "tooling/landing/check.ts": "// new\n" });
@@ -807,6 +829,36 @@ test("the checked tip's portable receipt is durable before main is published and
   assert.equal(observed, true);
   assert.notEqual(f.checked[0], task.sha);
   assert.equal(existsSync(verdictPath(f.config.home, task.sha)), false);
+});
+
+test("the core reuses the portable receipt at the published diagnostics commit", async t => {
+  const f = service(t), originalRun = f.config.runSteps, contract = fixtureContract();
+  f.config.select = () => choice(["rustfmt", "tooling-types"]);
+  f.config.runSteps = async options => {
+    const ran = await originalRun(options);
+    mkdirSync(ran.run, { recursive: true });
+    for (const step of ran.steps) writeFileSync(join(ran.run, step.name + ".log"), "");
+    return { ...ran, contract };
+  };
+  f.effects.inventories = {
+    policy: async () => ({ baseline: {}, emit: true }),
+    publish: (_git, candidate) => {
+      const tip = f.s.commit({ "results/tooling-types/diagnostics.json": "writer bytes\n" }, "inventory output", f.config.tree);
+      return { candidate, tip, digest: "fixture digest" };
+    },
+    assert: () => {},
+  };
+  // The fixture's committed output is detached, just like the private index in production.
+  const task = f.task("portable-publication", { "src/new.txt": "checked\n" });
+  f.submit("portable-publication", task.sha);
+  assert.equal((await drain(f.config)).answered[0]!.state, "landed");
+  const published = f.main(), git = f.s.gitView, candidate = f.checked[0]!;
+  assert.notEqual(published, candidate);
+  const requested = ["rustfmt", "tooling-types"];
+  const plan = readLandingVerdict(f.config.home, published, treeOf(git, published), contract, requested, f.store);
+  assert.deepEqual(plan.reused.map(step => step.outcome.name), ["rustfmt"]);
+  assert.deepEqual(plan.execute, ["tooling-types"]);
+  assert.match(readLandingVerdict(f.config.home, published, treeOf(git, candidate), contract, requested, f.store).reason!, /Git identity differs/);
 });
 
 
