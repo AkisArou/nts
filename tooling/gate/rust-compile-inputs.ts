@@ -30,7 +30,7 @@ function walk(tokens:readonly RustToken[],visit:(tokens:readonly RustToken[],ind
 }
 
 function normalized(base:string,path:string,owner:string):string{
-  const result=posix.join(base,path);
+  const result=posix.join(base,path).replace(/\/+$/,'');
   if(!path||path.startsWith('/')||/[\\\x00-\x1f]/.test(path)||result==='..'||result.startsWith('../'))
     throw Error('Rust compile input escapes the repository: '+owner+': '+path);
   return result==='.'?'':result;
@@ -164,6 +164,67 @@ function sameTokens(tokens:readonly RustToken[],pattern:string):boolean{
   return JSON.stringify(tokenShape(tokens))===JSON.stringify(tokenShape(rustTokens(pattern)));
 }
 
+function commaOperands(tokens:readonly RustToken[]):RustToken[][]{
+  const operands:RustToken[][]=[];
+  let start=0;
+  for(let index=0;index<tokens.length;index++){
+    if(tokens[index]?.text!==',')continue;
+    operands.push(tokens.slice(start,index));
+    start=index+1;
+  }
+  if(start<tokens.length)operands.push(tokens.slice(start));
+  return operands;
+}
+
+/** Read the generator table's arrays, including source-local constants
+ * referenced by an entry. An unsupported expression must name the operand. */
+function generatorInputs(read:Read):string[]{
+  const file='tooling/cli/src/generator_inputs.rs',source=read(file),tokens=rustTokens(source);
+  const fail=(purpose:string,operand:readonly RustToken[],name='GENERATORS'):never=>{
+    const first=operand[0],last=operand.at(-1);
+    const line=first?source.slice(0,first.start).split('\n').length:1;
+    const expression=first&&last?source.slice(first.start,last.end):name;
+    throw Error('Rust build input: unresolved generator '+purpose+' in '+file+':'+line+' at '+expression);
+  };
+  const constant=(name:string,operand:readonly RustToken[]):readonly RustToken[]=>{
+    const starts=tokens.flatMap((token,index)=>token.text==='const'&&tokens[index+1]?.text===name?[index]:[]);
+    if(starts.length!==1)return fail('constant '+name,operand);
+    const start=starts[0]!,end=tokens.findIndex((token,index)=>index>start&&token.text===';');
+    const equal=tokens.findIndex((token,index)=>index>start&&index<end&&token.text==='=');
+    if(equal<0)return fail('constant '+name,operand);
+    return tokens.slice(equal+1,end);
+  };
+  const dereference=(operand:readonly RustToken[]):readonly RustToken[]=>{
+    let value=operand;
+    const seen=new Set<string>();
+    while(value.length===1&&!value[0]?.literal&&/^(?:r#)?[A-Za-z_]\w*$/.test(value[0]?.text??'')){
+      const name=value[0]!.text;
+      if(seen.has(name))return fail('constant cycle '+name,operand);
+      seen.add(name);
+      value=constant(name,operand);
+    }
+    return value;
+  };
+  const array=(operand:readonly RustToken[]):RustToken[][]=>{
+    const value=dereference(operand),items=value[1]?.children;
+    if(value.length!==2||value[0]?.text!=='&'||value[1]?.text!=='['||!items)return fail('array',operand);
+    return commaOperands(items);
+  };
+  const string=(operand:readonly RustToken[]):string=>{
+    const resolved=dereference(operand),literal=rustString(resolved[0]);
+    if(resolved.length!==1||literal===undefined)return fail('operand',operand);
+    return literal;
+  };
+  return array(constant('GENERATORS',[])).flatMap(operand=>{
+    const row=dereference(operand),contents=row[0]?.children;
+    if(row.length!==1||row[0]?.text!=='('||!contents)return fail('row',operand);
+    const fields=commaOperands(contents);
+    if(fields.length!==2)return fail('row fields',operand);
+    string(fields[0]!);
+    return array(fields[1]!).map(input=>normalized('tooling/cli',string(input),file));
+  });
+}
+
 /** This builder hashes a literal vector and a recursively collected subtree.
  * Derive both operands from the builder, and refuse a new mutation or an
  * unrecognized producer of the watched vector. */
@@ -182,8 +243,12 @@ function depsInputs(read:Read):string[]{
   } else { files.push(path.to_owned()); }`))fail('dependency report collector',collector[0]);
   const binding=main.findIndex((token,index)=>token.text==='let'&&main[index+2]?.text==='files');
   if(binding<0)fail('dependency report files binding');
-  if(!sameTokens(main.slice(0,binding),'let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("crate root"));'))
-    fail('dependency report crate root',main[0]);
+  const roots=main.flatMap((token,index)=>token.text==='let'&&
+    main[index+(main[index+1]?.text==='mut'?2:1)]?.text==='root'?[index]:[]);
+  const root=roots[0]??-1,rootEnd=main.findIndex((token,index)=>index>root&&token.text===';');
+  if(roots.length!==1||rootEnd>=binding||
+    !sameTokens(main.slice(root,rootEnd+1),'let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("crate root"));'))
+    fail('dependency report crate root',main[root]);
   if(!sameTokens(main.slice(binding,binding+6),'let mut files = vec!'))fail('dependency report files vector',main[binding]);
   const vector=main[binding+6];
   if(vector?.text!=='['||!vector.children||main[binding+7]?.text!==';')return fail('dependency report files vector',vector);
@@ -193,13 +258,7 @@ function depsInputs(read:Read):string[]{
       return fail('dependency report path operand',args?.[0]??operand[0]);
     return normalized(crate,path,file);
   };
-  const paths:string[]=[];
-  let start=0;
-  for(let index=0;index<=vector.children.length;index++){
-    if(index!==vector.children.length&&vector.children[index]?.text!==',')continue;
-    if(index>start)paths.push(join(vector.children.slice(start,index)));
-    start=index+1;
-  }
+  const paths=commaOperands(vector.children).map(join);
   const collect=main[binding+9]?.children??fail('dependency report collect call',main[binding+8]);
   if(main[binding+8]?.text!=='collect'||collect[0]?.text!=='&'||!sameTokens(collect.slice(5),', &mut files'))
     fail('dependency report collect call',main[binding+8]);
@@ -252,21 +311,13 @@ const recipes:Readonly<Record<string,BuildRecipe>>={
     if(!directory||!inputs.length)throw Error('Rust build input: unresolved Unicode inputs in '+file);
     return inputs.map(input=>normalized(posix.join('compiler/unicode',directory),input,file));
   }},
-  'tooling/cli/build.rs':{computed:3,paths:read=>{
-    const file='tooling/cli/src/generator_inputs.rs',source=read(file);
-    const inputs=/GENERATORS:.*?=\s*&\[([\s\S]*?)\];/.exec(source)?.[1];
-    if(!inputs)throw Error('Rust build input: unresolved generator inputs in '+file);
-    const paths=[...inputs.matchAll(/"((?:\.\.\/|src\/)[^"]+)"/g)].map(match=>normalized('tooling/cli',match[1]!,file));
-    if(!paths.length)throw Error('Rust build input: no generator inputs in '+file);
-    return [...paths,...emittedRoots('nts',read)];
-  }},
+  'tooling/cli/build.rs':{computed:3,paths:read=>[...generatorInputs(read),...emittedRoots('nts',read)]},
   'tooling/bench/build.rs':{computed:2,paths:read=>emittedRoots('nts-bench',read)},
   'tooling/deps/build.rs':{computed:1,paths:depsInputs},
   'tooling/differential/build.rs':{computed:1,paths:oracleInputs},
 };
 
-export function cargoBuildInputs(root:string,entry:string,crate:string):string[]{
-  const read=(path:string)=>readFileSync(resolve(root,path),'utf8');
+export function cargoBuildInputs(root:string,entry:string,crate:string,read:Read=path=>readFileSync(resolve(root,path),'utf8')):string[]{
   const {files:sources,inputs}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
   const {literal,computed}=rerunDirectives(sources,crate);
   const recipe=Object.hasOwn(recipes,entry)?recipes[entry]:undefined;

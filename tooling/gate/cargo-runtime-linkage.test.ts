@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {cargoRuntimeLinkage,cargoRuntimeRoots,type CargoRuntimeLinkage} from './cargo-inputs.ts';
+import {cargoCompileTargets,cargoRuntimeLinkage,cargoRuntimeRoots,type CargoRuntimeLinkage} from './cargo-inputs.ts';
 import {cargoRustRuntimeTargets} from './rust-runtime-declarations.ts';
 
 function fixture(){
@@ -46,6 +46,8 @@ test('resolved in-root nonmembers and patched packages link without becoming wor
   vendor.id='vendor';vendor.name='vendor';vendor.manifest_path='/source/vendor/Cargo.toml';vendor.targets=[{...base.targets[0]!,name:'vendor_custom',src_path:'/source/vendor/lib.rs',test:true}];vendor.dependencies=[];
   patched.id='patched';patched.name='patched';patched.manifest_path='/source/patched/Cargo.toml';patched.targets=[{...base.targets[0]!,name:'patched',src_path:'/source/patched/lib.rs',test:true}];patched.dependencies=[];
   external.id='external';external.name='external';external.manifest_path='/registry/external/Cargo.toml';external.targets=[{...base.targets[0]!,name:'external',src_path:'/registry/external/lib.rs',test:true}];external.dependencies=[];
+  vendor.targets.push({name:'build-script-build',src_path:'/source/vendor/build.rs',kind:['custom-build'],test:false,doctest:false});
+  external.targets.push({name:'build-script-build',src_path:'/registry/external/build.rs',kind:['custom-build'],test:false,doctest:false});
   metadata.packages.push(vendor,patched,external);
   metadata.packages[0]!.dependencies.push({name:'vendor',kind:null,path:'/source/vendor'},{name:'patched',kind:null,rename:'patched_alias'},{name:'external',kind:null});
   metadata.resolve.nodes[0]!.deps.push({name:'vendor_custom',pkg:'vendor',dep_kinds:[{kind:null,target:null}]},{name:'patched_alias',pkg:'patched',dep_kinds:[{kind:null,target:'cfg(unix)'}]},{name:'external',pkg:'external',dep_kinds:[{kind:null,target:null}]});
@@ -55,6 +57,9 @@ test('resolved in-root nonmembers and patched packages link without becoming wor
   assert.ok(sources.includes('vendor/lib.rs'));assert.ok(sources.includes('patched/lib.rs'));assert.ok(!sources.some(row=>row.includes('external')));
   assert.ok(linkage.packages[0]!.dependencies.some(row=>row.name==='patched'&&row.rename==='patched_alias'&&row.target==='cfg(unix)'));
   assert.deepEqual([...cargoRustRuntimeTargets(metadata,'/source').values()].flat().map(row=>row.source),['app/tests.rs']);
+  const compile=cargoCompileTargets(metadata,'/source');
+  assert.deepEqual(compile.builds,[{source:'vendor/build.rs',directory:'vendor'}]);
+  assert.ok(compile.sources.some(row=>row.source==='vendor/lib.rs'&&row.directory==='vendor'));
 });
 test('library linking terminates on dependency cycles without inheriting standalone harnesses',()=>{
   const linkage:CargoRuntimeLinkage={packages:[

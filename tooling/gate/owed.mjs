@@ -1,7 +1,7 @@
 import {ToolingInstrumentError} from './step-result.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {cargoRustRuntimeTargets} from "./rust-runtime-declarations.ts";
-import {cargoMetadata,cargoBuildTargets,cargoRuntimeLinkageFromMetadata} from './cargo-inputs.ts';
+import {cargoMetadata,cargoCompileTargets,cargoRuntimeLinkageFromMetadata} from './cargo-inputs.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
 // Which checks does this change owe? Takes the change, not the author's
 // reading of it, and prints the checklist.
@@ -97,7 +97,7 @@ import { installationPins } from "../inputs/dependency-inputs.ts";
 import {readerObservationDependency,readerObservationIndex,readerDependencyIndex} from './reader-observations.ts';
 import {removedProjectMatches} from './project-discovery.ts';
 import {rustSelectorTrust,RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
-import {bindRustRuntimeDeclarations,cargoRustTargetInventory,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
+import {bindRustRuntimeDeclarations,readRustRuntimeManifest} from './rust-runtime-declarations.ts';
 import {withRustSelectorSource} from './rust-selector-write.ts';
 import {sameOracleObservation} from '../differential/oracle-runtime.ts';
 import {matchesModuleMember,selectionInput} from "./reader-inputs/main.ts";
@@ -2282,12 +2282,10 @@ export function rustCompileInputs() {
   return once("rust-compile-inputs", () => {
     const root=selectorTree(),map=new InputMap();
     const metadata=cargoMetadata(root);
-    const builds=cargoBuildTargets(metadata,root);
+    const {builds,sources}=cargoCompileTargets(metadata,root);
     for(const {source,directory} of builds)for(const input of cargoBuildInputs(root,source,directory))
       map.add(input,directory);
-    const targets=[...cargoRustTargetInventory(metadata,root,'repository')].flatMap(([directory,entries])=>
-      entries.filter(entry=>!entry.kind.includes('custom-build')).map(({source})=>({source,directory})));
-    for(const [directory,inputs] of cargoIncludeInputs(root,targets,builds))
+    for(const [directory,inputs] of cargoIncludeInputs(root,sources,builds))
       for(const input of inputs)map.add(input,directory);
     return map;
   });

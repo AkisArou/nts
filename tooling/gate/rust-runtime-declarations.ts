@@ -128,7 +128,7 @@ export function readRustRuntimeManifest(path:string):RustRuntimeManifest{
 /** Consume the selector's existing Cargo response. This module never invokes
  * Cargo or infers a target from an executable filename. The traced build binds
  * this portable inventory independently before coverage is accepted. */
-export function cargoRustTargetInventory(value:unknown,root:string,scope:'workspace'|'repository'='workspace'):Map<string,RustRuntimeTarget[]>{
+export function cargoRustTargetInventory(value:unknown,root:string,scope:'workspace'|'repository'|'compile'='workspace'):Map<string,RustRuntimeTarget[]>{
   if(!isAbsolute(root))fail('Cargo source root is not absolute');
   const metadata=object(value,'Cargo metadata');
   if(metadata.version!==1)fail('unsupported Cargo metadata version '+String(metadata.version));
@@ -145,7 +145,7 @@ export function cargoRustTargetInventory(value:unknown,root:string,scope:'worksp
     const member=members.has(id),manifestPath=text(row.manifest_path,'Cargo manifest');
     if(!isAbsolute(manifestPath))fail('Cargo manifest is not absolute');
     const part=relative(root,manifestPath),inRoot=part!=='..'&&!part.startsWith('..'+sep)&&!isAbsolute(part);
-    if(!member&&(scope!=='repository'||!inRoot))continue;
+    if(!member&&(scope==='workspace'||!inRoot))continue;
     if(found.has(id))fail('duplicate Cargo repository package '+id);found.add(id);
     const manifest=local(row.manifest_path,'Cargo manifest'),directory=dirname(manifest).split(sep).join('/');
     const crate=directory==='.'?'':directory;
@@ -156,7 +156,8 @@ export function cargoRustTargetInventory(value:unknown,root:string,scope:'worksp
       const entry=object(value,'Cargo target');
       if(typeof entry.test!=='boolean')fail('Cargo target has no test setting: '+id);
       if(typeof entry.doctest!=='boolean')fail('Cargo target has no doctest setting: '+id);
-      if(!member&&(!Array.isArray(entry.kind)||!entry.kind.some(kind=>['lib','rlib','dylib','cdylib','staticlib','proc-macro'].includes(String(kind)))))continue;
+      if(!member&&(!Array.isArray(entry.kind)||!entry.kind.some(kind=>['lib','rlib','dylib','cdylib','staticlib','proc-macro'].includes(String(kind))
+        ||scope==='compile'&&kind==='custom-build')))continue;
       const identity=target({source:local(entry.src_path,'Cargo target source'),name:entry.name,kind:entry.kind});
       // Cargo's doctest setting is independent of test and applies only to
       // library targets: https://doc.rust-lang.org/cargo/reference/cargo-targets.html#the-doctest-field

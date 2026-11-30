@@ -999,6 +999,8 @@ test("tooling beside Cargo owes the tests only through an actual reader",()=>{
   assert.ok(gateSteps(ask('tooling/gate/active-command.ts')).includes('tests'));
   const oracle='tooling/differential/oracle-runtime.ts';
   assert.ok(covering(policy.rustCompileInputs(),oracle).has('tooling/differential'),'the native build reads the oracle recipe');
+  const vendor='third_party/tsrs/crates/tsrs_core';
+  assert.ok(covering(policy.rustCompileInputs(),vendor+'/build.rs').has(vendor),'the dependency build belongs to the repository compile inventory');
   const execution='tooling/differential/oracle-execution.ts',reader='tooling/differential/src/oracle_run.rs';
   assert.ok(selectorObservations(trust).graph.rustReach.covering(execution).has(reader));
   for(const path of [oracle,execution]){
@@ -1031,8 +1033,28 @@ test("the dependency report watches every literal operand in its actual files ve
   const additional='root.join("../bench/build-records.ts"),';
   writeFileSync(path,recipe.replace(old,old+'\n'+additional));
   assert.ok(cargoBuildInputs(root,entry,crate).includes('tooling/bench/build-records.ts'));
+  for(const spelling of ['../bench','../bench/']){
+    writeFileSync(path,recipe.replace('fn main() {','fn main() {\nprintln!("cargo:rerun-if-changed='+spelling+'");'));
+    const watches=new Map(cargoBuildInputs(root,entry,crate).map(input=>[input,new Set([crate])]));
+    assert.deepEqual([...covering(watches,'tooling/bench/build-records.ts')],[crate],spelling);
+  }
   writeFileSync(path,recipe.replace(old,old+'\nroot.join(a_computed_path()),'));
   assert.throws(()=>cargoBuildInputs(root,entry,crate),/unmodeled dependency report path operand in tooling\/deps\/build\.rs:\d+ at a_computed_path/);
+});
+
+test("CLI generator watches resolve referenced paths or name the unresolved operand",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url)),crate='tooling/cli',entry=crate+'/build.rs';
+  const declaration=fileInput(new URL('../cli/src/generator_inputs.rs',import.meta.url)),path=relative(root,fileURLToPath(declaration));
+  const recipe=readFileSync(declaration,'utf8'),literal='"src/bind_scratch.rs",';
+  assert.ok(recipe.includes(literal));
+  const withOperand=(/** @type {string} */ source)=>source.replace(literal,literal+'\n        EXTRA_GENERATOR_INPUT,');
+  const decode=(/** @type {string} */ source)=>cargoBuildInputs(root,entry,crate,name=>
+    name===path?source:readFileSync(join(root,name),'utf8'));
+  const data='tooling/bench/build-records.ts';
+  assert.ok(!decode(recipe).includes(data));
+  assert.ok(decode('const EXTRA_GENERATOR_INPUT: &str = "../bench/build-records.ts";\n'+withOperand(recipe)).includes(data));
+  assert.throws(()=>decode('const EXTRA_GENERATOR_INPUT: &str = concat!("../bench/", "build-records.ts");\n'+withOperand(recipe)),
+    /unresolved generator operand in tooling\/cli\/src\/generator_inputs\.rs:\d+ at EXTRA_GENERATOR_INPUT/);
 });
 
 test("shared Rust module includes use each Cargo target's manifest and build context",t=>{

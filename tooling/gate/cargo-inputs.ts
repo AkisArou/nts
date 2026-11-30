@@ -76,20 +76,14 @@ export function cargoRuntimeTargets(root:string){
   return structuredClone([...cargoRustRuntimeTargets(cargoMetadata(root),resolve(root)).values()].flat());
 }
 
-/** The custom build's identity is independent of the package's test targets. */
-export function cargoBuildTargets(metadata:CargoMetadata,root:string):{source:string;directory:string}[]{
-  const workspace=new Set(metadata.workspace_members);
-  const local=(path:string)=>relative(root,path).split(sep).join('/');
-  return metadata.packages.filter(row=>workspace.has(row.id)).flatMap(row=>{
-    const directory=local(dirname(row.manifest_path));
-    return row.targets.flatMap(value=>{
-      if(!value||typeof value!=='object'||!('kind' in value)||!Array.isArray(value.kind)||!value.kind.includes('custom-build'))return [];
-      if(!('src_path' in value)||typeof value.src_path!=='string')throw Error('Cargo build target has no source: '+row.name);
-      const source=local(value.src_path);
-      if(!source||source==='..'||source.startsWith('../'))throw Error('Cargo build target leaves the workspace: '+row.name);
-      return [{source,directory}];
-    });
-  });
+/** Workspace targets and the repository-local dependencies Cargo compiles.
+ * A dependency can own a build script without belonging to this workspace. */
+export function cargoCompileTargets(metadata:CargoMetadata,root:string){
+  const builds:{source:string;directory:string}[]=[],sources:{source:string;directory:string}[]=[];
+  for(const [directory,targets] of cargoRustTargetInventory(metadata,root,'compile'))
+    for(const {source,kind} of targets)
+      (kind.includes('custom-build')?builds:sources).push({source,directory});
+  return {builds,sources};
 }
 
 export type CargoRuntimePackage={directory:string;name:string;targets:RustInputTarget[];dependencies:{directory:string;kind:'normal'|'dev'|'build';name:string;rename?:string;target?:string|null}[]};
