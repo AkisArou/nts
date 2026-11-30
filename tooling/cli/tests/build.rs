@@ -1133,7 +1133,20 @@ fn llvm_build_refuses_gcc_before_any_compilation() {
         if wrapped {
             let calls = std::fs::read_to_string(trace).expect("compiler trace");
             assert_eq!(calls.lines().count(), 1, "{calls}");
-            assert_eq!(calls.trim_end(), "gcc\t-dM\t-E\t-x\tc\t-", "{calls}");
+            let argv: Vec<_> = calls.trim_end().split('\t').collect();
+            let (input, flags) = argv.split_last().expect("compiler input");
+            assert_eq!(flags, ["gcc", "-dM", "-E", "-x", "c"], "{calls}");
+            let input = Path::new(input);
+            assert!(input.is_absolute(), "{calls}");
+            assert_eq!(
+                input.file_name().and_then(std::ffi::OsStr::to_str),
+                Some("compiler-family.c"),
+                "{calls}"
+            );
+            assert!(
+                !input.parent().expect("compiler scratch").exists(),
+                "{calls}"
+            );
         }
     }
 }

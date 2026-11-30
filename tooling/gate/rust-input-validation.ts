@@ -1,6 +1,6 @@
 // Explicit post-run analysis. It reports potential dependencies of attempts;
 // no current source observation is a historical syscall return value.
-import {isAbsolute,relative,sep} from 'node:path';
+import {basename,dirname,isAbsolute,relative,resolve,sep} from 'node:path';
 import {OracleFilesystem,type InputIdentity} from '../differential/oracle-filesystem.ts';
 import type {HostObservation} from '../differential/oracle-runtime.ts';
 import type {InputSnapshot} from './module-closure.ts';
@@ -10,7 +10,7 @@ import {runtimeInputRequirement,type InputRequirement} from './rust-input-operat
 import {compileRuntimeRepositoryClaims,type RuntimeClaimAnswer} from './rust-input-claims.ts';
 import {authenticateRustInputTrace,type RustInputCapture} from './rust-input-authentication.ts';
 import {durableRecordStream} from './durable-record.ts';
-import {LEGACY_OBSERVATION_ROW_BYTES,type ByteFact} from './file-input-observer.ts';
+import {byteFactText,LEGACY_OBSERVATION_ROW_BYTES,type ByteFact} from './file-input-observer.ts';
 import {validateReaderSourceObservations} from './reader-observations.ts';
 import type {RustRuntimeTarget} from './rust-runtime-declarations.ts';
 import {runtimeSourceAnchor} from './rust-source-anchor.ts';
@@ -90,6 +90,56 @@ export function runtimeSubjectValidator(root:string,snapshot:InputSnapshot,optio
 }
 
 export type RuntimeTargetInputs={target:RustRuntimeTarget;snapshot:InputSnapshot};
+
+export type RuntimeProbe={owner:'gnu-linker-library-option';
+  path:string;executable:string;argument:string;absent:boolean};
+type ProbeRequest=Omit<InputIndexExecRequest,'entry'>&{entry:Pick<InputIndexExecRequest['entry'],'target'|'argv'>};
+const taskIdentity=(pid:number,birth:string)=>pid+':'+birth;
+
+function requestArguments(request:InputIndexExecRequest){
+  const {argv}=request.entry;
+  if(request.canceled||argv.error||argv.truncated||argv.null)return;
+  let text:string;
+  try{text=byteFactText(argv,'toolchain probe arguments');}catch{return;}
+  if(!text.endsWith('\0'))return;
+  return {attempt:request.attempt,args:text.slice(0,-1).split('\0')};
+}
+
+function invokedArguments(image:InputIndexExecution,requests:ReadonlyMap<string,InputIndexExecRequest>){
+  const loader=image.imageLoader;
+  const attempt=image.argvSource?.kind==='request'&&image.argvSource.state==='observed'?image.argvSource.attempt:
+    loader?.namespaceStable&&loader.capture.state==='captured'?loader.capture.request:undefined;
+  const request=attempt?requests.get(attempt):undefined;
+  return request?.pid===image.pid&&request.birth===image.birth?requestArguments(request):undefined;
+}
+
+/** These lookups are derived from the exact invocation and observed pathname.
+ * A matching present path still needs its own canonical claim. */
+function linkerProbes(root:string,requests:ReadonlyMap<string,InputIndexExecRequest>,recent:ReadonlyMap<string,string>){
+  const invocations=new Map<number,ReturnType<typeof invokedArguments>>();
+  const invoked=(image:InputIndexExecution)=>{
+    if(!invocations.has(image.id))invocations.set(image.id,invokedArguments(image,requests));
+    return invocations.get(image.id);
+  };
+  return (row:RuntimeObservation,image:InputIndexExecution,assessment:RuntimeSubjectAssessment):RuntimeProbe|undefined=>{
+    const {subject,identity,spelling,requirement}=assessment;
+    const tool=basename(image.path);
+    if(requirement.kind!=='readlink'||(tool!=='ld'&&tool!=='ld.bfd')||inside(root,image.path)||
+      row.canceled||row.attempt.tgid!==image.pid||row.attempt.birth!==image.birth||subject.kind!=='path'||!spelling||!identity||
+      identity.state==='not-directory'||identity.state==='missing'&&identity.component!==identity.path)return;
+    const {path}=identity;
+    const resolution=subject.resolution;
+    if(!inside(root,path)||resolve(spelling)!==path||resolution?.state==='unavailable'||resolution?.components.some(part=>part.kind==='symlink'))return;
+    const candidate=basename(path);
+    if(dirname(path)!==row.cwd||!candidate.startsWith('-l')||candidate.length<=2)return;
+    const invocation=invoked(image),latest=recent.get(taskIdentity(image.pid,image.birth));
+    if(!invocation||invocation.attempt!==latest)return;
+    const argument=invocation.args.slice(1).find(arg=>arg===candidate||arg==='-plugin-opt=-pass-through='+candidate);
+    if(!argument)return;
+    return {owner:'gnu-linker-library-option',path,argument,executable:image.path,absent:identity.state==='missing'};
+  };
+}
+
 /** Diagnostics of authenticated facts only. Continuing in the request's image
  * proves neither a failed exec nor a successful same-path re-exec. */
 function runtimeExecutionDiagnostics(){
@@ -125,10 +175,11 @@ function runtimeExecutionDiagnostics(){
 export async function validateRustInputCapture(options:{capture:RustInputCapture;output:string;targets:ReadonlyMap<string,RuntimeTargetInputs>;execution?:CaptureArtifact&{path:string};build?:CaptureArtifact&{path:string};memoizeClaims?:boolean;provenanceBoundary?:CapturedBoundaryFactory}){
   const {capture}=options,validators=new Map<string,ReturnType<typeof runtimeSubjectValidator>>(),installed=new Map<string,ReturnType<typeof runtimeInstalledInputClassifier>>();
   const executions=runtimeExecutionDiagnostics();
-  const executionRequests:(Omit<InputIndexExecRequest,'entry'>&{entry:Pick<InputIndexExecRequest['entry'],'target'|'argv'>})[]=[];
+  const executionRequests:ProbeRequest[]=[],requestsByAttempt=new Map<string,InputIndexExecRequest>(),recentRequests=new Map<string,string>();
   const execution=options.execution?readRustTestExecution(options.execution):undefined,classifier=rustTestExecutionClassifier(execution,capture.root),images=new Map<number,InputIndexExecution>();
   const buildReference=options.build??(execution?.cargo.path?{...execution.cargo,path:execution.cargo.path}:undefined);
   const build=buildReference?readRustBuildProvenance(buildReference):{artifacts:[],outputDirectories:[]};
+  const probeOf=linkerProbes(capture.root,requestsByAttempt,recentRequests);
   if(execution?.provenance&&execution.provenance.sourceRoot!==capture.root)throw Error('Rust input validation: capture provenance has a different source root');
   const provenance=runtimeProvenanceClassifier({sourceRoot:capture.root,...build,roots:execution?.provenance?.roots??[],...(execution?.provenance?{window:execution.provenance.window}:{})},{boundary:options.provenanceBoundary});
   if(execution&&buildReference&&(buildReference.sha256!==execution.cargo.sha256||buildReference.bytes!==execution.cargo.bytes))
@@ -155,7 +206,10 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
     receipt=await authenticateRustInputTrace(capture,async row=>{
       executions.observe(row);
       if(row.kind==='exec-request'){
-        const {entry,...request}=row;executionRequests.push({...request,entry:{target:{...entry.target},argv:{...entry.argv}}});return;
+        const {entry,...request}=row,retained={...request,entry:{target:{...entry.target},argv:{...entry.argv}}};
+        executionRequests.push(retained);requestsByAttempt.set(row.attempt,row);
+        if(!row.canceled)recentRequests.set(taskIdentity(row.pid,row.birth),row.attempt);
+        return;
       }
       if(row.kind==='execution'){images.set(row.id,row);return;}
       if(row.kind==='terminal-fact'){counts.terminalFacts++;return;}
@@ -214,8 +268,9 @@ export async function validateRustInputCapture(options:{capture:RustInputCapture
         if(!classification&&assessment.state==='uncovered'){
           counts.reportedSubjects++;
           const key=assessment.requirement.kind+':'+row.syscall;unresolvedByKind[key]=(unresolvedByKind[key]??0)+1;
+          const processProbe=image?probeOf(row,image,assessment):undefined;
           await emit({kind:'runtime-subject',source,phase:row.phase,attempt:row.attempt,image:row.image,syscall:row.syscall,args:row.args,
-            ...await pool.subject({...assessment,scope})});
+            ...(processProbe?{processProbe}:{}),...await pool.subject({...assessment,scope})});
         }
       }
       if(row.probes.length)await emit({kind:'runtime-probes',source,phase:row.phase,attempt:row.attempt,probes:row.probes,outcome:'unknown'});

@@ -326,18 +326,6 @@
         "assets": [
           {
             "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s"
-          },
-          {
-            "kind": "optional-file",
             "path": "../libgcc_s.so.1"
           }
         ]
@@ -385,42 +373,6 @@
       "declarations": {
         "imports": [],
         "assets": [
-          {
-            "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-ldl"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lm"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lpthread"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lresolv"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lrt"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../<stdin>"
-          },
           {
             "kind": "optional-file",
             "path": "../libgcc_s.so.1"
@@ -503,34 +455,6 @@
           },
           {
             "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-ldl"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lm"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lpthread"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lrt"
-          },
-          {
-            "kind": "optional-file",
             "path": "../-march=x86-64-v3"
           },
           {
@@ -592,6 +516,10 @@
           {
             "kind": "optional-file",
             "path": "../x86_64-windows-gnu"
+          },
+          {
+            "kind": "membership",
+            "path": "../../"
           }
         ]
       }
@@ -620,38 +548,6 @@
       "declarations": {
         "imports": [],
         "assets": [
-          {
-            "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-ldl"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lm"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lpthread"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lresolv"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lrt"
-          },
           {
             "kind": "optional-file",
             "path": "../libgcc_s.so.1"
@@ -763,22 +659,6 @@
         "assets": [
           {
             "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lm"
-          },
-          {
-            "kind": "optional-file",
             "path": "../libgcc_s.so.1"
           },
           {
@@ -802,7 +682,12 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          }
+        ]
       }
     },
     {
@@ -815,7 +700,20 @@
       },
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "../libgcc_s.so.1"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspot_compiler"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../.hotspotrc"
+          }
+        ]
       }
     },
     {
@@ -906,6 +804,10 @@
           {
             "kind": "conservative",
             "path": "../../../runtime/node_modules/"
+          },
+          {
+            "kind": "membership",
+            "path": "../"
           }
         ]
       }
@@ -1091,22 +993,6 @@
           {
             "kind": "cargo-inputs",
             "path": "../../../"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-latomic_asneeded"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc"
-          },
-          {
-            "kind": "optional-file",
-            "path": "../-lgcc_s_asneeded"
           },
           {
             "kind": "optional-file",
@@ -2963,6 +2849,10 @@
             "path": "../../../../runtime/c/"
           },
           {
+            "kind": "conservative",
+            "path": "../../../../runtime/node/internal/"
+          },
+          {
             "kind": "file",
             "path": "../../../../tests/memory/collector_parse_rss.c"
           },
@@ -3631,6 +3521,18 @@
         "assets": [
           {
             "kind": "conservative",
+            "path": "../java/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../javax/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../org/"
+          },
+          {
+            "kind": "conservative",
             "path": "../../../../runtime/jvm/web-platform/android/"
           },
           {
@@ -4142,6 +4044,14 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "conservative",
+            "path": "../com/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../java/"
+          },
           {
             "kind": "conservative",
             "path": "../../../../tests/interop/android-shape/java/com/example/ui/"
@@ -4688,6 +4598,18 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "conservative",
+            "path": "../java/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../javax/"
+          },
+          {
+            "kind": "conservative",
+            "path": "../nts/"
+          },
           {
             "kind": "file",
             "path": "env/EnvTest.java"
@@ -5700,7 +5622,9 @@
     {
       "source": "compiler/codegen/llvm/tests/native.rs",
       "declarations": {
-        "imports": [],
+        "imports": [
+          "../../../../tooling/config/src/index.ts"
+        ],
         "assets": [
           {
             "kind": "file",
@@ -5769,6 +5693,26 @@
           {
             "kind": "file",
             "path": "../../../../tooling/windows/run.sh"
+          },
+          {
+            "kind": "module",
+            "path": "../../../../tests/interop/native-closure/nts.config.ts"
+          },
+          {
+            "kind": "module",
+            "path": "../../../../tests/interop/native-string/nts.config.ts"
+          },
+          {
+            "kind": "module",
+            "path": "../../../../tests/interop/native-poll/nts.config.ts"
+          },
+          {
+            "kind": "module",
+            "path": "../../../../tests/interop/native-fd/nts.config.ts"
+          },
+          {
+            "kind": "module",
+            "path": "../../../../tests/interop/native-callback/nts.config.ts"
           }
         ]
       }
@@ -9585,6 +9529,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/memory/a-borrow-ends-at-its-last-read/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-borrow-read-around-the-store-that-ends-it/tsconfig.json"
           }
         ]
       }
@@ -11488,6 +11437,41 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/refusals/a-callback-held-in-a-field-with-the-raising-gate-off/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/outcomes/a-closure-calling-a-throwing-interface-method-inside-a-try/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-closure-calling-a-stored-interface-method-inside-a-try/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-closure-calling-a-throwing-override-through-a-base/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-closure-calling-a-throwing-override-through-a-structural-interface/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-closure-calling-a-throwing-override-through-a-structural-interface-with-unlisted-fillers/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-closure-calling-a-throwing-override-through-a-interface/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-refused-raising-copy-cuts-an-ordinary-closure-store/tsconfig.json"
           }
         ]
       }
@@ -12113,7 +12097,12 @@
       "source": "compiler/diagnostics/src/place.rs",
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "optional-file",
+            "path": "App.tsx"
+          }
+        ]
       }
     },
     {
@@ -12582,6 +12571,11 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-dynamic-import/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-plain-implementation-behind-a-generic-overload/tsconfig.json"
           }
         ]
       }
@@ -14137,6 +14131,14 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../__nts_backend_value_is_not_the_project__"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/nts.config.ts"
           }
         ]
       }
@@ -14274,6 +14276,14 @@
         "imports": [],
         "assets": [
           {
+            "kind": "optional-file",
+            "path": "../cmake"
+          },
+          {
+            "kind": "conservative",
+            "path": "../com/"
+          },
+          {
             "kind": "file",
             "path": "../../../tsconfig.fixtures.json"
           },
@@ -14336,6 +14346,46 @@
           {
             "kind": "file",
             "path": "../src/main.rs"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../--target=aarch64-linux-gnu"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../--target=aarch64-linux-musl"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../--target=x86_64-w64-windows-gnu"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-D__MSVCRT_VERSION__=0xE00"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-D_WIN32_WINNT=0x0a00"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-falign-loops=32"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-flto=thin"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-isystem"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-march=x86-64-v3"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../-nostdlibinc"
           }
         ]
       }
@@ -14369,6 +14419,54 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-record-membership-test-through-an-erased-cast/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/src/main.domains.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/src/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-result-alias-keeps-its-tag/src/main.domains.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-result-alias-keeps-its-tag/src/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-cast-result-alias-keeps-its-tag/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-record-membership-test-through-an-erased-cast/src/main.domains.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-record-membership-test-through-an-erased-cast/src/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-record-membership-test-through-an-erased-cast/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/a-cast-reads-a-field-another-layout-holds/nts.config.ts"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/a-cast-result-alias-keeps-its-tag/nts.config.ts"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/a-record-membership-test-through-an-erased-cast/nts.config.ts"
           }
         ]
       }
@@ -14490,6 +14588,18 @@
           {
             "kind": "optional-file",
             "path": "../../../tests/programs/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/invalid/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/invalid/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/invalid/nts.config.ts"
           }
         ]
       }
@@ -14510,6 +14620,18 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-direct-call-hands-an-argument-to-a-published-method/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-direct-call-hands-an-argument-to-a-published-method/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/a-direct-call-hands-an-argument-to-a-published-method/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/a-direct-call-hands-an-argument-to-a-published-method/nts.config.ts"
           }
         ]
       }
@@ -14597,6 +14719,10 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/objects/tsconfig.json"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/objects/nts.config.ts"
           }
         ]
       }
@@ -14605,7 +14731,24 @@
       "source": "tooling/cli/tests/jvm_bindings.rs",
       "declarations": {
         "imports": [],
-        "assets": []
+        "assets": [
+          {
+            "kind": "conservative",
+            "path": "../foreign/"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libconscrypt_openjdk_jni-linux-x86_64.so"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libconscrypt_openjdk_jni.so"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../libconscrypt.so"
+          }
+        ]
       }
     },
     {
@@ -14674,6 +14817,22 @@
           {
             "kind": "file",
             "path": "./fixtures/node-deps-versions.c"
+          },
+          {
+            "kind": "optional-file",
+            "path": "fixtures/nts_node_deps_versions.h"
+          },
+          {
+            "kind": "optional-file",
+            "path": "fixtures/nts_node.h"
+          },
+          {
+            "kind": "optional-file",
+            "path": "fixtures/process.h"
+          },
+          {
+            "kind": "optional-file",
+            "path": "fixtures/shared.h"
           }
         ]
       }
@@ -14707,6 +14866,18 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/an-addon-built-with-entry-is-prepared-open/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/an-addon-built-with-entry-is-prepared-open/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/an-addon-built-with-entry-is-prepared-open/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/an-addon-built-with-entry-is-prepared-open/nts.config.ts"
           }
         ]
       }
@@ -14724,6 +14895,10 @@
           {
             "kind": "conservative",
             "path": "../../../compiler/core/tests/programs/refused-virtual-slots"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../compiler/core/tests/programs/refused-virtual-slot-arity/nts.config.ts"
           }
         ]
       }
@@ -14737,6 +14912,18 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/calls-a-region-could-serve/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/calls-a-region-could-serve/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/calls-a-region-could-serve/pnpm-workspace.yaml"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/calls-a-region-could-serve/nts.config.ts"
           }
         ]
       }
@@ -15318,6 +15505,38 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/unions/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/bitwise/src/main.domains.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/bitwise/src/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/bitwise/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/unions/src/main.domains.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/unions/src/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/programs/unions/tsconfig.fixtures.json"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/bitwise/nts.config.ts"
+          },
+          {
+            "kind": "optional-module",
+            "path": "../../../tests/programs/unions/nts.config.ts"
           }
         ]
       }

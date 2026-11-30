@@ -6914,6 +6914,22 @@ struct Toolchain {
 }
 
 impl Toolchain {
+    fn compiler_family_probe(command: &mut std::process::Command) -> Result<std::process::Output> {
+        let parent = std::path::absolute(std::env::temp_dir())?;
+        // A named input keeps Clang's synthetic stdin path out of the caller's
+        // directory. The tool, wrappers and flags still resolve from that directory.
+        nts_publication::scratch(&parent, |scratch| {
+            let input = scratch.join("compiler-family.c");
+            std::fs::write(&input, [])?;
+            command
+                .args(["-dM", "-E", "-x", "c"])
+                .arg(&input)
+                .stdin(std::process::Stdio::null())
+                .output()
+        })
+        .map_err(Into::into)
+    }
+
     /// Identify the actual command once, including wrappers and target args.
     /// LLVM preflight and the PIC policy consume the same answer.
     fn compiler_family(&self) -> Result<CompilerFamily> {
@@ -6922,17 +6938,12 @@ impl Toolchain {
         }
         // Ask the actual command, including wrappers and target arguments.
         // Its filename (cc, ccache, etc.) cannot identify the compiler.
-        let mut command = self.command();
-        let output = command
-            .args(["-dM", "-E", "-x", "c", "-"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .with_context(|| {
-                format!(
-                    "detecting C compiler interposition policy for {}",
-                    self.key()
-                )
-            })?;
+        let output = Self::compiler_family_probe(&mut self.command()).with_context(|| {
+            format!(
+                "detecting C compiler interposition policy for {}",
+                self.key()
+            )
+        })?;
         ensure!(
             output.status.success(),
             "detecting C compiler interposition policy for {} failed:\n{}",
@@ -7025,6 +7036,71 @@ impl Toolchain {
     fn key(&self) -> String {
         format!("{} {}", self.program, self.leading.join(" "))
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn compiler_family_probe_keeps_relative_wrapper_inputs() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let caller = crate::scratch::StdScratchDir::in_std_target("compiler-family-relative-inputs");
+    fs::create_dir(caller.join("include"))?;
+    fs::create_dir(caller.join("sysroot"))?;
+    fs::write(
+        caller.join("include/probe.h"),
+        "#define NTS_PROBE_INCLUDE 1\n",
+    )?;
+    fs::write(caller.join("sysroot/marker"), [])?;
+    symlink("include/probe.h", caller.join("<stdin>"))?;
+    let wrapper = caller.join("cc");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+test "$1" = --sysroot=sysroot
+test -f sysroot/marker
+for input do :; done
+test -f "$input"
+printf '%s\n' "$input" > probe-path
+if test -f fail; then exit 23; fi
+exec clang "$@"
+"#,
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+
+    for status in [0, 23] {
+        if status != 0 {
+            fs::write(caller.join("fail"), [])?;
+        }
+        let output = Toolchain::compiler_family_probe(
+            Command::new("./cc").current_dir(caller.as_path()).args([
+                "--sysroot=sysroot",
+                "-I",
+                "include",
+                "-include",
+                "probe.h",
+            ]),
+        )?;
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if status == 0 {
+            let macros = String::from_utf8_lossy(&output.stdout);
+            assert!(macros.contains("#define __clang__ "));
+            assert!(macros.contains("#define NTS_PROBE_INCLUDE 1"));
+        }
+        let observed = fs::read_to_string(caller.join("probe-path"))?;
+        let input = std::path::Path::new(observed.trim());
+        let directory = input.parent().context("named input has no parent")?;
+        assert!(input.is_absolute());
+        assert!(!directory.exists());
+    }
+    Ok(())
 }
 
 /// [`compile_flags::LTO`] as owned arguments, for a toolchain that takes them.

@@ -137,6 +137,7 @@ fn transitive_raise_and_cycles_do_not_evade_the_check() {
 #[test]
 fn clang_sees_a_transitive_raise_but_not_diagnostic_text() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let scratch = crate::scratch::StdScratchDir::in_std_target("clang-runtime-effects");
     for (body, expected) in [
         ("hidden_raise();", true),
         ("(void)\" Function 0x 'nts_raise' \";", false),
@@ -147,6 +148,7 @@ fn clang_sees_a_transitive_raise_but_not_diagnostic_text() {
              double nts_math_imul(double a, double b) {{ {body} return a + b; }}\n"
         );
         let mut child = std::process::Command::new("clang")
+            .current_dir(scratch.as_path())
             .args(["-std=c11", "-Xclang", "-ast-dump", "-fsyntax-only", "-I"])
             .arg(root.join("runtime/c"))
             .args(["-x", "c", "-"])

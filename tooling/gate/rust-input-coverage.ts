@@ -30,7 +30,7 @@ import {RUST_RUNTIME_DECLARATIONS} from './rust-selector-selection.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readDoctestCalls,testArtifactTargets,type RustTarget} from './rust-test-inputs.ts';
 import {retainedFileObserverReceipt} from './file-input-observer.ts';
-import {validateRustInputCapture,type RuntimeTargetInputs} from './rust-input-validation.ts';
+import {validateRustInputCapture,type RuntimeProbe,type RuntimeTargetInputs} from './rust-input-validation.ts';
 import type {RustInputCapture} from './rust-input-authentication.ts';
 import {readRustInputValidation,decodeRustInputSubject} from './rust-input-report.ts';
 import {readRustTestExecution} from './rust-test-execution.ts';
@@ -39,7 +39,8 @@ import {durableRecord} from './durable-record.ts';
 import {owingRulesByReach,targetsOwing} from './owed.mjs';
 
 /** One repository path a test opened without a claim of its target. */
-export type CoverageCandidate={path:string;tracked:'file'|'directory'|null;kind:'endpoint'|'component';source:string;phase:string;requirements:string[];reason:string|null};
+export type CoverageCandidate={path:string;tracked:'file'|'directory'|null;kind:'endpoint'|'component';source:string;phase:string;requirements:string[];reason:string|null;
+  probe?:RuntimeProbe;otherQuery?:true};
 /** A tracked candidate and the rule that reaches it, or null when none does. */
 export type CoverageDecision=CoverageCandidate&{reachedBy:string|null;via:string|null;
   /** For a listed directory: the entry whose removal from it owes nothing. */
@@ -49,7 +50,8 @@ export type CaptureReport={file:string;target:string|null;repositoryCoverage:str
  * an absent path the commit's own .gitignore rules ignore, or an absent directory crossed
  * on the way to another path. None is a commit's input. */
 export type UntrackedCandidate=CoverageCandidate&{state:'ignored'|'untracked'|'absent-ignored'|'absent-component'};
-export type CoverageResult={missed:CoverageDecision[];reached:CoverageDecision[];untracked:UntrackedCandidate[];captures:CaptureReport[]};
+export type ExplainedCandidate=CoverageCandidate&{probe:RuntimeProbe};
+export type CoverageResult={missed:CoverageDecision[];reached:CoverageDecision[];untracked:UntrackedCandidate[];explained:ExplainedCandidate[];captures:CaptureReport[]};
 /** The rules a change owes the Rust tests by: owed.mjs's reach, in production. */
 export type ReachChange={path:string;added:boolean;deleted?:boolean;sameMode?:boolean;least?:boolean};
 /** The rules a commit holding these changes owes the Rust tests by; with a
@@ -135,9 +137,9 @@ async function candidates(root:string,report:string,tracked:TrackedPaths,into:Ma
   await readRustInputValidation(report,(value,resolve)=>{
     if(value.kind!=='runtime-subject')return;
     const row=decodeRustInputSubject(value,resolve) as {source:string;phase:string;requirement:{kind:string;query?:string};
-      scope:{endpoint?:{scope:string;path:string;state:string}};components:{observation:{path:string};answer:{kind:string;reason?:string}}[];reason?:string};
+      scope:{endpoint?:{scope:string;path:string;state:string}};components:{observation:{path:string};answer:{kind:string;reason?:string}}[];reason?:string;processProbe?:RuntimeProbe};
     const requirement=row.requirement.kind+(row.requirement.query?':'+row.requirement.query:'');
-    const note=(path:string,kind:CoverageCandidate['kind'],reason:string|null)=>{
+    const note=(path:string,kind:CoverageCandidate['kind'],reason:string|null,probe?:RuntimeProbe)=>{
       if(!inside(root,path))return;
       // A doctest and unit test can share a Cargo source but have separate traces.
       const relativePath=relative(root,path),key=JSON.stringify([relativePath,row.source,row.phase]),seen=into.get(key);
@@ -146,13 +148,22 @@ async function candidates(root:string,report:string,tracked:TrackedPaths,into:Ma
       // A path traversed only as a component of another records that; its own
       // operations, once seen, replace it.
       const requirements=kind==='endpoint'?[requirement]:['component'];
-      if(!seen){into.set(key,{path:relativePath,tracked:tracked.kind(relativePath),kind,source:row.source,phase:row.phase,requirements,reason});return;}
+      if(!seen){into.set(key,{path:relativePath,tracked:tracked.kind(relativePath),kind,source:row.source,phase:row.phase,requirements,reason,...(probe?{probe}:{})});return;}
       if(kind==='component')return;
-      if(seen.kind!=='endpoint'){seen.kind='endpoint';seen.requirements=requirements;seen.reason=reason??seen.reason;return;}
+      if(seen.kind!=='endpoint'){
+        seen.kind='endpoint';seen.requirements=requirements;seen.reason=reason??seen.reason;
+        if(probe)seen.probe=probe;
+        return;
+      }
+      // Another query cannot inherit an explanation. Prefer a present
+      // observation so the candidate stays in ordinary coverage.
+      if(seen.probe?.owner!==probe?.owner)seen.otherQuery=true;
+      if(probe&&(!seen.probe||!probe.absent))seen.probe=probe;
       seen.requirements=[...new Set([...seen.requirements,requirement])].sort();
     };
     const endpoint=row.scope.endpoint;
-    if(endpoint&&endpoint.scope==='repository'&&endpoint.state!=='claimed')note(endpoint.path,'endpoint',row.reason??null);
+    if(endpoint&&endpoint.scope==='repository'&&endpoint.state!=='claimed')
+      note(endpoint.path,'endpoint',row.reason??null,row.processProbe?.path===endpoint.path?row.processProbe:undefined);
     for(const component of row.components)if(component.answer.kind!=='claimed')note(component.observation.path,'component',component.answer.reason??null);
   });
 }
@@ -194,7 +205,7 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
     if(!memo.has(key))memo.set(key,(files.length>1?deleting(files[0]!):null)??(reach(files.map(path=>({path,added:false,deleted:true})),target)[0]??null));
     return memo.get(key)!;
   };
-  const missed:CoverageDecision[]=[],reached:CoverageDecision[]=[],untracked:UntrackedCandidate[]=[];
+  const missed:CoverageDecision[]=[],reached:CoverageDecision[]=[],untracked:UntrackedCandidate[]=[],explained:ExplainedCandidate[]=[];
   const outside=candidates.filter(candidate=>!candidate.tracked),ignored=tracked.ignored([...new Set(outside.map(candidate=>candidate.path))]);
   for(const candidate of candidates){
     target=candidate.phase==='test-runtime'?candidate.source:undefined;
@@ -209,6 +220,9 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
     }
     if(!candidate.tracked){
       const present=tracked.present(candidate.path);
+      if(candidate.probe?.absent&&!candidate.otherQuery&&!present){
+        explained.push({...candidate,probe:candidate.probe});continue;
+      }
       if(present||ignored.has(candidate.path)){untracked.push({...candidate,state:present?(ignored.has(candidate.path)?'ignored':'untracked'):'absent-ignored'});continue;}
       // An absent directory traversed toward another path changes no answer
       // until that path itself is added, and every such lookup is its own candidate.
@@ -231,7 +245,7 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
     else for(const file of tracked.beneath(candidate.path)){reachedBy=owes(file,'edit');if(reachedBy){via=file;break;}}
     (reachedBy?reached:missed).push({...candidate,reachedBy,via:reachedBy?via:null});
   }
-  return {missed,reached,untracked};
+  return {missed,reached,untracked,explained};
 }
 
 export type CoverageCapture={file:string;capture:RustInputCapture;execution?:{path:string;sha256:string;bytes:number}};
@@ -308,8 +322,10 @@ export const testReach:TestReach=(changes,target)=>{
 export function describeCoverage(result:CoverageResult,limit=40):string[]{
   const line=(gap:CoverageDecision)=>`    ${gap.path||'(the repository root)'} (${gap.tracked??'absent'}, ${gap.requirements.join('+')}, ${gap.phase} of ${gap.source}${gap.reason?': '+gap.reason:''}${gap.removal?'; removing '+gap.removal+' owes nothing':''})`;
   const states=new Map<string,number>();for(const row of result.untracked)states.set(row.state,(states.get(row.state)??0)+1);
+  const owners=new Map<string,number>();for(const {probe} of result.explained)owners.set(probe.owner,(owners.get(probe.owner)??0)+1);
   const lines=[`  ${result.captures.length} captures; ${result.reached.length+result.missed.length} candidate(s) a commit can change: ${result.reached.length} reached by selection, ${result.missed.length} missed;`
     +` ${result.untracked.length} outside every commit (${[...states].map(([state,count])=>count+' '+state).join(', ')||'none'})`];
+  if(owners.size)lines.push(`  ${result.explained.length} explained absences (${[...owners].map(([owner,count])=>`${count} ${owner}`).join(', ')})`);
   if(result.missed.length){
     lines.push('  missing Rust test input coverage (declare the inputs in '+RUST_RUNTIME_DECLARATIONS+'):');
     for(const gap of result.missed.slice(0,limit))lines.push(line(gap));

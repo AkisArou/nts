@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {cpSync,existsSync,readFileSync,symlinkSync,writeFileSync,mkdirSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
@@ -7,7 +7,11 @@ import {gzipSync} from 'node:zlib';
 import type {FileObserverReceipt} from './file-input-observer.ts';
 import type {InputSnapshot} from './module-closure.ts';
 import {publishInputTrace} from './rust-test-inputs.ts';
+import {validateRustInputCapture} from './rust-input-validation.ts';
+import {readRustRuntimeManifest} from './rust-runtime-declarations.ts';
+import {rustRuntimeInputGraph} from './rust-runtime-inputs.ts';
 import {testScratch} from './test-scratch.ts';
+import {fixtureEnvironment} from './test-environment.ts';
 import {coverageOfCaptures,coverageOfReports,decide,describeCoverage,trackedFrom,trackedPaths,committedIgnores,MEMBERSHIP_PROBE,type TestReach,type ReachChange} from './rust-input-coverage.ts';
 import {spawnTest} from './test-wait.ts';
 import {gitArguments} from './git-arguments/main.ts';
@@ -45,6 +49,251 @@ const none={present:()=>true,ignored:()=>new Set<string>()};
 /** A reach that answers each change on its own: a commit owes what any of its changes does. */
 const each=(rules:(change:ReachChange)=>string[]):TestReach=>changes=>[...new Set(changes.flatMap(rules))];
 const reachOf=(owing:string[]):TestReach=>each(change=>owing.includes(change.path)?['a declared reader']:[]);
+const probeTarget={source:'src/lib.rs',name:'fixture',kind:['lib']};
+type ProbeQuery='stat'|'access'|'content'|'readlink';
+
+/** A private observation stream with an exec request followed by the entered
+ * image. The raw/index check authenticates the binding before coverage sees it. */
+async function probeReport(root:string,report:string,options:{image:string;args:string[];path:string;inputs:InputSnapshot;
+  cargo?:boolean;queries?:ProbeQuery[];cwd?:string;argv0?:string}){
+  const {image,args,path,inputs,cargo,queries=['stat'],cwd=root,argv0=image}=options;
+  const observer:FileObserverReceipt={version:1,observedPath:process.execPath,artifactPath:process.execPath,abi:'linux-x86_64-v1',
+    sourceSha256:'1'.repeat(64),sha256:createHash('sha256').update(readFileSync(process.execPath)).digest('hex')};
+  const task={kind:'attempt',tid:1,tgid:1,ppid:0,birth:'1',parentBirth:'0',outcome:'unknown',canceled:false,factsComplete:true,
+    cwd:bytes(cwd),argvRead:false,argv:bytes(''),dirfds:[],args:['0','0','0','0','0','0']};
+  const requested={...task,id:'1',syscall:'execve',operation:'execute',image:bytes(process.execPath),
+    paths:[{arg:0,dirfdArg:-1,value:bytes(image)}],exec:{source:'syscall-entry',target:bytes(image),
+      argv:bytes([argv0,...args,''].join('\0')),environment:bytes('')}};
+  const spelling=bytes(path);
+  const native=[{kind:'start',version:3,mechanism:'seccomp-user-notification',noNewPrivileges:true},{kind:'root-start',root:1},requested,
+    ...queries.map((query,index)=>query!=='content'?
+      {...task,id:String(index+2),syscall:query,operation:'lookup',image:bytes(image),paths:[{arg:0,dirfdArg:-1,value:spelling}]}:
+      {...task,id:String(index+2),syscall:'openat',operation:'open',image:bytes(image),paths:[{arg:1,dirfdArg:0,value:spelling}],
+        args:['ffffffffffffff9c','0','0','0','0','0'],dirfds:[{arg:0,fd:-100,target:bytes(cwd)}]}),
+    {kind:'root-exit',root:1,exit:0,signal:0},
+    {kind:'complete',complete:true,root:1,entered:true,execErrno:0,exit:0,signal:0,attempts:queries.length+1,errors:0,drainComplete:true,observerSignal:0}];
+  mkdirSync(report);
+  const raw=join(report,'binary-0.raw.gz'),index=join(report,'binary-0.index.jsonl.gz');
+  writeFileSync(raw,gzipSync(native.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  const target=probeTarget;
+  const capture={raw,index,cwd:root,root,target:{package:'fixture',...target},observer};
+  await publishInputTrace({...capture,output:index});
+  const targets=new Map([[target.source,{target:{...target,unitTests:true,doctests:false},snapshot:inputs}]]);
+  const cargoPath=join(report,'artifacts.json'),cargoBytes=JSON.stringify({version:1,status:0,buildFinished:true,
+    artifacts:[{reason:'compiler-artifact',filenames:[],executable:image}]});
+  if(cargo)writeFileSync(cargoPath,cargoBytes);
+  await validateRustInputCapture({capture,output:join(report,'binary-0.validation.jsonl.gz'),targets,
+    ...(cargo?{build:{path:cargoPath,bytes:Buffer.byteLength(cargoBytes),sha256:createHash('sha256').update(cargoBytes).digest('hex')}}:{})});
+}
+
+test('GNU linker library-option readlink explains only the matching absence',async t=>{
+  const work=testScratch(t,'rust-linker-option'),root=join(work,'source');
+  const directory='compiler/codegen/c',candidate=directory+'/-lc',sibling=directory+'/-lm',linker='/usr/bin/ld';
+  const declared=directory+'/harness.rs',inputs=snapshot([declared]);
+  mkdirSync(join(root,directory),{recursive:true});
+  writeFileSync(join(root,declared),'');
+  const record=async(source:string,name:string,options:{image?:string;args?:string[];path?:string;queries?:ProbeQuery[]}={})=>{
+    const {image=linker,args=['-lc'],path=candidate,queries=['readlink']}=options;
+    const reports=join(work,name);
+    await probeReport(source,reports,{image,argv0:linker,args,path:join(source,path),inputs,queries,cwd:join(source,directory)});
+    return reports;
+  };
+  const cover=(source:string,reports:string,files:string[]=[],owing:string[]=[])=>coverageOfReports({
+    root:source,reports,tracked:trackedFrom([declared,...files],{present:path=>existsSync(join(source,path)),ignored:()=>new Set()}),reach:reachOf(owing),
+  });
+  // The C integration capture records ld issuing readlink for the absolute -lc
+  // pathname. GCC's plug-in passes the same candidate in a different argv form.
+  const absent=await record(root,'absent');
+  for(const [reports,argument] of [[absent,'-lc'],[await record(root,'pass-through',{args:['-plugin-opt=-pass-through=-lc']}),'-plugin-opt=-pass-through=-lc']] as const){
+    const result=await cover(root,reports);
+    assert.deepEqual(result.explained.map(row=>[row.path,row.requirements,row.probe]),[[candidate,['readlink'],{
+      owner:'gnu-linker-library-option',path:join(root,candidate),argument,executable:linker,absent:true,
+    }]]);
+    assert.deepEqual(result.missed,[]);
+  }
+  const controls=[
+    {name:'other-image',options:{image:'/usr/bin/clang'},path:candidate},
+    {name:'other-query',options:{queries:['stat']},path:candidate},
+    {name:'other-candidate',options:{path:sibling},path:sibling},
+    {name:'mixed-queries',options:{queries:['readlink','stat']},path:candidate},
+  ] satisfies {name:string;options:NonNullable<Parameters<typeof record>[2]>;path:string}[];
+  for(const {name,options,path} of controls){
+    const result=await cover(root,await record(root,name,options));
+    assert.deepEqual(result.explained,[],name);
+    assert.deepEqual(result.missed.map(row=>row.path),[path],name);
+  }
+  const populated=join(work,'populated');cpSync(root,populated,{recursive:true});
+  writeFileSync(join(populated,candidate),'a regular file');
+  const present=await record(populated,'present');
+  const untracked=await cover(populated,present);
+  assert.deepEqual(untracked.explained,[]);
+  assert.deepEqual(untracked.missed,[]);
+  assert.deepEqual(untracked.untracked.map(row=>[row.path,row.state,row.probe?.absent]),[[candidate,'untracked',false]]);
+  const unreached=await cover(populated,present,[candidate]);
+  assert.deepEqual(unreached.explained,[]);
+  assert.deepEqual(unreached.missed.map(row=>row.path),[candidate]);
+  const reached=await cover(populated,present,[candidate],[candidate]);
+  assert.deepEqual(reached.explained,[]);
+  assert.deepEqual(reached.missed,[]);
+  assert.deepEqual(reached.reached.map(row=>[row.path,row.reachedBy]),[[candidate,'a declared reader']]);
+  writeFileSync(join(root,candidate),'appeared after the capture');
+  const replayed=await cover(root,absent);
+  assert.deepEqual(replayed.explained,[]);
+  assert.deepEqual(replayed.missed,[]);
+  assert.deepEqual(replayed.untracked.map(row=>[row.path,row.state,row.probe?.absent]),[[candidate,'untracked',true]]);
+});
+
+test('Clang stdin file observations need coverage, including a symlink to an owned header',async t=>{
+  const work=testScratch(t,'rust-stdin-probe'),root=join(work,'source'),path='<stdin>',header='include/existing.h';
+  mkdirSync(join(root,'include'),{recursive:true});
+  writeFileSync(join(root,header),'/* A declared header. */');
+  const inputs=snapshot([header]);
+  const check=async(source:string,name:string,files:string[])=>{
+    const reports=join(work,name);
+    await probeReport(source,reports,{image:'/toolchain/clang-23',args:['-cc1','-I',join(source,'include'),'-'],path,inputs});
+    const tracked=trackedFrom(files,{present:path=>existsSync(join(source,path)),ignored:()=>new Set()});
+    return coverageOfReports({root:source,reports,tracked,reach:reachOf([])});
+  };
+  const absent=await check(root,'absent',[header]);
+  assert.deepEqual(absent.explained,[]);
+  assert.deepEqual(absent.missed.map(row=>row.path),[path]);
+  const populated=join(work,'populated');cpSync(root,populated,{recursive:true});
+  symlinkSync(header,join(populated,path));
+  const linked=await check(populated,'linked',[header,path]);
+  assert.deepEqual(linked.explained,[]);
+  assert.deepEqual(linked.missed.map(row=>[row.path,row.kind]),[[path,'component']]);
+});
+
+test('Clang stats within the same include directory require ordinary coverage',async t=>{
+  const work=testScratch(t,'rust-include-search'),root=join(work,'source'),files=['include/existing.h'];
+  mkdirSync(join(root,'include'),{recursive:true});
+  const check=async(source:string,path:string,queries:('stat'|'content')[],extraFiles:string[]=[])=>{
+    const reports=join(work,String(++run)),inputs=snapshot(files);
+    await probeReport(source,reports,{image:'/toolchain/clang-23',args:['-cc1','-I',join(source,'include')],path,inputs,queries});
+    const tracked=trackedFrom([...files,...extraFiles],{present:path=>existsSync(join(source,path)),ignored:()=>new Set()});
+    return coverageOfReports({root:source,reports,tracked,reach:reachOf([])});
+  };
+  let run=0;
+  for(const path of ['include/arpa','include/unrelated.h']){
+    const result=await check(root,path,['stat']);
+    assert.deepEqual(result.explained,[]);
+    assert.deepEqual(result.missed.map(row=>row.path),[path]);
+  }
+  const populated=join(work,'populated');cpSync(root,populated,{recursive:true});
+  const header='include/arpa/inet.h';
+  mkdirSync(dirname(join(populated,header)));
+  writeFileSync(join(populated,header),'/* A repository header shadows the host header. */');
+  assert.match(describeCoverage(await check(populated,header,['content'],[header])).join('\n'),/include\/arpa\/inet\.h \(file, content/);
+});
+
+function readerFixture(t:Parameters<typeof testScratch>[0],name:string,assets:readonly object[],files:Record<string,string>){
+  const work=testScratch(t,name),root=join(work,'source'),env=fixtureEnvironment(t);
+  const manifestPath='tooling/gate/rust-runtime-inputs.json';
+  const put=(path:string,body:string)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
+  put('Cargo.toml','[package]\nname="fixture"\nversion="0.0.0"\nedition="2021"\n');
+  put('package.json','{"type":"module"}');
+  put(probeTarget.source,'');
+  put('tooling/gate/all.sh','#!/bin/sh\nif [ "$1" = --list ]; then printf "%s\\n" tests doctests tooling; exit; fi\nstep "tests" true\nstep "doctests" true\nstep "tooling" node tooling/fixture.test.ts\n');
+  put('tooling/fixture.test.ts','');
+  put('tooling/gate/run.mjs','');put('tooling/gate/tooling-test-exclusions.json','[]');
+  for(const [path,body] of Object.entries(files))put(path,body);
+  const declare=(source:string,assets:readonly object[])=>writeFileSync(join(source,manifestPath),
+    JSON.stringify({version:1,targets:[{target:probeTarget,declarations:{imports:[],assets}}]}));
+  declare(root,assets);
+  for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','own fixture inputs']]){
+    const git=spawnTest('git',gitArguments(args),{cwd:root,env,encoding:'utf8'});assert.equal(git.status,0,git.stderr);
+  }
+  const declaredInputs=(source:string)=>{
+    const graph=rustRuntimeInputGraph({sourceRoot:source,manifest:readRustRuntimeManifest(join(source,manifestPath)),
+      inventory:[{...probeTarget,unitTests:true,doctests:true}]});
+    try{return graph.describe(probeTarget.source).snapshot;}finally{graph.close();}
+  };
+  const select=(source:string,paths:readonly string[])=>{
+    const code=`import {owingByReach} from ${JSON.stringify(new URL('./owed.mjs',import.meta.url).href)};
+const paths=${JSON.stringify(paths)};
+console.log(JSON.stringify(paths.map(path=>owingByReach([{path,added:true}],'tests',
+  {acceptedRustRecordBlob:null,dependencyCatalog:null},${JSON.stringify(probeTarget.source)}))));`;
+    const selected=spawnTest(process.execPath,['--input-type=module','-e',code],{cwd:source,env,encoding:'utf8'});
+    assert.equal(selected.status,0,selected.stdout+selected.stderr);
+    return JSON.parse(selected.stdout) as string[][];
+  };
+  return {work,root,declare,declaredInputs,select};
+}
+
+test('a CLI config needs a canonical reader and adding it owes its Rust target',async t=>{
+  const fixture='tests/programs/fixture',config=fixture+'/tsconfig.json',candidate=fixture+'/nts.config.ts';
+  const optional={kind:'optional-module',path:'../'+candidate};
+  const {work,root,declare,declaredInputs,select}=readerFixture(t,'rust-cli-config',[optional],{
+    [fixture+'/main.ts']:'export {}',
+    [config]:JSON.stringify({compilerOptions:{types:[]},files:['main.ts']}),
+  });
+  const additions=[candidate,fixture+'/unrelated.ts'];
+  const check=async(source:string,name:string,present=false)=>{
+    const inputs:InputSnapshot={...declaredInputs(source),projectMatches:[{request:{kind:'config',path:config},files:[fixture+'/main.ts'],
+      reader:probeTarget.source,context:{entry:'<entry>',dataNamespaces:{}}}]};
+    const reports=join(work,name);
+    await probeReport(source,reports,{image:'/cargo/nts',args:['check',fixture],path:candidate,inputs,cargo:true,queries:present?['stat','content']:['stat']});
+    const tracked=trackedFrom(present?[candidate]:[],{present:path=>existsSync(join(source,path)),ignored:()=>new Set()});
+    return coverageOfReports({root:source,reports,tracked,reach:reachOf([])});
+  };
+  const declared=await check(root,'declared');
+  assert.deepEqual(declared.missed,[]);assert.deepEqual(declared.explained,[]);
+  const [configRules,unrelatedRules]=select(root,additions);
+  assert.ok(configRules?.includes('an input to what a gate step runs'),JSON.stringify(configRules));
+  assert.deepEqual(unrelatedRules,[]);
+  const unowned=join(work,'unowned');cpSync(root,unowned,{recursive:true});
+  declare(unowned,[]);
+  assert.deepEqual(select(unowned,additions),[[],[]]);
+  const absent=await check(unowned,'absent');
+  assert.deepEqual(absent.explained,[]);
+  assert.deepEqual(absent.missed.map(row=>row.path),[candidate]);
+  const populated=join(work,'populated');cpSync(unowned,populated,{recursive:true});
+  writeFileSync(join(populated,candidate),"export default { tsconfig: './missing.json' }");
+  assert.match(describeCoverage(await check(populated,'present',true)).join('\n'),/fixture\/nts\.config\.ts \(file, content\+metadata:stat/);
+  declare(populated,[optional]);
+  assert.deepEqual((await check(populated,'present-declared',true)).missed,[]);
+});
+
+test('CMake location and javac classpath inputs retain ordinary coverage and target reach',async t=>{
+  const fixture='tests/programs/fixture',cmake=fixture+'/cmake',java=fixture+'/foreign',javaSource=java+'/String.java';
+  const assets=[{kind:'optional-file',path:'../'+cmake},{kind:'conservative',path:'../'+java+'/'}];
+  const {work,root,declare,declaredInputs,select}=readerFixture(t,'rust-tool-inputs',assets,{[fixture+'/main.ts']:'export {}'});
+  const additions=[cmake,java,javaSource,fixture+'/unrelated.ts'];
+  const [cmakeRules,javaRules,sourceRules,unrelatedRules]=select(root,additions);
+  assert.ok(cmakeRules?.includes('an input to what a gate step runs'),JSON.stringify(cmakeRules));
+  assert.ok(javaRules?.length,JSON.stringify(javaRules));
+  assert.ok(sourceRules?.length,JSON.stringify(sourceRules));
+  assert.deepEqual(unrelatedRules,[]);
+  const unowned=join(work,'unowned');cpSync(root,unowned,{recursive:true});declare(unowned,[]);
+  assert.deepEqual(select(unowned,additions),[[],[],[],[]]);
+  const cases=[
+    {name:'cmake',image:'/toolchain/cmake',argv0:'cmake',args:['--version'],path:'cmake',queries:['stat'] as const,
+      candidate:cmake,added:cmake,body:'#!/bin/sh\nexit 0\n'},
+    {name:'javac',image:'/toolchain/javac',argv0:'javac',args:['--release','8','Probe.java'],path:'./foreign',queries:['access'] as const,
+      candidate:java,added:javaSource,body:'package foreign; public final class String {}'},
+  ];
+  for(const {name,candidate,added,body,queries,...probe} of cases){
+    const check=async(source:string,phase:string,present=false)=>{
+      const reports=join(work,name+'-'+phase);
+      await probeReport(source,reports,{...probe,cwd:join(source,fixture),inputs:declaredInputs(source),
+        ...(present?{path:added.slice(fixture.length+1),queries:['content']}:{queries:[...queries]})});
+      const tracked=trackedFrom(present?[added]:[],{present:path=>existsSync(join(source,path)),ignored:()=>new Set()});
+      return coverageOfReports({root:source,reports,tracked,reach:reachOf([])});
+    };
+    const missing=await check(unowned,'absent');
+    assert.deepEqual(missing.explained,[]);
+    assert.deepEqual(missing.missed.map(row=>row.path),[candidate]);
+    assert.deepEqual((await check(root,'declared')).missed,[]);
+    const populated=join(work,name+'-populated');cpSync(unowned,populated,{recursive:true});
+    mkdirSync(dirname(join(populated,added)),{recursive:true});
+    writeFileSync(join(populated,added),body,{mode:name==='cmake'?0o755:0o644});
+    const present=await check(populated,'present',true);
+    assert.deepEqual(present.missed.filter(row=>row.kind==='endpoint').map(row=>row.path),[added]);
+    declare(populated,assets);
+    const owned=await check(populated,'present-declared',true);
+    assert.deepEqual(owned.missed.filter(row=>row.kind==='endpoint'),[]);
+  }
+});
 
 test('a test that opens a tracked file no change to which owes the tests fails by name; its declared control passes',async t=>{
   const tracked=trackedFrom(['fixture.ts','data.json'],none);
