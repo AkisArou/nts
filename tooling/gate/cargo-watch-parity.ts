@@ -1,4 +1,4 @@
-import {existsSync,readFileSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs';
 import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {cargoCompileTargets,cargoMetadata} from './cargo-inputs.ts';
@@ -46,10 +46,20 @@ function depInfo(artifact:Artifact):string[]{
     if(artifact.target.kind.includes('custom-build')){
       const hash=/-([a-f0-9]+)$/.exec(dirname(file))?.[1];
       if(hash)paths.add(join(dirname(file),'build_script_build-'+hash+'.d'));
-    }else{
+    }else if(basename(dirname(file))==='deps'){
       const name=basename(file);
       const stem=/^lib(.+)\.(?:rlib|rmeta|so|dylib|a|dll)$/.exec(name)?.[1]??name;
       paths.add(join(dirname(file),stem+'.d'));
+    }else{
+      // Cargo publishes binaries needed by integration tests at the profile
+      // root. Their rustc dep-info belongs to the exact linked deps artifact.
+      const parent=dirname(file),directory=basename(parent)==='examples'?parent:join(parent,'deps');
+      const prefix=basename(file).replaceAll('-','_')+'-';
+      const published=statSync(file,{bigint:true});
+      for(const name of readdirSync(directory).filter(name=>name.startsWith(prefix)&&/^[a-f0-9]+$/.test(name.slice(prefix.length)))){
+        const target=join(directory,name),compiled=statSync(target,{bigint:true});
+        if(compiled.dev===published.dev&&compiled.ino===published.ino)paths.add(target+'.d');
+      }
     }
   }
   return [...paths].filter(existsSync);
@@ -81,7 +91,9 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
   let watches=0,depFiles=0;
   for(const {source,directory} of builds){
     const decoded=cargoBuildInventory(root,source,directory);
-    owned.set(directory,decoded.watches);
+    const expected=new Set(decoded.watches);
+    if(decoded.defaultWatch)expected.add(directory||'.');
+    owned.set(directory,expected);
     const scripts=receipt.buildScripts.filter(script=>(packages.get(script.package_id)??null)===(directory||'.'));
     if(!scripts.length)throw Error('Cargo did not report a build-script execution for '+source);
     for(const script of scripts){
@@ -91,8 +103,6 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
       const actual=reportedWatches(root,directory,readFileSync(output,'utf8'));
       watches+=actual.size;
       if(!actual.size)actual.add(directory||'.');
-      const expected=new Set(decoded.watches);
-      if(decoded.defaultWatch)expected.add(directory||'.');
       compare(source,watchRoots(expected),watchRoots(actual),'watch',problems);
     }
     const compiled=receipt.artifacts.filter(artifact=>artifact.target.kind.includes('custom-build')&&local(root,artifact.target.src_path)===source);
