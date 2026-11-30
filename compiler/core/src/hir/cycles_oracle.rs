@@ -51,11 +51,10 @@ impl Program {
         }
         let mut subtypes: Vec<Vec<usize>> = vec![Vec::new(); count];
         for (at, layout) in self.layouts.iter().enumerate() {
-            let Some(base) = layout.base else {
-                continue;
-            };
-            if let Some(&above) = layout_of.get(&base) {
-                subtypes[above].push(at);
+            for above in layout.base.iter().chain(&layout.interfaces) {
+                if let Some(&above) = layout_of.get(above) {
+                    subtypes[above].push(at);
+                }
             }
         }
         // **A subclass is not the only thing a slot holds, and treating it as
@@ -73,11 +72,17 @@ impl Program {
             .enumerate()
             .flat_map(|(above, below)| below.iter().map(move |at| (above, *at)))
             .collect();
-        let (casts, erasable, unerased, erased) = self.cast_sources_by_scan();
+        let (casts, mut erasable, unerased, mut erased) = self.cast_sources_by_scan();
         for (target, source) in casts {
             if held.insert((target, source)) {
                 subtypes[target].push(source);
             }
+        }
+        let reactions = self.reactions_by_scan();
+        erased.opaque =
+            erased.opaque || self.exposed_erasure_by_scan(&erased, &subtypes, &reactions);
+        if erased.opaque {
+            erasable.push(None);
         }
         for (target, source) in self.unerase_sources_by_scan(&subtypes, &erasable, &unerased) {
             if held.insert((target, source)) {
@@ -87,7 +92,6 @@ impl Program {
 
         // The layouts a promise's reactions can hold: each frame suspended on
         // one and each closure subscribed to one, read off the operations.
-        let reactions = self.reactions_by_scan();
         let erased_targets = self.erased_targets_by_scan(erased, &reactions);
 
         // Edges: which layouts a layout's reference fields can lead to, and
@@ -169,6 +173,34 @@ impl Program {
         }
     }
 
+    /// Expand the reachable layouts starting at the boundary types. The
+    /// sentinel marks an erased slot rather than expanding its contents.
+    fn exposed_erasure_by_scan(
+        &self,
+        erased: &cycles::ErasedSources<'_>,
+        subtypes: &[Vec<usize>],
+        reactions: &[usize],
+    ) -> bool {
+        let sentinel = self.layouts.len();
+        let mut pending = Vec::new();
+        for &ty in &erased.boundary {
+            self.reaches(ty, reactions, &[sentinel], &mut pending);
+        }
+        let mut seen = vec![false; sentinel];
+        while let Some(at) = pending.pop() {
+            if at == sentinel {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[at], true) {
+                pending.extend_from_slice(&subtypes[at]);
+                for field in &self.layouts[at].fields {
+                    self.reaches(&field.ty, reactions, &[sentinel], &mut pending);
+                }
+            }
+        }
+        false
+    }
+
     fn erased_targets_by_scan(
         &self,
         erased: cycles::ErasedSources<'_>,
@@ -246,7 +278,7 @@ impl Program {
             }
         }
         let erased = erased.finish(self);
-        let mut erasable: Vec<_> = erased.opaque.then_some(None).into_iter().collect();
+        let mut erasable = Vec::new();
         for ty in &erased.types {
             self.objects_by_scan(ty, &mut erasable);
         }
@@ -275,7 +307,10 @@ impl Program {
             })
             .collect();
         for (target, wanted) in self.layouts.iter().enumerate() {
-            if lower::is_signature_name(&wanted.name)
+            if wanted
+                .types
+                .iter()
+                .any(|ty| self.signature_faces.contains_key(ty))
                 || wanted.types.iter().copied().any(is_closure_type)
                 || signatures.contains(&target)
             {
@@ -444,6 +479,14 @@ fn closures(count: u32, self_reference: bool) -> Program {
     }
     Program {
         layouts,
+        signature_faces: [(
+            TypeId(1),
+            SignatureFace {
+                params: Vec::new(),
+                returns: Some(HirType::Void),
+            },
+        )]
+        .into(),
         ..Program::default()
     }
 }
@@ -453,9 +496,11 @@ fn fieldless_views_can_hold_referenceful_objects() {
     // Empty {}, Holder { item: Empty }, Node { owner: Holder }. Empty cannot
     // start a cycle but its structural sources can: pruning the empty target
     // would lose both real-layout answers and array(Empty).
+    let mut record = layout(1, Vec::new());
+    record.name = "Fn__Record".into();
     let program = Program {
         layouts: vec![
-            layout(1, Vec::new()),
+            record,
             layout(2, vec![field("item", object(1))]),
             layout(3, vec![field("owner", object(2))]),
         ],
@@ -887,6 +932,55 @@ fn erased_references_follow_only_sources_that_can_close_a_cycle() {
         );
         check(vec![read], element == 1);
     }
+}
+
+#[test]
+fn native_exposure_follows_the_layouts_a_nested_slot_can_hold() {
+    // The exported return is an optional envelope containing a Base array.
+    // The native caller reaches the erased field only through the slot edge.
+    let mut make = func("make", Vec::new());
+    make.return_type = HirType::PossiblyUndefined(Box::new(object(3)));
+    let base = layout(1, vec![field("value", HirType::NUMBER)]);
+    let mut derived = layout(
+        2,
+        vec![
+            field("different", HirType::NUMBER),
+            field("data", HirType::Erased),
+        ],
+    );
+    let envelope = layout(
+        3,
+        vec![field(
+            "items",
+            HirType::Managed(ManagedType::Array(Box::new(object(1)))),
+        )],
+    );
+    let mut program = Program {
+        funcs: vec![make],
+        layouts: vec![base, derived.clone(), envelope],
+        ..Program::default()
+    };
+    assert_eq!(equivalent(&program).cyclic, [false, false, false]);
+
+    derived.base = Some(TypeId(1));
+    program.layouts[1] = derived.clone();
+    assert_eq!(equivalent(&program).cyclic, [false, true, true]);
+
+    derived.base = None;
+    derived.interfaces = vec![TypeId(1)];
+    program.layouts[1] = derived.clone();
+    assert_eq!(equivalent(&program).cyclic, [false, true, true]);
+
+    derived.interfaces.clear();
+    program.layouts[1] = derived;
+    let mut conversion = cast(object(2), object(1), false);
+    conversion.exported = false;
+    program.funcs.push(conversion);
+    assert_eq!(equivalent(&program).cyclic, [false, true, true]);
+
+    program.funcs.pop();
+    program.layouts[1].fields[0].name = "value".into();
+    assert_eq!(equivalent(&program).cyclic, [false, true, true]);
 }
 
 /// An erased `Base` can be any layout a `Base` slot holds, so an `Unerase` to

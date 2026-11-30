@@ -1,0 +1,5 @@
+ideal 1
+allocated 1
+candidates 0
+because Box stays in the frame. The empty record has no path back to it and
+because needs one allocation and one release.

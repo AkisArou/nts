@@ -18,6 +18,14 @@ fn require_clang() {
 }
 
 fn emit(name: &str, source: &str) -> (ScratchDir, nts_codegen_c::Emitted) {
+    emit_with_provider(name, source, hir::Memory::NoGc)
+}
+
+fn emit_with_provider(
+    name: &str,
+    source: &str,
+    provider: hir::Memory,
+) -> (ScratchDir, nts_codegen_c::Emitted) {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize_utf8()
@@ -36,10 +44,13 @@ fn emit(name: &str, source: &str) -> (ScratchDir, nts_codegen_c::Emitted) {
     assert!(!snapshot.has_errors(), "fixture must typecheck");
     let prepared = hir::prepare_with(
         &snapshot,
-        &hir::Options::new(
-            nts_core::hir::backend::Backend::C,
-            nts_core::hir::EntryUnwind::Terminal,
-        ),
+        &hir::Options {
+            provider,
+            ..hir::Options::new(
+                nts_core::hir::backend::Backend::C,
+                nts_core::hir::EntryUnwind::Terminal,
+            )
+        },
     )
     .unwrap();
     assert!(
@@ -57,6 +68,10 @@ fn emit(name: &str, source: &str) -> (ScratchDir, nts_codegen_c::Emitted) {
 }
 
 fn run(dir: &Utf8Path, caller: &str, runtime: bool) {
+    run_with_runtime(dir, caller, runtime.then_some(hir::Memory::NoGc));
+}
+
+fn run_with_runtime(dir: &Utf8Path, caller: &str, runtime: Option<hir::Memory>) {
     std::fs::write(dir.join("caller.c"), caller).unwrap();
     let mut cc = Command::new("clang");
     cc.current_dir(dir).args([
@@ -69,8 +84,11 @@ fn run(dir: &Utf8Path, caller: &str, runtime: bool) {
         "caller.c",
         "program.c",
     ]);
-    if runtime {
+    if runtime.is_some() {
         cc.args(["nts_runtime.c", "-lm"]);
+    }
+    if runtime == Some(hir::Memory::ReferenceCounting) {
+        cc.arg("-DNTS_PROVIDER_RC");
     }
     let compiled = cc.args(["-o", "caller"]).output().unwrap();
     assert!(
@@ -84,6 +102,44 @@ fn run(dir: &Utf8Path, caller: &str, runtime: bool) {
         "caller: {:?}\n{}",
         result.status,
         String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn a_c_caller_can_cycle_an_erased_field_on_a_published_subtype() {
+    require_clang();
+    let (dir, _) = emit_with_provider(
+        "published-erased-subtype",
+        r"
+class Base { value: number; constructor(n: number) { this.value = n; } }
+class Box extends Base { data: unknown = null; }
+export function make(n: number): Base { return new Box(n); }
+export function value(b: Base): number { return b.value; }
+",
+        hir::Memory::ReferenceCounting,
+    );
+    run_with_runtime(
+        &dir,
+        r#"#include "program.h"
+static int collects(int link) {
+    size_t before = nts_live_count();
+    make_return_t *base = make(7);
+    if (value(base) != 7) return 0;
+    NtsObj_Box *box = (NtsObj_Box *)base;
+    if (link) nts_retain(&box->header);
+    box->data = link ? nts_value_of_reference(&box->header, NTS_TAG_OBJECT)
+                     : nts_value_of_null();
+    nts_release(&box->header);
+    nts_collect_cycles();
+    return nts_live_count() == before;
+}
+int main(void) {
+    if (!collects(0)) return 1;
+    if (!collects(1)) return 2;
+    return 0;
+}
+"#,
+        Some(hir::Memory::ReferenceCounting),
     );
 }
 

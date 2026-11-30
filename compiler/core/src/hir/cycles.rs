@@ -55,7 +55,7 @@ pub(super) struct ErasedSources<'a> {
     pub(super) opaque: bool,
     fulfilled: FxHashSet<&'a HirType>,
     reads_fulfillment: bool,
-    boundary: FxHashSet<&'a HirType>,
+    pub(super) boundary: FxHashSet<&'a HirType>,
     native_callbacks: bool,
 }
 
@@ -218,11 +218,6 @@ impl<'a> ErasedSources<'a> {
                     self.boundary.insert(&func.return_type);
                 }
             }
-            let layouts = super::fields::LayoutIndex::build(program);
-            self.opaque =
-                super::exposure::reachable_types(program, &layouts, self.boundary.drain())
-                    .into_iter()
-                    .any(has_erased_payload);
         }
         self
     }
@@ -304,14 +299,23 @@ impl<'a> Graph<'a> {
             graph.edges[count + at].push(at);
         }
         for (at, layout) in program.layouts.iter().enumerate() {
-            if let Some(above) = layout.base.and_then(|base| graph.layout_of.get(&base)) {
-                graph.edges[count + *above].push(count + at);
+            for above in layout.base.iter().chain(&layout.interfaces) {
+                if let Some(&above) = graph.layout_of.get(above) {
+                    graph.edges[count + above].push(count + at);
+                }
             }
             for field in &layout.fields {
                 graph.reference(at, &field.ty);
             }
         }
         let casts = program.slot_sources();
+        let boundary = (!casts.opaque_erasure && !casts.boundary.is_empty()).then(|| {
+            let boundary = graph.node();
+            for &ty in &casts.boundary {
+                graph.reference(boundary, ty);
+            }
+            boundary
+        });
         if let Some(erased) = graph.erased {
             // The sources are explicit erasures, runtime array projections
             // and promise settlement, or opaque native/ABI inputs. Array and
@@ -327,10 +331,6 @@ impl<'a> Graph<'a> {
             for &ty in &casts.erased_types {
                 graph.reference(erased, ty);
             }
-            if casts.opaque_erasure {
-                let any = graph.any_layout();
-                graph.edges[erased].push(any);
-            }
         }
         for &(target, source) in &casts.pairs {
             graph.edges[count + target].push(count + source);
@@ -345,14 +345,45 @@ impl<'a> Graph<'a> {
             }
         }
         graph.structural_prefixes();
+        let opaque =
+            casts.opaque_erasure || boundary.is_some_and(|boundary| graph.exposes_erased(boundary));
+        if opaque && let Some(erased) = graph.erased {
+            let any = graph.any_layout();
+            graph.edges[erased].push(any);
+        }
         // Last: what an erased value can hold is read from the slot edges
         // above, and adds none that change it (see `unerasures`).
-        graph.unerasures(&casts);
+        graph.unerasures(&casts, opaque);
         #[cfg(test)]
         super::cycles_oracle::record_work(
             graph.edges.len() + graph.edges.iter().map(Vec::len).sum::<usize>(),
         );
         graph
+    }
+
+    /// The ABI can read and write the layouts of the objects it actually
+    /// gets, including e.g. a derived object's fields through a base-typed
+    /// return. Follow the ordinary slot and field edges to the erased node.
+    /// Unerase edges are unnecessary here: when traversal reaches an erased
+    /// slot, the ABI already has a place to introduce an arbitrary tag.
+    fn exposes_erased(&self, boundary: usize) -> bool {
+        let Some(erased) = self.erased else {
+            return false;
+        };
+        let mut seen = vec![false; self.edges.len()];
+        let mut pending = vec![boundary];
+        seen[boundary] = true;
+        while let Some(at) = pending.pop() {
+            if at == erased {
+                return true;
+            }
+            for &next in &self.edges[at] {
+                if !std::mem::replace(&mut seen[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+        false
     }
 
     fn node(&mut self) -> usize {
@@ -489,12 +520,11 @@ impl<'a> Graph<'a> {
             // edges. A record can have the same fields, including none, and
             // still cannot supply the call entry. The plain record view keeps
             // its prefix edges, so `{}` can still hold a closure.
-            if super::lower::is_signature_name(&layout.name)
-                || layout
-                    .types
-                    .iter()
-                    .any(|&ty| is_closure_type(ty) || signatures.contains(&ty))
-            {
+            if layout.types.iter().any(|&ty| {
+                is_closure_type(ty)
+                    || program.signature_faces.contains_key(&ty)
+                    || signatures.contains(&ty)
+            }) {
                 continue;
             }
             // This includes a reflexive relationship. The old search already
@@ -528,16 +558,16 @@ impl<'a> Graph<'a> {
     /// An assignment from `any` can unerase to a function slot without a tag
     /// check. It can then store a non-callable, so the erasure sources still
     /// supply those edges even though record prefixes cannot supply them.
-    fn unerasures(&mut self, casts: &SlotSources<'_>) {
+    fn unerasures(&mut self, casts: &SlotSources<'_>, opaque: bool) {
         let program = self.program;
         let count = program.layouts.len();
         let targets: Vec<usize> = casts.unerased.iter().flatten().copied().collect();
-        if targets.is_empty() || casts.erased.is_empty() {
+        if targets.is_empty() || (!opaque && casts.erased.is_empty()) {
             return;
         }
         // The erasable layouts, ascending, listed once: each target filters
         // this list, so the work is targets times erasable layouts.
-        let erasable: Vec<usize> = if casts.erased.contains(&None) {
+        let erasable: Vec<usize> = if opaque || casts.erased.contains(&None) {
             (0..count).collect()
         } else {
             let mut seen = vec![false; self.edges.len()];

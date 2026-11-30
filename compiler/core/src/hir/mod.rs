@@ -4376,12 +4376,10 @@ impl Program {
         }
         let erasures = erasures.finish(self);
         casts.opaque_erasure = erasures.opaque;
+        casts.boundary = erasures.boundary;
         for ty in erasures.types {
             self.cast_objects(ty, &mut casts.erased);
             casts.erased_types.push(ty);
-        }
-        if casts.opaque_erasure {
-            casts.erased.push(None);
         }
         for ty in unerased {
             self.cast_objects(ty, &mut casts.unerased);
@@ -5012,6 +5010,8 @@ struct SlotSources<'a> {
     /// whose payload and runtime edges have to be visited by the cycle graph.
     erased_types: Vec<&'a HirType>,
     opaque_erasure: bool,
+    /// Open inputs and outputs whose reachable erased slots can hold any tag.
+    boundary: rustc_hash::FxHashSet<&'a HirType>,
     /// The layouts of the object types unerased anywhere, sorted; `None` as
     /// above, for a target that already reaches everything.
     unerased: Vec<Option<usize>>,
