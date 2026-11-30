@@ -12,6 +12,7 @@ use super::{
 };
 use nts_semantic_schema::{ParameterRecord, SignatureRecord};
 
+use super::literal_methods::{self, TableSupply};
 use super::{FuncBuilder, Hierarchy, PropertyRecord, SemanticSnapshot, TypeId, TypeKind};
 use super::{HirType, ManagedType, Param, ParamShape, in_a_slot};
 
@@ -1074,8 +1075,8 @@ fn structural_candidates(hierarchy: &Hierarchy) -> (Vec<TypeId>, Vec<TypeId>) {
     (declared, classes)
 }
 
-/// The `(interface, member)` a call dispatches through, where its receiver is typed at a
-/// face this hierarchy knows.
+/// The interface receiver and member of a source call, using the ordinary
+/// dispatch root when the call uses a table.
 ///
 /// **One spelling, two readers**, which is the whole reason it is a function:
 /// [`FuncBuilder::an_interface_member_that_can_raise`] asks it to decide whether a `try`
@@ -1102,7 +1103,24 @@ pub(super) fn interface_member_of(
     if !hierarchy.faces.contains(&ty) {
         return None;
     }
-    Some((ty, MemberKey::method(probe.access_key(callee, "")?)))
+    let key = MemberKey::method(probe.access_key(callee, "")?);
+    let root = interface_dispatch_root(hierarchy, ty, &key).unwrap_or(ty);
+    Some((root, key))
+}
+
+fn interface_dispatch_root(
+    hierarchy: &Hierarchy,
+    receiver: TypeId,
+    key: &MemberKey,
+) -> Option<TypeId> {
+    if !hierarchy.faces.contains(&receiver) {
+        return None;
+    }
+    let root = hierarchy.root_declaring(receiver, key)?;
+    hierarchy
+        .slots
+        .contains_key(&(root, key.clone(), false))
+        .then_some(root)
 }
 
 /// Source members and runtime suppliers, indexed once after hierarchy inference.
@@ -1111,7 +1129,6 @@ pub(super) fn interface_member_of(
 pub(super) struct MemberFillers {
     members: rustc_hash::FxHashMap<TypeId, rustc_hash::FxHashMap<MemberKey, Vec<NodeId>>>,
     suppliers: rustc_hash::FxHashMap<TypeId, Vec<TypeId>>,
-    literal_roots: rustc_hash::FxHashSet<TypeId>,
 }
 
 impl MemberFillers {
@@ -1150,32 +1167,26 @@ impl MemberFillers {
                 }
             }
         }
-        // These inventories include instantiated and unresolved suppliers that
-        // need not have a source class node. They do not enumerate members again.
-        for ty in hierarchy
+        // A layout supplier need not have a source class node. Record its
+        // ancestry here and ask what it puts in the requested row at lookup.
+        let suppliers: rustc_hash::FxHashSet<_> = hierarchy
             .declares
             .keys()
             .filter(|ty| !hierarchy.faces.contains(ty))
-        {
+            .copied()
+            .chain(hierarchy.literal_methods.owners())
+            .collect();
+        for ty in suppliers {
             for root in roots
-                .entry(*ty)
-                .or_insert_with(|| filler_roots(hierarchy, *ty))
+                .entry(ty)
+                .or_insert_with(|| filler_roots(hierarchy, ty))
                 .iter()
                 .copied()
             {
-                if root != *ty {
-                    found.suppliers.entry(root).or_default().push(*ty);
+                if root != ty || hierarchy.literal_methods.contains(ty) {
+                    found.suppliers.entry(root).or_default().push(ty);
                 }
             }
-        }
-        for ty in hierarchy.literal_methods.owners() {
-            found.literal_roots.extend(
-                roots
-                    .entry(ty)
-                    .or_insert_with(|| filler_roots(hierarchy, ty))
-                    .iter()
-                    .copied(),
-            );
         }
         found
     }
@@ -1207,18 +1218,66 @@ fn filler_roots(hierarchy: &Hierarchy, ty: TypeId) -> rustc_hash::FxHashSet<Type
     roots
 }
 
-/// Whether an interface family's runtime suppliers can bring a throw back.
-/// Shared by slot numbering and the builder's carrying check: a quiet family
-/// must not need a slot at either reader.
+/// The class whose live field blocks calls through this interface method.
+/// Check the family even when a single field supplier left it without a slot.
+pub(super) fn unfilled_interface_method(
+    probe: &FuncBuilder<'_>,
+    receiver: TypeId,
+    key: &MemberKey,
+) -> Option<TypeId> {
+    let hierarchy = probe.hierarchy;
+    if key.accessor != super::MethodAccessor::Method || !hierarchy.faces.contains(&receiver) {
+        return None;
+    }
+    let root = hierarchy.root_declaring(receiver, key)?;
+    hierarchy
+        .member_fillers
+        .get()
+        .expect("member fillers initialized before queries")
+        .suppliers
+        .get(&root)?
+        .iter()
+        .copied()
+        .filter(|supplier| {
+            matches!(
+                literal_methods::table_supply(probe, *supplier, root, key),
+                Some(TableSupply::UnfilledClassField)
+            )
+        })
+        .min_by_key(|supplier| supplier.0)
+}
+
+/// Whether the ordinary dispatch row on this face can bring a throw back.
+/// Selection and the carrying check use the same suppliers as layout emission.
 pub(super) fn interface_family_can_raise(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
     hierarchy: &Hierarchy,
     throwing: &rustc_hash::FxHashSet<u32>,
-    root: TypeId,
+    receiver: TypeId,
     key: &MemberKey,
 ) -> bool {
+    if !hierarchy.faces.contains(&receiver)
+        || unfilled_interface_method(probe, receiver, key).is_some()
+    {
+        return false;
+    }
+    let Some(root) = interface_dispatch_root(hierarchy, receiver, key) else {
+        // A contextual literal may own a method directly at the face's name.
+        // A bodyless interface declaration alone names no source callee.
+        return hierarchy.literal_methods.contains(receiver)
+            && matches!(
+                literal_methods::table_supply(probe, receiver, receiver, key),
+                Some(TableSupply::StoredLiteral | TableSupply::DirectLiteral)
+            );
+    };
     let members = members_filling(snapshot, probe, hierarchy, root, key);
+    if members
+        .iter()
+        .any(|member| super::a_declaration_that_can_raise(hierarchy, throwing, *member))
+    {
+        return true;
+    }
     let fillers = hierarchy
         .member_fillers
         .get()
@@ -1228,26 +1287,17 @@ pub(super) fn interface_family_can_raise(
         .filter_map(|member| probe.enclosing_class(*member))
         .filter_map(|class| instance_type_of(snapshot, class))
         .collect();
-    // Unknown suppliers are potentially raising. An unavailable/any/unknown
-    // receiver family, a literal (including a stored function), or an unresolved
-    // implementer cannot be proved quiet from the class-body inventory.
-    let unknown_supplier = !hierarchy.faces.contains(&root)
-        || members.is_empty()
-        || fillers.literal_roots.contains(&root)
-        || fillers
-            .suppliers
-            .get(&root)
-            .into_iter()
-            .flatten()
-            .any(|ty| {
-                hierarchy
-                    .declaring(*ty, key)
-                    .is_none_or(|owner| !listed.contains(&owner))
-            });
-    unknown_supplier
-        || members
-            .into_iter()
-            .any(|member| super::a_declaration_that_can_raise(hierarchy, throwing, member))
+    // Stored literal rows and unanalysed implementations may raise. The
+    // ordinary refusal above deals with class fields lacking a row.
+    fillers.suppliers.get(&root).into_iter().flatten().any(
+        |ty| match literal_methods::table_supply(probe, *ty, root, key) {
+            Some(TableSupply::StoredLiteral | TableSupply::DirectLiteral) => true,
+            Some(TableSupply::Declared { owner, .. }) => {
+                !hierarchy.faces.contains(&owner) && !listed.contains(&owner)
+            }
+            Some(TableSupply::UnfilledClassField) | None => false,
+        },
+    )
 }
 
 /// Every source member filling root's slot, in original class/member order.

@@ -510,6 +510,51 @@ impl TableTarget {
     }
 }
 
+/// The ordinary dispatch row that a receiver can supply before its layout is
+/// materialized. A stored member acquires its field index from the layout.
+pub(super) enum TableSupply<'a> {
+    StoredLiteral,
+    DirectLiteral,
+    Declared { owner: TypeId, name: &'a str },
+    UnfilledClassField,
+}
+
+pub(super) fn table_supply<'a>(
+    probe: &'a FuncBuilder,
+    owner: TypeId,
+    root: TypeId,
+    member: &super::MemberKey,
+) -> Option<TableSupply<'a>> {
+    let hierarchy = &probe.hierarchy;
+    if hierarchy.faces.contains(&root)
+        && !hierarchy.literal_methods.is_legacy(root)
+        && hierarchy.literal_methods.contains(owner)
+        && probe.literal_member_is_storage(owner, &member.key)
+    {
+        return Some(TableSupply::StoredLiteral);
+    }
+    if hierarchy
+        .literal_methods
+        .declares_direct(probe, owner, member)
+    {
+        return Some(TableSupply::DirectLiteral);
+    }
+    // A class field supplies the interface method at run time, even when a
+    // prototype method with the same name is inherited. Class fields have no
+    // forwarding row yet (#1247).
+    if hierarchy.faces.contains(&root)
+        && member.accessor == super::MethodAccessor::Method
+        && super::class_symbol(probe.snapshot, owner).is_some()
+        && interfaces::property(probe.snapshot, owner, &member.key)
+            .is_some_and(|property| property.kind.is_stored())
+    {
+        return Some(TableSupply::UnfilledClassField);
+    }
+    let owner = hierarchy.declaring(owner, member)?;
+    let name = hierarchy.name.get(&owner)?;
+    Some(TableSupply::Declared { owner, name })
+}
+
 pub(super) fn target(
     probe: &FuncBuilder,
     owner: TypeId,
@@ -518,37 +563,33 @@ pub(super) fn target(
     raising: bool,
     fields: &[super::Field],
 ) -> Option<TableTarget> {
-    let hierarchy = &probe.hierarchy;
+    use std::borrow::Cow;
+
     let plain = member.emitted_name();
     let suffix = if raising { super::RAISING_SUFFIX } else { "" };
-    if hierarchy.faces.contains(&root)
-        && !hierarchy.literal_methods.is_legacy(root)
-        && hierarchy.literal_methods.contains(owner)
-        && probe.literal_member_is_storage(owner, &member.key)
-    {
-        let field = fields.iter().position(|field| field.name == member.key)?;
-        return Some(TableTarget::StoredLiteral {
-            owner,
-            root,
-            field: u32::try_from(field).ok()?,
-            member: member.clone(),
-            raising,
-        });
-    }
-    if hierarchy
-        .literal_methods
-        .declares_direct(probe, owner, member)
-    {
-        let name = hierarchy.name.get(&owner).cloned().unwrap_or_else(|| {
-            format!(
-                "{}{}",
-                super::nominal_or_stand_in(probe.snapshot, owner),
-                super::instantiation_suffix(probe.snapshot, owner)
-            )
-        });
-        return Some(TableTarget::Direct(format!("{name}#{plain}{suffix}")));
-    }
-    let declared = hierarchy.declaring(owner, member)?;
-    let name = hierarchy.name.get(&declared)?;
+    let name = match table_supply(probe, owner, root, member)? {
+        TableSupply::StoredLiteral => {
+            let field = fields.iter().position(|field| field.name == member.key)?;
+            return Some(TableTarget::StoredLiteral {
+                owner,
+                root,
+                field: u32::try_from(field).ok()?,
+                member: member.clone(),
+                raising,
+            });
+        }
+        TableSupply::DirectLiteral => probe.hierarchy.name.get(&owner).map_or_else(
+            || {
+                Cow::Owned(format!(
+                    "{}{}",
+                    super::nominal_or_stand_in(probe.snapshot, owner),
+                    super::instantiation_suffix(probe.snapshot, owner)
+                ))
+            },
+            |name| Cow::Borrowed(name.as_str()),
+        ),
+        TableSupply::Declared { name, .. } => Cow::Borrowed(name),
+        TableSupply::UnfilledClassField => return None,
+    };
     Some(TableTarget::Direct(format!("{name}#{plain}{suffix}")))
 }

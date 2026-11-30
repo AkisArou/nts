@@ -1,5 +1,6 @@
 //! Choose and lower a receiver call, including static, registered, virtual, and builtin methods.
 
+use super::interfaces::unfilled_interface_method;
 use super::{
     Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor,
     MethodsOf, NodeId, NodeKind, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator, TypeId,
@@ -15,6 +16,7 @@ pub(super) enum MethodRaisingDispatch {
     Direct,
     Virtual(u32),
     Unavailable,
+    RefusedByOrdinaryDispatch,
 }
 
 impl FuncBuilder<'_> {
@@ -1148,6 +1150,9 @@ impl FuncBuilder<'_> {
         member: &MemberKey,
     ) -> Option<MethodRaisingDispatch> {
         self.hierarchy.declaring(receiver, member)?;
+        if unfilled_interface_method(self, receiver, member).is_some() {
+            return Some(MethodRaisingDispatch::RefusedByOrdinaryDispatch);
+        }
         let overridden = self.hierarchy.overridden(receiver, member);
         if overridden {
             if let Some(slot) = self.hierarchy.slot_for(receiver, member, true) {
@@ -1248,6 +1253,20 @@ impl FuncBuilder<'_> {
         let Some(declaring) = self.hierarchy.declaring(type_id, member) else {
             return Ok(None);
         };
+        if let Some(supplier) = unfilled_interface_method(self, type_id, member) {
+            let supplier = self
+                .hierarchy
+                .name
+                .get(&supplier)
+                .map_or("class", String::as_str);
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "an interface method `{member_name}` supplied by a function-valued field \
+                     of `{supplier}` has no dispatch row (see #1247)"
+                ),
+            ));
+        }
         let owner = match self.hierarchy.name.get(&declaring) {
             Some(name) => name.clone(),
             None => self.layout_of(id, declaring)?.name,
@@ -1278,7 +1297,11 @@ impl FuncBuilder<'_> {
                         declared: format!("{owner}#{emitted}{RAISING_SUFFIX}"),
                     }));
                 }
-                Some(MethodRaisingDispatch::Unavailable) | None => {
+                Some(
+                    MethodRaisingDispatch::Unavailable
+                    | MethodRaisingDispatch::RefusedByOrdinaryDispatch,
+                )
+                | None => {
                     let why = self.why_the_raising_slot_is_missing(type_id, member);
                     return Err(self.unsupported(
                         id,

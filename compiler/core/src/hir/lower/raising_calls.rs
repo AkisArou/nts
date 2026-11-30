@@ -1330,7 +1330,10 @@ impl FuncBuilder<'_> {
             return false;
         }
         if let Some(dispatch) = self.method_raising_at(call) {
-            return !matches!(dispatch, MethodRaisingDispatch::Quiet);
+            return !matches!(
+                dispatch,
+                MethodRaisingDispatch::Quiet | MethodRaisingDispatch::RefusedByOrdinaryDispatch
+            );
         }
         // A method a copy's argument declares, rather than the bound's the checker
         // named: inside a copy, that copy's own ([`Self::members_run_at_each_argument`]).
