@@ -26,8 +26,6 @@
     "tooling/conformance/positive-control.cjs",
     "tooling/conformance/unaccounted-exports.sh",
     "tooling/conformance/view-returns.py",
-    "tooling/gate/commit-mine.sh",
-    "tooling/gate/slices.sh",
     "tooling/jvm/NtsCdsWarm.java",
     "tooling/jvm/arrays-vs-ref.sh",
     "tooling/jvm/sabotage.sh",
