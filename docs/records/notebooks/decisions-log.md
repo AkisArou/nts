@@ -5514,3 +5514,6 @@ against the recipe at their measured revision. The wide Rust input audit
 requires package-local runtime declarations independently of other selection
 rules. A wide red goes to culprit search. Landing estimates use the compile
 ownership reported by the two committed endpoints of the selection.
+The landing's Cargo watch parity step checks a producer change against the
+build's actual output and dep-info. Static decoding remains the selection
+path. The checker reports disagreement in either watch set by path.

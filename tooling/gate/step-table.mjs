@@ -49,6 +49,7 @@ export const STEPS = [
   // Its history is the last build's, which a warm cache makes seconds; a cold
   // release build of the workspace took about forty minutes beside a gate.
   { name: "build", slots: 8, min: 4, lock: "cargo", bound: 7200, doc: "compiler and selected doctest prerequisites build" },
+  { name: "cargo-watch-parity", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 600, doc: "Rust compile selection agrees with Cargo's watches and dep-info" },
   // Its own target directory (see stepEnv), so it neither waits for nor blocks
   // `build` and `tests` on cargo's build-directory lock.
   { name: "clippy", slots: 6, min: 4, lock: "clippy", doc: "lint clean" },

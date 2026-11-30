@@ -463,11 +463,11 @@ function emittedRoots(binary:SourceBinary,read:Read):string[]{
   return [sourceRoots,...binarySourceRoots(binary,read(sourceRoots),read)];
 }
 
-type BuildRecipe={computed:number;paths:(read:Read)=>string[]};
+type BuildRecipe={computed:number;paths:(read:Read)=>string[];recipeInputs?:readonly string[]};
 // Computed watches are expanded from the source populations their builders
 // already enumerate. Unknown computed directives fail before selection.
 const recipes:Readonly<Record<string,BuildRecipe>>={
-  'build/build.rs':{computed:3,paths:read=>{
+  'build/build.rs':{computed:3,recipeInputs:['build/node-deps/recipes.json'],paths:read=>{
     const recipe='build/node-deps/recipes.json',files=Object.keys((JSON.parse(read(recipe)) as {files:Record<string,string>}).files);
     return [recipe,'.tool-versions',...files.map(file=>normalized('third_party/node-source',file,recipe))];
   }},
@@ -485,21 +485,42 @@ const recipes:Readonly<Record<string,BuildRecipe>>={
     if(!directory||!inputs.length)throw Error('Rust build input: unresolved Unicode inputs in '+file);
     return inputs.map(input=>normalized(posix.join('compiler/unicode',directory),input,file));
   }},
-  'tooling/cli/build.rs':{computed:3,paths:read=>[...generatorInputs(read),...emittedRoots('nts',read)]},
-  'tooling/bench/build.rs':{computed:2,paths:read=>emittedRoots('nts-bench',read)},
+  'tooling/cli/build.rs':{computed:3,recipeInputs:[sourceRoots,oracleRecipe],paths:read=>[...generatorInputs(read),...emittedRoots('nts',read)]},
+  'tooling/bench/build.rs':{computed:2,recipeInputs:[sourceRoots,oracleRecipe],paths:read=>emittedRoots('nts-bench',read)},
   'tooling/deps/build.rs':{computed:1,paths:depsInputs},
-  'tooling/differential/build.rs':{computed:1,paths:oracleInputs},
+  'tooling/differential/build.rs':{computed:1,recipeInputs:[oracleRecipe],paths:oracleInputs},
 };
 
-export function cargoBuildInputs(root:string,entry:string,crate:string,read:Read=path=>readFileSync(resolve(root,path),'utf8')):string[]{
+function buildRecipe(entry:string):BuildRecipe|undefined{
+  return Object.hasOwn(recipes,entry)?recipes[entry]:undefined;
+}
+
+/** Sources or data that can alter the build program's watch population. */
+export function cargoBuildProducers(root:string,builds:readonly CompileTarget[]):Set<string>{
+  const producers=new Set([sourceRoots]);
+  const read=(path:string)=>readFileSync(resolve(root,path),'utf8'),exists=(path:string)=>existsSync(resolve(root,path));
+  for(const {source,directory} of builds){
+    const {files,inputs}=compileSourcePopulation(source,directory,read,exists,false);
+    for(const path of [...files.keys(),...inputs,...buildRecipe(source)?.recipeInputs??[]])producers.add(path);
+  }
+  return producers;
+}
+
+/** Keep compiler inputs separate from Cargo's emitted watch population. */
+export function cargoBuildInventory(root:string,entry:string,crate:string,read:Read=path=>readFileSync(resolve(root,path),'utf8')){
   const {files:sources,inputs}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
   const {literal,computed}=rerunDirectives(sources,crate);
-  const recipe=Object.hasOwn(recipes,entry)?recipes[entry]:undefined;
+  const recipe=buildRecipe(entry);
   if(computed!==(recipe?.computed??0))
     throw Error('Rust build input: unresolved computed cargo:rerun-if-changed in '+entry+
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
   // Cargo's default package scan applies when the script emits no path watch.
-  const watches=recipe?[...literal,...recipe.paths(read)]
-    :startsWithWatch(entry,sources.get(entry)!)?literal:[crate||'.',...literal];
-  return [...new Set([...sources.keys(),...inputs,...watches])];
+  const watches=recipe?[...literal,...recipe.paths(read)]:literal;
+  const defaultWatch=!recipe&&!startsWithWatch(entry,sources.get(entry)!);
+  return {compiles:new Set([...sources.keys(),...inputs]),watches:new Set(watches),defaultWatch};
+}
+
+export function cargoBuildInputs(root:string,entry:string,crate:string,read?:Read):string[]{
+  const {compiles,watches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
+  return [...new Set([...compiles,...watches,...defaultWatch?[crate||'.']:[]])];
 }

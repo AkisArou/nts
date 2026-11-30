@@ -105,7 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
-import {cargoBuildInputs,cargoIncludeInputs} from './rust-compile-inputs.ts';
+import {cargoBuildInputs,cargoBuildProducers,cargoIncludeInputs} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -254,6 +254,7 @@ export const WIDE = new Set([
   "test262-census-llvm",
   "test262-census-jvm",
   "rust-inputs",
+  "cargo-watch-parity",
 ]);
 
 /**
@@ -290,6 +291,7 @@ export const LANDING = {
   "unicode-freshness": { form: "as-is" },
   "jvm-members": { form: "as-is" },
   build: { form: "as-is" },
+  "cargo-watch-parity": { form: "as-is" },
   clippy: { form: "as-is" },
   tests: { form: "as-is" },
   // The form of `tests` a change to a crate's comments owes.
@@ -391,6 +393,7 @@ export const ASKS = {
   clippy: ["hygiene", "does it lint clean"],
   tests: ["answers", "do the unit tests pass, including the runtime tables"],
   "rust-inputs": ["valid", "does a change to every tracked file a Rust test opens owe the tests"],
+  "cargo-watch-parity": ["valid", "do the selector's Rust compile readers match Cargo watches and dep-info"],
   doctests: ["answers", "do the doc examples of the touched Rust crates pass"],
   audit: ["valid", "do feature and exclusion classifications cite existing authorities and suite entries"],
   format: ["hygiene", "is runtime/c formatted"],
@@ -2292,6 +2295,14 @@ export function rustCompileInputs() {
   });
 }
 
+/** The inputs that can change a Cargo build script's emitted watches. */
+function cargoWatchProducers(){
+  return once("cargo-watch-producers",()=>{
+    const root=selectorTree();
+    return cargoBuildProducers(root,cargoCompileTargets(cargoMetadata(root),root).builds);
+  });
+}
+
 /** File location attributes Rust sources and package manifests only. */
 export function rustSourceCrate(/** @type {string} */ path){
   return path.endsWith(".rs")||path.endsWith("/Cargo.toml")?crateOf(path):null;
@@ -2367,7 +2378,7 @@ export function selectorObservations(options) {
     graph,
     rustReach:()=>rustReachOf(graph),
     declared: (/** @type {string} */ path) => declaredInput(path,trust),
-    rules:rulesFor, rustInput, crates, rustSourceCrate, rustCompileInputs, dependents, testDependents, interopInputs, corpusInputs,
+    rules:rulesFor, rustInput, crates, rustSourceCrate, rustCompileInputs, cargoWatchProducers, dependents, testDependents, interopInputs, corpusInputs,
     toolingTestStep: (/** @type {string} */ path) => toolingTestStep(path,once("tooling-test-exclusions",()=>readToolingTestExclusions(selectorTree(),allSteps()))),
     removedProjects: (/** @type {Iterable<StepProjectMatch>} */ matches,/** @type {readonly import('./reader-metadata.ts').MetadataChange[]} */ changes) => {
       const compare=(/** @type {Pick<import('./owed-range.ts').CommittedSelectorSource,'tree'|'revision'>} */ source) =>
@@ -2495,6 +2506,8 @@ export function owed(changes,options,observations=selectorObservations(options))
   let ordinary = false;
   for (const change of changes) {
     const { path, added = false } = change;
+    if (/(?:^|\/)build\.rs$/.test(path)||observations.cargoWatchProducers().has(path))
+      add("a Cargo watch producer",path,["cargo-watch-parity"],{precise:true,wide:true});
     const ownCrate = observations.rustSourceCrate(path);
     const compileReaders = covering(observations.rustCompileInputs(), path);
     if (path.startsWith("results/") && all) {

@@ -1867,6 +1867,7 @@ build() {
   node tooling/gate/build.ts --profile release
 }
 step "build"   build
+step "cargo-watch-parity" node tooling/gate/cargo-watch-parity.ts
 step "clippy"  lint
 # Every interop project, built the way its README says and then run.
 #

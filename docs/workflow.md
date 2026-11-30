@@ -153,6 +153,10 @@ emits no path watch. Landing estimates use compile readers from the same
 committed endpoints that select the checks. A path the Rust tests read at run
 time owes the tests alone, through `tooling/gate/rust-runtime-inputs.json`'s
 declarations and the modules they import, walked fresh like any step's entries.
+Changes to Cargo build scripts, their incorporated modules and recipes owe
+`cargo-watch-parity` before landing. It compiles the workspace with the
+shared Rust test profile and compares the selector's decoded readers with
+the watches and dep-info reported by that Cargo invocation.
 Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
@@ -2654,6 +2658,8 @@ the first node task.
   exact file. A non-Rust file in a tooling package owes Rust checks through
   its build or runtime reader. Cargo's default package watch still applies
   when a build emits no path watch. An unmodeled build watch fails by name.
+  The decoder supplies fast selection. Emitted watches and dep-info
+  determine parity for a landing that changes their producers.
   Landing cost buckets read compile ownership from the committed endpoints.
   Package-local runtime endpoints need a declaration even when another rule
   owes their target.
