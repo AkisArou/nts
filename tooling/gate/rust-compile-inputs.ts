@@ -190,7 +190,7 @@ function depsInputs(read:Read):string[]{
   const join=(operand:readonly RustToken[]):string=>{
     const args=operand[3]?.children,path=rustString(args?.[0]);
     if(operand.length!==4||operand[0]?.text!=='root'||operand[1]?.text!=='.'||operand[2]?.text!=='join'||args?.length!==1||path===undefined)
-      return fail('dependency report path operand',operand[0]);
+      return fail('dependency report path operand',args?.[0]??operand[0]);
     return normalized(crate,path,file);
   };
   const paths:string[]=[];
