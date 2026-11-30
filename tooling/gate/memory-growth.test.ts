@@ -279,6 +279,7 @@ for(const barrier of [false,true])test(`a census waiting at the enforcing ceilin
   });
   const context=createContext({
     step,owned,elastic:true,scope:{group:'/fixture/census'},boundClock,boundState:boundClock.observe(0,undefined,cpu),stepBoundWait,
+    startupDirectory:undefined,startupByLease:new Map(),
     running,used,capacity:29*GiB,observedGrowthCapacity:19.75*GiB,BLOCK:GiB,
     SLOTS:2,FRONTENDS:2,withhold:0,withholdBytes:0,outrankedNow:false,outranked:()=>false,
     reservation:{bytes:20*GiB,drained:0,grow:()=>assert.fail('the ceiling prevents further growth'),

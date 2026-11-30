@@ -5,9 +5,9 @@
 import { spawnSync, type SpawnSyncOptions, type SpawnSyncOptionsWithBufferEncoding, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {exitCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { PressureError, CaseBudgetError, ToolingInstrumentError,publishToolingFailure } from "../gate/step-result.ts";
 import {hostObservations,type HostObservations,type RetainedCgroup} from '../gate/host-observations.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
@@ -182,6 +182,7 @@ const ENTRY = [
   "set -eu",
   "scope_ready=$1; scope_boundary=$2; scope_max=$3; scope_startup=$4; shift 4",
   'scope_stage() { if [ -n "$scope_startup" ]; then : > "$scope_startup/$1"; fi; }',
+  'scope_stage entry',
   "scope_current=; IFS= read -r scope_current < /proc/self/cgroup",
   'case "$scope_current" in "0::$scope_boundary/"*) ;; *) echo "resident cap: worker outside its scope" >&2; exit 125 ;; esac',
   'scope_path="/sys/fs/cgroup${scope_current#0::}"',
@@ -232,13 +233,46 @@ function workerStartupPhase(directory: string): string {
   if (existsSync(join(directory, 'limits'))) return 'checking kernel caps and publishing readiness';
   if (existsSync(join(directory, 'broker-ack'))) return 'waiting for the case memory broker acknowledgement';
   if (existsSync(join(directory, 'broker-connect'))) return 'connecting to the case memory broker and sending the scope registration';
+  if (existsSync(join(directory, 'entry'))) return 'checking scope membership before contacting the case memory broker';
   return 'waiting for systemd scope entry';
+}
+
+function startupDescription(directory: string, unit: string, label: string): string {
+  return `${label} (scope ${unit}): ${workerStartupPhase(directory)}`;
+}
+
+function whileStartupExists<T>(read: () => T): T | undefined {
+  try { return read(); }
+  catch (error) {
+    if (isCommandExit(error)) throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+/** Read only launches belonging to the caller's live case receipt. */
+export function observeWorkerStartups(root: string, lease: string): { pending: string[]; entered: boolean } {
+  const caseDirectory = join(root, lease);
+  const units = whileStartupExists(() => readdirSync(caseDirectory, { withFileTypes: true })) ?? [];
+  const pending: string[] = [];
+  let entered = false;
+  for (const unit of units) {
+    if (!unit.isDirectory()) continue;
+    const directory = join(caseDirectory, unit.name), command = join(directory, 'command'), ready = join(directory, 'ready');
+    if (existsSync(ready)) { entered = true; continue; }
+    const label = whileStartupExists(() => readFileSync(command, 'utf8'));
+    if (label === undefined) continue;
+    const description = startupDescription(directory, unit.name, label);
+    if (existsSync(ready)) entered = true;
+    else if (existsSync(command)) pending.push(description);
+  }
+  return { pending, entered };
 }
 
 function stepStartup(scope: MemoryScope): (() => string) | undefined {
   const startup = scope.startup;
   if (!startup) return;
-  return () => `${startup.label} (scope ${scope.unit}): ${workerStartupPhase(startup.directory)}`;
+  return () => startupDescription(startup.directory, scope.unit, startup.label);
 }
 
 /**
@@ -489,8 +523,15 @@ export class MemoryWorker {
     if (!this.#scopes.delete(scope)) return;
     // A successfully exited --collect scope has already disappeared.
     manager("StopUnit", "ss", scope.unit, "replace");
-    if (scope.startup) rmSync(scope.startup.directory, { recursive: true, force: true });
-    else rmSync(scope.ready, { force: true });
+    if (scope.startup) {
+      rmSync(scope.startup.directory, { recursive: true, force: true });
+      try { rmdirSync(dirname(scope.startup.directory)); }
+      catch (error) {
+        if (isCommandExit(error)) throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTEMPTY') throw error;
+      }
+    } else rmSync(scope.ready, { force: true });
   }
   get closed():Promise<void>{return this.#drain.closed;}
   get drained():boolean{return this.#drain.done;}

@@ -130,7 +130,7 @@ import {CaseMemoryBroker} from './case-memory-broker.ts';
 import {ownerEmissionCalls} from "./owner-emission-calls.ts";
 import {STEP_CPU_MEASURE,parseGnuTime,measuredStepTime,readStepBaseline,currentStepCpu} from './step-time.ts';
 import {gib, machineMemory, priorityOf, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES, trialFollow} from "./memory-ledger.ts";
-import {workerCapBytes} from "../census/worker-memory.ts";
+import {observeWorkerStartups, workerCapBytes, WORKER_STARTUP_DIRECTORY} from "../census/worker-memory.ts";
 
 import {defaultSlots, frontendBudget} from "./budget.ts";
 import {fixedReservation} from "./reservation.ts";
@@ -455,11 +455,12 @@ let plan = [];
 /** @type {string[] | undefined} */
 let rustTests;
 
-/** @param {string} [phaseHandoff] */
-function stepEnv(step, slots, scope, phaseHandoff) {
+/** @param {string | undefined} startupDirectory
+ * @param {string} [phaseHandoff] */
+function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
   // The step runs inside the run's slice and the run's memory reservation: a
   // tool in it that reserves memory joins this one instead of queueing again.
-  const owned={NTS_TOOLING_SLICE:scope.slice,...reservation.env};
+  const owned={NTS_TOOLING_SLICE:scope.slice,...reservation.env,[WORKER_STARTUP_DIRECTORY]:startupDirectory};
   if(['typescript-c','typescript-llvm','typescript-jvm'].includes(step.name)){
     // Only the successful prerequisite's run-owned root may issue this
     // handoff. A caller's shell variable is never a reference authority.
@@ -1858,6 +1859,7 @@ function start(step, slots, rider = false) {
   let scope;
   // Its slice bounds a runaway from the start (see "Memory").
   const elastic = Boolean(step.elastic && tokenAddr), grant = elastic ? tokenBytes(step) : stepBytes(step, slots);
+  const startupDirectory = elastic ? join(normalized.temporary.path, "worker-startup", step.name) : undefined;
   try { scope = scopes.step({ max: runawayBound(grant) }); }
   catch (error) {if(isCommandExit(error))throw error;
     finish(step.name, "INSTRUMENT", `step scope setup failed: ${error.message}`, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT" } });
@@ -1897,7 +1899,7 @@ function start(step, slots, rider = false) {
   treeAudit?.started(step.name);
   const child = spawn(launch.command, launch.args, {
     cwd: ROOT,
-    env: stepEnv(step, slots, scope, phaseDispatch?.handoff),
+    env: stepEnv(step, slots, scope, startupDirectory, phaseDispatch?.handoff),
     stdio: ["ignore", fd, fd],
     detached: true,
   });
@@ -1913,8 +1915,9 @@ function start(step, slots, rider = false) {
   // log stays, and it is neither a pass nor a red verdict about the change.
   // Killed again until it exits: a kill reaches only what its scope holds.
   // Its CPU is sampled on the bound's own tick and at its end; the
-  // observations between (a token granted or returned) only mark declared
-  // waits. Its CPU bound is its bound at every slot it may hold.
+  // observations between (a token granted or returned) mark declared waits
+  // and invalidate startup observations for departed or newly held tokens.
+  // Its CPU bound is its bound at every slot it may hold.
   let boundTimer;
   const safetyCpu = stepCpuBound(bound, width(step.name));
   const cpuBound = testUnits && !testUnits.missing.length
@@ -1923,13 +1926,36 @@ function start(step, slots, rider = false) {
   let boundState = boundClock.observe(boundStarted, undefined, firstCpu.cpu);
   /** @type {string | undefined} */
   let boundFailure;
+  /** @type {Map<string, ReturnType<typeof observeWorkerStartups>>} */
+  const startupByLease = new Map();
+  /** @type {string | undefined} */
+  let startupReadFailure;
   owned.observeBound = (now, u, /** @type {import("./step-bound.ts").CpuSample | undefined} */ cpu) => {
-    const waiting = stepBoundWait({ elastic, held: tokensOf(step.name, owned), outranked: outrankedNow,
+    const held = tokensOf(step.name, owned);
+    const waiting = stepBoundWait({ elastic, held, outranked: outrankedNow,
       requests: Iterator.from(tok.offers()).filter(request => request.step === step.name).map(request => request.bytes ?? tokenBytes(step)),
       freeSlots: SLOTS - u.slots - withhold, freeFrontends: step.fe ? FRONTENDS - u.fe : Infinity,
       freeBytes: tokenFreeBytes(u.bytes),
       disk: diskWaitsNow().some(wait => wait.cgroup === scope.group || wait.cgroup.startsWith(`${scope.group}/`)) });
-    boundState = boundClock.observe(now, waiting, cpu);
+    if (cpu) startupByLease.clear();
+    let starting = 0;
+    if (startupDirectory && held) {
+      try {
+        for (const request of tok.active) {
+          if (request.step !== step.name || request.gone || !request.lease) continue;
+          if (cpu) startupByLease.set(request.lease, observeWorkerStartups(startupDirectory, request.lease));
+          const entry = startupByLease.get(request.lease);
+          if (entry?.pending.length && !entry.entered) starting++;
+        }
+        startupReadFailure = undefined;
+      } catch (error) {
+        if (isCommandExit(error)) throw error;
+        const failure = `${step.name}: cannot read worker startup: ${errorText(error)}`;
+        if (failure !== startupReadFailure) process.stderr.write(failure + "\n");
+        startupReadFailure = failure;
+      }
+    }
+    boundState = boundClock.observe(now, waiting, cpu, undefined, held > 0 && starting === held);
   };
   const stopAtBound = () => {
     if (!stopping) owned.overBound = true;
@@ -1947,6 +1973,8 @@ function start(step, slots, rider = false) {
     if (boundState.expired) {
       boundFailure = boundState.expired === "wall_s" ? `step exceeded the landing wall ceiling of ${STEP_CEILING} s`
         : boundState.expired === "cpu_s" ? stepCpuBoundReason(cpuBound) : stepBoundReason(bound.seconds);
+      const pending = [...startupByLease.values()].flatMap(entry => entry.pending);
+      if (pending.length) boundFailure += `; pending bounded worker startup: ${pending.join("; ")}`;
       stopAtBound();
     } else {
       boundTimer = setTimeout(checkBound, 500);
@@ -2022,7 +2050,9 @@ function start(step, slots, rider = false) {
     // Classify the child's output before the runner appends diagnostics.
     const text = existsSync(log) ? readFileSync(log, "utf8") : "";
     // A fixed step reports its budget once it waited (its own disk wait).
-    if (elastic || Object.values(boundState.waited_s).some(value => value > 0)) writeFileSync(log, `\nstep budget: ${boundState.used_s.toFixed(3)} s execution; admission waits ${JSON.stringify(boundState.waited_s)}; ${progressSummary(boundState)}\n`, { flag: "a" });
+    const execution = Math.max(0, boundState.used_s - boundState.startup_s);
+    const startupTime = boundState.startup_s > 0 ? `, ${boundState.startup_s.toFixed(3)} s worker startup` : "";
+    if (elastic || Object.values(boundState.waited_s).some(value => value > 0)) writeFileSync(log, `\nstep budget: ${execution.toFixed(3)} s execution${startupTime}; admission waits ${JSON.stringify(boundState.waited_s)}; ${progressSummary(boundState)}\n`, { flag: "a" });
     if (owned.overBound) writeFileSync(log, `\n${boundFailure}: stopped through its scope\n`, { flag: "a" });
     let oracleCapture, captureProblem;
     try { oracleCapture = captureCost(step.name, log); } catch (error) {if(isCommandExit(error))throw error; captureProblem = error.message; }
@@ -2053,7 +2083,7 @@ function start(step, slots, rider = false) {
     const extra = { exit: code, signal, wall, cpu, user, sys, cpu_measure:measurement?.cpu_measure,gnu_time:gnuTime,maxrss_kb: maxrss, slots, log, started_at: new Date(started).toISOString(), scope: drained, scope_entry: entered,
       diagnostics:stepDiagnostics, memory, memory_peak_bytes: scope.memoryPeakBytes, ...(diskSummaries.has(step.name) ? { disk: diskSummaries.get(step.name) } : {}), bound_s: bound.seconds, bound_basis: bound.basis,
       bound_cpu_s: cpuBound,
-      bound_clock: { execution_s: boundState.used_s, admission_wait_s: boundState.waited_s, cpu_s: boundState.cpu_s, cpu_lost_s: boundState.cpu_lost_s,
+      bound_clock: { execution_s: execution, startup_s: boundState.startup_s, admission_wait_s: boundState.waited_s, cpu_s: boundState.cpu_s, cpu_lost_s: boundState.cpu_lost_s,
         stalled_s: boundState.stalled_s, ...(STEP_CEILING === undefined ? {} : { wall_ceiling_s: STEP_CEILING }) } };
     caseMemory.flush(step.name);
     if (oracleCapture) extra.oracle_capture = oracleCapture;

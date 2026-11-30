@@ -61,7 +61,7 @@ export type BoundWait = "memory" | "priority" | "slots" | "frontends" | "disk";
 
 /** A gate-owned admission wait, with no case executing, consumes no execution
  * budget. A script without a pending request still consumes it, as does a
- * case holding a token, even when other workers wait. `disk`: the step's own
+ * case holding a token for startup or execution, even when other workers wait. `disk`: the step's own
  * slice holds a recorded temporary disk wait (admission.ts), the one wait a
  * fixed step can declare; an elastic step's case holding a token still
  * consumes the budget through it. Its CPU still spends the CPU bound, and a
@@ -103,6 +103,8 @@ export type ProgressState = {
   wall_s: number;
   /** Time outside declared waits and outside CPU lost to other work. */
   used_s: number;
+  /** Of `used_s`, time when all held cases were observed entering their scopes. */
+  startup_s: number;
   /** Of `used_s`, the time the work neither ran nor waited for a CPU. */
   stalled_s: number;
   /** CPU the work ran, waits included. */
@@ -147,7 +149,9 @@ export class ProgressBound {
   #cpu: CpuSample | undefined;
   #steps: StepLifecycle | undefined;
   #pending = 0;
-  #state: Omit<ProgressState, "expired" | "waited_s"> = { wall_s: 0, used_s: 0, stalled_s: 0, cpu_s: 0, cpu_lost_s: 0, outside_s: 0 };
+  #starting = false;
+  #startupPending = 0;
+  #state: Omit<ProgressState, "expired" | "waited_s"> = { wall_s: 0, used_s: 0, startup_s: 0, stalled_s: 0, cpu_s: 0, cpu_lost_s: 0, outside_s: 0 };
   #waited: Partial<Record<BoundWait, number>> = {};
   readonly limits: Readonly<ProgressLimits>;
 
@@ -159,17 +163,26 @@ export class ProgressBound {
   }
 
   /** The interval since the last observation, then what holds from `nowMs` on. */
-  observe(nowMs: number, waiting?: BoundWait, cpu?: CpuSample, steps?: StepLifecycle): ProgressState {
+  observe(nowMs: number, waiting?: BoundWait, cpu?: CpuSample, steps?: StepLifecycle, starting = false): ProgressState {
     const elapsed = Math.max(0, nowMs - this.#last) / 1000, state = this.#state, before = this.#cpu, earlier = this.#steps;
     let active = 0;
     if (this.#wait) this.#waited[this.#wait] = (this.#waited[this.#wait] ?? 0) + elapsed;
     // Sampled, undeclared time waits for the next sample to divide it.
-    else if (before) this.#pending += elapsed;
-    else { active = elapsed; state.used_s += elapsed; }
+    else if (before) {
+      this.#pending += elapsed;
+      if (this.#starting) this.#startupPending += elapsed;
+    } else {
+      active = elapsed; state.used_s += elapsed;
+      if (this.#starting) state.startup_s += elapsed;
+    }
     if (cpu && before) {
       const ran = Math.max(0, cpu.usageUsec - before.usageUsec) / 1e6, pending = this.#pending;
       const lost = Math.min(pending, Math.max(0, cpu.waitingUsec - before.waitingUsec) / 1e6);
       active = pending - lost; this.#pending = 0;
+      // One pressure delta covers both phases. Allocate its discount in
+      // proportion to their observed durations between CPU samples.
+      if (pending > 0) state.startup_s += active * (this.#startupPending / pending);
+      this.#startupPending = 0;
       state.cpu_s += ran; state.cpu_lost_s += lost; state.used_s += active; state.stalled_s += active - Math.min(active, ran);
     }
     if (steps) {
@@ -178,7 +191,7 @@ export class ProgressBound {
       this.#steps = steps;
     }
     if (cpu) this.#cpu = cpu;
-    this.#last = nowMs; this.#wait = waiting;
+    this.#last = nowMs; this.#wait = waiting; this.#starting = starting;
     state.wall_s = Math.max(0, nowMs - this.#start) / 1000;
     const measured: Record<ProgressLimit, number> = { execution_s: state.used_s, stall_s: state.stalled_s, lifecycle_s: state.outside_s, cpu_s: state.cpu_s, wall_s: state.wall_s };
     const expired = LIMIT_ORDER.find(limit => this.limits[limit] !== undefined && measured[limit] >= this.limits[limit]!);
