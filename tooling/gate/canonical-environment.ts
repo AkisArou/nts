@@ -14,7 +14,7 @@ import {nodeProcessBirth,nodeResolutionDirectory,nodeResolutionOptions} from '..
 import {hostObservations,HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT} from './host-observations.ts';
 import {startNodeResolutionSession,closeNodeResolutionSession} from '../differential/oracle-resolution.ts';
 import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle-seal/main.ts';
-import {exitCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
+import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './memory-ledger.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
@@ -460,7 +460,18 @@ export function runPinnedEnvironment(argv:string[],base:NodeJS.ProcessEnv,io=pin
   }finally{lifetime.close(green);}
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  try {process.exitCode=runPinnedEnvironment(process.argv.slice(2),process.env);}
-  catch(error){if(isCommandExit(error))throw error;console.error(`gate environment: ${(error as Error).message}`);process.exitCode=2;}
-}
+runAsCommand(import.meta.url,()=>{
+  const argv=process.argv.slice(2);
+  const [mode,script,...args]=argv;
+  if(mode==='--oracle'){
+    if(!script)throw Error('usage: canonical-environment.ts --oracle <node script> [arguments...]');
+    return withPreparedOracle(env=>{
+      const result=spawnSync(process.execPath,[...process.execArgv,script,...args],{env,stdio:'inherit'});
+      if(result.error||result.signal||result.status===null)
+        throw new ToolingInstrumentError('tooling-setup','oracle command did not finish: '+(result.error??result.signal??'missing status'));
+      return result.status;
+    },{entry:import.meta.url});
+  }
+  try {return runPinnedEnvironment(argv,process.env);}
+  catch(error){if(isCommandExit(error))throw error;console.error(`gate environment: ${(error as Error).message}`);return 2;}
+});

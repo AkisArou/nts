@@ -895,6 +895,7 @@
         "tooling/gate/environment-values.ts",
         "tooling/gate/environment.test.ts",
         "tooling/gate/environment.ts",
+        "tooling/gate/example-refusals.ts",
         "tooling/gate/exit.test.ts",
         "tooling/gate/fail-fast.ts",
         "tooling/gate/failure-identity.ts",
@@ -986,7 +987,6 @@
         "tooling/gate/oracle-entry-audit.ts",
         "tooling/gate/oracle-entry-options.ts",
         "tooling/gate/oracle-entry-sessions.test.ts",
-        "tooling/gate/oracle-entry.ts",
         "tooling/gate/oracle-record-identities.test.ts",
         "tooling/gate/oracle-record-identities.ts",
         "tooling/gate/oracle-record-owed.test.ts",
@@ -1326,7 +1326,6 @@
         "tooling/records/memory-census.ts",
         "tooling/records/native-counts.test.ts",
         "tooling/records/native-counts.ts",
-        "tooling/records/outcomes-recorder-fixture.ts",
         "tooling/records/pending.test.ts",
         "tooling/records/pending.ts",
         "tooling/records/record-composition.test.ts",
@@ -1617,7 +1616,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:66f5a4569da3f3a276ea54bc313bfc428308d76a4c8840253f4107d64ac2bda7"
+      "source": "sha256:ef6e7cb4b4ccd5e1895a79d924f459f64245b6045323ac426c4eb49b71d6ab1f"
     }
   }
 }
