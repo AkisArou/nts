@@ -237,9 +237,10 @@ test("a direct build and doctests selection compiles both profiles before step s
     build: (args, env, cwd) => build(args, env, cwd, {
       remove: file => f.files.rmSync(file, { force: true }),
       async admit(target) { assert.equal(target, f.target); },
+      verifySources(cwd) { assert.equal(cwd, f.tree); },
       cargo(args, options) {
         own(options?.env ?? {});
-        assert.deepEqual(args, ["build", "--profile", "release"]);
+        assert.deepEqual(args, ["build", "--profile", "release", "--message-format=json-render-diagnostics"]);
         calls.push("release compiler");
         return { status: 0, signal: null, stdout: "", stderr: "", output: [], pid: 0 };
       },

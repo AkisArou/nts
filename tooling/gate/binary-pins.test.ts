@@ -44,10 +44,15 @@ test('the nightly build selection builds nts-bench and the pin includes its dige
     remove:()=>assert.fail('no doctest receipt for these plans'),
     admit:async()=>assert.fail('no doctest build to admit'),
     runTests:async()=>assert.fail('no doctest prerequisites for these plans'),
+    verifySources:(cwd,stdout)=>{
+      assert.equal(cwd,f.cache);
+      assert.match(stdout,/compiler-artifact/);
+    },
     cargo:args=>{
-      assert.deepEqual(args,['build','--profile','release'],'the complete release workspace supplies the nightly pair');
+      assert.deepEqual(args,['build','--profile','release','--message-format=json-render-diagnostics'],'the complete release workspace supplies the nightly pair');
       writeFileSync(bench,'count executable');
-      return {status:0,signal:null,pid:1,stdout:'',stderr:'',output:[]};
+      const artifact={reason:'compiler-artifact',target:{name:'nts-bench',kind:['bin']},executable:bench};
+      return {status:0,signal:null,pid:1,stdout:JSON.stringify(artifact),stderr:'',output:[]};
     },
   };
   assert.equal(existsSync(bench),false);

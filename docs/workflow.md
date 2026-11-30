@@ -153,10 +153,11 @@ emits no path watch. Landing estimates use compile readers from the same
 committed endpoints that select the checks. A path the Rust tests read at run
 time owes the tests alone, through `tooling/gate/rust-runtime-inputs.json`'s
 declarations and the modules they import, walked fresh like any step's entries.
-Changes to Cargo build scripts, their incorporated modules and recipes owe
-`cargo-watch-parity` before landing. It compiles the workspace with the
-shared Rust test profile and compares the selector's decoded readers with
-the watches and dep-info reported by that Cargo invocation.
+Changes to Cargo manifests, build scripts, and incorporated modules and
+recipes owe `cargo-watch-parity` before landing. It compiles the workspace
+with the shared Rust test profile and compares the selector's decoded
+readers with the watches and dep-info reported by that Cargo invocation.
+The build checks both binaries' dep-info against their commit's source roots.
 Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 

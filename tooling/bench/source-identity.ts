@@ -95,12 +95,19 @@ export function uncoveredDepInfo(depInfo: string, binary: SourceBinary, text = r
     .filter((path) => !within(path, roots) && !within(path, pinned)).sort();
 }
 
+/** The build treats a proven uncovered source as a red verdict. */
+export class UncoveredBinaryInputs extends ToolingInstrumentError {
+  constructor(which:SourceBinary,paths:readonly string[]){
+    super("tooling-setup",
+      `${which} reads files outside its source roots (tooling/cli/source-roots.txt): ${paths.slice(0, 8).join(", ")}${paths.length > 8 ? ", ..." : ""}`);
+  }
+}
+
 /** A binary's own dep-info (`<binary>.d` beside it) must name nothing its digest misses. */
 export function requireCoveredDepInfo(binary: string, which: SourceBinary, root:string, commit:string): void {
   const file = binary + ".d";
   if (!existsSync(file)) throw new ToolingInstrumentError("tooling-setup", `${file} is missing: the dep-info Cargo writes beside ${which} says what its digest must cover`);
   const {text,read}=committedRecipe(root,commit);
   const uncovered = uncoveredDepInfo(readFileSync(file, "utf8"), which,text,read);
-  if (uncovered.length) throw new ToolingInstrumentError("tooling-setup",
-    `${which} reads files outside its source roots (tooling/cli/source-roots.txt): ${uncovered.slice(0, 8).join(", ")}${uncovered.length > 8 ? ", ..." : ""}`);
+  if (uncovered.length) throw new UncoveredBinaryInputs(which,uncovered);
 }

@@ -1,24 +1,48 @@
 // Compiler builds and doctest prerequisite compilation share one admitted
 // build lifetime. Listing examples builds their exact Cargo graph without
 // executing or compiling the examples themselves.
+import {execFileSync} from 'node:child_process';
 import {rmSync} from 'node:fs';
-import {join,resolve} from 'node:path';
+import {isAbsolute,join,resolve} from 'node:path';
 import {cargoSync} from './cargo.ts';
 import {DiskCapacity} from './disk-capacity.ts';
 import {runTestProfile} from './test-profile.ts';
 import {runAsCommand,isCommandExit} from '../differential/command-entry/main.ts';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
+import {gitArguments} from './git-arguments/main.ts';
+import {requireCoveredDepInfo,UncoveredBinaryInputs} from '../bench/source-identity.ts';
 
 type BuildEffects = {
   remove: (file:string)=>void;
   admit:(target:string,what:string,env:NodeJS.ProcessEnv)=>Promise<void>;
   cargo:typeof cargoSync;
+  verifySources:(cwd:string,stdout:string)=>void;
   runTests:typeof runTestProfile;
 };
+function verifySources(cwd:string,stdout:string):void{
+  const revision=execFileSync('git',gitArguments(['rev-parse','HEAD']),{cwd,encoding:'utf8'}).trim();
+  const names=['nts','nts-bench'] as const;
+  const executables=new Map<string,string>();
+  for(const line of stdout.split('\n')){
+    if(!line.startsWith('{'))continue;
+    const row=JSON.parse(line) as {reason?:string;target?:{name:string;kind:string[]};executable?:string|null};
+    if(row.reason!=='compiler-artifact'||!row.target?.kind.includes('bin')||!names.some(name=>name===row.target?.name))continue;
+    const {name}=row.target;
+    if(!row.executable||!isAbsolute(row.executable)||executables.has(name))
+      throw new ToolingInstrumentError('tooling-setup','build: invalid Cargo executable receipt for '+name);
+    executables.set(name,row.executable);
+  }
+  for(const name of names){
+    const executable=executables.get(name);
+    if(!executable)throw new ToolingInstrumentError('tooling-setup','build: Cargo reported no executable for '+name);
+    requireCoveredDepInfo(executable,name,cwd,revision);
+  }
+  console.log('Binary source coverage: nts and nts-bench at '+revision);
+}
 const liveBuildEffects: BuildEffects = {
   remove: file => rmSync(file,{force:true}),
   admit: (target,what,env) => new DiskCapacity({env}).admit(target,what),
-  cargo:cargoSync, runTests:runTestProfile,
+  cargo:cargoSync, verifySources, runTests:runTestProfile,
 };
 
 export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),effects=liveBuildEffects):Promise<number>{
@@ -40,9 +64,17 @@ export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process
   // The build's target filesystem must be above its floor (statfs).
   if(profile==='nts-dev'||preparation)await effects.admit(resolve(cwd,env.CARGO_TARGET_DIR??'target'),'the '+profile+' build',env);
   if(!rest.includes('--no-compiler')){
-    const ran=effects.cargo(['build','--profile',profile!],{cwd,env,stdio:'inherit'});
+    const ran=effects.cargo(['build','--profile',profile!,'--message-format=json-render-diagnostics'],
+      {cwd,env,encoding:'utf8',stdio:['inherit','pipe','inherit'],maxBuffer:64<<20});
     if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
+    for(const line of ran.stdout.split('\n'))if(line&&!line.startsWith('{'))console.log(line);
     if(ran.status!==0)return ran.status??2;
+    try{effects.verifySources(cwd,ran.stdout);}
+    catch(error){
+      if(!(error instanceof UncoveredBinaryInputs))throw error;
+      console.error(error.message);
+      return 1;
+    }
   }
   return preparation?await effects.runTests('doctests-build',[],env,cwd,{artifacts:preparation}):0;
 }

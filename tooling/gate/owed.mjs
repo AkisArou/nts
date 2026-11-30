@@ -2506,7 +2506,7 @@ export function owed(changes,options,observations=selectorObservations(options))
   let ordinary = false;
   for (const change of changes) {
     const { path, added = false } = change;
-    if (observations.cargoWatchProducers().has(path))
+    if (/(?:^|\/)Cargo\.toml$/.test(path)||observations.cargoWatchProducers().has(path))
       add("a Cargo watch producer",path,["cargo-watch-parity"],{precise:true,wide:true});
     const ownCrate = observations.rustSourceCrate(path);
     const compileReaders = covering(observations.rustCompileInputs(), path);
