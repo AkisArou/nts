@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync,
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync,
   symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { DISK_TRASH, reclaimDisk, type ReclaimOptions } from "../gate/disk-reclamation.ts";
+import { GateResource } from "../gate/gate-resource.ts";
+import { hostObservations } from "../gate/host-observations.ts";
+import { ownMemory } from "../gate/test-memory.ts";
 import { testScratch } from "../gate/test-scratch.ts";
 import { spawnTest } from "../gate/test-wait.ts";
 import { writeWorkerPresence } from "../landing/pool-presence.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { attachedWorkers, checkCitations, checkLegacyPool, citations, copyPayload, directoryCounts, reportSurvey,
-  scratchOmissions, verifyCopy } from "./move-data.ts";
+  scratchOmissions, stageData, verifyCopy } from "./move-data.ts";
 import type { IssueScratchObservations } from "./issue-scratch.ts";
+import { layout } from "./layout.ts";
+import { pinnedGate } from "./measure.ts";
 
 test("the survey reports three binds and a partial pool measurement without writing", t => {
   const root = testScratch(t, "move-data-survey");
@@ -62,6 +68,167 @@ test("rsync and the independent counts accept a verified copy and preserve links
   assert.deepEqual(verifyCopy(source, destination), { entries: 4n, bytes: 10n });
   assert.equal(statSync(join(destination, "file")).ino, statSync(join(destination, "hard")).ino);
   assert.equal(readlinkSync(join(destination, "sym")), "file");
+});
+
+function stageFixture(t: TestContext, path: "nts-full-check/tree" | "nts-full-check/target") {
+  const repo = scratchRepo(t, "move-data-stage"), cache = join(repo.dir, "cache"), data = join(repo.dir, "data");
+  const commit = repo.commit({ "Cargo.toml": "[workspace]\n" }, "build policy");
+  const paths = layout(cache), source = join(cache, path);
+  const target = source === paths.tree ? join(source, "target") : source;
+  const backup = join(repo.dir, "backup"), destination = join(data, path), sibling = source + ".move-data-backup";
+  const pool = join(repo.dir, "pool"), debug = join(target, "debug"), artifact = join(debug, "artifact");
+  for (const directory of [paths.tree, data, pool]) mkdirSync(directory, { recursive: true });
+  const populate = () => {
+    mkdirSync(debug, { recursive: true });
+    writeFileSync(artifact, "obsolete output");
+  };
+  populate();
+  const host = hostObservations(ownMemory(join(repo.dir, "observations")));
+  const reclaim: ReclaimOptions = {
+    pool: { dir: pool, git: { root: repo.root, env: repo.env } }, host,
+    services: [{ tree: paths.tree, target, service: true }],
+    watermarks: { lowBytes: 1, highBytes: 2 }, freeBytes: () => 0, protectedRoots: () => [], ownership: () => {},
+  };
+  const request = { path, cache, data, device: statSync(data).dev, backup };
+  const guards = { quiescent: () => {}, assertUnused: () => {}, omissions: () => [] };
+  return { repo, commit, paths, source, target, destination, backup, sibling, debug, artifact, reclaim, request, guards, populate };
+}
+
+for (const path of ["nts-full-check/tree", "nts-full-check/target"] as const) {
+  test(`staging ${path} excludes the reclaimer and full-check writer through cutover`, t => {
+    const f = stageFixture(t, path);
+    const unheld = reclaimDisk(f.reclaim);
+    assert.deepEqual(unheld.removed.map(row => row.root), [f.debug], JSON.stringify(unheld));
+    assert.equal(existsSync(f.artifact), false);
+    f.populate();
+    const inode = statSync(f.source).ino;
+    const nodeInstallations = join(f.repo.dir, "node-installations");
+    const nodeBin = join(nodeInstallations, process.versions.node, "bin");
+    mkdirSync(nodeBin, { recursive: true });
+    symlinkSync(process.execPath, join(nodeBin, "node"));
+    const gate = pinnedGate(f.paths, f.repo.root, () => {}, {
+      nodeInstallations, env: f.repo.env, pin: () => process.versions.node, host: f.reclaim.host,
+    });
+    const assertRetained = () => {
+      const held = reclaimDisk(f.reclaim);
+      assert.deepEqual(held.removed, []);
+      assert.ok(held.kept.some(row => row.root === f.debug && row.reason === "tree resource lock is held"), JSON.stringify(held));
+      assert.equal(readFileSync(f.artifact, "utf8"), "obsolete output");
+    };
+    const observed: string[] = [];
+    const result = stageData(f.request, f.guards, run => (tool, args) => {
+      const output = run(tool, args);
+      if (tool === "rsync" && args.includes("--fsync")) {
+        observed.push("copy");
+        assertRetained();
+        assert.throws(() => gate.steps(f.commit), { message: "full-check gate tree is in use: " + f.paths.tree });
+      } else if (tool === "rsync") {
+        observed.push("verify");
+        assertRetained();
+      } else if (args.includes("--exchange")) {
+        observed.push("exchange");
+        assert.equal(statSync(f.source).mode & 0o777, 0);
+        const movedTarget = path === "nts-full-check/tree" ? join(f.sibling, "target") : f.sibling;
+        const held = reclaimDisk({ ...f.reclaim,
+          services: [...f.reclaim.services, { tree: f.paths.tree, target: movedTarget, service: true }],
+        });
+        assert.deepEqual(held.removed, []);
+        assert.ok(held.kept.some(row => row.root === join(movedTarget, "debug") &&
+          row.reason === "tree resource lock is held"), JSON.stringify(held));
+        assert.equal(readFileSync(join(movedTarget, "debug/artifact"), "utf8"), "obsolete output");
+      }
+      return output;
+    });
+    try {
+      assert.deepEqual(observed, ["copy", "verify", "exchange"]);
+      assert.deepEqual(result.counts, verifyCopy(f.backup, f.destination));
+      assert.equal(statSync(f.backup).ino, inode);
+      assert.equal(statSync(f.source).mode & 0o777, 0);
+      assert.equal(existsSync(f.sibling), false);
+    } finally { chmodSync(f.source, 0o700); }
+    assert.deepEqual(readdirSync(f.source), []);
+    const released = GateResource.tryAcquire(f.paths.tree + ".lock");
+    assert.ok(released);
+    released.close();
+  });
+}
+
+test("staging refuses an active detached trash drain by path before copying", t => {
+  const f = stageFixture(t, "nts-full-check/tree");
+  // A different mount ID on the same device places the reclaimer's trash
+  // beside the profile, inside the tree the owner is about to stage.
+  const disk = (path: string) => {
+    const mount = path === f.paths.home || path.startsWith(f.paths.home + "/") ? f.paths.home : "/";
+    return { ...f.reclaim.host.disk(path), mount,
+      mountIdentity: { id: mount === "/" ? "1" : "2", device: "0:1", aliases: ["/", f.paths.home], descendants: [] } };
+  };
+  const trash = join(f.target, DISK_TRASH);
+  let attempted = false;
+  const report = reclaimDisk({ ...f.reclaim, host: { ...f.reclaim.host, disk },
+    removePayload(payload, _kind, remove) {
+      assert.ok(payload.startsWith(trash + "/"));
+      assert.throws(() => stageData(f.request, f.guards), { message: "pending disk reclamation trash: " + trash });
+      assert.equal(existsSync(f.destination), false);
+      assert.equal(existsSync(f.backup), false);
+      attempted = true;
+      remove();
+    },
+  });
+  assert.ok(attempted, JSON.stringify(report));
+  assert.deepEqual(report.removed.map(row => row.root), [f.debug], JSON.stringify(report));
+});
+
+test("a partial destination is named and retained on retry", t => {
+  const f = stageFixture(t, "nts-full-check/target");
+  mkdirSync(f.destination, { recursive: true });
+  const partial = join(f.destination, "partial");
+  writeFileSync(partial, "keep");
+  const error = { message: "staging destination already exists: " + f.destination + ". Move it aside before retrying." };
+  assert.throws(() => stageData(f.request, f.guards), error);
+  assert.throws(() => copyPayload(f.source, f.destination), error);
+  assert.equal(readFileSync(partial, "utf8"), "keep");
+  assert.ok(existsSync(f.artifact));
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("failed verification leaves the original inode in place and the stage available for inspection", t => {
+  const f = stageFixture(t, "nts-full-check/target");
+  const inode = statSync(f.source).ino;
+  const staged = join(f.destination, "debug/artifact");
+  assert.throws(() => stageData(f.request, f.guards, run => (tool, args) => {
+    const output = run(tool, args);
+    if (tool === "rsync" && args.includes("--fsync")) writeFileSync(staged, "damaged output!");
+    return output;
+  }), /checksum verification differs/);
+  assert.equal(readFileSync(staged, "utf8"), "damaged output!");
+  assert.equal(statSync(f.source).ino, inode);
+  assert.equal(readFileSync(f.artifact, "utf8"), "obsolete output");
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("an existing cutover sibling is refused by name and preserved", t => {
+  const f = stageFixture(t, "nts-full-check/tree");
+  mkdirSync(f.sibling);
+  const held = join(f.sibling, "original-data");
+  writeFileSync(held, "keep");
+  assert.throws(() => stageData(f.request, f.guards), { message: "unfinished move at " + f.sibling });
+  assert.equal(readFileSync(held, "utf8"), "keep");
+  assert.equal(existsSync(f.destination), false);
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("a late backup collision restores the original without replacing the backup", t => {
+  const f = stageFixture(t, "nts-full-check/target");
+  const inode = statSync(f.source).ino;
+  assert.throws(() => stageData(f.request, f.guards, run => (tool, args) => {
+    if (tool === "mv" && args.includes("--update=none-fail")) mkdirSync(f.backup);
+    return run(tool, args);
+  }), (error: unknown) => error instanceof Error && error.message.includes(f.backup));
+  assert.equal(statSync(f.source).ino, inode);
+  assert.equal(readFileSync(f.artifact, "utf8"), "obsolete output");
+  assert.deepEqual(readdirSync(f.backup), []);
+  assert.equal(existsSync(f.sibling), false);
+  assert.deepEqual(verifyCopy(f.source, f.destination), { entries: 3n, bytes: 15n });
 });
 
 const stamp = 1_000_000_000;
@@ -121,7 +288,9 @@ test("the independent count refuses an extra zero-byte destination entry", t => 
 
 test("sweep judgments omit only eligible top-level folders from the verified scratch copy", t => {
   const root = testScratch(t, "move-data-sweep");
-  const source = join(root, "source"), destination = join(root, "destination");
+  const cache = join(root, "cache"), data = join(root, "data"), path = "nts-scratch";
+  const source = join(cache, path), destination = join(data, path), backup = join(root, "backup");
+  mkdirSync(data);
   const day = 86_400_000, now = Date.parse("2026-11-30T12:00:00Z");
   for (const name of ["900", "901", "902", "other", "other/900"]) {
     const path = join(source, name);
@@ -138,9 +307,18 @@ test("sweep judgments omit only eligible top-level folders from the verified scr
   const omitted = scratchOmissions(source, { now, display: path => path, open: [], observe,
     openIssues: () => [], readOpenIssues: () => [] }).map(row => row.name);
   assert.deepEqual(omitted, ["900"]);
-  copyPayload(source, destination, omitted);
-  assert.deepEqual(verifyCopy(source, destination, omitted), { entries: 5n, bytes: 0n });
-  assert.ok(existsSync(join(source, "900")));
+  let checks = 0;
+  const result = stageData({ path, cache, data, device: statSync(data).dev, backup }, {
+    quiescent(origin, scratch) { assert.equal(origin, source); assert.ok(scratch); checks++; },
+    assertUnused() {},
+    omissions: () => omitted,
+  });
+  try {
+    assert.equal(statSync(source).mode & 0o777, 0);
+    assert.deepEqual(result.counts, { entries: 5n, bytes: 0n });
+    assert.equal(checks, 2);
+  } finally { chmodSync(source, 0o700); }
+  assert.ok(existsSync(join(backup, "900")));
   assert.ok(existsSync(join(destination, "other/900")));
   assert.ok(!existsSync(join(destination, "900")));
 });

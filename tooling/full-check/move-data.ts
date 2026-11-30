@@ -1,9 +1,11 @@
 // Owner-operated data move. The default only inventories the host.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { DISK_TRASH } from "../gate/disk-reclamation.ts";
+import { GateResource } from "../gate/gate-resource.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { sharedCheckout, worktrees } from "../landing/git.ts";
@@ -56,15 +58,14 @@ Full check
   systemctl --user list-units 'nts-full-check*' --all --plain --no-legend
 Stop remaining active units by exact name printed in the plan, including
 gate, records, bench, count, disk census and any measurement scope. Hold
-manual full-check launches and conflicting reclamation during cutover.
+manual full-check launches through the mount checks.
 Save the original unit files, overrides and schedule.
 
-  node tooling/full-check/move-data.ts --stage nts-full-check/tree
-  node tooling/full-check/move-data.ts --stage nts-full-check/target
-  node tooling/full-check/move-data.ts --verify nts-full-check/tree
-  node tooling/full-check/move-data.ts --verify nts-full-check/target
+  mkdir -m 0700 -- "$backup_parent"
+  node tooling/full-check/move-data.ts --stage nts-full-check/tree --backup "$backup_parent/tree"
+  node tooling/full-check/move-data.ts --stage nts-full-check/target --backup "$backup_parent/target"
 
-Cut over both paths with the bind commands below. Use the pinned Node and
+Bind both paths with the commands below. Use the pinned Node and
 the saved schedule when reinstalling. This example uses the 03:00 schedule.
   node tooling/full-check/unit.ts --install --nightly-at=03:00
   systemctl --user start nts-full-check.service nts-full-check-count.timer nts-full-check-disk-census.timer
@@ -83,14 +84,14 @@ before its service. Stop only these exact names, after workers drain.
   systemctl --user stop nts-full-check-count.timer nts-full-check-disk-census.timer
   systemctl --user stop UNIT
 Hold manual launches, editors and shells that could write scratch. Stage
-and verify reject active writer units, attached/unconfirmed pool workers,
+rejects active writer units, attached/unconfirmed pool workers,
 process and unit users of the source, and mount boundaries. Keep dispatch
 paused through the mount and citation check. The controller and gate can
 continue during scratch cutover if they have no scratch users.
 
   node tooling/full-check/move-data.ts --citations > "$citation_baseline"
-  node tooling/full-check/move-data.ts --stage nts-scratch
-  node tooling/full-check/move-data.ts --verify nts-scratch
+  mkdir -m 0700 -- "$backup_parent"
+  node tooling/full-check/move-data.ts --stage nts-scratch --backup "$backup_parent/nts-scratch"
 Use a citation_baseline outside the moved root. The tool runs the existing
 issue-scratch judgment and omits only currently sweepable, uncited folders.
 Unknown folder observations leave those folders in the copy. An unavailable
@@ -103,20 +104,26 @@ check recorded digests through the original prefix. Restore previously
 active services and timers by exact name once checks pass.
   systemctl --user start UNIT
 
-Bind cutover, after successful verification
+Bind cutover, after successful staging
 The copy preserves metadata, hard links and sparseness. An empty rsync
 checksum comparison and independent logical byte and entry counts must
-agree. A failed stage may leave a partial destination. Move it aside
-before retrying. Keep all writers quiescent through these steps.
+agree. Each stage verifies its copy, atomically exchanges the origin with
+an empty mode-000 sibling, then renames the original to the requested
+backup path. For both full-check paths it holds the tree resource lock
+(~/.cache/nts-full-check/tree.lock) from preflight through the final rename.
+Use a physical backup parent on the
+origin's device, outside the moved directories. Keep all writers quiescent
+through the mount checks.
+A failed stage may leave a partial destination. The next stage refuses
+that path. Move it aside before retrying. Staging deletes no payload data.
+If interrupted during cutover, inspect the origin, its .move-data-backup
+sibling and the requested backup before retrying. The sibling may hold
+the original and staging refuses to reuse it.
+Use --verify PATH for a checksum and count check of an existing copy
+while the origin is still in place.
   sync -f /mnt/nts-data
   df -B1 / /mnt/nts-data
-  mkdir -m 0700 -- "$backup_parent"
-For each path set origin, destination and a unique backup under backup_parent.
-Check the backup is absent, physical and on the origin's device.
-  stat -c '%d' -- "$origin" "$backup_parent"
-  test ! -e "$backup" && test ! -L "$backup"
-  mv -T --no-copy -- "$origin" "$backup"
-  mkdir -m 000 -- "$origin"
+For each path set origin and destination as printed by the survey.
 As root, save /etc/fstab to a unique backup, then add the exact row from
 the survey. The binds use nofail so an unavailable data drive permits boot.
 The mode-000 placeholder prevents ordinary writes without the bind.
@@ -157,8 +164,8 @@ unit files and schedule before reopening dispatch. Keep the data copy
 until the owner accepts the rollback.
 `;
 
-function command(tool: string, args: string[], codes = [0], cwd = "/"): string {
-  const result = spawnSync(tool, args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
+function command(tool: string, args: string[], codes = [0], cwd = "/", lock?: GateResource): string {
+  const result = spawnSync(tool, args, { cwd, encoding: "utf8", maxBuffer: 64 << 20, stdio: lock?.stdio("pipe") });
   if (result.error || result.status === null || !codes.includes(result.status))
     throw Error(`${tool} ${args[0]}: ${result.error?.message ?? (result.stderr.trim() || result.signal || result.status)}`);
   return result.stdout;
@@ -305,8 +312,8 @@ export function reportSurvey(survey: Survey, omissions: () => string[], log: (li
   function move(path: string, phase: string, bytes: bigint): void {
     const { source, destination, fstab } = mapping(path, cache, data);
     log(`${phase} | ${bytes} allocated bytes to copy | ${source} -> ${destination}`);
-    log(`  stage and verify: --stage ${shellQuote(path)}; --verify ${shellQuote(path)}`);
-    log(`  rename origin to root-drive backup; create mountpoint; fstab: ${fstab}`);
+    log(`  copy, verify and prepare mountpoint with --stage ${shellQuote(path)} --backup BACKUP`);
+    log(`  fstab: ${fstab}`);
     log(`  owner as root: mount ${shellQuote(source)}; verify cutover; retire backup after acceptance`);
   }
   let fullBytes = 0n;
@@ -385,13 +392,23 @@ function excludes(omitted: readonly string[]): string[] {
   });
 }
 
-export function copyPayload(source: string, destination: string, omitted: readonly string[] = []): void {
-  mkdirSync(destination);
-  command("rsync", [...rsyncFlags, "--fsync", ...excludes(omitted), "--", source + "/", destination + "/"]);
+function refusePartial(destination: string): never {
+  throw Error(`staging destination already exists: ${destination}. Move it aside before retrying.`);
 }
 
-export function verifyCopy(source: string, destination: string, omitted: readonly string[] = []): { entries: bigint; bytes: bigint } {
-  const differences = command("rsync", [...rsyncFlags, "--dry-run", "--itemize-changes", "--out-format=%i %n%L",
+type Transfer = (tool: "rsync" | "mv", args: string[]) => string;
+
+export function copyPayload(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): void {
+  try { mkdirSync(destination); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") refusePartial(destination);
+    throw error;
+  }
+  run("rsync", [...rsyncFlags, "--fsync", ...excludes(omitted), "--", source + "/", destination + "/"]);
+}
+
+export function verifyCopy(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): { entries: bigint; bytes: bigint } {
+  const differences = run("rsync", [...rsyncFlags, "--dry-run", "--itemize-changes", "--out-format=%i %n%L",
     ...excludes(omitted), "--", source + "/", destination + "/"]);
   if (differences) throw Error("checksum verification differs:\n" + differences.slice(0, 2000));
   const left = directoryCounts(source, omitted), right = directoryCounts(destination);
@@ -400,39 +417,116 @@ export function verifyCopy(source: string, destination: string, omitted: readonl
   return right;
 }
 
-function stage(repo: string, path: string, copy: boolean): void {
-  const device = dataDevice(), rootDevice = statSync(cache).dev;
-  const { source, destination, fstab } = mapping(path);
+function assertNoPendingTrash(target: string): void {
+  // Detachment takes the tree lock. An existing trash entry may already be
+  // draining under its own owner, so its enclosing target cannot be copied.
+  if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) return;
+  const trash = join(target, DISK_TRASH);
+  const info = lstatSync(trash, { throwIfNoEntry: false });
+  if (info && (!info.isDirectory() || readdirSync(trash).length))
+    throw Error("pending disk reclamation trash: " + trash);
+}
+
+function sameInode(path: string, expected: { dev: number; ino: number }): boolean {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return info?.dev === expected.dev && info.ino === expected.ino;
+}
+
+function moveAside(source: string, sibling: string, backup: string, run: Transfer): void {
+  const original = lstatSync(source);
+  // A cross-parent exchange would need write access to the placeholder to
+  // change its '..'. Within the same parent it can already have mode 000.
+  mkdirSync(sibling, { mode: 0 });
+  const placeholder = lstatSync(sibling);
+  const exchange = () => run("mv", ["-T", "--exchange", "--no-copy", "--", source, sibling]);
+  try {
+    chmodSync(sibling, 0);
+    exchange();
+    run("mv", ["-T", "--no-copy", "--update=none-fail", "--", sibling, backup]);
+  } catch (error) {
+    try {
+      if (sameInode(source, placeholder) && sameInode(sibling, original)) exchange();
+      if (sameInode(sibling, placeholder)) rmdirSync(sibling);
+    } catch (restoreError) {
+      throw Error(`cutover failed (${String(error)}). Recovery failed (${String(restoreError)}). Inspect ${source}, ${sibling} and ${backup}.`);
+    }
+    throw error;
+  }
+}
+
+type StageRequest = { path: string; cache: string; data: string; device: number; backup?: string };
+type StageGuards = {
+  quiescent(source: string, scratch: boolean): void;
+  assertUnused(path: string): void;
+  omissions(): readonly string[];
+};
+
+export function stageData({ path, cache, data, device, backup }: StageRequest, guards: StageGuards,
+  wrapTransfer: (run: Transfer) => Transfer = run => run): {
+  source: string; destination: string; fstab: string; counts: ReturnType<typeof verifyCopy>;
+} {
   const scratch = path === SCRATCH;
   if (!scratch && !fullCheckPaths.includes(path)) throw Error("not a full-check path or the scratch root: " + path);
-  checkLegacyPool(cache, mountTargets());
-  function quiescent(): void {
-    const units = phaseUnits(activeUnits(), scratch);
-    if (units.length) throw Error("quiesce these units first: " + units.join(" "));
-    if (scratch) {
-      const workers = attachedWorkers(worktrees({ root: repo }));
-      if (workers.length) throw Error("drain attached or unconfirmed pool workers: " + workers.join(", "));
+  const { source, destination, fstab } = mapping(path, cache, data);
+  const tree = layout(cache).tree;
+  const resource = scratch ? null : GateResource.tryAcquire(tree + ".lock");
+  if (!scratch && !resource) throw Error("tree resource lock is held: " + tree + ".lock");
+  try {
+    const run = wrapTransfer((tool, args) => command(tool, args, [0], "/", resource ?? undefined));
+    const sibling = source + ".move-data-backup";
+    if (lstatSync(sibling, { throwIfNoEntry: false })) throw Error("unfinished move at " + sibling);
+    const rootDevice = statSync(cache).dev;
+    if (!lstatSync(source).isDirectory() || realpathSync(source) !== source || statSync(source).dev !== rootDevice)
+      throw Error("source must be a physical root-drive directory: " + source);
+    if (!scratch) assertNoPendingTrash(source === tree ? join(tree, "target") : source);
+    guards.quiescent(source, scratch);
+    if (backup !== undefined) {
+      if (lstatSync(destination, { throwIfNoEntry: false })) refusePartial(destination);
+      if (backup === sibling) throw Error("backup path is reserved for cutover: " + sibling);
+      if (lstatSync(backup, { throwIfNoEntry: false })) throw Error("backup path already exists: " + backup);
+      const parent = dirname(backup);
+      if (realpathSync(parent) !== parent || statSync(parent).dev !== rootDevice ||
+          [...fullCheckPaths, SCRATCH].some(moved => backup.startsWith(join(cache, moved) + "/")))
+        throw Error("backup parent must be a physical root-drive directory outside the moved paths: " + parent);
     }
-    assertUnusedFolder(source);
-  }
-  if (!lstatSync(source).isDirectory() || realpathSync(source) !== source || statSync(source).dev !== rootDevice)
-    throw Error("source must be a physical root-drive directory: " + source);
-  quiescent();
-  const omitted = scratch ? liveOmissions(repo, cache, console.log) : [];
-  if (copy) {
-    mkdirSync(dirname(destination), { recursive: true });
-    if (realpathSync(dirname(destination)) !== dirname(destination) || statSync(dirname(destination)).dev !== device)
-      throw Error("destination parent must be on the data device: " + dirname(destination));
-    copyPayload(source, destination, omitted);
-  }
-  if (realpathSync(destination) !== destination || statSync(destination).dev !== device || !lstatSync(destination).isDirectory())
-    throw Error("destination must be a physical data-drive directory: " + destination);
-  assertUnusedFolder(destination);
-  const counts = verifyCopy(source, destination, omitted);
-  quiescent();
+    const omitted = scratch ? guards.omissions() : [];
+    if (backup !== undefined) {
+      mkdirSync(dirname(destination), { recursive: true });
+      if (realpathSync(dirname(destination)) !== dirname(destination) || statSync(dirname(destination)).dev !== device)
+        throw Error("destination parent must be on the data device: " + dirname(destination));
+      copyPayload(source, destination, omitted, run);
+    }
+    if (realpathSync(destination) !== destination || statSync(destination).dev !== device || !lstatSync(destination).isDirectory())
+      throw Error("destination must be a physical data-drive directory: " + destination);
+    guards.assertUnused(destination);
+    const counts = verifyCopy(source, destination, omitted, run);
+    guards.quiescent(source, scratch);
+    if (backup !== undefined) moveAside(source, sibling, backup, run);
+    return { source, destination, fstab, counts };
+  } finally { resource?.close(); }
+}
+
+function stage(repo: string, path: string, backup?: string): void {
+  const device = dataDevice();
+  checkLegacyPool(cache, mountTargets());
+  const { source, destination, fstab, counts } = stageData({ path, cache, data: DATA, device, backup }, {
+    quiescent(source, scratch) {
+      const units = phaseUnits(activeUnits(), scratch);
+      if (units.length) throw Error("quiesce these units first: " + units.join(" "));
+      if (scratch) {
+        const workers = attachedWorkers(worktrees({ root: repo }));
+        if (workers.length) throw Error("drain attached or unconfirmed pool workers: " + workers.join(", "));
+      }
+      assertUnusedFolder(source);
+    },
+    assertUnused: assertUnusedFolder,
+    omissions: () => liveOmissions(repo, cache, console.log),
+  });
   console.log(`Verified ${counts.bytes} logical bytes in ${counts.entries} entries from ${source} to ${destination}`);
+  if (backup === undefined) return;
+  console.log(`Moved the origin to ${backup} and installed the mode-000 mountpoint at ${source}`);
   console.log("Owner fstab row: " + fstab);
-  console.log("Owner as root after creating the empty mountpoint: mount " + shellQuote(source));
+  console.log("Owner as root: mount " + shellQuote(source));
 }
 
 export function citations(repo: string, sourceCache = cache): { paths: string[]; missing: string[] } {
@@ -474,14 +568,16 @@ export function checkCitations(repo: string, baseline: string, sourceCache = cac
 }
 
 function main(args: string[]): void {
-  const [mode = "--dry-run", value] = args;
+  const [mode = "--dry-run", value, option, backup] = args;
   if (args.length === 1 && mode === "--help") { process.stdout.write(HELP); return; }
   const repo = sharedCheckout();
   if (args.length <= 1 && mode === "--dry-run") plan(repo);
-  else if (args.length === 2 && value && (mode === "--stage" || mode === "--verify")) stage(repo, value, mode === "--stage");
+  else if (args.length === 4 && mode === "--stage" && value && option === "--backup" && backup)
+    stage(repo, value, resolve(backup));
+  else if (args.length === 2 && mode === "--verify" && value) stage(repo, value);
   else if (args.length === 1 && mode === "--citations") process.stdout.write(JSON.stringify(citations(repo), null, 2) + "\n");
   else if (args.length === 2 && value && mode === "--check-citations") checkCitations(repo, resolve(value));
-  else throw Error("usage: move-data.ts [--help | --dry-run | --stage PATH | --verify PATH | --citations | --check-citations FILE]");
+  else throw Error("usage: move-data.ts [--help | --dry-run | --stage PATH --backup BACKUP | --verify PATH | --citations | --check-citations FILE]");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
