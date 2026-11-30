@@ -88,6 +88,7 @@ exec node tooling/bench/native-counts.ts
 `);
   old.git(['add','-A'],history);
   const previous=old.commit({
+    'Cargo.lock':'# fixture lockfile\n',
     'tooling/gate/run.mjs':'throw Error("the historical runner cannot pin nts-bench");\n',
     'tooling/gate/build.ts':'throw Error("the historical build recipe cannot prepare a seed");\n',
     'tooling/bench/count-driver.ts':'// The count executable supplies the counts for this fixture.\n',
@@ -126,7 +127,7 @@ import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {admittedEntry} from ${JSON.stringify(pathToFileURL(join(gate,'memory-ledger.ts')).href)};
 assert.equal(process.cwd(),${JSON.stringify(tree)});
-assert.deepEqual(process.argv.slice(2),['build','--profile','release']);
+assert.deepEqual(process.argv.slice(2),['build','--profile','release','--message-format=json-render-diagnostics']);
 assert.equal(process.env.NTS_GATE_STEP,undefined);
 const reservation=admittedEntry(process.env.NTS_MEMORY_LEDGER,process.env.NTS_MEMORY_RESERVATION);
 assert.match(reservation?.what??'',/^pinned compiler preparation /);
@@ -134,6 +135,13 @@ const release=join(process.env.CARGO_TARGET_DIR,'release');
 mkdirSync(release,{recursive:true});
 writeFileSync(join(release,'nts'),'compiler');
 copyFileSync(${JSON.stringify(bench)},join(release,'nts-bench'));
+for (const name of ['nts','nts-bench']) {
+  const executable=join(release,name);
+  const inputs=[join(process.cwd(),'Cargo.lock')];
+  if(name==='nts-bench')inputs.push(join(process.cwd(),'tooling/bench/src/main.rs'));
+  writeFileSync(executable+'.d',executable+': '+inputs.join(' ')+'\\n');
+  console.log(JSON.stringify({reason:'compiler-artifact',target:{name,kind:['bin']},executable}));
+}
 `));
   chmodSync(cargo,0o755);
 
