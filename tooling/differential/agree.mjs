@@ -100,7 +100,6 @@ import {reportCheckFailure,checkFailurePolicy,decodeCheck,Outcome} from "./check
 import {backendExamples, exampleVerdict} from "./backend-examples.ts";
 import {failureIdentityFrame} from "../gate/failure-identity.ts";
 export { Outcome } from "./check-report.ts";
-import { comparisonOracleRoot } from "./legacy-oracle-root.ts";
 import { pendingContradiction } from "./oracle-records.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
 import { reserveJob } from "../gate/memory-ledger.ts";
@@ -396,11 +395,6 @@ await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracl
 // context (childTemporary), so what a check starts holds to it.
 mkdirSync(join(CACHE, "tmp"), { recursive: true });
 const { env, dir: scratch } = childTemporary({ ...process.env, NTS_CHECKERS: "1" }, join(CACHE, "tmp"), "run-");
-let oracleRoot;
-try { oracleRoot = comparisonOracleRoot(ROOT, binaries, join(CACHE, "tmp")); }
-catch (error) {if(isCommandExit(error))throw error; console.log(`  NOT MEASURED: oracle compatibility: ${error.message}`); exitCommand(2); }
-registerCommandCloser('agreement oracle root',{close:()=>oracleRoot.dispose()});
-if (oracleRoot.legacy) console.log("  legacy oracle view: comparison-private checkout; removed after this run");
 registerCommandCloser('scratch differential/agree.mjs',{close:()=>rmSync(scratch,{recursive:true,force:true})});
 
 /** One `nts check`, classified. */
@@ -408,12 +402,11 @@ const check = async (pinned, example) => {
   const checkEnv = {...env, NTS_GATE_CASE_BINARY_SHA: pinned.hash};
   delete checkEnv.NTS_GATE_STEP_RESULT;
   try {
-    const root = oracleRoot.forBinary(binaries[pins.indexOf(pinned)]);
     // A case past its bound is a recorded timeout, and the next example runs.
     const {record, incomplete} = await runCheck(pinned.pinned, join("tests/programs", example, "tsconfig.json"), {
-      cwd: root, env: checkEnv, timeoutOutcome: true,
+      cwd: ROOT, env: checkEnv, timeoutOutcome: true,
     });
-    const contradiction = record.outcome === Outcome.PENDING ? pendingContradiction(root, `tests/programs/${example}`) : null;
+    const contradiction = record.outcome === Outcome.PENDING ? pendingContradiction(ROOT, `tests/programs/${example}`) : null;
     if (contradiction) return unmeasuredRecord(null, new Error(contradiction));
     return {...record, incomplete};
   } catch (error) {if(isCommandExit(error))throw error; return unmeasuredRecord(null, error); }

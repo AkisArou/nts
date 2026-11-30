@@ -1,4 +1,3 @@
-import {gitArguments} from "../gate/git-arguments/main.ts";
 // The tracked authority is one record per fixture, plus the generator header.
 // A flat table is an interchange value in memory, never a second authority.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +7,6 @@ import {dataDirectory} from "../gate/reader-inputs/main.ts";
 import {createHash} from "node:crypto";
 import {homedir} from "node:os";
 import type {OracleBudget} from "./oracle-runtime.ts";
-import { execFileSync } from "node:child_process";
 import {RECORDS,GENERATOR,recordPath} from './oracle-record-paths.ts';
 export {RECORDS,GENERATOR,recordPath} from './oracle-record-paths.ts';
 
@@ -374,47 +372,6 @@ export function writeRecords(root: string, table: OracleTable, selected?: Readon
   }
   const path = join(root, GENERATOR), bytes = JSON.stringify(header, null, 2) + "\n";
   if (!existsSync(path) || readFileSync(path, "utf8") !== bytes) atomic(root, path, header);
-}
-
-/** Read a pin's own committed authority, never the candidate's generated view. */
-export function readRecordsAt(root: string, revision: string): OracleTable {
-  const git = (...args: string[]): string => execFileSync("git", gitArguments(args), { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  const commit = git("rev-parse", "--verify", `${revision}^{commit}`).trim();
-  const paths = new Set(git("ls-tree", "-rz", "--name-only", commit).split("\0").filter(Boolean));
-  const read = (path: string): unknown => JSON.parse(git("show", `${commit}:${path}`));
-  // Historical flat tables predate complete fixture inventory validation.
-  // Only a commit with no directory authority may use that record version.
-  if (!paths.has(GENERATOR)) {
-    if ([...paths].some(path => path.startsWith(RECORDS + "/"))) fail("committed records directory has no generator header");
-    if (!paths.has("results/oracle-counts.json")) fail("pin has no recorded oracle authority");
-    return parseLegacyTable(read("results/oracle-counts.json"));
-  }
-  if (paths.has("results/oracle-counts.json")) fail("pin has two tracked oracle authorities");
-  for (const entry of git("ls-tree", "-rz", commit, "--", RECORDS).split("\0").filter(Boolean)) {
-    if (!/^100(?:644|755) blob [0-9a-f]+\t/.test(entry)) fail("committed record store must contain plain files");
-  }
-  const header = parseGenerator(read(GENERATOR)), expected = new Set<string>();
-  for (const path of paths) {
-    const program = /^(tests\/programs\/[^/]+)\/tsconfig\.json$/.exec(path);
-    const benchmark = /^(benchmarks\/cases\/[^/]+)\/case\.ts$/.exec(path);
-    const fixture = program?.[1] ?? benchmark?.[1];
-    if (fixture && !NOT_SUBJECTS.has(fixture)) expected.add(fixture);
-  }
-  const found = new Set<string>(), rows: OracleRow[] = [], unplanned: Unplanned[] = [];
-  for (const path of [...paths].filter(path => path.startsWith(RECORDS + "/") && path !== GENERATOR).sort()) {
-    if (!path.endsWith(".json")) fail(`unexpected committed record-store entry ${path}`);
-    const fixture = path.slice(RECORDS.length + 1, -".json".length);
-    if (!expected.has(fixture)) fail(`orphaned committed fixture record ${fixture}`);
-    if (found.has(fixture)) fail(`duplicate committed fixture record ${fixture}`);
-    found.add(fixture);
-    const shard = parseShard(read(path), fixture);
-    for (const row of shard.rows) if (!paths.has(row.source)) fail(`orphaned committed source record ${row.source}`);
-    if (shard.unplanned && !paths.has(shard.unplanned.source)) fail(`orphaned committed source record ${shard.unplanned.source}`);
-    rows.push(...shard.rows);
-    if (shard.unplanned) unplanned.push(shard.unplanned);
-  }
-  for (const fixture of expected) if (!found.has(fixture)) fail(`missing committed fixture record ${fixture}`);
-  return { ...header, rows: unique(rows), ...(unplanned.length ? { unplanned } : {}) };
 }
 
 export function oracleImprovementDirectory():string{return join(homedir(),'.cache/nts-oracle-record/improvements');}

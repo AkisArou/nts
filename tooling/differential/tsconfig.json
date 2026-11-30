@@ -12,7 +12,6 @@
     "*.ts"
   ],
   "exclude": [
-    "legacy-oracle-root.ts",
     "new-projects.ts"
   ]
 }

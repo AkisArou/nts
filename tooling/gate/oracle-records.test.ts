@@ -1,11 +1,8 @@
-import {gitArguments} from "./git-arguments/main.ts";
-import {testEnvironment} from "./test-environment.ts";
 import { test } from "node:test";
-import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { GENERATOR, fixtureOf, parseShard, parseLegacyTable, pendingFixtures, readRecords, readRecordsAt, recordPath, writeRecords, type OracleRow, type OracleTable } from "../differential/oracle-records.ts";
+import { GENERATOR, fixtureOf, parseShard, parseLegacyTable, pendingFixtures, readRecords, recordPath, writeRecords, type OracleRow, type OracleTable } from "../differential/oracle-records.ts";
 import { newTestScratch } from "./test-scratch.ts";
 
 const header = { version: 1, generator_version: 1, generator_digest: "a".repeat(32), seed: null } as const;
@@ -84,36 +81,6 @@ test("unknown header fields, malformed bounds and false no-oracle measurements a
   const domain = { identity: "f".repeat(32), declaration: { version: 1, functions: { work: { n: { min: 2, max: 1, reason: "contradictory" } } } } };
   assert.throws(() => parseLegacyTable({ ...table, rows: [{ ...row("first"), input_domain: domain }] }), /contradictory domain bounds/);
   assert.throws(() => parseLegacyTable({ ...table, rows: [{ ...row("first"), kind: "no-oracle", source_digest: "a".repeat(32), reason: "not measured" }] }), /cannot claim measurements/);
-}));
-
-test("comparison pins choose their own committed record version, never working-tree bytes", () => fixture((root, table) => {
-  const git = (...args: string[]): string => execFileSync("git", gitArguments(["-c", "user.name=Oracle test", "-c", "user.email=oracle@example.invalid", ...args]), {env:testEnvironment(), cwd: root, encoding: "utf8" });
-  git("init", "--quiet");
-  rmSync(join(root, "results/oracle-counts"), { recursive: true });
-  writeFileSync(join(root, "results/oracle-counts.json"), JSON.stringify(table));
-  git("add", "."); git("commit", "--quiet", "-m", "legacy authority");
-  const before = git("rev-parse", "HEAD").trim();
-  rmSync(join(root, "results/oracle-counts.json"));
-  writeRecords(root, table);
-  git("add", "-A"); git("commit", "--quiet", "-m", "fixture authorities");
-  const after = git("rev-parse", "HEAD").trim();
-  writeFileSync(join(root, GENERATOR), "malformed working tree");
-  assert.deepEqual(readRecordsAt(root, before), table);
-  assert.deepEqual(readRecordsAt(root, after), table);
-  git("rm", "--quiet", "-f", recordPath("tests/programs/first"));
-  git("commit", "--quiet", "-m", "drop one record");
-  assert.throws(() => readRecordsAt(root, "HEAD"), /missing committed fixture record/);
-}));
-
-test("a partial committed directory never falls back to a leftover flat table", () => fixture((root, table) => {
-  const git = (...args: string[]): string => execFileSync("git", gitArguments(["-c", "user.name=Oracle test", "-c", "user.email=oracle@example.invalid", ...args]), {env:testEnvironment(), cwd: root, encoding: "utf8" });
-  git("init", "--quiet");
-  writeFileSync(join(root, "results/oracle-counts.json"), JSON.stringify(table));
-  git("add", "."); git("commit", "--quiet", "-m", "two authorities");
-  assert.throws(() => readRecordsAt(root, "HEAD"), /two tracked oracle authorities/);
-  git("rm", "--quiet", "-f", GENERATOR);
-  git("commit", "--quiet", "-m", "missing generator");
-  assert.throws(() => readRecordsAt(root, "HEAD"), /no generator header/);
 }));
 
 test("a plan budget is its entry's record, alone or beside rows, and reads back as written", () => fixture((root, table) => {
