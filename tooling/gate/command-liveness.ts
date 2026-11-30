@@ -2,13 +2,12 @@
 // Process ownership, pipes and publishing belong to active-process.ts.
 export const COMMAND_IDLE_GUARD_MS=5*60_000;
 export const COMMAND_CPU_BUDGET_SECONDS=30*60;
-// Scope setup includes DBus and cgroup work under shared-host load. A minute
-// allows slow launches; absence of bounded entry beyond it means the launcher
-// is wedged. This is a tooling-setup failure, never a compiled-case outcome.
+// Outside a gate step this guards a wedged launcher. Inside a step it is the
+// threshold for a startup diagnostic. The step owns the stop.
 export const COMMAND_STARTUP_BOUND_MS=60_000;
-export type CommandPolicy={idleMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;startupMs?:number;budgetOwner?:'enclosing-step'};
+export type CommandPolicy={idleMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;startupMs?:number;startupOwner?:'enclosing-step';budgetOwner?:'enclosing-step'};
 export type CommandSample={now:number;cpu:number;own:number;busy:boolean;processOwn:{pid:number;cpu:number};entered?:boolean};
-export type CommandDecision={kind:'hung'|'runaway'|'timeout'|'startup';reason:string};
+export type CommandDecision={kind:'hung'|'runaway'|'timeout'|'startup'|'startup-delay';reason:string};
 const positive=(value:number,name:string)=>{if(!Number.isFinite(value)||value<=0)throw Error(name+' must be positive');return value;};
 const observation=(value:number,name:string)=>{if(!Number.isFinite(value)||value<0)throw Error('command observation '+name+' is missing or invalid');return value;};
 
@@ -20,6 +19,8 @@ export function validateCommandPolicy(policy:CommandPolicy):void{
   if(policy.ownCpuSeconds!==undefined)positive(policy.ownCpuSeconds,'command own CPU bound');
   if(policy.eachProcessCpuSeconds!==undefined)positive(policy.eachProcessCpuSeconds,'build process CPU bound');
   if(policy.startupMs!==undefined)positive(policy.startupMs,'bounded-entry startup bound');
+  if(policy.startupOwner!==undefined&&(policy.startupOwner!=='enclosing-step'||policy.startupMs===undefined))
+    throw Error('delegated startup needs a bounded entry');
 }
 
 export class CommandLiveness {
@@ -35,10 +36,12 @@ export class CommandLiveness {
   private used=0;
   private entered:boolean;
   private readonly startup:number|undefined;
+  private readonly startupOwner:CommandPolicy['startupOwner'];
+  private reportedStartupDelay=false;
   get cpu():number{return this.used;}
   constructor(command:string,policy:CommandPolicy,began:number,frequency:number){
     validateCommandPolicy(policy);
-    this.startup=policy.startupMs;this.entered=this.startup===undefined;
+    this.startup=policy.startupMs;this.startupOwner=policy.startupOwner;this.entered=this.startup===undefined;
     this.command=command;this.began=observation(began,'clock');this.last=began;this.clock=began;
     this.frequency=positive(frequency,'command observation CPU clock frequency');
     this.idle=policy.idleMs??COMMAND_IDLE_GUARD_MS;
@@ -62,7 +65,12 @@ export class CommandLiveness {
       if(typeof reading.entered!=='boolean')throw Error('command observation bounded entry is missing or invalid');
       if(!reading.entered){
         this.used=measured;
-        if(now-this.began>=this.startup!)return {kind:'startup',reason:`${this.command}: bounded worker did not enter within its ${this.startup} ms startup bound`};
+        if(now-this.began<this.startup!)return;
+        if(this.startupOwner!=='enclosing-step')return {kind:'startup',reason:`${this.command}: bounded worker did not enter within its ${this.startup} ms startup bound`};
+        if(!this.reportedStartupDelay){
+          this.reportedStartupDelay=true;
+          return {kind:'startup-delay',reason:`bounded worker startup delayed by at least ${this.startup} ms`};
+        }
         return;
       }
       this.entered=true;this.last=now;this.used=measured;

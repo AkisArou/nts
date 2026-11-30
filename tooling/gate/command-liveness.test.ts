@@ -79,7 +79,18 @@ test('a wedged startup is an instrument decision even when the launcher is busy'
   assert.deepEqual(subject.sample(reading(COMMAND_STARTUP_BOUND_MS,{entered:false,busy:true})),{
     kind:'startup',reason:'compiler: bounded worker did not enter within its 60000 ms startup bound'});
 });
+test('a slow startup owned by the step reports once and arms execution inactivity only on entry',()=>{
+  const subject=new CommandLiveness('compiler',{idleMs:50,startupMs:COMMAND_STARTUP_BOUND_MS,startupOwner:'enclosing-step'},0,100);
+  assert.equal(subject.sample(reading(59_999,{entered:false})),undefined);
+  assert.deepEqual(subject.sample(reading(60_000,{entered:false})),{
+    kind:'startup-delay',reason:'bounded worker startup delayed by at least 60000 ms'});
+  assert.equal(subject.sample(reading(180_000,{entered:false})),undefined);
+  assert.equal(subject.sample(reading(190_000,{entered:true})),undefined);
+  assert.equal(subject.sample(reading(190_049)),undefined);
+  assert.equal(subject.sample(reading(190_050))?.kind,'hung');
+});
 test('a bounded command requires its readiness observation',()=>{
   const subject=new CommandLiveness('compiler',{startupMs:COMMAND_STARTUP_BOUND_MS},0,100);
   assert.throws(()=>subject.sample(reading(0)),/bounded entry is missing/);
+  assert.throws(()=>new CommandLiveness('compiler',{startupOwner:'enclosing-step'},0,100),/delegated startup needs a bounded entry/);
 });

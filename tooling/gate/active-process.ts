@@ -2,7 +2,7 @@
 import {execFileSync,spawn} from "node:child_process";
 import {readdirSync} from "node:fs";
 import {StringDecoder} from "node:string_decoder";
-import {CommandLiveness,validateCommandPolicy} from "./command-liveness.ts";
+import {CommandLiveness,validateCommandPolicy,type CommandPolicy} from "./command-liveness.ts";
 import {hostObservations} from "./host-observations.ts";
 import {publishHung,publishRunaway,publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
 import {ownedProcessGroup} from './process-group.ts';
@@ -116,9 +116,10 @@ const activitySampler=new CommandActivitySampler();
 
 /** One complete observation capability; fixtures never merge with a live one. */
 export type CommandObservations={now:()=>number;frequency:number;initialCpu:(pid:number)=>number;entryReady:()=>boolean;watch:(watch:ActivityWatch)=>()=>void};
-export type BoundedEntry={startupMs:number;ready:()=>boolean};
+export type BoundedEntry={startupMs:number;ready:()=>boolean;stepStartup?:()=>string};
 function validateBoundedEntry(value:BoundedEntry|undefined):void{
-  if(value!==undefined&&(typeof value.ready!=='function'||!Number.isFinite(value.startupMs)||value.startupMs<=0))throw Error('bounded entry capability is incomplete');
+  if(value!==undefined&&(typeof value.ready!=='function'||!Number.isFinite(value.startupMs)||value.startupMs<=0||
+    (value.stepStartup!==undefined&&typeof value.stepStartup!=='function')))throw Error('bounded entry capability is incomplete');
 }
 export function liveCommandObservations(env:NodeJS.ProcessEnv,boundedEntry?:BoundedEntry):CommandObservations{
   validateBoundedEntry(boundedEntry);
@@ -141,7 +142,9 @@ export type ActiveOptions={cwd:string;env:NodeJS.ProcessEnv;idleMs?:number;pollM
  */
 export function activeCommand(command:string,args:readonly string[],options:ActiveOptions):Promise<ActiveResult>{
   return new Promise((resolve,reject)=>{
-    const policy={...options,startupMs:options.boundedEntry?.startupMs};
+    const stepStartup=options.boundedEntry?.stepStartup;
+    const policy:CommandPolicy={...options,startupMs:options.boundedEntry?.startupMs,
+      startupOwner:stepStartup===undefined?undefined:'enclosing-step'};
     validateCommandPolicy(policy);
     if(options.maxBuffer!==undefined&&(!Number.isSafeInteger(options.maxBuffer)||options.maxBuffer<1))throw new Error("command capture budget must be a positive integer");
     let observations:CommandObservations,liveness:CommandLiveness;
@@ -219,6 +222,10 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
           const decision=liveness.sample({now,cpu:measured,own,busy,processOwn,entered:observations.entryReady()});
           if(decision){
             if(decision.kind==='startup'){broken(new ToolingInstrumentError('tooling-setup',decision.reason));return;}
+            if(decision.kind==='startup-delay'){
+              process.stderr.write(`${decision.reason}: ${stepStartup?.()??command}\n`);
+              return;
+            }
             if(decision.kind==='timeout'){
               timeout=decision.reason;
               sampledAtBound=options.eachProcessCpuSeconds===undefined

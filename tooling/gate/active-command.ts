@@ -10,7 +10,8 @@ export async function activeCommand(command: string, args: readonly string[], op
   const worker = commandWorker(command, args, options.env);
   if (!worker) return observeCommand(command, args, options);
   try {
-    const result = await observeCommand("systemd-run", worker.scope.argv, { ...options, env: worker.scope.env, boundedEntry:{startupMs:options.boundedEntry?.startupMs??COMMAND_STARTUP_BOUND_MS,ready:()=>worker.ready()} });
+    const result = await observeCommand("systemd-run", worker.scope.argv, { ...options, env: worker.scope.env,
+      boundedEntry:{startupMs:options.boundedEntry?.startupMs??COMMAND_STARTUP_BOUND_MS,ready:worker.ready,stepStartup:worker.stepStartup} });
     const memory = worker.observation(result);
     return memory ? { ...result, memory } : result;
   } finally { worker.close();await worker.closed; }

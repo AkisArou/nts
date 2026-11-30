@@ -5,9 +5,9 @@
 import { spawnSync, type SpawnSyncOptions, type SpawnSyncOptionsWithBufferEncoding, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {exitCommand,isCommandExit,registerCommandCloser} from '../differential/command-entry/main.ts';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { PressureError, CaseBudgetError, ToolingInstrumentError,publishToolingFailure } from "../gate/step-result.ts";
 import {hostObservations,type HostObservations,type RetainedCgroup} from '../gate/host-observations.ts';
 import { recordAggregatePeak } from "../gate/case-costs.ts";
@@ -180,18 +180,22 @@ function compileMemoryResult(cause: MemoryCause | undefined, exclusive: boolean,
 // runs the command and never falls back to an uncapped process.
 const ENTRY = [
   "set -eu",
-  "scope_ready=$1; scope_boundary=$2; scope_max=$3; shift 3",
+  "scope_ready=$1; scope_boundary=$2; scope_max=$3; scope_startup=$4; shift 4",
+  'scope_stage() { if [ -n "$scope_startup" ]; then : > "$scope_startup/$1"; fi; }',
   "scope_current=; IFS= read -r scope_current < /proc/self/cgroup",
   'case "$scope_current" in "0::$scope_boundary/"*) ;; *) echo "resident cap: worker outside its scope" >&2; exit 125 ;; esac',
   'scope_path="/sys/fs/cgroup${scope_current#0::}"',
   'if [ -n "${NTS_GATE_CASE_LEASE_ID:-}" ]; then',
   '  lease_address=${NTS_GATE_CASE_LEASE_ADDRESS:?case memory: missing broker address}',
+  '  scope_stage broker-connect',
   '  exec {lease_socket}<>"/dev/tcp/${lease_address%:*}/${lease_address##*:}" || { echo "case memory: broker unreachable" >&2; exit 125; }',
   '  printf "attach %s %s %s %s\\n" "$NTS_GATE_CASE_LEASE_ID" "$scope_boundary" "$scope_max" "${scope_current#0::}" >&"$lease_socket"',
+  '  scope_stage broker-ack',
   '  IFS= read -r lease_answer <&"$lease_socket" || { echo "case memory: broker ended before bounded entry" >&2; exit 125; }',
   '  [ "$lease_answer" = ready ] || { echo "case memory: $lease_answer" >&2; exit 125; }',
   '  exec {lease_socket}>&-',
   'fi',
+  'scope_stage limits',
   'scope_limit=; IFS= read -r scope_limit < "$scope_path/memory.max"',
   'case "$scope_limit" in max|*[!0-9]*|"") echo "resident cap: worker has no finite MemoryMax" >&2; exit 125 ;; esac',
   '[ "$scope_limit" -le "$scope_max" ] || { echo "resident cap: worker MemoryMax exceeds budget" >&2; exit 125; }',
@@ -205,7 +209,37 @@ const ENTRY = [
   'exec "$@"',
 ].join("\n");
 
-export type MemoryScope = { unit: string; ready: string; argv: string[]; env: NodeJS.ProcessEnv };
+export const WORKER_STARTUP_DIRECTORY = 'NTS_GATE_WORKER_STARTUP';
+type StartupCommand = { command: string; args: readonly string[] };
+type WorkerStartup = { directory: string; label: string };
+export type MemoryScope = { unit: string; ready: string; argv: string[]; env: NodeJS.ProcessEnv; startup?: WorkerStartup };
+
+/** A descriptor is visible only after its complete command label has been published. */
+function publishWorkerStartup(receipt: CaseReceipt | undefined, unit: string, command: StartupCommand | undefined): WorkerStartup | undefined {
+  const root = process.env[WORKER_STARTUP_DIRECTORY];
+  if (!root || !receipt || !command) return;
+  if (!isAbsolute(root)) throw Error('bounded worker startup directory is not absolute');
+  const directory = join(root, receipt.id, unit);
+  mkdirSync(directory, { recursive: true });
+  const label = [command.command, ...command.args].map(arg => /[\s\x00-\x1f]/u.test(arg) ? JSON.stringify(arg) : arg).join(' ').slice(0, 2048);
+  const pending = join(directory, 'command.pending');
+  writeFileSync(pending, label);
+  renameSync(pending, join(directory, 'command'));
+  return { directory, label };
+}
+
+function workerStartupPhase(directory: string): string {
+  if (existsSync(join(directory, 'limits'))) return 'checking kernel caps and publishing readiness';
+  if (existsSync(join(directory, 'broker-ack'))) return 'waiting for the case memory broker acknowledgement';
+  if (existsSync(join(directory, 'broker-connect'))) return 'connecting to the case memory broker and sending the scope registration';
+  return 'waiting for systemd scope entry';
+}
+
+function stepStartup(scope: MemoryScope): (() => string) | undefined {
+  const startup = scope.startup;
+  if (!startup) return;
+  return () => `${startup.label} (scope ${scope.unit}): ${workerStartupPhase(startup.directory)}`;
+}
 
 /**
  * The step's retained worker boundary is a sibling of its supervisor.
@@ -428,22 +462,23 @@ export class MemoryWorker {
     return {...events(this.group),limitBytes:readLimits(this.group).max,
       ancestors:memoryAncestors(this.group,group=>({max:readLimits(group).max,oom:events(group,true).oom}))};
   }
-  scope(command: string, args: readonly string[], environment: NodeJS.ProcessEnv = process.env): MemoryScope {
+  scope(command: string, args: readonly string[], environment: NodeJS.ProcessEnv = process.env, supervised?: StartupCommand): MemoryScope {
     if (this.#closed) throw new Error("resident worker is closed");
     // Scope names do not encode ancestry. The explicit --slice owns it.
     const unit = checkedUnitName(`nts-${unitComponent("c")}.scope`);
-    const ready = join(this.run.directory, `${unit}.ready`);
     const childEnvironment=caseEnvironment(environment);
     this.#receipt=caseReceipt(childEnvironment);
     const bootstrap=Math.min(this.bytes,this.run.effectiveBudgetBytes());
     const workerEnvironment={...childEnvironment};
     assignOwnedValues(workerEnvironment,{...hostInfrastructure(process.env),...workerRoleValues({workerGroup:this.group,
       workerMax:String(this.bytes),runGroup:this.run.group,runMax:String(this.run.budgetBytes)})});
+    const startup = publishWorkerStartup(this.#receipt, unit, supervised);
+    const ready = startup ? join(startup.directory, 'ready') : join(this.run.directory, `${unit}.ready`);
     // A program's filtered environment need not carry the launcher's bus.
     // The bounded-entry scope uses only its parent's declared infrastructure.
     const scope = {
-      unit, ready,
-      argv: ["--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, `--slice=${this.slice}`, "-p", `MemoryMax=${bootstrap}`, "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "bash", "--noprofile", "--norc", "--posix", "-c", ENTRY, "nts-resident-worker", ready, this.group, String(this.bytes), command, ...args],
+      unit, ready, startup,
+      argv: ["--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, `--slice=${this.slice}`, "-p", `MemoryMax=${bootstrap}`, "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "bash", "--noprofile", "--norc", "--posix", "-c", ENTRY, "nts-resident-worker", ready, this.group, String(this.bytes), startup?.directory ?? '', command, ...args],
       env:workerEnvironment,
     };
     this.#scopes.add(scope);
@@ -454,7 +489,8 @@ export class MemoryWorker {
     if (!this.#scopes.delete(scope)) return;
     // A successfully exited --collect scope has already disappeared.
     manager("StopUnit", "ss", scope.unit, "replace");
-    rmSync(scope.ready, { force: true });
+    if (scope.startup) rmSync(scope.startup.directory, { recursive: true, force: true });
+    else rmSync(scope.ready, { force: true });
   }
   get closed():Promise<void>{return this.#drain.closed;}
   get drained():boolean{return this.#drain.done;}
@@ -583,11 +619,12 @@ export function commandWorker(command: string, args: readonly string[], env: Nod
   const memory = memoryRun();
   const worker = memory.worker("command" + commandOrdinal++, Math.min(memory.budgetBytes,workerCapBytes(env)));
   const before = worker.counters(), aggregateBefore = memory.aggregateOoms();
-  const scope = worker.scope(command, [...args], env);
+  const scope = worker.scope(command, args, env, {command,args});
   ownCaseWorker(caseReceipt(env),()=>{worker.close();return worker.closed;});
   return {
     scope,
     ready() { return worker.ready(scope); },
+    stepStartup:stepStartup(scope),
     observation(result: EntryResult) {
       if (!worker.ready(scope)) entryFailure("worker command", result);
       const cause = memoryCause(before, worker.counters(), aggregateBefore, memory.aggregateOoms());
@@ -599,7 +636,7 @@ export function commandWorker(command: string, args: readonly string[], env: Nod
 }
 
 // Both execution APIs share the same cgroup observations and attribution.
-function compilerInvocation<TOptions extends {env?: NodeJS.ProcessEnv}>(tools: CompilerTools, command: string, args: readonly string[], options: TOptions) {
+function compilerInvocation<TOptions extends {env?: NodeJS.ProcessEnv}>(tools: CompilerTools, command: string, args: readonly string[], options: TOptions, supervised = false) {
   const noAddressLimit = ["-c", 'ulimit -c 0; exec "$0" "$@"', command, ...args];
   if (inResidentWorker()) {
     const boundary = process.env.NTS_CENSUS_WORKER_GROUP!;
@@ -607,7 +644,7 @@ function compilerInvocation<TOptions extends {env?: NodeJS.ProcessEnv}>(tools: C
     const before = events(boundary);
     const aggregateBefore = events(aggregate, true).oom;
     if (process.env.NTS_CENSUS_ACTIVE_CASE) writeFileSync(process.env.NTS_CENSUS_ACTIVE_CASE, `${[command, ...args].join(" ")}`);
-    return {command:"sh",args:noAddressLimit,options,entryReady:undefined,close:()=>{},finish:<T extends {stderr?: string | Buffer; error?: Error}>(result:T)=>{
+    return {command:"sh",args:noAddressLimit,options,boundedEntry:undefined,close:()=>{},finish:<T extends {stderr?: string | Buffer; error?: Error}>(result:T)=>{
       const cause = memoryCause(before, events(boundary), aggregateBefore, events(aggregate, true).oom);
       const memoryKilled = compileMemoryResult(cause, process.env.NTS_CENSUS_CASE_CONCURRENCY === "exclusive", command, args, Number(process.env.NTS_CENSUS_RUN_MAX_BYTES), Number(process.env.NTS_CENSUS_WORKER_MAX_BYTES));
       return { ...result, memoryKilled, residentLimitBytes: Number(process.env.NTS_CENSUS_WORKER_MAX_BYTES), residentRunBytes: Number(process.env.NTS_CENSUS_RUN_MAX_BYTES) };
@@ -622,13 +659,14 @@ function compilerInvocation<TOptions extends {env?: NodeJS.ProcessEnv}>(tools: C
   lanes.idle.set(laneKey, idle);
   let worker=idle.pop();
   if(!worker){worker=run.worker(`direct${lanes.lanes++}`,bytes);const owned=worker;ownCaseWorker(receipt,()=>{owned.close();lanes.idle.delete(laneKey);return owned.closed;});}
-  const scope = worker.scope("sh", noAddressLimit, options.env);
+  const scope = worker.scope("sh", noAddressLimit, options.env, supervised ? {command,args} : undefined);
   const before = worker.counters();
   const aggregateBefore = worker.run.aggregateOoms();
   let closed=false;
   // The lane is idle again once its scope is stopped, for the next compile of its cap.
   const close=()=>{if(!closed){closed=true;worker.stop(scope);idle.push(worker);}};
-  return {command:"systemd-run",args:scope.argv,options:{...options,env:scope.env},entryReady:()=>worker.ready(scope),close,finish:<T extends {stderr?: string | Buffer; error?: Error}>(result:T)=>{
+  const boundedEntry={ready:()=>worker.ready(scope),stepStartup:stepStartup(scope)};
+  return {command:"systemd-run",args:scope.argv,options:{...options,env:scope.env},boundedEntry,close,finish:<T extends {stderr?: string | Buffer; error?: Error}>(result:T)=>{
     try{
       if (!worker.ready(scope)) entryFailure("compiler scope", result);
     }finally{close();}
@@ -650,10 +688,10 @@ export function compileSync(tools: CompilerTools, command: string, args: readonl
 /** Activity and CPU bounds replace wall deadlines without changing OOM policy. */
 export async function compileActive(tools: CompilerTools, command: string, args: readonly string[], options: Partial<Parameters<typeof activeCommand>[2]> = {}) {
   if("timeout" in options)throw new Error("compileActive does not accept wall-clock verdict deadlines");
-  const invocation=compilerInvocation(tools,command,args,options);
+  const invocation=compilerInvocation(tools,command,args,options,true);
   try{
     const result=await activeCommand(invocation.command,invocation.args,{...options,cwd:options.cwd??process.cwd(),env:invocation.options.env??process.env,
-      ...(invocation.entryReady?{boundedEntry:{startupMs:options.boundedEntry?.startupMs??COMMAND_STARTUP_BOUND_MS,ready:invocation.entryReady}}:{})});
+      ...(invocation.boundedEntry?{boundedEntry:{...invocation.boundedEntry,startupMs:options.boundedEntry?.startupMs??COMMAND_STARTUP_BOUND_MS}}:{})});
     const measured=invocation.finish(result);
     if(!measured.memoryKilled&&(result.hung||result.runaway))throw new CommandNotMeasuredError(result);
     return measured;
