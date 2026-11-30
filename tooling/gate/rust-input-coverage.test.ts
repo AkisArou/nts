@@ -91,6 +91,8 @@ test('a package-local Rust test read needs its own declaration even when selecti
   const declared=new Map(run.targets);
   declared.set(target,{...declared.get(target)!,snapshot:snapshot([path])});
   assert.deepEqual((await check(declared,'declared')).missed,[]);
+  const doctest={...missing.missed[0]!,phase:'doctest-runtime'};
+  assert.deepEqual(decide([doctest],tracked,reach).missed.map(gap=>gap.path),[path]);
 });
 
 test('an operation the validator cannot claim is still covered when a change to its path owes the tests',async t=>{

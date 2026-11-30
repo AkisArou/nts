@@ -125,12 +125,12 @@ export function trackedFrom(list:readonly string[],untracked:Pick<TrackedPaths,'
 
 function inToolingCargoPackage(path:string,tracked:TrackedPaths):boolean{
   if(!path.startsWith('tooling/'))return false;
-  for(let directory=dirname(path);directory!=='tooling'&&directory!=='.';directory=dirname(directory))
+  for(let directory=dirname(path);directory!=='.';directory=dirname(directory))
     if(tracked.kind(directory+'/Cargo.toml')==='file')return true;
   return false;
 }
 
-/** The candidates of one validation report, by path and target. */
+/** The candidates of one validation report, by path, target and phase. */
 async function candidates(root:string,report:string,tracked:TrackedPaths,into:Map<string,CoverageCandidate>):Promise<void>{
   await readRustInputValidation(report,(value,resolve)=>{
     if(value.kind!=='runtime-subject')return;
@@ -139,8 +139,8 @@ async function candidates(root:string,report:string,tracked:TrackedPaths,into:Ma
     const requirement=row.requirement.kind+(row.requirement.query?':'+row.requirement.query:'');
     const note=(path:string,kind:CoverageCandidate['kind'],reason:string|null)=>{
       if(!inside(root,path))return;
-      // A final component is its endpoint; one path is one candidate per target.
-      const relativePath=relative(root,path),key=JSON.stringify([relativePath,row.source]),seen=into.get(key);
+      // A doctest and unit test can share a Cargo source but have separate traces.
+      const relativePath=relative(root,path),key=JSON.stringify([relativePath,row.source,row.phase]),seen=into.get(key);
       // Every repository lookup crosses the root: only an operation on it is its own.
       if(relativePath===''&&kind==='component')return;
       // A path traversed only as a component of another records that; its own
@@ -202,7 +202,7 @@ export function decide(candidates:readonly CoverageCandidate[],tracked:TrackedPa
     // An unrelated rule owing this test cannot stand in for its actual
     // package-local runtime declaration. Candidates here have already failed
     // the target's canonical claim check.
-    if(target&&candidate.kind==='endpoint'&&candidate.tracked==='file'&&inToolingCargoPackage(candidate.path,tracked)){
+    if((target||candidate.phase==='doctest-runtime')&&candidate.kind==='endpoint'&&candidate.tracked==='file'&&inToolingCargoPackage(candidate.path,tracked)){
       const reason='unclaimed package-local Rust test input; declare it in '+RUST_RUNTIME_DECLARATIONS;
       missed.push({...candidate,reason:candidate.reason?reason+': '+candidate.reason:reason,reachedBy,via});
       continue;
@@ -248,7 +248,7 @@ export async function coverageOfCaptures(options:{root:string;captures:readonly 
   durableRecord(join(options.reports,'candidates.json'),{version:1,captures,candidates:sorted(found)});
   return {...decide(sorted(found),options.tracked,options.reach),captures};
 }
-const sorted=(found:Map<string,CoverageCandidate>)=>[...found.values()].sort((a,b)=>a.path.localeCompare(b.path)||a.source.localeCompare(b.source));
+const sorted=(found:Map<string,CoverageCandidate>)=>[...found.values()].sort((a,b)=>a.path.localeCompare(b.path)||a.source.localeCompare(b.source)||a.phase.localeCompare(b.phase));
 
 /** Decide again from an earlier run's validation reports. */
 export async function coverageOfReports(options:{root:string;reports:string;tracked:TrackedPaths;reach:TestReach}):Promise<CoverageResult>{

@@ -2410,7 +2410,7 @@ export function owed(changes,options,observations=selectorObservations(options))
     return out;
   };
   /** The Rust test targets a path's change owes: what compiles it (a Rust
-   * source, its package manifest, a directory a crate embeds), and the
+   * source, its package manifest, a declared build or include input), and the
    * targets whose runtime declarations reach it. A path neither attributes
    * owes every target, under a rule that names it (`ALL_RUST_TARGETS`).
    * @param {string} path @returns {string[]|"all"} */

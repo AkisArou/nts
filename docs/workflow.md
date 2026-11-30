@@ -1361,7 +1361,7 @@ absent path a commit could add when it is added. A path that fails this is
 named and fails the step. Present untracked bytes (installed packages, output
 the validator could not attribute), absent paths the commit's own rules ignore
 and absent directories crossed toward another lookup are reported, never owed.
-An unclaimed test-runtime endpoint on a tracked file in a tooling Cargo
+An unclaimed test or doctest runtime endpoint on a tracked file in a tooling Cargo
 package fails by name even if another rule owes that Rust target. The audit
 runs in the full check's wide cycle on `verified`. The culprit search
 attributes a wide red to the change that introduced the read.
