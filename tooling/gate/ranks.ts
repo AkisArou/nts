@@ -9,7 +9,7 @@
 // placed under `nts.slice` with its rank's CPUWeight (tooling-slice.ts's
 // `toolingSliceArgs`, scopes/bound-slice.ts's `startBoundSlice` and
 // `rankedScopeArgs`); a unit that only controls such work carries the same
-// weight (the landing service, an agent's unit, the full check's units).
+// weight (the landing service and the full check's units).
 // Weight shares a contended CPU; it never limits a run on an idle machine.
 //
 // A culprit search exists to restore `verified`, which every record,
@@ -64,7 +64,7 @@ export const RANK_SLICE = "nts.slice";
 /**
  * Each rank's own slice under `nts.slice`, where every unit and run of that
  * rank is placed (tooling-slice.ts's `newToolingSlice` and `toolingSliceArgs`,
- * the landing service, an agent's unit, the full check's units). Its
+ * the landing service and the full check's units). Its
  * properties -- the rank's CPU weight, and the landing's MemoryLow -- are set
  * by one owner (rank-slices.ts). The rank's
  * weight therefore shares a contended CPU between ranks, not between runs.

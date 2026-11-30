@@ -1,7 +1,4 @@
 {
-  "tooling/agents/agents.ts": {
-    "user-manager": 2
-  },
   "tooling/census/worker-memory.ts": {
     "user-manager": 1
   },

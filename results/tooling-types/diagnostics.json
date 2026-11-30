@@ -48,17 +48,17 @@
         "runtime/node/dgram/bindings.node.mjs": 86,
         "runtime/node/dns/bindings.node.mjs": 72,
         "runtime/node/fs/bindings.node.mjs": 549,
-        "runtime/node/internal/bindings.node.mjs": 74,
+        "runtime/node/internal/bindings.node.mjs": 73,
         "runtime/node/net/bindings.node.mjs": 130,
         "runtime/node/os/bindings.node.mjs": 24,
         "runtime/node/perf_hooks/bindings.node.mjs": 12,
-        "runtime/node/process/bindings.node.mjs": 139,
+        "runtime/node/process/bindings.node.mjs": 137,
         "runtime/node/timers/bindings.node.mjs": 31,
         "runtime/node/tty/bindings.node.mjs": 2,
         "runtime/node/util/bindings.node.mjs": 2,
         "runtime/node/zlib/bindings.node.mjs": 113
       },
-      "source": "sha256:b7afe26a65cfb4f43c567a14a0c16081593167189c670c05029ee088c1cd9677"
+      "source": "sha256:9cb95af93bb4780ce44e2dd51eccf60de22adb841fa8dd6ad90838a16dca8af8"
     },
     "runtime/web-platform/test/wpt/tsconfig.json": {
       "modules": [
@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:caa1a0ff1098659dec9c71b8b69bbb2a5da26fcb048384c2f11c7a23efdc1d1b"
+      "source": "sha256:d515d95e1aefc58435a5c349ba05a0ec416ebf4567bdaaef5a327140775ce631"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -184,8 +184,6 @@
     },
     "tooling/tsconfig.json": {
       "modules": [
-        "tooling/agents/agents.test.ts",
-        "tooling/agents/agents.ts",
         "tooling/android/dex-record-family.ts",
         "tooling/android/dex-record.test.ts",
         "tooling/android/dex-record.ts",
@@ -871,6 +869,7 @@
         "tooling/gate/git-arguments/main.ts",
         "tooling/gate/git-observations.test.ts",
         "tooling/gate/git-observations.ts",
+        "tooling/gate/gjs-c.ts",
         "tooling/gate/host-environment.ts",
         "tooling/gate/host-infrastructure.ts",
         "tooling/gate/host-observation-error.ts",
@@ -1482,10 +1481,10 @@
         "tooling/gate/oracle-records.test.ts": 2,
         "tooling/gate/owed-range.test.ts": 12,
         "tooling/gate/owed-range.ts": 18,
-        "tooling/gate/owed.mjs": 175,
+        "tooling/gate/owed.mjs": 174,
         "tooling/gate/owed.test.mjs": 83,
         "tooling/gate/precise-changes.test.ts": 1,
-        "tooling/gate/run.mjs": 201,
+        "tooling/gate/run.mjs": 147,
         "tooling/gate/step-bound.ts": 1,
         "tooling/gate/step-result.test.ts": 1,
         "tooling/gate/step-scheduling.test.ts": 1,
@@ -1513,7 +1512,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:4824d18af6f51e0c08d1ae847e50e932d3fbe88fc47341ea7ac5470b0b40a117"
+      "source": "sha256:6ae17d5710cc06b015ae28575b541e2d086442d813276bb09859a379a32c4cf2"
     }
   }
 }

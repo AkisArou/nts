@@ -8,9 +8,11 @@ import {createWriteStream,existsSync,readFileSync,readdirSync,writeFileSync} fro
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
-import {startArgs} from '../../agents/agents.ts';
+import {gateCpus} from '../affinity.ts';
 import {gateEnvironment} from '../canonical-environment.ts';
+import {systemdEnvironment} from '../environment.ts';
 import {copyModuleClosure} from '../module-closure-fixture.ts';
+import {CPU_WEIGHT,OOM_SCORE,RANK_SLICES} from '../ranks.ts';
 import {fixtureEnvironment} from '../test-environment.ts';
 import {testScratch} from '../test-scratch.ts';
 import {spawnTest,waitFor} from '../test-wait.ts';
@@ -20,6 +22,19 @@ import {ownUnit} from './bound-slice.ts';
 
 type Summary={verdict:string;interrupted:string|null;scope_cleanup:{state:string};
   diagnostics:{state:string;workersPressure:{observedAt:string;departedAt:string|null}};steps:{verdict:string}[]};
+
+function startDepartureUnit(name:string,command:string[],options:{cwd:string;env:NodeJS.ProcessEnv;stdin?:'pipe'}){
+  const unit=`nts-test-${name}-${randomUUID()}.service`;
+  const parent=ownUnit();assert.ok(parent);
+  const args=[
+    `--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--slice=${RANK_SLICES.agent}`,
+    '--property=LimitCORE=0','--property=Nice=19',`--property=PartOf=${parent}`,
+    `--property=CPUWeight=${CPU_WEIGHT.agent}`,`--property=OOMScoreAdjust=${OOM_SCORE.agent}`,
+    `--property=CPUAffinity=${gateCpus('0-31').replaceAll(',',' ')}`,
+    `--working-directory=${options.cwd}`,...systemdEnvironment(options.env),'--',...command,
+  ];
+  return {unit,...startTestUnit(args,options)};
+}
 
 function departureFence(directory:string):string{return generatedJavaScript(`
 if (!setupFailure) {
@@ -54,11 +69,9 @@ else exit 0; fi
 `);
   const planned=gateEnvironment(env,{run,owned:{...gateFixtureMemory(join(own,'observations'),repo,{pressure:{kind:'live'}}),
     NTS_GATE_STEPS:'old-paths',NTS_GATE_SLOTS:'1',CARGO_TARGET_DIR:join(own,'target')}});
-  const name='root-departure-'+randomUUID(),unit='nts-agent-'+name+'.service',parent=ownUnit();assert.ok(parent);
   const command=['/usr/bin/env',...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([name,value])=>name+'='+value),...fixedMembersUnitCommand([process.execPath,entry])];
-  const args=startArgs(name,command,env,repo);args.splice(args.indexOf('--'),0,'--wait','--pipe','-p','PartOf='+parent);
   const output=createWriteStream(join(own,'runner.log'));
-  const {child,ended,stopped}=startTestUnit(args.slice(1),{cwd:repo,env});
+  const {unit,child,ended,stopped}=startDepartureUnit('root-departure',command,{cwd:repo,env});
   child.stdout.pipe(output,{end:false});child.stderr.pipe(output,{end:false});
   let result:{code:number|null;signal:NodeJS.Signals|null}|undefined;
   const closed=new Promise<NonNullable<typeof result>>((done,reject)=>{
@@ -72,6 +85,11 @@ else exit 0; fi
   try{
   await waitFor('the actual runner to acquire its worker endpoint before any step',()=>existsSync(join(own,'ready.json')),
     {stopped});
+  const placement=testUserManager('systemctl',['show','--property=Slice,CPUWeight,OOMScoreAdjust',unit],{env});
+  assert.equal(placement.status,0,placement.stderr);
+  assert.deepEqual(placement.stdout.trim().split('\n').sort(),[
+    `CPUWeight=${CPU_WEIGHT.agent}`,`OOMScoreAdjust=${OOM_SCORE.agent}`,`Slice=${RANK_SLICES.agent}`,
+  ]);
   const ready=JSON.parse(readFileSync(join(own,'ready.json'),'utf8')) as {pressure:{departedAt:string|null}};
   assert.ok(ready.pressure);assert.equal(ready.pressure.departedAt,null);
   if(arm==='normal')writeFileSync(join(own,'release'),'release');else stop();
@@ -117,10 +135,8 @@ if('module.exports' in exports)exports['module.exports']=facade;
 mock.module('node:fs',{exports});
 const setupFailure=false,scopes={group:'owned-group',departed:()=>true},diagnostics={report:()=>({workersPressure:{departedAt:null}})};
 `)+departureFence(own));
- const name='departure-publication-'+randomUUID(),unit='nts-agent-'+name+'.service',parent=ownUnit();assert.ok(parent);
- const args=startArgs(name,[process.execPath,'--experimental-test-module-mocks',entry],env,repo);
- args.splice(args.indexOf('--'),0,'--wait','--pipe','-p','PartOf='+parent);
- const {child,ended,stopped}=startTestUnit(args.slice(1),{cwd:repo,env,stdin:'pipe'});
+ const {unit,child,ended,stopped}=startDepartureUnit('departure-publication',
+   [process.execPath,'--experimental-test-module-mocks',entry],{cwd:repo,env,stdin:'pipe'});
  const opened:number[]=[];
  createInterface({input:child.stdout}).on('line',line=>{opened.push((JSON.parse(line) as {opened:number}).opened);});
  const ctl=(verb:string)=>{const result=testUserManager('systemctl', [verb,...(verb==='kill'?['--signal=SIGTERM']:[]),unit], { env });assert.equal(result.status,0,result.stderr);};

@@ -1,7 +1,4 @@
 {
-  "tooling/agents/agents.test.ts": {
-    "kernel": 1
-  },
   "tooling/android/dex-record.ts": {
     "environment": 1
   },

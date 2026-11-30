@@ -21,7 +21,6 @@ import { CPU_WEIGHT, OOM_SCORE, PRIORITIES, RANK_SLICE, RANK_SLICES, rankOfSlice
 import { rankedScopeArgs, rankProperties, rankRoot, startBoundSlice, underRankSlice } from "./scopes/bound-slice.ts";
 import { cpuControls } from "./scopes/cpu-limits.ts";
 import { scopeArgs } from "./affinity.ts";
-import { startArgs } from "../agents/agents.ts";
 import { GateScopes } from "./scopes/step-scope.ts";
 import { readLedger } from "./memory-ledger.ts";
 import { historyFile, readCostHistory } from "./step-scheduling.ts";
@@ -57,6 +56,8 @@ test("a unit outside any run goes into its rank's slice at the rank its launcher
 test("a gate command's cpuset scope goes where its launcher places it, at the launcher's rank", () => {
   // The delegated-cpuset path: the landing's build and runner keep the landing's weight, the full check's its own.
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} }).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICES.landing}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
+  assert.deepEqual(scopeArgs("0-3,6-31", { rank: "agent", env: {} }).slice(2, 4), ["--slice=nts-ragentjob.slice", "--property=CPUWeight=100"]);
+  assert.equal(OOM_SCORE.agent, 300);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} }).slice(2, 4), [`--slice=${RANK_SLICES["full-check"]}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: { NTS_TOOLING_SLICE: "nts-r12345678.slice" } }).slice(2, 4), ["--slice=nts-r12345678.slice", "--quiet"]);
 });
@@ -108,12 +109,10 @@ test("a job started outside nts.slice gets a scope of its own there, bound to th
     "a shell outside any user-manager unit is told the command to run instead");
 });
 
-test("the landing service, an agent's unit and the full check's units ask for their rank's weight", () => {
+test("the landing service and the full check's units ask for their rank's weight", () => {
   const args = serviceArgs("/srv/main", { PATH: "/usr/bin", HOME: "/home/u" });
   assert.ok(args.includes(`--slice=${RANK_SLICES.landing}`), args.join(" "));
   assert.equal(args[args.indexOf(`CPUWeight=${CPU_WEIGHT.landing}`) - 1], "-p", args.join(" "));
-  const agent = startArgs("w1", ["run"], { PATH: "/usr/bin", HOME: "/home/u" }, "/work");
-  assert.ok(agent.includes(`--slice=${RANK_SLICES.agent}`) && agent.includes(`CPUWeight=${CPU_WEIGHT.agent}`), agent.join(" "));
   assert.ok(lowPriority().includes(`CPUWeight=${CPU_WEIGHT["full-check"]}`));
 });
 

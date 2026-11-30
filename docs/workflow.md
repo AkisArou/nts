@@ -2518,12 +2518,11 @@ the tooling strict checker owns the source's type checking.
   its own there at its rank, bound to the unit it was started in
   (`rankedScopeArgs`): every job `admit.ts` admits, which includes
   `with-lock.sh`'s and `inner.ts`'s (`--memory-max` caps that scope), and
-  `check.ts rerun`. The landing service's unit and an agent's unit
-  (`tooling/agents`) run under `nts.slice` at their rank's weight; the full
-  check's units carry the full check's, and a probe's or stale-verified core's
-  run slice the culprit search's. A unit another launcher starts
-  outside `nts.slice` (a Signalbox worker's) is ranked only through those
-  entries; its other processes stay where it put them. Nice values still
+  `check.ts rerun`. The landing service's unit runs under `nts.slice` at its
+  rank's weight. The full check's units carry the full check's rank, and a
+  probe's or stale-verified core's run slice carries the culprit-search rank.
+  Signalbox starts worker units outside `nts.slice`. Their admitted work enters
+  ranked scopes, and other processes stay in the worker units. Nice values still
   order the processes inside one run. A weight shares contended time only: it never
   caps a run on an idle machine, and no gate's parallelism is capped.
 - **A memory wait names who holds the memory.** When a request waits, its
