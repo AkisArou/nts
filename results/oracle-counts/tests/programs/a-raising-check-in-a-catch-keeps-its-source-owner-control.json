@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner-control",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-raising-check-in-a-catch-keeps-its-source-owner-control/src/main.ts",
+      "signature": "e84b157b49e4dc691df4ab588eb02cefee37deed4c4093adb0b760598018d454",
+      "keys": {
+        "c": "d84d626f2c58de3b97d7f18046c75bf4",
+        "jvm": "9c98863e97274a84b41e5dd5df9e9cc5",
+        "llvm": "734feb34860ef9f24c6f65d9b449a315"
+      },
+      "cases_sha256": "7a59455c550fb5d88c4b87d0557b64f83334bc8772eec1cc3adc22194885a110",
+      "driver_sha256": "91c1c62cbe482e44b6405f5434dce943da183903f4965411c90b710657acc48b",
+      "populations": {
+        "live": {
+          "count": 29,
+          "cases_sha256": "a7f15d74dcba9fc9411286cd99588ec22c5e6a0360d4bf84db3dba1ad1b1fac1"
+        },
+        "probe": {
+          "count": 29,
+          "cases_sha256": "aed43d80ae173b087afb7c8e9623465d4b74d5f91e1e21402d7957966e286c47"
+        },
+        "probeLazy": {
+          "count": 29,
+          "cases_sha256": "0884dc8212bee18384c8d090b31c0bd46ece12ee644e484d8bdfd2ebec580839"
+        }
+      },
+      "complete": true,
+      "count": 87
+    }
+  ]
+}
