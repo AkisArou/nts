@@ -400,11 +400,71 @@ test('every known writer names an issue, real steps and narrow patterns',()=>{
   assert.equal(new Set(KNOWN_WRITERS.map(w=>w.issue+' '+w.paths.join(' '))).size,KNOWN_WRITERS.length);
 });
 
+// Readiness files order the steps and listings. The run's unit bounds a wait that never ends.
+const waitForFileSource=`const until=path=>new Promise(resolve=>{
+  const dir=path.slice(0,path.lastIndexOf('/'));
+  const done=()=>{if(fs.existsSync(path)){watcher.close();resolve();}};
+  const watcher=fs.watch(dir,done);
+  done();
+});`;
+
+type FirstDrain='rustfmt'|'format';
+
+/** Hold the first post-drain listing until records enters, then permit its write after format drains. */
+function stageSlotHandoff(gate:string,run:string,first:FirstDrain){
+  // Give rustfmt the regular slot and format the rider place using private estimates.
+  writeFileSync(join(gate,'times.tsv'),'rustfmt\t10\t10\t1\nformat\t5\t5\t1\nrecords\t1\t1\t1\n');
+  const runner=join(gate,'run.mjs'),source=readFileSync(runner,'utf8');
+  const auditImport=" from './tree-writes.ts';";
+  assert.ok(source.includes(auditImport));
+  writeFileSync(runner,source.replace(auditImport," from './fixture-slot-audit.mjs';"));
+  writeFileSync(join(gate,'fixture-slot-audit.mjs'),generatedJavaScript(`import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {TreeWriteAudit as Audit} from './tree-writes.ts';
+export * from './tree-writes.ts';
+${waitForFileSource}
+const run=${JSON.stringify(run)};
+export class TreeWriteAudit extends Audit {
+  constructor(root, options) {
+    let tick=0, scans=0, firstListed=false;
+    const drained=[];
+    // Timestamp the fixture's real write between audit events, even when the
+    // events would share a wall-clock millisecond.
+    const allowWrite=()=>{
+      if(firstListed && drained.includes('format')) {
+        fs.writeFileSync(run+'/write-time',String((tick+1000)/1000));
+        fs.renameSync(run+'/write-time',run+'/write-ready');
+      }
+    };
+    super(root, {...options, clock:()=>tick+=2000, lister:async (...args)=>{
+      const scan=++scans;
+      if(scan===2) await until(run+'/records-ready');
+      if(scan===3) await until(run+'/late-written');
+      const listed=await options.lister(...args);
+      if(scan===2) {firstListed=true;allowWrite();}
+      return listed;
+    }});
+    this.started=step=>{
+      if(step==='records') {
+        assert.deepEqual(drained,[${JSON.stringify(first)}]);
+        assert.equal(firstListed,false);
+      }
+      super.started(step);
+    };
+    this.ended=step=>{
+      super.ended(step);
+      drained.push(step);
+      if(step==='format') allowWrite();
+    };
+  }
+}`));
+}
+
 /**
  * One gate run in its own unit, over a fixture all.sh whose steps all run
  * `body` (`step` is the step's name, `run` the run directory they share).
  */
-function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before,owned={}}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void;owned?:Record<string,string>}={}){
+function gateRun(t:import('node:test').TestContext,name:string,body:string,{known=[],steps='rustfmt',before,slotHandoff}:{known?:readonly KnownWriter[];steps?:string;before?:(root:string)=>void;slotHandoff?:FirstDrain}={}){
   const {dir:run,root}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
@@ -418,15 +478,13 @@ function gateRun(t:import('node:test').TestContext,name:string,body:string,{know
   writeFileSync(join(gate,'canonical-environment.ts'),generatedJavaScript(
     `export * from ${JSON.stringify(preparation.href)};
 export async function sealOracleRun(planned) { return planned; }`));
-  symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));
   const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
   const listed=spawnTest('sh',[new URL('./all.sh',import.meta.url).pathname,'--list'],{encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   const script=join(gate,'fixture-step.mjs');
   writeFileSync(script,generatedJavaScript(`import fs from 'node:fs';
 const root=process.cwd(),tmp=process.env.TMPDIR,step=process.env.NTS_GATE_STEP,run=process.env.NTS_GATE_RUN_DIR;
-// Readiness files order the steps without deadlines; the run's unit bounds a wait that never ends.
-const until=path=>new Promise(resolve=>{const dir=path.slice(0,path.lastIndexOf('/')),done=()=>{if(fs.existsSync(path)){watcher.close();resolve();}},watcher=fs.watch(dir,done);done();});
+${waitForFileSource}
 ${body}
 `));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh
@@ -440,6 +498,9 @@ fi
 `);
   const base={...fixtureEnvironment(t),HOME:join(run,'home')};
   const directory=join(base.HOME,'.cache/tree-writes');
+  if(slotHandoff) stageSlotHandoff(gate,directory,slotHandoff);
+  else symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));
+  const owned=slotHandoff?{NTS_GATE_SLOTS:'1'}:{};
   const planned=gateEnvironment(base,{run:directory,oracleRoot:root,owned:{...owned,NTS_GATE_STEPS:steps,CARGO_TARGET_DIR:join(root,'target'),...memory}});
   before?.(root);
   const unit='nts-1108-tree-writes-'+run.split('/').pop()!+'.service';
@@ -448,11 +509,13 @@ fi
     '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=90s','--working-directory='+root,
     ...Object.entries(planned.env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
     'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')],{env:fixtureEnvironment(t)});
-  const summary=JSON.parse(readFileSync(join(directory,'summary.json'),'utf8'));
+  const output=actual.stdout+actual.stderr,summaryFile=join(directory,'summary.json');
+  assert.ok(lstatSync(summaryFile,{throwIfNoEntry:false}),output);
+  const summary=JSON.parse(readFileSync(summaryFile,'utf8'));
   const rows=new Map<string,StepRow>(summary.steps.map((row:StepRow)=>[row.name,row]));
-  return {status:actual.status,output:actual.stdout+actual.stderr,summary,step:summary.steps[0] as StepRow,rows};
+  return {status:actual.status,output,summary,step:summary.steps[0] as StepRow,rows};
 }
-type StepRow={name:string;verdict:string;reason:string;log:string;started_at:string;wall:number;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
+type StepRow={name:string;verdict:string;reason:string;log:string;tree_writes?:{path:string;change:string;candidates?:string[]}[];instrument?:{kind:string}};
 /** What the full check and the landing read: the step rows, never the run's own verdict. */
 function consumers(summary:{steps:StepRow[];interrupted?:unknown;fail_fast?:boolean}){
   const full=verdictOf(Object.fromEntries(summary.steps.map(row=>[row.name,row.verdict==='PASS'?'PASS':row.verdict==='FAIL'?'FAIL':'HELD'])));
@@ -568,30 +631,42 @@ test('an entry unreadable before the first step holds the passing step, by name'
   assert.deepEqual(consumers(summary),{full:'held',landing:'none',failed:[]});
 });
 
+function runSlotHandoff(t:import('node:test').TestContext,first:FirstDrain){
+  const other=first==='rustfmt'?'format':'rustfmt';
+  const releaseOther=first==='rustfmt'?'records-ready':'late-written';
+  const result=gateRun(t,'tree-slot-handoff-'+first,`
+if(step==='records') {
+  fs.writeFileSync(run+'/records-ready','');
+  await until(run+'/write-ready');
+  const stamp=Number(fs.readFileSync(run+'/write-ready','utf8'));
+  fs.writeFileSync(root+'/late','');
+  fs.utimesSync(root+'/late',stamp,stamp);
+  fs.utimesSync(root,stamp,stamp);
+  fs.writeFileSync(run+'/late-written','');
+} else {
+  fs.writeFileSync(run+'/'+step+'-ready','');
+  await until(run+'/'+(step===${JSON.stringify(first)}?${JSON.stringify(other+'-ready')}:${JSON.stringify(releaseOther)}));
+}`,
+    {steps:'rustfmt format records',slotHandoff:first});
+  assert.equal(result.status,1,result.output);
+  assert.match(result.output,/gate: 3 step\(s\), 1 slots/);
+  assert.equal(result.summary.tree_writes.failure,null,result.output);
+  return result;
+}
+
 test('a step\'s freed slot starts the next step while its listing runs, and that step\'s write is its own',t=>{
-  // One slot, three short steps: the first takes the slot, the second rides
-  // beside it, and the third waits for a slot, which the first frees by
-  // ending. A large tree makes the listing that end asks for long enough to
-  // see whether the third waited for it. The rider stays until the third has
-  // started, so the third never starts on a rider's place.
-  const {status,output,rows,summary}=gateRun(t,'tree-slot-during-walk',`
-let order=0;for(;;order++){try{fs.writeFileSync(run+'/start-'+order,step,{flag:'wx'});break;}catch{}}
-if(order===1)await until(run+'/start-2');
-if(order===2)fs.writeFileSync(root+'/late','');`,
-    {steps:'rustfmt format records',owned:{NTS_GATE_SLOTS:'1'},before:root=>{
-      for(let d=0;d<40;d++){mkdirSync(join(root,'bulk',String(d)),{recursive:true});for(let f=0;f<500;f++)writeFileSync(join(root,'bulk',String(d),String(f)),'');}
-    }});
-  assert.equal(status,1,output);
-  assert.match(output,/gate: 3 step\(s\), 1 slots/);
-  const [first,,third]=[...rows.values()].sort((a,b)=>Date.parse(a.started_at)-Date.parse(b.started_at));
-  assert.equal(first!.verdict,'PASS',output);
-  const firstEnd=Date.parse(first!.started_at)+first!.wall*1000,started=Date.parse(third!.started_at);
-  assert.ok(started>=firstEnd-50,`the third did not wait for a slot: ${JSON.stringify({firstEnd,started})}`);
-  // The first listing after the baseline is the one the first step's end
-  // asked for: the third started before it came back.
-  const walks:{from:number;to:number}[]=summary.tree_writes.walks;
-  const requested=walks.find(w=>w.from>=Date.parse(first!.started_at))!;
-  assert.ok(started<requested.to,JSON.stringify({started,firstEnd,walks}));
-  assert.equal(third!.verdict,'FAIL',output);
-  assert.ok(third!.tree_writes!.some(w=>w.path==='late'),JSON.stringify(third!.tree_writes));
+  const {output,rows,summary}=runSlotHandoff(t,'rustfmt');
+  assert.deepEqual(consumers(summary),{full:'red',landing:'none',failed:['records']},output);
+  assert.deepEqual(summary.tree_writes.shared,[],output);
+  assert.deepEqual(rows.get('records')?.tree_writes?.map(w=>[w.path,w.candidates]),[['late',undefined],['.',undefined]],output);
+});
+
+test('a rider finishes first, and a records write while rustfmt runs is shared',t=>{
+  const {output,rows,summary}=runSlotHandoff(t,'format');
+  assert.deepEqual(consumers(summary),{full:'red',landing:'none',failed:['records','rustfmt']},output);
+  const candidates=['records','rustfmt'];
+  const writes=[['late',candidates],['.',candidates]];
+  assert.deepEqual(summary.tree_writes.shared.map((w:{path:string;candidates:string[]})=>[w.path,w.candidates]),writes,output);
+  for(const name of candidates)assert.deepEqual(rows.get(name)?.tree_writes?.map(w=>[w.path,w.candidates]),writes,output);
+  assert.match(output,/tree write: created late .*; written by one of: records, rustfmt/);
 });
