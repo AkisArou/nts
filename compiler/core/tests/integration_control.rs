@@ -43,5 +43,8 @@ mod specialized_throws;
 #[path = "stack_check_placement.rs"]
 mod stack_check_placement;
 
+#[path = "stack_overflow_class.rs"]
+mod stack_overflow_class;
+
 #[path = "throw_across_a_call.rs"]
 mod throw_across_a_call;

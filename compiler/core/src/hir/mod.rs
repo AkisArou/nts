@@ -3650,6 +3650,11 @@ pub struct Program {
     /// The product's uncaught-exit contract; absent on raw lowering.
     /// A backend and open roots do not imply a surviving host landing.
     pub entry_unwind: Option<EntryUnwind>,
+    /// Whether lowering found that this program's calls can close a cycle,
+    /// and so laid out the `RangeError` a native stack check throws
+    /// (`stack_checks::can_overflow`). Preparation holds every cycle it finds
+    /// to it. Absent on hand-built HIR, which no lowering decided.
+    pub can_overflow: Option<bool>,
     /// The C ABIs the program is built for ([`Options::targets`]): a store
     /// into a written scalar kind must fit on every one, and a read of one is
     /// what C may hand in on any. Every row until `prepare` names the build's.

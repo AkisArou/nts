@@ -148,6 +148,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
 /// | `native_dispatch; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
+/// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
 /// | `remaining Program type/layout/global/module tables` | Not keyed by executable function identity; unchanged. |
 /// | `detached memory::Report (outside Program)` | Keep source sites/contexts; `compare_legacy` uses our decisions to resolve moved bodies. |
 /// | `region_lineage (outside Program)` | Keep region identities; consuming bodies are not region clones. |
@@ -195,6 +196,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         provider: _,
         backend: _,
         entry_unwind: _,
+        can_overflow: _,
         targets: _,
         roots: _,
         callbacks_checkpoint: _,

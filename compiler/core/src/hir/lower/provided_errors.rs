@@ -814,7 +814,8 @@ impl FuncBuilder<'_> {
     }
 }
 
-/// Lay out the `RangeError` a native stack check throws, in every program.
+/// Lay out the `RangeError` a native stack check throws, in a program whose
+/// calls can close a cycle ([`can_overflow`](crate::hir::stack_checks::can_overflow)).
 ///
 /// **Here, with every other class, and not where the check is placed.** The
 /// checks go where the prepared program's calls close a cycle, which only
@@ -827,9 +828,12 @@ impl FuncBuilder<'_> {
 /// prints-as-node-prints-it-no-source-made` and `a-caught-stack-overflow-is-
 /// a-range-error-no-source-made`).
 ///
-/// In every program, because a lowered program is prepared for any backend
-/// and product, and whether something can catch the overflow is a fact of
-/// those. A program that never throws one carries the class unused.
+/// **Only where a cycle can close**, on the lowered program's calls widened
+/// to a superset of the prepared program's, so preparation never finds a
+/// cycle this missed. A program prepared for any backend gets it then,
+/// because whether something catches the overflow is a fact of the backend
+/// and product. A program with no cycle carries no class, printer or JVM
+/// class it never throws.
 pub(super) fn lay_out_stack_overflow_error(
     layout_collector: &mut LayoutCollector,
     builder: &mut FuncBuilder,

@@ -52,10 +52,14 @@ const MESSAGE: &str = "Maximum call stack size exceeded";
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
 pub(super) fn prepare(program: &mut Program, backend: Backend) {
+    // On every backend, so the JVM's preparations hold lowering's answer too.
+    if program.can_overflow == Some(false) {
+        hold_to_lowering(program);
+    }
     if backend == Backend::Jvm {
         return;
     }
-    let cycles = Cycles::of(program);
+    let cycles = Cycles::of(program, Edges::Prepared);
     let terminal = program.entry_unwind == Some(super::EntryUnwind::Terminal);
     let plans: Vec<(usize, Vec<Site>)> = program
         .funcs
@@ -103,21 +107,126 @@ enum Route {
     Exit,
 }
 
+/// Whether some call of the lowered `program` can close a cycle, on any
+/// native backend: the question lowering asks before it lays out the
+/// `RangeError` a check throws (`lower::provided_errors`).
+///
+/// **A superset of what [`prepare`] finds.** Lowering decides every class's
+/// printer, tests and identity from its layouts, so the class must exist
+/// before preparation places any check. The edges here are the prepared ones
+/// or wider ([`Edges::Lowered`]), and what preparation does to calls --
+/// resolve a closure call, inline, copy a body to raise, write an entry or an
+/// adapter, prune -- turns each of its edges into a path of these, so every
+/// cycle it can see is one here. [`hold_to_lowering`] stops on one that is
+/// not. A program with no such cycle carries no `RangeError` it never throws.
+///
+/// `printers` names every implementation a runtime call can enter to print
+/// an object: each class's own `toString` an implicit conversion can reach,
+/// in both its plain and raising entries (`lower::printed::edges::Plan`).
+pub(super) fn can_overflow(program: &Program, printers: &[String]) -> bool {
+    let cycles = Cycles::of(program, Edges::Lowered { printers });
+    program.funcs.iter().enumerate().any(|(at, func)| {
+        (0..func.values.len()).any(|value| {
+            cycles
+                .targets(func, at, value)
+                .iter()
+                .any(|&callee| cycles.component[callee] == cycles.component[at])
+        })
+    })
+}
+
+/// Stop on a cycle of the prepared program that the lowered program, read by
+/// [`can_overflow`], did not have: lowering then laid out no `RangeError`, and
+/// a check here would throw a class the program's printers, tests and
+/// identities never covered. A compiler defect, never a refusal of the
+/// program: the edges lowering reads must widen to whatever call names it.
+fn hold_to_lowering(program: &Program) {
+    let cycles = Cycles::of(program, Edges::Prepared);
+    for (at, func) in program.funcs.iter().enumerate() {
+        for (value, op) in func.values.iter().enumerate() {
+            let closes = cycles
+                .targets(func, at, value)
+                .iter()
+                .any(|&callee| cycles.component[callee] == cycles.component[at]);
+            if closes {
+                let OpKind::Call { callee, .. } = &op.kind else {
+                    unreachable!("only a call has targets");
+                };
+                panic!(
+                    "compiler defect: `{}` makes {} that closes a cycle of the prepared program, \
+                     where lowering's widened call graph (`stack_checks::can_overflow`) had none, \
+                     so no `RangeError` is laid out for its stack check to throw",
+                    func.name,
+                    edge_kind(callee, cycles.resolved.contains_key(&(at, value))),
+                );
+            }
+        }
+    }
+}
+
+/// The kind of edge a call is, as [`Cycles::targets`] reads it.
+fn edge_kind(callee: &Callee, resolved: bool) -> String {
+    match callee {
+        Callee::Direct(name) => format!("a direct call of `{name}`"),
+        Callee::Closure { slot } if resolved => {
+            format!("a closure call through slot {slot}, resolved to one closure")
+        }
+        Callee::Closure { slot } => format!("a closure call through slot {slot}"),
+        Callee::Virtual { slot, .. } => format!("a virtual call through slot {slot}"),
+        Callee::Native(_) => "a call of a C function, which can call back".to_owned(),
+        Callee::External(name) => format!("a runtime call of `{name}` handed an object"),
+    }
+}
+
+/// Which edges a [`Cycles`] holds.
+#[derive(Clone, Copy)]
+enum Edges<'a> {
+    /// The prepared program's, where every check is placed.
+    Prepared,
+    /// The lowered program's, widened to what the rest of lowering and
+    /// preparation can make of it: a call through a slot enters every body
+    /// that takes its kind of receiver ([`Receivers`]), and a runtime call
+    /// handed an object every class's own `toString` (`printers`), since the
+    /// tables and how each layout prints are completed after lowering lays out
+    /// its classes.
+    Lowered { printers: &'a [String] },
+}
+
 /// The program's call graph, condensed: which calls of a body can come back
 /// to it.
 ///
-/// Every call has the set of bodies it can enter: a direct call its callee; a
-/// closure call whose receiver can hold only one closure that closure's body,
-/// the same resolution `devirtualize_closures` makes it direct by
-/// ([`fields::resolved_closure_calls`](super::fields::resolved_closure_calls));
-/// any other call through a slot (closure or virtual) every implementation the
-/// class tables hold for that slot ([`Program::slot_targets`], the complete
-/// list); a
-/// C function every body C can call back, which is a closure's first method
-/// through a bridge and the conversions a bridge runs; and a runtime call
-/// handed an object every printer the runtime can enter. The runtime calls
-/// program code in no other way on the stack it was called on: a timer's or a
-/// reaction's callback runs from the event loop.
+/// Every call has the set of bodies it can enter, by kind:
+/// - **a direct call** its callee. This is also how lowering writes the
+///   implicit calls the language makes on a known receiver: a getter or a
+///   setter, a constructor and the `super` call in it (with the field
+///   initializers it runs), the resume of a generator a `for-of` drives, a
+///   class's own `toString` in a template literal or a `+` with a string,
+///   and the functions `JSON.stringify` of a class is lowered to. A callback
+///   a builtin runs (`map`, `forEach`, a `sort` comparator) is lowered into
+///   the caller's loop, as a direct or a closure call.
+/// - **a closure call** whose receiver can hold only one closure that
+///   closure's body, the same resolution `devirtualize_closures` makes it
+///   direct by
+///   ([`fields::resolved_closure_calls`](super::fields::resolved_closure_calls)),
+///   and any other every implementation its slot holds; [`Edges::Lowered`]
+///   reads it as every closure's body ([`Receivers`]).
+/// - **a virtual call** every implementation the class tables hold for its
+///   slot ([`Program::slot_targets`], the complete list): an overridden
+///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
+///   reads it as every body with an object receiver.
+/// - **a C function** every body C can call back: a closure's first method
+///   through a bridge, and the conversions a bridge runs.
+/// - **a runtime call handed an object** every printer the runtime can enter
+///   (`nts_value_to_string` and the other conversions of a value whose class
+///   is not known). The runtime calls program code in no other way on the
+///   stack it was called on: a timer's or a promise reaction's callback runs
+///   from the event loop, on a stack that has unwound, as node runs it.
+///
+/// Implicit calls lowering does not make, so no edge is owed for them:
+/// `valueOf` and `Symbol.toPrimitive` (a conversion of an object to a number
+/// is refused), a spread of anything but an array (refused), and an accessor
+/// `JSON.stringify` would read (it reads own fields; a class's accessors are
+/// on its prototype, which node does not read either).
 struct Cycles {
     names: FxHashMap<String, usize>,
     resolved: FxHashMap<(usize, usize), usize>,
@@ -125,55 +234,108 @@ struct Cycles {
     slots: FxHashMap<u32, Vec<usize>>,
     printers: Vec<usize>,
     bridged: Vec<usize>,
+    /// [`Edges::Lowered`]'s reading of a call through a slot.
+    receivers: Option<Receivers>,
+}
+
+/// The bodies a call through a slot can enter, read without the slots.
+///
+/// Lowering's tables are not complete when it asks [`can_overflow`]: the
+/// uniform entries every closure call dispatches through, the raising slots
+/// and the interface adapters are written after its classes are laid out. Each
+/// of those forwards to a body that already exists and takes the receiver the
+/// table dispatches on. So a closure call enters every body whose receiver is
+/// a closure, and a virtual call every body whose receiver is any other
+/// object -- including the raising copies of both.
+struct Receivers {
+    closures: Vec<usize>,
+    objects: Vec<usize>,
+}
+
+impl Receivers {
+    fn of(program: &Program) -> Self {
+        let mut receivers = Self {
+            closures: Vec::new(),
+            objects: Vec::new(),
+        };
+        for (at, func) in program.funcs.iter().enumerate() {
+            if let Some(HirType::Managed(ManagedType::Object(ty))) =
+                func.params.first().map(|param| &param.ty)
+            {
+                if super::is_closure_type(*ty) {
+                    receivers.closures.push(at);
+                } else {
+                    receivers.objects.push(at);
+                }
+            }
+        }
+        receivers
+    }
 }
 
 impl Cycles {
-    fn of(program: &Program) -> Self {
+    fn of(program: &Program, edges: Edges<'_>) -> Self {
         let names: FxHashMap<String, usize> = program
             .funcs
             .iter()
             .enumerate()
             .map(|(at, func)| (func.name.clone(), at))
             .collect();
-        let printers: Vec<usize> = program
-            .printed
-            .values()
-            .chain(
-                program
-                    .printed_classes
-                    .values()
-                    .flat_map(|classes| classes.values()),
-            )
-            .filter_map(|printed| match printed {
-                Printed::By(name) => names.get(name).copied(),
-                _ => None,
-            })
-            .collect::<FxHashSet<_>>()
-            .into_iter()
-            .collect();
         let slots = program.slot_targets();
-        let bridged: Vec<usize> = slots
-            .get(&0)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(program.funcs.iter().flat_map(|func| {
-                func.values.iter().flat_map(|op| match &op.kind {
-                    OpKind::NativeBridge { bridging, .. } => bridging
-                        .converted
-                        .iter()
-                        .filter_map(|converted| names.get(&converted.function).copied())
-                        .collect(),
-                    _ => Vec::new(),
+        let printers: Vec<usize> = if let Edges::Lowered { printers } = edges {
+            printers
+                .iter()
+                .filter_map(|name| names.get(name).copied())
+                .collect::<FxHashSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            program
+                .printed
+                .values()
+                .chain(
+                    program
+                        .printed_classes
+                        .values()
+                        .flat_map(|classes| classes.values()),
+                )
+                .filter_map(|printed| match printed {
+                    Printed::By(name) => names.get(name).copied(),
+                    _ => None,
                 })
-            }))
-            .collect::<FxHashSet<_>>()
-            .into_iter()
-            .collect();
-        let resolved = super::fields::resolved_closure_calls(program)
-            .into_iter()
-            .filter_map(|(call, name)| Some((call, *names.get(&name)?)))
-            .collect();
+                .collect::<FxHashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let receivers = matches!(edges, Edges::Lowered { .. }).then(|| Receivers::of(program));
+        let bridged: Vec<usize> = match &receivers {
+            // A bridge calls a closure's first method; the closures' tables
+            // are not complete yet.
+            Some(receivers) => receivers.closures.as_slice(),
+            None => slots.get(&0).map_or(&[][..], Vec::as_slice),
+        }
+        .iter()
+        .copied()
+        .chain(program.funcs.iter().flat_map(|func| {
+            func.values.iter().flat_map(|op| match &op.kind {
+                OpKind::NativeBridge { bridging, .. } => bridging
+                    .converted
+                    .iter()
+                    .filter_map(|converted| names.get(&converted.function).copied())
+                    .collect(),
+                _ => Vec::new(),
+            })
+        }))
+        .collect::<FxHashSet<_>>()
+        .into_iter()
+        .collect();
+        let resolved = match edges {
+            Edges::Prepared => super::fields::resolved_closure_calls(program)
+                .into_iter()
+                .filter_map(|(call, name)| Some((call, *names.get(&name)?)))
+                .collect(),
+            Edges::Lowered { .. } => FxHashMap::default(),
+        };
         let mut cycles = Self {
             names,
             resolved,
@@ -181,6 +343,7 @@ impl Cycles {
             slots,
             printers,
             bridged,
+            receivers,
         };
         let edges: Vec<Vec<usize>> = program
             .funcs
@@ -203,16 +366,18 @@ impl Cycles {
         let OpKind::Call { callee, args, .. } = &func.values[value].kind else {
             return &[];
         };
-        match callee {
-            Callee::Direct(name) => self.names.get(name).map_or(&[], std::slice::from_ref),
-            Callee::Closure { slot } => self
+        match (callee, &self.receivers) {
+            (Callee::Direct(name), _) => self.names.get(name).map_or(&[], std::slice::from_ref),
+            (Callee::Closure { .. }, Some(receivers)) => &receivers.closures,
+            (Callee::Virtual { .. }, Some(receivers)) => &receivers.objects,
+            (Callee::Closure { slot }, None) => self
                 .resolved
                 .get(&(at, value))
                 .map_or_else(|| self.in_slot(*slot), std::slice::from_ref),
-            Callee::Virtual { slot, .. } => self.in_slot(*slot),
-            Callee::Native(_) => &self.bridged,
-            Callee::External(_) if hands_an_object(func, args) => &self.printers,
-            Callee::External(_) => &[],
+            (Callee::Virtual { slot, .. }, None) => self.in_slot(*slot),
+            (Callee::Native(_), _) => &self.bridged,
+            (Callee::External(_), _) if hands_an_object(func, args) => &self.printers,
+            (Callee::External(_), _) => &[],
         }
     }
 

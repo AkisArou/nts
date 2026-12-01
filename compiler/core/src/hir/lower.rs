@@ -1292,11 +1292,26 @@ pub fn lower_with(
         &mut lowered.program,
     );
     lay_out_held_signatures(&mut layout_collector, snapshot, &mut lowered.program);
-    provided_errors::lay_out_stack_overflow_error(
-        &mut layout_collector,
-        &mut shared.builder(snapshot, foreign, Copy::default()),
-        &mut lowered.program,
-    );
+    let printers: Vec<String> = shared
+        .naming
+        .printers
+        .targets
+        .iter()
+        .flat_map(|target| [target.entry_name(false), target.entry_name(true)])
+        .collect();
+    let overflows;
+    (layout_collector, overflows) = layout_collector
+        .with_program(&mut lowered.program, |program| {
+            super::stack_checks::can_overflow(program, &printers)
+        });
+    lowered.program.can_overflow = Some(overflows);
+    if overflows {
+        provided_errors::lay_out_stack_overflow_error(
+            &mut layout_collector,
+            &mut shared.builder(snapshot, foreign, Copy::default()),
+            &mut lowered.program,
+        );
+    }
     lowered.program.layouts = layout_collector.into_layouts();
     lowered.program.view_classes = collect_view_classes(
         &shared.builder(snapshot, foreign, Copy::default()),
