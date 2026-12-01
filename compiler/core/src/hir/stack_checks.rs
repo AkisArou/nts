@@ -214,10 +214,11 @@ enum Edges<'a> {
 ///   slot ([`Program::slot_targets`], the complete list): an overridden
 ///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
 ///   reads it as every body with an object receiver.
-/// - **a C function** every body C can call back: any closure's body,
-///   whose `call` a bridge runs, and the conversions a bridge runs. Not the
-///   first slot's methods: that is the closure slot only in a program with
-///   no override.
+/// - **a C function** every body C can call back: every closure's `call`,
+///   which a bridge runs, and the conversions a bridge runs. Read from each
+///   closure's layout, not from the first slot, which is the closure slot only
+///   in a program with no override. [`Edges::Lowered`] reads every closure's
+///   body.
 /// - **a runtime call handed an object** every printer the runtime can enter
 ///   (`nts_value_to_string` and the other conversions of a value whose class
 ///   is not known). The runtime calls program code in no other way on the
@@ -322,25 +323,31 @@ impl Cycles {
             }
         }
         let receivers = matches!(edges, Edges::Lowered { .. }).then(|| Receivers::of(program));
-        // A bridge calls a closure's `call`: any closure's body, whichever
-        // slot its table puts it in.
-        let bridged: Vec<usize> = bodies
-            .values()
-            .flatten()
-            .copied()
-            .chain(program.funcs.iter().flat_map(|func| {
-                func.values.iter().flat_map(|op| match &op.kind {
-                    OpKind::NativeBridge { bridging, .. } => bridging
-                        .converted
-                        .iter()
-                        .filter_map(|converted| names.get(&converted.function).copied())
-                        .collect(),
-                    _ => Vec::new(),
-                })
-            }))
-            .collect::<FxHashSet<_>>()
-            .into_iter()
-            .collect();
+        // A bridge runs a closure's `call` (`Layout::closure_call`), which
+        // lowering's reading widens to every closure's body.
+        let bridged: Vec<usize> = match &receivers {
+            Some(receivers) => receivers.closures.clone(),
+            None => program
+                .layouts
+                .iter()
+                .filter(|layout| layout.types.iter().copied().any(super::is_closure_type))
+                .filter_map(|layout| names.get(layout.closure_call()?).copied())
+                .collect(),
+        }
+        .into_iter()
+        .chain(program.funcs.iter().flat_map(|func| {
+            func.values.iter().flat_map(|op| match &op.kind {
+                OpKind::NativeBridge { bridging, .. } => bridging
+                    .converted
+                    .iter()
+                    .filter_map(|converted| names.get(&converted.function).copied())
+                    .collect(),
+                _ => Vec::new(),
+            })
+        }))
+        .collect::<FxHashSet<_>>()
+        .into_iter()
+        .collect();
         let mut cycles = Self {
             names,
             called: super::fields::called_closure_classes(program),
