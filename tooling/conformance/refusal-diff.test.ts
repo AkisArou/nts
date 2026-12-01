@@ -44,7 +44,8 @@ function fixture(t:TestContext){
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   // Two compilers: `before` compiles `lost` and `kept`; `after` refuses `lost`
   // and newly compiles `gained`. Each records the job it ran in. Each
-  // project's first `before` listing holds 96 MiB past a sample of its job.
+  // project's first `before` listing holds 96 MiB until its job's sampler
+  // has seen it.
   const seen=join(root,'seen.jsonl'),bins=join(root,'bin');mkdirSync(bins);
   for(const arm of ['before','after'])writeFileSync(join(bins,arm),`#!${process.execPath}
 const fs=require('node:fs'),path=require('node:path');
@@ -58,7 +59,13 @@ const print=()=>{
   if(cmd==='hir')process.stdout.write(before?'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc lost(x: f64) -> f64 {\\n':'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc gained(x: f64) -> f64 {\\n');
   else process.stdout.write(before?'gained\\tnot yet\\n':'lost\\ta new reason\\n');
 };
-if(before&&cmd==='hir'){const held=Buffer.alloc(96*2**20,1);setTimeout(()=>{print();process.exitCode=held.length>0?0:1;},2500);}
+// Each project's first listing holds its memory until its job's sampler has said it saw it.
+if(before&&cmd==='hir'){
+  const held=Buffer.alloc(96*2**20,1),dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),file=path.join(dir,id+'.peak');
+  const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;}catch{return false;}};
+  const done=()=>{if(!sampled())return;watch.close();print();};
+  const watch=fs.watch(dir,done);done();
+}
 else print();
 `,{mode:0o755});
   const start=(command:string[])=>{
