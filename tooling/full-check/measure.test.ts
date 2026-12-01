@@ -14,16 +14,15 @@ import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
 import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
-import { admitLive,enterLine, readLine,TrialFollow } from "../gate/live-admission.ts";
+import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
 import { fullCheckStatus, liveMeasurement, statusText } from "./service.ts";
 import { selectController } from "./controller.ts";
 import { emptyState, readState } from "./state.ts";
-import { admissible,observedLedgerWait,OOM_SCORE,placeForOom,type LedgerEntry } from "../gate/memory-ledger.ts";
 import { childSlice } from "../gate/tooling-slice.ts";
-import { RANK_SLICES } from "../gate/ranks.ts";
+import { OOM_SCORE, placeForOom, RANK_SLICES } from "../gate/ranks.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
 import {type TemporaryDiskWait} from "../gate/disk-capacity.ts";
 import {GateResource} from '../gate/gate-resource.ts';
@@ -181,13 +180,6 @@ test("the full check's run bounds: stalled three times the last canonical green 
 
 const GiB=2**30;
 const identity={boot:"fixture",pid:1,start:"1"};
-function entry(fields:Partial<LedgerEntry>):LedgerEntry{
-  return {version:4,id:"request",seq:0,bytes:GiB,what:"job",priority:"agent",owner:identity,waiter:identity,
-    measure:{tree:true,cgroup:null},since:"2026-11-19T10:00:00.000Z",grows:null,fits:true,...fields};
-}
-const inRun=(entry:LedgerEntry)=>entry.measure.cgroup?.path==="/full-check";
-const noCounterfactual=()=>assert.fail("there is no yield to assess");
-const inScope={tree:false,cgroup:{path:"/full-check",inode:"1"}};
 
 function observedMeasurement(stall_s:number,lifecycle_s:number|null=null,started=0){
   const bound=new MeasurementBound({stall_s,lifecycle_s,cpu_s:null},started);
@@ -264,14 +256,11 @@ test("a run outranked for CPU by a weighted spinner, but progressing, is never h
   assert.match(sleeping.sample(8000,{cpu:{usageUsec:1000000,waitingUsec:0}})!,/stall bound of 2 s/);
 });
 
-test("a run whose own request waits behind a never-released higher-ranked one is not held, and the status names that request and since when",t=>{
+test("a run whose step start waits in the line is not held, and the status names that start and since when",t=>{
   const {root}=observeFilesystem(t),runs=join(root,"runs"),run=join(runs,`core-${COMMIT.slice(0,12)}-current`);
   mkdirSync(run,{recursive:true});
   const m=observedMeasurement(3);
-  const landing=entry({id:"landing",what:"a landing that never ends",priority:"landing",bytes:1024*GiB});
-  const own=entry({id:"own",what:"gate run of the full check",priority:"full-check",seq:1,measure:inScope});
-  const wait=observedLedgerWait(new Map(),[landing,own],"full-check",inRun,noCounterfactual);
-  assert.deepEqual([wait?.id,wait?.behind?.id],[own.id,landing.id]);
+  const wait={kind:"memory" as const,id:"own",what:"step start of the full check's gate run",rank:"full-check" as const,since:"2026-11-19T10:00:00.000Z"};
   m.sample(0,{wait});
   assert.equal(m.sample(5000,{wait}),null);
   const progress=m.progress(true);
@@ -280,11 +269,11 @@ test("a run whose own request waits behind a never-released higher-ranked one is
   const live=liveMeasurement(runs,COMMIT,p=>measuring(p,()=>identity));
   assert.ok(live,"the live measurement is found by its commit");
   assert.equal(liveMeasurement(runs,COMMIT,p=>measuring(p,()=>({...identity,start:"reused"}))),null);
-  assert.deepEqual([live.progress.waiting?.id,live.progress.waiting?.behind?.id],[own.id,landing.id]);
+  assert.deepEqual([live.progress.waiting?.id,live.progress.waiting?.what],[wait.id,wait.what]);
   const status=fullCheckStatus(readState(join(root,"absent")),{main:null,verified:null,unverified:null,landedAt:()=>"",controller:null,count:null,
     measurement:live,now:new Date(live.progress.updated_at)});
   assert.match(statusText(status),new RegExp(`^measuring: ${run} \\(full-check rank\\): ran 0 cpu-s in 5 s, stalled 0 of 3 s, lost 0 s to higher-ranked CPU work, waited memory 5 s; `
-    +`its request gate run of the full check \\(own\\) waits behind a landing that never ends \\(landing, landing\\) since \\S+, 0 min$`,"m"));
+    +`its step start of the full check's gate run \\(own\\) waits in its line since \\S+, 0 min$`,"m"));
 });
 
 for (const lifecycle of [null, 12]) test(`the handoff diagnostic uses the live measurement's ${lifecycle === null ? "stall" : "lifecycle"} bound`, () => {
@@ -301,40 +290,13 @@ for (const lifecycle of [null, 12]) test(`the handoff diagnostic uses the live m
   assert.match(render(bound * 1000), new RegExp(`handoff exceeds the measurement inactivity bound \\(${bound} s\\)`));
 });
 
-for(const slow of [false,true])test(`a run holding memory at no CPU, which a higher-ranked request waits on, is held at its stall bound${slow?", however slowly it came to hold it,":""} and the request then goes ahead`,t=>{
+for(const slow of [false,true])test(`a run holding memory at no CPU, none of its starts waiting, is held at its stall bound${slow?", however slowly it came to hold it":""}`,t=>{
   rejectLiveTestEffects(t);
-  const MiB=2**20,started=slow?3000:0,m=observedMeasurement(2,null,started);
-  const holder=entry({id:"holder",what:"a hung holder",priority:"full-check",bytes:512*MiB,measure:inScope});
-  const landing=entry({id:"landing",what:"a landing that needs the holder's memory",priority:"landing",bytes:512*MiB});
-  const wait=observedLedgerWait(new Map([[holder.id,holder]]),[landing],"full-check",inRun,queued=>{
-    assert.equal(admissible(256*MiB,queued).has(landing.id),false);
-    return admissible(768*MiB,queued).has(landing.id);
-  });
-  assert.equal(wait,null,"the landing could start when this holder ends");
-  assert.equal(m.sample(started,{wait}),null,"setup spends none of the bound");
-  assert.equal(m.sample(started+1000,{wait}),null);
-  assert.match(m.sample(started+2000,{wait})!,/^full check run made no progress outside waits for its stall bound of 2 s:/);
+  const started=slow?3000:0,m=observedMeasurement(2,null,started);
+  assert.equal(m.sample(started,{wait:null}),null,"setup spends none of the bound");
+  assert.equal(m.sample(started+1000,{wait:null}),null);
+  assert.match(m.sample(started+2000,{wait:null})!,/^full check run made no progress outside waits for its stall bound of 2 s:/);
   assert.deepEqual([m.progress().stalled_s,m.progress().wall_s],[2,2]);
-  assert.ok(admissible(768*MiB,[landing]).has(landing.id),"after release the waiting landing goes ahead");
-});
-
-for(const small of [false,true])test(`a run that yields to a higher-ranked request waiting on other work's memory${small?", with a small one queued behind it,":""} is not held, however long it yields`,t=>{
-  rejectLiveTestEffects(t);
-  const MiB=2**20,m=observedMeasurement(8);
-  const other=entry({id:"other",what:"an unrelated holder",bytes:512*MiB});
-  const own=entry({id:"own",what:"an idle run",priority:"full-check",bytes:100*MiB,measure:inScope});
-  const agent=entry({id:"agent",what:"an agent's job behind the other work",bytes:512*MiB});
-  const tail=entry({id:"small",what:"an agent's small job behind it",bytes:32*MiB,seq:1});
-  const wait=observedLedgerWait(new Map([[other.id,other],[own.id,own]]),small?[agent,tail]:[agent],"full-check",inRun,(queued,yielding)=>{
-    assert.ok(queued.every(row=>row.fits===true),"the requests fit were every admitted job to end");
-    const admitted=admissible(128*MiB+own.bytes,queued);
-    if(small)assert.equal(admitted.has(tail.id),false,"the small job cannot pass the blocked head");
-    return yielding.some(row=>admitted.has(row.id));
-  });
-  assert.deepEqual([wait?.kind,wait?.what],["priority",agent.what]);
-  m.sample(0,{wait});
-  assert.equal(m.sample(15000,{wait}),null);
-  assert.deepEqual([m.progress().waited_s.priority,m.progress().stalled_s],[15,0]);
 });
 
 for(const rank of ["culprit-search","full-check"] as const)test(`a ${rank} measurement's processes are killed in its rank's turn, and its receipt names the rank`,t=>{
@@ -832,7 +794,7 @@ test("the real recorded-C census filter preserves failure identities, failure st
 });
 
 test("the controller admits a measured run in the memory line at its rank before anything of it starts, behind a higher-ranked waiter",async t=>{
-  const {root}=observeFilesystem(t),ledger=join(root,"ledger"),run=join(root,"run"),group="/full-check";
+  const {root}=observeFilesystem(t),ledger=join(root,"ledger"),run=join(root,"run");
   const rank="culprit-search",what=`full check run ${run}`,reports:string[]=[];
   let now=0,landingAlive=true,started=false;
   const host=suppliedHost({now:()=>now,wallNow:()=>now,cgroupText:()=> "oom_kill 0\n",cgroupPressure:()=>{
@@ -843,7 +805,7 @@ test("the controller admits a measured run in the memory line at its rank before
   enterLine(ledger,{id:"landing",rank:"landing",arrived:0,...identity,pid:2,what:"a landing"});
   const admitted=await admitLive({
     rank,what,dir:ledger,host,self:identity,alive,id:"measured",report:line=>reports.push(line),
-    growth:()=>[],observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,growth:[]}),
+    observe:()=>({availableBytes:32*GiB,memoryFullAvg10:0,landingChargeBytes:null,landingP90Bytes:0,growth:[]}),
     wait:async()=>{
       assert.deepEqual(readLine(ledger,alive).map(row=>row.rank),["landing","culprit-search"]);
       assert.equal(started,false);
@@ -853,18 +815,16 @@ test("the controller admits a measured run in the memory line at its rank before
     },
   });
   mkdirSync(run);started=true;
-  const follow=new TrialFollow(ledger,admitted.id,host,{settle:false,report:line=>reports.push(line)});
-  follow.observe(group);now+=1000;follow.observe(group);follow.end(128);
+  assert.equal(admitted.id,"measured");
   assert.equal(existsSync(run),true);
   assert.deepEqual(readLine(ledger,alive),[],"it left the line, and the dead landing's file went");
   const rows=readdirSync(join(ledger,"live")).flatMap(day=>readFileSync(join(ledger,"live",day),"utf8").trim().split("\n").map(line=>JSON.parse(line)));
-  assert.deepEqual(rows.map(row=>row.kind),["start","end"]);
-  assert.deepEqual([rows[0]!.rank,rows[0]!.what,rows[0]!.waited_s],[rank,what,1]);
-  assert.deepEqual([rows[1]!.id,rows[1]!.cgroup,rows[1]!.stall_some_s,rows[1]!.oom_kill],[rows[0]!.id,group,0.001,0]);
+  assert.deepEqual(rows.map(row=>row.kind),["start"],"it registers nothing in the machine's line: its growth is in its run folder's own");
+  assert.deepEqual([rows[0]!.id,rows[0]!.rank,rows[0]!.what,rows[0]!.waited_s],["measured",rank,what,1]);
   assert.ok(reports.some(line=>line.includes("a landing")));
 });
 
-test("a measured candidate reserves in its run folder's own ledger, an owned value that keeps the run canonical",t=>{
+test("a measured candidate's steps wait in its run folder's own line, an owned value that keeps the run canonical",t=>{
   const run="/runs/core-probe";
   assert.equal(candidateLedger(undefined,run),runLedger(run));
   assert.equal(runLedger(run),"/runs/core-probe/ledger");

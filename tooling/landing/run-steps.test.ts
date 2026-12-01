@@ -221,11 +221,12 @@ test("build and doctests both owed: a failed build stops doctests by name, their
 });
 
 test("a direct build and doctests selection compiles both profiles before step scopes", async () => {
-  const f = observedRun(), calls: string[] = [], hold = testReservation("preparation");
+  let released = false;
+  const f = observedRun(), calls: string[] = [], hold = testReservation("preparation", { release: () => { released = true; } });
   const own = (env: NodeJS.ProcessEnv) => {
     assert.equal(env.NTS_GATE_STEP, undefined, "compilation entered a step scope");
-    assert.ok(env.NTS_MEMORY_RESERVATION);
-    assert.equal(hold.active(), true);
+    assert.equal(env.NTS_MACHINE_JOB, "preparation", "compilation runs inside the preparation's job");
+    assert.equal(released, false);
   };
   const receipt = await prepareGateDoctests(["build", "doctests"], {}, f.run, f.target, f.tree, new AbortController().signal, {
     environment: (env, _run, owned) => ({ ...env, ...owned, ...hold.env }),
@@ -260,7 +261,7 @@ test("a direct build and doctests selection compiles both profiles before step s
       },
     }),
     validate(env, cwd) {
-      assert.equal(hold.active(), false, "release the preparation before execution");
+      assert.equal(released, true, "release the preparation before execution");
       assertDoctestPreparation(env, cwd, { read: f.files.readFileSync, realpath: path => path });
     },
   });
@@ -454,7 +455,7 @@ test("a step the user manager did not answer for runs again once, with the same 
   assert.deepEqual(answered.asked, ["liveness"], "it runs again only after the manager answers");
   assert.ok(answered.holds.some(h => /the user manager did not answer for examples: they run again once, when it answers/.test(h)), answered.holds.join("\n"));
   // The retry is the same step under the same selection: only its run's own names differ.
-  const [first, second] = answered.f.runners, own = new Set(["NTS_GATE_RUN_DIR", "NTS_GATE_STEPS", "NTS_MEMORY_HANDOVER"]);
+  const [first, second] = answered.f.runners, own = new Set(["NTS_GATE_RUN_DIR", "NTS_GATE_STEPS"]);
   const selection = (owned: Record<string, string>) => Object.fromEntries(Object.entries(owned).filter(([key]) => !own.has(key)));
   assert.ok(first && second && answered.f.runners.length === 2, "one retry");
   assert.deepEqual(selection(second.owned), selection(first.owned));

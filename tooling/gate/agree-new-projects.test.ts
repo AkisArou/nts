@@ -61,7 +61,7 @@ function fixture(t:{after(fn:()=>void):void},coldInstall=true) {
     writeFileSync(path,`#!${process.execPath}
 if(process.argv[2]==="--help"){console.log("  check        compile, run, and compare against node (--json)");process.exit(0);}
 // The check a child that captures oracle dependencies makes of its environment, logged when a test asks.
-if(process.env.TEST_CONTEXT_LOG){const held=require("node:child_process").spawnSync(process.execPath,[process.env.TEST_CONTEXT_CHECK],{env:${testEnvironmentHandoff(["TEST_CONTEXT_LOG","TEST_CONTEXT_CHECK","NTS_MEMORY_RESERVATION"])},encoding:"utf8"});require("node:fs").appendFileSync(process.env.TEST_CONTEXT_LOG,(held.status===0?"held":"refused: "+held.stderr.trim().split("\\n").filter(Boolean).pop())+"\\n");}
+if(process.env.TEST_CONTEXT_LOG){const held=require("node:child_process").spawnSync(process.execPath,[process.env.TEST_CONTEXT_CHECK],{env:${testEnvironmentHandoff(["TEST_CONTEXT_LOG","TEST_CONTEXT_CHECK","NTS_MACHINE_JOB"])},encoding:"utf8"});require("node:fs").appendFileSync(process.env.TEST_CONTEXT_LOG,(held.status===0?"held":"refused: "+held.stderr.trim().split("\\n").filter(Boolean).pop())+"\\n");}
 if(!process.argv.includes("--json"))throw new Error("test double requires structured checks");
 const role=${JSON.stringify(role)},name=process.argv[3].split("/")[2];
 const mode=(role==="before"?process.env[name==="new-fixture"?"TEST_NEW_BEFORE":"TEST_EXISTING_BEFORE"]:process.env[name==="new-fixture"?"TEST_NEW_AFTER":"TEST_EXISTING_AFTER"]??process.env.TEST_AFTER)??(role==="before"&&name==="new-fixture"?"population":"agree");

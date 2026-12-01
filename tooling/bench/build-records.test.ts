@@ -262,11 +262,11 @@ fs.writeFileSync(path.join(output, mode === 'emit-c' ? 'program.c' : mode === 'e
   held.stdout.on("data", bytes => { observed += bytes; });
   held.stderr.on("data", bytes => {
     observed += bytes;
-    if (!resumed && observed.includes("waits for")) { resumed = true; ownMemory(memoryDirectory, ample); }
+    if (!resumed && /memory: .* waits \(/.test(observed)) { resumed = true; ownMemory(memoryDirectory, ample); }
   });
   const status = await new Promise<number | null>((resolve, reject) => { held.once("error", reject); held.once("close", resolve); });
   assert.ok(resumed, observed); assert.equal(status, 0, observed);
-  assert.ok(existsSync(join(heldOutput, "c/outcomes.tsv")), "a serial recorder stays alive while it waits its turn in the ledger, and then records normally");
+  assert.ok(existsSync(join(heldOutput, "c/outcomes.tsv")), "a serial recorder stays alive while it waits its turn in the line, and then records normally");
   const directories = readdirSync(scratch).filter(name => name.startsWith("compile-")); assert.deepEqual(directories, [], "every run removes its scratch tree");
 });
 
@@ -401,18 +401,12 @@ test("compile cells run on their lanes at once, come back in their order, and st
   assert.deepEqual(tried, ["a", "b"], "no cell starts after the one that threw");
 });
 
-test("the records job reserves per lane: four lanes ask four times what one does, never past their caps", async t => {
-  const { COMPILE_CAP_BYTES, recordsJob } = await import("./build-records.ts");
-  const { jobSizing } = await import("../gate/memory-ledger.ts");
-  const { historyFile, writeCostHistory } = await import("../gate/step-scheduling.ts");
-  const env = { ...withoutHanded(fixtureEnvironment(t)), ...ownMemory(join(testScratch(t, "benchmark-record-sizing"), "memory")) };
-  assert.equal(writeCostHistory(historyFile(env), { jobs: [{key:"bench-compile-records",peak:2**30,basis:"worker",width:1}] }), undefined);
-  const one = jobSizing(recordsJob(1, "one lane"), env), four = jobSizing(recordsJob(4, "four lanes"), env);
-  assert.equal(one.basis, "measured");
-  assert.equal(four.units, 4);
-  assert.equal(four.bytes, 4 * one.bytes, "a lane's measured peak, times the lanes");
-  assert.equal(writeCostHistory(historyFile(env), { jobs: [{key:"bench-compile-records",peak:7*2**30,basis:"worker",width:1}] }), undefined);
-  assert.equal(jobSizing(recordsJob(4, "four lanes"), env).bytes, 4 * COMPILE_CAP_BYTES, "never more than the lanes' own caps");
+test("the records job is one key whatever its lanes, so every run's peak measures the next", async () => {
+  const { recordsJob } = await import("./build-records.ts");
+  assert.deepEqual([recordsJob(1, "one"), recordsJob(4, "four")], [
+    { key: "bench-compile-records", what: "one (1 lane)" },
+    { key: "bench-compile-records", what: "four (4 lanes)" },
+  ]);
 });
 
 test("a launch case is a benchmark case: its compile cells are enumerated and land pending, not measured at a check", async () => {

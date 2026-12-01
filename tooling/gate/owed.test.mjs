@@ -816,16 +816,16 @@ test("the real Chromium runtime readers are complete", () => {
 });
 
 test("a leaf tooling change owes the cheap tree checks and only the test files that reach it",()=>{
-  const rules=owed([{path:"tooling/gate/ledger-history.ts",added:false}]),steps=gateSteps(rules);
+  const rules=owed([{path:"tooling/gate/rank-slice-writers.ts",added:false}]),steps=gateSteps(rules);
   for(const step of ["old-paths","test-host","tooling-types","tooling"])assert.ok(steps.includes(step),step);
   for(const step of [...policy.RUST_STEPS,"gate-inputs"])assert.ok(!steps.includes(step),"a tooling leaf owes no "+step+": "+steps.join(" "));
   const files=policy.toolingOwed(rules);
   assert.ok(Array.isArray(files),"a narrowed scope, not the whole suite");
-  assert.ok(files.includes("tooling/gate/ledger-history.test.ts")&&files.length<20,files.join(" "));
+  assert.ok(files.includes("tooling/gate/rank-slice-writers.test.ts")&&files.length<20,files.join(" "));
   // A changed or new test file owes itself, never the whole suite.
   for(const added of [false,true]){
-    const own=policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.test.ts",added}]));
-    assert.ok(Array.isArray(own)&&own.includes("tooling/gate/ledger-history.test.ts"),String(own));
+    const own=policy.toolingOwed(owed([{path:"tooling/gate/rank-slice-writers.test.ts",added}]));
+    assert.ok(Array.isArray(own)&&own.includes("tooling/gate/rank-slice-writers.test.ts"),String(own));
   }
   // A new test owes itself and the lint step that reads every test file.
   const freshRules=owed([{path:"tooling/gate/new-leaf.test.ts",added:true}]);
@@ -849,7 +849,7 @@ test("every whole-tree lint that scans tests or fixtures as data stays owed for 
   // The timing lint is the test-timing step; the host and source audits are
   // the test-host step; the Rust layout lint runs first in the tests step.
   const accepted=rustSelectorTrust(fileURLToPath(new URL("../..",import.meta.url)));
-  for(const change of [{path:"tooling/gate/ledger-history.test.ts",added:false},{path:"tooling/gate/new-guarded.test.ts",added:true},{path:"tooling/landing/run-fixture.ts",added:false}]){
+  for(const change of [{path:"tooling/gate/rank-slice-writers.test.ts",added:false},{path:"tooling/gate/new-guarded.test.ts",added:true},{path:"tooling/landing/run-fixture.ts",added:false}]){
     const path=change.path,changes=[{...change,deleted:false}],mode=policy.corpusMode(changes,accepted);
     assert.equal(mode,"declared",path+" is a tooling-only change");
     const rules=owed(changes,{...accepted,corpusProjects:mode});
@@ -910,7 +910,7 @@ test("an undeclared tooling path owes the whole suite by name; a declared one it
   // Control: a rule that names its readers' tests owes just those.
   assert.deepEqual(policy.toolingOwed(owed([{path:"tooling/gate/tooling-slow.json",added:false}])),["tooling/landing/tooling-scope.test.ts"]);
   // Control: the same kind of file, declared by the tests that import it.
-  assert.ok(Array.isArray(policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.ts",added:false}]))));
+  assert.ok(Array.isArray(policy.toolingOwed(owed([{path:"tooling/gate/rank-slice-writers.ts",added:false}]))));
 });
 
 test("a Rust input owes build, lints and Rust tests",()=>{
@@ -922,7 +922,7 @@ test("a Rust input owes build, lints and Rust tests",()=>{
   // they owe its tests. A module a Rust test's declaration imports owes the tests.
   assert.ok(gateSteps(owed([{path:"tooling/differential/oracle-filesystem.ts",added:false}])).includes("tests"));
   // Control: a module no Rust test reads.
-  const leaf=gateSteps(owed([{path:"tooling/gate/ledger-history.ts",added:false}]));
+  const leaf=gateSteps(owed([{path:"tooling/gate/rank-slice-writers.ts",added:false}]));
   for(const step of ["build",...policy.RUST_STEPS])assert.ok(!leaf.includes(step),step);
   assert.ok(!gateSteps(owed([{path:"docs/workflow.md",added:false}])).includes("clippy"));
 });
@@ -961,7 +961,7 @@ test("the pinned count build keeps active-command's declared Rust test targets w
 test("the Rust tests are owed by target through sources and declared Cargo readers",()=>{
   const observations=selectorObservations(),reach=observations.rustReach();
   const targets=(/** @type {string} */ path)=>policy.rustOwed(owed([{path,sameMode:true}],undefined,observations));
-  assert.equal(targets("tooling/gate/ledger-history.ts"),null,"a tooling-only change owes no Rust test target");
+  assert.equal(targets("tooling/gate/rank-slice-writers.ts"),null,"a tooling-only change owes no Rust test target");
   const commonPath="compiler/codegen/common/src/lib.rs", common=targets(commonPath);
   assert.ok(Array.isArray(common),"a crate change owes listed targets, not every one");
   for(const target of ["compiler/codegen/common/src/lib.rs","compiler/codegen/common/tests/integration.rs","compiler/codegen/c/tests/integration.rs","tooling/cli/tests/integration.rs"])

@@ -242,12 +242,12 @@ test('poisoned launcher state is removed before strict worker grants are install
   assert.equal(hostObservations(environment).disk('/missing').freeBytes,2**40);
 });
 
-test('worker setup deletes native reservation variables instead of stringifying undefined',()=>{
-  const names=['NTS_MEMORY_PRIORITY','NTS_MEMORY_RESERVATION'] as const;
+test('worker setup deletes the native job variables instead of stringifying undefined',()=>{
+  const names=['NTS_MEMORY_PRIORITY','NTS_MACHINE_JOB'] as const;
   const saved=Object.fromEntries(names.map(name=>[name,process.env[name]]));
   try{
     process.env.NTS_MEMORY_PRIORITY='agent';
-    process.env.NTS_MEMORY_RESERVATION='00000000-0000-4000-8000-000000000000';
+    process.env.NTS_MACHINE_JOB='00000000-0000-4000-8000-000000000000';
     installTestHost();
     for(const name of names)assert.equal(Object.hasOwn(process.env,name),false,name);
   }finally{

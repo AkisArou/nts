@@ -5704,3 +5704,41 @@ The reviewer rule rejects that pairing even though the checkout SHA matches.
 - `/home/akisarou/.cache/nts-scratch/1286/collect-evidence.py` extracts
   the archives and asserts the controls.
   SHA-256 `7c441b861a1ad2322ad4a292c5ca20250d6f72a156e332b86389a606c62b389f`.
+## One line for the machine, and no reservations (12-01)
+
+#1147 replaces [the one memory ledger](#one-memory-ledger-for-the-machine-11-09),
+[measured-peak reservations](#reservations-are-measured-peaks-11-09) and
+[yields to an outranking request](#reservations-yield-to-a-request-that-outranks-them-11-09).
+The owner decided on 2026-12-01 to delete the ledger's reservations now. The
+two memory trials ([#1144](../memory-trial-1144.md),
+[#1200](../memory-trial-1200.md)) had no machine-wide OOM once the overlap
+guard (#1199) landed, and waits fell about threefold. #1200's case for
+keeping reservations rested on an overlap the trial never observed; waiting
+for one could postpone the deletion indefinitely, and the deletion is one
+revert away.
+
+What replaces it:
+
+- Every heavy job waits in the live line by rank and arrival, and starts when
+  MemAvailable less the landing's headroom and the growth still to come of
+  the jobs already started covers the 4 GiB start floor, with low memory
+  pressure. The start is decided again under the line's lock and registered
+  in the line's `started/` register before the job leaves the line, so the
+  overlap guard's two-heavy-starts replay waits on the second start as
+  before.
+- A started job's growth is its key's measured peak less what it holds now,
+  or a quarter of its charge when never measured. A gate run publishes its
+  own from its running steps.
+- A step's slice is bounded only against runaways, at twice its measured
+  peak, or half the machine when never measured. The coordinator approved
+  dropping a key's width and the per-case peaks with it. The runaway cap
+  from a key's largest recent whole peak is looser than a per-case one, so it
+  cannot kill a case that per-case sizing let live: the 11-12 A* and
+  flight-planner kills came from step-average sizing, not from a cap.
+- The landing service is the one writer of the rank slices' kernel
+  properties, set persistently when it starts serving and after each
+  landing; a source audit refuses any other writer.
+- `admit.ts` runs its command in a slice of its own and reads its memory
+  events. A kill by the machine's OOM killer with no limit reached is
+  recorded as an `oom-retry` line in the line's log and run once more after
+  waiting its turn again; a second one ends the command.

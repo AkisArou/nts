@@ -21,7 +21,7 @@ import { Git } from "./git.ts";
 import { checkoutIn, publishEveryRun, repository, stubBench } from "./repository-fixture.ts";
 import { candidateEnvironmentFixture } from "./run-environment-fixture.ts";
 import {hostEnvironment} from '../gate/host-environment.ts';
-import { readLedger } from "../gate/memory-ledger.ts";
+import { lineView } from "../gate/live-admission.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
 import { hostObservations } from "../gate/host-observations.ts";
 import { ownMemory } from "../gate/test-memory.ts";
@@ -101,13 +101,13 @@ test("the session delegates joint admission to the tree's with-lock.sh with --wa
   const root = scratch(t, "full-check-lock-");
   const gate = join(root, "tree/tooling/gate"), tree = join(root, "tree"), run = join(root, "run"), history = join(root, "target/gate-costs");
   for (const dir of [gate, run]) mkdirSync(dir, { recursive: true });
-  // The session reserves in a ledger of the test's own, against a reading of its own.
+  // The session waits in a line of the test's own, against a reading of its own.
   // A stand-in with-lock.sh in the measured tree: it says what it was asked to
   // run, inside which reservation and by which history, and admits it or
   // refuses it as the test says.
   writeFileSync(join(gate, "with-lock.sh"), [
     'printf "%s\\n" "$@" > "$(dirname "$0")/argv"',
-    'printf "%s\\n" "$NTS_MEMORY_PRIORITY" "${NTS_MEMORY_RESERVATION:+a reservation}" "$NTS_GATE_COSTS_DIR" > "$(dirname "$0")/memory"',
+    'printf "%s\\n" "$NTS_MEMORY_PRIORITY" "${NTS_MACHINE_JOB:+inside a job}" "$NTS_GATE_COSTS_DIR" > "$(dirname "$0")/memory"',
     'printf "%s\\n" "${SYSTEMD_EXEC_PID-}" "${INVOCATION_ID-}" "${MANAGERPID-}" "$TMPDIR" > "$(dirname "$0")/identity"',
     'if [ -e "$(dirname "$0")/refuse" ]; then echo "with-lock: pid 4242 is measuring; not starting another" >&2; exit 75; fi',
     'echo "nts-bench measured"',
@@ -124,15 +124,14 @@ writeFileSync(${JSON.stringify(join(run, "second.json"))}, JSON.stringify(bench(
   assert.deepEqual(JSON.parse(readFileSync(join(run, "first.json"), "utf8")), { admitted: true, status: 0 });
   const argv = readFileSync(join(gate, "argv"), "utf8").split("\n").filter(Boolean);
   assert.deepEqual(argv.slice(0, 7), ["--wait", "--key", "bench-session", join(run, "nts-bench"), "--root", tree, "--journal"]);
-  assert.ok(argv[7].startsWith(run + "/bench-"));
+  assert.ok(argv[7]!.startsWith(run + "/bench-"));
   assert.deepEqual(readFileSync(join(gate, "memory"), "utf8").split("\n").filter(Boolean), ["full-check", history],
-    "the caller carries priority and history but no memory reservation into joint admission");
-  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0, "the session's reservation ends with it");
+    "the caller carries priority and history, and starts as a job of its own in joint admission");
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0, "the session's start ends with it");
   const identity = readFileSync(join(gate, "identity"), "utf8").split("\n");
   assert.deepEqual(identity.slice(0, 3), ["", "", ""], "a canonical command never receives another unit's systemd metadata");
-  assert.ok(identity[3].startsWith(root), "the command owns temporary storage under the run");
+  assert.ok(identity[3]!.startsWith(root), "the command owns temporary storage under the run");
   assert.deepEqual(JSON.parse(readFileSync(join(run, "second.json"), "utf8")), { admitted: false, reason: "with-lock: pid 4242 is measuring; not starting another" });
-  // Between the two, what the ledger says of the first session's reservation, which ended with it.
   assert.match(readFileSync(join(run, "bench.log"), "utf8"), /nts-bench measured[\s\S]*with-lock: pid 4242 is measuring/);
 });
 

@@ -113,7 +113,7 @@ exec node tooling/bench/native-counts.ts
   linkFixtureInputs(new URL('../../',import.meta.url).pathname,controller,['node_modules']);
   // Model the enclosing tooling step even when invoked as a standalone test.
   const parent=gateEnvironment(old.env,{run:join(f.cache,'parent'),oracleRoot:tree,owned:{
-    NTS_GATE_STEP:'tooling',NTS_MEMORY_RESERVATION:'enclosing-tooling-run',
+    NTS_GATE_STEP:'tooling',NTS_MACHINE_JOB:'enclosing-tooling-run',
   }});
   const env=withoutHanded(parent.env);
   assignTestValues(env,{NTS_GATE_STEP:undefined,NTS_GATE_STEP_ATTEMPT:undefined,NTS_GATE_STEP_RESULT:undefined,
@@ -123,14 +123,15 @@ exec node tooling/bench/native-counts.ts
   mkdirSync(bin);
   writeFileSync(cargo,`#!${process.execPath}\n`+generatedJavaScript(`
 import assert from 'node:assert/strict';
-import {copyFileSync,mkdirSync,writeFileSync} from 'node:fs';
+import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {admittedEntry} from ${JSON.stringify(pathToFileURL(join(gate,'memory-ledger.ts')).href)};
 assert.equal(process.cwd(),${JSON.stringify(tree)});
 assert.deepEqual(process.argv.slice(2),['build','--profile','release','--message-format=json-render-diagnostics']);
 assert.equal(process.env.NTS_GATE_STEP,undefined);
-const reservation=admittedEntry(process.env.NTS_MEMORY_LEDGER,process.env.NTS_MEMORY_RESERVATION);
-assert.match(reservation?.what??'',/^pinned compiler preparation /);
+// It runs as a started job of its own, never inside the enclosing step's.
+assert.notEqual(process.env.NTS_MACHINE_JOB,'enclosing-tooling-run');
+const started=JSON.parse(readFileSync(join(process.env.NTS_MEMORY_LEDGER,'started',process.env.NTS_MACHINE_JOB+'.json'),'utf8'));
+assert.match(started.what,/^pinned compiler preparation /);
 const release=join(process.env.CARGO_TARGET_DIR,'release');
 mkdirSync(release,{recursive:true});
 writeFileSync(join(release,'nts'),'compiler');

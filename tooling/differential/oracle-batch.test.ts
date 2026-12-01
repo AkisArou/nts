@@ -11,7 +11,8 @@ import {copyModuleClosure} from '../gate/module-closure-fixture.ts';
 import {removable} from '../gate/run-temporary.ts';
 import {gateEnvironment,oracleStepEnvironment,sealOracleRun} from '../gate/canonical-environment.ts';
 import {hostEnvironment} from '../gate/host-environment.ts';
-import {readLedger,reserve} from '../gate/memory-ledger.ts';
+import {admitJob,type JobAdmission} from '../gate/job-admission.ts';
+import {lineView} from '../gate/live-admission.ts';
 import {ownMemory,ownMemoryEnv,withoutHanded} from '../gate/test-memory.ts';
 import {oracleWorkspaceFixture} from './oracle-workspace-fixture.ts';
 import {dependencyCache} from '../inputs/dependency-inputs.ts';
@@ -67,7 +68,7 @@ const budget=mode==='timeout'||mode==='memory-cap';
 const requests=[{key:'case',options:{entry:join(root,'input.ts'),directory:join(root,'emit')}}];
 if(budget)requests.push({key:'next',options:{entry:join(root,'next.ts'),directory:join(root,'following')}});
 const prepare=()=>prepareOracles(requests,{
-  directory:join(root,'preparation'),toolchain:root,workers:1,env:${testEnvironmentHandoff(["NTS_MEMORY_RESERVATION","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])},memoryBytes:mode==='memory-cap'?128*2**20:2*2**30});
+  directory:join(root,'preparation'),toolchain:root,workers:1,env:${testEnvironmentHandoff(["NTS_MACHINE_JOB","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])},memoryBytes:mode==='memory-cap'?128*2**20:2*2**30});
 if(mode==='pressure'){
   await assert.rejects(prepare(),error=>{
     assert.ok(error instanceof PressureError,String(error));
@@ -111,15 +112,15 @@ assert.ok(!calls[0].args.some(arg=>String(arg).startsWith('--as=')),'virtual spa
   });
 }
 
-test('preparation inside a reservation asks for nothing whatever the host reads; alone, it waits its turn in the ledger and starts no compiler first',async t=>{
+test('preparation inside a job asks for nothing whatever the host reads; alone, it waits its turn in the line and starts no compiler first',async t=>{
   const root=testScratch(t,'oracle-step-admission'),tree=join(root,'tree'),run=join(root,'run'),home=join(root,'home');
-  let held:Awaited<ReturnType<typeof reserve>>|undefined;
+  let held:JobAdmission|undefined;
   try{
     mkdirSync(tree);mkdirSync(home);
     copyModuleClosure(['tooling/gate/canonical-environment.ts'],tree);
     const {cache}=oracleWorkspaceFixture(t,tree,{mode:'private',coldInstall:true});
-    // The job's own ledger and reading: room for the step's reservation, and
-    // then none of the machine's memory available at all.
+    // The test's own line and reading: room for the step's start, and then
+    // none of the machine's memory available at all.
     const memoryDirectory=join(root,'memory'),ample={availableKiB:64_000_000,totalKiB:64_000_000},memory=ownMemory(memoryDirectory,ample);
     declareOwnMembers(memory,[process.pid]);
     const launcher={...hostEnvironment(process.env),HOME:home};
@@ -130,8 +131,8 @@ test('preparation inside a reservation asks for nothing whatever the host reads;
     assert.throws(()=>dependencyCache(root,prepared.env),/NTS_FIXTURE_DEPENDENCY_CACHE belongs to .*; requested checkout/);
     const planned=await sealOracleRun(prepared);
     const step=withoutHanded(oracleStepEnvironment(planned.env,'tests',true));
-    // A gate step's reservation, which counts this test's children.
-    held=await reserve({bytes:8*2**30,what:'tests step'},{env:{...step}});
+    // A started job standing for a gate step, which counts this test's children.
+    held=await admitJob({key:'tests-step',what:'tests step'},{env:{...step},report:()=>{}});
     ownMemory(memoryDirectory,{...ample,availableKiB:0});
     const script=join(root,'preparation.mjs'),emit=new URL('./oracle-emit.ts',import.meta.url).href;
     writeFileSync(script,`
@@ -156,7 +157,7 @@ const {prepareOracles,ORACLE_COMPILE_MEMORY_BYTES}=await import(${JSON.stringify
 const {closeMemoryRun}=await import(${JSON.stringify(new URL('../census/worker-memory.ts',import.meta.url).href)});
 try{
   const members=await prepareOracles(['one','two'].map(key=>({key,options:{entry:join(root,key+'.ts'),directory:join(root,mode,key)}})),{
-    directory:join(root,mode,'preparation'),toolchain:root,workers:1,env:${testEnvironmentHandoff(["NTS_MEMORY_RESERVATION","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])}});
+    directory:join(root,mode,'preparation'),toolchain:root,workers:1,env:${testEnvironmentHandoff(["NTS_MACHINE_JOB","NTS_GATE_STEP","NTS_GATE_STEP_ATTEMPT","NTS_GATE_STEP_RESULT","NTS_GATE_STEP_MEMORY_BYTES"])}});
   assert.ok(members.one.prepared);assert.ok(members.two.prepared);assert.equal(commands,2);
   for(const ordinal of [0,1]){
     const path=join(root,mode,'preparation','request-'+ordinal,'project-0');
@@ -168,26 +169,23 @@ try{
 }finally{closeMemoryRun();}
 `);
     const env:NodeJS.ProcessEnv={...step,NTS_GATE_STEP:'tests',NTS_GATE_STEP_MEMORY_BYTES:String(8*2**30)};
-    // Inside the step's reservation: nothing is asked, though nothing is available.
-    const inside=spawnTest(process.execPath,['--experimental-test-module-mocks',script,'inside'],{cwd:tree,env:{...env,...held.env},encoding:'utf8'},'oracle preparation inside a reservation');
+    // Inside the step's job: nothing is asked, though nothing is available.
+    const inside=spawnTest(process.execPath,['--experimental-test-module-mocks',script,'inside'],{cwd:tree,env:{...env,...held.env},encoding:'utf8'},'oracle preparation inside a job');
     assert.equal(inside.status,0,inside.stdout+inside.stderr);
     assert.doesNotMatch(inside.stderr,/memory: /);
-    assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'the preparation ran in the step\'s reservation and made none');
-    // Alone: it reserves by its key's history, never more than its workers'
-    // allowance, waiting for room before any compiler starts.
+    assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'the preparation ran in the step\'s job and registered none');
+    // Alone: it waits its turn in the line before any compiler starts.
     const alone=spawn(process.execPath,['--experimental-test-module-mocks',script,'alone'],{cwd:tree,env,stdio:['ignore','pipe','pipe']});
     let output='';alone.stdout.on('data',bytes=>{output+=bytes;});alone.stderr.on('data',bytes=>{output+=bytes;});
     const closed=new Promise<number|null>((resolve,reject)=>{alone.once('error',reject);alone.once('close',resolve);});
     try{
-      await waitFor('the preparation to wait in the ledger',()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.what==='oracle preparation of 2 program(s)'));
-      const waiting=lineView(memory.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.what==='oracle preparation of 2 program(s)')!;
-      assert.ok(waiting.bytes<=3*2**30,`never more than one worker's ${3*2**30} byte allowance: ${waiting.bytes}`);
-      assert.deepEqual(waiting.unmeasured,['oracle-preparation'],'never measured in this history, it says so');
-      assert.equal(existsSync(join(root,'alone','preparation','request-0')),false,'no compiler starts before the reservation');
+      await waitFor('the preparation to wait in the line',()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.what==='oracle preparation of 2 program(s)'));
+      assert.equal(lineView(memory.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.what==='oracle preparation of 2 program(s)')?.rank,'agent');
+      assert.equal(existsSync(join(root,'alone','preparation','request-0')),false,'no compiler starts before its start');
       ownMemory(memoryDirectory,ample);
       assert.equal(await closed,0,output);
     }finally{if(alone.exitCode===null)alone.kill();await closed;}
-    assert.match(output,/memory: oracle preparation of 2 program\(s\) waits for \d+\.\d [MG]iB \(agent\)/);
-    assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'its own reservation ended with it');
+    assert.match(output,/memory: oracle preparation of 2 program\(s\) waits \(agent\)/);
+    assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started.map(entry=>entry.id),[held.id],'its own start ended with it');
   }finally{if(held){held.release();await held.closed;}removable(root);}
 });

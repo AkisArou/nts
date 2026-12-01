@@ -76,7 +76,7 @@ checker is compiled into nts, and every tree shares the object store.
   it. A pattern matches other agents' processes and your own shell the same
   way.
 - **A test that starts a real gate runner gives that run its own host
-  observations, memory ledger, scheduling history and unit.** Pass
+  observations, machine line, scheduling history and unit.** Pass
   `tooling/gate/test-memory.ts`'s `ownMemory` (`NTS_HOST_OBSERVATIONS`,
   `NTS_MEMORY_LEDGER` and `NTS_GATE_COSTS_DIR`) through `gateEnvironment`'s
   owned values. The complete `HostObservations` capability supplies disk
@@ -374,62 +374,50 @@ An oracle test's supplied canonical environment is already sealed with
   `target/debug` held every landing on the disk floor.
 - A native snapshot of a large program can take gigabytes: cap parallel frontends,
   and check `journalctl -k` for OOM kills before blaming a crash.
-- **During #1144's memory trial, the live line admits and the ledger only
-  records.** Jobs start by rank and arrival when live room covers one start
-  floor; nothing below about yields, sizing or waiting for reserved memory
-  decides a start then
-  ([the workflow](docs/workflow.md#the-machine), "Live admission decides").
-  `admit.ts` and its keys are used as before.
-- **Heavy work reserves its memory in the machine's one ledger**
-  (`tooling/gate/memory-ledger.ts`), a queue for every job on the machine:
-  the landing check first, then the full check's culprit-search probes and
-  core runs advancing stale `verified`, then agents' work, then the full
-  check's other runs, and a job yields while one of higher priority
-  waits. A ledger entry your tree's code cannot read stops `admit.ts` and
-  the gate with "this tree's ledger reader predates the protocol that wrote
-  it; rebase onto main": do that. What a step or job reserves is
-  what it was measured to hold in its tree's scheduling history
-  (`tooling/gate/step-scheduling.ts`); nothing declares a number. The gate's
-  runs and the tools they start reserve for themselves. Run a heavy command
-  of your own (a cargo build or test, a census) through `node
-  tooling/gate/admit.ts --key <name> -- <command>`, which reserves what that
-  key held its last few times in your tree, waits its turn, holds the memory
-  until the command ends, and records its peak for the next time; `node
-  tooling/gate/admit.ts --status` shows who holds what, who waits, and what
-  was sized unmeasured or held more than it reserved. Nothing holds a job to
-  its reservation: a gate step's separate supervisor and worker boundaries bound only runaways, and if the
-  machine itself runs out, the kernel kills the full check's ordinary work
-  first, then agents' (admit.ts ranks yours), then a culprit search's or
-  stale-verified core's, and a
-  landing's last. Still `nice -n
-  19` and one heavy job of yours at a time.
-  A scoped `reserveJob` owner calls `release()` and awaits `closed` before
+- **Heavy work starts through the machine's one line**
+  (`tooling/gate/live-admission.ts`). Every job waits there by rank: the
+  landing check first, then the full check's culprit-search probes and core
+  runs advancing stale `verified`, then agents' work, then the full check's
+  other runs; arrival orders a rank. A job starts when the room left covers
+  one start floor and memory pressure is low. That room is available memory,
+  less the landing's kept headroom and the growth still to come of the jobs
+  already started. The start is decided again under the line's lock and
+  registered before the job leaves the line, so two heavy starts never pass
+  on one reading. Nothing is reserved or held. A started job's growth still
+  to come is its key's measured peak, from its tree's scheduling history
+  (`tooling/gate/step-scheduling.ts`), less what it holds now; a key never
+  measured counts a quarter of what it holds. Run a heavy command of your own
+  (a cargo build or test, a census) through `node tooling/gate/admit.ts --key
+  <name> -- <command>`. It waits its turn, runs the command in a slice of its
+  own, and adds the command's peak to the key's history. `node
+  tooling/gate/admit.ts --status` shows the line, the started jobs, what each
+  holds and is expected to take, the last day's OOM retries, and who holds
+  the machine's memory. A command the machine's OOM killer takes with no
+  memory limit reached is an infrastructure failure: admit.ts records it,
+  waits its turn again and runs it once more. A second such kill, or a kill
+  at its own `--memory-max`, ends with the command's status. A job started
+  inside another (`NTS_MACHINE_JOB` set: a gate step's tools, an admit.ts
+  command) starts at once and registers nothing. A gate step is bounded only
+  against runaways: at twice its measured peak, or half the machine when never
+  measured. If the machine itself runs out, the kernel kills the full check's
+  ordinary work first, then agents' (admit.ts ranks yours), then a culprit
+  search's or stale-verified core's, and a landing's last. Only the landing
+  service writes the rank slices' kernel protection. Still `nice -n 19` and
+  one heavy job of yours at a time.
+  A scoped `admitJob` owner calls `release()` and awaits `closed` before
   removing anything its sampler or reporter can use; process-lifetime jobs
   drain at `beforeExit`. On 2026-11-12 a sampler diagnostic appended a landing
   fixture's build.log after the fixture had removed its directory.
   Never SIGSTOP timed work: its wall-clock timeout keeps running, so
   suspension fabricates a timeout.
-  A job with no peak in its history is charged its live use and a margin,
-  rather than another job's peak or a share of the machine; its observed
-  peak sizes its next run. Standard proof commands use stable keys across
-  tasks: `hir-compare` for the corpus prepared-HIR comparison, sized per
-  project (`node tooling/conformance/refusal-diff.ts`, or wrap each project:
-  `admit.ts --key hir-compare --case <project> -- <your per-project
-  command>`; a whole-run call is refused),
-  `test262-records` for the five test262 records and `typescript-records` as
-  the whole-job key for the TypeScript record proof (through `admit.ts`), and
-  `perf-count` for instruction counts (through `with-lock.sh`). Put the
-  issue and experiment in `--what` or the log name, never in these keys.
-  A key binds whole-job sizing without `--workers`, or worker sizing with it;
-  keep that declaration consistent. A case-sized key (`hir-compare`) is
-  declared in code and takes `--case` instead. Samples retain their whole peak and measured
-  width in `steps-v8.json`. On 2026-11-12 a whole-build sample was recorded as
-  one worker and inflated the next build's reservation. Admission now refuses
-  a changed basis by name instead of reinterpreting the same key.
-  Pooled cases use the common case lease, keyed by step, backend and source
-  path. On 2026-11-12 step-average sizing killed A* and flight-planner below
-  their own caps. [The workflow](docs/workflow.md#the-machine) defines
-  per-case admission, hard boundaries and completion ownership. The controller
+  Standard proof commands use stable keys across tasks: `hir-compare` for
+  the corpus prepared-HIR comparison (`node
+  tooling/conformance/refusal-diff.ts` starts each project as its own job
+  under it), `test262-records` for the five test262 records and
+  `typescript-records` for the TypeScript record proof (through
+  `admit.ts`), and `perf-count` for instruction counts (through
+  `with-lock.sh`). Put the issue and experiment in `--what` or the log name,
+  never in these keys. The controller
   gives a core run the existing `culprit-search` rank only when it would
   advance `verified` and the oldest first-parent change it has not verified
   has been unverified on main for more than two hours (since its landing).
@@ -478,9 +466,8 @@ An oracle test's supplied canonical environment is already sealed with
   `tooling/gate/with-lock.sh --wait --key perf-count taskset -c 4 <command>`.
   The wrapper takes the CPU lock and the session's memory together under
   its key; waiting for either, including quiet CPUs, holds neither. Tickets
-  retain arrival order within the ledger's priorities. Start the wrapper
-  directly, without an outer `admit.ts` reservation. What the command starts
-  runs inside its reservation; without a key it refuses. It waits
+  retain arrival order within the line's ranks. Start the wrapper directly.
+  What the command starts runs inside its job; without a key it refuses. It waits
   only for CPUs 4–5 to be quiet and sets `NTS_BENCH_CPUS=4`; a command other
   than `nts-bench` needs its own `taskset -c 4`.
   Compare ratios within one run, never absolute times across runs.

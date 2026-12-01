@@ -110,10 +110,10 @@ test('declared Node, JDK and rustup directories precede HOME-dependent shims',t=
 
 test('a fixture retains canonical compiler and resource capabilities with a nested temporary',t=>{
   const root=testScratch(t,'environment-context'),memory=ownMemory(join(root,'memory')),{slice}=fixtureToolingSlice(t);
-  const parent=gateEnvironment({PATH:process.env.PATH},{run:join(root,'run'),owned:{NTS_BIN:'/fixture/compiler',...memory,NTS_TOOLING_SLICE:slice,NTS_MEMORY_RESERVATION:'parent',NTS_MEMORY_PRIORITY:'landing',NTS_GATE_SLOTS:'1'}}).env;
+  const parent=gateEnvironment({PATH:process.env.PATH},{run:join(root,'run'),owned:{NTS_BIN:'/fixture/compiler',...memory,NTS_TOOLING_SLICE:slice,NTS_MACHINE_JOB:'parent',NTS_MEMORY_PRIORITY:'landing',NTS_GATE_SLOTS:'1'}}).env;
   const child=testEnvironment({},parent),context=JSON.parse(child[ENVIRONMENT_CONTEXT]!);
   assert.equal(child.NTS_BIN,'/fixture/compiler');assert.equal(child.NTS_HOST_OBSERVATIONS,memory.NTS_HOST_OBSERVATIONS);
-  assert.equal(child.NTS_MEMORY_RESERVATION,'parent');assert.equal(child.NTS_MEMORY_PRIORITY,'landing');assert.equal(child.NTS_GATE_SLOTS,undefined);
+  assert.equal(child.NTS_MACHINE_JOB,'parent');assert.equal(child.NTS_MEMORY_PRIORITY,'landing');assert.equal(child.NTS_GATE_SLOTS,undefined);
   assert.equal(context.owned.NTS_GATE_SLOTS,undefined);assert.equal(context.temporary.path,child.TMPDIR);
   const cargo=join(root,'private-cargo');
   const withCargo=testEnvironment({CARGO_HOME:cargo},parent),cargoContext=JSON.parse(withCargo[ENVIRONMENT_CONTEXT]!);
@@ -123,19 +123,19 @@ test('a fixture retains canonical compiler and resource capabilities with a nest
   assert.equal(gateEnvironment(withCargo,{run:join(withCargo.TMPDIR!,'nested-run')}).env.CARGO_HOME,cargo);
   assert.ok(child.TMPDIR!.startsWith(parent.TMPDIR!+'/'));assert.equal(context.report.host.HOME,child.HOME);
   const independent=ownMemoryEnv(join(root,'independent'),child),handoff=JSON.parse(independent[ENVIRONMENT_CONTEXT]!);
-  assert.equal(independent.NTS_MEMORY_RESERVATION,undefined);assert.equal(handoff.owned.NTS_MEMORY_RESERVATION,undefined);
+  assert.equal(independent.NTS_MACHINE_JOB,undefined);assert.equal(handoff.owned.NTS_MACHINE_JOB,undefined);
   assert.equal(handoff.owned.NTS_MEMORY_PRIORITY,undefined);assert.equal(handoff.owned.NTS_HOST_OBSERVATIONS,independent.NTS_HOST_OBSERVATIONS);
   parent.NTS_TOOLING_SLICE='current-runtime-slice';
   assert.equal(testEnvironment({},parent).NTS_TOOLING_SLICE,'current-runtime-slice');
 });
 
 test('generated CommonJS and ESM shims forward only named fixture handoffs',()=>{
-  const env=testEnvironment({FIXTURE_READY:'owned',UNRELATED_POISON:'hidden',NTS_MEMORY_RESERVATION:'explicit-reservation'});
-  const expression=testEnvironmentHandoff(['FIXTURE_READY','NTS_MEMORY_RESERVATION']);
+  const env=testEnvironment({FIXTURE_READY:'owned',UNRELATED_POISON:'hidden',NTS_MACHINE_JOB:'explicit-job'});
+  const expression=testEnvironmentHandoff(['FIXTURE_READY','NTS_MACHINE_JOB']);
   for(const mode of ['commonjs','module']){
     const child=spawnSync(process.execPath,['--input-type='+mode,'-e',`console.log(JSON.stringify(${expression}))`],{env,encoding:'utf8'});
     assert.equal(child.status,0,child.stderr);const actual=JSON.parse(child.stdout);
-    assert.equal(actual.FIXTURE_READY,'owned');assert.equal(actual.NTS_MEMORY_RESERVATION,'explicit-reservation');
+    assert.equal(actual.FIXTURE_READY,'owned');assert.equal(actual.NTS_MACHINE_JOB,'explicit-job');
     assert.equal(actual.UNRELATED_POISON,undefined);assert.equal(actual.HOME,env.HOME);
     for(const name of ['GIT_CONFIG_COUNT','GIT_CONFIG_KEY_0','GIT_CONFIG_VALUE_0','GIT_CONFIG_KEY_1','GIT_CONFIG_VALUE_1'])assert.equal(actual[name],env[name],name);
   }

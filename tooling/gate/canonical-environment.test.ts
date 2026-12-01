@@ -285,37 +285,13 @@ test("named standalone experiments remain non-canonical through children",()=>{
   assert.throws(()=>plan({...base,NTS_MISSPELLED_POLICY:"1"},{run,standalone:true}),/unknown standalone policy override: NTS_MISSPELLED_POLICY/);
 });
 
-test("a reservation handed to a run: the launcher's code gives it, a shell's is discarded, and once the run consumes it no re-entry revives it",()=>{
-  const {run,base,plan}=environmentFixture(),build="5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",step="0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d";
-  // Not verdict policy a landing refuses: a shell's own is discarded, as its priority is.
-  assert.doesNotThrow(()=>assertLandingEnvironment({NTS_MEMORY_HANDOVER:build}));
-  const shell=plan({...base,NTS_MEMORY_HANDOVER:build},{run,standalone:true});
-  assert.equal(shell.env.NTS_MEMORY_HANDOVER,undefined,"a shell's own never reaches the run, which would end that reservation");
-  assert.ok(shell.report.dropped.includes("NTS_MEMORY_HANDOVER"),"and it is named as discarded");
-  assert.equal(shell.report.canonical,true);
-  // The landing's code hands it to the run, whose own re-entry keeps it.
-  const landing=plan(base,{run,owned:{NTS_MEMORY_HANDOVER:build}});
-  const runner=plan(landing.env,{run});
-  assert.deepEqual([landing.env.NTS_MEMORY_HANDOVER,runner.env.NTS_MEMORY_HANDOVER],[build,build]);
-  assert.equal(runner.report.canonical,true);
-  // The runner consumes it (run.mjs's reserveMemory): a step's environment,
-  // made from the runner's without it, does not revive it from the context
-  // the runner inherited, nor hands it on.
-  const consumed={...runner.env};delete consumed.NTS_MEMORY_HANDOVER;
-  const inStep=plan(consumed,{run,owned:{NTS_MEMORY_RESERVATION:step}});
-  assert.equal(inStep.env.NTS_MEMORY_HANDOVER,undefined);
-  assert.equal(JSON.parse(inStep.env[ENVIRONMENT_CONTEXT]!).owned.NTS_MEMORY_HANDOVER,undefined);
-  assert.equal(plan(inStep.env,{run}).env.NTS_MEMORY_HANDOVER,undefined,"nor a gate started inside the step");
-  assert.equal(inStep.env.NTS_MEMORY_RESERVATION,step);
-});
-
-test("a run's memory: a step's reservation is a parent handoff, a shell's priority is discarded, a launcher's ledger is an experiment",()=>{
-  const {run,base,plan}=environmentFixture(),reservation="0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d";
+test("a run's memory: a step's started job is a parent handoff, a shell's rank is discarded, a launcher's line is an experiment",()=>{
+  const {run,base,plan}=environmentFixture(),job="0b8d6a2c-3f4e-4a5b-9c6d-7e8f9a0b1c2d";
   // Neither is verdict policy a landing refuses: the one is a run's handoff to
   // the tools in its steps, the other a launcher's code gives.
-  assert.doesNotThrow(()=>assertLandingEnvironment({NTS_MEMORY_RESERVATION:reservation,NTS_MEMORY_PRIORITY:"landing"}));
-  const shell=plan({...base,NTS_MEMORY_PRIORITY:"landing",NTS_MEMORY_RESERVATION:reservation},{run,standalone:true});
-  assert.deepEqual([shell.env.NTS_MEMORY_PRIORITY,shell.env.NTS_MEMORY_RESERVATION],[undefined,undefined],"a shell's own never reaches the run");
+  assert.doesNotThrow(()=>assertLandingEnvironment({NTS_MACHINE_JOB:job,NTS_MEMORY_PRIORITY:"landing"}));
+  const shell=plan({...base,NTS_MEMORY_PRIORITY:"landing",NTS_MACHINE_JOB:job},{run,standalone:true});
+  assert.deepEqual([shell.env.NTS_MEMORY_PRIORITY,shell.env.NTS_MACHINE_JOB],[undefined,undefined],"a shell's own never reaches the run");
   assert.ok(shell.report.dropped.includes("NTS_MEMORY_PRIORITY"),"and its priority is named as discarded");
   assert.equal(shell.report.canonical,true);
   const old=plan({...base,[ENVIRONMENT_EXPERIMENT]:"today",NTS_MEMORY_PRIORITY:"landing"},{run,standalone:true});
@@ -323,10 +299,10 @@ test("a run's memory: a step's reservation is a parent handoff, a shell's priori
   // The launcher's code gives it, and the run's children keep it.
   const landing=plan(base,{run,owned:{NTS_MEMORY_PRIORITY:"landing"}});
   assert.equal(landing.report.canonical,true);
-  const step=plan(landing.env,{run,owned:{NTS_MEMORY_RESERVATION:reservation}});
-  assert.deepEqual([step.env.NTS_MEMORY_PRIORITY,step.env.NTS_MEMORY_RESERVATION],["landing",reservation]);
+  const step=plan(landing.env,{run,owned:{NTS_MACHINE_JOB:job}});
+  assert.deepEqual([step.env.NTS_MEMORY_PRIORITY,step.env.NTS_MACHINE_JOB],["landing",job]);
   assert.equal(step.report.canonical,true);
-  // Another ledger, from a launcher, is an experiment; from a test's code it is not.
+  // Another line, from a launcher, is an experiment; from a test's code it is not.
   const ledger=plan({...base,NTS_MEMORY_LEDGER:join(run,"ledger")},{run,standalone:true});
   assert.equal(ledger.report.canonical,false);
   assert.deepEqual(ledger.report.experiments.map(e=>e.name),["NTS_MEMORY_LEDGER"]);

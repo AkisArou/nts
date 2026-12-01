@@ -8,10 +8,7 @@ import { dirname, join } from "node:path";
 import { after, afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { capped } from "./attempt262.ts";
-import { readLedger, reserve } from "../gate/memory-ledger.ts";
 import { useOwnMemory,ownMemory as writeOwnMemory } from "../gate/test-memory.ts";
-import {historyFile,writeCostHistory,peakReservation} from "../gate/step-scheduling.ts";
-import {hostObservations} from "../gate/host-observations.ts";
 import { createTokenPool } from "../gate/token-pool.ts";
 import {releaseToken} from "../gate/case-context.ts";
 import { tokenClient } from "../gate/tokens.mjs";
@@ -22,7 +19,7 @@ import {toolingSlice,toolingSliceArgs} from "../gate/tooling-slice.ts";
 import {systemdEnvironment} from "../gate/environment.ts";
 import {randomUUID} from "node:crypto";
 
-// The pools here reserve their memory in a ledger of this file's own, against
+// The pools here wait in a line of this file's own, against
 // an 8 GiB reading, never the machine's.
 const memoryDirectory = newTestScratch("resident-run-memory");
 after(() => rmSync(memoryDirectory, { recursive: true, force: true }));
@@ -218,7 +215,7 @@ const tools={memoryCapKb:256*1024};
 // Enter the bounded scope before testing a case's short activity limits.
 await serialRun(tools);
 assert.ok(inResidentWorker());
-const env={...${testEnvironmentHandoff(["NTS_TOOLING_SLICE","NTS_GATE_SCOPE_EXPECTED","NTS_MEMORY_RESERVATION"])},NTS_GATE_STEP:'resident-bridge',NTS_GATE_STEP_ATTEMPT:'control',NTS_GATE_STEP_RESULT:${JSON.stringify(join(directory, "instrument.json"))}};
+const env={...${testEnvironmentHandoff(["NTS_TOOLING_SLICE","NTS_GATE_SCOPE_EXPECTED","NTS_MACHINE_JOB"])},NTS_GATE_STEP:'resident-bridge',NTS_GATE_STEP_ATTEMPT:'control',NTS_GATE_STEP_RESULT:${JSON.stringify(join(directory, "instrument.json"))}};
 expected={idleMs:real.COMMAND_IDLE_GUARD_MS,pollMs:50,cpuBudgetSeconds:0.1,onActivity(){},observations:commandObservationFixture().observations};
 await assert.rejects(compileActive(tools,'/supplied-compiler',['runaway'],{env,...expected}),e=>e instanceof real.CommandNotMeasuredError&&e.kind==='runaway');
 expected={idleMs:500,pollMs:50,cpuBudgetSeconds:10,onActivity(){},observations:commandObservationFixture().observations};
@@ -1011,53 +1008,6 @@ compileSync({memoryCapKb:1024*1024}, "python3", ["-c", "held=bytearray(256*1024*
   const record = JSON.parse(readFileSync(join(directory, "instrument.json"), "utf8"));
   assert.equal(record.verdict, "FAIL"); assert.equal(record.kind, "case-budget");
   assert.match(record.reason, /named-budget-case.*exceeds the outcomes step's 134217728 byte budget/);
-});
-
-test('a yielding resident pool releases successive heads and resumes each remaining case once',async t=>{
- const directory=scratch();t.after(()=>rmSync(directory,{recursive:true,force:true}));
- writeOwnMemory(memoryDirectory,{availableKiB:22.0625*2**20,totalKiB:32*2**20,clock:{kind:'live'}});
- t.after(()=>writeOwnMemory(memoryDirectory,{availableKiB:8*2**20,totalKiB:32*2**20}));
- const key='priority-idle-worker',memory=new MemoryRun({budgetBytes:4*2**30,id:key}),gate=await gatePool(1),rows:{path:string;pid:number;waitingInLedger?:number}[]=[],reports:string[]=[];
- const clock=hostObservations(ownMemory),tick=()=>clock.now();
- const restarts:number[]=[];let readmittedAt=0;
- assert.equal(writeCostHistory(historyFile(process.env),{jobs:[{key,peak:3*2**30,basis:'worker',width:1}]}),undefined);
- const independent:NodeJS.ProcessEnv={...fixtureEnvironment(t),...ownMemory};delete independent.NTS_MEMORY_RESERVATION;
- let higher:Awaited<ReturnType<typeof reserve>>|undefined;
- const pool=runMemoryWorkers({paths:['gate-a','gate-b','probe-ledger'],jobs:1,memory,workerBytes:64*2**20,key,
-  token:gate.token,args:index=>[fixture,directory,String(index)],onRow:row=>{rows.push(row);if(row.path==='probe-ledger')restarts.push(tick()-readmittedAt);},report:line=>{
-   reports.push(line);
-   if(line.startsWith('case cohort resumed'))readmittedAt=tick();
-   if(line.startsWith('case cohort yielded:')){
-    const children=readdirSync(join(CGROUP,memory.group),{withFileTypes:true}).filter(entry=>entry.isDirectory());
-    assert.deepEqual(children,[],'idle worker slices must be joined before the model returns their physical memory');
-    const own=lineView(ownMemory.NTS_MEMORY_LEDGER).started.find(entry=>entry.what.includes('resident workers'));
-    assert.ok(own);assert.equal(own.bytes,peakReservation([1]));
-    writeOwnMemory(memoryDirectory,{availableKiB:25.0625*2**20,totalKiB:32*2**20});
-   }
-  }});
- try{
-  for(const [index,path] of ['gate-a','gate-b'].entries()){
-   await waitFor('resident case ready: '+path,()=>existsSync(join(directory,'ready-'+path)));
-   if(index>0)restarts.push(tick()-readmittedAt);
-   writeOwnMemory(memoryDirectory,{availableKiB:22.0625*2**20,totalKiB:32*2**20});
-   higher=await reserve({bytes:12*2**30,what:'higher landing '+index,priority:'landing'},{env:independent});
-   const grown=higher.grow(8*2**30);void grown.catch(()=>{});
-   await waitFor('higher growth waiting behind the resident cohort',()=>lineView(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows===higher!.id));
-   writeFileSync(join(directory,'go-'+path),'go');
-   await grown;assert.equal(higher.bytes,20*2**30,'the higher request was admitted, not withdrawn');
-   await waitFor('lower job ordinary readmission after idle close',()=>lineView(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows&&entry.grows!==higher!.id));
-   assert.equal(rows.length,index+1,'a new worker cannot boot before normal memory readmission');
-   higher.release();await higher.closed;
-  }
-  const summary=await pool;await gate.settled();
-  assert.deepEqual(rows.map(row=>row.path),['gate-a','gate-b','probe-ledger']);assert.equal(new Set(rows.map(row=>row.pid)).size,3,'each admitted cohort uses a fresh worker');
-  assert.equal(rows[2]!.waitingInLedger,0);
-  assert.equal(summary.pressureRequeues,0);assert.equal(summary.idlePressureRestarts,0);assert.equal(summary.isolatedReplays,0);
-  assert.equal(reports.filter(line=>line.startsWith('case cohort yielded:')).length,2);
-  assert.equal(reports.filter(line=>line.startsWith('case cohort resumed')).length,2);
-  assert.equal(gate.seen.grant,3);assert.equal(gate.seen.release,3);assert.equal(existsSync(join(CGROUP,memory.group)),false);
-  t.diagnostic('lightweight worker restart after ordinary readmission: '+JSON.stringify({wallMs:restarts,cumulativeWallMs:restarts.reduce((a,b)=>a+b,0),scope:'real private worker; no SDK startup; readings do not decide the verdict'}));
- }finally{higher?.release();await higher?.closed;memory.close();await memory.closed;await pool.catch(()=>{});await gate.close();}
 });
 
 for (const family of [false, true]) test(`inside a gate step's bounded worker subtree, the supervisor records pressure from ${family ? "a worker process family" : "one worker"}`, async t => {

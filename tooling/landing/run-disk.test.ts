@@ -41,7 +41,7 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
   const code=generatedJavaScript(`
     import {liveLandingRunEffects,runLanding} from ${JSON.stringify(new URL('./run.ts',import.meta.url).href)};
     import {registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
-    import {readLedger} from ${JSON.stringify(new URL('../gate/memory-ledger.ts',import.meta.url).href)};
+    import {lineView} from ${JSON.stringify(new URL('../gate/live-admission.ts',import.meta.url).href)};
     import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
     import {declareOwnMembers} from ${JSON.stringify(new URL('../gate/test-cgroup-members.ts',import.meta.url).href)};
     declareOwnMembers(${JSON.stringify(f.memory)},[process.pid]);
@@ -49,14 +49,14 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
     const effects={...liveLandingRunEffects};
     ${hooks.setup??''}
     let result;
-    registerCommandCloser('disk run fixture',{close:context=>durableRecord(${JSON.stringify(output)},{result,context,ledger:readLedger(${JSON.stringify(f.memory.NTS_MEMORY_LEDGER)})})});
+    registerCommandCloser('disk run fixture',{close:context=>durableRecord(${JSON.stringify(output)},{result,context,line:lineView(${JSON.stringify(f.memory.NTS_MEMORY_LEDGER)})})});
     result=await runLanding(options,effects);
     ${hooks.close??''}
   `);
   const env=fixtureEnvironment(t),setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
   const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code], { env });
   assert.equal(ran.status,0,ran.stdout+ran.stderr);
-  const terminal=JSON.parse(readFileSync(output,'utf8'));assert.deepEqual(terminal.ledger,{waiting:[],admitted:[]});assert.deepEqual(terminal.context.failures,[]);
+  const terminal=JSON.parse(readFileSync(output,'utf8'));assert.deepEqual(terminal.line,{waiting:[],started:[]});assert.deepEqual(terminal.context.failures,[]);
   return terminal.result;
 }
 

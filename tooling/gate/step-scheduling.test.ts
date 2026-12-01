@@ -423,13 +423,13 @@ for(const lateCleanup of ['broker','diagnostics'] as const)test(`a late ${lateCl
 });
 
 test("a step whose start the run's own growth still to come holds waits in the line until it ends", t => {
-  // 8.5 GiB available and the 4 GiB start floor: format, measured at 4 GiB,
-  // starts with nothing to come beside it; then its 4 GiB still to come leaves
-  // 4.5 - 4 of room, below the floor, so records waits in the line until
-  // format has ended and its growth with it.
+  // 8.5 GiB available and the 4 GiB start floor: format, measured at 5 GiB,
+  // starts with nothing to come beside it; then its 5 GiB still to come
+  // leaves 3.5 GiB of room, below the floor, so records waits in the line
+  // until format has ended and its growth with it.
   const { result, summary, step, output, line } = memoryRun(t, {
     steps: "format records", availableKiB: 8.5 * 2 ** 20,
-    rows: { format: { slots: 1, peak: 4, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
+    rows: { format: { slots: 1, peak: 5, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
@@ -481,13 +481,13 @@ esac
 });
 
 test("a narrow census step with no history passes a case that fits one worker's own cap", t => {
-  // A 3 GiB machine and ten slots: format was never measured here, so its
-  // runaway bound is the widest step's share. Its one case, run alone as a
-  // serial census case, holds 750 MiB, which fits a worker's own 1 GiB cap:
-  // the census aggregate is never below that cap, so the case passes here as
-  // in a tree whose history knew it.
+  // A 6 GiB machine and ten slots: format was never measured here, so its
+  // runaway bound is the widest step's share, half of the 4 GiB the run could
+  // have. Its one case, run alone as a serial census case, holds 750 MiB,
+  // which fits a worker's own 1 GiB cap: the census aggregate is never below
+  // that cap, so the case passes here as in a tree whose history knew it.
   const { result, summary, step, output } = memoryRun(t, {
-    liveResident:true, steps: "format", availableKiB: 3 * 2 ** 20, totalKiB: 3 * 2 ** 20,
+    liveResident:true, steps: "format", availableKiB: 6 * 2 ** 20, totalKiB: 6 * 2 ** 20,
     rows: { format: { slots: 1, bound: 300 } },
     owned: { NTS_CENSUS_MEMORY_CAP_KB: String(2 ** 20) },
     times: "format\t100\t20\t1\n",
@@ -546,14 +546,14 @@ for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${pr
 });
 
 test("a step that fills past its measured peak, under its runaway bound, is never throttled and passes", t => {
-  // format was measured at 256 MiB and fills 1 GiB at once: under its runaway
+  // format was measured at 768 MiB and fills 1 GiB at once: under its runaway
   // bound (twice its peak, at least a block) nothing holds it. Its processes
   // carry the run's agent OOM score, or the higher one this test inherited: a
   // score is only ever raised, so inside the full check's unit (500) the run keeps 500.
   const inherited = Number(readFileSync("/proc/self/oom_score_adj", "utf8"));
   const { result, step, output } = memoryRun(t, {
     liveResident:true, acknowledgeCharge:GiB, steps: "format", availableKiB: 16 * 2 ** 20,
-    rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
+    rows: { format: { slots: 1, peak: 0.75, bound: 120 } },
     times: "format\t100\t20\t1\n",
     before:own=>{assert.equal(spawnTest("mkfifo",[join(own,"charge-observed")],{encoding:"utf8"}).status,0);},
     payload: `\ncase $1 in\n  format) echo "oom_score_adj $(cat /proc/self/oom_score_adj)"; exec node -e 'const fs=require("node:fs"),held=Buffer.alloc(2**30,1);fs.readFileSync(process.argv[1]);console.log(held.length)' "$2/charge-observed" ;;\nesac\n`,
@@ -567,11 +567,10 @@ test("a step that fills past its measured peak, under its runaway bound, is neve
 });
 
 test("a step past its runaway bound is killed there and held as memory pressure, never a FAIL", t => {
-  // A 3 GiB machine, 2 kept for the system: the run can hold 1 GiB at most,
-  // so no step's bound is above it. format fills 2 GiB at once and the
-  // kernel kills it at its bound.
+  // format, measured at 256 MiB, is bounded at a block, 1 GiB. It fills
+  // 2 GiB at once and the kernel kills it at its bound.
   const { result, summary, step, output } = memoryRun(t, {
-    liveResident:true, steps: "format", availableKiB: 3 * 2 ** 20, totalKiB: 3 * 2 ** 20,
+    liveResident:true, steps: "format", availableKiB: 6 * 2 ** 20, totalKiB: 6 * 2 ** 20,
     rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
     times: "format\t100\t20\t1\n",
     payload: `\ncase $1 in\n  format) ${fill(2, 1)} ;;\nesac\n`,

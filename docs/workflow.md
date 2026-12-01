@@ -104,7 +104,7 @@ follows; this page is the why and the whole picture.
   paths run in parallel: for example two or three agents on the compiler,
   and others on `runtime/node`, Chromium, tooling or tests at the same time.
   The limit is the disk: the pool grows while it can host another tree, and
-  each heavy job waits its turn for memory in the machine's one ledger.
+  each heavy job waits its turn for memory in the machine's one line.
 - **One completion message per task.** Report that the change landed or why
   it is blocked. The landing check supplies the landing verdict.
 - **TypeScript record proof before submission.** For a task change that owes
@@ -501,7 +501,7 @@ reclaims at most every `RECLAIM_AGAIN_MS`. Refused, the step stays pending,
 holding no slot or memory, its wait recorded in the runner's name, and the
 run reads statfs again each second and on every scheduling pass, before the
 step is weighed for slots or memory, so it is never the step the run
-withholds returned tokens or grows its reservation for. That early reading
+withholds returned tokens for. That early reading
 takes nothing: only a step whose slots and memory are granted takes its
 temporary, on a statfs reading made as it starts; admitted, it starts at once with its
 temporary named to it (`NTS_GATE_STEP_DISK`). A step that is then short of
@@ -518,17 +518,13 @@ is spent by the same owner as a step's (`ProgressBound`). Every second it reads:
 - the run slice's CPU (`cpu.stat`);
 - the time its tasks were runnable while the CPUs ran other work
   (`cpu.pressure`);
-- its waits in the memory ledger (`ledgerWait`);
+- its step starts waiting in its line (`lineWait`);
 - its runner's step lifecycle ([`run-lifecycle.ts`](../tooling/gate/run-lifecycle.ts)).
 
-Its ledger waits and CPU lost to other work spend nothing. A ledger wait is
-its own request that could fit were every admitted job to end, or a yield to
-higher-ranked requests that the ledger's own decision would not admit even
-were the run's reservations and requests to end, because they wait on other
-work's memory (a small request queued behind a blocked head included). A yield to a request that
-waits on the run's own memory is no wait: a hung holder would excuse itself
-for ever. Nor is a request that could never fit, which waits for memory nobody
-reserved. IO and memory pressure are not progress. A temporary's disk wait is
+Its line waits and CPU lost to other work spend nothing. A line wait is a
+step start of its own waiting in the run's line, whose waiter runs in the
+run's slice. A run waits for nothing else: it never yields. IO and memory
+pressure are not progress. A temporary's disk wait is
 named, never excused: [`TemporaryAdmission.acquire`](../tooling/gate/admission.ts)
 is its one waiting loop. It records the request in the disk capacity's waits
 for as long as it waits, with the build promises and temporary claims that
@@ -561,8 +557,8 @@ There is no wall bound: every wait it excuses ends when the admitted work it
 waits on ends, and that work has its own bound. The run
 folder's `measurement-progress.json` is kept up to date while the run lasts.
 `service.ts --status` shows from it what the run has run, lost and stalled
-against its bounds, and its ledger wait (its own request with what is queued
-ahead of it, or the request it yields to) and since when, so a wait that never ends is seen while it lasts. The held
+against its bounds, and its line wait (the step start of its own that waits)
+and since when, so a wait that never ends is seen while it lasts. The held
 reason names the bound and the measured progress. The controller owns this bound, including for
 historical runners, and stops the measurement's whole slice when it expires. Tooling and measurement slices
 are created explicitly before their first member, with `BindsTo` and `After`
@@ -596,8 +592,8 @@ own gate, as `rerun` runs a step (`tooling/landing/dry-run.ts`). They run in
 the caller's pool tree at its HEAD, which must be the commit, clean, on a
 current installation catalog and with no live gate runner (the preconditions
 `rerun` shares, `tooling/landing/own-tree.ts`), at an agent's rank, with the
-caller's host capabilities and the landing's ceiling, and the selection's
-reservation handed on to them. The diagnostic check uses the submitted range's
+caller's host capabilities and the landing's ceiling, once the selection has
+ended. The diagnostic check uses the submitted range's
 accepted base and leaves the checkout untouched. The dry run continues after a
 FAIL, names every red tree check and prints its log. The
 step list marks the steps that run now; every other step is an estimate.
@@ -640,17 +636,16 @@ tree's resource lock; it runs at an agent's rank in a scope of its own. A
 landing already landed or withdrawn, and a run already pruned (after
 `KEEP_DAYS` in `tooling/landing/service.ts`), are refused by name.
 
-**Choosing is heavy work, and it is ledgered.** Evaluating the rules at both
-endpoints holds a few GiB, so every selection reserves through the memory
-ledger under one key, `landing-selection`, sized from that key's measured
-history in the tree it selects for, at the rank its caller's code names
-(`tooling/landing/selection-memory.ts`): the service's is a landing's,
-`--dry-run`'s an agent's. A dry run therefore waits its turn
-like any agent job, says what it waits for as it starts waiting, and yields
-to a landing. The service hands the selection's reservation on
-to the run it chose: the build's reservation takes it over, or, with nothing
-to build, the gate run's first request does, so nothing is admitted between
-choosing the steps and running them.
+**Choosing is heavy work, and it starts through the line.** Evaluating the
+rules at both endpoints holds a few GiB, so every selection is a job in the
+machine's line under one key, `landing-selection`, whose measured peak in the
+tree it selects for says what it still takes, at the rank its caller's code
+names (`tooling/landing/selection-memory.ts`): the service's is a landing's,
+`--dry-run`'s an agent's. A dry run therefore waits its turn like any agent
+job, says what it waits for as it starts waiting, and goes behind a waiting
+landing. The selection ends before the work it chose starts; that work is
+admitted on its own, and the landing's slice keeps its headroom for the
+whole time the service runs, so nothing waits for a gap between them.
 
 **Installed packages are current before a step runs.** The landing service's
 tree preparation links each tip with its own linker, which republishes the
@@ -699,7 +694,7 @@ are written by the full check.
 ## After landing: the full check
 
 The full check is every step the gate has today, in two parts. Runs normally
-reserve their memory at the full check's rank, below landing checks and
+wait in the machine's line at the full check's rank, below landing checks and
 agents. Culprit probes and core runs advancing stale `verified` use the
 existing `culprit-search` rank, below landings and above agents, as specified
 in [The machine](#the-machine).
@@ -726,7 +721,7 @@ they cannot poison the reusable baseline for unchanged artifacts.
   on-device and the rest, about an hour more) run on the newest `verified`
   commit when it has advanced since their last run and at least four hours
   have passed since that run started. They start only while no landing is
-  queued or running and no higher-priority memory request waits. Wide work
+  queued or running and no higher-ranked job waits in the machine's line. Wide work
   and its culprit probes also wait while the controller's benchmarks measure,
   as reported by retained ownership or the actual benchmark unit. An unreadable
   unit observation refuses by name. Changes coalesce onto the newest verified;
@@ -740,7 +735,7 @@ they cannot poison the reusable baseline for unchanged artifacts.
   The start time still owns the four-hour gap;
   verified advancement retains its existing eligibility. The nightly run waits for idleness for
   at most two hours after the nightly slot, then enters normal full-check
-  admission even while higher-priority work waits. Ledger priorities still
+  admission even while higher-ranked work waits. The line's ranks still
   put landings and agents first. That deadline never overrides the benchmark
   exclusion. Daytime runs remain idle-only.
   A due core eligible for the stale-verified rank goes before a due wide
@@ -1574,7 +1569,7 @@ before flushing their final reports. A resource-owning command uses
 same drain and flush. Its catches first rethrow `isCommandExit(error)`, so they
 cannot classify that transfer as an ordinary failure. Resource-free immediate
 exits retain their immediate behavior. A gate runner holds its tree lock and
-publishes its terminal summary after broker, worker and reservation completion;
+publishes its terminal summary after broker, worker and started-job completion;
 a cleanup failure is a non-green `scope_cleanup` result. The source audit checks
 listener aliases and dynamic event names against the single entry owner, and
 rejects resource owners that bypass the drain or swallow a terminal transfer.
@@ -1665,7 +1660,7 @@ the tooling strict checker owns the source's type checking.
   grant never discovers the account's pool. While the landing target's
   filesystem is below its floor, the landing service sets aside only a change
   whose selection builds (`build` or `doctests`): it becomes a disk-held answer,
-  holding no run reservation, and every other change lands past it. The
+  holding no started job, and every other change lands past it. The
   service names the wait in its status and re-reads statfs every 30 s,
   reclaiming at most every `RECLAIM_AGAIN_MS`; held answers return at their
   original arrival once statfs admits. A culprit or wide probe at an older
@@ -1831,7 +1826,7 @@ the tooling strict checker owns the source's type checking.
   Held-output removal rereads its branch registration and worker presence
   beside the final ownership and identity checks under both pool and tree
   locks. A detached record cannot override a live owner, including
-  ledger jobs' processes, units, working directories, executables or open files.
+  started jobs' processes, units, working directories, executables or open files.
   Old-boot locks confer no ownership. One JSON line in the pool's
   `.disk-reclaim.log` names each removal, its tree and task for held output,
   allocated footprint, observed free
@@ -1929,7 +1924,7 @@ the tooling strict checker owns the source's type checking.
   publication, holder acquisition, recency, reclamation
   and pruning share that lock. Retention keeps every held folder and the ten
   newest unheld folders. The runner releases after its workers, scopes and
-  reservation drain on success, failure and signal. Terminal reporting never
+  started job drain on success, failure and signal. Terminal reporting never
   acquires a holder. A killed owner leaves a lease that can be reclaimed only
   after a fresh identity proves the original process gone; an unreadable
   identity or malformed or newer holder state protects the folder. The hourly
@@ -1949,7 +1944,7 @@ the tooling strict checker owns the source's type checking.
   pinned compiler, not a tree: `node tooling/conformance/pin.ts <rev>` builds
   `~/.cache/nts-pins/<12 hex>/nts`.
 - **A gate temporary ends with its run.** One run temporary owner closes after
-  children, resolution helpers, scopes and reservations drain, before terminal
+  children, resolution helpers, scopes and started jobs drain, before terminal
   reporting. Success, failure and signal all discard the authenticated `tmp/`.
   Its systemd backstop binds to the creator's exact unit and invocation and runs
   after that unit stops, including a forced stop or an interrupted start.
@@ -2156,42 +2151,6 @@ the tooling strict checker owns the source's type checking.
   each inode once when the removal list covers every link.
 - **Kept on purpose:** the Chromium build caches, because rebuilding them is
   slow.
-- **Admitted work keeps its place within its priority.** Growth of an admitted
-  job precedes later arrivals of equal rank. A borrower follows its live
-  admitted ancestor chain for rank and admission order, and draws on unused
-  ancestor bytes before asking for more. The same owner governs admission,
-  yield decisions, status and child handoffs. A higher-rank landing still
-  preempts an admitted agent job and its borrowers: only live work and its
-  margin remain promised to that landing. Independent new jobs retain FIFO.
-  A non-fitting head permits fitting draining growth of admitted owners
-  at equal or lower priority. The runner declares only its already-started finite step cohort;
-  it starts no new steps while yielding. New starts use reserved bytes minus
-  the outstanding drained amount, including at equal priority. Running wants
-  and tokens retain full capacity. An empty cohort returns its drain grant
-  before pending work can start on the next event-loop turn. Draining demand excludes pending-step
-  reservations and withheld resources. Outstanding drained bytes remain a
-  full promise for higher decisions, survive ordinary growth, and return first
-  on shrink. New borrowers cannot draw those protected bytes.
-  At a step boundary, a run retains the larger of its next known demand and
-  its active grants, withheld memory and slack before giving bytes back.
-  It never releases the promise before publishing growth, so a later
-  neighbour cannot enter between those two operations.
-  A pending growth ticket cannot exceed the current rounded, capacity-limited
-  gap. If work drains, an excessive ticket is withdrawn before a replacement
-  is scheduled. A smaller useful ticket may finish as a partial grant. A grant
-  racing cancellation is counted once, and surplus bytes are returned normally.
-- **A wait leaves a history.** A request that waits appends a versioned
-  record (`tooling/gate/ledger-history-record.ts`) to the ledger's
-  `history/<UTC day>.jsonl` when its wait starts, at each holders census and
-  when it is admitted: what it asked, the room it saw, the head of the queue,
-  and every admitted reservation's bytes, use and what that decision counted
-  it as still promising. The record is written after the decision and
-  outside the lock; admission never reads it, and a failed write is said once
-  per process and changes nothing else. Nothing prunes the history yet.
-  `node tooling/gate/ledger-history.ts [--since <time|commit>]` replays it,
-  with the logs that predate it, to count the waits held behind a head they
-  did not need to wait for, and to attribute what was promised to holders
-  while they waited: a gate run's share to its running steps.
 - **Future state versions are read-only.** Every shared versioned state owner
   checks a recognizable newer numeric version before validating its schema.
   A history gives a named empty view and records nothing; operational state
@@ -2199,53 +2158,28 @@ the tooling strict checker owns the source's type checking.
   instead of reusing it. Publication and deletion recheck the existing version
   under the owner's same lock, so a stale reader cannot downgrade a newer
   writer's file. Missing and malformed files retain their separate recovery
-  paths. Ledger release starts synchronously; `closed` includes its locked
-  deletion. Contention waits asynchronously on the parent's retained lock fd.
-  A bounded acquisition failure names the failure and leaves the entry for
-  dead-owner reclamation.
-- **A job key keeps one measurement basis.** First use binds whole-job or
-  worker sizing under the history's flock before admission, except for a
-  case-sized key, whose basis code declares (below). `--workers`, even
-  a width of one, declares worker sizing; omission declares a whole job.
-  A mismatch refuses by name, and publication rechecks the basis under the
-  same lock. Samples retain the whole peak and measured width; worker
-  forecasts normalize each sample by that width. `steps-v8.json` imports its
-  newest available predecessor (`steps-v7.json`, `steps-v6.json`,
-  `steps-v5.json` or `steps.json`) only while absent. Legacy `tests` and
-  `tooling` aggregate rows lack selection provenance and are discarded. The
-  previous-summary bootstrap also excludes both steps. Other step rows and
-  compatible job samples survive. Legacy job observations without a
-  recoverable basis and width are named and measured again through live
-  accounting. Historical writers retain their own namespace.
+  paths.
+- **A key keeps its last few peaks.** A job's or step's row in the
+  scheduling history keeps its last few measured peaks; its measured peak is
+  the largest of them. `steps-v8.json` imports its newest available
+  predecessor (`steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
+  `steps.json`) only while absent. Legacy `tests` and `tooling` aggregate rows
+  lack selection provenance and are discarded. The previous-summary bootstrap
+  also excludes both steps. Other step rows and job samples survive, whatever
+  basis they were recorded on; a sample's width no longer divides it.
+  Historical writers retain their own namespace.
 - **Rust tests are sized by the units they run.** The workspace build and
   doctests, each binary replay keyed by Cargo target root, and the native C
   tests each retain their cgroup CPU work and kernel memory peak. A replay
   includes its descendant processes. The runner sums the largest recent CPU
   observations for the units it selects and applies the step safety factor.
-  A missing observation keeps the existing CPU safety allowance. The memory
-  reservation is the maximum of the workspace reservation, the sum of the
-  largest selected replay reservations up to the replay width, and the native
-  C reservation. A missing peak uses its machine share. Replay width is the
+  A missing observation keeps the existing CPU safety allowance. The step's
+  measured peak is the maximum of the workspace build's peak, the sum of the
+  largest selected replay peaks up to the replay width, and the native C
+  tests' peak; a missing peak leaves the step unmeasured. Replay width is the
   current slot grant capped at the number of selected binaries. The summary
   preserves the planned and achieved widths, the forecasts and the measured
   costs. History retains achieved widths as observations.
-- **A case-sized job key reserves one case at a time.** `CASE_KEYS` in
-  `tooling/gate/step-scheduling.ts` declares the keys whose work is a list
-  of independent cases (`hir-compare`: one project's prepared HIR and
-  refusals under both compilers), each with the shared tool that runs them.
-  The declaration is code, never a first caller's. Every admission under
-  such a key names one case, `admit.ts --key <key> --case <path>`, a path
-  inside the tree the tools are in. It reserves that case's own peaks from
-  `cases-v2/<key>.json`, keyed by step, backend and path as the gate's case
-  leases are, or its live use and margin when the case was never measured.
-  Its watcher adds the case's peak there. A run of many cases therefore holds
-  only its running cases' forecasts, never its heaviest moment throughout.
-  A call without `--case`, with `--workers`, or with a path outside the tree
-  refuses by name before reserving, and the refusal names the per-case route.
-  `--case` on any other key refuses too. A key moved to case sizing has
-  its old whole-job row dropped under the history's flock, with a named
-  count; those samples never size a case and are never reinterpreted. Two first
-  callers serialize on that lock, and one reports the drop.
 - **Step CPU includes its complete retained cgroup.** After its processes exit
   and before its scope is deleted, the runner reads `cpu.stat` through
   `HostObservations`. A missing counter fails the instrument. The authoritative
@@ -2292,8 +2226,8 @@ the tooling strict checker owns the source's type checking.
   a supplied broken channel never falls back.
   A failed process output disables every session sharing it.
   Only `runs` rules and log rules explicitly marked as gate-run roots in
-  `keep.json` supply raw-cost inventory roots. The hourly count reserves its
-  measured memory for all upkeep through the ledger at full-check rank. Pool
+  `keep.json` supply raw-cost inventory roots. The hourly count starts all
+  upkeep as one job in the machine's line at full-check rank. Pool
   upkeep, the aged-scratch sweep and stray-slice stopping can therefore wait
   behind higher-rank work; disk-pressure reclamation remains independent in
   `DiskCapacity`. It skips summaries without raw costs or
@@ -2327,24 +2261,13 @@ the tooling strict checker owns the source's type checking.
   missing frames or compiler records stay unmeasured. These observations never
   alter program verdicts or replace the step's cgroup accounting. Fixtures
   supply self CPU explicitly, fixed or live; `ownMemory` defaults to fixed zero.
-- **Pooled cases own their memory admission.** One case lease follows the
-  stable step, backend and source path; compiler and content identities do
-  not erase its measured peaks. A known case reserves its own peak with the
-  ledger's margin. An unknown case is charged live use and that margin.
-  Active case promises and fixed steps share the run's admitted reservation;
-  a case that needs more asks for admitted growth before starting. The common
-  pool selects fitting later requests within a step. Its starvation bound
-  restricts that existing backfill to one cohort: the constructor's fixed
-  token width (`SLOTS` in the gate), counted in grants. The bound is independent
-  of arrival time, fixed-step occupancy and withheld slots, and never replenishes. Once exhausted,
-  that request is a barrier until admitted or withdrawn; running cases still
-  finish and return their leases. This contract applies to every pool user,
-  including census cases and tooling entries. It changes no machine-ledger
-  order: a step's growth still queues behind higher or earlier ledger work.
-  Barrier start and end observations identify the request and terminal reason.
+- **Pooled cases own their memory caps.** One case lease follows the stable
+  step, backend and source path. A case waits only for its token, which is
+  CPU: its step's start was the step's one wait in the machine's line, and
+  the case runs under its worker scope's own kernel cap. This applies to
+  every pool user, including census cases and tooling entries.
   Case-cost records retain their wall and request durations separately from
-  execution: a policy barrier may overlap running work or other admission waits.
-  The hard case cap is separate from this forecast. The token broker publishes the
+  execution. The token broker publishes the
   held-token transition to the step's execution clock before acknowledging
   admission, so a running case cannot still be charged as an excluded wait.
   The common worker owner retains
@@ -2365,9 +2288,8 @@ the tooling strict checker owns the source's type checking.
   compiler and worker owners retain their semantics beneath the file cap.
   The shared longest-first scheduler uses measured entry costs; untimed
   entries go first so an unknown cannot be left in the measured tail.
-  Admission requests follow that dispatch order and reach the shared pool
-  concurrently. Fitting files can backfill a waiting file within the common
-  cohort bound. Granted files execute concurrently.
+  Token requests follow that dispatch order and reach the shared pool
+  concurrently. Granted files execute concurrently.
   The pool uses each worker container's local OOM count for its own budget;
   fixture descendant budgets retain their owners' completed outcomes. A
   completed assertion report survives a later memory observation failure.
@@ -2377,8 +2299,7 @@ the tooling strict checker owns the source's type checking.
   Completion retains the file's peak before the lease returns; a controller
   may then accept another entry. The accepted-source selector self-test is an
   explicit entry kind in the same pool, with its own stable source case lease
-  and authenticated completion. It runs alongside test entries. A historical
-  whole-tooling peak cannot size these admissions.
+  and authenticated completion. It runs alongside test entries.
   Completed assertion failures survive an unfinished neighbour or an observation
   failure, with the separate diagnostic retained in the transcript.
 - **Case retirement has an owned lifetime.** Worker `close()` starts once;
@@ -2388,8 +2309,7 @@ the tooling strict checker owns the source's type checking.
   serial re-entry and process shutdown await it before returning or removing
   state. A slow live broker delays cleanup; a departed broker or a five-minute
   wedged-peer backstop is a named `tooling-cleanup` instrument failure carrying
-  the lease and group. It is never a case outcome. Ledger lock contention
-  yields the runner's event loop so it can continue serving these peers.
+  the lease and group. It is never a case outcome.
 - **Runner stalls have recorded observations.** `diagnostics.jsonl` retains
   timestamped CPU, memory and IO PSI `some`/`full` avg10 and cumulative
   microsecond counters for the machine, runner cgroup and worker accounting
@@ -2407,11 +2327,11 @@ the tooling strict checker owns the source's type checking.
   `origin` with their original source run, never as fresh measurements.
 - **Resource observations belong to the run.** `HostObservations`
   (`tooling/gate/host-observations.ts`) is the resource-reading boundary for
-  admission, oracle dependency capture, temporary pruning, the memory ledger,
+  admission, oracle dependency capture, temporary pruning, the machine's line,
   step scheduling and the census's degraded-machine decision. Production
   uses the live adapter. A fixture supplies one complete capability through
   `gateEnvironment`'s owned `NTS_HOST_OBSERVATIONS`, together with its own
-  memory ledger and scheduling history (`ownMemory` in
+  machine line and scheduling history (`ownMemory` in
   `tooling/gate/test-memory.ts`). Children and peak samplers retain the same
   capability. It supplies disk bytes and inodes, machine memory and paging,
   process and cgroup resident charge, cgroup CPU counters, per-descriptor scope
@@ -2569,19 +2489,15 @@ the tooling strict checker owns the source's type checking.
   age and bound. The choice is fresh each run and ends with it, so a green
   catch-up returns subsequent fresh core work to full-check rank. Wide runs,
   records and benchmarks keep full-check rank. Probes stay one at a time and
-  all runs keep their measured reservations. The bound allows a complete
+  all runs keep their measured runaway bounds. The bound allows a complete
   slow measured green core cycle before promoting; its
   [measured cycle basis and historical promotion frequency](records/full-check-stale-verified.md)
   distinguish ordinary completion from stale-backlog recovery. A probe of a
   commit whose own `ranks.ts` predates the rank runs at the full check's, and
   its log says so. The same eligibility orders a due core before wide, with
   one postponement per verified until the owed wide starts. Each launch
-  rechecks the rank against fresh observations. A ledger entry at the
-  `culprit-search` rank is written at version 4, so a reader that predates
-  the rank refuses it by its future version rather than ordering it wrongly;
-  the reader's operator rebases onto `main`. The current reader's refusal
-  of a newer version names that remedy.
-- **A contended CPU serves the ranks in the memory ledger's order.** The
+  rechecks the rank against fresh observations.
+- **A contended CPU serves the ranks in the machine line's order.** The
   landing check's work comes first, a culprit search's or stale-verified
   core's second, agents'
   third, the full check's other runs last: `tooling/gate/ranks.ts` holds one
@@ -2604,36 +2520,52 @@ the tooling strict checker owns the source's type checking.
   ranked scopes, and other processes stay in the worker units. Nice values still
   order the processes inside one run. A weight shares contended time only: it never
   caps a run on an idle machine, and no gate's parallelism is capped.
-- **A memory wait names who holds the memory.** When a request waits, its
-  line is followed by a census (`tooling/gate/memory-holders.ts`) of the user's
-  cgroups to a bounded depth: the user manager's children, with each slice among
-  them (`app.slice`, `nts.slice`) expanded one level, and the manager's siblings
-  in its user slice. Each row gives its resident charge, split into the
-  admitted jobs whose measured use it holds (by rank and what) and the
-  unledgered rest. A last figure is what is not available outside every row.
-  A job's measure arrives as parts, each in the cgroup that holds it, and each
-  part counts once, in the deepest row that contains it. The census is read
-  after the decision releases the lock. It repeats every 300 s of the run's
-  monotonic clock while the wait lasts, and `admit.ts --status` (and `--json`)
-  shows the same table. Charges and the one-level listing come through
-  `HostObservations` (`cgroupCharge`, `cgroupChildren`). A missing observation
-  is printed by name in place of the census, and the wait goes on. A gate
-  reservation measures the steps' slice. The runner's process charge appears
-  as unledgered memory in its enclosing cgroup.
-- **Live admission decides; the machine's ledger only records** (the trial
-  of #1144). Where this bullet and the ledger's above disagree, this one
-  holds while the trial runs.
-  - The machine's ledger (`~/.cache/nts-gate/admission-trial`) admits every
-    request at once. It writes what it would have decided to its trial log
-    (`live/<UTC day>.jsonl`, `counterfactual` records).
-  - A job of its own, and each ordinary growth (a gate step's start), first
-    waits in the live line (`tooling/gate/live-admission.ts`). The line is one
-    file per waiter, ordered by rank and then arrival; a dead waiter's file is
-    dropped. The head starts when MemAvailable, less the headroom of a running
-    or waiting landing and less the growth still to come of admitted jobs at
-    its rank or higher, is at least the start floor, and memory PSI `full`
-    avg10 is under its threshold. That headroom is the landing p90 less what
-    the landing slice holds.
+- **`admit.ts --status` names who holds the memory.** Beside the line and
+  the started jobs, it shows a census (`tooling/gate/memory-holders.ts`) of
+  the user's cgroups to a bounded depth: the user manager's children, with
+  each slice among them (`app.slice`, `nts.slice`) expanded one level, and
+  the manager's siblings in its user slice. Each row gives its resident
+  charge, split into the started jobs whose measured use it holds (by rank
+  and what) and the unattributed rest. A last figure is what is not available
+  outside every row. A job's measure arrives as parts, each in the cgroup
+  that holds it, and each part counts once, in the deepest row that contains
+  it. `--json` prints the same. Charges and the one-level listing come
+  through `HostObservations` (`cgroupCharge`, `cgroupChildren`); a missing
+  observation is printed by name in place of the census. A gate run is
+  measured as its run slice.
+- **Heavy work starts through the machine's one line**
+  (`tooling/gate/live-admission.ts`, in `~/.cache/nts-gate/admission-trial`).
+  Nothing is reserved or held for a job; the line decides when it starts.
+  - The line is one file per waiter, ordered by rank and then arrival; a dead
+    waiter's file is dropped. The head starts when MemAvailable, less the
+    headroom of a running or waiting landing and less the growth still to
+    come of the started jobs at its rank or higher, is at least the start
+    floor, and memory PSI `full` avg10 is under its threshold. That headroom
+    is the landing p90 less what the landing slice holds. A lower rank's
+    growth is not counted, since the kernel reclaims and kills it first; a
+    landing's own growth is its headroom.
+  - A started job is registered in the line's `started/` folder until it
+    ends; a dead owner's entry is dropped. The start is decided again under
+    the line's lock, and the job's entry is written before its waiter leaves
+    the line, so each start counts every start before it and two heavy
+    starts never pass on one reading. A measurement that also takes CPUs 4–5
+    waits for them outside the line, keeping its arrival, so a CPU wait holds
+    nobody behind it.
+  - A started job's growth still to come is its key's measured peak (the
+    largest of its last few, `jobPeak` in `step-scheduling.ts`) less what it
+    holds now, and a quarter of what it holds when its key was never
+    measured. The start floor is the one margin. A gate run is one started
+    job, measured as its run slice, and publishes its own figure from its
+    running steps (`partsToCome`): each step's measured peak less its charge,
+    or a quarter of its charge for a step never measured. The starting job's
+    own size is never charged. A job started inside another
+    (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, a
+    landing's build) starts at once and registers nothing; the job it runs in
+    counts it.
+  - A job's peak is sampled on a thread of its own process every second
+    (`memory-watch.ts`), on its cgroup or its owner's process tree, and is
+    added to its key's history when it ends. `admit.ts` publishes the most
+    its command has held so far in its entry, for `--status` only.
   - The landing owner (`tooling/landing/run.ts`) records one peak across
     preparation, checks and retries. The landing p90 uses the latest 20
     whole-landing peaks. Every selected step must reach a completed verdict.
@@ -2643,45 +2575,33 @@ the tooling strict checker owns the source's type checking.
     the whole-landing p90 and the legacy p90 from unmarked rows. Sampling
     failures are reported in `landing-peak.log`. A landing without a usable
     reading leaves the cut-over sample count as it was.
-  - An admitted job's growth still to come is the measured peak its forecast
-    was sized from (step-scheduling.ts's `peakReservation` without its
-    margin, since the start floor is the one margin) less what it holds now,
-    read from the ledger's accounts (`ledgerGrowth` in `memory-ledger.ts`),
-    so a job drawing on another's reservation counts once. A job with no
-    history, and one whose size its caller declared (`admit.ts --bytes`),
-    count only their live use's margin. A gate run publishes its own figure
-    from its running steps (`partsToCome`): a measured step's peak less its
-    charge, a step sized by the largest of its kind or a share of the machine
-    only its live margin, and the peak of what it holds unspent. It is zero once a job holds that peak and goes when the job
-    ends; sizing it by each key's measured forecast error is #1202. A
-    landing's admitted entry is not counted again: its headroom is its
-    growth. A lower rank's growth is not counted, since the kernel reclaims
-    and kills it first. The starting job's own size is never charged, and
-    nothing is held for it. A job inside another's reservation, a takeover
-    and a draining growth start at once.
-  - A started job keeps its place in the line until its ledger entry is
-    admitted, and the ledger admits it only after the line, asked again
-    under the ledger's lock, still lets it start. Admissions are therefore
-    one after the other, and each counts every entry admitted before it. A
-    measurement that also takes CPUs 4–5 waits for them outside the line,
-    keeping its arrival, so a CPU wait holds nobody behind it.
-  - The full check's measured runs reserve in a ledger in their own run
-    folder, which the machine's line does not read, so their growth is not
-    counted (#1201).
   - Each rank's work runs in its own slice under `nts.slice` (ranks.ts's
     `RANK_SLICES`). `tooling/gate/rank-slices.ts` gives each slice its rank's
-    CPU weight. It gives the landing's slice and `nts.slice` MemoryLow at the
+    CPU weight, and the landing's slice and `nts.slice` MemoryLow at the
     landing p90, so under pressure the kernel reclaims the lower ranks first;
-    no rank carries a MemoryHigh. The system units above carry the owner's
-    MemoryLow.
-  - A step the kernel killed with no cgroup limit reached is a
-    `memory-pressure` instrument result (`killCause`), run again like any
-    other.
+    no rank carries a MemoryHigh. Only the landing service writes these
+    properties, persistently, when it starts serving and after each landing;
+    the source audit (`rank-slice-writers.ts`) refuses any other writer. The
+    system units above carry the owner's MemoryLow.
+  - A gate step's slice is bounded only against runaways: at twice the step's
+    measured peak, at least a block and never past what the machine could
+    give the run, or at half that for a step never measured
+    (`unmeasuredLimit`). A step killed at its bound, or one the kernel killed
+    with no cgroup limit reached (`killCause`), is a `memory-pressure`
+    instrument result, run again like any other.
+  - `admit.ts` runs its command in a slice of its own, with `--memory-max` on
+    that slice. A command the machine's OOM killer takes with no limit
+    reached, its own or an ancestor's, is an infrastructure failure: an
+    `oom-retry` record goes to the line's log (`live/<UTC day>.jsonl`), and
+    the job waits in the line again at its first arrival and runs once more.
+    A second such kill is recorded and ends with the command's status, as
+    does a kill at its own limit. `admit.ts --status` shows the last day's
+    retries.
   - The full check's controller admits each measured run in the line at its
-    rank before the run's slice exists (`measure-command.ts`). The run's own
-    code reserves in a ledger in its run folder, so a commit from before the
-    trial is admitted by today's code. Code from before the trial still queues
-    in `~/.cache/nts-gate/admission`.
+    rank before the run's slice exists (`measure-command.ts`), and registers
+    nothing. The run's own steps wait in a line in its run folder, which the
+    machine's line does not read, so their growth is not counted (#1201). A
+    commit from before this line is admitted by today's code.
 - **CPUs 4 and 5 stay reserved for measurement;** heavy work runs at low
   priority; a process is stopped by its systemd unit, never by a PID found
   in `ps`.
@@ -2746,8 +2666,8 @@ the first node task.
   Interrupted/cleanup-failed reds stay outside the completed window; invalid
   green completion and unknown/lifecycle/hold refusals remain visible.
   Summary validation streams bounded
-  decision facts, and the hourly count reserves its measured memory for all
-  upkeep at full-check rank; higher-rank work can delay hourly maintenance,
+  decision facts, and the hourly count starts all upkeep as one job in the
+  machine's line at full-check rank; higher-rank work can delay hourly maintenance,
   independently of pressure reclamation. Cargo
   `target/tmp` is metadata, outside legacy scratch retirement. Pin waits and
   pidless-lock grace use the shared monotonic clock capability. Every declared target uses its own generation for obsolete profiles;
@@ -2870,10 +2790,10 @@ the first node task.
   spawn-captured, PID/start/session-fenced process-group capability sends
   SIGTERM to the actual command group, including payloads behind GNU time.
   Candidate entries join their children; the gate's existing scope owner
-  certifies its root before the landing releases and joins its reservation.
+  certifies its root before the landing releases and joins its started job.
   Only then is the entry answered withdrawn.
 
-  An unproved drain retains the run, tree, hold and reservation, publishes a
+  An unproved drain retains the run, tree, hold and started job, publishes a
   named held status with the run directory, and takes no further entries.
   Later child closure resumes certification. Repeating
   `check.ts withdraw <id>` wakes a failed certification through the same watch;
@@ -2891,17 +2811,6 @@ the first node task.
   cancellable phase. Existing cleanup guards remain unchanged
   ([log](records/notebooks/decisions-log.md#withdrawal-owns-the-live-landing-drain-11-16)).
 
-- **A pooled priority yield releases idle memory before waiting.** The common
-  feed joins its token cancellation, idle worker closure and one shared pause.
-  In-flight cases finish; remaining cases retain their queue ownership across
-  worker generations. A token-backed offer is counted only at actual dispatch,
-  and an unused offer returns only after its token drains. Initial and resumed
-  workers are created lazily after a case token is granted. A standalone job
-  returns its own idle forecast and restores it through ordinary admission
-  before restarting; an inherited job never shrinks its parent. The gate owner
-  returns idle elastic history beyond observed charge and the existing margin,
-  preserving live case grants. Census and compile feeds use this same boundary
-  ([log](records/notebooks/decisions-log.md#pooled-priority-yield-releases-idle-memory-11-16)).
 
 - **The token pool decides an aborted wait's grant.** A client whose wait
   aborts after its request is sent withdraws it rather than closing the
@@ -2923,7 +2832,7 @@ passing and output limits have the same owner in both forms.
 
 After the first step attempt, the landing releases and joins the build sampler
 before starting a retry. Disk ownership spans the awaited build. A final
-`landing.json` is published only after the build reservation and sampler have
+`landing.json` is published only after the build's started job and sampler have
 drained; primary and cleanup failures both remain visible. The worker's existing
 stop guard stays in force. Drain diagnostics distinguish the worker thread's own
 exit-hook wall timestamp, read through shared memory, from the parent's observed
@@ -2963,32 +2872,7 @@ death; an absent timestamp remains explicit after forced termination.
   composition controls retain the complete production table
   ([log](records/notebooks/decisions-log.md#independent-record-families-11-16)).
 
-- **Started work may drain past a non-fitting head.** The ledger
-  backfills only explicitly draining growth of admitted owners at equal or lower priority, in its
-  existing order and room. The marker declares eligibility; only a grant
-  that actually backfills creates protected drained bytes. A normal prefix
-  grant remains ordinary capacity and preserves earlier drain debt.
-  New admissions and ordinary growth stay queued behind a non-fitting head.
-  Yielding runners keep only their live started cohort eligible for case
-  leases and growth, with no pending-step demand. New starts cannot spend
-  outstanding drained bytes even without a higher-priority yield; an empty
-  cohort returns them before scheduling its successor on the next turn.
-  A mixed ticket is joined
-  before its drain-only replacement. Drained bytes are protected from the
-  priority discount and new ancestor draws until shrink returns them; observed
-  consumption is still counted once. The head retains its place, and every
-  completed growth reschedules on the next event-loop turn. An entry uses
-  version 3 only while protected drained bytes remain, then returns to
-  version 2. Older admission readers fail closed during that interval and
-  continue normally afterward; operators rebase or restart onto this protocol
-  rather than bypassing its future-state refusal
-  ([log](records/notebooks/decisions-log.md#started-work-may-drain-past-a-non-fitting-head-11-16)).
 
-- **Gate memory adjustment retains pending demand.** Shrink and growth use
-  the same demand from current grants, withheld memory and running steps'
-  pending wants. A completed growth re-enters scheduling on the next event-loop
-  turn, so sampling, feeding, time bounds and child completion keep running
-  ([log](records/notebooks/decisions-log.md#gate-memory-adjustment-retains-pending-demand-11-16)).
 
 - **Resource acquisition and option identity share their real owner.** A Node
   resolution helper launches with the explicit environment that supplied its
@@ -3508,16 +3392,21 @@ death; an absent timestamp remains explicit after forced termination.
   which a restarted controller adopts by name, and its record is published
   on the newest `main` by `main`'s own renderer and followed as records are
   ([log](records/notebooks/decisions-log.md#the-nightly-benchmarks-run-in-a-unit-and-land-on-the-newest-main-11-09)).
-- **One memory ledger for the machine** (11-09): every heavy job reserves its
-  peak in one queue, in priority order (the landing check, the full check's
-  culprit-search probes and core runs advancing stale `verified`, agents'
-  work, the full check's other runs); a gate run holds one reservation that grows and shrinks with
-  its steps; a job yields while one of higher priority waits; and no tool
-  waits for the host's free memory itself. Resource reads go through the
-  run's `HostObservations` capability, including dependencies and samplers
-  ([log](records/notebooks/decisions-log.md#one-memory-ledger-for-the-machine-11-09)).
+- **One line for the machine, and no reservations** (12-01): every heavy job
+  waits in one line, in rank order (a landing's work, a culprit search's or
+  stale-verified core's, agents' work, the full check's other runs), and
+  starts when live room less the growth still to come of the jobs already
+  started covers one start floor. The start is decided again under the
+  line's lock and registered before the job leaves the line. Nothing is
+  reserved, held, grown or yielded; a step's limits guard against runaways
+  only, a job's peak is one figure per key with no width and no per-case
+  peaks, and `admit.ts` runs a command the machine's OOM killer took with no
+  limit reached once more as an infrastructure failure. Two trials ran with
+  no machine OOM since the overlap guard, and waits were about three times
+  shorter than under the ledger's reservations
+  ([log](records/notebooks/decisions-log.md#one-line-for-the-machine-and-no-reservations-12-01)).
 - **Tests own their view of the host**: one complete resource capability
-  reaches admission, dependency startup, the ledger, scheduling and census
+  reaches admission, dependency startup, the machine's line, scheduling and census
   reporting. Omission fails by name. Decision fixtures supply observations;
   kernel wiring controls opt into live sampling and use readiness barriers.
   Test children receive an allowlisted environment with private state per
@@ -3596,34 +3485,26 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#selector-preflight-measures-endpoint-inactivity-12-01)).
 
 - **Measurement admission takes memory and CPUs together**: a measurement
-  ticket retains priority and arrival without promising memory. Only a ticket
-  ready to take the CPU mutex enters the memory queue; the ledger decision
-  takes the mutex nonblocking and admits its memory together. Waiting for
+  ticket keeps its rank and arrival in the machine's line while it waits for
+  the CPU mutex outside the line; it starts when it can take the mutex
+  nonblocking and the line lets it start, under the line's lock. Waiting for
   memory, another measurement or quiet CPUs holds neither. The wrapper is
-  the entry point, without an outer memory admission. A measurement inside
-  an ancestor's job shares its reservation
+  the entry point; a measurement inside an ancestor's job is that job's
   ([log](records/notebooks/decisions-log.md#measurement-admission-takes-memory-and-cpus-together-11-10)).
 - **Case retirement is asynchronous cleanup.** A worker retains its scope
   until its final peak reaches the broker, and its parent retains the worker.
   `close()` starts the drain; owners await `closed` before teardown and token
   completion. A departed or wedged broker reports an instrument failure by
-  lease and group. Contended ledger deletion waits outside the broker loop
+  lease and group
   ([log](records/notebooks/decisions-log.md#case-retirement-has-an-owned-lifetime-11-12)).
-- **Sampler services have an explicit lifecycle.** A reservation's release
-  takes its final reading, records the peak and starts memory release
-  synchronously; contended locked deletion is part of `closed`.
-  Its sampler starts and stops by message, replies with its final sample and
-  exits itself. A scoped owner awaits `closed` before tearing down any state
-  its sampler or reporter can use; process-lifetime jobs drain at `beforeExit`.
-  A failed sampler still waits for the reservation's locked deletion before
-  `closed` rejects. Its named failure is retained, together with any cleanup
-  failure; a fixture consumes expected failures before teardown.
-  A valid final reply also certifies a reservation that ended by handover.
-  The exec CLI's watcher samples in a collected sibling scope under the run's
-  tooling slice, outside the command service. At command end it moves itself
-  into a fresh bounded flush scope before writing history. Failure to create
-  the sampling scope refuses before command execution; a final write failure
-  names the job and its cause.
+- **Sampler services have an explicit lifecycle.** A started job's release
+  takes its final reading, leaves the line's register and records the peak
+  synchronously. Its sampler starts and stops by message, replies with its
+  final sample and exits itself. A scoped owner awaits `closed` before
+  tearing down any state its sampler or reporter can use; process-lifetime
+  jobs drain at `beforeExit`. A failed sampler's named failure is retained,
+  together with any cleanup failure; a fixture consumes expected failures
+  before teardown.
   `closed` certifies that shutdown; a missing reply or a wedged
   drain is named, and forced termination is only the bounded fallback. Worker
   entries and their module closures contain no top-level await; command bodies
@@ -3635,21 +3516,11 @@ death; an absent timestamp remains explicit after forced termination.
   same owner lock; exclusive-create and immutable link publication preserve
   existing entries. Missing and malformed state remain separate cases
   ([log](records/notebooks/decisions-log.md#future-state-versions-are-read-only-11-12)).
-- **Reservations are measured peaks** (11-09): a step or job reserves 1.25
-  times the largest of its last five peaks, sampled on the ledger's own
-  basis and kept in its tree's scheduling history. A step never measured
-  there uses the largest of its kind, else its share of the machine. An
-  unmeasured job is charged live use and margin until its first peak is
-  recorded; it borrows no other job's forecast. Nothing declares a number;
-  a step's census runs under twice its reservation, never below one
-  worker's own cap, so a verdict never depends on the history
-  ([log](records/notebooks/decisions-log.md#reservations-are-measured-peaks-11-09)).
 - **Pinned preparation owns only its build.** `pinned.sh` runs its initial
   shared compiler preparation through `admit.ts` with the whole-job `pinned-build`
   key and the selected target's scheduling history. That command's process
-  ends before gate entry; the runner's normal admission retires the exited
-  owner and reserves for itself. No reservation spans both phases, and the
-  shell never passes the build handle to the gate. Preparation rusage starts
+  ends before gate entry; the runner's own steps then start through the line.
+  No job spans both, and the shell never passes the build's job to the gate. Preparation rusage starts
   after admission, so its duration excludes time waiting for memory
   ([log](records/notebooks/decisions-log.md#pinned-preparation-owns-only-its-build-11-13)).
 - **Doctests execute an already prepared Cargo graph.** The shared build
@@ -3669,78 +3540,23 @@ death; an absent timestamp remains explicit after forced termination.
   counts and five test262 records. Issue numbers belong in labels and logs,
   so a fresh task can use the warm tree's observations
   ([log](records/notebooks/decisions-log.md#unmeasured-jobs-use-live-accounting-11-10)).
-  `hir-compare` is sized per project (11-23):
-  `tooling/conformance/refusal-diff.ts` admits each project as its own case,
-  and a hand-written comparison wraps each project in
-  `admit.ts --key hir-compare --case <project>`
-  ([log](records/notebooks/decisions-log.md#the-corpus-comparison-is-sized-per-project-11-23)).
-- **Job history keys bind their sizing basis.** A key's first caller declares
-  whole-job or worker meaning before admission, and every writer preserves
-  it. A case-sized key (`CASE_KEYS`) is the exception: code declares its
-  basis, every admission names one case, and its old whole-job samples are
-  dropped by name, never reinterpreted
-  ([log](records/notebooks/decisions-log.md#the-corpus-comparison-is-sized-per-project-11-23)). Each observation keeps its whole peak and measured width. The versioned
-  history path retains compatible step observations and names discarded
-  ambiguous job observations, without exposing new state to older writers
-  ([log](records/notebooks/decisions-log.md#job-keys-keep-their-measurement-basis-11-12)).
-- **Reservations yield to a request that outranks them** (11-09): for a
-  waiting request's decision, a reservation of lower priority counts as what
-  its job uses and a margin, whatever holds it; a landing's build hands its
-  reservation to its gate run, so nothing is admitted between them
-  ([log](records/notebooks/decisions-log.md#reservations-yield-to-a-request-that-outranks-them-11-09)).
-- **A landing's selection is ledgered at its caller's rank** (11-21):
-  selecting a commit's steps reserves `landing-selection` from its measured
-  history, at the landing's rank in the service and an agent's for
-  `--dry-run`, and the service's selection hands its
-  reservation to the build, or to the gate run when nothing is built
+  `tooling/conformance/refusal-diff.ts` starts each project as its own
+  `hir-compare` job, so a run holds only its running projects.
+- **A landing's selection starts at its caller's rank** (11-21): selecting
+  a commit's steps is a `landing-selection` job in the machine's line at a
+  landing's rank for the service and an agent's for `--dry-run`, and it ends
+  before the work it chose starts
   ([log](records/notebooks/decisions-log.md#a-landings-selection-is-ledgered-at-its-callers-rank-11-21)).
-- **A reservation made inside another job's draws on it first** (11-10): a
-  request from inside another job's reservation takes that one's unused part
-  first and asks the ledger only for the rest, so a holder whose child needs
-  memory never waits for itself
-  ([log](records/notebooks/decisions-log.md#a-reservation-made-inside-another-jobs-draws-on-it-first-11-10)).
-- **Admitted work grows at its reservation's rank and order:** growth keeps
-  an admitted job's place before later arrivals of equal rank, and borrowers
-  inherit their live ancestor's rank and place. A landing's higher rank still
-  preempts an admitted agent job, so precedence lasts only for that job's
-  lifetime and never blocks a landing. Live entry order is unique, including
-  when the queue was empty at admission
-  ([log](records/notebooks/decisions-log.md#admitted-work-keeps-its-rank-and-place-11-12)).
-- **A step handoff retains the next demand.** The give-back calculation keeps
-  the larger of the next known demand and active grants, withheld memory and
-  slack until growth is published. Otherwise a later neighbour can be admitted
-  in the release-before-growth gap, before queue order can protect the running
-  job. Higher-rank yield returns pending-step demand while retaining the
-  already-started cohort's completion demand and outstanding drain grants
-  ([log](records/notebooks/decisions-log.md#step-handoffs-retain-the-next-demand-11-12)).
-- **Pending growth follows current demand.** The runner withdraws an oversized
-  ticket when running work drains, then recomputes its replacement after the
-  old request settles. Useful partial grants keep their place; cancellation
-  cannot duplicate a grant. Otherwise a fitting next step can wait forever
-  behind a stale request that needs more memory than the machine can provide
-  ([log](records/notebooks/decisions-log.md#pending-growth-follows-current-demand-11-13)).
 - **Memory limits guard against runaways only.** A step's supervisor and
-  workers have separate sibling boundaries, each with only a MemoryMax,
-  about twice what the step was measured to hold and never
-  below its grant and a margin, with no MemoryHigh and no swap, so nothing
-  throttles a step to its grant. Grants are the ledger's accounting, grown
-  from the sampled charge. A step killed at its bound records memory pressure.
-  If the machine itself runs out, the kernel kills the full
+  workers have separate sibling boundaries, each with only a MemoryMax, twice
+  what the step was measured to hold, at least a block, with no MemoryHigh and
+  no swap, so nothing throttles a step. A step killed at its bound records
+  memory pressure. If the machine itself runs out, the kernel kills the full
   check's ordinary work first, then agents', then a culprit search's, and a
   landing's last
   ([log](records/notebooks/decisions-log.md#memory-limits-guard-against-runaways-only-11-10)).
-- **Fixed steps can declare ordered memory phases.** Each phase reserves from
-  its own recent cgroup charge peaks with the ordinary margin. An unmeasured
-  phase uses the whole-step forecast. The step joins the previous phase's work
-  before requesting the next phase and waiting for acknowledgement. The runner
-  admits any growth and reads both sibling MemoryMax values back before
-  acknowledging or returning the old
-  phase's surplus to the ledger. Slots, the step clock and the step's own
-  temporary keep their original lifetime. The step summary records the phase forecasts,
-  sampled charge and memory-pressure events
-  ([log](records/notebooks/decisions-log.md#fixed-steps-reserve-memory-by-phase-11-27)).
 - **CPU ranks follow the memory ranks** (11-17): the CPU scheduler shares a
-  contended machine by the ledger's ranks, as cgroup CPU weights from one
+  contended machine by the line's ranks, as cgroup CPU weights from one
   table, because every run's steps share `nts.slice` and nice alone, set by
   whoever launched a run, left an agent's run equal to a landing's. All of a
   rank's work, including jobs started from agents' shells, runs under
@@ -3941,13 +3757,6 @@ death; an absent timestamp remains explicit after forced termination.
   reports each complete image disposition before a fixture checks whether the
   image still exists.
 
-- **A gate reservation measures its steps' slice.** The runner's base charge
-  is already reflected in MemAvailable. A higher-rank head that needs the
-  runner's base charge waits without making the runner yield. The runner
-  finishes its remaining bounded steps and frees its base charge on exit.
-  When the steps' charge can make room for the head, the runner yields and
-  drains its started cohort
-  ([log](records/notebooks/decisions-log.md#gate-reservations-measure-the-steps-slice-12-01)).
 
 - **Memory census records are observations.** Their versioned program-input
   and static recipe identity requests fresh rows after a recipe or source change;
@@ -3975,9 +3784,8 @@ death; an absent timestamp remains explicit after forced termination.
 - **The full check's run bound measures progress, not wall time.** A run is
   held when it has stalled outside its own waits for its stall bound, when no
   step has run, started or finished for its lifecycle bound, or when it has
-  used its CPU bound. Its own fitting requests and yields to requests waiting
-  on other work's memory excuse it, never a yield to a request waiting on its
-  own memory; CPU that higher ranks take spends nothing.
+  used its CPU bound. Its own step starts waiting in its line excuse it, and
+  CPU that higher ranks take spends nothing.
   No wall bound remains; the live progress receipt makes an endless wait
   visible in the status
   ([log](records/notebooks/decisions-log.md#the-full-checks-run-bound-measures-progress-11-19)).
@@ -3991,8 +3799,7 @@ death; an absent timestamp remains explicit after forced termination.
 
 - **A culprit search outranks agents' work.** Its probes run at a rank of
   their own, below a landing and above agents' work, chosen by the
-  controller per probe run; ledger entries at that rank are version 4,
-  which older readers refuse by name
+  controller per probe run
   ([log](records/notebooks/decisions-log.md#a-culprit-search-outranks-agents-work-11-21)).
 
 - **Core work advancing stale verified shares the culprit-search rank.** At
