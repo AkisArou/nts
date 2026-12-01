@@ -42,10 +42,9 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Absent, BinOp, Block, BlockId, Callee, ClassIdentity, Func, HirType, Layout, ManagedType, Op,
-    OpKind, Printed, Program, Terminator, TypeId, ValueId, backend::Backend, builtin,
-    provided_error_symbol, runtime::REGION_DETACH, runtime::STACK_CHECK_OR_EXIT,
-    runtime::STACK_EXHAUSTED, zero_of,
+    Absent, BinOp, Block, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Printed,
+    Program, Terminator, TypeId, ValueId, backend::Backend, builtin, provided_error_symbol,
+    runtime::REGION_DETACH, runtime::STACK_CHECK_OR_EXIT, runtime::STACK_EXHAUSTED, zero_of,
 };
 
 const ERROR: &str = builtin::STACK_OVERFLOW_ERROR;
