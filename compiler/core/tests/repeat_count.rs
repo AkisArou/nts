@@ -109,7 +109,7 @@ fn a_repeat_count_is_tested_for_both_refusals() {
 /// A `RangeError` is built and thrown, in a program that never names one.
 ///
 /// The checker interns only what the source mentions, so
-/// `type_named("RangeError")` is `None` for most programs — `tests/programs/strings`
+/// `provided_type_named("RangeError")` is `None` for most programs — `tests/programs/strings`
 /// has no `RangeError` in it. A class this compiler *provides* cannot depend on
 /// that, so the type comes from a reserved band when the snapshot has none.
 #[test]
