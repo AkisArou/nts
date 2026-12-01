@@ -157,7 +157,7 @@ fn hold_to_lowering(program: &Program) {
                      where lowering's widened call graph (`stack_checks::can_overflow`) had none, \
                      so no `RangeError` is laid out for its stack check to throw",
                     func.name,
-                    edge_kind(callee, cycles.resolved.contains_key(&(at, value))),
+                    edge_kind(callee, cycles.called.contains_key(&(at, value))),
                 );
             }
         }
@@ -169,7 +169,7 @@ fn edge_kind(callee: &Callee, resolved: bool) -> String {
     match callee {
         Callee::Direct(name) => format!("a direct call of `{name}`"),
         Callee::Closure { slot } if resolved => {
-            format!("a closure call through slot {slot}, resolved to one closure")
+            format!("a closure call through slot {slot}, whose receiver holds one closure class")
         }
         Callee::Closure { slot } => format!("a closure call through slot {slot}"),
         Callee::Virtual { slot, .. } => format!("a virtual call through slot {slot}"),
@@ -204,12 +204,12 @@ enum Edges<'a> {
 ///   and the functions `JSON.stringify` of a class is lowered to. A callback
 ///   a builtin runs (`map`, `forEach`, a `sort` comparator) is lowered into
 ///   the caller's loop, as a direct or a closure call.
-/// - **a closure call** whose receiver can hold only one closure that
-///   closure's body, the same resolution `devirtualize_closures` makes it
+/// - **a closure call** whose receiver can hold only one closure class that
+///   class's bodies, the receiver analysis `devirtualize_closures` makes it
 ///   direct by
-///   ([`fields::resolved_closure_calls`](super::fields::resolved_closure_calls)),
+///   ([`fields::called_closure_classes`](super::fields::called_closure_classes)),
 ///   and any other every implementation its slot holds; [`Edges::Lowered`]
-///   reads one it cannot resolve as every closure's body ([`Receivers`]).
+///   reads that as every closure's body ([`Receivers`]).
 /// - **a virtual call** every implementation the class tables hold for its
 ///   slot ([`Program::slot_targets`], the complete list): an overridden
 ///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
@@ -231,7 +231,10 @@ enum Edges<'a> {
 /// on its prototype, which node does not read either).
 struct Cycles {
     names: FxHashMap<String, usize>,
-    resolved: FxHashMap<(usize, usize), usize>,
+    /// The one closure class a closure call's receiver can hold.
+    called: FxHashMap<(usize, usize), TypeId>,
+    /// Each closure class's bodies: every function taking it as its receiver.
+    bodies: FxHashMap<TypeId, Vec<usize>>,
     component: Vec<usize>,
     slots: FxHashMap<u32, Vec<usize>>,
     printers: Vec<usize>,
@@ -246,10 +249,9 @@ struct Cycles {
 /// uniform entries every closure call dispatches through, the raising slots
 /// and the interface adapters are written after its classes are laid out. Each
 /// of those forwards to a body that already exists and takes the receiver the
-/// table dispatches on. So a closure call enters every body whose receiver is
-/// a closure, unless its receiver can hold only one (the resolution the
-/// prepared program reads too), and a virtual call every body whose receiver
-/// is any other object -- including the raising copies of both.
+/// table dispatches on. So a closure call its receiver does not resolve enters
+/// every body whose receiver is a closure, and a virtual call every body whose
+/// receiver is any other object -- including the raising copies of both.
 struct Receivers {
     closures: Vec<usize>,
     objects: Vec<usize>,
@@ -334,13 +336,19 @@ impl Cycles {
         .collect::<FxHashSet<_>>()
         .into_iter()
         .collect();
-        let resolved = super::fields::resolved_closure_calls(program)
-            .into_iter()
-            .filter_map(|(call, name)| Some((call, *names.get(&name)?)))
-            .collect();
+        let mut bodies: FxHashMap<TypeId, Vec<usize>> = FxHashMap::default();
+        for (at, func) in program.funcs.iter().enumerate() {
+            if let Some(HirType::Managed(ManagedType::Object(ty))) =
+                func.params.first().map(|param| &param.ty)
+                && super::is_closure_type(*ty)
+            {
+                bodies.entry(*ty).or_default().push(at);
+            }
+        }
         let mut cycles = Self {
             names,
-            resolved,
+            called: super::fields::called_closure_classes(program),
+            bodies,
             component: Vec::new(),
             slots,
             printers,
@@ -370,15 +378,13 @@ impl Cycles {
         };
         match (callee, &self.receivers) {
             (Callee::Direct(name), _) => self.names.get(name).map_or(&[], std::slice::from_ref),
-            (Callee::Closure { .. }, Some(receivers)) => self
-                .resolved
-                .get(&(at, value))
-                .map_or(&receivers.closures[..], std::slice::from_ref),
+            (Callee::Closure { slot }, receivers) => match self.called.get(&(at, value)) {
+                Some(class) => self.bodies.get(class).map_or(&[], Vec::as_slice),
+                None => receivers
+                    .as_ref()
+                    .map_or_else(|| self.in_slot(*slot), |receivers| &receivers.closures),
+            },
             (Callee::Virtual { .. }, Some(receivers)) => &receivers.objects,
-            (Callee::Closure { slot }, None) => self
-                .resolved
-                .get(&(at, value))
-                .map_or_else(|| self.in_slot(*slot), std::slice::from_ref),
             (Callee::Virtual { slot, .. }, None) => self.in_slot(*slot),
             (Callee::Native(_), _) => &self.bridged,
             (Callee::External(_), _) if hands_an_object(func, args) => &self.printers,

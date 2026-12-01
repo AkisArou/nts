@@ -971,6 +971,51 @@ type Rewrite = (
     (Vec<super::Param>, HirType, bool, Option<String>),
 );
 
+/// The one closure class each closure call's receiver can hold, by the calling
+/// function's index and the call's value: a receiver whose static type is a
+/// closure class, or one read from a field that holds only one class: the
+/// receivers [`devirtualize`] resolves, asked of a call before it is
+/// rewritten by a pass that needs to know which bodies it can enter
+/// (`stack_checks`), and without the dispatch tables, which lowering has not
+/// completed when `stack_checks::can_overflow` asks it.
+#[must_use]
+pub fn called_closure_classes(program: &Program) -> FxHashMap<(usize, usize), super::TypeId> {
+    let known = closures(program);
+    let mut classes = FxHashMap::default();
+    for (at, func) in program.funcs.iter().enumerate() {
+        for (index, op) in func.values.iter().enumerate() {
+            let OpKind::Call {
+                callee: super::Callee::Closure { .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(receiver) = args.first() else {
+                continue;
+            };
+            let class = match func.values[receiver.0 as usize].ty {
+                HirType::Managed(ManagedType::Object(class)) if super::is_closure_type(class) => {
+                    Some(class)
+                }
+                _ => field_source(func, *receiver).and_then(|(object, field)| {
+                    let HirType::Managed(ManagedType::Object(ty)) =
+                        &func.values[object.0 as usize].ty
+                    else {
+                        return None;
+                    };
+                    known.get(&(*ty, field)).copied()
+                }),
+            };
+            if let Some(class) = class {
+                classes.insert((at, index), class);
+            }
+        }
+    }
+    classes
+}
+
 /// Every erased or slot dispatch this pass can turn into a direct call.
 ///
 /// Separated from the rewriting because the two need the program differently --
@@ -1080,21 +1125,6 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
     }
 
     rewrites
-}
-
-/// The one body each closure call [`devirtualize`] can resolve will enter,
-/// keyed by the calling function's index and the call's value: a receiver
-/// whose static type is a closure class, or one read from a field that holds
-/// only one. Asked before the calls are rewritten by a pass that needs to know
-/// which bodies a call can enter (`stack_checks`), so that it sees the same
-/// calls the rewrite makes direct, and not the whole slot.
-#[must_use]
-pub fn resolved_closure_calls(program: &Program) -> FxHashMap<(usize, usize), String> {
-    let layouts = LayoutIndex::build(program);
-    rewrites_for(program, &closures(program), &layouts)
-        .into_iter()
-        .map(|(at, index, name, ..)| ((at, index), name))
-        .collect()
 }
 
 pub fn devirtualize(program: &mut Program, known: &FieldClosures) -> usize {

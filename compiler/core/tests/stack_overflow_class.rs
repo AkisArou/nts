@@ -94,14 +94,18 @@ const CYCLES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The same kinds of edges, none of which comes back.
+/// The same kinds of edges, none of which comes back: a closure calling a
+/// closure, and a promise reaction calling its handler, among them.
 const ACYCLIC: &str = "\
 class T { constructor(public n: number) {} toString(): string { return `t${this.n}`; } get twice(): number { return this.n * 2; } }\n\
 function add(a: number, b: number): number { return a + b; }\n\
 const values = [3, 1, 2];\n\
 values.sort((x, y) => add(x, -y));\n\
 const shown: unknown = new T(values.map((x) => add(x, 1))[0]);\n\
-console.log(String(shown), `${new T(2)}`, new T(4).twice);";
+console.log(String(shown), `${new T(2)}`, new T(4).twice);\n\
+const inc = (x: number): number => add(x, 1);\n\
+const apply = (x: number): number => inc(inc(x));\n\
+Promise.resolve(1).then((v) => console.log(apply(v)));";
 
 fn snapshot(name: &str, source: &str) -> SemanticSnapshot {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
