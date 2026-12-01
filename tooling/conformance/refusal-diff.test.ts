@@ -52,8 +52,9 @@ const fs=require('node:fs'),path=require('node:path');
 const [cmd,...rest]=process.argv.slice(2),project=rest.at(-1),arm=path.basename(process.argv[1]),id=process.env.${JOB_ENV}??null;
 let key=null;try{key=JSON.parse(fs.readFileSync(path.join(process.env.NTS_MEMORY_LEDGER,'started',id+'.json'),'utf8')).key;}catch{}
 fs.appendFileSync(${JSON.stringify(seen)},JSON.stringify({arm,cmd,project,id,key})+'\\n');
-// A crashed case: its job's --arms process is killed outright, outside any OOM.
-if(project===${JSON.stringify(CRASHED)})process.kill(process.ppid,'SIGKILL');
+// A crashed case: its compiler ends itself outright, outside any OOM. It signals
+// only itself: a signal to its parent could reach whatever adopted it.
+if(project===${JSON.stringify(CRASHED)})process.kill(process.pid,'SIGKILL');
 const before=arm==='before';
 const print=()=>{
   if(cmd==='hir')process.stdout.write(before?'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc lost(x: f64) -> f64 {\\n':'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc gained(x: f64) -> f64 {\\n');
@@ -108,11 +109,11 @@ test('each project is one job in the line, its peak recorded under the key, and 
   assert.match(run.stdout,/STOPPED COMPILING\s+lost -- in 2 project\(s\)/);
 });
 
-test('a case that dies is not measured, and its neighbour still compares',async t=>{
+test('a case whose compiler dies is not measured, and its neighbour still compares',async t=>{
   const f=fixture(t);
   const run=f.start([process.execPath,DIFF,f.before,f.after,MEASURED,CRASHED]);
   assert.equal((await run.done).status,2,run.stderr);
-  assert.ok(run.stdout.includes(`  NOT MEASURED  ${CRASHED}: its ${CASE_KEY} case ended 137\n`),run.stdout);
+  for(const bin of [f.before,f.after])assert.ok(run.stdout.includes(`  NOT MEASURED  ${CRASHED}: ${bin} printed no prepared listing\n`),run.stdout);
   assert.match(run.stdout,/1 of 2 project\(s\) compared/);
   assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
