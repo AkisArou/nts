@@ -735,10 +735,10 @@ function sourceLifetime(t:Parameters<typeof fixtureEnvironment>[0]){
   const directory=mkdtempSync(join(tmpdir(),"owed-lifetime-")),repo=join(directory,"repo"),home=join(directory,"home");
   const parent=join(home,".cache/nts-owed-range");
   const base=fixtureEnvironment(t,{HOME:home,GIT_AUTHOR_NAME:"t",GIT_AUTHOR_EMAIL:"t@t",GIT_COMMITTER_NAME:"t",GIT_COMMITTER_EMAIL:"t@t"});
-  const children:ReturnType<typeof spawn>[]=[];
+  const children:{child:ReturnType<typeof spawn>;group:ReturnType<typeof ownedProcessGroup>}[]=[];
   t.after(async()=>{
-    for(const child of children)if(child.exitCode===null&&child.signalCode===null)try{process.kill(-child.pid!,"SIGKILL");}catch{/* already ended */}
-    await Promise.all(children.map(child=>child.exitCode!==null||child.signalCode!==null?Promise.resolve():new Promise<void>(done=>child.once("close",()=>done()))));
+    for(const {child,group} of children)if(child.exitCode===null&&child.signalCode===null)group?.signal("SIGKILL");
+    await Promise.all(children.map(({child})=>child.exitCode!==null||child.signalCode!==null?Promise.resolve():new Promise<void>(done=>child.once("close",()=>done()))));
     rmSync(directory,{recursive:true,force:true});
   });
   mkdirSync(repo,{recursive:true});mkdirSync(home,{recursive:true});
@@ -768,7 +768,7 @@ try{withSelectorSources(repo,[head],sources=>{
 });}catch(error){console.error(String(error));process.exitCode=1;}`;
   /** Starts the lifetime as its own process group; holding() resolves once a process of that group blocks its operation. */
   const start=(mode:string)=>{
-    const child=spawn(process.execPath,["--input-type=module","-e",script,repo,mode,parent],{env,detached:true,stdio:["pipe","pipe","pipe"]});children.push(child);
+    const child=spawn(process.execPath,["--input-type=module","-e",script,repo,mode,parent],{env,detached:true,stdio:["pipe","pipe","pipe"]}),group=ownedProcessGroup(child);children.push({child,group});
     let out="",err="";child.stdout!.on("data",bytes=>out+=bytes);child.stderr!.on("data",bytes=>err+=bytes);
     const closed=new Promise<{code:number|null;signal:NodeJS.Signals|null;out:string;err:string}>(done=>child.once("close",(code,signal)=>done({code,signal,out,err})));
     const ended=()=>child.exitCode!==null||child.signalCode!==null;
@@ -776,7 +776,7 @@ try{withSelectorSources(repo,[head],sources=>{
     // holds or never ends fails here, by its name.
     const holding=()=>waitFor(`the ${mode} lifetime to hold its tree`,()=>out.includes("\n")||ended(),{timeoutMs:LIFETIME_BOUND_MS});
     const end=async()=>{await waitFor(`the ${mode} lifetime to end`,ended,{timeoutMs:LIFETIME_BOUND_MS});return closed;};
-    return {child,closed:end,holding,tree:()=>JSON.parse(out.split("\n")[0]!).tree as string};
+    return {child,group,closed:end,holding,tree:()=>JSON.parse(out.split("\n")[0]!).tree as string};
   };
   const listing=()=>existsSync(parent)?readdirSync(parent).sort():[];
   return {repo,home,parent,env,git,start,listing};
@@ -795,7 +795,7 @@ test("a SIGTERM to a lifetime blocked in its operation removes its range folder 
   const f=sourceLifetime(t),run=f.start("hold");
   await run.holding();
   assert.ok(existsSync(run.tree()),"the lifetime holds its tree while blocked");
-  process.kill(-run.child.pid!,"SIGTERM");
+  run.group!.signal("SIGTERM");
   const result=await run.closed();
   // The held signal survives cleanup as a nonzero status: 143, or the killed
   // operation's own failure. #928 makes the command owner keep 143 itself.
@@ -808,7 +808,7 @@ test("a SIGTERM to a lifetime blocked in its operation removes its range folder 
 test("the next selector collects a SIGKILLed owner's folder and receipts, and never a live or legacy folder",async t=>{
   const f=sourceLifetime(t),run=f.start("hold");
   await run.holding();
-  process.kill(-run.child.pid!,"SIGKILL");
+  run.group!.signal("SIGKILL");
   const killed=await run.closed();assert.equal(killed.signal,"SIGKILL");
   const [left,...others]=f.listing();
   assert.equal(others.length,0);assert.match(left!,new RegExp(`^range-${run.child.pid}-[0-9]+-[a-f0-9]{32}-[A-Za-z0-9]{6}$`),"named by its owner from birth");

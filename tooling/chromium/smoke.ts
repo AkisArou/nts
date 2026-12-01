@@ -11,6 +11,7 @@ import { mkdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openPage } from "./browser.ts";
+import { ownedScopeMember } from "../gate/process-group.ts";
 import { chromiumSource, chromiumState } from "./checkout.ts";
 
 interface Layout { title: string; count: string; x: number; y: number; width: number; background: string }
@@ -355,7 +356,7 @@ try {
     const nativePidPattern = new RegExp(`^\\[(\\d+):[^\\]]+\\][^\\n]*NTS_PROBE attach backend=${probeBackend}`, "gm");
     const rendererPid = Number([...page.log().matchAll(nativePidPattern)].at(-1)?.[1]);
     assert((await processes()).some((item) => item.pid === rendererPid && item.type === "renderer"), "native log PID must identify a live renderer before the crash");
-    process.kill(rendererPid, "SIGKILL");
+    ownedScopeMember(page.cgroup, rendererPid).signal("SIGKILL");
     await until(async () => {
       try { return /^State:\s+Z/m.test(await readFile(`/proc/${rendererPid}/status`, "utf8")); }
       catch (error) { if (["ENOENT", "ESRCH"].includes(errorCode(error))) return true; throw error; }

@@ -62,10 +62,10 @@ test('unreachable twice is a named host-state error after exactly one retry',()=
 test('a call ended by a signal names the signal, not the bus',()=>{
   for(const answers of [[{status:null,signal:'SIGKILL'},{status:null,signal:'SIGKILL'}],[TIMED_OUT,{status:null,signal:'SIGKILL'}]] as Answer[][]){
     const {spawn,calls}=scripted(...answers);
-    assert.throws(()=>userManager('systemctl',['stop','a.slice'],{phase:'tooling-cleanup'},spawn),(error:unknown)=>{
+    assert.throws(()=>userManager('systemctl',['stop','nts-a.slice'],{phase:'tooling-cleanup'},spawn),(error:unknown)=>{
       assert.ok(error instanceof UserManagerSignalError&&error instanceof HostStateError);
       assert.equal(error.kind,'user-manager');assert.equal(error.phase,'tooling-cleanup');
-      assert.match(error.message,/^user manager call ended by signal SIGKILL \(2 attempts\): systemctl --user stop a\.slice; first attempt: /);
+      assert.match(error.message,/^user manager call ended by signal SIGKILL \(2 attempts\): systemctl --user stop nts-a\.slice; first attempt: /);
       assert.doesNotMatch(error.message,/bus unreachable|undefined/);
       return true;
     });
@@ -89,7 +89,7 @@ test('refusals and evidence-free exits return at once, named by status or signal
   const empty=answered(()=>userManager('busctl',['call','x'],{phase:'tooling-setup'},silent.spawn));
   assert.equal(silent.calls.length,1);assert.equal(userManagerFailure(empty),'no stderr (exit status 1)');
   const hung=scripted({status:null,signal:'SIGTERM',error:Object.assign(Error('spawnSync systemctl ETIMEDOUT'),{code:'ETIMEDOUT'})});
-  const guard=answered(()=>userManager('systemctl',['stop','a.slice'],{phase:'tooling-cleanup',timeoutMs:5},hung.spawn));
+  const guard=answered(()=>userManager('systemctl',['stop','nts-a.slice'],{phase:'tooling-cleanup',timeoutMs:5},hung.spawn));
   assert.equal(hung.calls.length,1);assert.equal(userManagerFailure(guard),'no stderr (spawn error: spawnSync systemctl ETIMEDOUT)');
 });
 

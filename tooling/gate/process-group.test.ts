@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {assertProcessGroupIdentity,assertObservedGroupEmpty,type ProcessGroupObservations} from './process-group.ts';
+import {assertProcessGroupIdentity,assertObservedGroupEmpty,assertSignalTarget,ownedProcessGroup,ownedScopeMember,type ProcessGroupObservations,type SignalTargetObservations} from './process-group.ts';
+import {userManagerPids,userManagerScope} from './host-observations.ts';
 import {processStat,readProcessStats,readProcessStat} from '../differential/process-stat/main.ts';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -192,4 +193,60 @@ test('lock and gate-root owners cannot reclaim a persistently malformed live pid
     if(pid===72){assert.throws(()=>reapRunOwner(receipt,()=>{reaped++;}),/invalid process 72 stat after recheck/);assert.equal(reaped,0);}
     else{reapRunOwner(receipt,()=>{reaped++;});assert.equal(reaped,1);}
   }
+});
+
+// #1288: a fixture's process.kill(process.ppid,'SIGKILL') ran after its parent
+// died, so its parent was the user manager. The owner refuses such targets by
+// name. Observations are supplied: the manager here is a fake PID.
+const MANAGER=4242,PARENT=4100;
+const targets=(manager:SignalTargetObservations['manager']=()=>({scope:'/user.slice/user-1000.slice/user@1000.service/init.scope',pids:[MANAGER,MANAGER+2]})):SignalTargetObservations=>({parent:()=>PARENT,manager});
+
+test('the signal owner refuses PID 1 and below, the caller\'s parent and the user manager, each by name',()=>{
+  for(const pid of [1,0,-1,-4242,Number.NaN,1.5])assert.throws(()=>assertSignalTarget(pid,targets()),/PID 1 and below are never a signal target/,String(pid));
+  assert.throws(()=>assertSignalTarget(PARENT,targets()),/refusing to signal PID 4100: it is this process's parent/);
+  assert.throws(()=>assertSignalTarget(MANAGER,targets()),/refusing to signal PID 4242: it is the systemd user manager \(\/user\.slice\/user-1000\.slice\/user@1000\.service\/init\.scope\)/);
+  assert.throws(()=>assertSignalTarget(MANAGER+2,targets()),/it is the systemd user manager/,'every process of the manager scope');
+  assert.doesNotThrow(()=>assertSignalTarget(5000,targets()));
+});
+
+test('a caller outside the user manager still refuses PID 1 and its parent, and fails closed without a manager',()=>{
+  // The manager's scope comes from the caller's own cgroup, or for a system
+  // unit or a login session, from the uid's canonical manager unit.
+  assert.equal(userManagerScope('/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-x.scope',1000),'/user.slice/user-1000.slice/user@1000.service/init.scope');
+  assert.equal(userManagerScope('/user.slice/user-1000.slice/user@1000.service',1000),'/user.slice/user-1000.slice/user@1000.service/init.scope');
+  assert.equal(userManagerScope('/system.slice/nts-landing.service',1000),'/user.slice/user-1000.slice/user@1000.service/init.scope');
+  assert.equal(userManagerScope('/user.slice/user-1001.slice/session-3.scope',1001),'/user.slice/user-1001.slice/user@1001.service/init.scope');
+  const missing=targets(()=>{throw Object.assign(Error('host observation cgroup /user.slice/user-1000.slice/user@1000.service/init.scope stat failed: ENOENT'),{code:'ENOENT'});});
+  assert.throws(()=>assertSignalTarget(1,missing),/PID 1 and below are never a signal target/);
+  assert.throws(()=>assertSignalTarget(PARENT,missing),/it is this process's parent/);
+  assert.throws(()=>assertSignalTarget(5000,missing),/refusing to signal PID 5000: cannot establish the user manager's PID: .*ENOENT/);
+  assert.throws(()=>assertSignalTarget(5000,targets(()=>({scope:'/x/init.scope',pids:[]}))),/cannot establish the user manager's PID: \/x\/init\.scope names no process/);
+});
+
+test('the live manager scope is the one this process runs under, and is never a signal target',()=>{
+  const manager=userManagerPids();
+  assert.match(manager.scope,/\/user@\d+\.service\/init\.scope$/);
+  assert.ok(manager.pids.length>0&&manager.pids.every(pid=>pid>1));
+  for(const pid of manager.pids)assert.throws(()=>assertSignalTarget(pid),/it is the systemd user manager/);
+  assert.throws(()=>assertSignalTarget(process.ppid),/it is this process's parent/);
+});
+
+test('an owned group whose leader is the manager by observation is refused before any signal',async t=>{
+  // The child holds on its open stdin until the test's signal ends it.
+  const child=spawn(process.execPath,['-e','process.stdin.resume()'],{detached:true,env:fixtureEnvironment(t),stdio:['pipe','ignore','ignore']});
+  const closed=once(child,'close');
+  const fake=ownedProcessGroup(child,targets(()=>({scope:'/fake/init.scope',pids:[child.pid!]})))!;
+  const real=ownedProcessGroup(child)!;
+  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null)real.signal('SIGKILL');await closed;});
+  assert.throws(()=>fake.signal('SIGKILL'),new RegExp(`refusing to signal PID ${child.pid}: it is the systemd user manager \\(/fake/init\\.scope\\)`));
+  assert.equal(child.exitCode,null);assert.equal(child.signalCode,null,'the refused group received nothing');
+  real.signal('SIGTERM');
+  assert.deepEqual(await closed,[null,'SIGTERM']);
+});
+
+test('a scope member owner needs a started scope that holds the PID',()=>{
+  for(const scope of ['/user.slice/user-1000.slice/user@1000.service/init.scope','/user.slice/user-1000.slice/user@1000.service','relative.scope','/a/../b.scope','/user.slice/user-1000.slice'])
+    assert.throws(()=>ownedScopeMember(scope,5000,targets()),/not a started scope or service/,scope);
+  assert.throws(()=>ownedScopeMember('/user.slice/user-1000.slice/user@1000.service/app.slice/nts-not-mine.scope',process.pid,targets()),/not a live member of/);
+  assert.throws(()=>ownedScopeMember('/user.slice/user-1000.slice/user@1000.service/app.slice/nts-not-mine.scope',MANAGER,targets()),/it is the systemd user manager/);
 });

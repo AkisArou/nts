@@ -125,30 +125,53 @@ export function shellCommands(source:string):ShellCommands {
 }
 
 export type ShellNodeInvocation={command:ShellCommand;script?:ShellWord;code?:ShellWord;arguments:ShellWord[]};
+// Prefix commands run their operand as the command. Each consumes only its
+// own options (those listed take a separate value); its operand is the next
+// command word. The node-entry and signal audits share this one walk.
+const PREFIX_VALUES:Readonly<Record<string,readonly string[]>>={
+  env:['-u','--unset','-C','--chdir','-S','--split-string'],
+  timeout:['-s','--signal','-k','--kill-after'],
+  nice:['-n','--adjustment'],
+  taskset:[],
+  time:['-f','--format','-o','--output'],
+  setsid:[],
+  nohup:[],
+  xargs:['-a','--arg-file','-d','--delimiter','-E','-e','-I','-i','-L','-l','-n','--max-args','-P','--max-procs','-s','--max-chars'],
+  sudo:['-u','--user','-g','--group','-C','--close-from','-D','--chdir','-h','--host','-p','--prompt','-R','--chroot','-r','--role','-t','--type','-U','--other-user','-T','--command-timeout'],
+  'systemd-run':['-p','--property','-u','--unit','--description','--slice','-E','--setenv','--working-directory','--uid','--gid','--nice','-H','--host','-M','--machine','--on-active','--on-boot','--on-startup','--on-unit-active','--on-unit-inactive','--on-calendar','--timer-property','--path-property','--socket-property','--service-type','--expand-environment'],
+};
+/** The command a prefixed command line runs: the index of its word in
+ * `words` (possibly past the end) and the prefixes that led to it. */
+export function commandAfterPrefixes(words:readonly string[]):{at:number;prefixes:string[]}{
+  let at=0;const prefixes:string[]=[];
+  for(;;){
+    const name=words[at]?.split('/').at(-1);
+    if(name===undefined||!Object.hasOwn(PREFIX_VALUES,name))return {at,prefixes};
+    prefixes.push(name);at++;
+    const values=PREFIX_VALUES[name]!;
+    if(name==='env'){
+      while(at<words.length){const word=words[at]!;if(/^[A-Za-z_]\w*=/.test(word)||['-i','--ignore-environment','--'].includes(word)){at++;continue;}
+        if(values.includes(word)){at+=2;continue;}break;}
+      continue;
+    }
+    for(let flag=words[at];flag!==undefined&&flag.startsWith('-')&&flag!=='-';flag=words[at]){
+      at++;if(flag==='--')break;
+      if(values.includes(flag))at++;
+    }
+    if(name==='timeout')at++; // duration
+    else if(name==='taskset')at++; // mask (or CPU list after -c)
+  }
+}
 /** Node entries and inline programs use the same shell tokens as host reads.
  * Prefixes consume only their own options; their operands never become code. */
 export function shellNodeInvocations(shell:ShellCommands,source:string):ShellNodeInvocation[]{
   const result:ShellNodeInvocation[]=[];
   for(const command of shell.commands){
     const words:ShellWord[]=[{value:command.name,dynamic:false,start:command.start,end:command.start+command.name.length},...command.args];
-    let at=0;
+    let at=commandAfterPrefixes(words.map(word=>word.value)).at;
     while(at<words.length){
       const name=words[at]!.value.split('/').at(-1);at++;
-      if(name==='env'){
-        while(at<words.length){const word=words[at]!.value;if(/^[A-Za-z_]\w*=/.test(word)||['-i','--ignore-environment','--'].includes(word)){at++;continue;}
-          if(['-u','--unset','-C','--chdir'].includes(word)){at+=2;continue;}break;}
-      }else if(name==='timeout'){
-        while(words[at]?.value.startsWith('-')){const flag=words[at++]!.value;if(['-s','--signal','-k','--kill-after'].includes(flag))at++;}
-        at++; // duration
-      }else if(name==='nice'){
-        if(words[at]?.value==='-n'||words[at]?.value==='--adjustment')at+=2;
-        else if(words[at]?.value.startsWith('-'))at++;
-      }else if(name==='taskset'){
-        while(words[at]?.value.startsWith('-')){if(words[at++]!.value==='--')break;}
-        at++; // mask (or CPU list after -c)
-      }else if(name==='time'){
-        while(words[at]?.value.startsWith('-')){const flag=words[at++]!.value;if(['-f','--format','-o','--output'].includes(flag))at++;}
-      }else if(name&&/^node(?:$|[-0-9.])/.test(name)){
+      if(name&&/^node(?:$|[-0-9.])/.test(name)){
         let script:ShellWord|undefined,code:ShellWord|undefined;
         while(at<words.length){
           const word=words[at++]!;

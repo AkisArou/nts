@@ -9,7 +9,7 @@ import {movedEnvironmentImportProblems} from './environment-imports.ts';
 import {oracleEntryFacts,auditOracleEntries,type OracleEntryFacts} from './oracle-entry-audit.ts';
 import {inspectCargoTestCalls,inspectShellCargoTests} from './test-profile-audit.ts';
 import {inspectCargoCalls,inspectShellCargoCalls} from './cargo-audit.ts';
-import {inspectCommandSignals} from './command-signals.ts';
+import {inspectCommandSignals,inspectSignalSends,inspectShellSignalSends} from './command-signals.ts';
 import type {Node} from 'typescript/ast';
 import {SourceFacts,GeneratedSourceFacts,inspectSourceBatches,sourceSyntax,type SourceInput} from './source-facts.ts';
 import type {ModuleDeclarations} from './module-closure.ts';
@@ -271,6 +271,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     oracleEntries.set(file,oracleEntryFacts(node));
     declarations.set(file,node.moduleDeclarations());
     signals.push(...inspectCommandSignals(node));
+    signals.push(...inspectSignalSends(node));
     signals.push(...inspectCommandForwarders(node));
     signals.push(...rawFlockProblems(node));
     signals.push(...unitOwnershipScopeProblems(node));
@@ -284,9 +285,9 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     moduleFacts.set(file,inspectModuleAsync(root,file,source,node));
     copies.push(...inspectFixtureCopies(root,file,source,node));
     publications.push(...inspectRecordPublications(file,source,api,node,
-      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset),...rawFlockProblems(tree,offset));managerReads.push(...inspectUserManagerCalls(tree,offset,true));},generated));
+      (text,tree,offset)=>{testProfiles.push(...inspectCargoTestCalls(file,text,tree,offset),...inspectCargoCalls(file,text,tree,offset));gitInvocations.push(...inspectGitInvocations(tree,offset));signals.push(...inspectSignalSends(tree,offset),...inspectCommandForwarders(tree,offset),...movedEnvironmentImportProblems(tree,[],offset),...dependencyCacheProblems(tree,offset),...rawFlockProblems(tree,offset));managerReads.push(...inspectUserManagerCalls(tree,offset,true));},generated));
     gitInvocations.push(...inspectGeneratedGitShells(generated.shells));
-    for(const row of generated.shells)managerReads.push(...managerShellReads(row.file,row.source,row.shell,row.offset,true));
+    for(const row of generated.shells){managerReads.push(...managerShellReads(row.file,row.source,row.shell,row.offset,true));signals.push(...inspectShellSignalSends(row.file,row.source,row.shell,row.offset));}
   }};
   try {
   const inputs:string[]=[];
@@ -304,8 +305,9 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
   };visit('tooling');visit('compiler',true);visit('runtime',true);
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
   for(const file of inputs)if(file.startsWith('tooling/'))signals.push(...rankSliceWriterProblems(file,readFileSync(join(root,file),'utf8')));
-  inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
+  inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));signals.push(...inspectShellSignalSends(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
+    signals.push(...inspectSignalSends(generated,offset));
     signals.push(...rawFlockProblems(generated,offset));
     managerReads.push(...inspectUserManagerCalls(generated,offset,true));
     const file=facts.file+'#node-'+offset,row=oracleEntryFacts(generated);oracleEntries.set(file,{...row,file,entry:true});

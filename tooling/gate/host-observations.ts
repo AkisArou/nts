@@ -103,6 +103,19 @@ export class CgroupObservations {
 export const cgroupOwnershipIdentity=(group:string):{device:string;inode:string}=>new CgroupObservations().observe(group,'ownership identity',()=>{
   const value=statSync(`/sys/fs/cgroup${group}`,{bigint:true});return {device:String(value.dev),inode:String(value.ino)};
 });
+/** Where the caller's systemd user manager lives: the `init.scope` of the
+ * `user@<uid>.service` its own cgroup is under, or, for a caller outside one
+ * (a system unit, a login session scope), that uid's canonical manager unit. */
+export function userManagerScope(ownCgroup:string,uid:number):string{
+  const under=/^(.*\/user@\d+\.service)(?:\/|$)/.exec(checkedGroup(ownCgroup))?.[1];
+  return (under??`/user.slice/user-${uid}.slice/user@${uid}.service`)+'/init.scope';
+}
+/** The signal owner's safety observation: the user manager's PIDs, live even
+ * in a resource fixture. A missing manager scope is an error, never "none". */
+export const userManagerPids=():{scope:string;pids:number[]}=>{
+  const scope=userManagerScope(liveOwnCgroup(),process.getuid!());
+  return {scope,pids:new CgroupObservations().members(scope)};
+};
 /** The count supplies a ControlGroup from a physical systemd unit listing.
  * This is safety observation, like acquisition, even in a resource fixture. */
 export function listedCgroupPopulated(group:string,observations=new CgroupObservations()):boolean{
