@@ -440,7 +440,7 @@ let checkStream;
 let phaseChannel;
 /** @typedef {ReturnType<typeof sizingPhase> & {name:string, started:string, peak:number,
  * events:Pick<import('./scopes/step-scope.ts').MemoryEvents, 'own_oom' | 'oom_kill'>}} ActivePhase */
-/** @typedef {ReturnType<typeof sizingPhase> & {name:string, resolve:()=>void, reject:(error:unknown)=>void}} PendingPhase */
+/** @typedef {ReturnType<typeof sizingPhase> & {name:string, growth:number, resolve:()=>void, reject:(error:unknown)=>void}} PendingPhase */
 /** @typedef {{current:ActivePhase, finished:ReturnType<typeof phaseRecord>[], next?:PendingPhase, applying?:Promise<void>}} StepPhases */
 let typeScriptOracleReference;
 let programOracleReference;
@@ -887,11 +887,11 @@ const caseMemory=new CaseMemoryBroker({root:ROOT,env,host,
   },report:message=>process.stderr.write(message+'\n')});
 
 /** @param {number} occupied */
-function tokenSlots(occupied, withheld = withhold) {
+function tokenSlots(occupied, withheld = withhold, yielding = outrankedNow) {
   const available = SLOTS - occupied - withheld;
   // A higher rank gets the returns from active work before an elastic step
   // can refill them. With the slots empty, one case may help the cohort drain.
-  return outrankedNow ? Math.min(available, 1 - occupied) : available;
+  return yielding ? Math.min(available, 1 - occupied) : available;
 }
 
 /** Memory available to a new case under both the grant and the enforcing ceiling. @param {number} held */
@@ -914,6 +914,7 @@ function tokenAdmission(held) {
 
 const tok = createTokenPool({
   width:SLOTS,
+  beforeGrant: () => { if (!stopping) advancePhases(); },
   now:()=>host.now(),
   prepare:request=>{
     const step = BY_NAME.get(request.step);
@@ -1302,7 +1303,7 @@ const reservedForStarts = () => Math.max(0, reserved() - (reservation?.drained ?
 /** @param {ReturnType<typeof used>} u */
 function tokenDemand(u, withheld = withholdBytes, withheldSlots = withhold) {
   if (!tokenAddr || tokenSlots(u.slots, withheldSlots) <= 0) return u.bytes;
-  let target, admission, minimum;
+  let target, admission, minimum, canWaitForRoom;
   const considered = new Set();
   for (const w of tok.offers()) {
     const {ceiling, cohort} = admission ??= tokenAdmission(u.bytes);
@@ -1313,7 +1314,14 @@ function tokenDemand(u, withheld = withholdBytes, withheldSlots = withhold) {
     if (!row || (row.fe && u.fe >= FRONTENDS)) continue;
     const bytes = caseFootprint(row, w.bytes, u.bytes + withheld);
     if (bytes > ceiling) {
-      if (!outrankedNow && u.slots === 0 && !u.riding && bytes <= capacity) minimum = Math.min(minimum ?? bytes, bytes);
+      if (!outrankedNow && bytes <= capacity) {
+        // A fixed handoff keeps its slots for admission. Only work occupying
+        // slots beyond those handoffs can finish and make memory available.
+        const occupied = u.slots + u.riding;
+        canWaitForRoom ??= occupied === 0 ||
+          occupied === waitingPhases().reduce((sum, {slots}) => sum + slots, 0);
+        if (canWaitForRoom) minimum = Math.min(minimum ?? bytes, bytes);
+      }
       continue;
     }
     if (!outrankedNow) considered.add(w.step);
@@ -1382,35 +1390,45 @@ function rejectBlockedControllers() {
   if (running.size < 2) return false;
   const waiting = Array.from(tok.offers()).flatMap(w => {
     const step = BY_NAME.get(w.step);
-    return step && running.has(w.step) ? [{w, step}] : [];
+    return step && running.get(w.step)?.elastic ? [{w, step}] : [];
   });
+  if (!waiting.length) return false;
   const names = new Set(waiting.map(({w}) => w.step));
-  if (names.size !== running.size || [...running].some(([name, r]) =>
-    !r.elastic || r.draining || r.admissionFailure || tokensOf(name, r) !== 0)) return false;
-  const ceiling = growthCeiling(), current = used().bytes;
-  if (waiting.some(({w, step}) => caseFootprint(step, w.bytes, current) <= ceiling)) return false;
+  const phases = waitingPhases();
+  const handingOff = new Set(phases.map(({step}) => step));
+  if ([...running].some(([name, r]) => r.elastic
+    ? r.draining || r.admissionFailure || tokensOf(name, r) !== 0 || !names.has(name)
+    : !handingOff.has(name))) return false;
+  const u = used();
+  // Pending starts and higher ranks can stop withholding slots. Parked
+  // handoffs keep theirs until they can advance or one of the steps ends.
+  const slots = tokenSlots(u.slots, 0, false);
+  /** @param {typeof STEPS[number]} step */
+  const canTakeSlot = step => slots > 0 && (!step.fe || u.fe < FRONTENDS);
+  /** @param {number} held @param {number} ceiling */
+  const fits = (held, ceiling) => phases.some(({growth}) => held + growth <= ceiling) ||
+    waiting.some(({w, step}) => canTakeSlot(step) && caseFootprint(step, w.bytes, held) <= ceiling);
+  if (fits(u.bytes, growthCeiling())) return false;
 
-  // All controllers are stopped at lease admission. Return obsolete
-  // forecasts before deciding whether any case fits around their live grants.
-  let standing = 0, returned = false;
-  const returnMargin = returnIdleMargin();
-  for (const r of running.values()) {
-    sampleStep(r);
-    const bytes = standingGrant(r, returnMargin);
-    returned ||= bytes < r.extra;
-    r.extra = bytes;
-    r.want = 0;
-    standing += bytes;
-  }
-  if (waiting.some(({w, step}) => caseFootprint(step, w.bytes, standing) <= capacity)) return returned;
+  // Every running step waits at a handoff or at lease admission. Return
+  // obsolete forecasts before deciding whether any of them can fit.
+  const returned = returnIdleGrants(phases.length === 0 && returnIdleMargin());
+  const standing = used().bytes;
+  if (fits(standing, capacity)) return returned;
 
-  // Remove one controller's footprint first. The remaining leases may fit
-  // when that scope closes, so their verdicts remain open.
+  // Remove one controller's footprint first. Reconsider the remaining
+  // handoffs and leases after its scope closes.
   const {w, step} = waiting[0];
   const bytes = caseFootprint(step, w.bytes, standing);
   const path = w.memory?.identity.path;
-  const subject = `${path ? `case ${path}` : "case"} with ${running.size} idle controllers`;
-  failAdmission(w.step, running.get(w.step), memoryRefusal(w.step, bytes, capacity, subject, standing));
+  const subject = path ? `case ${path}` : "case";
+  const cohort = phases.length ? phases.map(({step, name}) => `pending ${step} phase ${name}`).join(", ") : `${running.size} idle controllers`;
+  const phase = phases[0];
+  const reason = phase && !canTakeSlot(step)
+    ? memoryRefusal(phase.step, standing + phase.growth, capacity, `phase ${phase.name} with ${w.step} ${subject}`) +
+      `. ${w.step} ${subject} has no free ${slots <= 0 ? "execution" : "frontend"} slot`
+    : memoryRefusal(w.step, bytes, capacity, `${subject} with ${cohort}`, standing);
+  failAdmission(w.step, running.get(w.step), reason);
   return false;
 }
 
@@ -1436,7 +1454,7 @@ function phaseRecord(phase, events, grant, bound) {
     bound_bytes: bound, killed, over: killed > 0 || phase.peak > phase.bytes };
 }
 
-/** @param {typeof STEPS[number]} step @param {{phase?:StepPhases, draining:boolean}} r @param {string} name */
+/** @param {typeof STEPS[number]} step @param {{phase?:StepPhases, draining:boolean, want:number}} r @param {string} name */
 async function requestPhase(step, r, name) {
   const phases = r.phase;
   if (!phases || stopping || r.draining || phases.next || name !== step.memoryPhases?.[phases.finished.length + 1]) {
@@ -1444,7 +1462,8 @@ async function requestPhase(step, r, name) {
   }
   /** @type {PromiseWithResolvers<void>} */
   const {promise, resolve, reject} = Promise.withResolvers();
-  phases.next = {name, ...sizingPhase(step, name), resolve, reject};
+  phases.next = {name, ...sizingPhase(step, name), growth:0, resolve, reject};
+  r.want = 0;
   schedule();
   return promise;
 }
@@ -1455,6 +1474,7 @@ function advancePhases() {
     const phases = r.phase;
     if (!phases?.next || phases.applying || r.draining || r.admissionFailure) continue;
     const next = phases.next;
+    next.growth = 0;
     sampleStep(r);
     const grant = grantOf(name, r), oldBound = r.scope.workerLimit;
     // Old work can still be draining. Retain its promise until the lower
@@ -1468,10 +1488,9 @@ function advancePhases() {
     if (max < oldBound && r.charge + nearGrant(max) > max) continue;
     const more = Math.max(0, bytes - grant);
     if (more > 0 && used().bytes + more > reserved()) {
-      r.want = more;
+      next.growth = more;
       continue;
     }
-    r.want = 0;
     r.extra += more;
     r.grown += more;
     // Keep the old promise during the kernel update, or the newly admitted
@@ -1501,6 +1520,25 @@ function advancePhases() {
     }).finally(() => { phases.applying = undefined; });
   }
 }
+
+function waitingPhases() {
+  const phases = [];
+  for (const [step, r] of running) {
+    /** @type {PendingPhase | undefined} */
+    const next = r.phase?.next;
+    if (next?.growth && !r.draining && !r.admissionFailure) phases.push({step, name:next.name, growth:next.growth, slots:r.slots});
+  }
+  return phases;
+}
+
+function yieldIdleForHandoffs() {
+  const u = used(), phases = waitingPhases(), ceiling = growthCeiling();
+  if (!phases.length || phases.some(({growth}) => u.bytes + growth <= ceiling)) return false;
+  const cases = tokenDemand(u, 0, 0);
+  // Give back obsolete forecasts when no handoff or selectable case can use
+  // the current footprint. The next admission pass sees both at the new size.
+  return (cases === u.bytes || cases > ceiling) && returnIdleGrants();
+}
 // Every SAMPLE_MS: each running step's charge; a step whose charge nears its
 // grant, or passed it, wants more -- a quarter of its grant, at least 64 MiB,
 // beyond what it is over by -- which the reservation's slack gives at once,
@@ -1515,6 +1553,18 @@ memoryClock.unref();
 /** @param {{extra:number,charge:number}} r */
 const standingGrant = (r, returnMargin = false) => Math.min(r.extra, returnMargin ? r.charge : peakReservation([Math.max(1, r.charge)]));
 const returnIdleMargin = () => outrankedNow && reservation?.higherPriorityWait?.()?.shortfallBytes === 0;
+function returnIdleGrants(returnMargin = false) {
+  let returned = false;
+  for (const [name, r] of running) {
+    if (!r.elastic || r.draining || r.admissionFailure || tokensOf(name, r) !== 0) continue;
+    if (r.extra > 0) sampleStep(r);
+    const retained = standingGrant(r, returnMargin);
+    returned ||= retained < r.extra;
+    r.extra = retained;
+    r.want = 0;
+  }
+  return returned;
+}
 function watchMemory() {
   if (stopping || summaryWritten) return;
   if (reservation && !reservation.active()) {
@@ -1708,8 +1758,9 @@ function adjustMemory() {
     return;
   }
   const u = used(), yielding = outranked(), ceiling = growthCeiling();
-  const wanted = [...running.values()].reduce((sum, r) => sum + (r.draining ? 0 : r.want), 0);
-  const drainTarget = Math.max(Math.min(ceiling, u.bytes + wanted), tokenDemand(u, 0, 0));
+  const wanted = [...running.values()].reduce((sum, r) => sum + (r.draining || r.phase?.next ? 0 : r.want), 0);
+  const phases = waitingPhases().map(({growth}) => u.bytes + growth);
+  const drainTarget = Math.max(Math.min(ceiling, u.bytes + wanted), tokenDemand(u, 0, 0), ...phases.filter(bytes => bytes <= ceiling));
   // Keep pending step wants until sampling feeds them into grants, and the
   // next step's known need until its growth ticket is published.
   // Releasing first lets a later neighbour decide inside the handoff gap,
@@ -1730,8 +1781,7 @@ function adjustMemory() {
   }
   let ordinaryTarget = 0;
   if (!yielding) {
-    const demand = [memoryWanted, tokenDemand(u)];
-    for (const r of running.values()) if (r.phase?.next && !r.draining && r.want) demand.push(u.bytes + r.want);
+    const demand = [memoryWanted, tokenDemand(u), ...phases];
     // Take fitting work first. When every remaining demand needs unledgered
     // memory back, keep the smallest useful ticket without rounding it up.
     const fitting = Math.max(Math.min(ceiling, u.bytes + withholdBytes + wanted), ...demand.filter(bytes => bytes <= ceiling));
@@ -1780,8 +1830,11 @@ function schedule() {
   if (preparing || stopping || summaryWritten || drainReturn) return;
   if (running.size === 0 && (reservation?.drained ?? 0) > 0) { adjustMemory(); return; }
   rejectUnfittableCases();
-  if ([...running.values()].some(r => r.phase?.next)) advancePhases();
   const yielding = outranked();
+  if ([...running.values()].some(r => r.phase?.next)) {
+    advancePhases();
+    if (yieldIdleForHandoffs()) advancePhases();
+  }
   let progressed = true;
   while (progressed) {
     progressed = false;

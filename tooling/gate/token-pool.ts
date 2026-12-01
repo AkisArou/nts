@@ -15,6 +15,8 @@ export type TokenRequest={sock:Socket;id:number;step:string;pid:number;context:s
 type TokenEvent={event:string;request?:number;step?:string;pid?:number;context?:string;bytes?:number;reason?:'grant'|'withdraw'|'disconnect'|'shutdown'};
 type TokenOptions={
   width:number;
+  /** Let the reservation owner claim admitted memory before checking offers. */
+  beforeGrant?():void;
   free():number;
   claim(step:string,claim:{held:number;used:number;waitedS:number}):number;
   eligible?(step:string,bytes:number|undefined,request:TokenRequest):boolean;
@@ -35,7 +37,7 @@ export type TokenPool={
   account():void;grant():void;start():Promise<string|null>;cancel():void;close():void;closed:Promise<void>;
 };
 
-export function createTokenPool({width,free,claim,eligible=()=>true,answering=()=>null,known=()=>true,released=()=>{},observe=()=>{},prepare=()=>{},attach=async()=>{},completed=()=>{},retire=()=>{},failed=error=>{throw error;},now=hostObservations().now}:TokenOptions):TokenPool{
+export function createTokenPool({width,beforeGrant,free,claim,eligible=()=>true,answering=()=>null,known=()=>true,released=()=>{},observe=()=>{},prepare=()=>{},attach=async()=>{},completed=()=>{},retire=()=>{},failed=error=>{throw error;},now=hostObservations().now}:TokenOptions):TokenPool{
   if(!Number.isSafeInteger(width)||width<1)throw Error('token pool width must be a positive safe integer');
   let cancelled=false,closing=false,finishClose!:()=>void,rejectClose!:(error:unknown)=>void;
   const closed=new Promise<void>((resolve,reject)=>{finishClose=resolve;rejectClose=reject;});
@@ -99,7 +101,9 @@ export function createTokenPool({width,free,claim,eligible=()=>true,answering=()
   };
   pool.grant=()=>{
     if(cancelled)return;
-    pool.account();const at=now();
+    pool.account();
+    if(pool.waiting.length)beforeGrant?.();
+    const at=now();
     while(pool.waiting.length&&free()>0){
       const {oldest,chosen}=candidates();let best:{w:TokenRequest;c:number}|null=null;
       for(const [step,w] of chosen){const c=claim(step,{held:pool.held.get(step)??0,used:pool.used.get(step)??0,waitedS:(at-oldest.get(step)!)/1000});if(!best||c>best.c)best={w,c};}

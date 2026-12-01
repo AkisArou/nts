@@ -79,7 +79,9 @@ function controlledGrowth({grantAtCancellation=false,allocated:initial=10*GiB,de
       },
     },
   };
-  const adjust=runInContext('('+policy()+')',createContext(state)) as ()=>void;
+  const context=createContext(state);
+  context.waitingPhases=runInContext('('+policy('waitingPhases')+')',context);
+  const adjust=runInContext('('+policy()+')',context) as ()=>void;
   state.schedule=()=>{if(state.stopping)return;adjust();if(!state.growth)closed.resolve();};
   return {state,adjust,closed:closed.promise,calls,kinds,cancelled,reports,
     allocated:()=>allocated,maximumActive:()=>maximumActive,reschedules:()=>reschedules,
@@ -247,11 +249,12 @@ test('token demand comes only from live started steps and excludes pending-step 
   const state={tokenAddr:'owned',SLOTS:24,FRONTENDS:4,withhold:20,withholdBytes:8*GiB,
     running:new Map([['started',{draining:false}],['closing',{draining:true}]]),
     tok:{waiting:[{step:'new',bytes:12*GiB},{step:'closing',bytes:10*GiB},{step:'started',bytes:2*GiB}],offers(){return this.waiting.values();}},
-    BY_NAME:new Map(['new','closing','started'].map(name=>[name,{name,fe:false}])),tokenBytes:()=>GiB,growthCeiling:()=>32*GiB,outrankedNow:false};
+    BY_NAME:new Map(['new','closing','started'].map(name=>[name,{name,fe:false}])),tokenBytes:()=>GiB,
+    capacity:32*GiB,growthCeiling:()=>32*GiB,outrankedNow:false};
   const context=createContext(state);
-  for(const name of ['tokenSlots','tokenAdmission','caseFootprint'])context[name]=runInContext('('+policy(name)+')',context);
-  const demand=runInContext('('+policy('tokenDemand')+')',context) as (u:{bytes:number;slots:number;fe:number},withheld?:number,slots?:number)=>number;
-  const used={bytes:4*GiB,slots:4,fe:0};
+  for(const name of ['tokenSlots','tokenAdmission','caseFootprint','waitingPhases'])context[name]=runInContext('('+policy(name)+')',context);
+  const used={bytes:4*GiB,slots:4,riding:0,fe:0};
+  const demand=runInContext('('+policy('tokenDemand')+')',context) as (u:typeof used,withheld?:number,slots?:number)=>number;
   assert.equal(demand(used),4*GiB,'the pending fixed step withholds all free slots');
   assert.equal(demand(used,0,0),6*GiB,'only the running step case is completion demand');
   state.growthCeiling=()=>8*GiB;
@@ -270,7 +273,7 @@ for(const barrier of [false,true])test(`a census waiting at the enforcing ceilin
     free:():number=>context.tokenSlots(used().slots),eligible:(name,bytes):boolean=>context.eligible(name,bytes),
     observe:event=>{if(event.event==='token.request')requests++;}});
   const used=()=>({bytes:128*MiB+(running.has(independent)?18*GiB:0)+(pool.sized.get(step.name)?.bytes??0),
-    slots:Number(running.has(independent))+pool.total,fe:0});
+    slots:Number(running.has(independent))+pool.total,riding:0,fe:0});
   const pending:Promise<unknown>[]=[],leases:(()=>void)[]=[];
   t.after(async()=>{
     ending.abort();await Promise.allSettled(pending);
@@ -289,7 +292,7 @@ for(const barrier of [false,true])test(`a census waiting at the enforcing ceilin
     stopping:false,summaryWritten:false,drainReturn:null,growth:null,phaseReturnBytes:0,memoryWanted:0,auditPending:new Set(),
   });
   for(const name of ['reserved','growthCeiling','tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand',
-    'eligible','adjustMemory'])context[name]=runInContext('('+policy(name)+')',context);
+    'eligible','waitingPhases','adjustMemory'])context[name]=runInContext('('+policy(name)+')',context);
   const observe=runInContext('('+policy('owned.observeBound')+')',context) as (now:number,u:ReturnType<typeof used>,sample:typeof cpu)=>void;
   const address=await pool.start();assert.ok(address);
   const client=tokenClient(address,step.name);
@@ -395,7 +398,8 @@ async function ownedGrowth(t:TestContext,{
   });
   for(const name of ['growthCeiling','observeGrowth','reserved','reservedForStarts','memoryRefusal','fittingWidth','stepBytes','admit',
     'tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','adjustMemory','schedule','wantMemory',
-    'standingGrant','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission','eligible','watchMemory']){
+    'standingGrant','returnIdleGrants','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission',
+    'waitingPhases','eligible','watchMemory']){
     context[name]=runInContext('('+policy(name)+')',context);
   }
   const schedule=context.schedule as ()=>void;
@@ -583,7 +587,7 @@ for(const spent of [false,true])test(`combined controller admission ${spent?'exc
   });
   const used=()=>({
     bytes:[...running.keys()].reduce((sum,name)=>sum+128*MiB+(pool.sized.get(name)?.bytes??0),0),
-    slots:pool.total,fe:0,
+    slots:pool.total,riding:0,fe:0,
   });
   const context=createContext({
     running,used,BY_NAME:rows,tok:pool,capacity:19*GiB,growthCeiling:()=>19*GiB,reserved:()=>19*GiB,
@@ -592,7 +596,7 @@ for(const spent of [false,true])test(`combined controller admission ${spent?'exc
     stopping:false,gib,process:{stderr:{write:()=>{}}},wantMemory:()=>{},
   });
   for(const name of ['tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible','memoryRefusal',
-    'failAdmission','standingGrant','returnIdleMargin','rejectBlockedControllers'])context[name]=runInContext('('+policy(name)+')',context);
+    'failAdmission','standingGrant','returnIdleGrants','returnIdleMargin','waitingPhases','rejectBlockedControllers'])context[name]=runInContext('('+policy(name)+')',context);
   const address=await pool.start();assert.ok(address);
   const ask=(step:string,project:string,bytes:number,signal:AbortSignal)=>{
     const promise=tokenClient(address,step).acquire({project},signal,bytes).then(release=>{if(release)leases.push(release);return release;});
@@ -746,7 +750,7 @@ for(const mode of ['slack','cohort','exact','select'] as const)test({
     },
   });
   for(const name of ['outranked','tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible','schedule',
-    'standingGrant','returnIdleMargin','watchMemory'])context[name]=runInContext('('+policy(name)+')',context);
+    'standingGrant','returnIdleMargin','waitingPhases','watchMemory'])context[name]=runInContext('('+policy(name)+')',context);
   if(exact)context.adjustMemory=runInContext('('+policy('adjustMemory')+')',context);
   context.schedule();
   assert.deepEqual(Array.from(context.yieldingCohort),multiple?['tooling',other.name]:['tooling']);
@@ -998,7 +1002,7 @@ test('phase growth is acknowledged only after admission and verified kernel boun
     memoryEvents:() => ({own_oom:0, oom_kill:0}),
   };
   const ack = Promise.withResolvers<void>();
-  const next = {name:'wide',bytes:3 * GiB,phaseSized:true,basis:'measured',resolve:ack.resolve,reject:ack.reject};
+  const next = {name:'wide',bytes:3 * GiB,phaseSized:true,basis:'measured',growth:0,resolve:ack.resolve,reject:ack.reject};
   const phases:{current:{name:string;bytes:number};finished:unknown[];next?:typeof next;applying?:Promise<void>} =
     {current:{name:'small',bytes:GiB},finished:[],next};
   const running = {phase:phases,scope,charge:0,extra:0,want:0,grown:0};
@@ -1012,7 +1016,7 @@ test('phase growth is acknowledged only after admission and verified kernel boun
   });
   const advance = runInContext('('+policy('advancePhases')+')', context) as () => void;
   advance();
-  assert.equal(running.want, 2 * GiB);
+  assert.equal(next.growth, 2 * GiB);
   assert.equal(grant(), GiB);
   assert.equal(phases.applying, undefined);
   reserved = 3 * GiB;
@@ -1027,6 +1031,181 @@ test('phase growth is acknowledged only after admission and verified kernel boun
   assert.equal(grant(),3 * GiB);
   assert.equal(scope.workerLimit,6 * GiB);
   await phases.applying;
+});
+
+const coverageReplays=[
+  {arm:'phase first'},
+  {arm:'case fits first',caseFirst:true},
+  {arm:'live shortage',wait:true,chargeMiB:256,hardCapacity:29*GiB},
+  {arm:'hard shortage',hardShortage:true,chargeMiB:256},
+  {arm:'case waits first',caseFirst:true,wait:true,chargeMiB:256,hardCapacity:29*GiB},
+  {arm:'case-only wait',caseFirst:true,wait:true,chargeMiB:128,grantMiB:128,ceiling:19*GiB},
+  {arm:'all eight slots held',hardShortage:true,phaseExtraMiB:64,fullWidth:true,runSlots:8,chargeMiB:128,grantMiB:128},
+  {arm:'one slot free',caseFirst:true,fullWidth:true,runSlots:9,chargeMiB:128,grantMiB:128},
+];
+for(const {
+  arm,caseFirst=false,wait=false,hardShortage=false,chargeMiB=96,grantMiB=256,
+  phaseExtraMiB=caseFirst?64:0,fullWidth=false,runSlots=2,
+  ceiling=19*GiB+128*MiB,hardCapacity=19*GiB+128*MiB,
+} of coverageReplays)test(`#1264: a coverage handoff beside a 3 GiB lease, ${arm}`,async t=>{
+  const standing=grantMiB*MiB, retained=128*MiB, leaseBytes=3*GiB;
+  const initial=16*GiB+standing, phaseBytes=19*GiB+phaseExtraMiB*MiB;
+  const total=hardCapacity+SYSTEM_FLOOR_BYTES;
+  const root=newTestScratch('coverage-handoff');
+  const available=(bytes:number)=>ownMemory(root,{totalKiB:total/1024,availableKiB:bytes/1024});
+  const env=available(total);
+  declareOwnMembers(env,[process.pid]);
+  const host=hostObservations(env), ending=new AbortController(), caseEnding=new AbortController();
+  const events:string[]=[], reports:string[]=[];
+  const verify=Promise.withResolvers<void>();
+  const queued=Promise.withResolvers<void>();
+  let requestSeen=false;
+  const fixed=STEPS.find(step=>step.name==='rust-inputs')!;
+  const elastic=STEPS.find(step=>step.name==='tooling')!;
+  const cap={max:2*16*GiB};
+  const worker={
+    elastic:false, draining:false, slots:fullWidth?fixed.slots:1, extra:0, want:0, grown:0, charge:0,
+    phase:{current:{name:fixed.memoryPhases![0],bytes:16*GiB},finished:[]},
+    scope:{
+      limits:cap, get workerLimit(){return cap.max;},
+      caseLimit:async()=>{},
+      limit:async({max}:{max:number})=>{events.push('coverage bound');await verify.promise;cap.max=max;},
+      memoryEvents:()=>({own_oom:0,oom_kill:0}),
+    },
+  };
+  const controller={
+    elastic:true,draining:false,slots:1,extra:standing,want:0,charge:chargeMiB*MiB,
+    scope:{kill:()=>{events.push('case refused');caseEnding.abort();}},
+  };
+  const running=new Map<string,typeof worker|typeof controller>([[fixed.name,worker],[elastic.name,controller]]);
+  let reservation:Reservation|undefined, failure:string|undefined;
+  let acquisition:ReturnType<ReturnType<typeof tokenClient>['acquire']>|undefined;
+  const pool=createTokenPool({
+    width:runSlots, now:host.now, claim:()=>1, free:():number=>context.tokenSlots(context.used().slots),
+    beforeGrant:():void=>context.beforeGrant(),
+    eligible:(step,bytes):boolean=>context.eligible(step,bytes),
+    observe:event=>{
+      if(event.event==='token.request'){requestSeen=true;queued.resolve();}
+      if(event.event==='token.grant')events.push('case grant');
+    },
+  });
+  t.after(async()=>{
+    context.stopping=true;verify.resolve();ending.abort();caseEnding.abort();
+    const [lease]=await Promise.allSettled([acquisition]);
+    if(lease.status==='fulfilled')lease.value?.();
+    pool.close();reservation?.release();
+    await Promise.all([pool.closed,reservation?.closed]);
+    rmSync(root,{recursive:true,force:true});
+  });
+  const context=createContext({
+    BY_NAME:new Map([fixed,elastic].map(step=>[step.name,step])), running,
+    SLOTS:runSlots, FRONTENDS:2, tok:pool, tokenAddr:'owned', host, capacity:host.memory().totalBytes-SYSTEM_FLOOR_BYTES,
+    BLOCK:GiB, observedGrowthCapacity:undefined, growthCapacityAt:-Infinity, outrankedNow:false, outranked:()=>false, lookAgain:()=>{},
+    pending:[], auditPending:new Set(), stopping:false, preparing:false, summaryWritten:false, drainReturn:null,
+    withhold:0, withholdBytes:0, memoryWanted:0, memoryCheck:null, growth:null, phaseReturnBytes:0,
+    memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
+    tokenBytes:()=>GiB, elasticHeldBytes, sampleStep:()=>{}, peakReservation, AbortController, Date,
+    setImmediate:(run:()=>void)=>setImmediate(()=>{
+      // The broker can reconsider its queue as soon as the ledger admits growth.
+      if(run===context.schedule)pool.grant();
+      run();
+    }),
+    sizingPhase:()=>({bytes:phaseBytes,phaseSized:true,basis:'measured'}), runawayBound:(bytes:number)=>2*bytes, nearGrant:()=>0,
+    phaseRecord:()=>({ended_at:'verified'}), gib, noteSize:()=>{}, caseCosts:null, isCommandExit:()=>false,
+    process:{stderr:{write:(line:string)=>reports.push(line)}}, reportMemoryFailure,
+    stop:(reason:string)=>{context.stopping=true;failure=reason;},
+    grant:()=>pool.grant(), done:()=>{context.summaryWritten=true;},
+  });
+  for(const name of ['used','tokensOf','heldBytes','grantOf','growthCeiling','observeGrowth','reserved','reservedForStarts',
+    'tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','eligible','beforeGrant',
+    'standingGrant','returnIdleGrants','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission',
+    'memoryRefusal','advancePhases','waitingPhases','yieldIdleForHandoffs','requestPhase','schedule','adjustMemory','wantMemory']){
+    context[name]=runInContext('('+policy(name)+')',context);
+  }
+  reservation=await reserve({what:'wide gate runner',bytes:initial,priority:'full-check'},{
+    env,everyMs:10,signal:ending.signal,used:()=>4*GiB,report:line=>reports.push(line),observe:context.observeGrowth,
+  });
+  context.reservation=reservation;
+  available(ceiling+SYSTEM_FLOOR_BYTES-4*GiB);
+  context.observedGrowthCapacity=reservation.growthCapacity!();
+  assert.equal(context.growthCeiling(),ceiling);
+  const address=await pool.start();assert.ok(address);
+  acquisition=tokenClient(address,elastic.name).acquire({project:'coverage-neighbour.test.ts'},caseEnding.signal,leaseBytes);
+  void acquisition.catch(()=>{});
+  const guard={timeoutMs:10_000,stopped:()=>failure};
+  // Begin the handoff before the broker's deferred growth check can run.
+  await Promise.race([queued.promise,waitFor('the 3 GiB lease to queue',()=>requestSeen,guard)]);
+  assert.equal(pool.waiting.length,1);
+  assert.equal(context.used().bytes+leaseBytes-ceiling,fullWidth?0:128*MiB);
+  if(fullWidth){
+    assert.equal(worker.slots,8);
+    assert.equal(context.tokenSlots(context.used().slots),caseFirst?1:0);
+  }
+  if(wait){
+    context.adjustMemory();
+    assert.equal(context.growth,null,'a fixed step that is still running may return memory');
+  }
+  const ack:Promise<void>=context.requestPhase(fixed,worker,fixed.memoryPhases![1]);
+  void ack.catch(()=>{});
+  const ledger=()=>readLedger(env.NTS_MEMORY_LEDGER);
+  if(hardShortage){
+    assert.deepEqual(events,['case refused'],'an impossible mixed cohort refuses one controller');
+    const needed=ceiling+(fullWidth?64:128)*MiB;
+    const blocked=fullWidth?'rust-inputs phase coverage with tooling case':'tooling case with pending rust-inputs phase coverage';
+    assert.ok(reports.some(line=>line.startsWith(
+      `-- tooling: memory: ${blocked} needs ${gib(needed)} (${needed} bytes)`) &&
+      line.includes(`only ${gib(ceiling)} (${ceiling} bytes) can ever fit`) &&
+      (!fullWidth||line.includes('tooling case has no free execution slot'))),reports.join('\n'));
+    assert.equal(controller.extra,standing,'the refused controller keeps its live grant until reaped');
+    assert.equal(context.growth,null);
+    assert.deepEqual(ledger().waiting,[]);
+    assert.equal(await acquisition,null);
+    running.delete(elastic.name);
+    context.schedule();
+  }else if(wait){
+    assert.equal(context.growth?.bytes,leaseBytes,'ask for the exact gap of the smallest selectable work');
+    await waitFor('the exact 3 GiB growth to wait',()=>ledger().waiting.some(row=>row.bytes===leaseBytes&&row.fits===false),guard);
+    assert.equal(controller.extra,standing,'the controller still uses all of its forecast');
+    assert.deepEqual(events,[]);
+    available(ceiling+SYSTEM_FLOOR_BYTES-4*GiB+128*MiB);
+  }else{
+    const footprint=context.used().bytes;
+    assert.ok(context.growth||events.length,
+      `neither can start: coverage is ${gib(footprint+phaseBytes-16*GiB-ceiling)} short and the queued case is ${gib(footprint+leaseBytes-ceiling)} short`);
+    if(fullWidth)assert.equal(context.growth?.bytes,leaseBytes,'the case can use the free slot');
+    assert.equal(controller.extra,retained,'the idle controller returns the 128 MiB of unused forecast');
+  }
+  if(caseFirst){
+    await waitFor('the fitting case to take its lease',()=>events.length>0,guard);
+    assert.deepEqual(events,['case grant']);
+  }else if(!hardShortage){
+    await waitFor('coverage to take its full grant',()=>events.length>0,guard);
+    pool.grant();
+    assert.deepEqual(events,['coverage bound'],'the unacknowledged phase already owns the returned room');
+    assert.equal(context.grantOf(fixed.name,worker),phaseBytes);
+    assert.equal(controller.extra,wait?standing:retained);
+    assert.equal(pool.waiting.length,1);
+  }
+  verify.resolve();
+  if(caseFirst){
+    const release=await acquisition;assert.ok(release);release();await release.closed;
+    running.delete(elastic.name);
+    context.schedule();
+  }
+  await waitFor('the coverage phase to reach its verified bound',()=>worker.phase.finished.length===1,guard);
+  await ack;
+  events.push('coverage acknowledged');
+  running.delete(fixed.name);
+  context.schedule();
+  if(!caseFirst&&!hardShortage){
+    const release=await acquisition;assert.ok(release);release();await release.closed;
+    running.delete(elastic.name);
+    context.schedule();
+  }
+  const coverage=['coverage bound','coverage acknowledged'];
+  assert.deepEqual(events,hardShortage?['case refused',...coverage]:caseFirst?['case grant',...coverage]:[...coverage,'case grant']);
+  assert.equal(context.summaryWritten,true);
+  assert.deepEqual(ledger().waiting,[]);
 });
 
 test('the runner ends a departed scope sample while retaining its measured peak',()=>{
