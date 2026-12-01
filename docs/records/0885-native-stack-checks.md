@@ -373,16 +373,131 @@ the changed rows, to show the 4 rows back at round 1's code.
 The second review also asked for a failing load behind the TLS reason. That
 is answered in the addon section above.
 
+## Third review: the class only where a cycle can close
+
+Laying `RangeError` out in every program put its printer in every lowered
+program and the class in every JVM program, and `inner.ts` was red on six
+tests that guard exactly that (`hir_lowering`'s origins and roots,
+`reachability`'s prune count, `native_scalars`, `dates`, and the JVM's
+`thrown_message`). Lowering now asks `stack_checks::can_overflow` and lays the
+class out only where its answer is yes. The question is asked of the lowered
+program before its tables are complete, so it reads a superset of the
+prepared program's calls: a call through a slot enters every body taking that
+kind of receiver, unless its receiver holds one closure class, and a runtime
+call handed an object enters every class's own `toString` the implicit-call
+plan names. Preparation holds each cycle it finds to that answer on every
+backend, and stops as a compiler defect, naming the function and the edge,
+where lowering had none.
+
+Building it found four more causes, each fixed where it lived:
+
+| Found by | Cause | Fix |
+| --- | --- | --- |
+| A probe of a promise reaction | A reaction calling its handler read as any closure, so every closure was a cycle of its own | Both readings resolve a closure call by the one class its receiver holds (`fields::called_closure_classes`); `resolved_closure_calls` goes |
+| `native_scalars`' enum override case | Preparation read a C function's callbacks from slot 0, which is a class's method in a program with an override and no closure | Each closure layout's `call` (`Layout::closure_call`) |
+| `com`'s delegate case | Reading callbacks as every closure's body put checks into uniform entries a bridge never runs | The same |
+| `jetstream-offline-assembler` in the emitted-code comparison | A module's own `class Error` was taken as the base of the provided errors (BrokenBase), now met by every recursive program in such a module | `provided_type_named` asks the snapshot's provided name; `type_named` goes |
+
+### Checks at `a6b63e7336`
+
+The compiler (`nts`
+`ea5badb2c1eba8bd0844ab214209d059874571f073ab68916b22f66cf76326ba`) against
+main's `dedfc16569` (`nts`
+`16d5d833bca522641d53369962102fed9c5a8efcec66be89c77497ca5ab72f75`), evidence in
+`~/.cache/nts-scratch/885/round3/`:
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| `inner.ts --no-agree` | fmt, clang-format, clippy, build, tests (714 s) all PASS, the edge-kind tests included | `inner/inner3.log` (`210f028eacac9af6e9fa9d37652bda59d3fdaea64aef46d480f74dd07f4993b7`) |
+| test262 `language`, `built-ins`, `annexB`, `staging`, `harness` | 7017, 895, 9, 55, 17; 0 regressed, changed or missing; reconciled | `t262b/language.out` (`d0676d5cc615a4eaf1e4d4a11c3d93903e0c0b8ed84c905e9a6e1aff6ac3c86d`), `builtins.out` (`e7c28379574916c982dac6861a760b2a6d096f06276aa965f6888a510c5cf23f`), `annexb.out` (`4ade5d192d367f30de1ae128e406ac0612fa36df9c47aa1615139f9ab42977ae`), `staging.out` (`94a79c821437a9c08418b08dde5ec6dfbef26de815d5108677b3527f048ff558`), `harness.out` (`29062049df4472385004e5f3ad29e6f0fc143b86693497def7f293b4c759f8df`) |
+| The branch's 14 fixtures, C and LLVM against node | 13 equal to node; the nested array's text stops by name (134), as recorded (2d) | `fixtures/summary.tsv` (`c770dc92ab7e9fcd30508efeb143d654121551ff603d1ed5bbdb9028716c8b66`) |
+
+### The invariant, over the corpus
+
+Every project of `tests/programs`, `tests/outcomes` and `tests/memory` with a
+`tsconfig.json`, lowered and prepared for C, LLVM and the JVM
+(`census/census.sh`,
+`7fd1de1333e3566aff074c8d2ca7cc8d5e108c535528fcc02089a3c26d1f1424`). 230
+outcomes do not typecheck outside their runner, which supplies their
+prelude; the benchmark rows are in the comparison below.
+
+| Reading lowering asks | Prepared cycles lowering missed | Programs given the class | Already making their own | Neither | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| Widened (this change) | 0 | 123 | 273 | 1404 | `census/rows.tsv` (`3fd420a2f67b297ecc9cd47dc5a2c487fab82eef7f77d58a19fb129e89bccabb`) |
+| The prepared edges (counterfactual, throwaway `13d46c7c83`) | 8 | 51 | 273 | 1476 | `counterfactual/census/rows.tsv` (`3a33b314137925d3cabef5360e79eb2aecd6ac7ce4018c374dc107794eb71507`) |
+
+The counterfactual's eight are a raising `toString` handing an object to the
+runtime (`Printer`, `Key`, `Picker`), a closure's uniform entry not yet
+written when lowering asks (`event-loop-timers`, `a-timer-under-node-types`),
+and a raising copy's direct call (`PriorityQueue#insert@raises`). Of the
+edge-kind probes, the two `toString` cases (a template literal and `String()`
+through the runtime) fail under it; the closure-callback cases do not, since
+both readings share one receiver resolution
+(`counterfactual/probes.tsv`,
+`2dd5b0cbae749ee4597c734c058ec0d1703e60e687b9a5bc5fcf60519f658d1b`). The
+widening's cost is the 72 programs it gives the class beyond the
+counterfactual's.
+
+### Emitted code against main
+
+Every row's `emit-c --rc` and `emit-llvm --rc` output, main against the
+candidate (`emit-compare3.sh`,
+`66e1531d898419f90a262bef81256c5fb260dc695eaac9f9b48418615d3303c9`;
+`emit/summary.tsv`
+`ad7b346da8a70e462b49532d525617ec325aa9918f58add684f41837a4c5c271`, classified
+by `review/classify.py` into `emit/classified.tsv`
+`103a4dd321975d964989bb3badfbdda4c133300090690c2fe7c766ecddc17da3`):
+
+| Rows | What changed |
+| --- | --- |
+| 151 | Nothing, uniform-callback's three rows and module-closures among them |
+| 8 | Only the class's own definitions, which nothing references: awfy-nbody, awfy-storage, generator-dispatched and upcast by the widening; lazy-collections, validatorjs, octane-raytrace and octane-splay by a lowered cycle preparation resolves away |
+| 26 | The checks |
+| 1 | jetstream-offline-assembler refuses on both for its own `Ctor_*` bases; the candidate no longer adds main's broken `TypeError` and `ReferenceError` bases to that list |
+| 1 | jetstream-lebab-wtb skipped (#1163) |
+
+### Instruction counts of the rows whose code changed
+
+`nts-bench --count` on the 35 rows above, the candidate's `nts-bench`
+(`2d6b1c031c0b65e24632ee6ee805e0455b4a54d7e9db98b95588bfe84d59b067`) against
+main's (`412258744817c6195479a5c802700bb5530f87ca5b72c9da8d532dace5285e72`),
+on CPU 0 with no lock; the native band is 1 basis point
+(`count/cand.out` `0fac806aaa200d4b3e26db3f344f963696d0bb840a9a77195e20030604806fae`,
+`count/base.out` `d052dac0d1777906695f5838daf3782fd0a8a679d4ca643d757eb65c1c1d61e4`):
+
+| Row | C main | C candidate | C ratio | LLVM main | LLVM candidate | LLVM ratio | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| fib | 6356233 | 6674040 | 1.0500 | 6356231 | 6674040 | 1.0500 | higher, as in round 1 |
+| awfy-permute | 280848 | 295328 | 1.0516 | 275808 | 293908 | 1.0656 | higher, as in round 1 |
+| tree-teardown | 597435 | 626011 | 1.0478 | 597436 | 626012 | 1.0478 | higher, as in round 1 |
+| awfy-list | 284079 | 287690 | 1.0127 | 284079 | 287690 | 1.0127 | higher, as in round 1 |
+| awfy-towers | 718945 | 727135 | 1.0114 | 645095 | 653285 | 1.0127 | higher; the same 8190 instructions as round 1 over main's newer base |
+| awfy-queens | 266553 | 268793 | 1.0084 | 266548 | 268788 | 1.0084 | higher, as in round 1 |
+| clbg-binary-trees | 53447178 | 53770784 | 1.0061 | 53447173 | 53770768 | 1.0061 | higher, as in round 1 |
+| awfy-nbody | 134750924 | 134750925 | 1.0000 | 142000929 | 142000928 | 1.0000 | within the band (class-only) |
+| generator-dispatched | 2073064 | 2073064 | 1.0000 | 2073065 | 2073065 | 1.0000 | equal (class-only) |
+| upcast | 113713 | 113713 | 1.0000 | 113708 | 113708 | 1.0000 | equal (class-only) |
+| printer-erased | 282804 | 282804 | 1.0000 | 274615 | 274615 | 1.0000 | equal |
+
+Every ratio is round 1's, so its node standings and "no flip" verdicts above
+hold. The other rows have no native count on either compiler: the JetStream,
+ARES-6 and Octane rows and awfy-cd and awfy-havlak count node and Bun only;
+awfy-json and octane-navier-stokes fail clang on main as well,
+jetstream-ai-astar times out building on both, awfy-storage's counted run
+aborts on both, event-loop-timers counts no native column, jetstream-offline-
+assembler refuses on both, and the three `rss-clbg-binary-trees-*` rows are
+launch rows timed under the lock.
+
 ## Decisions
 
 | Decision | Chosen | Instead of | Why |
 | --- | --- | --- | --- |
 | Where to check | Before each call that can close a cycle in the prepared program | Every function entry; lowering's symbol graph | A non-recursive row pays nothing. Lowering's graph has no node for an unnamed callback, so a recursion through `sort` missed its check. |
-| Closure call targets | The resolved closure when the receiver holds only one | The whole slot | Read as the whole slot, every closure of one signature shared a cycle (module-closures 5.5×). |
+| Closure call targets | That class's bodies when the receiver holds only one closure class (`fields::called_closure_classes`), in both readings | The whole slot | Read as the whole slot, every closure of one signature shared a cycle (module-closures 5.5×). |
 | A check nothing catches | One returning call, `nts_stack_check_or_exit` | A check followed by a stop | A block that ends the process left shrink-wrapping no restore point (fib +35%). |
 | The check and ownership | `READS_THE_STACK` stores nothing | A call that may store | A borrow such as `tree.left` survives the check (tree-teardown +27%). |
 | A check inside a call region | Only the stack-overflow error is detached from the region (`nts_region_detach`, emitted by stack checks alone) | Treating the raise as an escape that gives up the region | clbg-binary-trees keeps its tree in one region; the test `regions::only_the_stack_overflow_error_is_detached_past_a_region` holds the rule. |
 | The limit | The stack's end plus 256 KiB of headroom, per thread | A guard page and a fault handler | A fault handler cannot start a catchable raise. |
-| Where the thrown `RangeError` is laid out | In lowering, in every program, through `provided_class`; class tests are pruned at the end of lowering as on main | By the stack checks in preparation, with the prune moved after them (round 1) | Every class decision lowering makes (printer, tests, identity, record parent) must see the class; round 1's move fixed the tests and left `String(e)` refused. |
+| Where the thrown `RangeError` is laid out | In lowering, through `provided_class`, in a program whose calls can close a cycle on a widened reading of the lowered program (`stack_checks::can_overflow`); preparation stops as a compiler defect on a cycle it lacks | In every program (round 2); by the stack checks in preparation (round 1) | Every class decision lowering makes must see the class; in every program it cost every program a printer and every JVM program a class. |
 | An addon's thread-local model | The default (`__tls_get_addr`), a change from the approval | `initial-exec`, as approved | `initial-exec` puts a library's whole TLS block in glibc's static surplus: a C host failed its fourth load, node loaded sixty. Whether addons take it is #1174. |
 | Which bodies wait | 2a/2c elision as a held task; C runtime helpers that recurse (2d) as its own task | Both in this change | Each needs its own proofs and wrong-accept fixtures. |
