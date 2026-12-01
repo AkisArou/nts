@@ -82,3 +82,28 @@ test('malformed or missing child accounting cannot become a measured zero',()=>{
     {version:1,cpu_measure:'wait4-rusage-v1',pid:0,wall_s:0,user_s:0,sys_s:0,exit:0,signal:0,exec_errno:0}])
     assert.throws(()=>readChildUsage(value),/phase observation/);
 });
+
+test('mirroring a crashed child does not start the core-dump handler a second time',async t=>{
+  const root=newTestScratch('waited-child-core-handler');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const env=fixtureEnvironment(t),prepared=prepareChildObserver(root,env);assert.ok(prepared.observer,prepared.error??'the observer compiled');
+  // This machine's core_pattern is a pipe to systemd-coredump, which starts
+  // for every core signal whatever RLIMIT_CORE says, so each crash below is
+  // journaled even at limit 0. The control requires that wiring.
+  const journal=(args:string[])=>{
+    const read=spawnSync('journalctl',['--no-pager','-q','SYSLOG_IDENTIFIER=systemd-coredump',...args],{env,encoding:'utf8'});
+    assert.equal(read.status,0,read.stderr);return read.stdout;
+  };
+  const cursor=/^-- cursor: (.+)$/m.exec(journal(['-n','0','--show-cursor']))?.[1];
+  const journaled=(field:string,value:string)=>
+    journal(['-o','cat','--output-fields=MESSAGE',...(cursor?[`--after-cursor=${cursor}`]:[]),`${field}=${value}`]).trim().length>0;
+  const crash=['sh',['-c','ulimit -c 0; kill -ABRT $$']] as const;
+  const report=root+'/crash.json',observed=spawnSync(prepared.observer.binary,[report,'--',crash[0],...crash[1]],{env,encoding:'utf8'});
+  assert.equal(observed.signal,'SIGABRT','the observer keeps the child\'s death by signal');
+  const child=readChildUsage(JSON.parse(readFileSync(report,'utf8')));assert.equal(child.signal,6);
+  // A later crash of the test's own: once the handler has journaled it, the
+  // observer's earlier death would have been journaled too.
+  const marker=spawnSync(crash[0],crash[1],{env,encoding:'utf8'});assert.equal(marker.signal,'SIGABRT');
+  await waitFor('the child\'s core-dump handler entry',()=>journaled('COREDUMP_PID',String(child.pid)));
+  await waitFor('the later crash\'s core-dump handler entry',()=>journaled('COREDUMP_PID',String(marker.pid)));
+  assert.equal(journaled('COREDUMP_EXE',prepared.observer.binary),false,'the observer mirrored the signal without a core-dump handler entry of its own');
+});

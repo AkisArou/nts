@@ -8,6 +8,7 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -96,6 +97,12 @@ int main(int argc, char **argv) {
     return 127;
   if (WIFSIGNALED(status)) {
     int cause = WTERMSIG(status);
+    // The child's death already reached the core-dump handler once. A pipe
+    // core_pattern starts that handler for every core signal whatever
+    // RLIMIT_CORE says, and the parent waits for it; only a non-dumpable
+    // process skips it. Set here, not earlier: a non-dumpable process's /proc
+    // entries become root's, and samplers read this one while it waits.
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     signal(cause, SIG_DFL);
     raise(cause);
     return 128 + cause;

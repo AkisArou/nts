@@ -1376,6 +1376,10 @@ static int terminal_status(int signal, const sigset_t *original) {
   action_default.sa_handler = SIG_DFL;
   sigemptyset(&action_default.sa_mask);
   sigaction(signal, &action_default, NULL);
+  // Mirroring a core signal must not start the core-dump handler a second
+  // time: a pipe core_pattern ignores RLIMIT_CORE, so only a non-dumpable
+  // process skips it (as in phase-child.c).
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
   sigprocmask(SIG_SETMASK, original, NULL);
   raise(signal);
   return 128 + signal;
