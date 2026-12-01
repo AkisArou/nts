@@ -12005,6 +12005,11 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../tests/programs/an-object-handed-through-a-function-value/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "programs/typed-signature-calls/tsconfig.json"
           },
           {
