@@ -1,0 +1,101 @@
+# Second live memory admission trial (#1200)
+
+The trial ran from November 30, 2026 at 00:08 UTC through December 1 at 00:08 UTC, exclusive. The kernel journal recorded zero machine-wide OOMs. The trial observed heavy agent proofs alongside landing and culprit-search work, with known waits below 0.14 s for the paired agent starts. It found no measured overlap of two independent heavy agent proofs, the workload that preceded the OOM in [the first trial](memory-trial-1144.md).
+
+## Admission and protection
+
+At 00:05:46.814 UTC the full check published `56a232013ff83074b6cc78fe7f8627026241bf15` as `verified`. The follow-main controller started on `287acb632ae42dcf0491151728a7d2217a019a23` at 00:07:31.674 UTC. Both include #1181's standalone measurements and durable culprit actions (`ddd237ef78`, `ec6fd9c34c`), #1197's whole-landing p90 (`0d9b7ffeae`), and the admitted-growth guard (`e8eddc4621`). The controller's revision and the revision a measurement runs can differ, particularly in culprit probes. The retained revision table resolves each known revision separately.
+
+The shared live line ordered starts by rank and arrival. It required at least 4 GiB after landing headroom and the applicable remaining growth deductions, with host memory PSI `full avg10` below 5%. Landing headroom comes from the current landing charge and recent whole-landing peaks. The guard counts admitted growth in the shared line at the request's rank or higher. The full check admitted the outer measurement on that line and ran its candidate with a private enforcing ledger.
+
+| Rank | Slice under `nts.slice` | CPUWeight | OOM score adjustment |
+|---|---|---:|---:|
+| Landing | `nts-rlandings.slice` | 1000 | +100 |
+| Culprit search and stale verified | `nts-rculprits.slice` | 300 | +200 |
+| Agent | `nts-ragentjob.slice` | 100 | +300 |
+| Background full check | `nts-rbackgrnd.slice` | 10 | +500 |
+
+All four rank slices read `MemoryHigh=max` and `MemoryMax=max` in all 7,736 in-window samples. The three user-slice ancestors had 12 GiB `MemoryLow` on the first captured reading, limiting effective landing protection at that point. The starting swap inventory lists 15.5 GiB zram and a 16 GiB swapfile. Individual workers and cases retained their own bounds.
+
+### Windows
+
+The receipt window is fixed. The 10 s sampler started at 02:38:40.703 UTC and the private-ledger sampler at 02:40:16.847 UTC. Both kept collecting past the trial cutoff. The first 2 h 31 min have journal and receipt coverage, with sampled PSI and sampled private ledgers missing. The post-cutoff samples help establish the identity and fate of continuing work. The day and phase totals exclude them.
+
+| Phase | UTC interval | What the receipts establish |
+|---|---|---|
+| Before move | 00:08–09:40 | The shared live line recorded the guard fields. The initial core, wide and records activity includes work that started before 00:08. |
+| Disk floor | 09:40–10:12:29.354 | Culprit-rank core `b373cac8cf28` was waiting on the disk floor. Treat the full-check workload from here through the restart as unrepresentative. |
+| Planned stop | 10:12:29.354–10:42:43.567 | The coordinator stopped the controller for #1139 and deliberately stopped the independent measurement unit at 10:12:35. Landing continued. The kept move logs record the failed first copy verification and the resumed copy. |
+| Restart and retirement | 10:42:43.567–10:44 | Controller `542a29bc084f` launched a new culprit-rank measurement at 10:42:54.876. The coordinator retired the verified backup around 10:43–10:44, increasing free space from about 40.7 to 70.7 GiB. |
+| After move | 10:44–10:59:19.083 | The restarted core ran with the private ledger. |
+| Private-ledger stall | 10:59:19.083–12:16:26.886 | The restarted core queued its unfittable 4 GiB growth. The measurement returned a held outcome after reaching its stall bound. |
+| After stall | 12:16:26.886–21:34:08.898 | The next core, `1669fb300d52`, also reached the stall bound. Later core and culprit probes returned red or green verdicts. |
+| #1252 landed | 21:34:08.898–23:05:53.693 | The successful landing was `455c51cc69`. Subsequent controllers contained it while the active culprit probes still measured older candidates. |
+| First measured probe with #1252 | 23:05:53.693–23:20:40.016 | The `4699d963fef4` probe ran with #1252 and persisted its result at 23:20:16.385. |
+| First core with #1252 | 23:20:40.016–Dec 1 00:08 | The controller started the core at that same revision. It was still active at the cutoff. Its terminal receipt arrived at 00:21:55.420 and the replacement controller reported it red at 00:22:19.289. |
+
+## Waits, wall time and pressure
+
+The [decision table](memory-trial-1200.tsv) gives live starts and completed waits by rank and requested size. A wait in these totals is at least one second. There were 12,573 starts and 9,410 such waits, totaling 52,374.8 s (14.55 job-hours). The count includes short per-project admissions from the #1179 scan and some real-run fixture requests, so it is a request count and depends on the workload. The longest completed wait was 1,891.1 s for an agent-rank oracle dependency capture at 23:55:19.631. The 247 landing-rank requests had one wait of at least one second, 2.088 s. The 40 culprit-rank requests had one, 1.167 s. At cutoff 538 live starts had no matching end yet. Some inherited leases and short jobs do not write matching endpoints, and cancelled waiters without a start receipt remain outside these totals.
+
+The shadow ledger flagged 1,870 same-ID starts and 270 other IDs. This records queue exposure at the observed state. The shadow has no wait duration or alternate execution, PSI, timeout, or OOM verdict. The captured shared legacy history has no file for the trial dates. Zero captured shared enforcing rows leave historical enforcement waits unknown. The private ledgers and the #1252 growth ticket are separate observed evidence.
+
+Of 48 landing results, 39 landed and nine were refused. There are 44 execution wall times, with median 612.5 s and maximum 1,090 s. The successful median was 613 s. The per-landing register also records first-checking-to-result time. The phase wall medians in the decision table include the mix of checks and early exits in each phase.
+
+All 12,573 recorded p90 values reproduced from eligible peak receipts. The observed range was 12.15–13.35 GiB. At least 16 recent whole-landing peaks were already eligible, so the legacy warm-up fallback never supplied the p90. The trial captured 44 whole-landing peak publications and 50 other landing-rank peaks. The long refused #1252 candidate `f89bedfc74c1` had a whole-landing peak and remained eligible. The early refusal of `c170ea2fc34b` had no execution wall time and supplied no whole-landing peak. The receipt's whole-landing classification determines eligibility.
+
+900 starts had a same-ID roughly one-minute settle inside the window. MemAvailable was below 4 GiB at 23 settles and host full avg10 was at least 5% at five. The largest paired MemAvailable drop was 13.02 GiB. These are measurements of host conditions around the starts. Across all starts, 10,352 recorded a nonzero open-growth deduction.
+
+| Scope | Covered seconds | PSI some / full seconds | Peak full avg10 | `memory.events high` increase |
+|---|---:|---:|---:|---:|
+| Host | 77,350.0 | 443.375 / 293.563 | 8.67% | — |
+| Landing | 77,350.0 | 170.965 / 69.530 | 5.95% | 1,380 |
+| Culprit-search | 77,350.0 | 90.757 / 78.932 | 7.50% | 520 |
+| Agent | 77,350.0 | 99.196 / 77.792 | 4.72% | 304 |
+| Background full check | 77,350.0 | 100.540 / 93.136 | 24.82% | 0 |
+
+The longest gap between consecutive host and rank samples was 10.033 s. Deltas use consecutive samples with the same boot and cgroup identity and discard intervals with a counter reset or a gap over 25 s. Hierarchical `high` includes bounded children. The rank slices recorded zero change in `cpu.stat throttled_usec` over the sampled span. Time attributable to descendant memory caps and unsampled CPU quota time are missing.
+
+The first-three-minute table has two-sample agent and landing rank deltas for 32 of 48 landing results, covering 20–170 s per row (median 170.0 s). None of those intervals added agent-slice high events. The worst observed agent full stall in these windows was 2.412 s over 170.003 s during #1216. Full landing execution has 41 paired rank pressure receipts and 32 sampled work-cgroup spans. #1216 also had the greatest sampled landing work-cgroup full stall, 4.629 s over 679.991 s (69 points, longest gap 10.011 s), equal within rounding to its end receipt. The landing rank accumulated 4.918 full-stall seconds during the same gate execution. The rank's highest avg10, 5.95%, was during the #1252 refusal `eb108df029ff`. Seven landings lack the rank receipt pair and 16 lack a sampled work-cgroup delta.
+
+Among agent-ranked requests with end PSI counters, 926 had a sampled cgroup span (924 distinct cgroups). The largest sampled agent work span by full-stall time was `4694f796` at 04:35, with 5.660 full-stall seconds over 620.000 s (63 points, longest gap 10.011 s). Its end receipt independently reports 5.660 s. For the other agent request rows without a sampled delta, the per-request table retains their end counters and the missing coverage. The background bench session recorded 31.643 sampled full-stall seconds over 13,040.000 s. Observed landing stalls were much smaller than #1144's OOM incident. The trial did not measure what an on-demand cap would change.
+
+### Heavy overlaps and growth
+
+A heavy job asked for at least 8 GiB or reached the bin on an attributable peak or growth request. The peak basis is retained for each job. Cgroup end peaks can include cache, and the jobs' lifetime peaks cannot be added as simultaneous charge. Jobs are paired by overlapping receipt or summary intervals and independent run and cgroup identities. Landing pairs use the gate work start and the landing result. Where the gate inherited its start lease, the landing selection request supplies the observed wait. Agent gates with a known work interval but without their own start receipt carry a missing wait. The scratch register retains the full IDs, start deductions, settle measurements, exact sample spans, and terminal outcomes.
+
+There were 62 heavy jobs with interval evidence and 32 pairs. Of these, 15 were culprit/landing, six background/landing, six agent/culprit, three agent/landing, one agent/background and one background/background. Eight pairs lacked a two-sample host pressure span, mainly early in the day. The remaining 24 had directly verified host PSI deltas. The largest host full stall in a sampled pair was 9.748 s over 299.999 s at 20:35, alongside a #1243 review proof and `core-43212fd2c906`. The latter returned a red result.
+
+The three paired agent starts with their own receipts waited 0.072–0.132 s. The two unpaired heavy agent gates have missing waits, so there is no same-day agent wait reference. Paired and unpaired heavy culprit starts had median waits of 0.064 and 0.041 s, respectively, and heavy landings 0.143 and 0.151 s. These references compare observed populations and include no hypothetical ledger waits.
+
+The closest comparison to #1144 was #1243's `038aa8c3`, an 8.25 GiB measured proof, overlapping two consecutive culprit-rank cores. It started with 3.99 GiB of shared growth deducted and waited 0.072 s. Its linked 1 GiB growth `3de2b037` waited 0.055 s. The growth receipt records 18.87 GiB available, 4.73 GiB deducted for open growth, no landing headroom, and 14.14 GiB remaining. A minute later it recorded 11.79 GiB available and host full avg10 of 0.20%. The first core, `1669fb300d52`, returned held and the second, `22c37b79c3a5`, returned red. A separate #1243 proof `295bb326` measured 8.12 GiB beside a culprit probe that returned green. Across all pairs, the register retains 67 growth links from 66 distinct requests, including nested landing growth. #1144's two agent proofs peaked at 15.54 and 13.00 GiB and overlapped each other during higher-ranked work. This day's agent pairs with higher-ranked jobs reached 8.12–10.30 GiB measured, singly.
+
+**Separate full-check ledgers leave growth uncounted.** There were 8,527 shared starts bracketed by matching owner and private request IDs with positive remaining growth at both readings, across 31 private requests. None of those IDs appeared in the corresponding shared deduction. For 2,015 starts, subtracting even the smaller adjacent private reading from the recorded room would put it below 4 GiB. The comparison uses adjacent snapshots and leaves the scheduler's alternate ordering and simultaneous residency unknown. The omission is the #1201 gap.
+
+## Kernel OOM and timeouts
+
+The kernel journal recorded 1,108 `CONSTRAINT_MEMCG` event lines and 1,471 deduplicated cgroup victim records. There were zero `CONSTRAINT_NONE` events, zero global victim records, and zero events with other constraints. Counts are separate because group kills and repeats can produce several victim lines per event. The constraint paths place 724 events under landing, 158 under culprit-search, 155 under agent and 10 outside the NTS rank slices. Another 61 paths were missing or truncated. The rank counts include intentionally bounded fixture descendants. A hierarchical run's OOM counter alone cannot establish that its outer unit was killed.
+
+The captured production full-check register has 48 outer runs overlapping the window. Forty-six standalone outcomes arrived by the cutoff, one arrived afterward, and the background bench-build has its own green summary and end receipt. Twenty-four other `full check run` rows came from test scratch and remain visible in the register. There is no observed loss of a higher-ranked run. The planned stop of `b373cac8cf28` produced a held measurement outcome at 10:12:35.133, which the restarted controller consumed. The `542a29bc084f` unit carried measurement request `4cc27bb8` through controller changes and returned a held outcome. Its eight hierarchical OOM kills include cgroup-constrained descendants. The terminal hold is explained by the private ledger and stall bound. The fixed-revision core `4699d963fef4`, request `8dc14d5c`, likewise retained its outcome through controller changes. The unit journal and standalone outcome bind the same request after the cutoff.
+
+### The private-ledger stall and #1252
+
+In the `542a29bc084f` run, request `5b334e8b` held 20 GiB and growth `7494c872` asked for another 4 GiB. The retained ticket sets `fits=false` and names its parent, process birth and cgroup inode. The pre-fix scheduler left the growth queued, while the gate logs repeatedly reported that the request could not fit even if every admitted job ended. The scheduler and terminal receipts show a 4,412 s stall bound and a held result. The subsequent `1669fb300d52` run also held at its stall bound.
+
+#1252 changed how the private enforcing runner plans growth against its capacity. The first measured probe and first core carrying it both returned ordinary red verdicts, including the latter's post-cutoff outcome. Neither had the earlier core stall-hold signature. They are two observations at one candidate revision. They establish that this revised path finished those measurements, with #1201's shared visibility gap still open.
+
+One landing step reached a gate bound. The `dbb82f5a582b` doctests step exceeded its 1,748 s landing wall ceiling. Held full-check measurements, fixture timeouts and deliberate SIGTERM controls have separate receipts. The captured tooling logs include census wait and runaway-phase failures during the #1252 attempts. Those fixture durations and synthetic user-bus messages do not establish another host timeout.
+
+## Sampler CPU
+
+The cutoff collection's isolated sampler benchmark lacked Node on its service path. A separate check after cutoff used Node 26.13.0 by absolute path on the rebased tree and the production callbacks. Across three batches per arm at the nominal 240 calls per minute, the median landing sampler cost was 13.63 CPU ms/min and the non-landing sampler cost was 3.76 CPU ms/min. The all-ranks snapshot cost 0.54 CPU ms/start. These are isolated callback costs. The historical CPU cost of all sampler threads during the day is missing.
+
+## Deletion card
+
+**Keep reservation enforcement available for #1147.** The deciding gap is the absence of a representative overlap of two independent agent proofs at #1144's demand while higher-ranked work is active. The observed pairs had low measured waits and short measured stalls, with no global OOM or lost higher-ranked outcome. The initial sampling gap and missing matched agent wait reference limit that conclusion. Test the missing overlap with both growth streams visible to the shared line, worker and landing PSI spanning the overlap, and durable terminal receipts for the higher-ranked runs.
+
+## Retained evidence
+
+Raw inputs, source and reduction scripts, and detailed rows are in `~/.cache/nts-scratch/1200/trial-report/`. The immutable capture includes pre-window context, the sampler's later cutoff, and separately identified post-cutoff lifecycle evidence. `fixed/` uses the requested trial window. `fixed/overlap-evidence.tsv` has the row per independent heavy pair. `fixed/raw-pressure-crosschecks.tsv` preserves the raw first and last counters and group identities for the 24 sampled overlaps and two worst work-cgroup spans. Missing joins and receipt-only intervals remain in the registers.
+
+Run `sha256sum -c SHA256SUMS` from that directory to verify the retained artifacts. `sh reproduce.sh` regenerates the fixed-window reductions and `fixed/decision.tsv`, which is byte-identical to the committed decision table. The `SHA256SUMS` manifest digest is `cf7bc5417f3af07061d3a98a6244ef681da76f916f4bb46cf4d07542831158d0`.

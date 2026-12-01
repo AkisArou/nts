@@ -1,0 +1,104 @@
+measure	phase	subject_or_order	observed	ledger_counterfactual	coverage
+landing	trial-day	wall median all/landed/max s	612.500 / 613.000 / 1090.000	missing	44 / 39 timed/landed
+landing	trial-day	first three minutes with a two-sample agent span / full run pairs	32 / 41	missing	rank samples / gate pressure receipts
+kernel	trial-day	memcg events/victims; global events/victims; other constraints	1108 / 1471 / 0 / 0 / 0	missing	kernel journal; victims deduplicated
+PSI	trial-day	host some/full s, peak full avg10 %, high events	443.375 / 293.563 / 8.670 / missing	missing	7736 samples, 77350.001 s
+PSI	trial-day	landing some/full s, peak full avg10 %, high events	170.965 / 69.530 / 5.950 / 1380	missing	7736 samples, 77350.001 s
+PSI	trial-day	culprit-search some/full s, peak full avg10 %, high events	90.757 / 78.932 / 7.500 / 520	missing	7736 samples, 77350.001 s
+PSI	trial-day	agent some/full s, peak full avg10 %, high events	99.196 / 77.792 / 4.720 / 304	missing	7736 samples, 77350.001 s
+PSI	trial-day	full-check some/full s, peak full avg10 %, high events	100.540 / 93.136 / 24.820 / 0	missing	7736 samples, 77350.001 s
+settle	trial-day	<4 GiB / PSI ≥5% / largest GiB drop	23 / 5 / 13.016	missing	900 ID-matched pairs
+bounds	trial-day	gate step-bound / cap-attributable s / rank throttled s	1 / missing / 0	missing	step summary and 7736 rank cpu.stat samples per rank
+phase	before-move	2026-11-30T00:08:00.000+00:00 – 2026-11-30T09:40:00.000+00:00	763 / 113 / 558.000 / 117.255	missing	25270.001 s sampled / starts, waits, wall, full
+phase	disk-floor	2026-11-30T09:40:00.000+00:00 – 2026-11-30T10:12:29.354+00:00	2029 / 1706 / missing / 2.786	missing	1940.000 s sampled / starts, waits, wall, full
+phase	planned-stop	2026-11-30T10:12:29.354+00:00 – 2026-11-30T10:42:43.567+00:00	1374 / 1171 / 676.000 / 11.662	missing	1810.000 s sampled / starts, waits, wall, full
+phase	restart-and-retire	2026-11-30T10:42:43.567+00:00 – 2026-11-30T10:44:00.000+00:00	4 / 0 / missing / 0.212	missing	60.001 s sampled / starts, waits, wall, full
+phase	after-move	2026-11-30T10:44:00.000+00:00 – 2026-11-30T10:59:19.083+00:00	12 / 4 / 570.000 / 4.280	missing	910.000 s sampled / starts, waits, wall, full
+phase	private-ledger-stall	2026-11-30T10:59:19.083+00:00 – 2026-11-30T12:16:26.886+00:00	164 / 13 / 26.000 / 8.604	missing	4620.000 s sampled / starts, waits, wall, full
+phase	after-stall	2026-11-30T12:16:26.886+00:00 – 2026-11-30T21:34:08.898+00:00	4542 / 3140 / 684.500 / 107.641	missing	33450.000 s sampled / starts, waits, wall, full
+phase	1252-landed	2026-11-30T21:34:08.898+00:00 – 2026-11-30T23:05:53.693+00:00	2719 / 2434 / 638.000 / 19.655	missing	5500.000 s sampled / starts, waits, wall, full
+phase	1252-first-probe	2026-11-30T23:05:53.693+00:00 – 2026-11-30T23:20:40.016+00:00	896 / 813 / missing / 2.235	missing	870.000 s sampled / starts, waits, wall, full
+phase	1252-first-core	2026-11-30T23:20:40.016+00:00 – 2026-12-01T00:08:00.000+00:00	70 / 16 / 669.000 / 18.917	missing	2830.000 s sampled / starts, waits, wall, full
+wait	trial-day	live all all GiB · count/total/max s	9410 / 52374.827 / 1891.092	1870 / missing	12573 starts
+wait	trial-day	live all <1 GiB · count/total/max s	9217 / 40377.694 / 1891.092	1474 / missing	11245 starts
+wait	trial-day	live all 1–<4 GiB · count/total/max s	135 / 8572.844 / 1323.488	278 / missing	904 starts
+wait	trial-day	live all 4–<8 GiB · count/total/max s	46 / 3228.692 / 998.640	79 / missing	313 starts
+wait	trial-day	live all ≥8 GiB · count/total/max s	0 / 0.000 / missing	39 / missing	39 starts
+wait	trial-day	live all unknown GiB · count/total/max s	12 / 195.596 / 86.926	0 / missing	72 starts
+wait	trial-day	live landing all GiB · count/total/max s	1 / 2.088 / 2.088	139 / missing	247 starts
+wait	trial-day	live landing <1 GiB · count/total/max s	1 / 2.088 / 2.088	7 / missing	50 starts
+wait	trial-day	live landing 1–<4 GiB · count/total/max s	0 / 0.000 / missing	93 / missing	112 starts
+wait	trial-day	live landing 4–<8 GiB · count/total/max s	0 / 0.000 / missing	2 / missing	48 starts
+wait	trial-day	live landing ≥8 GiB · count/total/max s	0 / 0.000 / missing	37 / missing	37 starts
+wait	trial-day	live landing unknown GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live culprit-search all GiB · count/total/max s	1 / 1.167 / 1.167	0 / missing	40 starts
+wait	trial-day	live culprit-search <1 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live culprit-search 1–<4 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live culprit-search 4–<8 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live culprit-search ≥8 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live culprit-search unknown GiB · count/total/max s	1 / 1.167 / 1.167	0 / missing	40 starts
+wait	trial-day	live agent all GiB · count/total/max s	9394 / 49071.523 / 1891.092	1722 / missing	12250 starts
+wait	trial-day	live agent <1 GiB · count/total/max s	9215 / 40108.907 / 1891.092	1467 / missing	11192 starts
+wait	trial-day	live agent 1–<4 GiB · count/total/max s	124 / 5627.538 / 1114.355	176 / missing	768 starts
+wait	trial-day	live agent 4–<8 GiB · count/total/max s	46 / 3228.692 / 998.640	77 / missing	264 starts
+wait	trial-day	live agent ≥8 GiB · count/total/max s	0 / 0.000 / missing	2 / missing	2 starts
+wait	trial-day	live agent unknown GiB · count/total/max s	9 / 106.386 / 74.331	0 / missing	24 starts
+wait	trial-day	live full-check all GiB · count/total/max s	14 / 3300.049 / 1323.488	9 / missing	36 starts
+wait	trial-day	live full-check <1 GiB · count/total/max s	1 / 266.699 / 266.699	0 / missing	3 starts
+wait	trial-day	live full-check 1–<4 GiB · count/total/max s	11 / 2945.307 / 1323.488	9 / missing	24 starts
+wait	trial-day	live full-check 4–<8 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	1 starts
+wait	trial-day	live full-check ≥8 GiB · count/total/max s	0 / 0.000 / missing	0 / missing	0 starts
+wait	trial-day	live full-check unknown GiB · count/total/max s	2 / 88.043 / 86.926	0 / missing	8 starts
+wait	trial-day	enforcing completed / observed waiting / completed ≥1 s total	0 / 0 / 0.000	missing	retained shared enforcing history has no file for this day
+wait	trial-day	shadow would-wait IDs without a sampled-day start	missing	270 / missing	distinct IDs
+overlap	trial-day	heavy pairs / two agent jobs / linked growth requests	32 / 0 / 67	missing	62 heavy starts with lifespan evidence; 0 missing an end
+p90	trial-day	whole / other landing peak records	44 / 50	missing	whole-landing format, other rows are landing rank
+p90	trial-day	recorded p90 versus reconstructed: same	12573	missing	guard receipt and eligible peaks
+private growth	trial-day	bracketed open entries / lower reading would cross floor	8527 / 2015	missing	same owner and request ID in both neighboring snapshots
+lifecycle	trial-day	production full-check runs / standalone outcomes / ends after cutoff	48 / 47 / 1	missing	47 standalone outcomes including one after cutoff, plus one bench-build summary
+worker PSI	trial-day	worst sampled agent run full / coverage s	5.660 / 620.000	missing	926 agent request spans with two samples
+landing PSI	trial-day	worst sampled work cgroup full / coverage s	4.629 / 679.991	missing	32 landing work cgroups with two samples
+heavy wait	trial-day	landing paired median/max s	0.1425889125000001 / 0.32395090300007723	missing	22 / 22 with wait / jobs
+heavy wait	trial-day	landing unpaired median/max s	0.15052445899999975 / 0.2766622689999999	missing	15 / 15 with wait / jobs
+heavy wait	trial-day	culprit-search paired median/max s	0.0642003485 / 1.1667125329999999	missing	10 / 10 with wait / jobs
+heavy wait	trial-day	culprit-search unpaired median/max s	0.04116609400000001 / 0.048475352	missing	2 / 2 with wait / jobs
+heavy wait	trial-day	agent paired median/max s	0.12597848399999997 / 0.13157567900000003	missing	3 / 8 with wait / jobs
+heavy wait	trial-day	agent unpaired median/max s	missing / missing	missing	0 / 2 with wait / jobs
+heavy wait	trial-day	full-check paired median/max s	0.15723249000000003 / 86.92611983399999	missing	3 / 3 with wait / jobs
+heavy wait	trial-day	full-check unpaired median/max s	missing / missing	missing	0 / 0 with wait / jobs
+heavy overlap	00:08:00.000 UTC	28502b92+542ae2e2	full-check / landing · 1.012 / 10.150 GiB · 0.157 / 0.160 s wait · missing / landed	False / False	140.045 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	00:10:25.076 UTC	28502b92+95a4445c	full-check / full-check · 1.012 / 17.515 GiB · 0.157 / 86.926 s wait · missing / red	False / False	284.759 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	00:22:45.692 UTC	95a4445c+0975ed16	full-check / landing · 17.515 / 11.555 GiB · 86.926 / 0.273 s wait · red / landed	False / False	686.467 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	00:45:17.675 UTC	95a4445c+c3e0840d	full-check / landing · 17.515 / 11.993 GiB · 86.926 / 0.198 s wait · red / refused	False / False	474.752 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	00:57:03.605 UTC	95a4445c+9e66eecf	full-check / landing · 17.515 / 11.946 GiB · 86.926 / 0.288 s wait · red / landed	False / False	705.388 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	01:00:24.412 UTC	95a4445c+gate-rerun-04e30d2834c5-a86e3b66-tests-1796000099503	full-check / agent · 17.515 / 9.679 GiB · 86.926 / missing s wait · red / green	False / missing	681.835 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	01:00:24.412 UTC	9e66eecf+gate-rerun-04e30d2834c5-a86e3b66-tests-1796000099503	landing / agent · 11.946 / 9.679 GiB · 0.288 / missing s wait · landed / green	False / missing	504.581 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	03:22:02.506 UTC	5e14abcf+a74c352e	culprit-search / landing · 17.037 / 11.749 GiB · 0.064 / 0.129 s wait · held / landed	False / False	784.207 s / 770.000 s sampled / 6.532 host, 2.188 agent, 4.168 landing full s
+heavy overlap	03:50:45.974 UTC	5e14abcf+06dd3e3d	culprit-search / agent · 17.037 / 9.373 GiB · 0.064 / missing s wait · held / green	False / missing	487.514 s / 480.000 s sampled / 1.190 host, 0.368 agent, 0.003 landing full s
+heavy overlap	04:00:12.234 UTC	5e14abcf+9fdbd53f	culprit-search / landing · 17.037 / 11.825 GiB · 0.064 / 0.185 s wait · held / landed	False / False	404.622 s / 390.000 s sampled / 1.879 host, 0.393 agent, 1.200 landing full s
+heavy overlap	04:19:57.270 UTC	918660e5+f110276e	landing / culprit-search · 13.405 / 16.237 GiB · 0.121 / 0.143 s wait · landed / held	False / False	171.917 s / 160.000 s sampled / 0.589 host, 0.030 agent, 0.183 landing full s
+heavy overlap	04:38:26.951 UTC	f110276e+0f585817	culprit-search / landing · 16.237 / 11.578 GiB · 0.143 / 0.303 s wait · held / landed	False / True	703.529 s / 689.991 s sampled / 7.984 host, 3.439 agent, 4.911 landing full s
+heavy overlap	05:12:29.933 UTC	a10200ab+4b013613	landing / culprit-search · 11.076 / 18.430 GiB · 0.129 / 0.064 s wait · landed / held	False / False	60.414 s / 50.000 s sampled / 0.052 host, 0.000 agent, 0.008 landing full s
+heavy overlap	05:22:27.653 UTC	4b013613+5c6c3a2e	culprit-search / landing · 18.430 / 11.474 GiB · 0.064 / 0.071 s wait · held / landed	False / False	719.723 s / 710.000 s sampled / 6.933 host, 0.580 agent, 3.765 landing full s
+heavy overlap	05:44:00.672 UTC	4b013613+5d0ef7ad	culprit-search / landing · 18.430 / 11.387 GiB · 0.064 / 0.095 s wait · held / landed	False / False	649.568 s / 640.000 s sampled / 7.398 host, 0.636 agent, 4.819 landing full s
+heavy overlap	05:58:29.825 UTC	320184d6+94ae0221	full-check / landing · 14.993 / 11.917 GiB · 0.029 / 0.129 s wait · red / landed	False / False	706.753 s / 700.000 s sampled / 3.067 host, 0.652 agent, 1.375 landing full s
+heavy overlap	06:35:03.308 UTC	320184d6+0977df40	full-check / landing · 14.993 / 12.994 GiB · 0.029 / 0.014 s wait · red / landed	False / False	632.998 s / 620.000 s sampled / 4.305 host, 1.021 agent, 2.470 landing full s
+heavy overlap	07:43:41.572 UTC	80fb178d+aa7ac0cd	landing / culprit-search · 13.353 / 16.465 GiB · 0.057 / 0.051 s wait · landed / red	False / False	179.984 s / 170.003 s sampled / 0.893 host, 0.033 agent, 0.330 landing full s
+heavy overlap	08:09:14.396 UTC	aa7ac0cd+52bf780f	culprit-search / landing · 16.465 / 8.761 GiB · 0.051 / 0.019 s wait · red / landed	False / False	1002.443 s / 990.000 s sampled / 7.716 host, 0.129 agent, 3.055 landing full s
+heavy overlap	08:31:52.374 UTC	aa7ac0cd+c4b39db6	culprit-search / landing · 16.465 / 13.847 GiB · 0.051 / 0.156 s wait · red / refused	False / False	14.584 s / 0.000 s sampled / missing host, missing agent, missing landing full s
+heavy overlap	09:11:31.566 UTC	0f870fc0+3101df77	landing / culprit-search · 12.590 / 15.378 GiB · 0.047 / 0.050 s wait · landed / held	False / False	190.500 s / 180.000 s sampled / 0.656 host, 0.052 agent, 0.284 landing full s
+heavy overlap	12:39:19.800 UTC	c6dd1684+a9e631a5	culprit-search / landing · 15.508 / 8.877 GiB · 0.040 / 0.185 s wait · held / landed	False / True	1023.241 s / 1020.000 s sampled / 3.675 host, 0.446 agent, 1.830 landing full s
+heavy overlap	13:44:14.518 UTC	c6dd1684+038aa8c3	culprit-search / agent · 15.508 / 8.255 GiB · 0.040 / 0.072 s wait · held / red	False / False	2004.132 s / 1990.000 s sampled / 3.462 host, 1.001 agent, 0.000 landing full s
+heavy overlap	14:18:58.778 UTC	038aa8c3+cd1b128a	agent / culprit-search · 8.255 / 16.876 GiB · 0.072 / 0.044 s wait · red / red	False / False	742.195 s / 740.000 s sampled / 2.564 host, 0.953 agent, 0.000 landing full s
+heavy overlap	17:59:36.540 UTC	295bb326+b6ff8d2b	agent / culprit-search · 8.125 / 8.689 GiB · 0.126 / 0.068 s wait · red / green	False / False	1315.175 s / 1310.000 s sampled / 2.149 host, 0.506 agent, 0.000 landing full s
+heavy overlap	20:01:01.302 UTC	5154fdee+7a21d7a0	agent / landing · 9.242 / 10.851 GiB · 0.132 / 0.129 s wait · red / landed	False / False	244.377 s / 230.000 s sampled / 0.832 host, 0.486 agent, 0.198 landing full s
+heavy overlap	20:06:27.787 UTC	7a21d7a0+d2ff3821	landing / agent · 10.851 / 8.854 GiB · 0.129 / missing s wait · landed / green	False / missing	299.708 s / 290.000 s sampled / 4.186 host, 1.360 agent, 0.814 landing full s
+heavy overlap	20:35:10.692 UTC	b0520e0a+gate-review10-canonical	culprit-search / agent · 14.919 / 10.303 GiB · 0.104 / missing s wait · red / green	False / missing	303.904 s / 299.999 s sampled / 9.748 host, 4.482 agent, 0.574 landing full s
+heavy overlap	20:42:44.325 UTC	b0520e0a+e8792685	culprit-search / landing · 14.919 / 10.037 GiB · 0.104 / 0.219 s wait · red / refused	False / False	652.556 s / 640.000 s sampled / 8.120 host, 1.643 agent, 4.684 landing full s
+heavy overlap	21:04:01.933 UTC	b0520e0a+fbe65bac	culprit-search / agent · 14.919 / 9.214 GiB · 0.104 / missing s wait · red / green	False / missing	249.470 s / 240.000 s sampled / 3.090 host, 1.689 agent, 0.000 landing full s
+heavy overlap	23:25:56.502 UTC	c4e2d4d0+070111d1	culprit-search / landing · 15.864 / 11.379 GiB · 1.167 / 0.166 s wait · red / landed	False / False	688.591 s / 680.000 s sampled / 6.413 host, 0.929 agent, 3.908 landing full s
+heavy overlap	23:44:13.345 UTC	c4e2d4d0+64c0b04c	culprit-search / landing · 15.864 / 11.163 GiB · 1.167 / 0.324 s wait · red / landed	False / False	661.037 s / 650.000 s sampled / 4.659 host, 0.614 agent, 2.480 landing full s
+decision	trial-day	Delete reservation enforcement under #1147	retain fallback	missing	No two independent heavy agent proofs overlapped during higher-ranked work
+sampler CPU	separate check	landing CPU ms/min at 240 calls	13.632	missing	3 batches
+sampler CPU	separate check	agent CPU ms/min at 240 calls	3.758	missing	3 batches
+sampler CPU	separate check	snapshot CPU ms/start	0.541	missing	3 batches
