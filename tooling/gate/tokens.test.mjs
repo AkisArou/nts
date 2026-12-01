@@ -290,3 +290,4 @@ test("each step's oldest request is asked about once per choice, in the order th
   } finally { q.close();await q.closed; }
 });
 
+import {assignOwnedValues} from './environment-values.ts';

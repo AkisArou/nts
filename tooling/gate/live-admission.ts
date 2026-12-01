@@ -377,12 +377,14 @@ export function leaveStarted(dir: string, id: string): void {
 }
 
 /**
- * What a started job holds now on RUN_PEAK_BASIS: its cgroup's unreclaimable
- * memory, or the anonymous and shared memory its owner's process tree maps. A
- * cgroup that cannot be read throws; its callers decide what that counts as.
+ * What a started job holds now, on the scheduling history's basis: its
+ * cgroup's charge without the page cache the kernel gives back first (the
+ * basis a step's peak is measured on), or the anonymous and shared memory its
+ * owner's process tree maps. A cgroup that cannot be read throws; its callers
+ * decide what that counts as.
  */
-export function jobCharge(measure: JobMeasure, host: Pick<HostObservations, "cgroupText" | "processCharge">): number {
-  if ("cgroup" in measure) return parseUnreclaimed(host.cgroupText(measure.cgroup, "memory.stat"));
+export function jobCharge(measure: JobMeasure, host: Pick<HostObservations, "cgroupCharge" | "processCharge">): number {
+  if ("cgroup" in measure) return host.cgroupCharge(measure.cgroup);
   let sum = 0;
   for (const pid of processTree(measure.tree)) {
     try { sum += host.processCharge(pid); } catch { /* gone since the listing */ }
@@ -397,7 +399,7 @@ export function jobGrowth(job: Pick<StartedJob, "peakBytes" | "toCome">, charge:
 }
 
 /** Every live started job's growth still to come in `dir`. A job whose charge cannot be read counts its whole peak. */
-export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupText" | "processCharge">,
+export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
   isAlive: (owner: ProcessIdentity) => boolean = alive): AdmittedGrowth[] {
   return readStarted(dir, isAlive).map(job => {
     let charge: number;

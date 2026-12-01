@@ -419,10 +419,10 @@ const reading = (availableBytes: number, full = 0) => ({ availableKiB: available
   pressure: { kind: "fixed" as const, ownGroup: "/fixture-runner", machine: psi(full), default: psi(0) } });
 type Job = { what: string; rank: Waiter["rank"]; peak: number | null; used: number; toCome?: number };
 
-/** Each started job is measured as a cgroup of its own, whose charge (memory.stat's anon) the test sets by name. */
+/** Each started job is measured as a cgroup of its own, whose charge the test sets by name. */
 const groupOf = (what: string) => `/jobs/${what.replace(/[^a-z0-9]+/gi, "-")}`;
 const charges = (used: ReadonlyMap<string, number>) => ({
-  cgroupText: (group: string) => `anon ${[...used].find(([what]) => groupOf(what) === group)?.[1] ?? 0}\nkernel 0\nshmem 0\n`,
+  cgroupCharge: (group: string) => [...used].find(([what]) => groupOf(what) === group)?.[1] ?? 0,
   processCharge: () => 0,
 });
 

@@ -409,7 +409,7 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
       assert.equal(f.reservations.size,0);
       const status=f.status();
       assert.equal(status.service.state,'held');assert.equal(status.checking,null);
-      assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; no run reservation is held`);
+      assert.equal(status.service.message,`waiting for disk: ${ea.id}: 39.0 GiB free on /, below its 40.0 GiB floor; automatic retry at original arrival; nothing is held`);
       assert.equal(status.held[0]?.retryWhen,'disk-capacity');assert.match(statusText(status),/automatic retry when disk permits/);
       before=reads;
     }
@@ -892,7 +892,7 @@ test("the core reuses the portable receipt at the published diagnostics commit",
 });
 
 
-test('the service lands a real memory retry after its build sampler drains',async t=>{
+test('the service lands a real memory retry, its build sampler drained before the gate starts',async t=>{
   const run=observedRun(),f=service(t),runner=run.candidate.runner;
   const events:string[]=[],terminal=newWorkerTerminal(),reports:string[]=[];
   const worker=Object.assign(new EventEmitter(),{
@@ -925,6 +925,6 @@ test('the service lands a real memory retry after its build sampler drains',asyn
   const log=run.files.readFileSync(join(run.run,'build.log'),'utf8');
   assert.match(log,/worker drain: .*"stage":"exit"/);
   assert.doesNotMatch(log,/did not stop within/);
-  assert.deepEqual(events,['first gate','sampler exit','retried gate']);
+  assert.deepEqual(events,['sampler exit','first gate','retried gate'],'the build\'s job ends before the gate run starts');
   assert.ok(f.logs.some(line=>line.includes('LANDED')),'service printed its final landing report');
 });

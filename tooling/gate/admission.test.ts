@@ -222,6 +222,33 @@ test("census feed: two workers asking for the last path -- one gets it, the othe
   assert.deepEqual([...one, ...two].sort(), ["<end>", "last"]);
 });
 
+/** Gate tokens a test grants by hand: `held` counts the ones not yet returned. */
+function tokens() {
+  const asked: string[] = [];
+  const waiting: { path: string; grant: () => void }[] = [];
+  const state = { held: 0 };
+  const token = (path: string, signal: AbortSignal) => new Promise<(() => void) | null>((resolve) => {
+    asked.push(path);
+    const entry = {
+      path,
+      grant: () => {
+        signal.removeEventListener("abort", abort);
+        waiting.splice(waiting.indexOf(entry), 1);
+        state.held++;
+        let out = true;
+        resolve(() => { if (out) { out = false; state.held--; } });
+      },
+    };
+    const abort = () => {
+      waiting.splice(waiting.indexOf(entry), 1);
+      resolve(null);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    waiting.push(entry);
+  });
+  return { token, asked, waiting, state };
+}
+
 test("census feed: a case holds its token from its write until its worker returns it", async () => {
   const gate = tokens();
   const writes: [string, () => void][] = [];

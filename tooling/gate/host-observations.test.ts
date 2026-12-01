@@ -302,9 +302,9 @@ test(`a listed scope departing at ${operation} with ${code} ends only its member
   const host={...hostObservations(env),cgroupCharge:(group:string,inode?:string)=>reader.charge(group,inode),cgroupMembers:(group:string,inode?:string)=>reader.members(group,inode),cgroupPopulation:(group:string,inode?:string)=>reader.population(group,inode)};
   assert.deepEqual(host.cgroupMembers(f.root),[11,12]);assert.equal(host.cgroupCharge(f.root),123);
   f.fail(f.child,operation,code);
-  assert.equal(host.cgroupCharge(f.root),123,'the surviving step retains its own charge');
+  assert.deepEqual(host.cgroupMembers(f.root),[11],'the departed scope ends only its own membership');
   assert.ok(f.hits()>0,'the operation goes through its observation owner');
-  assert.deepEqual(host.cgroupMembers(f.root),[11]);
+  assert.equal(host.cgroupCharge(f.root),123,'the surviving scope retains its own charge');
   assert.throws(()=>host.cgroupMembers(f.child),error=>error instanceof CgroupDeparted&&error.group===f.child&&(error.cause as NodeJS.ErrnoException).code===code);
 });
 

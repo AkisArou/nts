@@ -49,7 +49,8 @@ test("only a kill with no limit reached is the machine's, and it runs again once
  */
 function command(dir: string, kills: readonly number[], own = false) {
   const runs = join(dir, "runs"), script = join(dir, "command.mjs");
-  writeFileSync(script, generatedJavaScript(`import {appendFileSync,existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync,readFileSync} from 'node:fs';
+import {durableRecord} from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
 const runs=${JSON.stringify(runs)},kills=${JSON.stringify(kills)},own=${own};
 appendFileSync(runs,'run\\n');
 const run=readFileSync(runs,'utf8').trim().split('\\n').length;
@@ -58,7 +59,7 @@ if(kills.includes(run)){
   const files=packet.resident.defaultFiles,count=name=>Number(new RegExp('^'+name+' (\\\\d+)$','m').exec(files['memory.events'])[1]);
   files['memory.events']=${JSON.stringify(events(0))}.replace('oom_kill 0','oom_kill '+(count('oom_kill')+1)).replace(/^oom 0$/m,'oom '+(count('oom')+(own?1:0)));
   if(own)files['memory.events.local']=files['memory.events.local'].replace(/^oom \\d+$/m,'oom '+run);
-  writeFileSync(file+'.next',JSON.stringify(packet));renameSync(file+'.next',file);
+  durableRecord(file,packet);
   process.kill(process.pid,'SIGKILL');
 }
 `));

@@ -313,7 +313,11 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
         }, WATCH_MS);
         publishing.unref();
       }
-      const before = cgroupEvents(host, group), ancestorsBefore = ancestorOoms(host, group);
+      // Events that cannot be read name no kill: the command still runs, and is not run again.
+      let before: MemoryEvents | null = null;
+      try { before = cgroupEvents(host, group); }
+      catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
+      const ancestorsBefore = ancestorOoms(host, group);
       const running = runOnce(launcher, name, invocation(file, options.args), childEnv, pid => { child = pid; });
       ended = running.catch(() => {});
       let result: Ended;
@@ -321,7 +325,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       catch (error) { throw new Refusal(`cannot run ${options.command}: ${(error as Error).message}`, 126); }
       finally { child = undefined; }
       let cause: KillCause | null = null;
-      try { cause = runKill(before, cgroupEvents(host, group), ancestorsBefore, ancestorOoms(host, group)); }
+      if (before !== null) try { cause = runKill(before, cgroupEvents(host, group), ancestorsBefore, ancestorOoms(host, group)); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill is named: ${String(error)}`); }
       if (cause === "machine") {
         const retry = retriesMachineKill(cause, run, signalled);

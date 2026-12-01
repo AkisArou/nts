@@ -390,7 +390,7 @@ test("a landing keeps its reporter alive until its sampler closes", async () => 
   assert.match(f.files.readFileSync(join(f.run, "build.log"), "utf8"), /last sampler report/);
 });
 
-test("a memory retry joins the build sampler before the next attempt or final publication", async () => {
+test("the build's job drains its sampler before the gate starts, so no attempt, retry or final publication comes before it", async () => {
   const f = observedRun(), runner = f.candidate.runner;
   let now = 0, closeObserved = false, returned = false, guard: (() => void) | undefined;
   const released = Promise.withResolvers<void>(), terminal = newWorkerTerminal(), diagnostics: string[] = [];
@@ -405,8 +405,8 @@ test("a memory retry joins the build sampler before the next attempt or final pu
   void life.closed.then(() => { closeObserved = true; });
   f.effects.reserve = async () => testReservation("retry", { release: () => life.stop(), closed: life.closed });
   f.candidate.runner = request => {
+    assert.equal(closeObserved, true, "a gate attempt started before the build's sampler exit was joined");
     if (request.run === f.run) return runner(request, [{ name: "rustfmt", verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } }]);
-    assert.equal(closeObserved, true, "retry started before owned worker exit was joined");
     now = 90_001; guard?.();
     return runner(request);
   };
@@ -415,7 +415,7 @@ test("a memory retry joins the build sampler before the next attempt or final pu
   try {
     await released.promise;
     await Promise.resolve();
-    assert.equal(f.runners.length, 1);
+    assert.equal(f.runners.length, 0, "the gate waits for the build's job to drain");
     assert.equal(returned, false);
     assert.equal(f.files.existsSync(join(f.run, "landing.json")), false, "verdict appeared before sampler drain");
   } finally {

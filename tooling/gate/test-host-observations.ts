@@ -3,6 +3,9 @@ import {existsSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:f
 import {join} from 'node:path';
 import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,type HostObservationFixture} from './host-observations.ts';
 
+/** A cgroup's memory events with nothing reached and nothing killed. */
+const QUIET_EVENTS={'memory.events':'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n','memory.events.local':'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n'};
+
 export type OwnMemory = Record<(typeof HOST_OBSERVATION_ENVIRONMENT)[number],string>;
 
 /**
@@ -28,7 +31,8 @@ export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = M
     memberDeclarations:{directory:join(dir,'members'),scopeReceipts:memberScopes??previous?.memberDeclarations?.scopeReceipts??[]},
     disk:disk??previous?.disk??{freeBytes:2**40,freeInodes:2**30},
     allocated:allocated??previous?.allocated??{kind:'fixed',defaultBytes:0},
-    resident:resident??previous?.resident??{kind:'fixed',defaultBytes:0},
+    // Every cgroup's charge, and memory events with nothing killed.
+    resident:resident??previous?.resident??{kind:'fixed',defaultBytes:0,defaultFiles:QUIET_EVENTS},
     cpu:cpu??previous?.cpu??{kind:'fixed',default:{usageUsec:0,userUsec:0,systemUsec:0}},
     selfCpu:selfCpu??previous?.selfCpu??{kind:'fixed',value:{userUsec:0,systemUsec:0}},
     scopePeak:scopePeak??previous?.scopePeak??{kind:'fixed',bytes:0,resettable:true},

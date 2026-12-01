@@ -19,7 +19,7 @@ export const WATCH_MS = 1000;
  * is told each new most. A missed sample (a process or cgroup that went as it
  * was read) is skipped; a missing observation capability fails by name.
  */
-export async function watchPeak(measure: JobMeasure, host: Pick<HostObservations, "cgroupText" | "processCharge">,
+export async function watchPeak(measure: JobMeasure, host: Pick<HostObservations, "cgroupCharge" | "processCharge">,
   options: { seen?: (bytes: number) => void; signal?: AbortSignal; everyMs?: number } = {}): Promise<number> {
   let peak = 0;
   for (;;) {

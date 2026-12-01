@@ -152,8 +152,8 @@ echo "gate: $sha in $tree"
 # Set up and stop: what this script's own test asks.
 [ -n "${NTS_GATE_SETUP_ONLY:-}" ] && exit 0
 cd "$tree"
-# Only Cargo owns this job. Once it exits the shell has no reservation to
-# carry into run.mjs, whose admission discards the exited build owner.
+# Only Cargo owns this job. Once it exits the shell has no started job to
+# carry into run.mjs, whose own steps start through the line.
 prepare_compiler() {
   if [ -x /usr/bin/time ] && [ -n "${NTS_GATE_RUN_DIR:-}" ]; then
     CARGO_TARGET_DIR="$target" node "$pinned_launcher/tooling/gate/admit.ts" --key pinned-build --what "pinned compiler preparation $sha" -- \
