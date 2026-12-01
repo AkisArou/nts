@@ -7,7 +7,7 @@ import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:
 import {join} from 'node:path';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
-import {copyModuleClosure} from './module-closure-fixture.ts';
+import {copyModuleClosure,overrideStagedModule} from './module-closure-fixture.ts';
 import {runTemporaryIdentity} from './run-temporary.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
@@ -23,9 +23,8 @@ function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/test-scratch.ts'],root);
-  const preparation=new URL('./canonical-environment.ts',import.meta.url);
-  writeFileSync(join(gate,'canonical-environment.ts'),generatedJavaScript(
-    `export * from ${JSON.stringify(preparation.href)};
+  overrideStagedModule(root,'tooling/gate/canonical-environment.ts',staged=>generatedJavaScript(
+    `export * from ${JSON.stringify(staged)};
 import {writeFileSync} from 'node:fs';
 export async function sealOracleRun(planned) { writeFileSync(planned.env.NTS_GATE_RUN_DIR+'/sealed',''); return planned; }`));
   symlinkSync(new URL('./times.tsv',import.meta.url).pathname,join(gate,'times.tsv'));

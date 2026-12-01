@@ -52,7 +52,7 @@ for(const arm of ['normal','cancel'] as const)test(`an acquired runner root ${ar
   const own=testScratch(t,'runner-root-departure-'+arm),repo=join(own,'repo'),run=join(own,'run'),env=fixtureEnvironment(t);
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/durable-record.ts'],repo);
   const entry=join(repo,'tooling/gate/run.mjs'),original=readFileSync(entry,'utf8');
-  const marker='if (!setupFailure) {\n  try { await reserveMemory(); }';assert.equal(original.split(marker).length,2);
+  const marker='if (!setupFailure) {\n  try {\n    registerRun();';assert.equal(original.split(marker).length,2);
   // Pause only after the actual root and first pressure endpoint were acquired.
   // There is no active step, and cancellation retains the production signal and
   // summary owners. The normal arm releases the same barrier without a signal.

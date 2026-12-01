@@ -13,7 +13,7 @@ import {gateInterruption} from '../landing/run.ts';
 import {instrumentPolicy} from './step-result.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
-import {copyModuleClosure} from './module-closure-fixture.ts';
+import {copyModuleClosure,overrideStagedModule} from './module-closure-fixture.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {spawnTest} from './test-wait.ts';
 import {spawnTestUnit,testUserManager} from './test-unit.ts';
@@ -474,9 +474,8 @@ function gateRun(t:import('node:test').TestContext,name:string,body:string,{know
   const list=/^export const KNOWN_WRITERS: readonly KnownWriter\[\] = \[(?:\]|$[\s\S]*?^\]);$/m;
   assert.match(source,list);
   writeFileSync(audit,source.replace(list,`export const KNOWN_WRITERS: readonly KnownWriter[] = ${JSON.stringify(known)};`));
-  const preparation=new URL('./canonical-environment.ts',import.meta.url);
-  writeFileSync(join(gate,'canonical-environment.ts'),generatedJavaScript(
-    `export * from ${JSON.stringify(preparation.href)};
+  overrideStagedModule(root,'tooling/gate/canonical-environment.ts',staged=>generatedJavaScript(
+    `export * from ${JSON.stringify(staged)};
 export async function sealOracleRun(planned) { return planned; }`));
   const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
   const listed=spawnTest('sh',[new URL('./all.sh',import.meta.url).pathname,'--list'],{encoding:'utf8'});

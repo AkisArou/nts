@@ -132,11 +132,11 @@ test('ordinary shell exits 130 and 143 finish the scope without an interruption 
   }
 });
 
-test('a measurement fixture missing its memory ledger fails before starting the scope',t=>{
-  const root=testScratch(t,'measurement-missing-ledger'),{slice: parent}=fixtureToolingSlice(t);
+test('a measurement fixture missing its machine line fails before starting the scope',t=>{
+  const root=testScratch(t,'measurement-missing-line'),{slice: parent}=fixtureToolingSlice(t);
   const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent,NTS_MEMORY_LEDGER:undefined});
   const run=join(root,'run'),result=measureShell(run,env,'printf "scope ran"');
   assert.equal(result.status,1,result.stderr);
-  assert.match(result.stderr,/fixture memory ledger capability missing: NTS_MEMORY_LEDGER/);
+  assert.match(result.stderr,/fixture line capability missing: NTS_MEMORY_LEDGER/);
   assert.equal(result.stdout,'');
 });

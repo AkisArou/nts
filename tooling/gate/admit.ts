@@ -63,6 +63,7 @@ import { measurementAdmission, MeasurementBusy } from "./measurement-admission.t
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
+import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
 import { PRIORITIES, priorityOf, rankForOom, type Priority } from "./ranks.ts";
 
@@ -189,16 +190,20 @@ export function retriesMachineKill(cause: KillCause | null, run: number, signall
 // ---------------------------------------------------------------------------
 
 type Ended = { code: number | null; signal: NodeJS.Signals | null };
+type OwnedGroup = NonNullable<ReturnType<typeof ownedProcessGroup>>;
 const statusOf = (ended: Ended) => ended.code ?? 128 + (SIGNAL_CODE[ended.signal ?? ""] ?? 1);
 
 /** One run of the command in `slice`'s scope, in a process group of its own; resolves when it ends. */
-function runOnce(launcher: string, slice: string, program: readonly string[], env: NodeJS.ProcessEnv, onStart: (pid: number) => void): Promise<Ended> {
+function runOnce(launcher: string, slice: string, program: readonly string[], env: NodeJS.ProcessEnv, onStart: (group: OwnedGroup) => void): Promise<Ended> {
   return new Promise((done, fail) => {
     const child = spawn(launcher, ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", `--slice=${slice}`,
       `--unit=nts-job-${randomUUID()}`, "--", ...program], { stdio: "inherit", env, detached: true });
     child.once("error", fail);
-    child.once("spawn", () => onStart(child.pid!));
     child.once("exit", (code, signal) => done({ code, signal }));
+    // Its group is captured at once, before a fast command can be reaped; it is the only group this signals.
+    let group: OwnedGroup | undefined;
+    try { group = ownedProcessGroup(child); } catch (error) { fail(error); return; }
+    if (group !== undefined) onStart(group);
   });
 }
 
@@ -255,7 +260,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const peakBytes = keyPeak(options.key, env);
   rankForOom(options.priority, say);
   const waiting = new AbortController();
-  let child: number | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
+  let child: OwnedGroup | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
   const id = randomUUID();
   let entry: StartedJob | undefined;
   // The most any run of the command held: each run's sampler ends with it.
@@ -278,7 +283,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       if (reason.kind !== "signal" || child === undefined) return;
       // The command runs in a group of its own: a signal to this process reaches it only from here.
       signalled = true;
-      try { process.kill(-child, reason.signal); } catch { /* it has ended */ }
+      try { child.signal(reason.signal); } catch (error) { say(`admit: ${options.what}: the signal did not reach its command: ${String(error)}`); }
     },
     close: () => { waiting.abort(); },
     closed: async () => { await ended; cleanup(); },
@@ -309,7 +314,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try { before = cgroupEvents(host, group); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
       const ancestorsBefore = ancestorOoms(host, group);
-      const running = runOnce(launcher, name, invocation(file, options.args), childEnv, pid => { child = pid; });
+      const running = runOnce(launcher, name, invocation(file, options.args), childEnv, group => { child = group; });
       ended = running.catch(() => {});
       let result: Ended;
       try { result = await running; }

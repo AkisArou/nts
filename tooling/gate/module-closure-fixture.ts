@@ -1,7 +1,7 @@
 // Test repositories carry the modules their entry points actually import.
 // Package installations and non-module assets remain explicit fixture inputs.
-import {copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync} from "node:fs";
-import {dirname, join, relative, resolve, sep} from "node:path";
+import {copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync} from "node:fs";
+import {basename, dirname, extname, join, relative, resolve, sep} from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import {createRequire} from "node:module";
 import {moduleGraph,installedPackageReachMessage,InstalledPackageReachUnavailable,type ModuleClosureOptions,type InputSnapshot,type InstalledPackageReach} from "./module-closure.ts";
@@ -18,6 +18,7 @@ import {validateReaderSourceObservations,replayFixtureReaderObservations} from '
 import {installationCatalogPublication,installationCatalogTrust} from '../inputs/dependency-inputs.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
 import {gitArguments} from './git-arguments/main.ts';
+import type {GeneratedJavaScript} from './generated-javascript.ts';
 export {moduleClosure} from "./module-closure.ts";
 
 const SOURCE = fileURLToPath(new URL("../..", import.meta.url));
@@ -238,6 +239,24 @@ export function copyModuleClosure(entries: readonly InputEntry[], root: string, 
   return files;
 }
 
+
+/**
+ * Replaces one staged module with a fixture's own, which re-exports the
+ * staged original (moved beside it as `<name>.staged<ext>`) and overrides
+ * what it names. Every staged module, the replacement's re-export included,
+ * then shares one instance of each module: a replacement that re-exported the
+ * source tree's copy would load a second instance of everything that copy
+ * imports, whose classes and state the staged modules never see.
+ */
+export function overrideStagedModule(root:string,path:string,source:(staged:string)=>GeneratedJavaScript):void{
+  const target=resolve(outsideSource(realpathSync(SOURCE),root,'fixture destination'),path);
+  const stat=info(target);
+  if(!stat?.isFile())throw Error('fixture module to override is not staged: '+path);
+  const ext=extname(target),moved=join(dirname(target),basename(target,ext)+'.staged'+ext);
+  if(info(moved))throw Error('fixture module is already overridden: '+path);
+  renameSync(target,moved);
+  writeFileSync(target,source('./'+basename(moved)));
+}
 
 /** Stage a fixture's explicit-root project recipe unchanged. The runtime
  * emitter still observes and checks that project. Its local type source
