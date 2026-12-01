@@ -56,8 +56,8 @@ exec node "$NTS_GATE_TREE/subject.ts" "$1"
   repo.git(['add','-f','tooling','.tool-versions']);repo.git(['commit','-qm','private active-stop environment']);
   const commit=repo.commit({'tooling/gate/pinned.sh':script,'subject.ts':body},'active measurement');
   const file=join(repo.dir,'controller.mjs'),fixtureSlice=fixtureToolingSlice(t).slice;
-  const env={...hostEnvironment(repo.env),HOME:repo.dir,NTS_TOOLING_SLICE:fixtureSlice};
   const owned={...ownMemory(join(repo.dir,'machine')),NTS_TOOLING_SLICE:fixtureSlice};
+  const env={...hostEnvironment(repo.env),HOME:repo.dir,...owned};
   writeFileSync(file,generatedJavaScript(`import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
 import {pinnedGate} from ${JSON.stringify(new URL('./measure.ts',import.meta.url).href)};
 import {waitForControllerCycle} from ${JSON.stringify(new URL('./service.ts',import.meta.url).href)};
@@ -107,17 +107,36 @@ runAsCommand(import.meta.url,async()=>{
   }
 });
 
+function measureShell(run:string,env:NodeJS.ProcessEnv,script:string){
+  const slice=newToolingSlice(true,env);mkdirSync(run);
+  const command=fileURLToPath(new URL('./measure-command.ts',import.meta.url));
+  // The user manager starts a service with its own environment.
+  const setenv=Object.entries(env).flatMap(([name,value])=>value===undefined?[]:[`--setenv=${name}=${value}`]);
+  return spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,'agent'),
+    '--property=RuntimeMaxSec=90','--property=LimitCORE=0',...setenv,
+    '--',process.execPath,command,'60','none','none',run,slice,'agent','sh','-c',script],{env});
+}
+
 test('ordinary shell exits 130 and 143 finish the scope without an interruption receipt',t=>{
   const root=testScratch(t,'measurement-numeric-exits'),{slice: parent}=fixtureToolingSlice(t);
   const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent});
-  const command=fileURLToPath(new URL('./measure-command.ts',import.meta.url));
   for(const status of [130,143]){
-    const run=join(root,String(status)),slice=newToolingSlice(true,env);mkdirSync(run);
-    const result=spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,'agent'),
-      '--property=RuntimeMaxSec=90','--property=LimitCORE=0',
-      '--',process.execPath,command,'60','none','none',run,slice,'agent','sh','-c',`exit ${status}`],{env});
+    const run=join(root,String(status)),result=measureShell(run,env,`exit ${status}`);
     assert.equal(result.status,status,result.stderr);
+    const progress=readMeasurementProgress(run);
+    assert.ok(progress);
+    assert.equal(progress.live,false);
+    assert.equal(progress.updated_at,'1970-01-01T00:00:00.000Z','the measurement used the fixture wall clock');
     assert.equal(existsSync(join(run,MEASUREMENT_HOLD)),false);
     assert.equal(existsSync(join(run,MEASUREMENT_INTERRUPTION)),false);
   }
+});
+
+test('a measurement fixture missing its memory ledger fails before starting the scope',t=>{
+  const root=testScratch(t,'measurement-missing-ledger'),{slice: parent}=fixtureToolingSlice(t);
+  const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent,NTS_MEMORY_LEDGER:undefined});
+  const run=join(root,'run'),result=measureShell(run,env,'printf "scope ran"');
+  assert.equal(result.status,1,result.stderr);
+  assert.match(result.stderr,/fixture memory ledger capability missing: NTS_MEMORY_LEDGER/);
+  assert.equal(result.stdout,'');
 });

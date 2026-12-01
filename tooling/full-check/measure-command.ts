@@ -58,7 +58,8 @@ import type { Readable, Writable } from "node:stream";
 import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { cgroupDrainBudget, populated, waitForEmptyCgroup } from "../gate/scopes/step-scope.ts";
 import { settleToolingSliceDeparture, stopToolingSlice, toolingSlice, toolingSliceDeparture } from "../gate/tooling-slice.ts";
-import { hostObservations } from "../gate/host-observations.ts";
+import { HOST_OBSERVATIONS, hostObservations } from "../gate/host-observations.ts";
+import { FIXTURE_ENVIRONMENT } from "../gate/cache-environment.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { HostStateError } from "../gate/host-state.ts";
@@ -238,7 +239,11 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   const unit = `nts-full-check-measure-${randomUUID()}`;
   const env = process.env, host = hostObservations(env);
   // The line this controller admits the run in, and the ledger the run's own code reserves in.
-  const line = env[LEDGER_ENV] ?? LEDGER_DIR, ledger = env[LEDGER_ENV] ?? runLedger(run);
+  const ownedLedger = env[LEDGER_ENV];
+  if ((env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined) && !ownedLedger) {
+    throw new Error(`fixture memory ledger capability missing: ${LEDGER_ENV}`);
+  }
+  const line = ownedLedger ?? LEDGER_DIR, ledger = ownedLedger ?? runLedger(run);
   const writer = processIdentity(process.pid)!;
   const publish = (file: string, reason: string): boolean => {
     try { durableBytes(join(run, file), reason + "\n"); return true; }
