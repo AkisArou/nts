@@ -6,7 +6,7 @@ import {hostObservations} from './host-observations.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
-import {caseMemoryKey} from './step-scheduling.ts';
+import {caseMemoryKey} from './case-memory.ts';
 
 test('persistent worker caps use fresh file observations while each lease resets its own accounting',async t=>{
   const monitorURL='data:text/javascript,'+encodeURIComponent(`
@@ -79,6 +79,5 @@ test('persistent worker caps use fresh file observations while each lease resets
   const foreign=request('foreign');broker.prepare(foreign);
   await assert.rejects(broker.attach(foreign,{group:'/outside/worker.slice',scope:'/outside/worker.slice/worker.scope',cap}),/escapes its step/);
   await broker.completed(foreign);
-  broker.flush('test262-census-c');
   assert.equal(first.memory?.key,caseMemoryKey({step:'test262-census-c',backend:'c',path:'first'}));
 });

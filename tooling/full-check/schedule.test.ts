@@ -19,13 +19,13 @@ test("changed verified starts at the four-hour boundary without a clock slot", (
 
 test("landings and higher-priority waiters defer a start without consuming it", () => {
   const last = { commit: "old", at: at(6, 8).toISOString() }, now = at(6, 12, 7);
-  for (const busy of ["landing queued", "landing running", "agent memory request waits"]) {
+  for (const busy of ["landing queued", "landing running", "agent job waits in the machine's line"]) {
     assert.deepEqual(decision(last, now, "newest", busy), { due: "advanced", waiting: busy });
   }
   assert.deepEqual(decision(last, now, "newest"), { due: "advanced", waiting: null });
-  assert.equal(wideMemoryWaiter([{ priority: "agent", live: false, what: "gone" }, { priority: "full-check", live: true, what: "peer" }]), null);
-  for (const priority of ["landing", "agent"] as const) {
-    assert.equal(wideMemoryWaiter([{ priority, live: true, what: "proof" }]), `${priority} memory request waits: proof`);
+  assert.equal(wideMemoryWaiter([{ rank: "full-check", what: "peer" }]), null, "the full check's own work in the line defers nothing");
+  for (const rank of ["landing", "agent"] as const) {
+    assert.equal(wideMemoryWaiter([{ rank, what: "proof" }]), `${rank} job waits in the machine's line: proof`);
   }
 });
 
@@ -42,7 +42,7 @@ test("nightly crosses the gap and repeats an unchanged commit, still waiting for
 test("nightly waits at most two hours for idle; daytime never bypasses a waiter", () => {
   assert.equal(NIGHTLY_IDLE_WAIT_MS, 2 * 3_600_000);
   const last = { commit: "same", at: at(5, 22).toISOString() };
-  for (const busy of ["landing queued", "landing running", "agent memory request waits"]) {
+  for (const busy of ["landing queued", "landing running", "agent job waits in the machine's line"]) {
     assert.deepEqual(decision(last, at(6, 4, 59), "same", busy), { due: "nightly", waiting: busy });
     assert.deepEqual(decision(last, at(6, 5), "same", busy), { due: "nightly", waiting: null });
     assert.deepEqual(decision({ commit: "old", at: at(6, 5).toISOString() }, at(6, 22), "new", busy), { due: "advanced", waiting: busy });

@@ -13,13 +13,13 @@ import {ownMemory} from './test-memory.ts';
 import {hostObservations} from './host-observations.ts';
 import {CaseMemoryBroker} from './case-memory-broker.ts';
 import {createTokenPool} from './token-pool.ts';
-import {caseHistoryFile,caseMemoryKey,readCaseHistory} from './step-scheduling.ts';
+import {caseMemoryKey} from './case-memory.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const PROJECT='tests/outcomes/a-comparison-of-letters',MiB=2**20;
 
-test('integrity leases staged listings by their source case and preserves its history across staging roots',async t=>{
+test('integrity leases staged listings by their source case across staging roots',async t=>{
   const dir=testScratch(t,'integrity-case-identity'),commands=join(dir,'commands.jsonl');
   const compiler=join(dir,'compiler.ts');
   writeFileSync(compiler,generatedJavaScript(`#!${process.execPath}
@@ -30,7 +30,7 @@ if(args[0]==='hir')process.stdout.write('func control() -> void {\\n}\\n\\n1 fun
   // Resource decisions are supplied. The real child uses a live clock and an
   // already-listening token server; no scheduling interval decides its result.
   const memory=ownMemory(join(dir,'observations'),{clock:{kind:'live'},resident:{kind:'fixed',defaultBytes:16*MiB},scopePeak:{kind:'fixed',bytes:32*MiB,resettable:true}});
-  const identities:string[]=[],forecasts:(number|undefined)[]=[],failures:unknown[]=[];
+  const identities:string[]=[],peaks:number[]=[],failures:unknown[]=[];
   const staged:string[]=[];
   for(const variant of ['before','first','second']){
     const root=join(dir,variant);copyModuleClosure(['tooling/conformance/integrity.ts'],root);
@@ -43,17 +43,17 @@ if(args[0]==='hir')process.stdout.write('func control() -> void {\\n}\\n\\n1 fun
     const env=fixtureEnvironment(t,{...memory,HOME:join(dir,variant+'-home'),NTS_BIN:compiler,NTS_GATE_STEP:'integrity',
       NTS_GATE_TOKEN_HELD:'',NTS_INTEGRITY_JOBS:'1',CONTROL_COMMANDS:commands});
     const host=hostObservations(env);
-    const broker=new CaseMemoryBroker({root,env,host,boundary:()=>{throw Error('no live boundary is used by this observation control');},report:message=>failures.push(message)});
-    // Only the meter is synthetic; prepare, token transport, completion and
-    // history publication are the production owners. Kernel cap wiring has
+    const broker=new CaseMemoryBroker({root,host,boundary:()=>{throw Error('no live boundary is used by this observation control');},report:message=>failures.push(message)});
+    // Only the meter is synthetic; prepare, token transport and completion
+    // are the production owners. Kernel cap wiring has
     // separate controls and is not what this source-identity check measures.
     const group='/fixture/nts-test-integrity-'+randomUUID()+'.slice';
     const pool=createTokenPool({free:()=>1-pool.total,claim:()=>0,now:()=>0,
       prepare:request=>{
         broker.prepare(request);const lease=request.memory;assert.ok(lease);
-        identities.push(lease.key);forecasts.push(lease.forecast);
+        identities.push(lease.key);
         lease.attach(group,256*MiB);
-      },completed:request=>broker.completed(request),failed:error=>failures.push(error)});
+      },completed:request=>{const lease=request.memory;const done=broker.completed(request);if(lease)peaks.push(lease.peak);return done;},failed:error=>failures.push(error)});
     const address=await pool.start();assert.ok(address);
     let output='';
     try{
@@ -72,13 +72,12 @@ if(args[0]==='hir')process.stdout.write('func control() -> void {\\n}\\n\\n1 fun
         assert.ok(latest.every(args=>isAbsolute(args.at(-1)!)&&!args.at(-1)!.startsWith(root+'/')),'the compiler still reads the scratch copy');
         staged.push(latest[0]!.at(-1)!);
       }
-      assert.equal(pool.total,0);broker.flush('integrity');
+      assert.equal(pool.total,0);
     }finally{pool.close();await pool.closed;}
   }
   const key=caseMemoryKey({step:'integrity',backend:'c',path:PROJECT});
   assert.equal(identities.length,8);assert.ok(identities.every(identity=>identity===key));
-  assert.notEqual(staged[0],staged[1]);assert.ok(forecasts.slice(4).every(value=>value!==undefined));
-  const history=readCaseHistory(caseHistoryFile('integrity',memory,ROOT));
-  assert.deepEqual([...history.keys()],[key]);assert.ok(history.get(key)!.every(peak=>peak===32*MiB));
+  assert.notEqual(staged[0],staged[1]);
+  assert.ok(peaks.length===8&&peaks.every(peak=>peak===32*MiB),'every case measured its own scope peak');
   assert.deepEqual(failures,[]);
 });

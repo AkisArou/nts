@@ -46,7 +46,7 @@ import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
-import {admissible,queueOrder,type Queued} from '../gate/memory-ledger.ts';
+import {waiterOrder,type Waiter} from '../gate/live-admission.ts';
 import { waitFor } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
@@ -508,15 +508,11 @@ test("core promotes an outstanding change only beyond two hours; the ledger orde
       assert.match(promoted[0]!, /7200 s since landing 2026-11-06T10:00:00Z, beyond 7200 s/);
       assert.ok(promoted[0]!.includes(first.slice(0, 12)) && promoted[0]!.includes(oldest.slice(0, 12)));
     }
-    // The actual rank supplied at launch feeds the real ledger decision. The
+    // The actual rank supplied at launch orders the machine's line. The
     // agent arrived first, and the landing last; neither arrival changes rank.
-    const queue: Queued[] = [
-      {id: "agent", bytes: 2, seq: 1, priority: "agent"},
-      {id: "core", bytes: 3, seq: 2, priority: core.rank},
-      {id: "landing", bytes: 4, seq: 3, priority: "landing"},
-    ];
-    assert.deepEqual([...queue].sort(queueOrder).map(row => row.id), offset > 0 ? ["landing", "core", "agent"] : ["landing", "agent", "core"]);
-    assert.deepEqual([...admissible(7, queue)], offset > 0 ? ["landing", "core"] : ["landing", "agent"]);
+    const waiter = (id: string, rank: Waiter["rank"], arrived: number): Waiter => ({ id, rank, arrived, pid: 1, boot: "b", start: "1", what: id });
+    const line = [waiter("agent", "agent", 1), waiter("core", core.rank, 2), waiter("landing", "landing", 3)];
+    assert.deepEqual([...line].sort(waiterOrder).map(row => row.id), offset > 0 ? ["landing", "core", "agent"] : ["landing", "agent", "core"]);
   }
 });
 

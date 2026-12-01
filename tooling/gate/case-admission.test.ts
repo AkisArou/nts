@@ -9,15 +9,15 @@ import {copyModuleClosure} from './module-closure-fixture.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {ownMemory} from './test-memory.ts';
 import {newToolingSlice,stopToolingSlice,toolingSlice} from './tooling-slice.ts';
-import {caseMemoryKey,caseHistoryFile,readCaseHistory,writeCaseHistory,writeCostHistory,peakReservation} from './step-scheduling.ts';
+import {writeCostHistory} from './step-scheduling.ts';
 import {tokenCommand} from './token-command.ts';
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
 
 const GiB=2**30,MiB=2**20;
-type QueueEvent={event:string;request?:number;context?:string;memory?:{reserved_bytes:number;used_bytes:number}};
-type Summary={verdict:string;memory:{growths:number};steps:{name:string;verdict:string;reason?:string;instrument?:{kind:string}}[]};
+type QueueEvent={event:string;request?:number;context?:string};
+type Summary={verdict:string;steps:{name:string;verdict:string;reason?:string;instrument?:{kind:string}}[]};
 
-function runFixture(t:TestContext,{payload,known=[],knownPeak=1.25*GiB,live=true}:{payload:string;known?:string[];knownPeak?:number;live?:boolean}){
+function runFixture(t:TestContext,{payload,live=true}:{payload:string;live?:boolean}){
   const f=fixture(t),gate=join(f.tree,'tooling/gate');
   copyModuleClosure(['tooling/gate/tokens.mjs','tooling/census/worker-memory.ts','tooling/gate/token-command.ts','tooling/gate/case-spawn.ts','tooling/gate/json-lines.ts'],f.tree);
   const memory=ownMemory(join(f.own,'memory'),{availableKiB:4*2**20,totalKiB:4*2**20,
@@ -51,8 +51,6 @@ ${payload}
 `);
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   assert.equal(writeCostHistory(join(memory.NTS_GATE_COSTS_DIR,'steps.json'),{steps:[{name:'integrity',memory:{unit:'token',peak:MiB}}]}),undefined);
-  const history=caseHistoryFile('integrity',memory,f.tree);
-  assert.equal(writeCaseHistory(history,known.map(path=>({key:caseMemoryKey({step:'integrity',backend:'llvm',path}),peak:knownPeak}))),undefined);
   const inherited=toolingSlice(),slice=inherited??newToolingSlice(true),unit='nts-test-case-admission-'+randomUUID();
   if(!inherited)t.after(()=>stopToolingSlice(slice));
   const launcher=f.options(['integrity']).env;assert.ok(launcher);
@@ -66,43 +64,16 @@ ${payload}
   assert.ok(result.status!==null,output);
   const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8')) as Summary;
   const queueEvents=readFileSync(join(f.run,'costs/queue.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line) as QueueEvent);
-  return {status:result.status,summary,output,events:queueEvents,history:readCaseHistory(history)};
+  return {status:result.status,summary,output,events:queueEvents};
 }
 
-test('a case larger than the initial run reservation gets admitted growth; two large cases keep separate promises',t=>{
-  const a='tests/fixture/a',b='tests/fixture/b';
-  const f=runFixture(t,{known:[a,b],payload:`
-const first=await acquireToken({project:'${a}',backend:'llvm'});assert.ok(first);
-const second=acquireToken({project:'${b}',backend:'llvm'});
-await waitForRequest('${b}');
-try{await compile(first,128*2**20);}finally{first();}
-const next=await second;assert.ok(next);try{await compile(next,128*2**20);}finally{next();}
-`});
-  assert.equal(f.status,0,f.output);assert.equal(f.summary.verdict,'green',f.output);assert.ok(f.summary.memory.growths>0);
-  const requests=f.events.filter(row=>row.event==='token.request');assert.equal(requests.length,2);
-  const release=f.events.findIndex(row=>row.event==='token.release'&&row.request===requests[0]!.request);
-  const granted=f.events.findIndex(row=>row.event==='token.grant'&&row.request===requests[1]!.request);
-  assert.ok(release>=0&&granted>release,'the second large case waits for the first promise to return');
-  for(const row of f.events.filter(row=>row.event==='pool.change'&&row.memory))assert.ok(row.memory!.used_bytes<=row.memory!.reserved_bytes,JSON.stringify(row));
-  for(const path of [a,b]){const peaks=f.history.get(caseMemoryKey({step:'integrity',backend:'llvm',path}));assert.ok(peaks&&peaks.length===2&&peaks[1]!>100*MiB);}
-});
-
-test('a case forecast larger than the whole machine is refused by name instead of waiting forever',t=>{
-  const path='tests/fixture/impossible';
-  const f=runFixture(t,{known:[path],knownPeak:3*GiB,payload:`await assert.rejects(acquireToken({project:'${path}',backend:'llvm'}),/case memory: .*cannot fit the run's maximum reservation/);`});
-  assert.equal(f.status,0,f.output);assert.equal(f.summary.verdict,'green',f.output);
-  assert.equal(f.events.some(row=>row.event==='token.grant'),false);
-});
-
-test('an unknown case keeps its hard cap despite a much smaller step forecast',t=>{
-  // Fix the admission observation to isolate cap wiring. The live kernel
-  // meter separately records this worker's actual peak for the next run.
+test('a case keeps its hard cap, whatever its step measured',t=>{
+  // Fix the admission observation to isolate cap wiring: the step was
+  // measured at a megabyte a token, and its case holds 1.3 GiB under its cap.
   const path='tests/fixture/unknown';
   const f=runFixture(t,{live:false,payload:`const lease=await acquireToken({project:'${path}',backend:'llvm'});assert.ok(lease);try{await compile(lease,1.3*2**30|0);}finally{lease();}`});
   assert.equal(f.status,0,f.output);assert.equal(f.summary.verdict,'green',f.output);
-  const peaks=f.history.get(caseMemoryKey({step:'integrity',backend:'llvm',path}));assert.ok(peaks&&peaks[0]!>1.3*GiB);
-  const requested=f.events.find(row=>row.event==='token.request');assert.ok(requested);
-  assert.ok(peakReservation(peaks)>128*MiB,'the following run learns this case, rather than averaging the step');
+  assert.ok(f.events.some(row=>row.event==='token.request'));
 });
 
 test('the pre-registration worker shape fires the ancestor cap and names both limits',t=>{
@@ -146,7 +117,4 @@ const result=await tokenCommand(['--case','tests/fixture/shell','--backend','nod
 assert.equal(result.status,9);assert.equal(result.signal,null);
 `});
   assert.equal(f.status,0,f.output);assert.equal(f.summary.verdict,'green',f.output);assert.match(f.output,/shell 1/);
-  for(const path of ['tests/fixture/stream','tests/fixture/shell']){
-    const peaks=f.history.get(caseMemoryKey({step:'integrity',backend:'node',path}));assert.ok(peaks&&peaks[0]!>120*MiB);
-  }
 });

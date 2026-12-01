@@ -18,7 +18,7 @@ import {ownMemory} from './test-memory.ts';
 import {newTestScratch} from './test-scratch.ts';
 import {removable} from './run-temporary.ts';
 import {MemoryRun} from '../census/worker-memory.ts';
-import {caseMemoryKey} from './step-scheduling.ts';
+import {caseMemoryKey} from './case-memory.ts';
 
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 
@@ -57,7 +57,7 @@ test('a real jvm-verifies case reaches verification through a case lease without
   const planned=gateEnvironment(source,{run,oracleRoot:ROOT,owned:{...memory,NTS_BIN:bin}});
   const env=(await sealOracleRun(planned)).env;
   const scopes=new GateScopes(env,{rank:"agent"}),step=scopes.step({max:2**30});let drained=false;
-  const broker=new CaseMemoryBroker({root:ROOT,env,host:hostObservations(env),boundary:()=>({group:step.workerGroup,raise:bytes=>step.caseLimit(bytes)}),report:()=>{}});
+  const broker=new CaseMemoryBroker({root:ROOT,host:hostObservations(env),boundary:()=>({group:step.workerGroup,raise:bytes=>step.caseLimit(bytes)}),report:()=>{}});
   const attached=new Map<string,number>(),completed:string[]=[];
   const pool=createTokenPool({free:()=>1-pool.total,claim:()=>0,
     prepare:request=>broker.prepare(request),

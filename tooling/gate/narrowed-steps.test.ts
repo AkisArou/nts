@@ -33,5 +33,5 @@ test('unlabelled tests and tooling rows cannot come back through migration or su
   const migrated=readCostHistory(file);
   assert.deepEqual([...migrated.steps.keys()],['format']);
   assert.equal(migrated.jobs.get('build')?.observations[0]?.peak,500);
-  assert.deepEqual(rustTestForecast(migrated,['core/a.rs'],8,512,64).missing,['workspace','core/a.rs','native']);
+  assert.deepEqual(rustTestForecast(migrated,['core/a.rs'],8).missing,['workspace','core/a.rs','native']);
 });

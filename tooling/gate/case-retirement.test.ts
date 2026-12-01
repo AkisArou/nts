@@ -35,16 +35,15 @@ test('a slow live broker retains the worker and its parent until the last peak i
   const b=await broker(t),root=testScratch(t,'case-retirement');
   const env=ownMemory(join(root,'observations'),{resident:{kind:'live'},scopePeak:{kind:'fixed',bytes:16*2**20,resettable:true}});
   const host=hostObservations(env),run=new MemoryRun({budgetBytes:256*2**20}),worker=run.worker('retirement',256*2**20);
-  const rows:number[]=[];
   const lease=new CaseMemoryLease({step:'types',backend:'node',path:'tests/fixture/retirement'}, {
-    history:()=>new Map(),completed:(_step,row)=>rows.push(row.peak),open:group=>{
+    open:group=>{
       const meter=host.scopeMemoryPeak(group);return {charge:()=>0,peak:()=>meter.read(),close:()=>meter.close()};
     },
   });
   lease.attach(worker.group,256*2**20);
   worker.scope(process.execPath,['-e',''],{...env,NTS_GATE_CASE_LEASE_ADDRESS:b.receipt.address,NTS_GATE_CASE_LEASE_ID:b.receipt.id});
   let socket:Socket|undefined;
-  t.after(async()=>{socket?.end('ready\n');worker.close();run.close();await Promise.allSettled([worker.closed,run.closed]);lease.close(false);});
+  t.after(async()=>{socket?.end('ready\n');worker.close();run.close();await Promise.allSettled([worker.closed,run.closed]);lease.close();});
   worker.close();run.close();socket=await b.requested;
   let finished=false;void run.closed.then(()=>{finished=true;});
   await Promise.resolve();
@@ -53,7 +52,7 @@ test('a slow live broker retains the worker and its parent until the last peak i
   const packet=JSON.parse(readFileSync(env.NTS_HOST_OBSERVATIONS!,'utf8'));packet.scopePeak.bytes=96*2**20;
   writeFileSync(env.NTS_HOST_OBSERVATIONS!,JSON.stringify(packet));
   lease.retire(worker.group);socket.end('ready\n');await worker.closed;await run.closed;lease.close();
-  assert.deepEqual(rows,[96*2**20]);
+  assert.equal(lease.peak,96*2**20,'the retired scope\'s final peak is the case\'s');
   assert.throws(()=>host.cgroupCharge(worker.group),CgroupDeparted);assert.throws(()=>host.cgroupCharge(run.group),CgroupDeparted);
 });
 

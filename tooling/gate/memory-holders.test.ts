@@ -1,6 +1,6 @@
 // The holders census as a pure reading of supplied observations: which
-// cgroups hold the machine's memory, and how much of each the ledger's
-// admitted jobs account for.
+// cgroups hold the machine's memory, and how much of each the started jobs
+// account for.
 //
 //   node --test tooling/gate/memory-holders.test.ts
 import assert from 'node:assert/strict';
@@ -52,7 +52,7 @@ const BORROWER:HeldJob={id:'borrower',what:'oracle dependency capture',priority:
   parts:[{group:at('nts.slice/nts-rqv3ya54j.slice/nts-rqv3ya54j-rgfmkb1if.slice/nts-sb7yqpxst.scope'),bytes:0.5*GiB}]};
 const DECIDE:HeldJob={id:'decide',what:'761-decide-v1',priority:'agent',parts:[{group:at('app.slice/nts-761-decide.service'),bytes:2.2*GiB}]};
 
-test('each cgroup is listed once, to a bounded depth, with what the ledger counts in it and what it does not',t=>{
+test('each cgroup is listed once, to a bounded depth, with what the started jobs hold in it and what it does not',t=>{
   const holders=memoryHolders(observed(t,CONTENDED),[RUN,BORROWER,DECIDE]);
   const row=(path:string)=>holders.rows.find(row=>row.cgroup===path);
   assert.equal(holders.root,SLICE);
@@ -63,47 +63,47 @@ test('each cgroup is listed once, to a bounded depth, with what the ledger count
   ].sort(),'slices expand one level: a run root is a row, its steps are not');
   const run=row(at('nts.slice/nts-rqv3ya54j.slice'))!;
   assert.deepEqual(run.jobs.map(job=>[job.id,job.bytes]),[['run',8.4*GiB],['borrower',0.5*GiB]],'a run root inside nts.slice holds its run and the borrower inside it');
-  assert.equal(run.ledgered_bytes,8.9*GiB);
-  assert.equal(Math.round(run.unledgered_bytes/MiB),Math.round(0.1*GiB/MiB));
+  assert.equal(run.started_bytes,8.9*GiB);
+  assert.equal(Math.round(run.other_bytes/MiB),Math.round(0.1*GiB/MiB));
   assert.deepEqual(row(at('app.slice/nts-822-check.service'))!.jobs.map(job=>job.id),['run'],'the runner is counted where it lives');
-  assert.equal(row(at('app.slice/tmux-spawn-agent.scope'))!.ledgered_bytes,0);
-  assert.equal(row(at('app.slice/tmux-spawn-agent.scope'))!.unledgered_bytes,0.9*GiB);
+  assert.equal(row(at('app.slice/tmux-spawn-agent.scope'))!.started_bytes,0);
+  assert.equal(row(at('app.slice/tmux-spawn-agent.scope'))!.other_bytes,0.9*GiB);
   assert.equal(Math.round(row(at('app.slice'))!.charge_bytes/MiB),Math.round(1.5*GiB/MiB),"an expanded slice keeps what its children do not hold");
   assert.equal(Math.round(row(at('nts.slice'))!.charge_bytes),0,'nothing beyond its children');
-  assert.equal(row(at('nts.slice/nts-sunledgered.scope'))!.unledgered_bytes,GiB);
+  assert.equal(row(at('nts.slice/nts-sunledgered.scope'))!.other_bytes,GiB);
   const charged=holders.rows.reduce((sum,row)=>sum+row.charge_bytes,0);
   assert.equal(Math.round((holders.elsewhere_bytes+charged)/MiB),20*1024,'rows and the remainder make up what is not available');
   assert.deepEqual(holders.unplaced,[]);
 });
 
-test('every ledgered byte is attributed once, to the deepest row that holds it',t=>{
+test('every byte of a started job is attributed once, to the deepest row that holds it',t=>{
   const host=observed(t,CONTENDED);
   const holders=memoryHolders(host,[RUN,BORROWER,DECIDE]);
-  const ledgered=holders.rows.reduce((sum,row)=>sum+row.ledgered_bytes,0);
+  const ledgered=holders.rows.reduce((sum,row)=>sum+row.started_bytes,0);
   const supplied=[RUN,BORROWER,DECIDE].flatMap(job=>job.parts).reduce((sum,part)=>sum+part.bytes,0);
   assert.equal(ledgered,supplied,'nested rows (nts.slice and its run root) never both count a part');
-  assert.equal(holders.rows.find(row=>row.cgroup===at('nts.slice'))!.ledgered_bytes,0,'the enclosing slice counts nothing its run root holds');
+  assert.equal(holders.rows.find(row=>row.cgroup===at('nts.slice'))!.started_bytes,0,'the enclosing slice counts nothing its run root holds');
   // A part directly in an expanded slice belongs to that slice's own row.
   const direct=memoryHolders(host,[{id:'direct',what:'in the slice itself',priority:'full-check',parts:[{group:at('app.slice'),bytes:GiB}]}]);
   assert.deepEqual(direct.rows.find(row=>row.cgroup===at('app.slice'))!.jobs.map(job=>job.id),['direct']);
-  // Bytes in no listed cgroup stay ledgered, and are named so.
+  // Bytes in no listed cgroup stay a started job's, and are named so.
   const away=memoryHolders(host,[{id:'away',what:'elsewhere',priority:'landing',parts:[{group:'/system.slice/x.service',bytes:GiB},{group:null,bytes:MiB}]}]);
   assert.deepEqual(away.unplaced.map(job=>[job.id,job.bytes]),[['away',GiB+MiB]]);
 });
 
-test('the wait line names the top holders, ledgered with their jobs or unledgered, and the remainder',t=>{
+test('the wait line names the top holders, with their started jobs or unattributed, and the remainder',t=>{
   const holders=memoryHolders(observed(t,CONTENDED),[RUN,BORROWER,DECIDE]);
   const line=describeHolders(holders,4);
   assert.match(line,/^memory: held now, of 20\.0 GiB not available: /);
-  assert.match(line,/nts\.slice\/nts-rqv3ya54j\.slice 9\.0 GiB: ledgered 8\.4 GiB agent gate run here-804bfdae9fac, 512\.0 MiB agent oracle dependency capture; 102\.4 MiB unledgered/);
-  assert.match(line,/app\.slice\/nts-761-decide\.service 2\.5 GiB: ledgered 2\.2 GiB agent 761-decide-v1; 307\.2 MiB unledgered/);
-  assert.match(line,/app\.slice 1\.5 GiB unledgered/);
-  assert.match(line,/nts\.slice\/nts-sunledgered\.scope 1\.0 GiB unledgered/);
+  assert.match(line,/nts\.slice\/nts-rqv3ya54j\.slice 9\.0 GiB: started 8\.4 GiB agent gate run here-804bfdae9fac, 512\.0 MiB agent oracle dependency capture; 102\.4 MiB unattributed/);
+  assert.match(line,/app\.slice\/nts-761-decide\.service 2\.5 GiB: started 2\.2 GiB agent 761-decide-v1; 307\.2 MiB unattributed/);
+  assert.match(line,/app\.slice 1\.5 GiB unattributed/);
+  assert.match(line,/nts\.slice\/nts-sunledgered\.scope 1\.0 GiB unattributed/);
   assert.doesNotMatch(line,/tmux-spawn-agent/,'only the top four');
   assert.match(line,/; \d+\.\d (G|M)iB outside these cgroups \(system, kernel, caches\)$/);
   const rows=describeHolderRows(holders);
   assert.equal(rows[0],'  held now, of 20.0 GiB not available:');
-  assert.match(rows.join('\n'),/tmux-spawn-agent\.scope  unledgered/);
+  assert.match(rows.join('\n'),/tmux-spawn-agent\.scope  unattributed/);
   assert.match(rows.at(-1)!,/outside these cgroups/);
 });
 
