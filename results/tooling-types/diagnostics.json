@@ -280,9 +280,6 @@
         "tooling/census/checker-pin.test.ts",
         "tooling/census/checker-pin.ts",
         "tooling/census/conformance262.ts",
-        "tooling/census/contents-report.test.ts",
-        "tooling/census/contents-report.ts",
-        "tooling/census/contents.ts",
         "tooling/census/definitions.ts",
         "tooling/census/erased-calls.ts",
         "tooling/census/fixtures/resident-serial.ts",
@@ -299,8 +296,6 @@
         "tooling/census/materialise262.ts",
         "tooling/census/messages.ts",
         "tooling/census/native-output.test.ts",
-        "tooling/census/node-deps-cost.ts",
-        "tooling/census/node-deps-target-cost.ts",
         "tooling/census/node-refusals.ts",
         "tooling/census/observation-text.test.ts",
         "tooling/census/outcome-transition.test.ts",
@@ -1348,9 +1343,6 @@
         "tooling/census/audit.test.ts": 3,
         "tooling/census/audit.ts": 14,
         "tooling/census/conformance262.ts": 145,
-        "tooling/census/contents-report.test.ts": 15,
-        "tooling/census/contents-report.ts": 1,
-        "tooling/census/contents.ts": 10,
         "tooling/census/definitions.ts": 15,
         "tooling/census/erased-calls.ts": 61,
         "tooling/census/fixtures/resident-worker.ts": 15,
@@ -1360,8 +1352,6 @@
         "tooling/census/harness.ts": 3,
         "tooling/census/messages.ts": 25,
         "tooling/census/native-output.test.ts": 1,
-        "tooling/census/node-deps-cost.ts": 6,
-        "tooling/census/node-deps-target-cost.ts": 44,
         "tooling/census/outcome-transition.test.ts": 2,
         "tooling/census/output-checkpoint.test.ts": 1,
         "tooling/census/output-oracle.ts": 1,
@@ -1492,7 +1482,7 @@
         "tooling/gate/oracle-records.test.ts": 2,
         "tooling/gate/owed-range.test.ts": 12,
         "tooling/gate/owed-range.ts": 18,
-        "tooling/gate/owed.mjs": 168,
+        "tooling/gate/owed.mjs": 167,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
         "tooling/gate/run.mjs": 133,
@@ -1522,7 +1512,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:02674b331e017ab703cb8a8d6949298f01864e86d3b6fff3d7d0f38c91ff4e30"
+      "source": "sha256:869efe8d797e889d4bf5aad20ff6f26776b25e2b0aea30face6cf43462b5b366"
     }
   }
 }
