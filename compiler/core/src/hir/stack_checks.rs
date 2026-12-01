@@ -214,10 +214,10 @@ enum Edges<'a> {
 ///   slot ([`Program::slot_targets`], the complete list): an overridden
 ///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
 ///   reads it as every body with an object receiver.
-/// - **a C function** every body C can call back: a closure's `call`
-///   through a bridge (the closure slot, [`super::closure_call_slot`], which
-///   is the first slot only in a program with no override), and the
-///   conversions a bridge runs.
+/// - **a C function** every body C can call back: any closure's body,
+///   whose `call` a bridge runs, and the conversions a bridge runs. Not the
+///   first slot's methods: that is the closure slot only in a program with
+///   no override.
 /// - **a runtime call handed an object** every printer the runtime can enter
 ///   (`nts_value_to_string` and the other conversions of a value whose class
 ///   is not known). The runtime calls program code in no other way on the
@@ -312,30 +312,6 @@ impl Cycles {
                 .into_iter()
                 .collect()
         };
-        let receivers = matches!(edges, Edges::Lowered { .. }).then(|| Receivers::of(program));
-        let bridged: Vec<usize> = match &receivers {
-            // A bridge calls a closure's first method; the closures' tables
-            // are not complete yet.
-            Some(receivers) => receivers.closures.as_slice(),
-            None => slots
-                .get(&super::closure_call_slot(program))
-                .map_or(&[][..], Vec::as_slice),
-        }
-        .iter()
-        .copied()
-        .chain(program.funcs.iter().flat_map(|func| {
-            func.values.iter().flat_map(|op| match &op.kind {
-                OpKind::NativeBridge { bridging, .. } => bridging
-                    .converted
-                    .iter()
-                    .filter_map(|converted| names.get(&converted.function).copied())
-                    .collect(),
-                _ => Vec::new(),
-            })
-        }))
-        .collect::<FxHashSet<_>>()
-        .into_iter()
-        .collect();
         let mut bodies: FxHashMap<TypeId, Vec<usize>> = FxHashMap::default();
         for (at, func) in program.funcs.iter().enumerate() {
             if let Some(HirType::Managed(ManagedType::Object(ty))) =
@@ -345,6 +321,26 @@ impl Cycles {
                 bodies.entry(*ty).or_default().push(at);
             }
         }
+        let receivers = matches!(edges, Edges::Lowered { .. }).then(|| Receivers::of(program));
+        // A bridge calls a closure's `call`: any closure's body, whichever
+        // slot its table puts it in.
+        let bridged: Vec<usize> = bodies
+            .values()
+            .flatten()
+            .copied()
+            .chain(program.funcs.iter().flat_map(|func| {
+                func.values.iter().flat_map(|op| match &op.kind {
+                    OpKind::NativeBridge { bridging, .. } => bridging
+                        .converted
+                        .iter()
+                        .filter_map(|converted| names.get(&converted.function).copied())
+                        .collect(),
+                    _ => Vec::new(),
+                })
+            }))
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .collect();
         let mut cycles = Self {
             names,
             called: super::fields::called_closure_classes(program),
