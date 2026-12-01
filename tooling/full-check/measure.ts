@@ -25,9 +25,9 @@ import {fullOwned} from '../census/full-plan.ts';
 import {refusalCeilingIdentity} from "../census/profile-refusal-pairs.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { LANDING_HOME } from "../landing/queue.ts";
-import { committedInventory, hasInventoryWriters, treeOf } from "../landing/git.ts";
+import { committedInventory, hasInventoryWriters, INVENTORY_PATHS, treeOf } from "../landing/git.ts";
 import { FULL_GATE_RECORD, fullGateRetirements, parseFullGateRecord, restoreFullGateAllowances } from "../gate/full-gate-census.ts";
-import { checkedInventoryOutput, INVENTORY_POLICY, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { checkedInventoryOutput, INVENTORY_POLICY, INVENTORY_POLICY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { inventoryPolicyPath } from "../landing/inventories.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import {withCargoConfigurationSync} from '../gate/cargo.ts';
@@ -529,6 +529,20 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
   const pinned = join(controller, "tooling/gate/pinned.sh");
   const host=()=>options.host??hostObservations({...options.env??process.env,...options.owned});
   const pin=options.pin??nodePin;
+  const source = { root: controller, env: options.env };
+  const git = new Git(controller, options.env);
+  const policyForCandidate = (commit: string, steps: readonly string[], policy: InventoryPolicy): InventoryPolicy => {
+    if (!steps.includes("tooling-types") || !hasInventoryWriters(source, commit)) return policy;
+    const reader = "tooling/gate/landing-inventory-output.ts";
+    const scoped = git.try(["grep", "-qF", "export const INVENTORY_POLICY_STEPS =", commit, "--", reader]);
+    if (scoped.status === 0) return policy;
+    if (scoped.status !== 1) throw Error(`could not identify the inventory policy reader at ${commit}: ${scoped.stderr.trim()}`);
+    // Historical readers treat a census policy as a gate-wide grant. Give those
+    // readers the same diagnostic record they would have read at this commit.
+    // Remove this once all supported culprit replay bases support policy scopes.
+    const types = committedInventory(source, commit, INVENTORY_PATHS["tooling-types"]);
+    return { ...policy, baseline: { ...policy.baseline, "tooling-types": types } };
+  };
   const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countSeed = false, inventory?: InventoryPolicy) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
@@ -637,7 +651,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const inventoryEnvironment: Record<string, string> = {};
       if (inventory) {
         const policy = inventoryPolicyPath(run);
-        versionedRecord(policy, 1, { version: 1, ...inventory });
+        versionedRecord(policy, 1, { version: 1, ...policyForCandidate(commit, steps, inventory) });
         inventoryEnvironment[INVENTORY_POLICY] = policy;
       }
       const measure = fileURLToPath(new URL("./measure-command.ts", import.meta.url));
@@ -678,16 +692,14 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     return readMeasuredRun(run, commit, steps, result);
   };
   const censusPolicy = (commit: string, culprits: readonly string[], rank: Priority): InventoryPolicy => {
-    const source = { root: controller, env: options.env };
     const observe = (revision: string) => {
       const baseline = committedInventory(source, revision, FULL_GATE_RECORD);
       const seen = measure(revision, ["gate-inputs"], "inventory-revert", undefined, rank, undefined, undefined,
-        { baseline: { "gate-inputs": baseline }, emit: true, observe: true });
+        { [INVENTORY_POLICY_STEPS]: ["gate-inputs"], baseline: { "gate-inputs": baseline }, emit: true, observe: true });
       if (seen.verdict !== "green") throw Error(`could not observe gate-inputs at ${revision}: ${seen.reason ?? seen.reasons["gate-inputs"] ?? seen.verdict}; logs ${seen.run}`);
       try { return checkedInventoryOutput(seen.run, "gate-inputs").body; }
       catch (error) { throw Error(`no read-only census at ${revision}: ${String(error)}; logs ${seen.run}`); }
     };
-    const git = new Git(controller, options.env);
     let baseline = committedInventory(source, commit, FULL_GATE_RECORD);
     const unavailable: string[] = [];
     for (const culprit of culprits) {
@@ -703,7 +715,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     }
     const unavailableRevert = unavailable.join("; ");
     if (unavailableRevert) log(unavailableRevert);
-    return { baseline: { "gate-inputs": baseline }, emit: true, ...(unavailableRevert ? { unavailableRevert } : {}) };
+    return { [INVENTORY_POLICY_STEPS]: ["gate-inputs"], baseline: { "gate-inputs": baseline }, emit: true, ...(unavailableRevert ? { unavailableRevert } : {}) };
   };
   return {
     // The commit's own lists, read in the tree pinned.sh sets up for it
