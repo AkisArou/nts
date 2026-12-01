@@ -512,16 +512,6 @@ export const RULES = [
     arms: [{ kind: "answers", asks: "does the standalone native wrapper still run its real fixture", run: "run the changed React native wrapper or tooling/sweep/probe.sh with one focused program from the committed tree" }],
   },
   {
-    name: "the bundled dependency cost recorder",
-    when: p => /^tooling\/census\/node-deps-(?:target-)?cost\.ts$/.test(p),
-    steps: ["tooling"],
-    settled: true, // Standalone measured sitting, not a gate entry point.
-    arms: [
-      { kind: "valid", asks: "does the retained crypto cost sitting execute and validate its real native program", run: "nice -n 19 taskset -c 0-3,6-31 node tooling/census/node-deps-cost.ts <release nts> <baseline release nts> <fresh directory>" },
-      { kind: "valid", asks: "does the retained cross-target cost sitting build and inspect its real native programs", run: "nice -n 19 taskset -c 0-3,6-31 node tooling/census/node-deps-target-cost.ts <release nts> <baseline release nts> <fresh directory>" },
-    ],
-  },
-  {
     name: "the standalone tooling load experiment",
     when: p => p === "tooling/gate/tooling-load.ts",
     settled: true,
