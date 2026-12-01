@@ -694,7 +694,7 @@ export type Decision = {
   ahead: number;
   /** Whether it could fit were every admitted job to end: one that could not holds nobody behind it. */
   fits: boolean;
-  /** Maximum whole reservation for this decision, including the bytes it can draw from an ancestor. */
+  /** Momentary room after admitted jobs end, including what the request can draw from an ancestor. */
   capacityBytes: number;
   /** What it draws on the unused part of the reservation it draws on (`drawsOn`): the queue is asked only for the rest. */
   drawnBytes: number;
@@ -762,7 +762,7 @@ export type Reservation = {
   readonly bytes: number;
   /** Outstanding grant protected for already-started work, returned first by shrink. */
   readonly drained: number;
-  /** A new observation of the enforcing ledger's whole-reservation ceiling, after an unfittable growth. */
+  /** Refresh the enforcing ledger's momentary room for a whole reservation after a shortfall. */
   growthCapacity?(): number;
   /** Whether the higher head is blocked by this owner's live charge or other work. */
   higherPriorityWait?(): { id:string; shortfallBytes:number; waitsForCharge:boolean } | null;

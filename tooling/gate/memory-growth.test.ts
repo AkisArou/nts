@@ -333,10 +333,13 @@ for(const barrier of [false,true])test(`a census waiting at the enforcing ceilin
 // the runner and ledger decide every width, ticket, withdrawal and verdict.
 async function ownedGrowth(t:TestContext,{
   holder=false,caseLease,standing=0,controllers=['tooling'],
-}:{holder?:boolean;caseLease?:number;standing?:number;controllers?:string[]}={}){
+  totalGiB=31,availableGiB=holder?20:17,runnerGiB=4,initialGiB=caseLease===undefined?20:18,
+  forecast=(slots:number)=>slots*2.5*GiB,withClippy=false,observeRoom=false,
+}:{holder?:boolean;caseLease?:number;standing?:number;controllers?:string[];
+  totalGiB?:number;availableGiB?:number;runnerGiB?:number;initialGiB?:number;forecast?:(slots:number)=>number;withClippy?:boolean;observeRoom?:boolean}={}){
   const root=newTestScratch('unfittable-gate-growth');
-  const available=(gibibytes:number)=>ownMemory(root,{totalKiB:31*2**20,availableKiB:gibibytes*2**20});
-  const env=available(31);
+  const available=(gibibytes:number)=>ownMemory(root,{totalKiB:totalGiB*2**20,availableKiB:Math.round(gibibytes*2**20)});
+  const env=available(totalGiB);
   declareOwnMembers(env,[process.pid]);
   const host=hostObservations(env);
   const ending=new AbortController(), reports:string[]=[];
@@ -348,31 +351,37 @@ async function ownedGrowth(t:TestContext,{
     rmSync(root,{recursive:true,force:true});
   });
   const options={env,everyMs:10,signal:ending.signal,report:(line:string)=>reports.push(line),
-    used:(entry:{what:string})=>entry.what==='holder'?5*GiB:4*GiB};
+    used:(entry:{what:string})=>(entry.what==='holder'?5:runnerGiB)*GiB};
   const row={name:'tests',slots:8,min:4,fe:false,elastic:false};
-  const starts:number[]=[],failures:string[]=[],cases:number[]=[];
+  const clippy=STEPS.find(step=>step.name==='clippy')!;
+  const fixed=withClippy?[row,clippy]:[row];
+  const byName=new Map([...fixed,...controllers.map(name=>({name,slots:8,min:1,fe:false,elastic:true}))].map(step=>[step.name,step]));
+  const starts:{name:string;slots:number}[]=[],failures:string[]=[],cases:number[]=[];
   const tok={waiting:caseLease===undefined?[]:controllers.map(step=>({step,bytes:caseLease,memory:{identity:{path:'large.test.ts'}}})),
     offers(){return this.waiting.values();}};
-  const running=new Map(controllers.map(name=>[name,{elastic:true,draining:false,want:0,extra:caseLease===undefined?4*GiB:standing,charge:standing}]));
+  const running=new Map(controllers.map(name=>[name,{elastic:true,draining:false,slots:0,want:0,extra:caseLease===undefined?4*GiB:standing,charge:standing}]));
   const context=createContext({
-    BY_NAME:new Map([row,...controllers.map(name=>({name,slots:8,min:1,fe:false,elastic:true}))].map(step=>[step.name,step])),
+    BY_NAME:byName,
     SLOTS:24,FRONTENDS:24,ELASTIC_CAP:6,FAIL_FAST:false,
-    tokenAddr:'owned',tok,gib,host,capacity:29*GiB,observedGrowthCapacity:undefined,growthCapacityAt:-Infinity,BLOCK:GiB,
+    tokenAddr:'owned',tok,gib,host,capacity:host.memory().totalBytes-SYSTEM_FLOOR_BYTES,observedGrowthCapacity:undefined,growthCapacityAt:-Infinity,BLOCK:GiB,
     stopping:false,preparing:false,summaryWritten:false,outrankedNow:false,drainReturn:null,growth:null,
-    pending:caseLease===undefined?[row.name]:[],running,auditPending:new Set(),diskAdmissions:new Map(),
+    pending:caseLease===undefined?fixed.map(step=>step.name):[],running,auditPending:new Set(),diskAdmissions:new Map(),
     withhold:0,withholdBytes:0,memoryWanted:0,phaseReturnBytes:0,memoryCheck:null,
     memoryRecord:{shrinks:0,growths:0,withdrawn:0,waited_s:0},
-    blockedBy:()=>null,preflight:()=>null,tiny:()=>false,width:()=>8,fixedReservation,
-    stepBytes:(_step:typeof row,slots:number)=>slots*2.5*GiB,tokenBytes:()=>GiB,
-    used:()=>({bytes:[...running.values()].reduce((sum,r)=>sum+r.extra,0),slots:0,elastic:running.size,riding:0,fe:0,locks:new Set()}),
+    blockedBy:()=>null,preflight:()=>null,tiny:()=>false,width:(name:string)=>byName.get(name)?.slots??8,fixedReservation,
+    rustTests:[],testForecast:(_step:typeof row,slots:number)=>({bytes:forecast(slots)}),tokenBytes:()=>GiB,
+    sizingPhase:(step:typeof row)=>{assert.equal(step.name,'clippy');return {bytes:3_164_602_368};},
+    used:()=>({bytes:[...running.values()].reduce((sum,r)=>sum+r.extra,0),slots:[...running.values()].reduce((sum,r)=>sum+r.slots,0),
+      elastic:running.size,riding:0,fe:0,locks:new Set()}),
     tokensOf:()=>0,sampleStep:()=>{},peakReservation,
+    account:()=>{},feedSteps:()=>{},publishToCome:()=>{},applyBound:()=>{},
     outranked:()=>false,noteSize:()=>{},lookAgain:()=>{},report:()=>{},setImmediate,Date,AbortController,reportMemoryFailure,
     process:{stderr:{write:(line:string)=>reports.push(line)}},
     done:()=>{context.summaryWritten=true;completed=true;},
     stop:(reason:string)=>{context.stopping=true;failure=reason;},
-    start:(_step:typeof row,slots:number)=>{
-      starts.push(slots);
-      running.set(row.name,{elastic:false,draining:false,want:0,extra:0,charge:0});
+    start:(step:typeof row,slots:number)=>{
+      starts.push({name:step.name,slots});
+      running.set(step.name,{elastic:false,draining:false,slots,want:0,extra:context.stepBytes(step,slots),charge:0});
       setImmediate(()=>{running.clear();schedule();});
     },
     finish:(_name:string,_verdict:string,reason:string)=>failures.push(reason),
@@ -384,9 +393,9 @@ async function ownedGrowth(t:TestContext,{
       }
     },
   });
-  for(const name of ['growthCeiling','observeGrowth','reserved','reservedForStarts','memoryRefusal','fittingWidth','admit',
+  for(const name of ['growthCeiling','observeGrowth','reserved','reservedForStarts','memoryRefusal','fittingWidth','stepBytes','admit',
     'tokenSlots','tokenAdmission','tokenFreeBytes','caseFootprint','tokenDemand','adjustMemory','schedule','wantMemory',
-    'standingGrant','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission','eligible']){
+    'standingGrant','returnIdleMargin','rejectUnfittableCases','rejectBlockedControllers','failAdmission','eligible','watchMemory']){
     context[name]=runInContext('('+policy(name)+')',context);
   }
   const schedule=context.schedule as ()=>void;
@@ -397,7 +406,7 @@ async function ownedGrowth(t:TestContext,{
       running.delete(name);tok.waiting=tok.waiting.filter(w=>w.step!==name);schedule();
     });
   }}});
-  reservation=await reserve({what:'gate runner',bytes:(caseLease===undefined?20:18)*GiB,priority:'culprit-search'},{
+  reservation=await reserve({what:'gate runner',bytes:initialGiB*GiB,priority:'culprit-search'},{
     ...options,observe:decision=>{
       if(decision.grows&&!decision.admitted)firstWait??=decision;
       context.observeGrowth(decision);
@@ -405,10 +414,11 @@ async function ownedGrowth(t:TestContext,{
   });
   context.reservation=reservation;
   if(holder)blocker=await reserve({what:'holder',bytes:6*GiB,priority:'culprit-search'},options);
-  available(holder?20:17);
+  available(availableGiB);
+  if(observeRoom)context.observedGrowthCapacity=reservation.growthCapacity!();
   schedule();
   const guard={timeoutMs:10_000,stopped:()=>failure};
-  return {starts,failures,cases,context,env,
+  return {starts,failures,cases,context,env,available,
     async wait(){await waitFor('the owned growth ticket to wait',()=>firstWait!==undefined,guard);assert.ok(firstWait);return firstWait;},
     async completed(){
       try{await waitFor('the owned gate runner to finish',()=>completed,guard);}
@@ -417,16 +427,86 @@ async function ownedGrowth(t:TestContext,{
     async endHolder(){blocker?.release();await blocker?.closed;available(25);}};
 }
 
-test('an unfittable 20 + 4 GiB growth runs the Rust tests at a narrower width and completes',async t=>{
+test('#1252: a 20 + 4 GiB growth on a 31 GiB machine narrows the Rust tests and completes',async t=>{
   const run=await ownedGrowth(t);
   const decision=await run.wait();
   assert.equal(decision.fits,false);
   assert.equal(decision.capacityBytes,19*GiB);
   await run.completed();
-  assert.deepEqual(run.starts,[6]);
+  assert.deepEqual(run.starts,[{name:'tests',slots:6}]);
   assert.deepEqual(run.failures,[]);
   assert.equal(run.context.memoryRecord.withdrawn,1);
   assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+test('#1252: a 24 GiB Rust tests forecast on a 31 GiB machine narrows to live room',async t=>{
+  const run=await ownedGrowth(t,{controllers:[],forecast:slots=>slots*3*GiB});
+  assert.equal((await run.wait()).capacityBytes,19*GiB);
+  await run.completed();
+  assert.deepEqual(run.starts,[{name:'tests',slots:6}]);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.withdrawn,1);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+for(const withClippy of [false,true])test(`Rust tests wait at 8.7 GiB${withClippy?' while clippy starts':''} and run after unledgered memory raises room to 9.5 GiB`,async t=>{
+  const narrowest=9*GiB-2*MiB;
+  const run=await ownedGrowth(t,{controllers:[],initialGiB:1,runnerGiB:0,availableGiB:10.7,withClippy,
+    forecast:slots=>narrowest+(slots-1)*GiB});
+  const decision=await run.wait();
+  assert.equal(decision.fits,false);
+  assert.equal(gib(decision.capacityBytes),'8.7 GiB');
+  const beforeRelease=withClippy?[{name:'clippy',slots:6}]:[];
+  // The measured clippy forecast rounds the run's grant from 1 to 3 GiB.
+  const exactGrowth=narrowest-(withClippy?3:1)*GiB;
+  const getExactTicket=()=>readLedger(run.env.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.bytes===exactGrowth);
+  if(withClippy)await waitFor('clippy to start before the release',()=>run.starts.length>0,{timeoutMs:10_000});
+  try{
+    await waitFor('the exact narrowest growth to wait',()=>getExactTicket()!==undefined,{timeoutMs:10_000});
+  }catch(error){
+    const waiting=readLedger(run.env.NTS_MEMORY_LEDGER).waiting.map(entry=>entry.bytes);
+    throw Error(`held ${run.context.reservation.bytes}; waiting for growths ${waiting.join(', ')}; starts ${JSON.stringify(run.starts)}`,{cause:error});
+  }
+  assert.deepEqual(run.starts,beforeRelease);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.growths,withClippy?1:0);
+  assert.equal(getExactTicket()?.fits,false);
+  run.available(11.5);
+  await run.completed();
+  assert.deepEqual(run.starts,[...beforeRelease,{name:'tests',slots:1}]);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.withdrawn,1,'only the oversized ticket is withdrawn');
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+});
+
+test('Rust tests retain their minimum from a 15 GiB grant while waiting at 8.7 GiB',async t=>{
+  const narrowest=9*GiB-2*MiB;
+  const run=await ownedGrowth(t,{controllers:[],initialGiB:15,runnerGiB:0,availableGiB:10.7,observeRoom:true,
+    forecast:slots=>narrowest+(slots-1)*GiB});
+  assert.equal(gib(run.context.observedGrowthCapacity),'8.7 GiB');
+  assert.deepEqual(run.starts,[]);
+  assert.equal(run.context.reservation.bytes,9*GiB,'shrink returns excess and keeps the width-one grant');
+  const ledger=()=>readLedger(run.env.NTS_MEMORY_LEDGER);
+  await waitFor('the retained 9 GiB grant to reach the ledger',()=>ledger().admitted[0]?.bytes===9*GiB,{timeoutMs:10_000});
+  assert.deepEqual(ledger().waiting,[]);
+  run.available(11.5);
+  run.context.watchMemory();
+  await run.completed();
+  assert.deepEqual(run.starts,[{name:'tests',slots:1}]);
+  assert.deepEqual(run.failures,[]);
+  assert.equal(run.context.memoryRecord.growths,0,'the retained grant covers the start');
+});
+
+test('Rust tests above capacity minus the system floor are refused by name before asking to grow',async t=>{
+  const run=await ownedGrowth(t,{controllers:[],initialGiB:1,runnerGiB:0,availableGiB:10.7,forecast:()=>30*GiB});
+  await run.completed();
+  assert.deepEqual(run.starts,[]);
+  assert.deepEqual(run.failures,[
+    `memory: tests needs ${gib(30*GiB)} (${30*GiB} bytes) at its narrowest; only ${gib(29*GiB)} (${29*GiB} bytes) can ever fit above the system floor`,
+  ]);
+  assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
+  assert.equal(run.context.memoryRecord.growths,0);
+  assert.equal(run.context.memoryRecord.withdrawn,0);
 });
 
 test('a growth that fits after an admitted holder ends waits and starts at its original width',async t=>{
@@ -438,29 +518,27 @@ test('a growth that fits after an admitted holder ends waits and starts at its o
   assert.equal(readLedger(run.env.NTS_MEMORY_LEDGER).waiting.find(entry=>entry.id===decision.id)?.bytes,4*GiB);
   await run.endHolder();
   await run.completed();
-  assert.deepEqual(run.starts,[8]);
+  assert.deepEqual(run.starts,[{name:'tests',slots:8}]);
   assert.deepEqual(run.failures,[]);
   assert.equal(run.context.memoryRecord.withdrawn,0);
 });
 
 test('a single case above the ceiling fails its step by name with both sizes',async t=>{
-  const run=await ownedGrowth(t,{caseLease:22*GiB});
-  assert.equal((await run.wait()).fits,false);
+  const run=await ownedGrowth(t,{caseLease:22*GiB,totalGiB:21});
   await run.completed();
   assert.deepEqual(run.starts,[]);
   assert.deepEqual(run.failures,[
-    `memory: tooling case large.test.ts needs ${gib(22*GiB)} (${22*GiB} bytes) at its narrowest; only ${gib(19*GiB)} (${19*GiB} bytes) can fit after admitted work ends`,
+    `memory: tooling case large.test.ts needs ${gib(22*GiB)} (${22*GiB} bytes) at its narrowest; only ${gib(19*GiB)} (${19*GiB} bytes) can ever fit above the system floor`,
   ]);
   assert.deepEqual(readLedger(run.env.NTS_MEMORY_LEDGER).waiting,[]);
 });
 
 test('a 19 GiB case with a 128 MiB controller fails by its total footprint',async t=>{
-  const run=await ownedGrowth(t,{caseLease:19*GiB,standing:128*MiB});
-  assert.equal((await run.wait()).capacityBytes,19*GiB);
+  const run=await ownedGrowth(t,{caseLease:19*GiB,standing:128*MiB,totalGiB:21});
   await run.completed();
   assert.deepEqual(run.cases,[]);
   assert.deepEqual(run.failures,[
-    `memory: tooling case large.test.ts needs ${gib(19*GiB+128*MiB)} (${19*GiB+128*MiB} bytes) at its narrowest (19.0 GiB lease, 128.0 MiB standing grant); only ${gib(19*GiB)} (${19*GiB} bytes) can fit after admitted work ends`,
+    `memory: tooling case large.test.ts needs ${gib(19*GiB+128*MiB)} (${19*GiB+128*MiB} bytes) at its narrowest (19.0 GiB lease, 128.0 MiB standing grant); only ${gib(19*GiB)} (${19*GiB} bytes) can ever fit above the system floor`,
   ]);
 });
 
@@ -474,8 +552,7 @@ test('a case starts when its lease and controller together equal the ceiling',as
 
 test('two idle controllers above the ceiling release one footprint and run the surviving lease',async t=>{
   const lease=19*GiB-128*MiB;
-  const run=await ownedGrowth(t,{caseLease:lease,standing:128*MiB,controllers:['tooling','program-oracles']});
-  assert.equal((await run.wait()).capacityBytes,19*GiB);
+  const run=await ownedGrowth(t,{caseLease:lease,standing:128*MiB,controllers:['tooling','program-oracles'],totalGiB:21});
   await run.completed();
   assert.deepEqual(run.cases,[lease]);
   assert.equal(run.failures.length,1);
@@ -509,7 +586,7 @@ for(const spent of [false,true])test(`combined controller admission ${spent?'exc
     slots:pool.total,fe:0,
   });
   const context=createContext({
-    running,used,BY_NAME:rows,tok:pool,growthCeiling:()=>19*GiB,reserved:()=>19*GiB,
+    running,used,BY_NAME:rows,tok:pool,capacity:19*GiB,growthCeiling:()=>19*GiB,reserved:()=>19*GiB,
     SLOTS:2,FRONTENDS:2,outranked:()=>false,outrankedNow:false,withhold:0,withholdBytes:0,tokenAddr:'owned',
     tokenBytes:()=>128*MiB,tokensOf:(name:string)=>pool.held.get(name)??0,sampleStep:()=>{},peakReservation,
     stopping:false,gib,process:{stderr:{write:()=>{}}},wantMemory:()=>{},
@@ -931,7 +1008,7 @@ test('phase growth is acknowledged only after admission and verified kernel boun
     running:new Map([['step',running]]), sampleStep:()=>{}, grantOf:grant, runawayBound:(bytes:number)=>2 * bytes,
     nearGrant:()=>0, used:()=>({bytes:grant()}), reserved:()=>reserved, stopping:false,
     phaseRecord:()=>({ended_at:'verified'}), phaseReturnBytes:0, process:{stderr:{write:()=>{}}},
-    gib:String, caseCosts:null, stop:assert.fail, isCommandExit:()=>false, setImmediate:()=>{}, schedule:()=>{},growthCeiling:()=>32*GiB,
+    gib:String, caseCosts:null, stop:assert.fail, isCommandExit:()=>false, setImmediate:()=>{}, schedule:()=>{},capacity:32*GiB,
   });
   const advance = runInContext('('+policy('advancePhases')+')', context) as () => void;
   advance();
