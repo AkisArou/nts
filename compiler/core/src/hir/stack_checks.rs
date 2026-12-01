@@ -209,13 +209,15 @@ enum Edges<'a> {
 ///   direct by
 ///   ([`fields::resolved_closure_calls`](super::fields::resolved_closure_calls)),
 ///   and any other every implementation its slot holds; [`Edges::Lowered`]
-///   reads it as every closure's body ([`Receivers`]).
+///   reads one it cannot resolve as every closure's body ([`Receivers`]).
 /// - **a virtual call** every implementation the class tables hold for its
 ///   slot ([`Program::slot_targets`], the complete list): an overridden
 ///   method, and `next` on an `Iterator` a `for-of` drives. [`Edges::Lowered`]
 ///   reads it as every body with an object receiver.
-/// - **a C function** every body C can call back: a closure's first method
-///   through a bridge, and the conversions a bridge runs.
+/// - **a C function** every body C can call back: a closure's `call`
+///   through a bridge (the closure slot, [`super::closure_call_slot`], which
+///   is the first slot only in a program with no override), and the
+///   conversions a bridge runs.
 /// - **a runtime call handed an object** every printer the runtime can enter
 ///   (`nts_value_to_string` and the other conversions of a value whose class
 ///   is not known). The runtime calls program code in no other way on the
@@ -245,8 +247,9 @@ struct Cycles {
 /// and the interface adapters are written after its classes are laid out. Each
 /// of those forwards to a body that already exists and takes the receiver the
 /// table dispatches on. So a closure call enters every body whose receiver is
-/// a closure, and a virtual call every body whose receiver is any other
-/// object -- including the raising copies of both.
+/// a closure, unless its receiver can hold only one (the resolution the
+/// prepared program reads too), and a virtual call every body whose receiver
+/// is any other object -- including the raising copies of both.
 struct Receivers {
     closures: Vec<usize>,
     objects: Vec<usize>,
@@ -312,7 +315,9 @@ impl Cycles {
             // A bridge calls a closure's first method; the closures' tables
             // are not complete yet.
             Some(receivers) => receivers.closures.as_slice(),
-            None => slots.get(&0).map_or(&[][..], Vec::as_slice),
+            None => slots
+                .get(&super::closure_call_slot(program))
+                .map_or(&[][..], Vec::as_slice),
         }
         .iter()
         .copied()
@@ -329,13 +334,10 @@ impl Cycles {
         .collect::<FxHashSet<_>>()
         .into_iter()
         .collect();
-        let resolved = match edges {
-            Edges::Prepared => super::fields::resolved_closure_calls(program)
-                .into_iter()
-                .filter_map(|(call, name)| Some((call, *names.get(&name)?)))
-                .collect(),
-            Edges::Lowered { .. } => FxHashMap::default(),
-        };
+        let resolved = super::fields::resolved_closure_calls(program)
+            .into_iter()
+            .filter_map(|(call, name)| Some((call, *names.get(&name)?)))
+            .collect();
         let mut cycles = Self {
             names,
             resolved,
@@ -368,7 +370,10 @@ impl Cycles {
         };
         match (callee, &self.receivers) {
             (Callee::Direct(name), _) => self.names.get(name).map_or(&[], std::slice::from_ref),
-            (Callee::Closure { .. }, Some(receivers)) => &receivers.closures,
+            (Callee::Closure { .. }, Some(receivers)) => self
+                .resolved
+                .get(&(at, value))
+                .map_or(&receivers.closures[..], std::slice::from_ref),
             (Callee::Virtual { .. }, Some(receivers)) => &receivers.objects,
             (Callee::Closure { slot }, None) => self
                 .resolved
