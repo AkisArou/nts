@@ -1,6 +1,6 @@
 measure	phase	subject_or_order	observed	ledger_counterfactual	coverage
 landing	trial-day	wall median all/landed/max s	612.500 / 613.000 / 1090.000	missing	44 / 39 timed/landed
-landing	trial-day	first three minutes with a two-sample agent span / full run pairs	32 / 41	missing	rank samples / gate pressure receipts
+landing	trial-day	first three minutes with a two-sample agent span / full run pairs	33 / 42	missing	rank samples / gate pressure receipts
 kernel	trial-day	memcg events/victims; global events/victims; other constraints	1108 / 1471 / 0 / 0 / 0	missing	kernel journal; victims deduplicated
 PSI	trial-day	host some/full s, peak full avg10 %, high events	443.375 / 293.563 / 8.670 / missing	missing	7736 samples, 77350.001 s
 PSI	trial-day	landing some/full s, peak full avg10 %, high events	170.965 / 69.530 / 5.950 / 1380	missing	7736 samples, 77350.001 s
@@ -51,53 +51,61 @@ wait	trial-day	live full-check ≥8 GiB · count/total/max s	0 / 0.000 / missing
 wait	trial-day	live full-check unknown GiB · count/total/max s	2 / 88.043 / 86.926	0 / missing	8 starts
 wait	trial-day	enforcing completed / observed waiting / completed ≥1 s total	0 / 0 / 0.000	missing	retained shared enforcing history has no file for this day
 wait	trial-day	shadow would-wait IDs without a sampled-day start	missing	270 / missing	distinct IDs
-overlap	trial-day	heavy pairs / two agent jobs / linked growth requests	32 / 0 / 67	missing	62 heavy starts with lifespan evidence; 0 missing an end
+overlap	trial-day	heavy pairs / two agent jobs / linked growth requests	39 / 0 / 81	missing	70 heavy starts with lifespan evidence; 0 missing an end
 p90	trial-day	whole / other landing peak records	44 / 50	missing	whole-landing format, other rows are landing rank
 p90	trial-day	recorded p90 versus reconstructed: same	12573	missing	guard receipt and eligible peaks
 private growth	trial-day	bracketed open entries / lower reading would cross floor	8527 / 2015	missing	same owner and request ID in both neighboring snapshots
-lifecycle	trial-day	production full-check runs / standalone outcomes / ends after cutoff	48 / 47 / 1	missing	47 standalone outcomes including one after cutoff, plus one bench-build summary
+lifecycle	trial-day	production runs / unit launches / durable outcomes / no admission	49 / 48 / 48 / 1	missing	One outcome after cutoff. 92f5b1b4 held with no shared admission.
+overlap PSI	trial-day	pairs with both work cgroup spans	31	missing	same boot and inode within pair
 worker PSI	trial-day	worst sampled agent run full / coverage s	5.660 / 620.000	missing	926 agent request spans with two samples
-landing PSI	trial-day	worst sampled work cgroup full / coverage s	4.629 / 679.991	missing	32 landing work cgroups with two samples
-heavy wait	trial-day	landing paired median/max s	0.1425889125000001 / 0.32395090300007723	missing	22 / 22 with wait / jobs
-heavy wait	trial-day	landing unpaired median/max s	0.15052445899999975 / 0.2766622689999999	missing	15 / 15 with wait / jobs
-heavy wait	trial-day	culprit-search paired median/max s	0.0642003485 / 1.1667125329999999	missing	10 / 10 with wait / jobs
-heavy wait	trial-day	culprit-search unpaired median/max s	0.04116609400000001 / 0.048475352	missing	2 / 2 with wait / jobs
-heavy wait	trial-day	agent paired median/max s	0.12597848399999997 / 0.13157567900000003	missing	3 / 8 with wait / jobs
-heavy wait	trial-day	agent unpaired median/max s	missing / missing	missing	0 / 2 with wait / jobs
-heavy wait	trial-day	full-check paired median/max s	0.15723249000000003 / 86.92611983399999	missing	3 / 3 with wait / jobs
+landing PSI	trial-day	worst sampled work cgroup full / coverage s	4.629 / 679.991	missing	33 landing work cgroups with two samples
+heavy wait	trial-day	landing paired median/max s	0.145 / 0.324	missing	24 / 24 with wait / jobs
+heavy wait	trial-day	landing unpaired median/max s	0.149 / 0.277	missing	16 / 16 with wait / jobs
+heavy wait	trial-day	culprit-search paired median/max s	0.058 / 1.167	missing	12 / 12 with wait / jobs
+heavy wait	trial-day	culprit-search unpaired median/max s	missing / missing	missing	0 / 0 with wait / jobs
+heavy wait	trial-day	agent paired median/max s	0.126 / 96.852	missing	7 / 12 with wait / jobs
+heavy wait	trial-day	agent unpaired median/max s	0.105 / 0.105	missing	1 / 3 with wait / jobs
+heavy wait	trial-day	full-check paired median/max s	0.157 / 86.926	missing	3 / 3 with wait / jobs
 heavy wait	trial-day	full-check unpaired median/max s	missing / missing	missing	0 / 0 with wait / jobs
-heavy overlap	00:08:00.000 UTC	28502b92+542ae2e2	full-check / landing · 1.012 / 10.150 GiB · 0.157 / 0.160 s wait · missing / landed	False / False	140.045 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	00:10:25.076 UTC	28502b92+95a4445c	full-check / full-check · 1.012 / 17.515 GiB · 0.157 / 86.926 s wait · missing / red	False / False	284.759 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	00:22:45.692 UTC	95a4445c+0975ed16	full-check / landing · 17.515 / 11.555 GiB · 86.926 / 0.273 s wait · red / landed	False / False	686.467 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	00:45:17.675 UTC	95a4445c+c3e0840d	full-check / landing · 17.515 / 11.993 GiB · 86.926 / 0.198 s wait · red / refused	False / False	474.752 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	00:57:03.605 UTC	95a4445c+9e66eecf	full-check / landing · 17.515 / 11.946 GiB · 86.926 / 0.288 s wait · red / landed	False / False	705.388 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	01:00:24.412 UTC	95a4445c+gate-rerun-04e30d2834c5-a86e3b66-tests-1796000099503	full-check / agent · 17.515 / 9.679 GiB · 86.926 / missing s wait · red / green	False / missing	681.835 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	01:00:24.412 UTC	9e66eecf+gate-rerun-04e30d2834c5-a86e3b66-tests-1796000099503	landing / agent · 11.946 / 9.679 GiB · 0.288 / missing s wait · landed / green	False / missing	504.581 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	03:22:02.506 UTC	5e14abcf+a74c352e	culprit-search / landing · 17.037 / 11.749 GiB · 0.064 / 0.129 s wait · held / landed	False / False	784.207 s / 770.000 s sampled / 6.532 host, 2.188 agent, 4.168 landing full s
-heavy overlap	03:50:45.974 UTC	5e14abcf+06dd3e3d	culprit-search / agent · 17.037 / 9.373 GiB · 0.064 / missing s wait · held / green	False / missing	487.514 s / 480.000 s sampled / 1.190 host, 0.368 agent, 0.003 landing full s
-heavy overlap	04:00:12.234 UTC	5e14abcf+9fdbd53f	culprit-search / landing · 17.037 / 11.825 GiB · 0.064 / 0.185 s wait · held / landed	False / False	404.622 s / 390.000 s sampled / 1.879 host, 0.393 agent, 1.200 landing full s
-heavy overlap	04:19:57.270 UTC	918660e5+f110276e	landing / culprit-search · 13.405 / 16.237 GiB · 0.121 / 0.143 s wait · landed / held	False / False	171.917 s / 160.000 s sampled / 0.589 host, 0.030 agent, 0.183 landing full s
-heavy overlap	04:38:26.951 UTC	f110276e+0f585817	culprit-search / landing · 16.237 / 11.578 GiB · 0.143 / 0.303 s wait · held / landed	False / True	703.529 s / 689.991 s sampled / 7.984 host, 3.439 agent, 4.911 landing full s
-heavy overlap	05:12:29.933 UTC	a10200ab+4b013613	landing / culprit-search · 11.076 / 18.430 GiB · 0.129 / 0.064 s wait · landed / held	False / False	60.414 s / 50.000 s sampled / 0.052 host, 0.000 agent, 0.008 landing full s
-heavy overlap	05:22:27.653 UTC	4b013613+5c6c3a2e	culprit-search / landing · 18.430 / 11.474 GiB · 0.064 / 0.071 s wait · held / landed	False / False	719.723 s / 710.000 s sampled / 6.933 host, 0.580 agent, 3.765 landing full s
-heavy overlap	05:44:00.672 UTC	4b013613+5d0ef7ad	culprit-search / landing · 18.430 / 11.387 GiB · 0.064 / 0.095 s wait · held / landed	False / False	649.568 s / 640.000 s sampled / 7.398 host, 0.636 agent, 4.819 landing full s
-heavy overlap	05:58:29.825 UTC	320184d6+94ae0221	full-check / landing · 14.993 / 11.917 GiB · 0.029 / 0.129 s wait · red / landed	False / False	706.753 s / 700.000 s sampled / 3.067 host, 0.652 agent, 1.375 landing full s
-heavy overlap	06:35:03.308 UTC	320184d6+0977df40	full-check / landing · 14.993 / 12.994 GiB · 0.029 / 0.014 s wait · red / landed	False / False	632.998 s / 620.000 s sampled / 4.305 host, 1.021 agent, 2.470 landing full s
-heavy overlap	07:43:41.572 UTC	80fb178d+aa7ac0cd	landing / culprit-search · 13.353 / 16.465 GiB · 0.057 / 0.051 s wait · landed / red	False / False	179.984 s / 170.003 s sampled / 0.893 host, 0.033 agent, 0.330 landing full s
-heavy overlap	08:09:14.396 UTC	aa7ac0cd+52bf780f	culprit-search / landing · 16.465 / 8.761 GiB · 0.051 / 0.019 s wait · red / landed	False / False	1002.443 s / 990.000 s sampled / 7.716 host, 0.129 agent, 3.055 landing full s
-heavy overlap	08:31:52.374 UTC	aa7ac0cd+c4b39db6	culprit-search / landing · 16.465 / 13.847 GiB · 0.051 / 0.156 s wait · red / refused	False / False	14.584 s / 0.000 s sampled / missing host, missing agent, missing landing full s
-heavy overlap	09:11:31.566 UTC	0f870fc0+3101df77	landing / culprit-search · 12.590 / 15.378 GiB · 0.047 / 0.050 s wait · landed / held	False / False	190.500 s / 180.000 s sampled / 0.656 host, 0.052 agent, 0.284 landing full s
-heavy overlap	12:39:19.800 UTC	c6dd1684+a9e631a5	culprit-search / landing · 15.508 / 8.877 GiB · 0.040 / 0.185 s wait · held / landed	False / True	1023.241 s / 1020.000 s sampled / 3.675 host, 0.446 agent, 1.830 landing full s
-heavy overlap	13:44:14.518 UTC	c6dd1684+038aa8c3	culprit-search / agent · 15.508 / 8.255 GiB · 0.040 / 0.072 s wait · held / red	False / False	2004.132 s / 1990.000 s sampled / 3.462 host, 1.001 agent, 0.000 landing full s
-heavy overlap	14:18:58.778 UTC	038aa8c3+cd1b128a	agent / culprit-search · 8.255 / 16.876 GiB · 0.072 / 0.044 s wait · red / red	False / False	742.195 s / 740.000 s sampled / 2.564 host, 0.953 agent, 0.000 landing full s
-heavy overlap	17:59:36.540 UTC	295bb326+b6ff8d2b	agent / culprit-search · 8.125 / 8.689 GiB · 0.126 / 0.068 s wait · red / green	False / False	1315.175 s / 1310.000 s sampled / 2.149 host, 0.506 agent, 0.000 landing full s
-heavy overlap	20:01:01.302 UTC	5154fdee+7a21d7a0	agent / landing · 9.242 / 10.851 GiB · 0.132 / 0.129 s wait · red / landed	False / False	244.377 s / 230.000 s sampled / 0.832 host, 0.486 agent, 0.198 landing full s
-heavy overlap	20:06:27.787 UTC	7a21d7a0+d2ff3821	landing / agent · 10.851 / 8.854 GiB · 0.129 / missing s wait · landed / green	False / missing	299.708 s / 290.000 s sampled / 4.186 host, 1.360 agent, 0.814 landing full s
-heavy overlap	20:35:10.692 UTC	b0520e0a+gate-review10-canonical	culprit-search / agent · 14.919 / 10.303 GiB · 0.104 / missing s wait · red / green	False / missing	303.904 s / 299.999 s sampled / 9.748 host, 4.482 agent, 0.574 landing full s
-heavy overlap	20:42:44.325 UTC	b0520e0a+e8792685	culprit-search / landing · 14.919 / 10.037 GiB · 0.104 / 0.219 s wait · red / refused	False / False	652.556 s / 640.000 s sampled / 8.120 host, 1.643 agent, 4.684 landing full s
-heavy overlap	21:04:01.933 UTC	b0520e0a+fbe65bac	culprit-search / agent · 14.919 / 9.214 GiB · 0.104 / missing s wait · red / green	False / missing	249.470 s / 240.000 s sampled / 3.090 host, 1.689 agent, 0.000 landing full s
-heavy overlap	23:25:56.502 UTC	c4e2d4d0+070111d1	culprit-search / landing · 15.864 / 11.379 GiB · 1.167 / 0.166 s wait · red / landed	False / False	688.591 s / 680.000 s sampled / 6.413 host, 0.929 agent, 3.908 landing full s
-heavy overlap	23:44:13.345 UTC	c4e2d4d0+64c0b04c	culprit-search / landing · 15.864 / 11.163 GiB · 1.167 / 0.324 s wait · red / landed	False / False	661.037 s / 650.000 s sampled / 4.659 host, 0.614 agent, 2.480 landing full s
+overlap	00:08:00	28502b92+542ae2e2	full-check/landing 1.01/10.15 GiB 0.157/0.160 s ?/landed	no/no	?/? full s in 0.000/0.000 s
+overlap	00:10:25	28502b92+95a4445c	full-check/full-check 1.01/17.51 GiB 0.157/86.926 s ?/red	no/no	?/? full s in 0.000/0.000 s
+overlap	00:22:45	95a4445c+0975ed16	full-check/landing 17.51/11.56 GiB 86.926/0.273 s red/landed	no/no	?/? full s in 0.000/0.000 s
+overlap	00:45:17	95a4445c+c3e0840d	full-check/landing 17.51/11.99 GiB 86.926/0.198 s red/refused	no/no	?/? full s in 0.000/0.000 s
+overlap	00:57:03	95a4445c+9e66eecf	full-check/landing 17.51/11.95 GiB 86.926/0.288 s red/landed	no/no	?/? full s in 0.000/0.000 s
+overlap	01:00:24	95a4445c+d84a264b	full-check/agent 17.51/9.68 GiB 86.926/? s red/green	no/?	?/? full s in 0.000/0.000 s
+overlap	01:00:24	9e66eecf+d84a264b	landing/agent 11.95/9.68 GiB 0.288/? s landed/green	no/?	?/? full s in 0.000/0.000 s
+overlap	03:22:02	5e14abcf+a74c352e	culprit-search/landing 17.04/11.75 GiB 0.064/0.129 s held/landed	no/no	3.138/3.703 full s in 750.000/750.000 s
+overlap	03:50:45	5e14abcf+06dd3e3d	culprit-search/agent 17.04/9.37 GiB 0.064/? s held/green	no/?	0.576/0.378 full s in 480.000/480.000 s
+overlap	04:00:12	5e14abcf+9fdbd53f	culprit-search/landing 17.04/11.82 GiB 0.064/0.185 s held/landed	no/no	0.611/1.167 full s in 390.000/390.000 s
+overlap	04:19:57	918660e5+f110276e	landing/culprit-search 13.41/16.24 GiB 0.121/0.143 s landed/held	no/no	0.158/0.040 full s in 150.000/150.000 s
+overlap	04:38:26	f110276e+0f585817	culprit-search/landing 16.24/11.58 GiB 0.143/0.303 s held/landed	no/yes	4.604/4.629 full s in 679.991/679.991 s
+overlap	05:12:29	a10200ab+4b013613	landing/culprit-search 11.08/18.43 GiB 0.129/0.064 s landed/held	no/no	0.003/0.015 full s in 40.000/40.000 s
+overlap	05:22:27	4b013613+5c6c3a2e	culprit-search/landing 18.43/11.47 GiB 0.064/0.071 s held/landed	no/no	3.090/3.540 full s in 690.002/690.002 s
+overlap	05:44:00	4b013613+5d0ef7ad	culprit-search/landing 18.43/11.39 GiB 0.064/0.095 s held/landed	no/no	2.857/4.626 full s in 620.000/620.000 s
+overlap	05:58:29	320184d6+94ae0221	full-check/landing 14.99/11.92 GiB 0.029/0.129 s red/landed	no/no	1.054/1.115 full s in 700.000/660.000 s
+overlap	06:35:03	320184d6+0977df40	full-check/landing 14.99/12.99 GiB 0.029/0.014 s red/landed	no/no	1.284/2.347 full s in 600.000/600.000 s
+overlap	07:43:41	80fb178d+aa7ac0cd	landing/culprit-search 13.35/16.46 GiB 0.057/0.051 s landed/red	no/no	0.256/0.093 full s in 150.002/150.002 s
+overlap	08:09:14	aa7ac0cd+52bf780f	culprit-search/landing 16.46/8.76 GiB 0.051/0.019 s red/landed	no/no	3.442/2.783 full s in 980.000/980.000 s
+overlap	08:31:52	aa7ac0cd+c4b39db6	culprit-search/landing 16.46/13.85 GiB 0.051/0.156 s red/refused	no/no	?/? full s in 0.000/0.000 s
+overlap	09:11:31	0f870fc0+3101df77	landing/culprit-search 12.59/15.38 GiB 0.047/0.050 s landed/held	no/no	0.249/0.086 full s in 160.000/160.000 s
+overlap	09:18:35	3101df77+0d16201f	culprit-search/landing 15.38/9.36 GiB 0.050/0.134 s held/held	no/no	0.711/0.952 full s in 2200.000/2200.000 s
+overlap	10:47:36	340a7a66+a3d00d99	culprit-search/landing 15.21/10.99 GiB 0.034/0.160 s held/landed	no/no	2.314/0.758 full s in 530.002/530.002 s
+overlap	10:57:08	340a7a66+24e2f8c0	culprit-search/agent 15.21/10.12 GiB 0.034/96.852 s held/red	no/no	0.118/1.927 full s in 2599.999/2599.999 s
+overlap	12:18:58	c6dd1684+e914b1d6	culprit-search/agent 15.51/9.73 GiB 0.040/0.078 s held/red	no/no	5.893/2.342 full s in 3240.000/3240.000 s
+overlap	12:39:19	c6dd1684+a9e631a5	culprit-search/landing 15.51/8.88 GiB 0.040/0.185 s held/landed	no/yes	0.526/1.514 full s in 1000.000/1000.000 s
+overlap	13:44:14	c6dd1684+038aa8c3	culprit-search/agent 15.51/8.25 GiB 0.040/0.072 s held/red	no/no	0.004/0.365 full s in 1990.000/1990.000 s
+overlap	12:39:19	e914b1d6+a9e631a5	agent/landing 9.73/8.88 GiB 0.078/0.185 s red/landed	no/yes	0.128/1.514 full s in 1000.000/1000.000 s
+overlap	14:18:58	038aa8c3+cd1b128a	agent/culprit-search 8.25/16.88 GiB 0.072/0.044 s red/red	no/no	0.431/1.419 full s in 740.000/740.000 s
+overlap	16:36:27	8b27c55a+5228a458	agent/culprit-search 9.26/8.19 GiB 0.080/0.048 s red/red	no/no	0.149/0.475 full s in 1460.000/1460.000 s
+overlap	17:59:36	295bb326+b6ff8d2b	agent/culprit-search 8.12/8.69 GiB 0.126/0.068 s red/green	no/no	0.077/0.485 full s in 1310.000/1310.000 s
+overlap	20:01:01	5154fdee+7a21d7a0	agent/landing 9.24/10.85 GiB 0.132/0.129 s red/landed	no/no	0.588/0.192 full s in 230.000/230.000 s
+overlap	20:06:27	7a21d7a0+d2ff3821	landing/agent 10.85/8.85 GiB 0.129/? s landed/green	no/?	0.641/1.328 full s in 290.000/290.000 s
+overlap	20:35:10	b0520e0a+4fbdafb3	culprit-search/agent 14.92/10.30 GiB 0.104/? s red/green	no/?	3.262/4.593 full s in 299.999/290.000 s
+overlap	20:42:44	b0520e0a+e8792685	culprit-search/landing 14.92/10.04 GiB 0.104/0.219 s red/refused	no/no	3.123/4.330 full s in 640.000/640.000 s
+overlap	21:04:01	b0520e0a+fbe65bac	culprit-search/agent 14.92/9.21 GiB 0.104/? s red/green	no/?	0.060/1.486 full s in 240.000/240.000 s
+overlap	23:25:56	c4e2d4d0+070111d1	culprit-search/landing 15.86/11.38 GiB 1.167/0.166 s red/landed	no/no	2.176/3.614 full s in 670.000/670.000 s
+overlap	23:44:13	c4e2d4d0+64c0b04c	culprit-search/landing 15.86/11.16 GiB 1.167/0.324 s red/landed	no/no	1.814/2.279 full s in 630.000/630.000 s
+overlap	23:56:58	c4e2d4d0+0e9937f4	culprit-search/agent 15.86/8.74 GiB 1.167/0.321 s red/red	no/no	2.393/2.201 full s in 650.000/650.000 s
 decision	trial-day	Delete reservation enforcement under #1147	retain fallback	missing	No two independent heavy agent proofs overlapped during higher-ranked work
 sampler CPU	separate check	landing CPU ms/min at 240 calls	13.632	missing	3 batches
 sampler CPU	separate check	agent CPU ms/min at 240 calls	3.758	missing	3 batches
