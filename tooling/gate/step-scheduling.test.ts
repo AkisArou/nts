@@ -518,7 +518,7 @@ for(const lateCleanup of ['broker','ledger','diagnostics'] as const)test(`a late
   assert.equal(after.result.status,2,after.output);assert.equal(after.step('clippy').verdict,'PASS',after.output);
   assert.equal(after.summary.verdict,'red');
   assert.equal(after.summary.scope_cleanup.state,'error');assert.match(after.summary.scope_cleanup.reason!,new RegExp('late '+lateCleanup+' cleanup control'));
-  assert.deepEqual(readLedger(after.ledger),{waiting:[],admitted:[]},'the error does not bypass physical ledger cleanup');
+  assert.deepEqual(lineView(after.ledger),{waiting:[],started:[]},'the error does not bypass physical ledger cleanup');
 });
 
 test("steps whose memory together is more than the run can reserve run one after the other", t => {

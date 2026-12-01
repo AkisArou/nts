@@ -37,7 +37,7 @@ test('an already requested withdrawal starts neither a compiler nor an admission
   const ran=await runLanding(f.options(['build','outcomes'],{signal:abort.signal}));
   assert.equal(ran.state,'cancelled');assert.deepEqual(f.calls(),[]);
   assert.equal(existsSync(join(f.run,'build.log')),false);
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
 test('withdrawal removes a pending build admission without starting the compiler',async t=>{
@@ -47,13 +47,13 @@ test('withdrawal removes a pending build admission without starting the compiler
   ownMemory(join(f.own,'memory'),{availableKiB:4*2**20});
   const pending=runLanding(f.options(['build'],{signal:abort.signal}));
   try{
-    await waitFor('the build admission request',()=>readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length===1);
+    await waitFor('the build admission request',()=>lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length===1);
     abort.abort(new WithdrawalRequested('admission'));
     // Even when capacity returns immediately, the accepted cancellation must
     // prevent the compiler. This also lets the old ignoring policy complete.
     ownMemory(join(f.own,'memory'));
     const ran=await pending;assert.equal(ran.state,'cancelled','accepted withdrawal started the compiler instead of cancelling admission');
-    assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+    assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
     assert.equal(existsSync(join(f.target,'nts-dev/nts')),false);
   }finally{abort.abort(new WithdrawalRequested('cleanup'));ownMemory(join(f.own,'memory'));await pending;}
 });
@@ -69,11 +69,11 @@ writeFileSync(${JSON.stringify(ready)},'ready');await closed;`;
   const pending=runLanding(f.options(['build'],{signal:abort.signal,build:[process.execPath,'--input-type=module','-e',source]}));
   try{
     await waitFor('the timed build payload',()=>existsSync(ready));
-    assert.equal(readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.length,1);
+    assert.equal(lineView(f.memory.NTS_MEMORY_LEDGER).started.length,1);
     abort.abort(new WithdrawalRequested('running-build'));
     const ran=await pending;assert.equal(ran.state,'cancelled',ran.message);
     assert.equal(readFileSync(done,'utf8'),'closed');
-    assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+    assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
     assert.equal(JSON.parse(readFileSync(join(f.run,'landing.json'),'utf8')).state,'cancelled');
   }finally{writeFileSync(release,'release');abort.abort(new WithdrawalRequested('cleanup'));await pending;}
 });
@@ -88,7 +88,7 @@ test('withdrawal reaches a running gate and requires its scope drain before the 
     const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8'));
     assert.equal(summary.scope_cleanup.state,'complete');assert.equal(summary.diagnostics.state,'complete');
     assert.equal(existsSync(join(f.tree,'target/gate-scope-owner.json')),false);
-    assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+    assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   }finally{abort.abort(new WithdrawalRequested('cleanup'));await pending;}
 });
 
@@ -98,7 +98,7 @@ test('withdrawal at the memory retry boundary starts no replacement attempt',asy
   assert.equal(ran.state,'cancelled',ran.message);
   assert.equal(f.calls().filter(line=>line.startsWith('outcomes ')).length,1);
   assert.equal(existsSync(join(f.run,'attempt-2')),false);
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
 test('a real runner retains a failed scope certificate and recovers through the repeated durable withdrawal',async t=>{
@@ -127,7 +127,7 @@ test('a real runner retains a failed scope certificate and recovers through the 
     assert.equal(queue.withdraw(entry.id),'requested');
     const ran=await pending;assert.equal(ran.state,'cancelled',ran.message);
     assert.equal(existsSync(owner),false,'the existing dead-owner reaper certified and closed the root');
-    assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+    assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
     assert.equal(JSON.parse(readFileSync(join(f.run,'landing.json'),'utf8')).state,'cancelled');
   }finally{
     if(original!==undefined&&existsSync(owner))writeFileSync(owner,original);

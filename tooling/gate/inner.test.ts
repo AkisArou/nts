@@ -243,7 +243,7 @@ exec /usr/bin/flock "$@"
     });
     if (!waiting) { const result = await ended; assert.fail("clippy's admission waits for memory its reading does not show: " + result.stdout + result.stderr); }
     const ledger = f.env.NTS_MEMORY_LEDGER!;
-    assert.deepEqual(readLedger(ledger).waiting.map(entry => entry.what), ["inner loop: clippy"]);
+    assert.deepEqual(lineView(ledger).waiting.map(entry => entry.what), ["inner loop: clippy"]);
     let deadline: HangDeadline;
     if (how === "withdrawal") {
       // Hold the real lock until the whole unit has been signalled. The
@@ -266,7 +266,7 @@ exec /usr/bin/flock "$@"
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
     assert.equal(result.status, 143, result.stdout + result.stderr);
-    assert.deepEqual(readLedger(ledger), { waiting: [], admitted: [] },
+    assert.deepEqual(lineView(ledger),{waiting:[],started:[]},
       "the wait was withdrawn, and nothing was admitted or left held\n" + result.stdout + result.stderr);
     assert.deepEqual(f.cargoCalls().filter(args => args[0] !== "metadata" && args[0] !== "fmt"), [], "neither clippy nor any later phase ran");
     assert.doesNotMatch(result.stdout, /^== build/m, "no later phase was asked for");

@@ -22,7 +22,7 @@ const TOKEN = join(HERE, "token.sh");
 
 async function pool(n, opts = {}) {
   let peakTotal = 0;
-  const p = createTokenPool({width:n,
+  const p = createTokenPool({
     free: () => n - p.total,
     claim: opts.claim ?? ((step, { waitedS }) => waitedS),
     known: () => true,
@@ -254,7 +254,6 @@ function asking(p, line, declared = true) {
   sock.write(line + (declared ? " lease:" + randomUUID() + " json64:" + Buffer.from(JSON.stringify({scope:"step"})).toString("base64url") : "") + "\n");
   return { go, answer:()=>answer, close: () => sock.destroy() };
 }
-const UNIT = 600;
 
 test('both token endpoints refuse a request with no declared lease',async()=>{
   const p=await pool(1);
@@ -267,37 +266,11 @@ test('both token endpoints refuse a request with no declared lease',async()=>{
   }finally{p.close();await p.closed;}
 });
 
-test("a sized request that fits goes before an older one of its step that does not, and each token counts at its size", async () => {
-  const q = createTokenPool({width:3,
-    free: () => 3 - q.total, claim: (step, { waitedS }) => waitedS, known: () => true,
-    eligible: (step, bytes) => held() + (bytes ?? UNIT) <= 1000,
-  });
-  const held = () => [...q.held].reduce((sum, [step, n]) => sum + (n - (q.sized.get(step)?.count ?? 0)) * UNIT + (q.sized.get(step)?.bytes ?? 0), 0);
-  await q.start();
-  try {
-    const unit = asking(q, "want oracles 1");
-    assert.equal(await unit.go, true);
-    const large = asking(q, "want oracles 2 bytes:700");
-    await waitFor("the large request to wait", () => q.waiting.length === 1);
-    const small = asking(q, "want oracles 3 bytes:300");
-    assert.equal(await small.go, true, "the small one fits beside the unit and goes first");
-    assert.deepEqual(q.sized.get("oracles"), { count: 1, bytes: 300 });
-    assert.equal(q.held.get("oracles"), 2);
-    assert.equal(held(), 900);
-    unit.close();
-    assert.equal(await large.go, true, "once the unit returns, the large one fits");
-    assert.deepEqual(q.sized.get("oracles"), { count: 2, bytes: 1000 });
-    small.close(); large.close();
-    await waitFor("every token back", () => q.total === 0);
-    assert.deepEqual(q.sized.get("oracles"), { count: 0, bytes: 0 });
-  } finally { q.close();await q.closed; }
-});
-
-test("requests of a step's unit are asked about once per step, oldest first, exactly as before sizes", async () => {
+test("each step's oldest request is asked about once per choice, in the order the steps first wait", async () => {
   const log = [], grants = [];
-  const q = createTokenPool({width:3,
+  const q = createTokenPool({
     free: () => 3 - q.total, claim: (step, { waitedS }) => waitedS, known: () => true,
-    eligible: (step, bytes) => { log.push([step, bytes ?? null]); return q.total < 2; },
+    eligible: (step) => { log.push(step); return q.total < 2; },
     observe: (e) => { if (e.event === "token.grant") grants.push([e.step, e.request]); },
   });
   await q.start();
@@ -311,38 +284,9 @@ test("requests of a step's unit are asked about once per step, oldest first, exa
     assert.equal(await c.go, true);
     await waitFor("the next choice", () => q.total === 2);
     // One question per step and choice, by its oldest, in the order the steps first wait.
-    assert.deepEqual(log.slice(0, 2), [["x", null], ["y", null]]);
+    assert.deepEqual(log.slice(0, 2), ["x", "y"]);
     assert.deepEqual(grants.map(([step]) => step), ["x", "x", "x"]);
-    assert.equal(q.sized.size, 0, "no sized books for a step of its unit");
     for (const r of [b, c, d, e]) r.close();
   } finally { q.close();await q.closed; }
 });
 
-test("a malformed size is refused without a token, and a sized token is answered only once its step's limits hold it", async () => {
-  // The server's own writes to the sized token's connection, from its grant on.
-  let raise;
-  const writes = [];
-  const q = createTokenPool({width:3,
-    free: () => 3 - q.total, claim: () => 1, known: () => true,
-    answering: (_step, w) => {
-      const write = w.sock.write.bind(w.sock);
-      w.sock.write = (data) => { writes.push(String(data)); return write(data); };
-      return new Promise((resolve) => { raise = resolve; });
-    },
-  });
-  await q.start();
-  try {
-    for (const bad of ["bytes:-5", "bytes:0", "bytes:1.5", "bytes:12x"]) assert.equal(await asking(q, `want x 1 ${bad}`).go, false, bad);
-    assert.equal(q.total, 0);
-    const unit = asking(q, "want x 2");
-    assert.equal(await unit.go, true, "a request of the unit is answered at once");
-    const sized = asking(q, "want x 3 bytes:4096");
-    await waitFor("the sized token granted, its answer held", () => q.total === 2 && raise !== undefined);
-    assert.deepEqual(writes, [], "no go before its limits hold it");
-    raise();
-    assert.equal(await sized.go, true);
-    assert.deepEqual(writes, ["go\n"]);
-    unit.close(); sized.close();
-  } finally { q.close();await q.closed; }
-});
-import {assignOwnedValues} from './environment-values.ts';

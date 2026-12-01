@@ -87,11 +87,11 @@ test("a landing's selection is admitted ahead of a waiting culprit-search probe 
   const holder = f.start(["reservation", String(15 * GiB), "holder", "landing"]);
   await waitFor("the holder to be admitted", () => holder.out.includes("admitted"), { stopped: holder.stopped });
   const dry = f.start(["selection", "dry-run", "d".repeat(40), join(f.root, "tree/target")]);
-  await waitFor("the dry run to wait", () => readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length === 1, { stopped: dry.stopped });
+  await waitFor("the dry run to wait", () => lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length === 1, { stopped: dry.stopped });
   const probe = f.start(["reservation", String(8 * GiB), "culprit-search probe", "culprit-search"]);
-  await waitFor("the probe to wait", () => readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length === 2, { stopped: probe.stopped });
+  await waitFor("the probe to wait", () => lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length === 2, { stopped: probe.stopped });
   const service = f.start(["selection", "service", "e".repeat(40), join(f.root, "landing/target")]);
-  await waitFor("the service's selection to wait", () => readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length === 3, { stopped: service.stopped });
+  await waitFor("the service's selection to wait", () => lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length === 3, { stopped: service.stopped });
   await waitFor("the dry run to say what it waits for", () => /memory: landing selection of d{12} \(--dry-run\) waits for 8\.0 GiB \(agent\)/.test(dry.out), { stopped: dry.stopped });
   assert.deepEqual(ledgerStatus({ env: f.env }).waiting.map(entry => [entry.what, entry.priority, entry.bytes]), [
     [`landing selection of ${"e".repeat(12)}`, "landing", 8 * GiB],
@@ -103,24 +103,24 @@ test("a landing's selection is admitted ahead of a waiting culprit-search probe 
   await holder.end();
   await waitFor("the service's selection to be admitted", () => service.out.includes("admitted"), { stopped: service.stopped });
   assert.ok(!probe.out.includes("admitted") && !dry.out.includes("admitted"), "neither lower rank was admitted before it");
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.map(entry => [entry.what, entry.priority]), [[`landing selection of ${"e".repeat(12)}`, "landing"]]);
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER).started.map(entry => [entry.what, entry.priority]), [[`landing selection of ${"e".repeat(12)}`, "landing"]]);
   f.reading(20);
   await service.end();
   await waitFor("the probe and the dry run to be admitted", () => probe.out.includes("admitted") && dry.out.includes("admitted"), { stopped: () => probe.stopped() ?? dry.stopped() });
   await probe.end(); await dry.end();
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
 test("a selection closed after its run took it over, or inside an admit.ts job, leaves nothing behind", async t => {
   const f = queueFixture(t);
   const env = { ...f.env };
   const held = await holdSelection("dry-run", "f".repeat(40), join(f.root, "tree/target"), { env, report: () => {} });
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.map(entry => [entry.what, entry.priority, entry.bytes]),
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER).started.map(entry => [entry.what, entry.priority, entry.bytes]),
     [[`landing selection of ${"f".repeat(12)} (--dry-run)`, "agent", 8 * GiB]]);
   await closeSelection(held);
   await closeSelection(held);
   await closeSelection(undefined);
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   assert.equal(env.NTS_MEMORY_RESERVATION, undefined, "the caller's environment never names it");
 });
 
@@ -148,7 +148,7 @@ const {readLedger}=await import(${JSON.stringify(LEDGER)});
 const {spawnSync}=await import('node:child_process');
 const hold=await holdSelection('dry-run','${"a".repeat(40)}',${JSON.stringify(join(root, "tree/target"))},{report:line=>process.stderr.write(line+'\\n')});
 const child=spawnSync(process.execPath,['-e',"const fs=require('node:fs'),held=Buffer.alloc(192*2**20,1);fs.writeFileSync(process.argv[1],'ready');const w=fs.watch(process.argv[2],()=>{w.close();process.stdout.write(String(held.length));})",${JSON.stringify(ready)},${JSON.stringify(release)}],{encoding:'utf8'});
-const entry=readLedger().admitted.find(row=>row.id===hold.id);
+const entry=lineView().started.find(row=>row.id===hold.id);
 await closeSelection(hold);
 process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.status,what:entry?.what,priority:entry?.priority}));`;
   const unit = `nts-test-selection-memory-${randomUUID()}`; units.push(unit);
@@ -166,7 +166,7 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
   assert.equal(charged?.priority, "agent", "charged at an agent's rank");
   // Unmeasured, it is charged live, and its sampler says in the entry when it sees a new most.
   await waitFor("the selection's sampler to see its child", () => {
-    const entry = readLedger(memory.NTS_MEMORY_LEDGER).admitted.find(row => row.what === `landing selection of ${"a".repeat(12)} (--dry-run)`);
+    const entry = lineView(memory.NTS_MEMORY_LEDGER).started.find(row => row.what === `landing selection of ${"a".repeat(12)} (--dry-run)`);
     return entry?.liveUse === true && (entry.sampledPeak ?? 0) >= 192 * MiB;
   }, { stopped });
   writeFileSync(release, "go");
@@ -179,6 +179,6 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
   assert.equal(kept.basis, "job");
   assert.ok(kept.observations.at(-1)!.peak >= 192 * MiB, `its peak counts its selector child: ${kept.observations.at(-1)!.peak}`);
   assert.ok(peakReservation(kept.observations.map(row => row.peak)) >= 192 * MiB, "and sizes its next run");
-  assert.deepEqual(readLedger(memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   assert.equal(readFileSync(release, "utf8"), "go");
 });

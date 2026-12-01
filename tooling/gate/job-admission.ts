@@ -15,8 +15,8 @@
 // own (admit.ts's job slice) names it instead.
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
-import { hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
-import { admitLive, JOB_ENV, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob } from "./live-admission.ts";
+import { CgroupDeparted, hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
+import { admitLive, JOB_ENV, jobCharge, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob } from "./live-admission.ts";
 import { historyFile, jobPeak, KEY, readCostHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
@@ -59,8 +59,14 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
   return {
     closed: lifecycle?.closed ?? Promise.resolve(),
     stop() {
-      try { if (fixtureFailure) throw fixtureFailure; return Number(Atomics.load(cell, 0)); }
-      finally { lifecycle?.stop(); }
+      try {
+        if (fixtureFailure) throw fixtureFailure;
+        // Its own last sample: a job shorter than the sampler's interval is measured by it.
+        let last = 0;
+        try { last = jobCharge(measure, hostObservations(env)); }
+        catch (error) { if (error instanceof HostObservationError && !(error instanceof CgroupDeparted)) throw error; }
+        return Math.max(last, Number(Atomics.load(cell, 0)));
+      } finally { lifecycle?.stop(); }
     },
   };
 }

@@ -103,7 +103,7 @@ test('each project is one case admitted at its own forecast, its peak recorded u
   assert.notEqual(of(MEASURED)[0]!.id,of(UNMEASURED)[0]!.id,'each project is its own admission');
   assert.deepEqual(of(MEASURED).map(row=>[row.bytes,row.live]),Array(4).fill([peakReservation([400*MiB]),false]),'a measured case reserves its own forecast');
   assert.ok(of(UNMEASURED).every(row=>row.live),'an unmeasured case is charged live use and margin');
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.filter(entry=>entry.live),[],'every case reservation ended with its case');
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER).started,[],'every case reservation ended with its case');
   // The peaks went to each case, never to a whole-job row.
   const history=readCaseHistory(cases);
   assert.ok(history.get(caseKey(MEASURED))!.length>=1);

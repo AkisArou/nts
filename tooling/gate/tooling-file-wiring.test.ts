@@ -97,7 +97,7 @@ for(const scenario of ['ordinary','full','oversized'] as const)test(`real toolin
   // fixture below. The production owner alone reads the child scope's group.
   const observeCgroup='import{hostObservations}from '+JSON.stringify(join(gate,'host-observations.ts'))+';process.stdout.write(hostObservations({}).ownCgroup());';
   const nestedControl=independent?`const own=${JSON.stringify({...independent,cache:independentCache?.owned})};
-const before=readLedger(process.env.NTS_MEMORY_LEDGER).admitted.map(row=>row.id).sort();
+const before=lineView(process.env.NTS_MEMORY_LEDGER).started.map(row=>row.id).sort();
 const env=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run:own.run,oracleRoot:own.root,owned:{...own.memory,...own.cache,CARGO_TARGET_DIR:own.target}}).env;
 if(env.NTS_MEMORY_LEDGER===process.env.NTS_MEMORY_LEDGER||env.NTS_MEMORY_RESERVATION)throw Error('nested runner inherited the outer file reservation');
 const unit='nts-test-file-nested-'+randomUUID();t.after(()=>testUserManager('systemctl',['stop',unit]));
@@ -106,8 +106,8 @@ const child=spawnTestUnit(['--collect','--wait','--pipe','--quiet','--unit='+uni
 if(child.status!==0)throw Error(child.stdout+child.stderr);
 const observed=JSON.parse(readFileSync(own.marker,'utf8'));
 if(observed.ledger!==own.memory.NTS_MEMORY_LEDGER||!observed.reservation)throw Error('nested runner did not reserve in its private ledger');
-if(readLedger(own.memory.NTS_MEMORY_LEDGER).admitted.length)throw Error('nested runner left a private reservation');
-if(JSON.stringify(readLedger(process.env.NTS_MEMORY_LEDGER).admitted.map(row=>row.id).sort())!==JSON.stringify(before))throw Error('nested runner reserved in the outer ledger');`:'';
+if(lineView(own.memory.NTS_MEMORY_LEDGER).started.length)throw Error('nested runner left a private reservation');
+if(JSON.stringify(lineView(process.env.NTS_MEMORY_LEDGER).started.map(row=>row.id).sort())!==JSON.stringify(before))throw Error('nested runner reserved in the outer ledger');`:'';
   for(const [index,path] of paths.entries())writeFileSync(join(root,path),generatedJavaScript(`import{test}from'node:test';import{existsSync,readFileSync,writeFileSync}from'node:fs';import{randomUUID}from'node:crypto';
 import{toolingSliceArgs}from ${JSON.stringify(join(gate,'tooling-slice.ts'))};
 import{readLimits}from ${JSON.stringify(join(gate,'scopes/memory-limits.ts'))};import{inResidentWorker}from ${JSON.stringify(join(root,'tooling/census/worker-memory.ts'))};
@@ -167,7 +167,7 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
   await waitFor('the elastic tooling payload to start',()=>existsSync(ready),{stopped:child.stopped});
   writeFileSync(go,'go');
   if(full){
-    await waitFor('the runner to queue attainable per-file memory growth',()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>row.grows!==null&&row.fits===true),{stopped:child.stopped});
+    await waitFor('the runner to queue attainable per-file memory growth',()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(row=>row.grows!==null&&row.fits===true),{stopped:child.stopped});
     assert.ok(holders.every(holder=>holder.active()&&holder.bytes===4*GiB),'both jobs still hold their promises');
     assert.ok(paths.every((_,index)=>!existsSync(join(own,'entered-'+index))),'no file starts before its memory grant');
     await Promise.all(holders.map(holder=>holder.shrink(3*GiB)));
@@ -177,7 +177,7 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
     assert.notEqual(code,0,child.output());
     assert.match(child.output(),/second[.]test[.]mjs.*cannot fit the run's maximum reservation/);
     assert.ok(paths.every((_,index)=>!existsSync(join(own,'entered-'+index))),'an impossible head starts no file');
-    assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).admitted.length,2,'the refused runner returned its reservation');
+    assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,2,'the refused runner returned its reservation');
     return;
   }
   assert.equal(code,0,child.output());
@@ -188,7 +188,7 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
   for(const path of paths)assert.equal(history.get(caseMemoryKey({step:'tooling',backend:'node',path}))?.at(-1),128*2**20,'each lease retained its final scope peak');
   const costs=JSON.parse(readFileSync(join(memory.NTS_GATE_COSTS_DIR,'tooling-files.json'),'utf8')) as Record<string,number>;
   assert.deepEqual(Object.keys(costs).sort(),[...paths].sort());assert.ok(paths.every(path=>costs[path]!>0),'each completed entry published its scheduling cost');
-  assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).admitted.length,2,'the runner drained its reservation, leaving only the ordinary jobs');
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,2,'the runner drained its reservation, leaving only the ordinary jobs');
 });
 
 test('one resident controller executes successive tooling entries in fresh child processes',async t=>{
@@ -312,5 +312,5 @@ runAsCommand(import.meta.url,async()=>{const result=await runToolingFiles({files
   assert.match(child.output(),/ordinary neighbour/,'other files retained their result');
   const cases=readCaseHistory(caseHistoryFile('tooling',memory,root));
   assert.ok(cases.has(caseMemoryKey({step:'tooling',backend:'node',path:'tooling/gate/owed.mjs'})),'the selector used its stable source case lease');
-  assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).admitted.length,0,'the complete step drained both leases');
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,0,'the complete step drained both leases');
 });

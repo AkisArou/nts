@@ -109,7 +109,7 @@ test("an inner gate run whose reading has no room for it waits in its own ledger
   if (!waiting) await ended;
   assert.ok(waiting, "the run waits for memory its reading does not show");
   assert.equal(existsSync(f.started), false, "no case started while it waits");
-  assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).waiting.length, 1, "it waits in its own ledger, not the machine's");
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).waiting.length, 1, "it waits in its own ledger, not the machine's");
   const stopped = userManager("systemctl", ["stop", `${unit}.service`], { phase: "tooling-cleanup" });
   assert.equal(stopped.status, 0, stopped.stderr);
   await ended;

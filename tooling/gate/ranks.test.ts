@@ -178,7 +178,7 @@ test("an admitted job moved into its own scope keeps its pid, its cap and its ac
   const job = f.start([], [process.execPath, ADMIT, "--key", "ranks-move", "--memory-max", "1G", "--", process.execPath, "-e", body, report, release, OBSERVATIONS, LIMITS],
     { service: true, owned: { NTS_TOOLING_SLICE: f.slice } });
   await waitFor("the job and its watcher to observe its allocation", () => existsSync(report + ".ready")
-    && (readLedger(f.memory.NTS_MEMORY_LEDGER).admitted.find(entry => entry.live)?.sampledPeak ?? 0) >= 256 * MiB, { stopped: job.ended });
+    && (lineView(f.memory.NTS_MEMORY_LEDGER).started.find(entry => entry.live)?.sampledPeak ?? 0) >= 256 * MiB, { stopped: job.ended });
   const mainPid = testUserManager("systemctl", ["show", `${job.unit}.service`, "--property=MainPID", "--value"]).stdout.trim();
   assert.equal(readFileSync(report + ".ready", "utf8"), mainPid, "the command is admit.ts's own process, after systemd-run's move");
   writeFileSync(release, "finish");

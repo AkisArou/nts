@@ -67,7 +67,7 @@ test("outside a reservation, a measurement without a key is refused, naming the 
   assert.match(refused.stderr, /sh tooling\/gate\/with-lock\.sh --wait --key bench-session target\/release\/nts-bench/);
   assert.match(refused.stderr, /sh tooling\/gate\/with-lock\.sh --wait --key perf-<what> taskset -c 4 <command>/);
   assert.deepEqual([existsSync(ran), existsSync(f.lock)], [false, false], "nothing ran, and the lock was never taken");
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] }, "nor was anything asked of the ledger");
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]}, "nor was anything asked of the ledger");
   const usage = f.withLock(["--wait", "--key", "perf-nothing"]);
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /usage: tooling\/gate\/with-lock\.sh \[--wait\] \[--no-quiet-wait\] --key <name> <command>/);
@@ -97,7 +97,7 @@ test("a session waits for its memory in the ledger without holding the lock: ano
   const {child:session,ended:closed,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
   t.after(async () => { if (session.exitCode === null && session.signalCode === null) { testUserManager("systemctl", ["stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) }); await closed; } });
   await waitFor("the session to wait in the ledger", () => existsSync(waiting) && readdirSync(waiting).some(name => name.endsWith(".json")), { stopped });
-  assert.match(readLedger(f.memory.NTS_MEMORY_LEDGER).waiting[0]?.what ?? "", /^measurement perf-waiting: sh -c /);
+  assert.match(lineView(f.memory.NTS_MEMORY_LEDGER).waiting[0]?.what ?? "", /^measurement perf-waiting: sh -c /);
   assert.equal(existsSync(f.lock), false, "the session holds no lock while it waits");
   // Another measurement, inside a reservation of its own -- at the landing
   // check's priority, so it goes ahead of the session -- takes the lock without
@@ -158,13 +158,13 @@ test("a CPU waiter holds no memory promise, so ordinary work uses all room; canc
   const tickets = measurementQueue(f.lock, f.memory.NTS_MEMORY_LEDGER);
   await waitFor("CPU ticket", () => existsSync(tickets) && readdirSync(tickets).some(name => name.endsWith(".json")),
     { stopped });
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   const ordinary = await reserve({ bytes: 17 * 2 ** 30, what: "ordinary work behind a CPU waiter" }, { env: f.memory });
   ordinary.release();
   assert.equal(existsSync(ran), false);
   testUserManager("systemctl", ["stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) });
   await done;
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
   const next = f.withLock(["--no-quiet-wait", "--key", "perf-next", "true"]);
   assert.equal(next.status, 0, next.stderr);
@@ -183,7 +183,7 @@ test("CPU tickets retain arrival order within ledger priority", async t => {
     await waitFor(`ticket ${name}`, () => existsSync(tickets) && readdirSync(tickets).filter(name => name.endsWith(".json")).length === children.length,
       { stopped });
   }
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
   for (const child of children) assert.equal((await child).status,0);
   assert.deepEqual(readFileSync(order, "utf8").trim().split("\n"), ["landing", "agent-first", "agent-second", "nightly"]);
@@ -197,7 +197,7 @@ test("a full ledger leaves the CPU mutex available to a landing, then admits the
   await waitFor("full ledger holder", () => existsSync(marker), { stopped:holderStopped });
   const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-full", "touch", ran]);
   const {ended:done,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
-  await waitFor("memory wait behind full ledger", () => readLedger(f.memory.NTS_MEMORY_LEDGER).waiting.length === 1,
+  await waitFor("memory wait behind full ledger", () => lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length === 1,
     { stopped });
   assert.equal(existsSync(f.lock), false);
   const landing = f.withLock(["--no-quiet-wait", "--key", "perf-landing", "true"], { NTS_MEMORY_PRIORITY: "landing" });
@@ -223,7 +223,7 @@ held.release(); process.stdout.write(run.stdout);process.stderr.write(run.stderr
   assert.equal(busy.status, 75, busy.stderr);
   assert.ok(busy.stderr.includes(`pid ${process.pid} is measuring`), busy.stderr);
   assert.equal(readFileSync(join(f.lock, "pid"), "utf8"), String(process.pid));
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   unlinkSync(join(f.lock, "pid")); rmdirSync(f.lock);
   const ran = run();
   assert.equal(ran.status, 0, ran.stderr);
@@ -238,7 +238,7 @@ test("a busy no-wait call preserves its holder and a dead holder is reclaimed be
   const busy = f.withLock(["--no-quiet-wait", "--key", "perf-busy", "true"]);
   assert.equal(busy.status, 75, busy.stderr);
   assert.equal(readFileSync(join(f.lock, "pid"), "utf8"), String(process.pid));
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER), { waiting: [], admitted: [] });
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   writeFileSync(join(f.lock, "pid"), "2147483647");
   const stale = f.withLock(["--no-quiet-wait", "--key", "perf-stale", "sh", "-c", "exit 7"]);
   assert.equal(stale.status, 7, stale.stderr);

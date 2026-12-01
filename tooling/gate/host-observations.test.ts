@@ -225,10 +225,10 @@ test('a missing sampler observation fails its job and still releases the owned l
     assert.throws(()=>job.release(),/host observation resident/);
     await Promise.resolve();
     assert.equal(settled,false,'a sampler failure cannot bypass the pending ledger deletion');
-    assert.equal(readLedger(env.NTS_MEMORY_LEDGER).admitted.length,1);
+    assert.equal(lineView(env.NTS_MEMORY_LEDGER).started.length,1);
   }finally{lock.release();}
   await failure;
-  assert.deepEqual(readLedger(env.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+  assert.deepEqual(lineView(env.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
   assert.equal((env as NodeJS.ProcessEnv).NTS_MEMORY_RESERVATION,undefined);
 });
 
@@ -449,7 +449,7 @@ test('physical acquisition never supplies an undeclared fixed membership observa
   assert.throws(()=>host.cgroupMembers(run.group),/host observation resident.members has no cgroup/);
   const held=await reserve({bytes:1,what:'acquired members control',owner:{cgroup:run.group}},{env});
   t.after(async()=>{held.release();await held.closed;});
-  const ref=readLedger(env.NTS_MEMORY_LEDGER).admitted.find(entry=>entry.id===held.id)!.measure.cgroup!;
+  const ref=lineView(env.NTS_MEMORY_LEDGER).started.find(entry=>entry.id===held.id)!.measure.cgroup!;
   assert.equal(ref.path,run.group);assert.ok(ref.inode);
   assert.throws(()=>host.cgroupMembers(run.group),/host observation resident.members has no cgroup/);
   assert.throws(()=>hostObservations(env).cgroupMembers(run.group),/host observation resident.members has no cgroup/,'acquisition provenance does not supply membership to a new sampler');

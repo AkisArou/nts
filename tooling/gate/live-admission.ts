@@ -359,6 +359,11 @@ export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => bo
   return jobs.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
 }
 
+/** The line's live waiters and started jobs in `dir`, as a reader sees them now. */
+export function lineView(dir: string): { waiting: Waiter[]; started: StartedJob[] } {
+  return { waiting: readLine(dir, alive), started: readStarted(dir) };
+}
+
 /** Writes a started job's entry; only its holder ever does. */
 export function writeStarted(dir: string, job: StartedJob): void {
   writeWhole(join(dir, STARTED_DIR), startedFile(job.id), job);

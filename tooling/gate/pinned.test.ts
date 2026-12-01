@@ -133,7 +133,7 @@ node --input-type=module - <<'JS'
 import assert from 'node:assert/strict';
 import {admittedEntry,readLedger} from './tooling/gate/memory-ledger.ts';
 assert.equal(process.env.NTS_MEMORY_RESERVATION,undefined,'the build reservation leaked into gate entry');
-for(const entry of readLedger(process.env.NTS_MEMORY_LEDGER).admitted){
+for(const entry of lineView(process.env.NTS_MEMORY_LEDGER).started){
   assert.equal(admittedEntry(process.env.NTS_MEMORY_LEDGER,entry.id),null,'a live build owner survives gate entry');
 }
 console.log('GATE after build owner exited');
@@ -151,7 +151,7 @@ JS
     await waitFor("pinned Cargo admitted barrier",()=>/^BUILD (.*)$/m.test(stdout),{stopped:()=>closed?stdout+stderr:undefined});
     const row=JSON.parse(/^BUILD (.*)$/m.exec(stdout)![1]!) as {id:string;owner:number;cargo:number};
     assert.equal(admittedEntry(owned.NTS_MEMORY_LEDGER,row.id)?.owner.pid,row.owner);
-    assert.doesNotMatch(stdout,/GATE after build owner exited/);assert.equal(readLedger(owned.NTS_MEMORY_LEDGER).admitted.length,1);
+    assert.doesNotMatch(stdout,/GATE after build owner exited/);assert.equal(lineView(owned.NTS_MEMORY_LEDGER).started.length,1);
     if(outcome==='oversized partial receipt'){
       child.stdin.write('x');
       await waitFor('Cargo refuses the partial receipt before stdin closes',()=>closed);

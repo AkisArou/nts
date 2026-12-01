@@ -1,30 +1,30 @@
 // Live memory admission (live-admission.ts): the start decision as a pure
 // function over injected observations, the line's files with a dead waiter,
-// a waiter held behind a live higher-rank one, and the ledger in the trial:
-// admitting at once while recording what it would have held. Nothing here
-// reads the machine's memory or sets a slice: every observation is injected
-// or comes from the test's own capability (ownMemory).
+// a waiter held behind a live higher-rank one, and the started jobs'
+// register whose growth still to come holds later starts (the overlap guard,
+// #1199). Nothing here reads the machine's memory or sets a slice: every
+// observation is injected or comes from the test's own capability (ownMemory).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { randomUUID } from "node:crypto";
 import {
-  admitLive, decideStart, enterLine, landingHeadroom, landingP90, landingPeaks, liveObservation, readLine, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler,
-  START_FLOOR_BYTES, PRESSURE_FULL_MAX, TRIAL_LOG_DIR, SETTLE_MS, TrialFollow, rankGroup, countedGrowth, type AdmissionObservation, type AdmittedGrowth, type Waiter,
+  admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
+  readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup,
+  countedGrowth, writeStarted, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
-import { keepRankSlices, parseShown, rankSliceProperties, RANK_SLICES_KEPT_MS, sliceChanges } from "./rank-slices.ts";
+import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
 import type { HostObservations } from "./host-observations.ts";
-import { partsToCome, RESERVATION_PER_PEAK } from "./step-scheduling.ts";
-import { alive, ledgerGrowth, LEDGER_ENV, lockLedger, processIdentity, readLedger, reserve, type JointAdmission, type Reservation } from "./memory-ledger.ts";
+import { partsToCome } from "./step-scheduling.ts";
 import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
-import { declareOwnMembers } from "./test-cgroup-members.ts";
 import { testScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
 import { RANK_SLICE, RANK_SLICES } from "./ranks.ts";
@@ -118,7 +118,7 @@ test("a waiter starts only once the higher-rank waiter ahead of it has gone, and
   enterLine(dir, waiter("landing", "landing", 0, processIdentity(sleeper.pid!)!));
   let decisions = 0, started = false;
   const lines: string[] = [];
-  const admitted = admitLive({ rank: "agent", what: "an agent's build", dir, host, self: me, alive, askedBytes: 6 * GiB, everyMs: 5, report: line => lines.push(line), growth: () => [],
+  const admitted = admitLive({ rank: "agent", what: "an agent's build", dir, host, self: me, alive, key: "agent-build", everyMs: 5, report: line => lines.push(line),
     observe: () => { decisions++; return machine({ availableBytes: 30 * GiB }); } }).then(start => { started = true; return start; });
   await waitFor("three decisions behind the landing", () => decisions >= 3);
   assert.equal(started, false);
@@ -128,10 +128,10 @@ test("a waiter starts only once the higher-rank waiter ahead of it has gone, and
   const start = await admitted;
   assert.equal(readLine(dir, alive).length, 0, "it left the line as it started, and the landing's dead file went");
   assert.ok(start.waitedMs >= 0 && start.decision.start);
-  const log = readFileSync(join(dir, TRIAL_LOG_DIR, readdirSync(join(dir, TRIAL_LOG_DIR))[0]!), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const log = readFileSync(join(dir, LOG_DIR, readdirSync(join(dir, LOG_DIR))[0]!), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(log.length, 1);
   assert.equal(log[0].kind, "start");
-  assert.equal(log[0].asked_bytes, 6 * GiB, "the trial's size class is what the ledger would have reserved");
+  assert.equal(log[0].key, "agent-build", "the start names the job's key");
   assert.equal(log[0].rank, "agent");
 });
 
@@ -140,7 +140,7 @@ test("a withdrawn waiter leaves the line", async t => {
   const host = hostObservations(ownMemory(join(dir, "memory")));
   const abort = new AbortController();
   let decisions = 0;
-  const waiting = admitLive({ rank: "agent", what: "a job", dir, host, self: me, alive, everyMs: 5, signal: abort.signal, report: () => {}, growth: () => [],
+  const waiting = admitLive({ rank: "agent", what: "a job", dir, host, self: me, alive, everyMs: 5, signal: abort.signal, report: () => {},
     observe: () => { decisions++; return machine({ availableBytes: GiB }); } });
   await waitFor("a decision below the floor", () => decisions >= 2);
   assert.equal(readLine(dir, alive).length, 1);
@@ -150,7 +150,7 @@ test("a withdrawn waiter leaves the line", async t => {
 });
 
 test("the landing headroom reads the newest twenty landing peaks however many days back they lie", t => {
-  const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, TRIAL_LOG_DIR);
+  const dir = testScratch(t, "live-admission-old-peaks"), log = join(dir, LOG_DIR);
   mkdirSync(log, { recursive: true });
   const peak = (bytes: number, rank = "landing", whole = true) => JSON.stringify({ version: 1, kind: "run-peak", rank, what: "run", basis: RUN_PEAK_BASIS, peak_bytes: bytes, whole_landing: whole, at: "x" });
   writeFileSync(join(log, "2026-11-20.jsonl"), [peak(5 * GiB), peak(6 * GiB)].join("\n") + "\n");
@@ -165,7 +165,7 @@ test("the landing headroom reads the newest twenty landing peaks however many da
   assert.equal(landingP90(landingPeaks(dir)), 23 * GiB);
 });
 
-test("the landing's run peaks in the trial log size its headroom; other ranks' do not", t => {
+test("the landing's run peaks in the line's log size its headroom; other ranks' do not", t => {
   const dir = testScratch(t, "live-admission-peaks");
   recordRunPeak(dir, "landing", "landing run", 9 * GiB, 11 * GiB, () => {}, true);
   recordRunPeak(dir, "agent", "agent run", 20 * GiB, null, () => {}, true);
@@ -175,7 +175,7 @@ test("the landing's run peaks in the trial log size its headroom; other ranks' d
 });
 
 test("a landing peak on any other basis is excluded by its basis: the trial's first, cache-inclusive memory.peak record never sizes the headroom", t => {
-  const dir = testScratch(t, "live-admission-basis"), log = join(dir, TRIAL_LOG_DIR);
+  const dir = testScratch(t, "live-admission-basis"), log = join(dir, LOG_DIR);
   mkdirSync(log, { recursive: true });
   // As the trial's first landing wrote it (2026-11-28, 13:22:54Z): memory.peak, no basis.
   const first = { version: 1, kind: "run-peak", rank: "landing", what: "gate run first", peak_bytes: 17_453_801_472, whole_landing: true, at: "2026-11-28T13:22:54.000Z" };
@@ -226,7 +226,7 @@ test("a running landing's holding is subtracted on the p90's own basis", t => {
 });
 
 test("legacy protection stays in force until five whole landings can size it", async t => {
-  const dir = testScratch(t, "live-admission-peak-cutover"), log = join(dir, TRIAL_LOG_DIR);
+  const dir = testScratch(t, "live-admission-peak-cutover"), log = join(dir, LOG_DIR);
   const host = landingHost({ stat: STAT(GiB, 0, 0), full: 0, machineFull: 0 });
   const protection = () => liveObservation(host, dir, () => []).landingP90Bytes;
   const sample = (bytes: number, whole: boolean) => recordRunPeak(dir, "landing", "landing run", bytes, null, undefined, whole);
@@ -244,7 +244,7 @@ test("legacy protection stays in force until five whole landings can size it", a
     wallNow: () => 0, ownCgroup: host.ownCgroup,
     cgroupText: () => { throw new Error("landing slice memory.stat unavailable"); },
   });
-  const ran = await f.execute(["clippy"], { owned: { [LEDGER_ENV]: dir } });
+  const ran = await f.execute(["clippy"], { owned: { [LINE_ENV]: dir } });
   assert.equal(ran.state, "green");
   assert.match(f.files.readFileSync(join(f.run, "landing-peak.log"), "utf8"), /landing peak sampler failed \(\d+ missed, first error landing slice memory\.stat unavailable\)/);
   assert.equal(landingPeaks(dir).length, 4, "a landing without a reading does not advance the cut-over");
@@ -288,12 +288,12 @@ test("the landing owner records complete and partial peaks, with one max across 
       return f.candidate.runner(request);
     };
     const steps = name === "green" ? ["build", "clippy", "outcomes"] : ["clippy", "outcomes"];
-    const ran = await f.execute(steps, { attempts: 2, owned: { [LEDGER_ENV]: dir } });
+    const ran = await f.execute(steps, { attempts: 2, owned: { [LINE_ENV]: dir } });
     assert.equal(ran.state, verdict, name);
     assert.equal(attempts, name === "retried" || name === "held" ? 2 : 1, name);
     assert.throws(f.tickLandingPeak, /unexpected effect: landing peak tick/);
   }
-  const log = join(dir, TRIAL_LOG_DIR);
+  const log = join(dir, LOG_DIR);
   const rows = readdirSync(log).flatMap(day => readFileSync(join(log, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
   assert.deepEqual(rows.map(row => [row.whole_landing, row.peak_bytes]), [
     [true, 9 * GiB], [false, 2 * GiB], [true, 8 * GiB], [true, 10 * GiB], [false, 12 * GiB],
@@ -314,7 +314,7 @@ test("a landing run samples its rank slice's most held and most stalled, and wri
   state.fail = true; landing.sample();
   assert.equal(landing.peakBytes(), 6 * GiB, "the most it held; a failed reading keeps the last");
   state.fail = false; landing.pressure(dir, "run-1", "end", () => {});
-  const records = readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+  const records = readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)))
     .filter(r => r.kind === "landing-pressure");
   assert.deepEqual(records.map(r => [r.id, r.phase, r.cgroup, r.slice.full_avg10, r.slice.full_total_usec, r.machine.full_avg10, r.slice_full_avg10_max]),
     [["run-1", "start", landing.group, 0.5, 500, 1.5, undefined], ["run-1", "end", landing.group, 2, 2000, 1.5, 7]]);
@@ -322,7 +322,7 @@ test("a landing run samples its rank slice's most held and most stalled, and wri
   assert.equal(agent.group, "/the/run.slice");
   agent.sample(); agent.pressure(dir, "run-2", "start", () => {});
   assert.equal(agent.peakBytes(), 3 * GiB + GiB);
-  assert.equal(readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n")).filter(line => line.includes("run-2")).length, 0);
+  assert.equal(readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n")).filter(line => line.includes("run-2")).length, 0);
 });
 
 test("a fixture's live pressure reads its own cgroups from the kernel and the machine only from its owned reading", t => {
@@ -338,35 +338,6 @@ test("a fixture's live pressure reads its own cgroups from the kernel and the ma
   const capability = join(root, "bare.json");
   writeFileSync(capability, JSON.stringify({ ...JSON.parse(readFileSync(ownMemory(join(root, "bare")).NTS_HOST_OBSERVATIONS, "utf8")), pressure: { kind: "live" } }));
   assert.throws(() => hostObservations({ NTS_HOST_OBSERVATIONS: capability }), /pressure\.machine/, "no capability reaches the host's PSI");
-});
-
-test("in the trial the machine's ledger admits at once and records that it would have held the job", async t => {
-  const root = testScratch(t, "live-admission-ledger");
-  // 6 GiB available: room for the line's 4 GiB floor, not for a 12 GiB reservation and the ledger's 2 GiB floor.
-  const env = ownMemory(join(root, "memory"), { availableKiB: 6 * 2 ** 20 }), dir = env.NTS_MEMORY_LEDGER;
-  const reservation = await reserve({ bytes: 12 * GiB, what: "a large build", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: () => 0 });
-  t.after(() => reservation.release());
-  assert.equal(reservation.active(), true, "admitted without waiting for the ledger's room");
-  const days = readdirSync(join(dir, TRIAL_LOG_DIR));
-  const log = days.flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
-  assert.deepEqual(log.map(record => record.kind), ["counterfactual", "start"], "a start is recorded once its entry is admitted");
-  assert.equal(log[1].id, reservation.id, "a start's id is the entry it admits, which its follow names");
-  assert.equal(log[0].ledger, "would wait");
-  assert.equal(log[0].request.bytes, 12 * GiB);
-  assert.equal(log[0].request.fits, false, "the ledger's own reading: it could not fit even were every admitted job to end");
-  assert.equal(log[0].machine.available_bytes, 6 * GiB);
-});
-
-test("a ledger in a test's own directory keeps its queue unless the trial is asked for", async t => {
-  const root = testScratch(t, "live-admission-ledger-queue");
-  const env = ownMemory(join(root, "memory"), { availableKiB: 6 * 2 ** 20 }), dir = env.NTS_MEMORY_LEDGER;
-  const abort = new AbortController();
-  const lines: string[] = [];
-  const waiting = reserve({ bytes: 12 * GiB, what: "a large build", priority: "agent" }, { env, dir, report: line => lines.push(line), signal: abort.signal, everyMs: 5, used: () => 0 });
-  await waitFor("the ledger's own wait", () => lines.some(line => line.includes("waits for 12.0 GiB")));
-  abort.abort(new Error("withdrawn"));
-  await assert.rejects(waiting, "the ledger's own wait is withdrawn");
-  assert.equal(readLine(dir, alive).length, 0, "nothing joined the live line");
 });
 
 test("the rank slices: weights by rank, the landing and nts.slice protected to the p90, and no rank capped", () => {
@@ -395,64 +366,13 @@ test("a step killed with no cgroup limit reached was killed by the machine runni
   assert.equal(killCause({ oom: 0, oom_kill: 3, own_oom: 0 }, before, before), "machine", "a limit that exists but was not reached is no cause");
 });
 
-test("a started job's follow writes its settled sample once a minute has passed, and its end with its cgroup's stall and kills", t => {
-  const dir = testScratch(t, "live-admission-follow");
-  let now = 1000, available = 7 * GiB, stall = 1_000_000, kills = 1, identity = "scope:1";
-  const pressure = (some: number) => ({ identity, resources: { memory: { some: { avg10: 0, totalUsec: some }, full: { avg10: 0, totalUsec: some / 2 } } } });
-  const host = { now: () => now, memory: () => ({ availableBytes: available, totalBytes: 32 * GiB }),
-    machinePressure: () => ({ identity: "machine", resources: { memory: { full: { avg10: 0.5, totalUsec: 0 } } } }),
-    cgroupPressure: () => pressure(stall), cgroupText: () => `low 0\nhigh 3\nmax 0\noom 0\noom_kill ${kills}\n` } as unknown as HostObservations;
-  const follow = new TrialFollow(dir, "job-1", host, { report: () => {} });
-  const records = () => readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
-  follow.observe("/job.scope");
-  now += SETTLE_MS - 1; follow.tick();
-  assert.throws(() => records(), /ENOENT/, "nothing before a minute");
-  now += 1; available = 5 * GiB; follow.tick(); follow.tick();
-  assert.deepEqual(records().map(r => [r.kind, r.id, r.available_bytes, r.memory_full_avg10]), [["settled", "job-1", 5 * GiB, 0.5]], "once");
-  stall = 4_000_000; kills = 3; follow.observe("/job.scope");
-  follow.end(6 * GiB); follow.end(7 * GiB);
-  const end = records().filter(r => r.kind === "end");
-  assert.equal(end.length, 1);
-  assert.deepEqual([end[0].id, end[0].peak_bytes, end[0].cgroup, end[0].stall_some_s, end[0].stall_full_s, end[0].oom_kill], ["job-1", 6 * GiB, "/job.scope", 3, 1.5, 2]);
-  // A job that moves into a scope of its own is counted from that scope's first reading.
-  const moved = new TrialFollow(dir, "job-2", host, { settle: false, report: () => {} });
-  moved.observe("/admit.scope"); identity = "scope:2"; stall = 500_000; moved.observe("/job.scope"); stall = 700_000; moved.observe("/job.scope");
-  moved.end(GiB);
-  assert.equal(records().find(r => r.kind === "end" && r.id === "job-2").stall_some_s, 0.2);
-  now += 10 * SETTLE_MS; moved.tick();
-  assert.equal(records().filter(r => r.kind === "settled").length, 1, "a follow told not to settle never does");
-});
-
-test("a process trusts the rank slices it set for the same p90, and reads them again after ten minutes or a change", () => {
-  const calls: number[] = [];
-  const ensure = (p90: number) => { calls.push(p90); return []; };
-  assert.deepEqual(keepRankSlices(7 * GiB, 0, ensure), []);
-  assert.equal(keepRankSlices(7 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), null);
-  assert.deepEqual(keepRankSlices(8 * GiB, RANK_SLICES_KEPT_MS - 1, ensure), [], "a new p90");
-  assert.deepEqual(keepRankSlices(8 * GiB, 2 * RANK_SLICES_KEPT_MS, ensure), [], "ten minutes on");
-  assert.deepEqual(calls, [7 * GiB, 8 * GiB, 8 * GiB]);
-});
-
-test("a growth waiting in the live line is withdrawn by its reservation's release", async t => {
-  const root = testScratch(t, "live-admission-growth");
-  const memory = join(root, "memory"), env = ownMemory(memory, { availableKiB: 6 * 2 ** 20 }), dir = env.NTS_MEMORY_LEDGER;
-  const reservation = await reserve({ bytes: GiB, what: "a gate run", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: () => 0, everyMs: 5 });
-  ownMemory(memory, { availableKiB: 2 * 2 ** 20 });
-  const growing = reservation.grow(GiB);
-  await waitFor("the growth to wait in the line", () => readLine(dir, alive).length === 1);
-  await assert.rejects(reservation.grow(GiB), /already waits to grow/, "one growth at a time, from the moment it waits in the line");
-  reservation.release();
-  await assert.rejects(growing, /released while it waited to grow/);
-  assert.equal(readLine(dir, alive).length, 0);
-});
-
 // ---------------------------------------------------------------------------
-// The growth still to come of admitted jobs (#1199).
+// The started jobs' register and their growth still to come (#1199).
 // ---------------------------------------------------------------------------
 
 const growing = (id: string, rank: Waiter["rank"], bytes: number): AdmittedGrowth => ({ id, what: id, rank, bytes });
 
-test("a start counts the growth still to come of admitted jobs at its rank or higher, a landing's only as its headroom", () => {
+test("a start counts the growth still to come of started jobs at its rank or higher, a landing's only as its headroom", () => {
   const growth = [growing("agent-build", "agent", 6 * GiB), growing("culprit", "culprit-search", 3 * GiB), growing("records", "full-check", 20 * GiB), growing("landing-run", "landing", 30 * GiB)];
   const observation = machine({ availableBytes: 14 * GiB, landingP90Bytes: 0, growth });
   const agent = decideStart(waiter("a", "agent", 1), [], observation);
@@ -463,7 +383,7 @@ test("a start counts the growth still to come of admitted jobs at its rank or hi
   const culprit = decideStart(waiter("c", "culprit-search", 1), [], observation);
   assert.equal(culprit.growthBytes, 3 * GiB, "a higher rank is not held by an agent's growth");
   const landing = decideStart(waiter("l", "landing", 1), [], observation);
-  assert.deepEqual([landing.growthBytes, landing.start], [0, true], "a landing is never held by any admitted job's growth");
+  assert.deepEqual([landing.growthBytes, landing.start], [0, true], "a landing is never held by any started job's growth");
   const background = decideStart(waiter("b", "full-check", 1), [], observation);
   assert.equal(background.growthBytes, 29 * GiB);
   assert.equal(background.start, false);
@@ -479,6 +399,17 @@ test("everyone behind a head held by growth is held too: the head counts no more
   assert.equal(decideStart(behind, [behind], observation).start, false, "alone, the lower rank counts at least as much");
 });
 
+test("a started job's growth is its measured peak less its charge; never measured, a quarter of its charge; published, its holder's figure", () => {
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 3 * GiB), 7 * GiB);
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: null }, 11 * GiB), 0, "past its peak, never less than nothing");
+  assert.equal(jobGrowth({ peakBytes: null, toCome: null }, 4 * GiB), GiB, "no history: a quarter of what it holds");
+  assert.equal(jobGrowth({ peakBytes: 10 * GiB, toCome: 2 * GiB }, 0), 2 * GiB, "a gate run's own figure stands");
+  // A gate run's figure over its running steps (step-scheduling.ts's partsToCome).
+  assert.equal(partsToCome([{ peak: undefined, charge: GiB }]), GiB / 4, "a step never measured: its live margin");
+  assert.equal(partsToCome([{ peak: 8 * GiB, charge: 3 * GiB }]), 5 * GiB, "a measured step: its peak less its charge");
+  assert.equal(partsToCome([{ peak: 8 * GiB, charge: 9 * GiB }, { peak: undefined, charge: 2 * GiB }]), GiB / 2, "summed over the steps");
+});
+
 /** The machine's PSI as an owned capability reads it, at `full` avg10. */
 const psi = (full: number) => {
   const resource = (avg10: number) => ({ some: { avg10, totalUsec: 0 }, full: { avg10, totalUsec: 0 } });
@@ -486,299 +417,227 @@ const psi = (full: number) => {
 };
 const reading = (availableBytes: number, full = 0) => ({ availableKiB: availableBytes / 1024,
   pressure: { kind: "fixed" as const, ownGroup: "/fixture-runner", machine: psi(full), default: psi(0) } });
-type Job = { what: string; priority: Waiter["rank"]; bytes: number; used: number };
+type Job = { what: string; rank: Waiter["rank"]; peak: number | null; used: number; toCome?: number };
 
-/** Admits each job in `dir`'s ledger, live, with the room to start; `used` is what each holds, by name. */
-async function admitAll(t: TestContext, memory: string, used: Map<string, number>, jobs: readonly Job[]) {
-  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER;
-  const held: Reservation[] = [];
-  for (const job of jobs) {
+/** Each started job is measured as a cgroup of its own, whose charge (memory.stat's anon) the test sets by name. */
+const groupOf = (what: string) => `/jobs/${what.replace(/[^a-z0-9]+/gi, "-")}`;
+const charges = (used: ReadonlyMap<string, number>) => ({
+  cgroupText: (group: string) => `anon ${[...used].find(([what]) => groupOf(what) === group)?.[1] ?? 0}\nkernel 0\nshmem 0\n`,
+  processCharge: () => 0,
+});
+
+/** The line in `memory`'s owned directory: the machine as the owned reading says, the started jobs' charges as `used` says. */
+function line(memory: string, used: Map<string, number>, initial: Parameters<typeof ownMemory>[1] = reading(64 * GiB)) {
+  const env = ownMemory(memory, initial), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
+  const growth = () => startedGrowth(dir, charges(used));
+  /** Waits in the line for `job` and registers it once it starts; resolves to its release. */
+  const start = async (job: Job, options: { report?: (line: string) => void; signal?: AbortSignal; joint?: JointAdmission } = {}) => {
     used.set(job.what, job.used);
-    const reservation = await reserve({ bytes: job.bytes, what: job.what, priority: job.priority }, { env, dir, admission: "live", report: () => {}, used: entry => used.get(entry.what) ?? 0, everyMs: 5 });
-    t.after(() => reservation.release());
-    held.push(reservation);
-  }
-  return { env, dir, held };
+    const id = randomUUID();
+    const entry: StartedJob = { version: STARTED_VERSION, id, rank: job.rank, what: job.what, key: null, owner: me, measure: { cgroup: groupOf(job.what) },
+      peakBytes: job.peak, toCome: job.toCome ?? null, since: new Date().toISOString() };
+    await admitLive({ rank: job.rank, what: job.what, dir, host, id, everyMs: 5, report: options.report ?? (() => {}), commit: () => writeStarted(dir, entry),
+      observe: () => liveObservation(host, dir, growth), ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
+    return { id, entry, release: () => leaveStarted(dir, id) };
+  };
+  return { env, dir, host, growth, start, read: (fields: Parameters<typeof ownMemory>[1]) => ownMemory(memory, fields) };
+}
+
+/** Starts each job with the room to start. */
+async function startAll(t: TestContext, l: ReturnType<typeof line>, jobs: readonly Job[]) {
+  const held: { release(): void }[] = [];
+  for (const job of jobs) { const started = await l.start(job); t.after(() => started.release()); held.push(started); }
+  return held;
 }
 
 /**
- * Whether a live request of `what` waits on the reading its memory holds
- * now: `ask` makes it, telling `report` its lines; it is withdrawn once it is
- * seen waiting, or returned to the caller's release once it starts.
+ * Whether `job` waits in `l` on the reading it holds now: it is withdrawn
+ * once it is seen waiting, or released once it starts.
  */
-async function waitsOrStarts(what: string, ask: (signal: AbortSignal, report: (line: string) => void) => Promise<{ release(): void }>) {
+async function waitsOrStarts(l: ReturnType<typeof line>, job: Job) {
   const abort = new AbortController(), lines: string[] = [];
-  const outcome = ask(abort.signal, line => lines.push(line)).then(held => { held.release(); return "starts" as const; }, () => "withdrawn" as const);
-  const seen = await Promise.race([outcome, waitFor(`${what} to wait or start`, () => lines.some(line => line.includes(`${what} waits`))).then(() => "waits" as const)]);
+  const outcome = l.start(job, { signal: abort.signal, report: line => lines.push(line) }).then(held => { held.release(); return "starts" as const; }, () => "withdrawn" as const);
+  const seen = await Promise.race([outcome, waitFor(`${job.what} to wait or start`, () => lines.some(line => line.includes(`${job.what} waits`))).then(() => "waits" as const)]);
   abort.abort(new Error("the replay has seen it"));
   await outcome;
   return { seen, lines };
 }
 
-const trialRecords = (dir: string) => readdirSync(join(dir, TRIAL_LOG_DIR)).flatMap(day => readFileSync(join(dir, TRIAL_LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+const logRecords = (dir: string) => readdirSync(join(dir, LOG_DIR)).flatMap(day => readFileSync(join(dir, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)));
 
 // The admitted jobs of the trial's counterfactual at 2026-11-29T07:14:20.299Z
 // (~/.cache/nts-scratch/1144/trial-report/ledger.jsonl.gz, request 0a60dc74):
-// each one's forecast and its charge then.
+// each one's measured peak and its charge then. The trial recorded forecasts,
+// each 1.25 times the measured peak it was sized from; these are those peaks.
+const peakOf = (forecast: number) => Math.floor(forecast / 1.25);
 const AT_07_14: readonly Job[] = [
-  { what: "992 before-native-1", priority: "agent", bytes: 7846494208, used: 1445888 },
-  { what: "gate run 1108/survey/run", priority: "agent", bytes: 26881773568, used: 12958474096 },
-  { what: "inner loop: the tests", priority: "agent", bytes: 3714056192, used: 622845952 },
-  { what: "measurement bench-session", priority: "full-check", bytes: 8359247872, used: 27533312 },
+  { what: "992 before-native-1", rank: "agent", peak: peakOf(7846494208), used: 1445888 },
+  { what: "gate run 1108/survey/run", rank: "agent", peak: peakOf(26881773568), used: 12958474096 },
+  { what: "inner loop: the tests", rank: "agent", peak: peakOf(3714056192), used: 622845952 },
+  { what: "measurement bench-session", rank: "full-check", peak: peakOf(8359247872), used: 27533312 },
 ];
+const toCome = (jobs: readonly Job[]) => jobs.map(job => [job.what, job.peak! - job.used]);
 
-/** A forecast's measured peak, as ledgerGrowth reads it: the forecast without the reservation's margin. */
-const peakOf = (bytes: number) => Math.floor(bytes / RESERVATION_PER_PEAK);
-const toCome = (jobs: readonly Job[]) => jobs.map(job => [job.what, peakOf(job.bytes) - job.used]);
-
-test("the trial's OOM replayed: #1167's start at 07:14:20Z and its 9 GiB growth at 07:15:02Z wait for the started jobs' growth", async t => {
+test("the trial's OOM replayed: #1167's start at 07:14:20Z waits for the started jobs' growth, and so does a second heavy start at 07:15:02Z", async t => {
   const root = testScratch(t, "live-admission-oom-replay"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const { env, dir } = await admitAll(t, memory, used, AT_07_14);
-  const host = hostObservations(env);
-  const read = () => ledgerGrowth(dir, host, charge).map(job => [job.what, job.bytes]).sort();
-  assert.deepEqual(read(), toCome(AT_07_14).sort(), "each one's measured peak less its charge");
+  const used = new Map<string, number>(), l = line(memory, used);
+  await startAll(t, l, AT_07_14);
+  assert.deepEqual(l.growth().map(job => [job.what, job.bytes]).sort(), toCome(AT_07_14).sort(), "each one's measured peak less its charge");
   // 07:14:20.039Z: the line saw 4,802,867,200 bytes of MemAvailable and 0.43% full avg10.
-  ownMemory(memory, reading(4802867200, 0.43));
-  const whole = "gate run 1167/runs/whole-first";
-  const start = await waitsOrStarts(whole, (signal, report) =>
-    reserve({ bytes: GiB, what: whole, priority: "agent" }, { env, dir, admission: "live", report, signal, used: charge, everyMs: 5 }));
-  assert.equal(start.seen, "waits", "the second heavy start waits");
-  assert.match(start.lines.find(line => line.includes(`${whole} waits`))!,
+  l.read(reading(4802867200, 0.43));
+  const whole: Job = { what: "gate run 1167/runs/whole-first", rank: "agent", peak: null, used: 0 };
+  const first = await waitsOrStarts(l, whole);
+  assert.equal(first.seen, "waits", "the second heavy start waits");
+  assert.match(first.lines.find(line => line.includes(`${whole.what} waits`))!,
     /still to come for 3 started jobs, most for gate run 1108\/survey\/run \(8\.0 GiB\)/, "the full check's bench, of a lower rank, is not counted");
-  const counted = AT_07_14.filter(job => job.priority === "agent").reduce((sum, job) => sum + peakOf(job.bytes) - job.used, 0);
+  const counted = AT_07_14.filter(job => job.rank === "agent").reduce((sum, job) => sum + job.peak! - job.used, 0);
   assert.ok(4802867200 >= START_FLOOR_BYTES && 4802867200 - counted < START_FLOOR_BYTES, "the rule before #1199 started it; only the growth holds it");
 
-  // Replayed as it happened: the run started, and at 07:15:02.139Z asked to
-  // grow by 9 GiB at 4,995,805,184 bytes available, with the charges of the
-  // 07:15:02.252Z counterfactual (request e4c696dc).
-  ownMemory(memory, reading(64 * GiB));
-  used.set(whole, 0);
-  const runLines: string[] = [];
-  const run = await reserve({ bytes: GiB, what: whole, priority: "agent" }, { env, dir, admission: "live", report: line => runLines.push(line), used: charge, everyMs: 5 });
+  // Replayed as it happened: the run started; at 07:15:02.139Z its next step
+  // (9 GiB measured) waited at 4,995,805,184 bytes available, with the charges
+  // of the 07:15:02.252Z counterfactual (request e4c696dc).
+  l.read(reading(64 * GiB));
+  const run = await l.start({ ...whole, toCome: 0 });
   t.after(() => run.release());
-  for (const [what, bytes] of [[whole, 171134976], ["992 before-native-1", 102326272], ["gate run 1108/survey/run", 9741792280], ["measurement bench-session", 58699776]] as const) used.set(what, bytes);
-  ownMemory(memory, reading(4995805184, 0.22));
-  const withdraw = new AbortController();
-  const grown = run.grow(9 * GiB, { signal: withdraw.signal }).then(() => "grew" as const, () => "withdrawn" as const);
-  const seen = await Promise.race([grown, waitFor("its growth to wait", () => runLines.some(line => line.includes(`${whole} (growth) waits`))).then(() => "waits" as const)]);
-  withdraw.abort(new Error("the replay has seen it"));
-  assert.equal(seen, "waits", "its growth waits too");
-  assert.match(runLines.find(line => line.includes("(growth) waits"))!, /most for gate run 1108\/survey\/run \(11\.0 GiB\)/, "the survey, which had given back, has more to come");
-  assert.equal(await grown, "withdrawn");
-  assert.equal(readLine(dir, alive).length, 0, "the withdrawn growth left the line");
+  for (const [what, bytes] of [[whole.what, 171134976], ["992 before-native-1", 102326272], ["gate run 1108/survey/run", 9741792280], ["measurement bench-session", 58699776]] as const) used.set(what, bytes);
+  l.read(reading(4995805184, 0.22));
+  // A step start is the run's own decision in the line, committing its new figure.
+  const step: Job = { what: "tests of gate run 1167/runs/whole-first", rank: "agent", peak: null, used: 0 };
+  const second = await waitsOrStarts(l, step);
+  assert.equal(second.seen, "waits", "its heavy step waits too");
+  assert.match(second.lines.find(line => line.includes(`${step.what} waits`))!, /most for gate run 1108\/survey\/run \(11\.0 GiB\)/, "the survey, which had given back, has more to come");
+  assert.equal(readLine(l.dir, alive).length, 0, "the withdrawn start left the line");
 });
 
-test("a light start beside one heavy job still starts", async t => {
+test("a light start beside one heavy job still starts, and says what it counted", async t => {
   const root = testScratch(t, "live-admission-light-start"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const used = new Map<string, number>(), l = line(memory, used);
   const survey = AT_07_14[1]!;
-  const { env, dir } = await admitAll(t, memory, used, [survey]);
+  await startAll(t, l, [survey]);
   // 20 GiB available: 8.0 GiB still to come for the survey leaves 12 GiB of room.
-  ownMemory(memory, reading(20 * GiB));
-  const light = await reserve({ bytes: GiB / 2, what: "oracle dependency capture", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: charge, everyMs: 5 });
+  l.read(reading(20 * GiB));
+  const light = await l.start({ what: "oracle dependency capture", rank: "agent", peak: GiB / 2, used: 0 });
   t.after(() => light.release());
-  assert.equal(light.active(), true);
-  const record = trialRecords(dir).find(row => row.kind === "start" && row.what === "oracle dependency capture")!;
-  assert.deepEqual([record.growth_bytes, record.growth.map((job: AdmittedGrowth) => job.what)], [peakOf(survey.bytes) - survey.used, [survey.what]], "the start says what it counted");
-  assert.equal(record.room_bytes, 20 * GiB - (peakOf(survey.bytes) - survey.used));
-});
-
-test("the growth is the forecast's measured peak, not its reservation margin: where the forecast would hold a start, the peak lets it go", async t => {
-  const root = testScratch(t, "live-admission-peak-not-forecast"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const survey = { ...AT_07_14[1]!, used: 20_000_000_000 };
-  const { env, dir } = await admitAll(t, memory, used, [survey]);
-  const available = 6 * GiB;
-  assert.deepEqual(ledgerGrowth(dir, hostObservations(env), charge).map(job => job.bytes), [peakOf(survey.bytes) - survey.used]);
-  assert.ok(available - (survey.bytes - survey.used) < START_FLOOR_BYTES, "counting the whole forecast would hold it: the reservation's margin on top of the floor's");
-  assert.ok(available - (peakOf(survey.bytes) - survey.used) >= START_FLOOR_BYTES);
-  ownMemory(memory, reading(available));
-  const started = await reserve({ bytes: GiB, what: "a test run", priority: "agent" }, { env, dir, admission: "live", report: () => {}, used: charge, everyMs: 5 });
-  t.after(() => started.release());
-  assert.equal(started.active(), true, "the floor is the one margin");
+  const record = logRecords(l.dir).find(row => row.kind === "start" && row.what === "oracle dependency capture")!;
+  assert.deepEqual([record.growth_bytes, record.growth.map((job: AdmittedGrowth) => job.what)], [survey.peak! - survey.used, [survey.what]], "the start says what it counted");
+  assert.equal(record.room_bytes, 20 * GiB - (survey.peak! - survey.used));
+  assert.deepEqual(readStarted(l.dir).map(job => job.what).sort(), [survey.what, "oracle dependency capture"].sort(), "both are registered while they run");
 });
 
 test("a job that holds its measured peak stops counting, and one that ends counts nothing", async t => {
-  const root = testScratch(t, "live-admission-at-forecast"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
+  const root = testScratch(t, "live-admission-at-peak"), memory = join(root, "memory");
+  const used = new Map<string, number>(), l = line(memory, used);
   const survey = AT_07_14[1]!, native = AT_07_14[0]!;
-  const { env, dir, held } = await admitAll(t, memory, used, [survey, native]);
-  const host = hostObservations(env);
-  ownMemory(memory, reading(4802867200, 0.43));
-  const what = "gate run 1167/runs/whole-first";
-  const ask = (signal: AbortSignal, report: (line: string) => void) => reserve({ bytes: GiB, what, priority: "agent" }, { env, dir, admission: "live", report, signal, used: charge, everyMs: 5 });
-  assert.equal((await waitsOrStarts(what, ask)).seen, "waits");
-  used.set(survey.what, peakOf(survey.bytes));
-  assert.deepEqual(ledgerGrowth(dir, host, charge).find(job => job.what === survey.what)?.bytes, 0, "at its measured peak, nothing more to come");
-  used.set(survey.what, peakOf(survey.bytes) + GiB);
-  assert.deepEqual(ledgerGrowth(dir, host, charge).find(job => job.what === survey.what)?.bytes, 0, "past it, never less than nothing");
-  assert.equal((await waitsOrStarts(what, ask)).seen, "waits", "the other heavy job still has 5.8 GiB to come");
-  held[1]!.release(); await held[1]!.closed;
-  assert.deepEqual(ledgerGrowth(dir, host, charge).map(job => job.what), [survey.what], "an ended job has gone from the line's count");
-  const started = await ask(new AbortController().signal, () => {});
+  const [, nativeHeld] = await startAll(t, l, [survey, native]);
+  l.read(reading(4802867200, 0.43));
+  const whole: Job = { what: "gate run 1167/runs/whole-first", rank: "agent", peak: null, used: 0 };
+  assert.equal((await waitsOrStarts(l, whole)).seen, "waits");
+  used.set(survey.what, survey.peak!);
+  assert.equal(l.growth().find(job => job.what === survey.what)?.bytes, 0, "at its measured peak, nothing more to come");
+  used.set(survey.what, survey.peak! + GiB);
+  assert.equal(l.growth().find(job => job.what === survey.what)?.bytes, 0, "past it, never less than nothing");
+  assert.equal((await waitsOrStarts(l, whole)).seen, "waits", "the other heavy job still has 5.8 GiB to come");
+  nativeHeld!.release();
+  assert.deepEqual(l.growth().map(job => job.what), [survey.what], "an ended job has gone from the line's count");
+  const started = await l.start(whole);
   t.after(() => started.release());
-  assert.equal(started.active(), true, "with the survey past its peak and the other ended, the start goes");
 });
 
-test("a job with no history, or a declared size, counts only its live use's margin; a drawing job and its owner count once", async t => {
-  const root = testScratch(t, "live-admission-growth-kinds"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
-  // The owner's measure is this process's cgroup: the owned observations say it holds this process.
-  declareOwnMembers(env, [process.pid]);
-  const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
-  used.set("live job", 4 * GiB); used.set("declared job", 4 * GiB); used.set("owner", 2 * GiB); used.set("drawing", GiB);
-  const live = await reserve({ bytes: 0, what: "live job", liveUse: true }, options);
-  const declared = await reserve({ bytes: 30 * GiB, what: "declared job", declared: true }, options);
-  const owner = await reserve({ bytes: 10 * GiB, what: "owner" }, options);
-  const drawing = await reserve({ bytes: 4 * GiB, what: "drawing", drawsOn: owner.id }, options);
-  for (const held of [live, declared, owner, drawing]) t.after(() => held.release());
-  const growth = new Map(ledgerGrowth(dir, host, charge).map(job => [job.what, job.bytes]));
-  assert.equal(growth.get("live job"), GiB, "its live use's margin: a quarter of 4 GiB");
-  assert.equal(growth.get("declared job"), GiB, "a declared 30 GiB is not trusted as a forecast");
-  assert.equal(growth.get("drawing"), peakOf(4 * GiB) - GiB, "the peak of the 4 GiB drawn on the owner, less the 1 GiB held");
-  assert.equal(growth.get("owner"), peakOf(6 * GiB) - 2 * GiB, "the peak of 10 GiB less the 4 GiB it lent, less the 2 GiB it holds");
-  assert.ok(Math.abs(growth.get("owner")! + growth.get("drawing")! - (peakOf(10 * GiB) - 3 * GiB)) <= 1, "together: the owner's peak less all they hold, once");
+test("a started job whose owner has gone is dropped from the register, and holds nobody", async t => {
+  const root = testScratch(t, "live-admission-dead-owner"), memory = join(root, "memory");
+  const used = new Map<string, number>(), l = line(memory, used);
+  const ghost: StartedJob = { version: STARTED_VERSION, id: "ghost", rank: "agent", what: "crashed build", key: "crashed", owner: { ...me, start: "0" },
+    measure: { cgroup: groupOf("crashed build") }, peakBytes: 40 * GiB, toCome: null, since: new Date().toISOString() };
+  writeStarted(l.dir, ghost);
+  assert.deepEqual(l.growth(), [], "its 40 GiB to come is not counted");
+  assert.deepEqual(readdirSync(join(l.dir, "started")).filter(name => name.startsWith("ghost")), [], "its file is removed");
 });
 
-test("a started job keeps its place in the line until its entry is admitted: a burst's second heavy start sees it ahead, then counts it", async t => {
+test("a burst's second heavy start sees the first ahead until its registration, then counts it: one start at a time under the line's lock", async t => {
   const root = testScratch(t, "live-admission-burst"), memory = join(root, "memory");
-  const used = new Map<string, number>(), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const env = ownMemory(memory, reading(15 * GiB)), dir = env.NTS_MEMORY_LEDGER;
-  const options = { env, dir, admission: "live" as const, used: charge, everyMs: 5 };
-  // The ledger's lock held: A's line lets it start, and its entry cannot be admitted yet.
-  const lock = lockLedger(dir)!;
-  const a = reserve({ bytes: 16 * GiB, what: "first heavy run", priority: "agent" }, { ...options, report: () => {} });
-  await waitFor("A in the line", () => readLine(dir, alive).some(waiter => waiter.what === "first heavy run"));
+  const used = new Map<string, number>(), l = line(memory, used, reading(15 * GiB));
+  // The line's lock held: A's line lets it start, and its registration cannot be written yet.
+  const lock = lockLine(l.dir)!;
+  const a = l.start({ what: "first heavy run", rank: "agent", peak: Math.floor(12.8 * GiB), used: 0 });
+  await waitFor("A in the line", () => readLine(l.dir, alive).some(waiter => waiter.what === "first heavy run"));
   // B arrives a second later by the owned wall clock, so it is behind A in the line.
-  ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } });
+  l.read({ ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } });
   const abort = new AbortController(), lines: string[] = [];
-  const b = reserve({ bytes: 16 * GiB, what: "second heavy run", priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal });
-  const outcome = b.then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
+  const outcome = l.start({ what: "second heavy run", rank: "agent", peak: Math.floor(12.8 * GiB), used: 0 }, { report: line => lines.push(line), signal: abort.signal })
+    .then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
   await waitFor("B to wait behind A", () => lines.some(line => line.includes("1 ahead of it, first first heavy run")));
-  assert.equal(readLedger(dir).admitted.length, 0, "A has started in the line but is not counted yet; it holds its place");
+  assert.deepEqual(readStarted(l.dir), [], "A has started in the line but is not registered yet; it holds its place");
   lock.release();
   const first = await a;
   t.after(() => first.release());
-  assert.equal(readLine(dir, alive).some(waiter => waiter.what === "first heavy run"), false, "admitted, A has left the line");
+  assert.equal(readLine(l.dir, alive).some(waiter => waiter.what === "first heavy run"), false, "registered, A has left the line");
   await waitFor("B to count A's growth", () => lines.some(line => /still to come for 1 started job, most for first heavy run \(12\.8 GiB\)/.test(line)));
   abort.abort(new Error("seen"));
   assert.equal(await outcome, "withdrawn", "B never started into A's memory");
-  const starts = trialRecords(dir).filter(row => row.kind === "start");
-  assert.deepEqual(starts.map(row => row.what), ["first heavy run"], "A's start is recorded once it is admitted, B's never");
+  assert.deepEqual(logRecords(l.dir).filter(row => row.kind === "start").map(row => row.what), ["first heavy run"], "A's start is recorded once it is registered, B's never");
+});
+
+test("a newer arrival ordered ahead of a started job (the same rank, an earlier stamp) still counts it: the line decides again under its lock", async t => {
+  const root = testScratch(t, "live-admission-ordered-ahead"), memory = join(root, "memory");
+  const used = new Map<string, number>(), l = line(memory, used, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } });
+  const lock = lockLine(l.dir)!;
+  const ask = (what: string) => {
+    const lines: string[] = [], abort = new AbortController();
+    const outcome = l.start({ what, rank: "agent", peak: Math.floor(12.8 * GiB), used: 0 }, { report: line => lines.push(line), signal: abort.signal })
+      .then(held => { t.after(() => held.release()); return "started" as const; }, () => "withdrawn" as const);
+    return { what, lines, abort, outcome };
+  };
+  // A alone is the head: its line lets it start, and its registration waits for the lock.
+  const a = ask("first heavy run");
+  await waitFor("A in the line", () => readLine(l.dir, alive).some(waiter => waiter.what === "first heavy run"));
+  // B arrives later with an earlier stamp: it sorts ahead of A, so its line does not see A ahead, and A is not counted yet.
+  l.read({ ...reading(15 * GiB), wallClock: { kind: "fixed", now: 0 } });
+  const b = ask("second heavy run");
+  await waitFor("B in the line, ahead of A", () => readLine(l.dir, alive)[0]?.what === "second heavy run");
+  assert.ok(![a, b].some(job => job.lines.some(line => line.includes(" waits "))), "outside the lock both lines let them start");
+  lock.release();
+  await waitFor("one of them registered", () => readStarted(l.dir).length === 1);
+  const registered = readStarted(l.dir)[0]!.what, other = registered === a.what ? b : a;
+  await waitFor("the other to count the registered one's growth", () => other.lines.some(line => line.includes(`most for ${registered} (12.8 GiB)`)));
+  assert.equal(readStarted(l.dir).length, 1, "decided again under the lock, the other never starts into its memory");
+  other.abort.abort(new Error("seen"));
+  assert.equal(await other.outcome, "withdrawn");
+  assert.equal(await (other === a ? b : a).outcome, "started");
 });
 
 test("a measurement waits for its CPUs outside the line, keeping its place, and holds nobody behind it while it does", async t => {
   const root = testScratch(t, "live-admission-joint"), memory = join(root, "memory");
-  const env = ownMemory(memory, reading(30 * GiB)), dir = env.NTS_MEMORY_LEDGER;
-  const options = { env, dir, admission: "live" as const, report: () => {}, used: () => 0, everyMs: 5 };
+  const used = new Map<string, number>(), l = line(memory, used, reading(30 * GiB));
   let ready = false, free = false, tries = 0, asked = 0;
   const joint: JointAdmission = { ready: () => { asked++; return ready; }, acquire: () => { tries++; return free; } };
-  const measured = reserve({ bytes: GiB, what: "a measurement", priority: "agent" }, { ...options, joint });
+  const measured = l.start({ what: "a measurement", rank: "agent", peak: null, used: 0 }, { joint });
   await waitFor("its CPUs asked about more than once", () => asked >= 3);
-  assert.equal(readLine(dir, alive).length, 0, "while its CPUs are not ready it is not in the line");
-  const behind = await reserve({ bytes: GiB, what: "a full check's records", priority: "full-check" }, options);
+  assert.equal(readLine(l.dir, alive).length, 0, "while its CPUs are not ready it is not in the line");
+  const behind = await l.start({ what: "a full check's records", rank: "full-check", peak: null, used: 0 });
   t.after(() => behind.release());
-  assert.equal(behind.active(), true, "a lower rank starts while the measurement waits for CPUs");
   ready = true;
   const arrivals = new Set<number>();
-  await waitFor("its CPUs taken again after the line let it start", () => {
-    for (const waiter of readLine(dir, alive)) if (waiter.what === "a measurement") arrivals.add(waiter.arrived);
+  await waitFor("its CPUs asked for again after the line let it start", () => {
+    for (const waiter of readLine(l.dir, alive)) if (waiter.what === "a measurement") arrivals.add(waiter.arrived);
     return tries >= 3;
   });
-  assert.ok(arrivals.size <= 1, "each time it enters the line again, it keeps its first arrival");
+  assert.ok(arrivals.size <= 1, "it keeps its first arrival");
   free = true;
   const held = await measured;
   t.after(() => held.release());
-  assert.equal(held.active(), true);
-  assert.equal(trialRecords(dir).filter(row => row.kind === "start" && row.what === "a measurement").length, 1, "one start, recorded once admitted");
+  assert.equal(logRecords(l.dir).filter(row => row.kind === "start" && row.what === "a measurement").length, 1, "one start, recorded once registered");
 });
 
-test("a gate run's growth still to come is what it publishes from its steps: a share-sized step counts only its margin", async t => {
-  // The rule, over a run's parts (step-scheduling.ts's partsToCome).
-  assert.equal(partsToCome([{ basis: "share", grant: 14 * GiB, charge: GiB }], 14 * GiB), GiB / 4, "a share of the machine is no forecast: its live margin");
-  assert.equal(partsToCome([{ basis: "largest", grant: 6 * GiB, charge: 2 * GiB }], 6 * GiB), GiB / 2);
-  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 3 * GiB }], 10 * GiB), peakOf(10 * GiB) - 3 * GiB, "a measured step: its peak less its charge");
-  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 11 * GiB }], 10 * GiB), 0, "past its peak, nothing");
-  assert.equal(partsToCome([{ basis: "measured", grant: 10 * GiB, charge: 3 * GiB }, { basis: "share", grant: 14 * GiB, charge: GiB }], 26 * GiB),
-    peakOf(10 * GiB) - 3 * GiB + GiB / 4 + peakOf(2 * GiB), "and the peak of what it holds unspent for steps about to start");
-  // The ledger counts the run's own figure, not its share-sized bytes.
+test("a gate run's published figure is what the line counts for it, and a new figure replaces it", async t => {
   const root = testScratch(t, "live-admission-run-to-come"), memory = join(root, "memory");
-  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
-  const used = new Map([["gate run with a new step", GiB]]), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
-  const run = await reserve({ bytes: 14 * GiB, what: "gate run with a new step", priority: "agent", toCome: GiB / 4 }, options);
+  const used = new Map<string, number>(), l = line(memory, used);
+  const run = await l.start({ what: "gate run with a new step", rank: "agent", peak: 40 * GiB, used: GiB, toCome: GiB / 4 });
   t.after(() => run.release());
-  assert.deepEqual(ledgerGrowth(dir, host, charge).map(job => job.bytes), [GiB / 4]);
-  ownMemory(memory, reading(5 * GiB));
-  const beside = await reserve({ bytes: GiB, what: "an agent's tests", priority: "agent" }, options);
+  assert.deepEqual(l.growth().map(job => job.bytes), [GiB / 4], "its own figure, not its key's peak less its charge");
+  l.read(reading(5 * GiB));
+  const beside = await l.start({ what: "an agent's tests", rank: "agent", peak: null, used: 0 });
   t.after(() => beside.release());
-  assert.equal(beside.active(), true, "14 GiB of share does not hold a start at 5 GiB available");
-  ownMemory(memory, reading(64 * GiB));
-  await run.grow(4 * GiB);
-  assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, GiB / 4 + peakOf(4 * GiB), "an admitted growth counts its peak until the run publishes again");
-  assert.equal(await run.toCome(3 * GiB, run.bytes), true);
-  assert.equal(ledgerGrowth(dir, host, charge).find(job => job.what === "gate run with a new step")!.bytes, 3 * GiB);
+  writeStarted(l.dir, { ...run.entry, toCome: 3 * GiB });
+  assert.equal(l.growth().find(job => job.what === "gate run with a new step")!.bytes, 3 * GiB);
 });
 
-test("a run's figure computed before a growth never overwrites the peak that growth added, so a start behind the growth counts it", async t => {
-  const root = testScratch(t, "live-admission-stale-to-come"), memory = join(root, "memory");
-  const env = ownMemory(memory, reading(64 * GiB)), dir = env.NTS_MEMORY_LEDGER, host = hostObservations(env);
-  const used = new Map([["gate run", GiB]]), charge = (entry: { what: string }) => used.get(entry.what) ?? 0;
-  const options = { env, dir, admission: "live" as const, report: () => {}, used: charge, everyMs: 5 };
-  const run = await reserve({ bytes: 4 * GiB, what: "gate run", priority: "agent", toCome: GiB }, options);
-  t.after(() => run.release());
-  // The runner samples before its growth: its figure does not hold the growth.
-  const before = run.bytes, stale = GiB;
-  // The lock is held while the growth and the stale write both wait for it; the growth gets it first.
-  const lock = lockLedger(dir)!;
-  const grown = run.grow(8 * GiB);
-  lock.release();
-  await grown;
-  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, GiB + peakOf(8 * GiB), "the growth added its peak");
-  assert.equal(await run.toCome(stale, before), false, "computed for the bytes before the growth, it is not written");
-  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, GiB + peakOf(8 * GiB), "and the growth's peak stays counted");
-  // A start that waited behind the growth: room for the floor beside the stale figure, not beside the growth's peak.
-  ownMemory(memory, reading(START_FLOOR_BYTES + GiB + GiB / 2));
-  const lines: string[] = [], abort = new AbortController();
-  const next = reserve({ bytes: GiB, what: "the next start", priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal })
-    .then(held => { held.release(); return "started" as const; }, () => "withdrawn" as const);
-  await waitFor("the next start to count the growth", () => lines.some(line => line.includes("most for gate run")));
-  abort.abort(new Error("seen"));
-  assert.equal(await next, "withdrawn");
-  // Computed against the bytes it holds now, the run's figure is written.
-  assert.equal(await run.toCome(2 * GiB, run.bytes), true);
-  assert.equal(ledgerGrowth(dir, host, charge)[0]!.bytes, 2 * GiB);
-});
-
-test("a newer arrival ordered ahead of a started job (the same rank, an earlier stamp) still counts it: the line decides again under the ledger's lock", async t => {
-  const root = testScratch(t, "live-admission-ordered-ahead"), memory = join(root, "memory");
-  const env = ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 1000 } }), dir = env.NTS_MEMORY_LEDGER;
-  const options = { env, dir, admission: "live" as const, used: () => 0, everyMs: 5 };
-  const lock = lockLedger(dir)!;
-  const ask = (what: string) => {
-    const lines: string[] = [], abort = new AbortController();
-    const held = reserve({ bytes: 16 * GiB, what, priority: "agent" }, { ...options, report: line => lines.push(line), signal: abort.signal });
-    const outcome = held.then(reservation => { t.after(() => reservation.release()); return "admitted" as const; }, () => "withdrawn" as const);
-    return { what, lines, abort, outcome };
-  };
-  // A alone is the head: its line lets it start, and its admission waits for the lock.
-  const a = ask("first heavy run");
-  await waitFor("A in the line", () => readLine(dir, alive).some(waiter => waiter.what === "first heavy run"));
-  // B arrives later with an earlier stamp: it sorts ahead of A, so its line does not see A ahead, and A is not counted yet.
-  ownMemory(memory, { ...reading(15 * GiB), wallClock: { kind: "fixed", now: 0 } });
-  const b = ask("second heavy run");
-  await waitFor("B in the line, ahead of A", () => readLine(dir, alive)[0]?.what === "second heavy run");
-  // A line's first decision runs in the same turn that writes its waiter's file,
-  // and a wait is reported in that turn: seen in the line, each has decided.
-  assert.ok(![a, b].some(job => job.lines.some(line => line.includes(" waits "))), "outside the lock both lines let them start");
-  lock.release();
-  await waitFor("one of them admitted", () => readLedger(dir).admitted.length === 1);
-  const admitted = readLedger(dir).admitted[0]!.what, other = admitted === a.what ? b : a;
-  await waitFor("the other to count the admitted one's growth", () => other.lines.some(line => line.includes(`most for ${admitted} (12.8 GiB)`)));
-  assert.equal(readLedger(dir).admitted.length, 1, "decided again under the lock, the other never starts into its memory");
-  other.abort.abort(new Error("seen"));
-  assert.equal(await other.outcome, "withdrawn");
-  assert.equal(await (other === a ? b : a).outcome, "admitted");
-});

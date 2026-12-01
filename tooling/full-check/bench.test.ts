@@ -127,7 +127,7 @@ writeFileSync(${JSON.stringify(join(run, "second.json"))}, JSON.stringify(bench(
   assert.ok(argv[7].startsWith(run + "/bench-"));
   assert.deepEqual(readFileSync(join(gate, "memory"), "utf8").split("\n").filter(Boolean), ["full-check", history],
     "the caller carries priority and history but no memory reservation into joint admission");
-  assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).admitted.filter(entry => entry.live).length, 0, "the session's reservation ends with it");
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0, "the session's reservation ends with it");
   const identity = readFileSync(join(gate, "identity"), "utf8").split("\n");
   assert.deepEqual(identity.slice(0, 3), ["", "", ""], "a canonical command never receives another unit's systemd metadata");
   assert.ok(identity[3].startsWith(root), "the command owns temporary storage under the run");
@@ -251,7 +251,7 @@ measureJob(${JSON.stringify(repo.dir)}, ${JSON.stringify({ commit, run, bench: b
   assert.equal(record.rows[1].cells.node.status, "NOT_RUN");
   assert.match(record.rows[1].cells.node.reason, /time budget/);
   assert.deepEqual(record.provenance.session.unreached, ["not-reached"]);
-  assert.equal(readLedger(memory.NTS_MEMORY_LEDGER).admitted.filter(entry => entry.live).length, 0);
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length, 0);
   const job = newJob("owned-benchmark-test", outcome, new Date("2026-11-10T00:00:00Z"));
   const units = { running: () => false, start: () => { throw new Error("a completed budget must never restart"); } };
   assert.equal(look(job, units, new Date("2026-11-10T00:00:01Z")).state, "ended");

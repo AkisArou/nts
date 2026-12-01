@@ -48,7 +48,7 @@ const kills = (group: string) => Number(/^oom_kill (\d+)$/m.exec(readFileSync(jo
 async function gatePool(n: number,attach?:Parameters<typeof createTokenPool>[0]['attach']) {
   const seen = { request: 0, grant: 0, release: 0, cancel: 0 };
   const history:{event:string;context?:unknown}[]=[];
-  const pool: any = createTokenPool({width:n,
+  const pool: any = createTokenPool({
     attach,
     free: () => n - pool.total,
     claim: (_step: string, { waitedS }: { waitedS: number }) => waitedS,
@@ -1030,7 +1030,7 @@ test('a yielding resident pool releases successive heads and resumes each remain
    if(line.startsWith('case cohort yielded:')){
     const children=readdirSync(join(CGROUP,memory.group),{withFileTypes:true}).filter(entry=>entry.isDirectory());
     assert.deepEqual(children,[],'idle worker slices must be joined before the model returns their physical memory');
-    const own=readLedger(ownMemory.NTS_MEMORY_LEDGER).admitted.find(entry=>entry.what.includes('resident workers'));
+    const own=lineView(ownMemory.NTS_MEMORY_LEDGER).started.find(entry=>entry.what.includes('resident workers'));
     assert.ok(own);assert.equal(own.bytes,peakReservation([1]));
     writeOwnMemory(memoryDirectory,{availableKiB:25.0625*2**20,totalKiB:32*2**20});
    }
@@ -1042,10 +1042,10 @@ test('a yielding resident pool releases successive heads and resumes each remain
    writeOwnMemory(memoryDirectory,{availableKiB:22.0625*2**20,totalKiB:32*2**20});
    higher=await reserve({bytes:12*2**30,what:'higher landing '+index,priority:'landing'},{env:independent});
    const grown=higher.grow(8*2**30);void grown.catch(()=>{});
-   await waitFor('higher growth waiting behind the resident cohort',()=>readLedger(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows===higher!.id));
+   await waitFor('higher growth waiting behind the resident cohort',()=>lineView(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows===higher!.id));
    writeFileSync(join(directory,'go-'+path),'go');
    await grown;assert.equal(higher.bytes,20*2**30,'the higher request was admitted, not withdrawn');
-   await waitFor('lower job ordinary readmission after idle close',()=>readLedger(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows&&entry.grows!==higher!.id));
+   await waitFor('lower job ordinary readmission after idle close',()=>lineView(ownMemory.NTS_MEMORY_LEDGER).waiting.some(entry=>entry.grows&&entry.grows!==higher!.id));
    assert.equal(rows.length,index+1,'a new worker cannot boot before normal memory readmission');
    higher.release();await higher.closed;
   }

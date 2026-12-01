@@ -250,7 +250,7 @@ ${mode==="active"
     await finish();
   };
   const waitForTicket=async(what:string,select:(row:ReturnType<typeof readLedger>["waiting"][number])=>boolean)=>{
-    await wait(what,()=>readLedger(memory.NTS_MEMORY_LEDGER).waiting.some(row=>select(row)&&row.fits===true));
+    await wait(what,()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(row=>select(row)&&row.fits===true));
     assert.ok(blocker?.active(),"the attainable ticket waits while the blocker holds its promise");
   };
   const startupRoot=join(planned.temporary.path,"worker-startup",step);
@@ -303,7 +303,7 @@ for(const mode of ["memory","priority"] as const)test(`a census resumes after a 
   assert.equal(summary.steps[0].bound_clock.execution_s,0);
   assert.equal(summary.steps[0].bound_clock.admission_wait_s[mode],4.5);
   assert.match(readFileSync(summary.steps[0].log,"utf8"),/case complete/);
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
 test("startup and execution share the allowance and CPU pressure discount",()=>{
@@ -407,7 +407,7 @@ for(const [mode,title] of entryCases)test(title,async t=>{
   }
   if(f.counterFile)assert.equal(existsSync(f.counterFile),false,f.evidence());
   assert.throws(()=>readCgroupIdentity(scope),{code:"ENOENT"},f.evidence());
-  assert.deepEqual(readLedger(f.memory.NTS_MEMORY_LEDGER),{waiting:[],admitted:[]});
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
 });
 
 for(const mode of ["active","ceiling"] as const)test(`${mode==="active"?"a census holding a case":"a waiting census under a landing wall ceiling"} still reaches its bound`,async t=>{
