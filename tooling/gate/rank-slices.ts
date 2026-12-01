@@ -1,5 +1,9 @@
-// The rank slices' kernel properties (ranks.ts's RANK_SLICES): one owner, so
-// no launcher sets a slice it does not own. Each rank's slice carries its
+// The rank slices' kernel properties (ranks.ts's RANK_SLICES), with exactly
+// one writer: the landing service (landing/service.ts), which runs main's
+// code, at its start and after each landing, the only time the landing p90
+// changes. Admission in a worker tree only reads the kernel and the line: no
+// other module may reach a slice's properties (the test-host audit's
+// rank-slice writer rule). Each rank's slice carries its
 // rank's CPU weight, so ranks share a contended CPU by weight. The landing's
 // slice is protected from reclaim up to its measured p90 (MemoryLow), and
 // `nts.slice` carries the same protection: the kernel caps a child's effective
@@ -10,11 +14,11 @@
 // throttled every agent job and full-check run into swap with no landing running
 // (2026-11-28: a 10.24 GiB cap stalled the machine and turned a core run red).
 //
-// The properties are set with `systemctl --user set-property --runtime`, a
-// drop-in the user manager keeps until reboot, whether the slice is running
-// or not; the slices are not transient, so the hourly count never stops one.
-// A slice is written only when its properties differ from what the manager
-// holds, so each admission costs one read.
+// The properties are set with `systemctl --user set-property`, a persistent
+// drop-in the user manager keeps across a reboot, whether the slice is
+// running or not; the slices are not transient, so the hourly count never
+// stops one. A slice is written only when its properties differ from what the
+// manager holds.
 import { spawnSync } from "node:child_process";
 import { CPU_WEIGHT, PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
 
@@ -71,26 +75,8 @@ export function ensureRankSlices(landingP90Bytes: number, run: Run = systemctl):
   if (shown.status !== 0) throw new Error(`systemctl show of the rank slices failed: ${shown.stderr.trim()}`);
   const changes = sliceChanges(wanted, parseShown(shown.stdout, units));
   for (const [unit, assignments] of changes) {
-    const set = run(["set-property", "--runtime", unit, ...assignments]);
+    const set = run(["set-property", unit, ...assignments]);
     if (set.status !== 0) throw new Error(`systemctl set-property ${unit} ${assignments.join(" ")} failed: ${set.stderr.trim()}`);
   }
   return [...changes.keys()];
-}
-
-/** How long a process trusts the rank slices to keep what it last set, before it reads them again. */
-export const RANK_SLICES_KEPT_MS = 10 * 60_000;
-let kept: { landingP90Bytes: number; at: number } | undefined;
-
-/**
- * `ensureRankSlices`, once per process for the same landing p90
- * until RANK_SLICES_KEPT_MS have passed on the caller's monotonic clock (`now`, HostObservations): a gate run admits each step start,
- * and must not wait on the user manager each time. Null when it trusted
- * what it set before; else the units it changed.
- */
-export function keepRankSlices(landingP90Bytes: number, now: number,
-  ensure: (landingP90Bytes: number) => string[] = ensureRankSlices): string[] | null {
-  if (kept && kept.landingP90Bytes === landingP90Bytes && now - kept.at < RANK_SLICES_KEPT_MS) return null;
-  const changed = ensure(landingP90Bytes);
-  kept = { landingP90Bytes, at: now };
-  return changed;
 }

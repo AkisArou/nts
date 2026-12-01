@@ -2,7 +2,7 @@
 import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {activeCommand,COMPILE_CPU_BOUND_SECONDS} from '../gate/active-command.ts';
-import {reserveJob} from '../gate/memory-ledger.ts';
+import {admitJob,type JobAdmission} from '../gate/job-admission.ts';
 import {CaseBudgetError,PressureError,ToolingInstrumentError} from '../gate/step-result.ts';
 import {memoryRun,memoryCause,memoryDisposition} from '../census/worker-memory.ts';
 import type {OracleBudget} from './oracle-runtime.ts';
@@ -46,9 +46,9 @@ export async function prepareOracles(requests:OracleRequest[],options:{
   // workers' resident allowances, which the census run caps anyway, once in
   // the machine's memory ledger. No compile waits on the host's memory. An
   // empty population reserves nothing and starts nothing.
-  let reservation:Awaited<ReturnType<typeof reserveJob>>|null=null;
+  let reservation:JobAdmission|null=null;
   if(workers>0){
-    try{reservation=await reserveJob({key:'oracle-preparation',units:workers,atMostBytes:Math.min(workers*bytes,memoryRun().budgetBytes),what:'oracle preparation of '+requests.length+' program(s)'},
+    try{reservation=await admitJob({key:'oracle-preparation',what:'oracle preparation of '+requests.length+' program(s)'},
       {env:options.env,signal:options.signal,report:options.report});}
     catch(error){if(options.signal?.aborted)throw Error('oracle preparation owner was canceled');throw error;}
   }

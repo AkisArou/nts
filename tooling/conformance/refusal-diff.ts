@@ -5,13 +5,11 @@
 //                                         (default: runtime/node/*, runtime/web-platform)
 //   node tooling/conformance/refusal-diff.ts --self-test
 //
-// Each project is one case of the machine's memory ledger: the run starts
-// `admit.ts --key hir-compare --case <project>` for it, which reserves what
-// that project was measured to hold (or its live use and a margin, never
-// measured) and records its peak for the next run, so the run holds only
-// what its running projects need, never its heaviest moment throughout.
-// The case runs both arms (`--arms`) and hands their states back as JSON;
-// this process, which holds only those states, compares and prints them.
+// Each project is one job in the machine's line: the run starts
+// `admit.ts --key hir-compare` for it, which waits its turn, registers it as
+// started while it runs and records its peak under the key. The job runs
+// both arms (`--arms`) and hands their states back as JSON; this process,
+// which holds only those states, compares and prints them.
 //
 // # Why
 //
@@ -98,7 +96,7 @@ const ROOT = join(HERE, "../..");
 const WORKERS = Number(process.env.NTS_REFUSAL_DIFF_JOBS ?? 4);
 const ADMIT = join(ROOT, "tooling/gate/admit.ts");
 const SELF = fileURLToPath(import.meta.url);
-/** The ledger key each project is admitted under, one case per project (step-scheduling.ts's CASE_KEYS). */
+/** The key each project's job is admitted under, one job per project. */
 export const CASE_KEY = "hir-compare";
 
 /** A name with the compiler's numbering taken out. */
@@ -244,9 +242,9 @@ export async function caseArms(beforeBin: string, afterBin: string, project: str
   return { arms, unmeasured };
 }
 
-/** One project as its own ledger case: admit.ts reserves and measures it, and the case prints its arms. */
+/** One project as its own job: admit.ts admits and measures it, and the job prints its arms. */
 async function leasedCase(beforeBin: string, afterBin: string, project: string, env: NodeJS.ProcessEnv): Promise<CaseResult> {
-  const child = await run(process.execPath, [ADMIT, "--key", CASE_KEY, "--case", project, "--what", `${CASE_KEY} ${project}`, "--",
+  const child = await run(process.execPath, [ADMIT, "--key", CASE_KEY, "--what", `${CASE_KEY} ${project}`, "--",
     process.execPath, SELF, "--arms", beforeBin, afterBin, project], env);
   if (child.stderr) process.stderr.write(child.stderr);
   const last = child.stdout.trimEnd().split("\n").at(-1) ?? "";

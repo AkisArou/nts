@@ -3,19 +3,18 @@ import {lockStateFile as lockHistory,STATE_LOCK_WAIT_SECONDS as LOCK_WAIT_SECOND
 import {STEP_CPU_MEASURE,currentStepCpu} from './step-time.ts';
 import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-steps.ts';
 // Scheduling history is an optimization. Missing or corrupt history uses the
-// committed baseline and the machine's shares; it never changes which checks
-// run or their verdicts.
+// committed baseline; it never changes which checks run or their verdicts.
 //
 // **One history of what each step costs, per target**: `steps-v8.json` in
 // <target>/gate-costs (NTS_GATE_COSTS_DIR, where a test's code names its own).
 // For each step, the CPU seconds its checks took when they last passed, and
 // the memory its last few runs held at most; beside the steps, by key, the
-// jobs that reserve memory outside any step (memory-ledger.ts's `reserveJob`,
-// `admit.ts --key`): an agent's build, a census run by hand. Every canonical
-// gate run writes it, every job writes its own, and every run reads it. It is
-// per target because a step's costs depend on its tree's build cache: a warm
-// build takes seconds and little memory, a cold one forty minutes and
-// gigabytes.
+// whole peaks of jobs admitted outside any step (job-admission.ts's
+// `admitJob`, `admit.ts --key`): an agent's build, a census run by hand. Every
+// canonical gate run writes it, every job writes its own, and every run reads
+// it. It is per target because a step's costs depend on its tree's build
+// cache: a warm build takes seconds and little memory, a cold one forty
+// minutes and gigabytes.
 //
 // **Steps start by their work, not by their last wall time.** A step's work is
 // the CPU seconds its checks took; divided by the slots it can use, it is the
@@ -26,45 +25,25 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // typescript-cases started 15 to 23 minutes into a 33-minute gate that way,
 // where the one step had started at 37 s.
 //
-// **Memory is reserved by what was measured.** A peak is the most a step's
-// slice held, sampled on the memory ledger's own basis (cgroupCharge: what no
-// other job can have, without the page cache the kernel gives back first), per
-// unit of the step: the whole step for a fixed step, one token for an elastic
-// one. Jobs keep whole peaks and their measured widths under one bound basis.
-// The last KEPT_PEAKS observations are kept, and a unit
-// reserves 1.25 times the largest, so one small run never shrinks a
-// reservation. A job without peaks is charged live use and margin by the
-// ledger and records its first peak for next time. A step never measured
-// in this history reserves the largest
-// reservation of its kind here; with none, its share of the machine: of what
-// the ledger can ever give (MemTotal less the system's floor), its width over
-// the slots, so a run whose every slot is busy fits. An unmeasured step
-// reserves at most half of what the ledger can give, the widest step's
-// share (`unmeasuredLimit`): a guess is never so large that the machine,
-// with a desktop running, never has it free. There is no declared number
+// **Memory is measured, never reserved.** A peak is the most a step's slice
+// held, sampled per unit of the step: the whole step for a fixed step, one
+// token for an elastic one; a job keeps whole peaks. The last KEPT_PEAKS
+// observations are kept, and the largest of them is the key's measured peak
+// (`measuredPeak`). It has two readers: the line's growth still to come
+// (live-admission.ts: a started job's peak less what it holds now), and a
+// step's runaway cap (run.mjs: twice its measured peak). Nothing waits for
+// memory by it, and nothing is held for it. There is no declared number
 // anywhere: the step table names none.
 //
 // **Disk is not sized here.** A step's own temporary is admitted by statfs
 // against its filesystem's floor (run.mjs, admission.ts). The disk peaks v6
 // and v7 rows once carried are read and ignored, so no old row reaches
-// scheduling and the next write drops them.
-//
-// **A case can be its own unit.** An elastic step whose cases differ by
-// orders of magnitude keeps a history of its own beside steps-v8.json,
-// `cases-v2/<step>.json`: each case's last few peaks, by step, backend and
-// path. The runner sizes each lease from those peaks, or live use and margin
-// when it has never been measured. The old cases/ namespace is imported only
-// before the first v2 publication, so historical candidates cannot overwrite
-// a newer history. program-oracles showed why: a median program
-// held 139 MiB and three held two gigabytes, so a token sized for every
-// program at once asked eighteen times what most of them hold.
-//
-// **A reservation decides when work starts, never its verdict.** A step's
-// slice is held to its grant and grows while it runs (run.mjs, "Memory"); a
-// step killed at its hard bound is memory pressure, held, never a FAIL.
+// scheduling and the next write drops them; so are the phase peaks older
+// runners wrote.
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { jobGrowth } from "./live-admission.ts";
 import { fileURLToPath } from "node:url";
 
 const nameOrder = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -74,7 +53,7 @@ const record = (value: unknown): value is Record<string, unknown> => Boolean(val
 const keys = (value: Record<string, unknown>, allowed: readonly string[]) => Object.keys(value).every(key => allowed.includes(key));
 /** A step's name, and a job's key: lower-case words joined by hyphens. */
 export const KEY = /^[a-z][a-z0-9-]*$/;
-/** The tree these tools are in: the default root of every history, and of a case-sized key's cases. */
+/** The tree these tools are in: the default root of every history. */
 export const TOOLING_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 /** A removed step's checks, moved to the steps that now run them (owed.mjs). */
@@ -84,10 +63,10 @@ export type StepSuccessors = Readonly<Record<string, { readonly steps: readonly 
 export type MemoryUnit = "step" | "token";
 /** A key's last few measured peaks, oldest first, in bytes per unit. */
 export type Peaks = { readonly unit: MemoryUnit; readonly peaks: readonly number[] };
-export type StepCosts = { readonly cpu?: number; readonly memory?: Peaks;
-  readonly phases?: Readonly<Record<string, readonly number[]>> };
+export type StepCosts = { readonly cpu?: number; readonly memory?: Peaks };
+/** How older code sized a job; a row keeps it, and its samples are whole peaks either way. */
 export type JobBasis = "job" | "worker";
-/** Whole-job bytes, with the actual width that produced the sample. */
+/** Whole-job bytes, with the width an older sizing recorded beside them. */
 export type JobSample = {readonly peak:number;readonly width:number};
 export type JobPeaks = {readonly basis:JobBasis;readonly observations:readonly JobSample[]};
 export type CostHistory = { readonly steps: ReadonlyMap<string, StepCosts>; readonly jobs: ReadonlyMap<string, JobPeaks>;
@@ -102,11 +81,8 @@ const predecessor=(file:string)=>{
   return PREDECESSORS.map(name=>join(dirname(file),name)).find(existsSync)??file;
 };
 
-/** Peaks kept per key: one small run among them does not shrink a reservation. */
+/** Peaks kept per key: one small run among them does not shrink its measured peak. */
 export const KEPT_PEAKS = 5;
-const MIB = 2 ** 20;
-/** The least a measured unit reserves. */
-export const LEAST_RESERVATION_BYTES = 128 * MIB;
 
 const empty = (): CostHistory => ({ steps: new Map(), jobs: new Map() });
 
@@ -142,14 +118,10 @@ function parsePeaks(value: unknown, units: readonly MemoryUnit[]): Peaks | null 
   return { unit: value.unit as MemoryUnit, peaks };
 }
 
-function parsePhases(value: unknown): StepCosts["phases"] {
-  if (!record(value)) return undefined;
-  const phases = new Map<string, readonly number[]>();
-  for (const [name, peaks] of Object.entries(value)) {
-    if (!KEY.test(name) || !Array.isArray(peaks) || !peaks.length || peaks.length > KEPT_PEAKS || !peaks.every(bytes)) return undefined;
-    phases.set(name, peaks);
-  }
-  return phases.size ? Object.fromEntries(phases) : undefined;
+/** Whether an older runner's phase peaks are well formed; they are read past. */
+function validPhases(value: unknown): boolean {
+  return record(value) && Object.keys(value).length > 0 && Object.entries(value).every(([name, peaks]) =>
+    KEY.test(name) && Array.isArray(peaks) && peaks.length > 0 && peaks.length <= KEPT_PEAKS && peaks.every(bytes));
 }
 
 /** A supported view, with old step observations retained. The versioned
@@ -173,12 +145,11 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
     if (!KEY.test(name) || !record(row) || !keys(row, fields)) return empty();
     if (row.cpu !== undefined && !measured(row.cpu)) return empty();
     const memory = row.memory === undefined ? undefined : parsePeaks(row.memory, ["step", "token"]);
-    const phases = parsePhases(row.phases);
-    // An old row's disk peaks are read past: disk is admitted by statfs.
-    if (memory === null || (row.phases !== undefined && !phases) ||
-      (row.cpu === undefined && memory === undefined && row.disk === undefined && !phases)) return empty();
+    // An old row's disk and phase peaks are read past: disk is admitted by statfs, and nothing is sized by phase.
+    if (memory === null || (row.phases !== undefined && !validPhases(row.phases)) ||
+      (row.cpu === undefined && memory === undefined && row.disk === undefined && row.phases === undefined)) return empty();
     const cpu=value.version!==3&&value.cpu_measure===STEP_CPU_MEASURE?row.cpu:undefined;
-    if(cpu!==undefined||memory||phases)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{}),...(phases?{phases}:{})});
+    if(cpu!==undefined||memory)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{})});
   }
   // v6 added step disk peaks to v5's rows; their jobs share one meaning.
   if(value.version<5){
@@ -198,83 +169,6 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
   const rustTests=value.rustTests===undefined?undefined:parseRustTestHistory(value.rustTests);
   if(rustTests===null)return empty();
   return { steps, jobs, rustTests };
-}
-
-/**
- * Job keys sized per case, each with the shared tool that runs its cases.
- * Every admission under one names a single case (`admit.ts --case <path>`)
- * and reserves that case's own peaks from `cases-v2/<key>.json`, keyed by
- * step, backend and path as the gate's case leases are. The meaning is
- * declared here, never by a first caller: no whole-job or worker sample
- * can size such a key, and a caller that gives none is refused by name.
- * A key that moved here from whole-job sizing has its old samples dropped,
- * never reinterpreted (`dropCaseKeyJobRow`).
- */
-export const CASE_KEYS:ReadonlyMap<string,{readonly tool:string}>=new Map([
-  ['hir-compare',{tool:'node tooling/conformance/refusal-diff.ts <before> <after> [project ...]'}],
-]);
-
-/** What a whole-job or worker caller of a case key is told: the per-case route, in one line. */
-export function caseKeyRefusal(key:string,why:string):string{
-  const declared=CASE_KEYS.get(key);if(!declared)throw new Error(`memory: ${key} is not a case-sized key`);
-  return `memory: job key ${key} is sized per case, so ${why}; wrap each project: admit.ts --key ${key} --case <project> -- <your per-project command>, or run ${declared.tool}`;
-}
-
-/**
- * Drops a case key's whole-job row, under the history's lock, saying how
- * many samples went. Two first callers serialize on the lock: one drops and
- * reports, the other finds nothing. Returns the history as it now stands.
- */
-export function dropCaseKeyJobRow(file:string,key:string,report:(line:string)=>void=console.error):CostHistory{
-  if(!CASE_KEYS.has(key))throw new Error(`memory: ${key} is not a case-sized key`);
-  const view=readCostHistory(file,()=>{});
-  if(view.unsupportedVersion)throw view.unsupportedVersion;
-  if(!view.jobs.has(key))return view;
-  const unlock=lockHistory(file);if(!unlock)throw new Error(`memory: cannot drop ${key}'s whole-job samples; ${file} stayed locked for ${LOCK_WAIT_SECONDS} s`);
-  try{
-    assertWritableState(file,COST_HISTORY_VERSION);
-    const current=readCostHistory(file,()=>{});if(current.unsupportedVersion)throw current.unsupportedVersion;
-    const row=current.jobs.get(key);
-    if(!row)return current;
-    const jobs=new Map(current.jobs);jobs.delete(key);
-    const next={...current,jobs};publishCostHistory(file,next);
-    report(`memory history: ${key} is sized per case (cases-v2/${key}.json); dropped its ${row.observations.length} ${row.basis} sample(s) from ${file}`);
-    return next;
-  }finally{unlock();}
-}
-
-export function assertJobBasis(key:string,basis:JobBasis,previous:JobPeaks|undefined):void{
-  if(CASE_KEYS.has(key))throw new Error(caseKeyRefusal(key,basis==='worker'?'--workers does not apply':'--case is required'));
-  if(previous&&previous.basis!==basis)throw new Error(`memory: job key ${key} is bound to ${previous.basis} sizing; ${basis} sizing disagrees (${basis==="worker"?"--workers supplied":"no --workers supplied"})`);
-}
-
-/** One key keeps its declared meaning before any admission, including its
- * first unmeasured run. The locked re-read excludes conflicting first users. */
-export function bindJobBasis(file:string,key:string,basis:JobBasis,report:(line:string)=>void=console.error):CostHistory{
-  if(!KEY.test(key))throw new Error("invalid memory history job key: "+key);
-  const view=readCostHistory(file,()=>{});
-  if(view.unsupportedVersion)throw view.unsupportedVersion;
-  assertJobBasis(key,basis,view.jobs.get(key));
-  if(view.jobs.has(key))return view;
-  mkdirSync(dirname(file),{recursive:true});
-  const unlock=lockHistory(file);if(!unlock)throw new Error(`memory: cannot bind ${key}'s sizing basis; ${file} stayed locked for ${LOCK_WAIT_SECONDS} s`);
-  try{
-    assertWritableState(file,COST_HISTORY_VERSION);
-    const current=readCostHistory(file,()=>{});if(current.unsupportedVersion)throw current.unsupportedVersion;
-    assertJobBasis(key,basis,current.jobs.get(key));
-    if(current.jobs.has(key))return current;
-    const jobs=new Map(current.jobs);jobs.set(key,{basis,observations:[]});
-    const next={...current,jobs};publishCostHistory(file,next);
-    if(current.legacyJobs?.length)report(`memory history: migrated ${current.legacyFile} to ${file}; dropped ${current.legacyJobs.length} ambiguous job key(s), kept every supported step row: ${current.legacyJobs.join(", ")}`);
-    return next;
-  }finally{unlock();}
-}
-
-/** A job's own observations, normalized only by the widths stored with them. */
-export function jobReservation(history:CostHistory,key:string,basis:JobBasis):MemorySizing{
-  const own=history.jobs.get(key);assertJobBasis(key,basis,own);
-  if(!own?.observations.length)return {bytes:0,basis:"live"};
-  return {bytes:peakReservation(own.observations.map(row=>Math.ceil(row.peak/row.width))),basis:"measured"};
 }
 
 /** The CPU seconds each step's checks took when they last passed. */
@@ -346,109 +240,66 @@ export function orderStepStarts(names: readonly string[], seconds: (name: string
 }
 
 // ---------------------------------------------------------------------------
-// Memory reservations.
+// Measured peaks.
 // ---------------------------------------------------------------------------
 
-/** What a unit reserves per byte of the largest peak it was measured to hold. */
-export const RESERVATION_PER_PEAK = 1.25;
-/** One unit's reservation from its measured peaks: RESERVATION_PER_PEAK times the largest, at least LEAST_RESERVATION_BYTES, in whole MiB. */
-export function peakReservation(peaks: readonly number[]): number {
-  return Math.max(LEAST_RESERVATION_BYTES, Math.ceil(RESERVATION_PER_PEAK * Math.max(...peaks) / MIB) * MIB);
+/** What a key's last few measured peaks say it holds at most: the largest of them. */
+export const measuredPeak = (peaks: readonly number[]): number => Math.max(...peaks);
+
+/** One unit of a step's measured peak (the step, or one token), on its own unit; undefined when never measured on it. */
+export function stepPeak(history: CostHistory, step: string, unit: MemoryUnit): number | undefined {
+  const own = history.steps.get(step)?.memory;
+  return own && own.unit === unit ? measuredPeak(own.peaks) : undefined;
+}
+
+/** A job key's measured peak: the largest whole peak its last few runs held; undefined when never measured. */
+export function jobPeak(history: CostHistory, key: string): number | undefined {
+  const own = history.jobs.get(key);
+  return own?.observations.length ? measuredPeak(own.observations.map(row => row.peak)) : undefined;
 }
 
 /**
- * A run's growth still to come, for the live line (memory-ledger.ts's
- * LedgerEntry.toCome): of each running part sized from its own measured
- * peaks, that peak (its grant without RESERVATION_PER_PEAK's margin) less its
- * charge; of one sized by the largest of its kind or a share of the machine,
- * only its live use's margin, since such a size is no forecast; and the
- * measured peak of what the run holds unspent for parts about to start. The
- * unspent part is counted whatever basis it was grown for, deliberately: it
- * is memory the run may hand a part at any moment without the line (a step
- * starting in the slack, an elastic step's next token), and a share-sized
- * step's unheld tokens stay counted so while the run holds them.
+ * A gate run's growth still to come, for the line's register (live-admission.ts's
+ * `toCome`): of each running part, its measured peak less its charge, or for a
+ * part never measured UNMEASURED_GROWTH of its charge (`jobGrowth`).
  */
-export function partsToCome(parts: Iterable<{ readonly basis: MemorySizing["basis"]; readonly grant: number; readonly charge: number }>, reservedBytes: number): number {
-  let toCome = 0, granted = 0;
-  for (const { basis, grant, charge } of parts) {
-    const peak = basis === "measured" ? Math.floor(grant / RESERVATION_PER_PEAK) : peakReservation([Math.max(1, charge)]);
-    toCome += Math.max(0, peak - charge);
-    granted += grant;
-  }
-  return toCome + Math.floor(Math.max(0, reservedBytes - granted) / RESERVATION_PER_PEAK);
+export function partsToCome(parts: Iterable<{ readonly peak: number | undefined; readonly charge: number }>): number {
+  let toCome = 0;
+  for (const { peak, charge } of parts) toCome += jobGrowth({ peakBytes: peak ?? null, toCome: null }, charge);
+  return toCome;
 }
 
-/** Both test shapes use the shared fixed units and exactly the selected replays. */
-export function rustTestForecast(history:CostHistory,targets:readonly string[],grants:number,stageShare:number,binaryShare:number){
+/**
+ * The Rust test step's measured work and peak from its units: the shared
+ * fixed units and exactly the selected replays, `grants` of them at once.
+ * Its peak is the largest of the common stage, the native stage and the
+ * largest replays that run together; undefined while any is unmeasured.
+ */
+export function rustTestForecast(history:CostHistory,targets:readonly string[],grants:number){
   const saved=history.rustTests;
   const width=Math.min(grants,targets.length);
-  const unit=(name:string,fallback:number)=>{
+  const unit=(name:string)=>{
     const sample=saved?.units.get(name);
-    return {name,cpu:sample?Math.max(...sample.cpu):null,bytes:sample?peakReservation(sample.peaks):fallback,
-      basis:sample?'measured' as const:'share' as const};
+    return {name,cpu:sample?Math.max(...sample.cpu):null,peak:sample?measuredPeak(sample.peaks):undefined};
   };
-  const common=unit(RUST_TEST_COMMON,stageShare),native=unit(RUST_TEST_NATIVE,stageShare);
-  const binaries=targets.map(name=>unit(name,binaryShare));
+  const common=unit(RUST_TEST_COMMON),native=unit(RUST_TEST_NATIVE);
+  const binaries=targets.map(unit);
   const units=[common,...binaries,native];
   const missing=units.filter(row=>row.cpu===null).map(row=>row.name);
   const cpu=units.reduce((total,row)=>total+(row.cpu??0),0);
-  const replay=binaries.map(row=>row.bytes).sort((a,b)=>b-a).slice(0,width).reduce((sum,bytes)=>sum+bytes,0);
-  return {cpu,missing,units,width,replay,bytes:Math.max(common.bytes,replay,native.bytes),
-    basis:missing.length?'share' as const:'measured' as const};
+  const unmeasured=units.some(row=>row.peak===undefined);
+  const replay=binaries.map(row=>row.peak??0).sort((a,b)=>b-a).slice(0,width).reduce((sum,bytes)=>sum+bytes,0);
+  return {cpu,missing,units,width,peak:unmeasured?undefined:Math.max(common.peak!,replay,native.peak!)};
 }
 
 /**
- * What an elastic step's held tokens are counted for: each sized one at its
- * size, the rest at the step's unit. Held tokens of its unit alone are
- * exactly `tokens * unit`, as before sizes.
- */
-export function elasticHeldBytes(tokens: number, sized: { readonly count: number; readonly bytes: number } | undefined, unit: number): number {
-  return (tokens - (sized?.count ?? 0)) * unit + (sized?.bytes ?? 0);
-}
-
-/** A share of the machine: `width` of its `slots`, never more than all of it. */
-export function machineShare(totalBytes: number, width: number, slots: number): number {
-  return Math.floor(totalBytes * Math.min(width, slots) / slots);
-}
-
-/**
- * The most a key sized without a measurement of its own reserves, of the
- * `capacityBytes` the ledger can give: half, as wide as the widest step (12
- * of the gate's 24 slots here). A share for a job as wide as the machine,
- * a cargo build of 24 jobs, would be all of it, which no machine running a
- * desktop ever has free; the key is measured on its first run either way.
+ * The runaway cap of a step never measured, of the `capacityBytes` the
+ * machine could ever give a run: half, as wide as the widest step. A step is
+ * measured on its first run; a cap as large as the machine would let one
+ * runaway take everything.
  */
 export function unmeasuredLimit(capacityBytes: number): number {
   return Math.floor(capacityBytes / 2);
-}
-
-export type MemorySizing = {
-  /** Per unit. */
-  bytes: number;
-  /** Own peaks; else live accounting for a job, or largest/share estimates for a step. Zero bytes means no job forecast. */
-  basis: "measured" | "largest" | "share" | "live";
-};
-
-/**
- * What one unit of a step reserves, from its own measured peaks.
- * A step uses the largest reservation of its unit kind here, else `share`.
- * A step whose peaks were measured over another unit (it was fixed, and is
- * elastic now) has none of its own.
- */
-export function unitReservation(history: CostHistory, of: { step: string }, unit: MemoryUnit, share: number): MemorySizing {
-  const own = history.steps.get(of.step)?.memory;
-  if (own && own.unit === unit) return { bytes: peakReservation(own.peaks), basis: "measured" };
-  const rows = [...history.steps.values()].flatMap(row => row.memory?.unit === unit ? [row.memory] : []);
-  if (rows.length) return { bytes: Math.max(...rows.map(row => peakReservation(row.peaks))), basis: "largest" };
-  return { bytes: share, basis: "share" };
-}
-
-/** A named phase uses only its own peaks. Until one is measured, keep the
- * fixed step's entire forecast, including when only some phases have rows. */
-export function phaseReservation(history: CostHistory, step: string, phase: string | undefined, whole: MemorySizing): MemorySizing {
-  const phases = history.steps.get(step)?.phases;
-  const peaks = phase && phases && Object.hasOwn(phases, phase) ? phases[phase] : undefined;
-  return peaks ? { bytes: peakReservation(peaks), basis: "measured" } : whole;
 }
 
 // ---------------------------------------------------------------------------
@@ -487,10 +338,9 @@ export type StepObservation = {
   name: string; verdict?: string; cpu?: number;cpu_measure?:string;
   /** The most it held, per unit: present only for a step that ran to its own end. */
   memory?: { unit: "step" | "token"; peak: number };
-  /** Sampled ledger charge by ordered phase, independent of the whole-step peak. */
-  phases?: readonly { name: string; peak: number }[];
 };
-export type JobObservation = {key:string;basis:JobBasis;peak:number;width:number};
+/** A job's whole peak, from one run. */
+export type JobObservation = {key:string;peak:number};
 
 const appended = (kept: Peaks | undefined, unit: MemoryUnit, peak: number): Peaks =>
   ({ unit, peaks: [...(kept?.unit === unit ? kept.peaks : []), peak].slice(-KEPT_PEAKS) });
@@ -521,18 +371,13 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
       const was = steps.get(row.name) ?? {};
       const cpu = row.verdict === "PASS" && measured(currentStepCpu(row)) ? row.cpu : was.cpu;
       const memory = row.memory && bytes(row.memory.peak) ? appended(was.memory, row.memory.unit, row.memory.peak) : was.memory;
-      const phases = new Map(Object.entries(was.phases ?? {}));
-      for (const phase of row.phases ?? []) {
-        if (!KEY.test(phase.name) || !bytes(phase.peak)) continue;
-        phases.set(phase.name, [...(phases.get(phase.name) ?? []), phase.peak].slice(-KEPT_PEAKS));
-      }
-      if (cpu !== undefined || memory !== undefined || phases.size) steps.set(row.name, { ...(cpu !== undefined ? { cpu } : {}), ...(memory ? { memory } : {}),
-        ...(phases.size ? {phases:Object.fromEntries(phases)} : {}) });
+      if (cpu !== undefined || memory !== undefined) steps.set(row.name, { ...(cpu !== undefined ? { cpu } : {}), ...(memory ? { memory } : {}) });
     }
     for (const row of observed.jobs ?? []) {
-      if(!KEY.test(row.key)||!bytes(row.peak)||!bytes(row.width)||(row.basis!=="job"&&row.basis!=="worker")||(row.basis==="job"&&row.width!==1))throw new Error("invalid memory observation for job "+row.key);
-      const was=jobs.get(row.key);assertJobBasis(row.key,row.basis,was);
-      jobs.set(row.key,{basis:row.basis,observations:[...(was?.observations??[]),{peak:row.peak,width:row.width}].slice(-KEPT_PEAKS)});
+      if(!KEY.test(row.key)||!bytes(row.peak))throw new Error("invalid memory observation for job "+row.key);
+      // A row an older sizing bound keeps its basis; every sample is a whole peak.
+      const was=jobs.get(row.key);
+      jobs.set(row.key,{basis:was?.basis??"job",observations:[...(was?.observations??[]),{peak:row.peak,width:1}].slice(-KEPT_PEAKS)});
     }
     let rustTests=current.rustTests;
     if(observed.rustTests){
@@ -571,96 +416,5 @@ function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs"|
 // ---------------------------------------------------------------------------
 // Cases.
 // ---------------------------------------------------------------------------
-
-/** A case's key: what its tool calls it, a path or a name, printable and bounded. */
-const CASE_KEY = /^[^\u0000-\u001f\u007f]{1,512}$/;
-export type CaseIdentity={step:string;backend:string;path:string};
-/** The version-two history key. Compiler and content identities never enter it. */
-export function caseMemoryKey(identity:CaseIdentity):string{return JSON.stringify([identity.step,identity.backend,identity.path]);}
-function compositeCaseKey(key:string):boolean{
-  try{
-    const value:unknown=JSON.parse(key);
-    if(!CASE_KEY.test(key)||!Array.isArray(value)||value.length!==3)return false;
-    const [step,backend,path]:unknown[]=value;
-    return typeof step==='string'&&KEY.test(step)&&typeof backend==='string'&&typeof path==='string'&&path.length>0;
-  }
-  catch{return false;}
-}
-/** Each case's last few peaks, oldest first, by its key. */
-export type CaseHistory = ReadonlyMap<string, readonly number[]>;
-export type CaseObservation = { key: string; peak: number };
-
-/** The case history of `step` beside the target's versioned history (`historyFile`). */
-export function caseHistoryFile(step: string, env: NodeJS.ProcessEnv = process.env, root: string = TOOLING_ROOT): string {
-  if (!KEY.test(step)) throw new Error(`not a step name: ${step}`);
-  return join(dirname(historyFile(env, root)), "cases-v2", `${step}.json`);
-}
-
-/** Version one used subject paths for program-oracles. Migrate once at the
- * reader boundary; every writer publishes only composite version-two keys. */
-export function readCaseHistory(file: string,report:(warning:string)=>void=console.error): CaseHistory {
-  let value: unknown;
-  let source: string;
-  try { source = readFileSync(file, "utf8"); }
-  catch (error) {
-    // Old candidates still write cases/. Import it only before the first v2
-    // publication; an old writer can never replace a newer history.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || basename(dirname(file)) !== 'cases-v2') return new Map();
-    try { source = readFileSync(join(dirname(dirname(file)), 'cases', basename(file)), 'utf8'); }
-    catch { return new Map(); }
-  }
-  try { value = JSON.parse(source); } catch { return new Map(); }
-  const newer=futureStateVersion(value,2,file);if(newer){report(newer.message);return new Map();}
-  if (!record(value) || (value.version!==1&&value.version!==2) || !keys(value, ["version", "cases"]) || !record(value.cases)) return new Map();
-  const cases = new Map<string, readonly number[]>();
-  for (const [key, peaks] of Object.entries(value.cases)) {
-    if (!CASE_KEY.test(key) || !Array.isArray(peaks) || peaks.length === 0 || peaks.length > KEPT_PEAKS || !peaks.every(bytes)) return new Map();
-    const step=basename(file,'.json');
-    if(!KEY.test(step))return new Map();
-    const migrated=value.version===1&&!compositeCaseKey(key)?caseMemoryKey({step,backend:step==='program-oracles'?'node':'',path:key}):key;
-    if(!compositeCaseKey(migrated))return new Map();
-    const previous=cases.get(migrated);
-    // Mixed v1 histories have no cross-key timestamps. Keep the largest
-    // measured peaks when old and composite keys converge, never lose one.
-    cases.set(migrated,previous?[...previous,...peaks].sort((a,b)=>a-b).slice(-KEPT_PEAKS):peaks);
-  }
-  return cases;
-}
-
-/** What a case reserves: as a unit does, from its last few peaks; undefined when it was never measured. */
-export function caseReservation(history: CaseHistory, key: string): number | undefined {
-  const peaks = history.get(key);
-  return peaks ? peakReservation(peaks) : undefined;
-}
-
-/**
- * Adds each case's peak to the history in `file`, under its lock, and
- * publishes it atomically. Its directory is made only beside an existing
- * target's history directory, or with it when the target exists. A failure
- * is observation-only, returned as a warning.
- */
-export function writeCaseHistory(file: string, observed: Iterable<CaseObservation>): string | undefined {
-  const pending = `${file}.${process.pid}.${randomUUID()}`;
-  let unlock: (() => void) | null = null;
-  try {
-    for (const dir of [dirname(dirname(file)), dirname(file)]) {
-      try { mkdirSync(dir); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    }
-    unlock = lockHistory(file);
-    if (unlock === null) return `${file} stayed locked for ${LOCK_WAIT_SECONDS} s`;
-    assertWritableState(file,2);
-    const cases = new Map(readCaseHistory(file));
-    for (const row of observed) {
-      if (!compositeCaseKey(row.key) || !bytes(row.peak)) continue;
-      cases.set(row.key, [...cases.get(row.key) ?? [], row.peak].slice(-KEPT_PEAKS));
-    }
-    const sorted = Object.fromEntries([...cases].sort(([a], [b]) => nameOrder(a, b)));
-    writeFileSync(pending, JSON.stringify({ version: 2, cases: sorted }) + "\n", { flag: "wx", mode: 0o600 });
-    renameSync(pending, file);
-    return;
-  } catch (error) { return error instanceof Error ? error.message : String(error); }
-  finally {
-    try { rmSync(pending, { force: true }); } catch { /* no verdict depends on this cache */ }
-    unlock?.();
-  }
-}
+// A case's memory is bounded by its own kernel cap (case-memory.ts); nothing
+// sizes it, so no case history is kept.

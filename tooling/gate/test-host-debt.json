@@ -254,13 +254,6 @@
     "clock": 5,
     "kernel": 1
   },
-  "tooling/gate/memory-ledger.test.ts": {
-    "kernel": 3
-  },
-  "tooling/gate/memory-ledger.ts": {
-    "kernel": 4,
-    "clock": 1
-  },
   "tooling/gate/owed-range.test.ts": {
     "kernel": 2
   },

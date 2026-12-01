@@ -1,7 +1,6 @@
 import {CARGO_OWNER} from './cargo.ts';
 import {gitArguments} from "./git-arguments/main.ts";
 import {runAsCommand} from "../differential/command-entry/main.ts";
-import {hostObservations} from "./host-observations.ts";
 import {clippyTarget} from "./build-targets.ts";
 // The inner loop: what a change owes before it is queued, run as fast as this
 // machine allows -- the gate's own core commands, not look-alikes.
@@ -37,11 +36,11 @@ import {clippyTarget} from "./build-targets.ts";
 //    when the change reaches the compiler or a runtime, since reference
 //    counting is decided in core.
 //
-// Every heavy step waits its turn in the machine's memory ledger through
-// admit.ts, for what its earlier runs in this tree held (`--key`), never more
-// than its scope's MemoryMax, so it holds that reservation exactly as long as
-// it runs and nothing between steps, and its peak sizes its next run; and it
-// runs niced, off the measurement CPUs 4-5, in that capped scope.
+// Every heavy step waits its turn in the machine's line through admit.ts,
+// registered under its `--key` for exactly as long as it runs, so the starts
+// beside it count what its earlier runs in this tree held; it runs niced, off
+// the measurement CPUs 4-5, in a slice capped at its MemoryMax, and a step
+// the machine's OOM killer took runs once more (admit.ts).
 //
 // Every phase is a child of one PhaseSequence (phase-sequence.ts). A SIGTERM,
 // SIGINT or SIGHUP -- `systemctl --user stop` of its unit, or Ctrl-C --
@@ -56,8 +55,6 @@ import {gateEnvironment,sealOracleRun} from "./canonical-environment.ts";
 import {finishRunTemporary} from "./run-temporary.ts";
 import { join,relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { machineMemory, parseBytes, SYSTEM_FLOOR_BYTES } from "./memory-ledger.ts";
-import { defaultSlots } from "./budget.ts";
 import {assertTestLayout} from './test-layout.ts';
 import {DiskCapacity} from './disk-capacity.ts';
 import {randomUUID} from 'node:crypto';
@@ -146,25 +143,20 @@ const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
 const TEST_OWNER = fileURLToPath(new URL("./test-profile.ts", import.meta.url));
 const CLIPPY_OWNER = fileURLToPath(new URL("./clippy.ts", import.meta.url));
 
-/** A heavy phase: its key in the tree's history, what it is, its scope's MemoryMax, and the workers it runs. */
-type Phase = { key: string; what: string; memoryMax: string; workers: number };
-
-/** The workers a cargo phase runs: the gate's slots on this machine. */
-const CARGO_WORKERS = defaultSlots(hostObservations().availableWidth());
+/** A heavy phase: its key in the tree's history, what it is, and its slice's MemoryMax. */
+type Phase = { key: string; what: string; memoryMax: string };
 
 /**
- * A heavy command: admitted by the memory ledger for what this phase held
- * before in this tree, never more than its scope's MemoryMax or what the
- * machine could hold; niced, off CPUs 4-5, in the scope admit.ts gives it,
- * capped at that MemoryMax and at an agent's CPU rank.
+ * A heavy command: admitted by the machine's line under this phase's key;
+ * niced, off CPUs 4-5, in the slice admit.ts gives it, capped at that
+ * MemoryMax and at an agent's CPU rank.
  */
 async function heavy(phases: PhaseSequence, phase: Phase, command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}): Promise<number> {
-  const most = Math.min(parseBytes(phase.memoryMax), machineMemory().totalBytes - SYSTEM_FLOOR_BYTES);
   const invocation=command==="cargo"?[process.execPath,CARGO_OWNER,...args]:[command,...args];
   const bounded = ["nice", "-n", "19", "taskset", "-c", cpusOffMeasurement(), ...invocation];
   const receipt=join(launchEnvironment.TMPDIR!,'inner-'+randomUUID()+'.json'),attempt=randomUUID();
   const child={...env,NTS_GATE_STEP:phase.key,NTS_GATE_STEP_ATTEMPT:attempt,NTS_GATE_STEP_RESULT:receipt};
-  const status=await run(phases, process.execPath, [ADMIT, "--key", phase.key, "--workers", String(phase.workers), "--at-most", String(most),
+  const status=await run(phases, process.execPath, [ADMIT, "--key", phase.key,
     "--memory-max", phase.memoryMax, "--what", `inner loop: ${phase.what}`, "--", ...bounded], child);
   const instrument=readStepInstrument(receipt,phase.key,attempt);
   if(instrument)console.error(`inner loop: ${phase.what}: ${instrument.kind}: ${instrument.reason}`);
@@ -242,7 +234,7 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
     const agreeRun = (backend: string, rc: string) => async () => {
       const compiler = await pinned();
       if (compiler === undefined) return 1;
-      return heavy(phases, { key: "inner-agree", what: "agree", memoryMax: "12G", workers: 4 }, "node", [relative(ROOT,fileURLToPath(new URL('../differential/agree.mjs',import.meta.url))), compiler, after, `--base=${base}`], {
+      return heavy(phases, { key: "inner-agree", what: "agree", memoryMax: "12G" }, "node", [relative(ROOT,fileURLToPath(new URL('../differential/agree.mjs',import.meta.url))), compiler, after, `--base=${base}`], {
         NTS_BACKEND: backend,
         NTS_RC: rc,
         NTS_AGREE_JOBS: "4",
@@ -256,15 +248,15 @@ async function main(argv: readonly string[],capacity:DiskCapacity): Promise<numb
     const plan: { name: string; halts?: boolean; body: () => Promise<number> }[] = [
       { name: "fmt", body: () => run(phases, "cargo", ["fmt", "--check"]) },
       ...(runtimeC.length === 0 ? [] : [{ name: "clang-format", body: () => run(phases, "clang-format", ["--style=file", "--dry-run", "-Werror", ...runtimeC]) }]),
-      { name: "clippy", body: () => heavy(phases, { key: "inner-clippy", what: "clippy", memoryMax: "14G", workers: CARGO_WORKERS }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))}) },
+      { name: "clippy", body: () => heavy(phases, { key: "inner-clippy", what: "clippy", memoryMax: "14G" }, process.execPath, [CLIPPY_OWNER,"--cache"],{CARGO_TARGET_DIR:clippyTarget(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,"target"))}) },
       { name: "build", halts: true, body: async () => {
         try { await capacity.admit(launchEnvironment.CARGO_TARGET_DIR??join(ROOT,'target'),'the inner loop compiler build',{signal:phases.signal}); }
         catch (error) { if (phases.stopped) return 1; throw error; }
-        return heavy(phases, { key: "inner-build", what: "the compiler", memoryMax: "14G", workers: CARGO_WORKERS }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
+        return heavy(phases, { key: "inner-build", what: "the compiler", memoryMax: "14G" }, "cargo", ["build", "--profile", "nts-dev", "-p", "nts-cli"]);
       } },
-      { name: "tests", body: () => heavy(phases, { key: "inner-tests", what: "the tests", memoryMax: "16G", workers: CARGO_WORKERS }, process.execPath, tests, { NTS_CHECKERS: "1", NTS_BIN: after, [runnerVar]: runner }) },
+      { name: "tests", body: () => heavy(phases, { key: "inner-tests", what: "the tests", memoryMax: "16G" }, process.execPath, tests, { NTS_CHECKERS: "1", NTS_BIN: after, [runnerVar]: runner }) },
       // Native vendor integrity and complete reachable graphs over the corpus.
-      ...(!nativeFrontend ? [] : [{ name: "frontend-tsrs", body: () => heavy(phases, { key: "inner-frontend-tsrs", what: "native frontend checks", memoryMax: "16G", workers: 4 },
+      ...(!nativeFrontend ? [] : [{ name: "frontend-tsrs", body: () => heavy(phases, { key: "inner-frontend-tsrs", what: "native frontend checks", memoryMax: "16G" },
         "sh", ["tooling/gate/all.sh", "--call", "frontend-tsrs"], { NTS_CHECKERS: "1" }) }]),
       ...(!agree ? [] : agreeRuns.map(([backend, rc]) => ({ name: `agree ${backend}${rc === "1" ? " rc" : ""}`, body: agreeRun(backend, rc) }))),
     ];

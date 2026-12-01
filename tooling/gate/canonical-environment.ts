@@ -16,7 +16,8 @@ import {startNodeResolutionSession,closeNodeResolutionSession} from '../differen
 import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle-seal/main.ts';
 import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
-import type {JobRequest} from './memory-ledger.ts';
+import type {JobRequest} from './job-admission.ts';
+import {JOB_ENV} from './live-admission.ts';
 import {HOST_CAPABILITIES,FIXED_AMBIENT,UNSET_AMBIENT,ownedCacheEnvironment,hostEnvironment,declaredOracleToolchain} from './host-environment.ts';
 import type {Context,EnvironmentReport,GateEnvironment} from './environment-types.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT} from './cache-environment.ts';
@@ -27,21 +28,20 @@ import {chooseJdk} from './jdk.ts';
 
 const SYSTEM_TOOL_DIRECTORIES = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"];
 // A step's handoff from its run, not capabilities forwarded to programs under
-// test: the slice it runs in, and the memory reservation it runs inside
-// (memory-ledger.ts), which a tool in the step joins instead of asking again.
-const PARENT = new Set(["NTS_TOOLING_SLICE", "NTS_MEMORY_RESERVATION"]);
+// test: the slice it runs in, and the started job it runs inside
+// (live-admission.ts), whose admissions a tool in the step joins instead of
+// waiting in the line again.
+const PARENT = new Set(["NTS_TOOLING_SLICE", JOB_ENV]);
 // Owned values a launcher's code supplies, never copied from the launcher:
-// the run's place in the machine's memory queue (a rank of ranks.ts's),
-// which a shell's own value would otherwise let it jump, and a reservation
-// the run takes over (the landing build's, memory-ledger.ts's `replaces`),
-// which a shell's would let it end. A shell's is discarded, and named as
-// discarded.
-const CODE_OWNED = new Set(["NTS_MEMORY_PRIORITY", "NTS_MEMORY_HANDOVER"]);
+// the run's place in the machine's line (a rank of ranks.ts's), which a
+// shell's own value would otherwise let it jump. A shell's is discarded, and
+// named as discarded.
+const CODE_OWNED = new Set(["NTS_MEMORY_PRIORITY"]);
 // Handoffs one process consumes, not policy: a live descriptor, a shell
-// re-entry, a reservation to take over. pinned.sh consumes the lock marker,
-// the runner the reservation; a later re-entry, whose launcher no longer
-// carries one, must not revive it from the context it inherits.
-const CONSUMED = ["NTS_GATE_LOCK_FD", "NTS_GATE_SCOPE_EXPECTED", "NTS_GATE_SETUP_ONLY", "NTS_MEMORY_HANDOVER"] as const;
+// re-entry. pinned.sh consumes the lock marker; a later re-entry, whose
+// launcher no longer carries one, must not revive it from the context it
+// inherits.
+const CONSUMED = ["NTS_GATE_LOCK_FD", "NTS_GATE_SCOPE_EXPECTED", "NTS_GATE_SETUP_ONLY"] as const;
 const HOST = new Set<string>(HOST_CAPABILITIES);
 const EXTRA_POLICY = new Set([
   "RAYON_NUM_THREADS",
@@ -69,8 +69,8 @@ const EXPERIMENTS = new Set([
   "NTS_KEEP_TEMP", "NTS_TRACE_LOWERING", "NTS_ARRIVALS", "NTS_DIFF_OBJECT_CACHE", "NTS_DIFF_NO_OBJECT_CACHE",
   "NTS_CENSUS_MEMORY_CAP_KB", "NTS_CENSUS_RUN_MAX_BYTES",
   // The memory reading admission decides by, and the paging reading a census
-  // judges a degraded machine by (conformance262.ts), the memory ledger a run
-  // queues in (memory-ledger.ts), and the history its steps are sized by
+  // judges a degraded machine by (conformance262.ts), the machine's line a run
+  // waits in (live-admission.ts), and the history its steps are measured in
   // (step-scheduling.ts). A test gives its inner runs owned ones, so the
   // host's memory, the machine's queue and the tree's peaks never decide it;
   // set by a launcher, any of them makes the run an experiment.
@@ -168,7 +168,7 @@ export function gateEnvironment(
   for (const name of CONSUMED) {
     if (launcher[name] === undefined && options.owned?.[name] === undefined) delete owned[name];
   }
-  // A fixture's memory priority orders only its own ledger. Without a slice
+  // A fixture's memory priority orders only its own line. Without a slice
   // of its own, its run's slices become rank roots under nts.slice at that
   // rank's real CPU weight: full-check's starved a fixture on a busy machine.
   if (owned[HOST_OBSERVATIONS] !== undefined && owned.NTS_MEMORY_PRIORITY !== undefined && owned.NTS_TOOLING_SLICE === undefined) {
@@ -360,14 +360,14 @@ export async function withPreparedOracle(
   const abort=new AbortController();
   let finishSetup!:()=>void;
   const setupClosed=new Promise<void>(done=>{finishSetup=done;});
-  // Waiting is cancellable before reserveJob can register an acquired handle.
+  // Waiting is cancellable before admitJob can register an acquired handle.
   // Replace this waiter only after the complete owner is registered, so a
   // shutdown cannot finish while acquisition is still adding resources.
   const unbindWaiting=registerCommandCloser('oracle entry admission '+options.entry,{cancel:()=>abort.abort(),close:()=>setupClosed});
   try{
-    const {reserveJob}=await import('./memory-ledger.ts');
+    const {admitJob}=await import('./job-admission.ts');
     const key='oracle-entry-'+relative(source,fileURLToPath(options.entry)).replace(/\.[^.]+$/,'').replace(/[^a-z0-9]+/g,'-');
-    const admission=await reserveJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{signal:abort.signal});
+    const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{signal:abort.signal});
     let planned:GateEnvironment|undefined,session:NodeResolutionSession|undefined,sessionClosed:Promise<void>|undefined,childClosed:Promise<void>|undefined;
     let run:{path:string;dev:number;ino:number;uid:number}|undefined;
     registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:()=>closeOracleEntry(setupClosed,{

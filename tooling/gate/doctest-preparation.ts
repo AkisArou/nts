@@ -4,20 +4,20 @@ import {join} from 'node:path';
 import {assertDoctestPreparation} from './doctest-preparation-receipt.ts';
 import {ToolingInstrumentError} from './step-result.ts';
 import {gateEnvironment} from './canonical-environment.ts';
-import {reserveJob} from './memory-ledger.ts';
+import {admitJob} from './job-admission.ts';
 import {build} from './build.ts';
 
 type DoctestPreparationEffects = {
   environment(env:NodeJS.ProcessEnv, run:string, owned:Record<string,string>):NodeJS.ProcessEnv;
   exists(path:string):boolean;
-  reserve:typeof reserveJob;
+  reserve:typeof admitJob;
   build:typeof build;
   validate:typeof assertDoctestPreparation;
 };
 
 const liveDoctestPreparation: DoctestPreparationEffects = {
   environment: (env,run,owned) => gateEnvironment(env,{run,owned}).env,
-  exists:existsSync, reserve:reserveJob, build, validate:assertDoctestPreparation,
+  exists:existsSync, reserve:admitJob, build, validate:assertDoctestPreparation,
 };
 
 /** A direct selection prepares the doctest graph before any step scope starts. */

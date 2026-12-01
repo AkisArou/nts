@@ -1,8 +1,8 @@
 #!/bin/sh
-# A measurement joins the CPU queue without reserving memory. admit.ts asks
-# for memory only while this ticket can take the CPU mutex, and claims both
-# under the ledger's flock. A wait for either holds neither. Priority then
-# arrival orders tickets, just as it orders memory requests.
+# A measurement joins the CPU queue outside the machine's line. admit.ts
+# enters the line only while this ticket can take the CPU mutex, and takes
+# both under the line's flock. A wait for either holds neither. Priority then
+# arrival orders tickets, just as it orders the line.
 #
 #   sh tooling/gate/with-lock.sh --wait --key bench-session target/release/nts-bench
 #   sh tooling/gate/with-lock.sh --wait --key perf-<what> taskset -c 4 <command>
@@ -10,8 +10,8 @@
 # --no-quiet-wait skips only quiet-core admission, retaining joint admission
 # and the mutex. --wait queues for another measurement; without it, busy
 # CPUs/queue are exit75. Quiet admission watches without owning either resource.
-# Inside an ancestor's reservation the command shares it; an outer admit.ts
-# for this same measurement is refused, because it would reserve while waiting.
+# Inside a started job (NTS_MACHINE_JOB) the command runs inside it and takes
+# only the CPUs.
 set -eu
 # FIXTURE_ENVIRONMENT (cache-capabilities.ts) is a presence marker, even empty.
 # A fixture must name its own mutex before any path can select the machine lock.
@@ -50,11 +50,15 @@ fi
 
 if [ "${1-}" = "--admitted" ]; then
     shift
-    # admit.ts execs this shell: pid/start identity and the reservation survive.
-    if [ -z "${NTS_MEMORY_RESERVATION-}" ] || [ "$(cat "$lock/pid" 2>/dev/null || true)" != "$$" ]; then
+    # admit.ts holds the mutex: it either became this shell (inside another
+    # job) or runs it as its child, and stays to release it.
+    holder=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -z "${NTS_MACHINE_JOB-}" ] || { [ "$holder" != "$$" ] && [ "$holder" != "$PPID" ]; }; then
         echo "with-lock: no joint admission belongs to this process" >&2
         exit 75
     fi
+    owns_lock=
+    [ "$holder" = "$$" ] && owns_lock=1
 else
     key=
     wait_arg=
@@ -72,12 +76,12 @@ else
         echo "usage: tooling/gate/with-lock.sh [--wait] [--no-quiet-wait] --key <name> <command> [args...]" >&2
         exit 2
     fi
-    if [ -z "$key" ] && [ -z "${NTS_MEMORY_RESERVATION-}" ]; then
+    if [ -z "$key" ] && [ -z "${NTS_MACHINE_JOB-}" ]; then
         cat >&2 <<'REFUSAL'
 with-lock: a measurement needs a key for joint memory and CPU admission:
   sh tooling/gate/with-lock.sh --wait --key bench-session target/release/nts-bench ...
   sh tooling/gate/with-lock.sh --wait --key perf-<what> taskset -c 4 <command>
-The key's earlier sessions size its reservation; waiting holds neither resource.
+The key's earlier sessions measure what it holds; waiting holds neither resource.
 REFUSAL
         exit 2
     fi
@@ -86,8 +90,8 @@ REFUSAL
         --measurement-lock "$lock" ${wait_arg:+"$wait_arg"} ${quiet_arg:+"$quiet_arg"} -- sh "$0" --admitted "$@"
 fi
 
-# Only the successful joint acquisition reaches here. The shell keeps that
-# mutex and reservation for the whole payload; signals stop its owned group.
+# Only the successful joint acquisition reaches here. The mutex is held for
+# the whole payload; signals stop its owned group.
 child=
 stop() {
     if [ -n "$child" ]; then
@@ -95,7 +99,9 @@ stop() {
     fi
     exit "$1"
 }
-trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true' EXIT
+if [ -n "$owns_lock" ]; then
+    trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true' EXIT
+fi
 trap 'stop 130' INT
 trap 'stop 143' TERM
 run() {

@@ -6,7 +6,7 @@ import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,type HostObservationFixtu
 export type OwnMemory = Record<(typeof HOST_OBSERVATION_ENVIRONMENT)[number],string>;
 
 /**
- * A memory reading, an empty ledger and an empty history under `dir`: by
+ * A memory reading, an empty machine line and an empty history under `dir`: by
  * default an ample machine, 61 GiB, all of it available, that pages nothing.
  * Called again, it changes the reading at once, as a reader polling it sees
  * it: whole, never half written.
@@ -42,7 +42,7 @@ export function ownMemory(dir: string, { availableKiB = 64_000_000, totalKiB = M
   writeFileSync(capability+'.next',JSON.stringify(observations)+'\n');renameSync(capability+'.next',capability);
   const capacity=join(dir,'disk-capacity.json');
   if(!existsSync(capacity))writeFileSync(capacity,JSON.stringify({version:1,pool:null})+'\n');
-  return { [HOST_OBSERVATIONS]:capability, NTS_MEMINFO: meminfo, NTS_VMSTAT: vmstat, NTS_MEMORY_LEDGER: join(dir, "ledger"), NTS_GATE_COSTS_DIR: join(dir, "costs"),NTS_DISK_CAPACITY:capacity };
+  return { [HOST_OBSERVATIONS]:capability, NTS_MEMINFO: meminfo, NTS_VMSTAT: vmstat, NTS_MEMORY_LEDGER: join(dir, "line"), NTS_GATE_COSTS_DIR: join(dir, "costs"),NTS_DISK_CAPACITY:capacity };
 }
 
 function emptyPressure(identity:string):import('./host-pressure.ts').PressureReading{

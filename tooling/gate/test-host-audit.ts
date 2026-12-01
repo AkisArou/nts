@@ -20,6 +20,7 @@ import {HOST_READ_OWNERS} from './test-host-owners.ts';
 import {inspectCgroupReads,cgroupReadProblems,type CgroupRead,type CgroupReadAllowance} from './cgroup-read-audit.ts';
 import {inspectProcessStatPaths,processStatPathProblems,type ProcessStatPath} from './process-stat-audit.ts';
 import {acceptedRevision,acceptedRevisionData} from './accepted-revision-data.ts';
+import {rankSliceWriterProblems} from './rank-slice-writers.ts';
 const CGROUP_ALLOWANCES=new URL('./cgroup-read-allowlist.json',import.meta.url);
 const ACCEPTED_CGROUP_ALLOWANCES=acceptedRevisionData(new URL('./cgroup-read-allowlist.json',import.meta.url));
 const MANAGER_DEBT=new URL('./user-manager-spawn-debt.json',import.meta.url);
@@ -302,6 +303,7 @@ export function auditTestHost(root:string,debt?:HostDebt,gitDebt?:GitDebt){
     }
   };visit('tooling');visit('compiler',true);visit('runtime',true);
   function *sourceInputs():Iterable<SourceInput>{for(const file of inputs)yield {file,source:readFileSync(join(root,file),'utf8'),...(file.endsWith('.sh')?{parseFile:file+'.generated.ts'}:{})};}
+  for(const file of inputs)if(file.startsWith('tooling/'))signals.push(...rankSliceWriterProblems(file,readFileSync(join(root,file),'utf8')));
   inspectSourceBatches(api,sourceInputs(),facts=>{if(facts.file.endsWith('.sh')){oracleShells.push({file:facts.file,source:facts.source,shell:facts.shell});testProfiles.push(...inspectShellCargoTests(facts.file,facts.source,facts.shell),...inspectShellCargoCalls(facts.file,facts.source,facts.shell));gitInvocations.push(...inspectShellGit(facts.file,facts.source,facts.shell));}sources.set(facts.file,inspectHostSource(facts.file,facts.source,api,inspect,facts,(generated,offset,argv)=>{
     signals.push(...movedEnvironmentImportProblems(generated,argv,offset));
     signals.push(...rawFlockProblems(generated,offset));

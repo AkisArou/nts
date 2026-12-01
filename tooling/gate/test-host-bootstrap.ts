@@ -20,7 +20,7 @@ export function installTestHost(entryFile?:string):void {
   declareOwnMembers(environment,[process.pid]);
   // Entry tests choose their own fixture execution roles and budgets. Their
   // real enclosing file cap remains in the kernel after these roles leave.
-  const revoked=['NTS_MEMORY_RESERVATION','NTS_MEMORY_PRIORITY',...WORKER_ROLE_VARIABLES];
+  const revoked=['NTS_MACHINE_JOB','NTS_MEMORY_PRIORITY',...WORKER_ROLE_VARIABLES];
   const grants:NodeJS.ProcessEnv=Object.fromEntries(revoked.map(name=>[name,undefined]));
   for(const name of [...HOST_OBSERVATION_ENVIRONMENT,...CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT])grants[name]=environment[name];
   assignTestValues(process.env,grants);

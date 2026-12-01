@@ -1,7 +1,6 @@
-// The census feed, which gives a worker its next case only when it asks, and
-// none while its job's memory reservation is outranked; and a run temporary's
-// disk admission. Memory itself is the memory ledger's (memory-ledger.ts): a
-// job reserves it once, and no case reads the host's.
+// The census feed, which gives a worker its next case only when it asks; and
+// a run temporary's disk admission. Memory is admitted once per job by the
+// machine's line (live-admission.ts), and no case reads the host's.
 import { existsSync, realpathSync } from "node:fs";
 import type {HostObservations} from "./host-observations.ts";
 import { homedir } from "node:os";
@@ -28,7 +27,7 @@ type TemporaryAdmissionOptions = {
 
 /** One policy for an allocation into a run's registered temporary space:
  * it is admitted while its filesystem is at or above its floor (statfs).
- * Its memory is its job's reservation in the memory ledger, never this.
+ * Its memory is its job's, admitted by the machine's line, never this.
  * Acquire before allocation, outside its execution budget; retain the returned
  * lease through publication and drain, and release it in finally. */
 export class TemporaryAdmission {
@@ -132,9 +131,7 @@ export type CaseToken = (path: string, signal: AbortSignal) => Promise<(() => vo
  * is answered or lost. `signal` aborts the worker's wait for a token when the
  * worker stops.
  */
-export type FedWorker = { write: (path: string, release: () => void) => unknown; end: () => void; exited: () => boolean; signal?: AbortSignal;
-  /** Close and join only this idle worker's resources, never an active case. */
-  yield?:()=>Promise<void> };
+export type FedWorker = { write: (path: string, release: () => void) => unknown; end: () => void; exited: () => boolean; signal?: AbortSignal };
 
 export type FeedEndpoint = Omit<FedWorker,'write'>;
 /** The feed retains the path until its caller actually dispatches it. */
@@ -150,16 +147,6 @@ const untokened: CaseToken = () => Promise.resolve(() => {});
 export type FeedOptions = {
   /** Each case's gate token (`CaseToken`); none outside a gate. */
   token?: CaseToken;
-  /**
-   * Whether the job's memory reservation is outranked now (memory-ledger.ts),
-   * asked before each case: while it is, no new case starts.
-   */
-  outranked?: () => boolean;
-  /** One shared owned pause/resume boundary after idle workers have drained. */
-  pause?:()=>Promise<void>;
-  resume?:()=>Promise<void>;
-  /** How often a feed held by `outranked` looks again. */
-  everyMs?: number;
 };
 
 /**
@@ -169,73 +156,34 @@ export type FeedOptions = {
  * worker that exits while its feed waits is never written to, and a path is
  * taken only when it is written.
  *
- * **Its memory is the job's reservation**, held for the whole job, so no case
- * asks the machine for memory of its own. **While that reservation is
- * outranked** -- a request of higher priority waits in the ledger -- no new
- * case starts: the job gives way case by case as its running ones end, and
- * never stops one, so a landing check never waits for the rest of an agent's
- * census.
+ * **Its memory is the job's**, admitted once when the job started (the
+ * machine's line), so no case asks the machine for memory of its own.
  *
  * **Inside a gate each case holds one of its tokens**, from the write until
  * the worker returns it, so the step's share of the machine follows its work
- * the way an elastic step's does. No token is held while the feed gives way:
- * a worker reserves its path and asks for the token only when the job is not
- * outranked, and looks again before it writes. A reserved path whose worker
- * stops while it waits, or that the job gives way with, goes back to the
- * queue, so no worker waits for a token while no path is left for it. Its
+ * the way an elastic step's does. A worker reserves its path and then asks
+ * for the token. A reserved path whose worker stops while it waits goes back
+ * to the queue, so no worker waits for a token while no path is left for it. Its
  * wait is withdrawn, and the token pool decides which came first: a grant
  * that won comes back here like any other, and is returned as an offer
  * (`returnedOffers`) with its path, so every grant is a dispatch or a
  * returned offer.
  */
-export function createFeed(paths: readonly string[], { token = untokened, outranked = () => false, everyMs = 1000, pause:pauseOwner,resume:resumeOwner }: FeedOptions = {}) {
+export function createFeed(paths: readonly string[], { token = untokened }: FeedOptions = {}) {
   let next = 0;
   let written = 0;
   let returnedOffers=0;
   const returned: number[] = [];
   const remaining = () => returned.length > 0 || next < paths.length;
-  // The feed's one priority yield in flight. A worker keeps the flight it
-  // entered: the flight pauses once, after its first idle close, and never
-  // once its resume has started; it resumes once, and every worker that
-  // entered it joins that resume. Only then is it cleared.
-  type Flight={pause?:Promise<void>;resume?:Promise<void>};
-  let yielding:Flight|undefined;
-  const idle=async(worker:FeedEndpoint):Promise<Flight>=>{
-    if(!pauseOwner||!resumeOwner)throw Error('case feed priority yield requires its owned pause and resume');
-    const flight=yielding??={};
-    if(!flight.resume)await worker.yield?.();
-    if(!flight.resume)await(flight.pause??=pauseOwner());
-    return flight;
-  };
-  const resumed=async(flight:Flight)=>{
-    await(flight.resume??=resumeOwner!());
-    if(yielding===flight)yielding=undefined;
-  };
   const waitingToken=async(path:string,worker:FeedEndpoint)=>{
-    const withdraw=new AbortController(),watch=new AbortController();let failure:unknown;
-    const signal=worker.signal?AbortSignal.any([worker.signal,withdraw.signal]):withdraw.signal;
-    const observer=(async()=>{
-      try{for(;;){await pause(everyMs,undefined,{signal:watch.signal});if(outranked()||yielding){withdraw.abort();return;}}}
-      catch(error){if(!watch.signal.aborted){failure=error;withdraw.abort(error);}}
-    })();
-    try{
-      let release;
-      try{release=await token(path,signal);}catch(error){if(!signal.aborted||(error as Error)?.name!=='AbortError')throw error;release=null;}
-      if(failure){if(release)await releaseToken(release);throw failure;}
-      return release;
-    }finally{watch.abort();await observer;}
+    const signal=worker.signal??new AbortController().signal;
+    try{return await token(path,signal);}
+    catch(error){if(!signal.aborted||(error as Error)?.name!=='AbortError')throw error;return null;}
   };
   const reserve=async(worker:FeedEndpoint):Promise<FeedOffer|undefined>=>{
       for (;;) {
         if (worker.exited()||worker.signal?.aborted) return;
         if (!remaining()) {worker.end();return;}
-        if (outranked()||yielding) {
-          const flight=await idle(worker);
-          if(worker.exited()||worker.signal?.aborted)return;
-          if(flight.resume||!outranked())await resumed(flight);
-          else await pause(everyMs, undefined, { signal: worker.signal }).catch(() => {});
-          continue;
-        }
         const reserved = returned.pop() ?? next++;
         let grant;
         try{grant=await waitingToken(paths[reserved]!,worker);}
@@ -251,11 +199,7 @@ export function createFeed(paths: readonly string[], { token = untokened, outran
             return returning??=Promise.resolve().then(async()=>{await releaseToken(release);returned.push(reserved);returnedOffers++;});
           },
         };
-        if(worker.exited()||worker.signal?.aborted||outranked()||yielding){
-          await offer.return();
-          if(worker.exited()||worker.signal?.aborted)return;
-          continue;
-        }
+        if(worker.exited()||worker.signal?.aborted){await offer.return();return;}
         return offer;
       }
   };

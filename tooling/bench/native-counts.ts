@@ -26,10 +26,9 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAsCommand } from "../differential/command-entry/main.ts";
-import { caseCohort } from "../gate/case-cohort.ts";
 import { scopedSpawn } from "../gate/case-spawn.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
-import { reserveJob } from "../gate/memory-ledger.ts";
+import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { LEGACY_NATIVE_COUNTS_SKIP, NATIVE_COUNT_PROTOCOL } from "../gate/verdict-policy.ts";
@@ -206,7 +205,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
   rmSync(output, { recursive: true, force: true }); mkdirSync(output, { recursive: true });
   const scratchBase = env.TMPDIR ?? join(homedir(), ".cache/nts/benchmark-records"); mkdirSync(scratchBase, { recursive: true });
   const scratch = mkdtempSync(join(scratchBase, "native-counts-"));
-  let reservation: Awaited<ReturnType<typeof reserveJob>> | undefined;
+  let reservation: JobAdmission | undefined;
   try {
     const all = benchmarkCases(ROOT);
     for (const path of selected) assert.ok(all.includes(path), `unknown benchmark case: ${path}`);
@@ -224,10 +223,9 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     assert.ok(Number.isSafeInteger(width) && width >= 1, `the step's workers are a whole number of at least 1, not ${env.NTS_GATE_JOBS}`);
     const lanes = Math.min(width, order.length);
     console.log(`native counts at ${commit.slice(0, 12)} against ${base ? `base ${base.revision.slice(0, 12)}` : "no base (seeding)"}: ${paths.length} rows, ${lanes} at once; bands ${JSON.stringify(bands)} bp; driver ${driver.slice(0, 12)} (${tools.clang}; ${tools.perf})`);
-    reservation = await reserveJob({ key: "native-counts", units: lanes, what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
-    const held = reservation, cohort = caseCohort(held, env, new AbortController().signal, line => console.error(line));
+    reservation = await admitJob({ key: "native-counts", what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
     const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now()),
-      { outranked: () => held.outranked(), cohort, ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
+      { ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
     const byPath = new Map(measured.map(row => [row.path, row]));
     assert.equal(sourceDigest(ROOT, commit, "nts-bench"), digest, "the count sources changed during the run");
     // A selection compares its own rows alone, and is never a snapshot.
@@ -240,7 +238,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const moved = [...new Set(COUNT_BACKENDS.flatMap(backend => movedRows({ base: baseOf(backend), identities, observations: observed(backend, byPath), band: bands[backend] })))].sort();
     if (moved.length) console.log(`counting again ${moved.length} row(s) that moved past their band: ${moved.join(", ")}`);
     const repeated = new Map((await runCells(moved.map(path => ({ path, backend: "native-counts" })), Math.max(1, Math.min(lanes, moved.length)),
-      cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), ".repeat"), { outranked: () => held.outranked(), cohort })).map(row => [row.path, row]));
+      cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), ".repeat"))).map(row => [row.path, row]));
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
       observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend] }));
     const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),

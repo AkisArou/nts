@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { observedFiles } from "./observed-files-fixture.ts";
-import { type Reservation } from "../gate/memory-ledger.ts";
+import { type JobAdmission } from "../gate/job-admission.ts";
 import { PROFILE, runLanding, type LandingRunEffects, type RunOptions, type StepResult } from "./run.ts";
 
 type Launch = Parameters<LandingRunEffects["candidate"]>[1];
@@ -12,16 +12,8 @@ export function missingCall(effect: string): never {
   assert.fail(`unexpected effect: ${effect}`);
 }
 
-export function testReservation(id: string, overrides: Partial<Reservation> = {}): Reservation {
-  let active = true;
-  return {
-    id, ledger: "/observed-ledger", inherited: false, env: { NTS_MEMORY_RESERVATION: id }, bytes: 1, drained: 0,
-    active: () => active, release: () => { active = false; }, closed: Promise.resolve(),
-    grow: async () => missingCall("reservation growth"), shrink: async () => missingCall("reservation shrink"),
-    outranked: () => missingCall("reservation rank probe"), noteOver: async () => missingCall("reservation overage"),
-    toCome: async () => missingCall("reservation growth still to come"),
-    ...overrides,
-  };
+export function testReservation(id: string, overrides: Partial<JobAdmission> = {}): JobAdmission {
+  return { id, inherited: false, env: { NTS_MACHINE_JOB: id }, release: () => {}, closed: Promise.resolve(), ...overrides };
 }
 
 export function observedRun(root = "/observed") {

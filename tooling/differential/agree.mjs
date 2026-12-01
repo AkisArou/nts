@@ -102,7 +102,7 @@ import {failureIdentityFrame} from "../gate/failure-identity.ts";
 export { Outcome } from "./check-report.ts";
 import { pendingContradiction } from "./oracle-records.ts";
 import { exitAfterOutput } from "../differential/command-entry/main.ts";
-import { reserveJob } from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import {childTemporary} from '../gate/host-environment.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -386,7 +386,7 @@ if (examples.length === 0) {
 // starts run inside that reservation (inside a gate step or an inner-loop
 // phase, the one it was started in).
 const JOBS = Number(process.env.NTS_AGREE_JOBS ?? Math.min(8, availableParallelism()));
-await reserveJob({ key: "agree", units: JOBS, what: `agree.mjs: ${examples.length} example(s), ${JOBS} at a time` });
+await admitJob({ key: "agree", what: `agree.mjs: ${examples.length} example(s), ${JOBS} at a time` });
 await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{NTS_AGREE_JOBS:'positive',NTS_BACKEND:'backend',NTS_RC:'toggle',NTS_POISON:'toggle'})});
 
 // Every temporary file under `~/.cache`, never `/tmp`: `/tmp` here is a tmpfs

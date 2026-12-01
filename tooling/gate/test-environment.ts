@@ -18,7 +18,7 @@ import {FIXTURE_DEPENDENCY_CACHE} from './cache-capabilities.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,contentCacheEnvironment} from './cache-environment.ts';
 
 const HANDOFF = ['NTS_BIN','NTS_SUITE_BIN','NTS_TOOLING_SLICE','NTS_ORACLE_TYPESCRIPT','NTS_ORACLE_DEPENDENCIES'] as const;
-const RUN_HANDOFF = ['NTS_TOOLING_SLICE','NTS_MEMORY_RESERVATION','NTS_MEMORY_PRIORITY','NTS_GATE_SCOPE_EXPECTED',
+const RUN_HANDOFF = ['NTS_TOOLING_SLICE','NTS_MACHINE_JOB','NTS_MEMORY_PRIORITY','NTS_GATE_SCOPE_EXPECTED',
   'NTS_GATE_STEP','NTS_GATE_STEP_ATTEMPT','NTS_GATE_STEP_RESULT','NTS_GATE_STEP_MEMORY_BYTES','NTS_CHECKERS'] as const;
 // Compiler telemetry is not a fixture handoff: synthetic checks must neither
 // publish into the enclosing run nor inherit only its directory and fall back

@@ -53,10 +53,9 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 // parallel inside one process -- hold a fixed grant of slots from start to
 // end. Steps start longest first: their CPU seconds over the slots they can
 // use (`workEstimate`); short fixed steps ride beside the budget so the first
-// verdicts arrive in the first minutes. Memory comes from the machine's memory
-// ledger: the run holds one reservation, which grows as its steps and tokens
-// need it -- each by what its history measured -- and shrinks as they end (see
-// "Memory").
+// verdicts arrive in the first minutes. Each step starts in the machine's line
+// (live-admission.ts), and the run tells the line what its running steps are
+// still expected to take (see "Memory").
 //
 // Environment:
 //   NTS_GATE_STEPS        steps to run, space separated (default: all)
@@ -75,25 +74,20 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //   NTS_MEMORY_PRIORITY   the run's place in the machine's memory queue
 //                         (ranks.ts; default agent), given
 //                         by the launcher's code: a shell's is discarded
-//   NTS_MEMORY_HANDOVER   a reservation the run takes over as its own is
-//                         admitted: the landing build's, given by the landing
-//                         check's code, so nothing is admitted between them.
-//                         The run consumes it: no step is handed it
-//   NTS_MEMORY_RESERVATION the reservation the run was started inside (an
-//                         admit.ts job's, an outer gate step's): the run holds
-//                         its own, and draws on that one's unused part first
+//   NTS_MACHINE_JOB       the started job the run runs inside (a landing's,
+//                         an admit.ts job's, an outer gate step's): the run
+//                         registers nothing of its own, and the job counts it
 //
 // Set by this file for each step (a step reads them; nobody sets them by hand):
 //   NTS_GATE_JOBS         the workers it may run
 //   NTS_GATE_TOKENS       127.0.0.1:<port> of the token pool (elastic steps)
 //   NTS_GATE_TOKEN_HELD=1 a fixed step: its tools must not ask for tokens
 //   NTS_GATE_STEP         the step's name, sent with each token request
-//   NTS_MEMORY_RESERVATION the run's reservation: a tool in the step that
-//                         reserves memory runs inside it and asks for nothing
-//   NTS_GATE_STEP_MEMORY_BYTES what its tools size their workers by: its grant
-//                         at its full width and the hard bound above it, never
-//                         below one census worker's own cap; the step's slice
-//                         holds it to its live grant
+//   NTS_MACHINE_JOB       the run's started job: a tool in the step that is
+//                         admitted runs inside it and waits for nothing
+//   NTS_GATE_STEP_MEMORY_BYTES what its tools size their workers by: the step's
+//                         runaway bound, never below one census worker's own
+//                         cap
 //   NTS_GATE_COSTS_DIR    the run's history and cost files (<target>/gate-costs,
 //                         unless the launcher's code owns another, as a test does)
 
@@ -101,25 +95,24 @@ import {gateBinaryPinRoot, gateBinarySources, NATIVE_COUNTS_STEP, PREPARED_COMPI
   pinBinaries as leaseBinaries, verifyPreparedCompiler} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
-import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
+import {HostObservationError,sampleCgroup} from "./host-observations.ts";
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
-import {recordRunPeak,RunPeakSampler} from "./live-admission.ts";
+import {admitLive,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {RESERVATION_PER_PEAK, partsToCome, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {partsToCome, historyFile, inheritedStepWork, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
 import {collectorArguments, toolingNeedsCompiler} from './tooling-discovery.ts';
-import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
 import {RunLifecycleFeed} from "./run-lifecycle.ts";
 import {ProgressBound, STEP_BOUND_FACTOR, progressSummary, stepBound, stepBoundReason, stepBoundWait, stepCpuBound, stepCpuBoundReason} from "./step-bound.ts";
 import {DiskCapacity} from "./disk-capacity.ts";
 import {TemporaryAdmission} from "./admission.ts";
 import {spawn, spawnSync} from "node:child_process";
-import {createHash} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync,
   readFileSync, rmSync, symlinkSync, writeFileSync,
@@ -132,7 +125,7 @@ import {CaseCosts} from "./case-costs.ts";
 import {CaseMemoryBroker} from './case-memory-broker.ts';
 import {ownerEmissionCalls} from "./owner-emission-calls.ts";
 import {STEP_CPU_MEASURE,parseGnuTime,measuredStepTime,readStepBaseline,currentStepCpu} from './step-time.ts';
-import {gib, machineMemory, priorityOf, reservationPriority, rankForOom, reserve, RESERVATION_ENV, SYSTEM_FLOOR_BYTES, trialFollow} from "./memory-ledger.ts";
+import {priorityOf, rankForOom} from "./ranks.ts";
 import {observeWorkerStartups, workerCapBytes, WORKER_STARTUP_DIRECTORY} from "../census/worker-memory.ts";
 
 import {defaultSlots, frontendBudget} from "./budget.ts";
@@ -175,10 +168,10 @@ const PROGRAM_ORACLE_CONSUMERS = programOracleConsumers(STEPS);
 // Environment and budgets.
 // ---------------------------------------------------------------------------
 let env = process.env;
-// The reservation the run was started inside (an admit.ts job's -- which may
-// have become this very process -- or an outer gate step's), as it was
-// handed: the canonical environment below does not pass a launcher's on.
-const LAUNCHER_RESERVATION = process.env[RESERVATION_ENV] || undefined;
+// The started job the run runs inside (a landing's, an admit.ts job's, an
+// outer gate step's), as it was handed: the canonical environment below does
+// not pass a launcher's on.
+const LAUNCHER_JOB = process.env[JOB_ENV] || undefined;
 const color = (code, text) => `\x1b[${code}m${text}\x1b[0m`;
 
 // ---------------------------------------------------------------------------
@@ -248,11 +241,10 @@ env = normalized.env;
 // In-process provisioning resolves tools through the run's canonical PATH too.
 if (env.PATH === undefined) delete process.env.PATH;
 else process.env.PATH = env.PATH;
-// What the run's own process reserves before its steps -- the oracle
-// dependency capture -- runs inside the reservation the run was started
-// inside, which counts this process; the run's own reservation draws on it
-// (reserveMemory), and each step runs inside the run's.
-if (LAUNCHER_RESERVATION) env[RESERVATION_ENV] = LAUNCHER_RESERVATION;
+// What the run's own process admits before its steps -- the oracle
+// dependency capture -- runs inside the job the run was started inside, and
+// each step runs inside the run's.
+if (LAUNCHER_JOB) env[JOB_ENV] = LAUNCHER_JOB;
 reportEnvironment(normalized.report);
 /** @type {string} */
 let ntsBin;
@@ -288,15 +280,15 @@ const intEnv = (name, fallback) => {
   return n;
 };
 const SLOTS = Math.floor(intEnv("NTS_GATE_SLOTS", intEnv("NTS_JOBS", defaultSlots(cores))));
-// The run's place in the machine's memory queue: the launcher's code says
-// (the landing check, the full check), and a shell's own value never reaches
-// here (canonical-environment.ts).
+// The run's place in the machine's line: the launcher's code says (the
+// landing check, the full check), and a shell's own value never reaches here
+// (canonical-environment.ts).
 const PRIORITY = (() => {
-  try { return reservationPriority(priorityOf(env), env, LAUNCHER_RESERVATION); }
+  try { return priorityOf(env); }
   catch (error) {if(isCommandExit(error))throw error; usage(error.message); }
 })();
 // Its steps inherit its OOM score: a machine that runs out kills the lowest
-// priority's work first (memory-ledger.ts's OOM_SCORE).
+// rank's work first (ranks.ts's OOM_SCORE).
 rankForOom(PRIORITY, (line) => process.stderr.write(`run.mjs: ${line}\n`));
 const FRONTENDS = (() => {
   try { return frontendBudget(env, SLOTS); }
@@ -441,12 +433,6 @@ let releaseTreeLock=()=>{};
 let caseCosts = null;
 /** @type {CheckStream|undefined} */
 let checkStream;
-/** @type {StepPhaseChannel | undefined} */
-let phaseChannel;
-/** @typedef {ReturnType<typeof sizingPhase> & {name:string, started:string, peak:number,
- * events:Pick<import('./scopes/step-scope.ts').MemoryEvents, 'own_oom' | 'oom_kill'>}} ActivePhase */
-/** @typedef {ReturnType<typeof sizingPhase> & {name:string, growth:number, resolve:()=>void, reject:(error:unknown)=>void}} PendingPhase */
-/** @typedef {{current:ActivePhase, finished:ReturnType<typeof phaseRecord>[], next?:PendingPhase, applying?:Promise<void>}} StepPhases */
 let typeScriptOracleReference;
 let programOracleReference;
 /** @typedef {{path:string,sha256:string|null}} ExecutableIdentity */
@@ -466,12 +452,11 @@ function stepCompiler(step) {
   return pinned.nts ?? ntsBin;
 }
 
-/** @param {string | undefined} startupDirectory
- * @param {string} [phaseHandoff] */
-function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
-  // The step runs inside the run's slice and the run's memory reservation: a
-  // tool in it that reserves memory joins this one instead of queueing again.
-  const owned={NTS_TOOLING_SLICE:scope.slice,...reservation.env,[WORKER_STARTUP_DIRECTORY]:startupDirectory};
+/** @param {string | undefined} startupDirectory */
+function stepEnv(step, slots, scope, startupDirectory) {
+  // The step runs inside the run's slice and the run's started job: a tool in
+  // it that is admitted runs inside the run instead of waiting in the line again.
+  const owned={NTS_TOOLING_SLICE:scope.slice,[JOB_ENV]:runJob?.id??LAUNCHER_JOB,[WORKER_STARTUP_DIRECTORY]:startupDirectory};
   if(['typescript-c','typescript-llvm','typescript-jvm'].includes(step.name)){
     // Only the successful prerequisite's run-owned root may issue this
     // handoff. A caller's shell variable is never a reference authority.
@@ -517,8 +502,6 @@ function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
   delete e.NTS_GATE_TOKENS;
   delete e.NTS_GATE_TOKEN_HELD;
   e.NTS_GATE_STEP = step.name;
-  if (phaseHandoff) e[STEP_PHASE_CHANNEL] = phaseHandoff;
-  else delete e[STEP_PHASE_CHANNEL];
   delete e.NTS_GATE_STEP_DISK;
   const temporary = diskAdmissions.get(step.name);
   if (temporary?.lease) e.NTS_GATE_STEP_DISK = JSON.stringify({ path: temporary.path, id: temporary.lease.id });
@@ -526,7 +509,7 @@ function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
   e.NTS_GATE_STEP_RESULT = join(RUN_DIR, `${step.name}.instrument.json`);
   // What its tools size their workers by. Separately capped supervisor and
   // worker subtrees share the step's retained accounting root.
-  e.NTS_GATE_STEP_MEMORY_BYTES = String(stepBudget(step));
+  e.NTS_GATE_STEP_MEMORY_BYTES = String(stepBudget(step, slots));
   if (step.elastic && tokenAddr) e.NTS_GATE_TOKENS = tokenAddr;
   else e.NTS_GATE_TOKEN_HELD = "1";
   const s = String(slots);
@@ -623,13 +606,9 @@ function report(name) {
   let block = `\n${color(1, name)}\n`;
   if (log) block += log.endsWith("\n") ? log : `${log}\n`;
   const how = r.elastic ? `up to ${r.peak_tokens} token${r.peak_tokens === 1 ? "" : "s"}` : `${r.slots} slot${r.slots === 1 ? "" : "s"}`;
-  const held = r.memory?.peak_bytes != null ? `, held ${gib(r.memory.peak_bytes)} of ${gib(r.memory.reserved_bytes)}` : "";
+  const held = r.memory?.peak_bytes != null ? `, held ${gib(r.memory.peak_bytes)}` : "";
   if (r.wall !== undefined) block += `  ${Math.round(r.wall)}s${r.cpu !== undefined ? ` (cpu ${Math.round(r.cpu)}s, ${how}${held})` : ""}\n`;
-  if (r.memory?.over) block += `${color(33, "  memory")}: ${name} held ${gib(r.memory.peak_bytes)}, past its ${gib(r.memory.reserved_bytes)} reservation; its next run reserves by what it held\n`;
-  if (r.memory?.grown_bytes || r.memory?.killed) {
-    block += `  memory: ${name} was counted for ${gib(r.memory.grant_bytes)} at its end, grown by ${gib(r.memory.grown_bytes)} while it ran; `
-      + `${r.memory.killed ?? 0} process(es) killed at its runaway bound of ${gib(r.memory.bound_bytes)}\n`;
-  }
+  if (r.memory?.killed) block += `  memory: ${r.memory.killed} process(es) of ${name} killed at its runaway bound of ${gib(r.memory.bound_bytes)}\n`;
   if (r.verdict === "FAIL") block += `${color(31, "FAILED")}: ${name}\n`;
   else if (r.verdict === "SKIPPED") block += `${color(33, "SKIPPED")}: ${name} -- ${r.reason}\n`;
   else if (r.verdict === "INSTRUMENT") block += `${color(33, "INSTRUMENT")}: ${name} -- ${r.reason}\n`;
@@ -704,37 +683,30 @@ function captureCost(name, log) {
 // ---------------------------------------------------------------------------
 // Scheduling.
 // ---------------------------------------------------------------------------
-// What the running steps hold: slots, frontends, and the bytes of the run's
-// memory reservation they are counted for -- a fixed step its reservation, an
-// elastic step its held tokens', each its own size or its step's unit (see
-// "Memory").
+// What the running steps hold: slots, frontends and locks -- a fixed step
+// its slots, an elastic step its held tokens -- with a step whose start waits
+// in the machine's line counted as running.
 function used(includeElastic = true) {
-  let slots = 0, bytes = 0, fe = 0, riding = 0;
+  let slots = 0, fe = 0, riding = 0;
   const locks = new Set();
   let elastic = 0;
-  for (const [name, r] of running) {
+  for (const [name, r] of [...running, ...(admitting ? [[admitting.step.name, admitting]] : [])]) {
     const s = BY_NAME.get(name);
     if (s.lock) locks.add(s.lock);
     if (r.elastic) {
-      if (!includeElastic) {
-        // Returned tokens do not return the controller's standing grant.
-        bytes += r.extra;
-        continue;
-      }
+      if (!includeElastic) continue;
       // What it holds right now: a token is one process of its workers.
-      const held = tokensOf(name, r);
+      const held = tok.held.get(name) ?? 0;
       elastic += 1;
       slots += held;
-      bytes += grantOf(name, r);
       if (s.fe) fe += held;
       continue;
     }
     if (r.rider) riding += r.slots;
     else slots += r.slots;
-    bytes += grantOf(name, r);
     if (s.fe) fe += r.slots;
   }
-  return { slots, bytes, fe, locks, riding, elastic };
+  return { slots, fe, locks, riding, elastic };
 }
 
 function blockedBy(step) {
@@ -784,25 +756,8 @@ const width = (name) => usableWidth(BY_NAME.get(name) ?? {}, { slots: SLOTS, fro
 // budget at t=0 by checks that would have finished almost at once.
 const tiny = (step) => estimate(step.name) <= 90 && !BY_NAME.get(step.name).favoured;
 
-// Width can change the forecast (Rust test replays and fixed-width pools).
-/** @param {typeof STEPS[number]} step @param {number} slots @param {number} bytes */
-function fittingWidth(step, slots, bytes) {
-  while (slots > 0 && stepBytes(step, slots) > bytes) slots--;
-  return slots;
-}
-
-/** @param {string} step @param {number} bytes @param {number} ceiling */
-function memoryRefusal(step, bytes, ceiling, subject = "", standing = 0) {
-  const footprint = standing ? ` (${gib(bytes - standing)} lease, ${gib(standing)} standing grant)` : "";
-  return `memory: ${step}${subject ? ` ${subject}` : ""} needs ${gib(bytes)} (${bytes} bytes) at its narrowest${footprint}; only ${gib(ceiling)} (${ceiling} bytes) can ever fit above the system floor`;
-}
-
-/** @param {typeof STEPS[number]} step @param {number | undefined} request @param {number} standing */
-const caseFootprint = (step, request, standing) => standing + (request ?? tokenBytes(step));
-
 // What a step may start with now: `slots` (a rider's are counted apart), or
-// none while it waits. `short` is what the reservation lacks for fitting
-// growth, and `unledgeredTarget` is the whole minimum that needs more room first.
+// none while it waits for them.
 function admit(step, u) {
   const free = SLOTS - u.slots;
   const want = Math.min(step.slots, SLOTS);
@@ -810,41 +765,23 @@ function admit(step, u) {
   if (step.lock && u.locks.has(step.lock)) return { slots: 0 };
   if (step.elastic && tokenAddr) {
     // Started with its whole pool of workers; they wait for tokens, so
-    // starting it takes no slot, and no memory: each token is granted its
-    // share. A cap on how many wait at once keeps the idle workers (a shell
-    // or node each) to a few hundred megabytes.
+    // starting it takes no slot. A cap on how many wait at once keeps the
+    // idle workers (a shell or node each) to a few hundred megabytes.
     return { slots: u.elastic >= ELASTIC_CAP ? 0 : step.slots };
   }
-  const minimum = stepBytes(step, 1);
-  if (minimum > capacity) return { slots: 0, impossible: memoryRefusal(step.name, minimum, capacity) };
-  let slots = 0, rider = false;
-  if (running.size === 0) slots = want; // always make progress
-  else {
-    const feFree = step.fe ? FRONTENDS - u.fe : Infinity;
-    if (free >= least && feFree >= least) slots = Math.min(want, free, feFree);
-    // Riders: a step of a minute or so that finds the budget full starts anyway
-    // at its minimum, on a quarter of the budget kept for them and counted
-    // apart, so the run's first verdicts arrive in its first minutes and a long
-    // step waiting for its slots is not squeezed out by them (integrity-runtime
-    // waited 814 s behind riders counted in the budget).
-    else if (tiny(step)) {
-      const ride = Math.max(1, Math.min(step.min ?? 1, want));
-      if (u.riding + ride <= Math.max(1, Math.ceil(SLOTS * 0.25))) { slots = ride; rider = true; }
-    }
+  if (running.size === 0) return { slots: want, rider: false }; // always make progress
+  const feFree = step.fe ? FRONTENDS - u.fe : Infinity;
+  if (free >= least && feFree >= least) return { slots: Math.min(want, free, feFree), rider: false };
+  // Riders: a step of a minute or so that finds the budget full starts anyway
+  // at its minimum, on a quarter of the budget kept for them and counted
+  // apart, so the run's first verdicts arrive in its first minutes and a long
+  // step waiting for its slots is not squeezed out by them (integrity-runtime
+  // waited 814 s behind riders counted in the budget).
+  if (tiny(step)) {
+    const ride = Math.max(1, Math.min(step.min ?? 1, want));
+    if (u.riding + ride <= Math.max(1, Math.ceil(SLOTS * 0.25))) return { slots: ride, rider: true };
   }
-  const occupied = u.bytes + (reservation?.drained ?? 0);
-  const fitting = fittingWidth(step, slots, growthCeiling() - occupied);
-  if (fitting === 0) {
-    // Let active work return its grant first. With only standing grants left,
-    // keep the exact minimum through shrink, even if the run holds it already.
-    const unledgeredTarget = occupied + minimum;
-    return slots > 0 && u.slots === 0 && u.riding === 0 && unledgeredTarget <= capacity
-      ? { slots: 0, unledgeredTarget } : { slots: 0 };
-  }
-  // Memory is granted before slots are used, rider or not: the step's whole
-  // reservation within the run's.
-  const bytes = stepBytes(step, fitting), short = u.bytes + bytes - reservedForStarts();
-  return short > 0 ? { slots: 0, short, bytes } : { slots: fitting, rider };
+  return { slots: 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -867,15 +804,10 @@ function admit(step, u) {
 // Who gets a freed token: the step with the most estimated work left per token
 // it holds (`workEstimate` minus the token-seconds it has used), plus
 // the seconds its oldest worker has waited, so a short step is never starved
-// by a long one; the favoured step's claim counts double. A token is granted
-// only with its size in the run's reservation: the size its request names --
-// what its case was measured to hold -- or else one token's reservation of
-// its step (`tokenBytes`). A step's first request that fits goes first, so a
-// small case is not held behind a large one of its step that waits for
-// memory; requests of its unit are as before, its oldest first. A sized
-// token's step has its limits raised to hold it before it is answered.
-// Tokens, and the memory they would take, are kept back for the first fixed
-// step that waits (`withhold`, `withholdBytes`).
+// by a long one; the favoured step's claim counts double. A step's requests
+// are granted oldest first. Tokens are kept back for the first fixed step
+// that waits (`withhold`). A token holds no memory: its case runs under its
+// worker scope's own kernel cap (case-memory-broker.ts).
 // ---------------------------------------------------------------------------
 const ELASTIC_CAP = Math.max(6, Math.ceil(SLOTS * 0.75));
 let withhold = 0;
@@ -884,7 +816,7 @@ let withhold = 0;
 // predecessor's (step-successors.ts), else the committed baseline.
 function workEstimate(name) {
   if(name==='tests'&&rustTests){
-    const forecast=rustTestForecast(HISTORY,rustTests,width(name),0,0);
+    const forecast=rustTestForecast(HISTORY,rustTests,width(name));
     if(!forecast.missing.length)return forecast.cpu;
     return Math.max(forecast.cpu,currentStepCpu(BASE.get(name))||estimate(name)*width(name));
   }
@@ -900,48 +832,20 @@ function boundOf(step) {
   return stepBound(step, workEstimate(step.name), width(step.name), { cost: plan.reduce((sum, name) => sum + workEstimate(name), 0), slots: SLOTS }, STEP_CEILING);
 }
 
-const caseMemory=new CaseMemoryBroker({root:ROOT,env,host,
+const caseMemory=new CaseMemoryBroker({root:ROOT,host,
   boundary:name=>{
     const owned=running.get(name);if(!owned)throw Error(`case memory: ${name} has no running step`);
     return {group:owned.scope.workerGroup,raise:bytes=>owned.scope.caseLimit(Math.max(bytes,Math.min(owned.scope.workerLimit,Math.ceil((owned.charge??0)*1.25))))};
   },report:message=>process.stderr.write(message+'\n')});
 
 /** @param {number} occupied */
-function tokenSlots(occupied, withheld = withhold, yielding = outrankedNow) {
-  const available = SLOTS - occupied - withheld;
-  // A higher rank gets the returns from active work before an elastic step
-  // can refill them. With the slots empty, one case may help the cohort drain.
-  return yielding ? Math.min(available, 1 - occupied) : available;
-}
-
-/** Memory available to a new case under both the grant and the enforcing ceiling. @param {number} held */
-function tokenFreeBytes(held) {
-  return Math.min(reserved(), growthCeiling()) - held - withholdBytes;
-}
-
-/** @param {number} held */
-function tokenAdmission(held) {
-  const ceiling = growthCeiling();
-  if (!outrankedNow) return {ceiling};
-  const wait = reservation?.higherPriorityWait?.();
-  // Only the frozen steps may spend the single lease to release the live
-  // charge that holds the higher head. Requests from newly started steps
-  // cannot extend this cohort.
-  if (wait?.waitsForCharge && yieldingCohort) return {ceiling, cohort:yieldingCohort};
-  // Otherwise a case must leave the higher head waiting even without us.
-  return {ceiling:Math.min(ceiling, held + Math.max(0, (wait?.shortfallBytes ?? 0) - 1))};
+function tokenSlots(occupied, withheld = withhold) {
+  return SLOTS - occupied - withheld;
 }
 
 const tok = createTokenPool({
-  width:SLOTS,
-  beforeGrant: () => { if (!stopping) advancePhases(); },
   now:()=>host.now(),
-  prepare:request=>{
-    const step = BY_NAME.get(request.step);
-    const base = step?.bootstrapCaseMemory ? sizing(step) : undefined;
-    caseMemory.prepare(request, base?.basis === "measured" ? base.bytes : undefined);
-    if(request.memory&&request.memory.bytes>capacity)throw Error(`case memory: ${request.memory.identity.path} asks for ${request.memory.bytes} bytes, which cannot fit the run's maximum reservation of ${capacity} bytes`);
-  },
+  prepare:request=>caseMemory.prepare(request),
   attach:(request,scope)=>caseMemory.attach(request,scope),
   retire:(request,group)=>caseMemory.retire(request,group),
   completed:request=>caseMemory.completed(request),
@@ -953,44 +857,20 @@ const tok = createTokenPool({
     const c = left / (held + 1) + waitedS;
     return BY_NAME.get(step)?.favoured ? 2 * c : c;
   },
-  // A token is a case starting, so it needs its size -- its request's, else its
-  // step's token reservation -- in the run's reservation, beside what a waiting
-  // fixed step has withheld; when it does not fit, the run may ask the ledger
-  // for more.
-  eligible: (step, bytes) => {
-    // A yielding run starts no new step, but its already-started finite case
-    // lists must finish before their reservation can drain.
-    const active = running.get(step);
-    if (outranked() && (!active || active.draining)) return false;
+  // A token is a case starting: it needs a slot beside what a waiting fixed
+  // step has withheld, and a frontend when its step starts frontends.
+  eligible: (step) => {
     const row = BY_NAME.get(step);
     if (!row) return true;
+    const active = running.get(step);
+    if (active?.draining) return false;
     const u = used();
     if (tokenSlots(u.slots) <= 0) return false;
-    if (row.fe && u.fe >= FRONTENDS) return false;
-    if (active?.admissionFailure) return false;
-    const needed = bytes ?? tokenBytes(row);
-    const target = u.bytes + withholdBytes + needed;
-    if (target > growthCeiling()) { wantMemory(); return false; }
-    const {ceiling, cohort} = tokenAdmission(u.bytes);
-    if (target > ceiling || cohort && !cohort.has(step)) return false;
-    if (needed <= tokenFreeBytes(u.bytes)) return true;
-    wantMemory();
-    return false;
-  },
-  // A sized token is answered once its step's slice can hold it: when its
-  // grant, now with this token, takes the runaway bound past the slice's
-  // MemoryMax, the bound is raised before its case starts.
-  answering: (step) => {
-    const r = running.get(step);
-    if (!r?.elastic || r.draining) return null;
-    const max = runawayBound(limitOf(step, r));
-    if (max <= r.scope.limits.max) return null;
-    return r.scope.limit({ max })
-      .catch(error => process.stderr.write(`run.mjs: ${step}'s runaway bound stays at ${gib(r.scope.limits.max)}: ${error.message}\n`));
+    return !(row.fe && u.fe >= FRONTENDS);
   },
   known: (step) => BY_NAME.has(step),
   observe: (event) => {
-    caseCosts?.record({ ...event, compiler_sha: identities.nts?.sha256, memory: memoryState(),
+    caseCosts?.record({ ...event, compiler_sha: identities.nts?.sha256,
       used: { slots: used().slots, fe: used().fe }, slots: SLOTS, frontends: FRONTENDS, withhold });
     // Observe actual token transitions too: a case can start and finish
     // between clock polls, and all of its execution must spend the budget.
@@ -1004,10 +884,10 @@ let tokenAddr = null;
 const grant = () => { if (tokenAddr) tok.grant(); };
 const account = () => tok.account();
 // Sampling never calls schedule(), grant(), or any other policy decision.
-const recordPoolState = () => caseCosts?.record({ event: "pool.state", memory: memoryState(),
+const recordPoolState = () => caseCosts?.record({ event: "pool.state",
   used: { slots: used().slots, fe: used().fe }, slots: SLOTS, frontends: FRONTENDS, withhold,
-  held: Object.fromEntries(tok.held), ...(tok.sized.size ? { sized: Object.fromEntries(tok.sized) } : {}),
-  waiting: tok.waiting.map(w => ({ request:w.id, step:w.step, pid:w.pid, bytes:w.bytes })),
+  held: Object.fromEntries(tok.held),
+  waiting: tok.waiting.map(w => ({ request:w.id, step:w.step, pid:w.pid })),
   running: [...running.keys()],
   fixed_grants: Object.fromEntries([...running].filter(([,r]) => !r.elastic).map(([name,r]) => [name,{ slots:r.slots, rider:r.rider }])),
   runner_cpu: process.resourceUsage() });
@@ -1023,123 +903,65 @@ let pending = [];
 // ---------------------------------------------------------------------------
 // Memory.
 //
-// **The run holds one reservation in the machine's memory ledger**
-// (memory-ledger.ts), at the priority its launcher gave it, and the ledger
-// is the only thing that admits memory for it. Steps and tokens use its
-// grant and the enforcing ledger's whole-reservation ceiling. The reservation is measured as the
-// run's own slice cgroup, which holds every step's slice, so the ledger sees
-// the whole run as one job. A running step is counted for its grant: a fixed
-// step its reservation, an elastic step its held tokens' -- each its own size
-// when its request named one, else one token's share -- each with what it
-// grew by while it ran (`used()`).
+// **Each step starts in the machine's line** (live-admission.ts), at the
+// run's rank: a step that has its slots waits there until the machine has
+// room above the start floor for it beside what the started jobs are still
+// expected to take, and nobody of a higher rank waits ahead of it
+// (`admitStart`). One step waits at a time; nothing is reserved or held for
+// a step, and nothing waits for a case: an elastic step's cases are its
+// tokens, which are CPU.
 //
-// **A step's sibling boundaries bound runaways** (`runawayBound`). The
-// supervisor and workers have separate MemoryMax limits under one accounting
-// root, so worker pressure leaves the supervisor able to record it. Each is
-// twice what the step was measured to hold, and never below its grant and
-// a block or a quarter of it more, with no swap and no MemoryHigh: nothing
-// throttles a step to its grant, since anonymous memory held at MemoryHigh
-// without swap does not slow but stops, and a stopped step's wall clock runs
-// on. A step killed at its bound is memory pressure -- held as an INSTRUMENT
-// (a census requeues the case), never a FAIL. The grant is the ledger's
-// accounting, and the machine's own OOM killer takes the lowest priority's
-// work first (`OOM_SCORE`).
+// **The run is one started job** in the line's register, measured as its own
+// slice cgroup, which holds every step's slice, unless it runs inside
+// another (a landing's, an admit.ts job's), which counts it. It publishes its
+// growth still to come from its running steps (`publishToCome`): each
+// step's measured peak less what its slice holds now, or for a step never
+// measured here a quarter of what it holds (step-scheduling.ts's
+// `partsToCome`). A step's start is committed with that figure, the new step
+// included, under the line's lock, so the next start anywhere counts it.
 //
-// **A step reserves what it was measured to hold** (step-scheduling.ts): per
-// unit -- the step, or one token -- 1.25 times the largest of the peaks its
-// last few runs left in this target's history; never measured here, the
-// largest a unit of its kind reserves here, or with none its share of the
-// machine, and either way no more than the widest step's share
-// (`planMemory`). The run samples each running step's slice every
-// SAMPLE_MS on the ledger's own basis (cgroupCharge), and its peak goes to the
-// step's summary row -- `over` when it passed what the step was counted for,
-// and the ledger's entry says so -- and to the history, for its next run.
-// Unmeasured steps are named in the run's entry from the start.
+// **A step's slice bounds a runaway** (`runawayBound`). The supervisor and
+// workers have separate MemoryMax limits under one accounting root, so worker
+// pressure leaves the supervisor able to record it. Each is twice what the
+// step was measured to hold (step-scheduling.ts's `stepPeak`: the largest of
+// its last few peaks, per token for an elastic step at its full width), at
+// least a block, and never past what the machine could ever give the run;
+// a step never measured here is bounded at the widest step's share
+// (`unmeasuredLimit`). No swap and no MemoryHigh: nothing throttles a step,
+// since anonymous memory held at MemoryHigh without swap does not slow but
+// stops, and a stopped step's wall clock runs on. A step killed at its bound
+// is memory pressure -- held as an INSTRUMENT (a census requeues the case),
+// never a FAIL; so is a step the machine's OOM killer took with no limit
+// reached, which runs again. A case's worker scope has its own cap
+// (case-memory-broker.ts), and the worker boundary follows the caps of the
+// cases it holds.
 //
-// **A grant grows while its step runs** (`watchMemory`), for the ledger's
-// accounting. A step whose charge nears its grant (within an eighth), or
-// passed it, wants what it is over by and a quarter of its grant more, at
-// least 64 MiB: the reservation's slack gives it at once, else the run's
-// growth does, and its runaway bound rises with it. The charge leaves out
-// page cache. Nothing waits for a growth: the step runs on while the run asks.
-// An elastic step's bound follows its tokens, lowered only once its charge is
-// clear of it.
-//
-// **It grows by what waits.** When a step that has its slots, or a token that
-// has a free slot, does not fit beside what runs, the run asks the ledger for
-// the shortfall, rounded up to a whole BLOCK, one growth at a time, and only
-// when useful demand fits. When an enforcing ledger reports a shortfall even
-// after its admitted jobs end, the runner uses that room to narrow widths and
-// replace oversized tickets. An exact minimum that needs unledgered memory
-// stays queued without blocking fitting work or excusing the run's stall.
-//
-// **It gives back what it does not use.** Whatever the reservation holds
-// beyond two blocks above what runs and what a waiting step has claimed goes
-// back to the ledger at once, as steps end and tokens return. That holds
-// while a growth waits, too: a run that sat on memory it is not using while
-// it waited for more could hold another job's request, which could hold this
-// run's growth behind it for ever. The two blocks of slack keep a run whose
-// steps start and end from asking and giving back around every one of them.
-//
-// **A fixed step that waits is not starved by tokens.** The first fixed step
-// that waits, and could start once tokens return, has its slots withheld from
-// token grants (`withhold`), and its memory too when the reservation already
-// holds it beside the fixed steps running (`withholdBytes`): elastic workers,
-// which ask again the moment a case ends, cannot take each byte as it comes
-// back. A step the reservation cannot hold yet claims nothing: its memory
-// comes from the growth, and tokens keep the reservation busy meanwhile.
-//
-// **It yields to a request that outranks it.** While a request of higher
-// priority than the run's waits in the ledger (`outranked`, read on every
-// scheduling and grant decision, at most once a second), the run starts no
-// step, grants no token, grows by nothing, and gives back at once everything
-// beyond what runs: the request ahead of it waits only for the cases running
-// now to end, never for the rest of the run. Nothing running is stopped.
-// Once no such request waits, the run goes on as before. Without it, a
-// landing check could wait behind a full check's whole reservation until
-// the full check had finished.
+// **A step's peak is measured** every SAMPLE_MS on its slice (cgroupCharge:
+// what no other job can have, without the page cache the kernel gives back
+// first); a step that ran to its own end adds it, per unit, to the history
+// for its next run.
 // ---------------------------------------------------------------------------
 const GiB = 2 ** 30;
-// One gibibyte: steps reserve a few hundred megabytes to a few gibibytes
-// each, so a run grows from one block to its peak in a few dozen growths,
-// each one ledger decision, and is never more than a block above what it
-// asked for.
 const BLOCK = GiB;
+const MIB = 2 ** 20;
 const SAMPLE_MS = 250;
-/** @type {import('./memory-ledger.ts').Reservation|null} */
-let reservation = null;
-/** The admission trial's follow of this run's start (live-admission.ts's TrialFollow), on the machine's ledger. @type {import('./live-admission.ts').TrialFollow | undefined} */
-let runFollow;
 /** What the run holds on the landing p90's basis, sampled on the memory clock (live-admission.ts). @type {RunPeakSampler | undefined} */
 let runPeaks;
-// What the machine could ever give this run: MemTotal less the system floor.
-// A candidate includes the standing grants it needs for its own lifetime.
-let capacity = 0, totalBytes = 0;
-// Momentary room sizes tickets and widths. The ledger may still wait for
-// unledgered memory when an exact minimum exceeds this room.
-/** @type {number | undefined} */
-let observedGrowthCapacity;
-let growthCapacityAt = -Infinity;
-const growthCeiling = () => Math.max(0, Math.min(capacity, observedGrowthCapacity ?? capacity));
-
-/** @param {import('./memory-ledger.ts').Decision} decision */
-function observeGrowth(decision) {
-  if (decision.grows === null || decision.admitted || decision.fits || !growth || growth.withdrawn) return;
-  const previous = growthCeiling();
-  observedGrowthCapacity = decision.capacityBytes;
-  growthCapacityAt = host.now();
-  if (previous !== growthCeiling()) setImmediate(schedule);
-}
-// What each step reserves per unit, and why: name -> { unit, bytes, basis }.
-const MEMORY = new Map();
+// What the machine could ever give this run, the most any runaway bound is:
+// MemTotal less the start floor's system part.
+let capacity = 0;
+/** The run's registration in the line, or null inside another job. @type {{ dir: string, id: string, entry: import('./live-admission.ts').StartedJob } | null} */
+let runJob = null;
+/** The step whose start waits in the line now, with what it starts with. @type {{ step: typeof STEPS[number], slots: number, rider: boolean, elastic: boolean, controller: AbortController } | null} */
+let admitting = null;
+const memoryRecord = { peak_bytes: 0, waited_s: 0, starts_waited: 0, steps_killed: 0 };
 // What each step that ran to its own end held at most, per unit, for the history: name -> { unit, peak }.
 const observations = new Map();
-const phaseObservations = new Map();
 // ---------------------------------------------------------------------------
 // A step's own temporary (the step table's `ownTemporary`).
 //
-// **The runner admits a step's temporary before its slots and memory**, so
-// neither is held while the step waits for the other. Once the step would be
+// **The runner admits a step's temporary before its slots and its start in
+// the machine's line**, so nothing is held while the step waits for disk. Once the step would be
 // admitted, the runner tries its temporary (TemporaryAdmission.attempt, the
 // one owner of a disk wait) at <run temporary>/<step>: statfs on the
 // filesystem it writes, against that filesystem's floor (disk-floors.ts),
@@ -1147,11 +969,10 @@ const phaseObservations = new Map();
 // step stays pending, holding nothing, its wait recorded in the runner's own
 // name for the full check's run bound to name, and the run reads statfs
 // again every DISK_READ_MS. On every pass a refused step reads statfs again
-// before slots and memory are weighed, so it never becomes the step the run
-// withholds returned tokens or grows its reservation for; admitted, it starts at once with its temporary
-// named to it as NTS_GATE_STEP_DISK. A step that is then short of slots or
-// memory ends its wait, so the recorded wait and its "admitted after" count
-// disk alone. Nothing is sized or claimed: a write that runs the
+// before slots are weighed, so it never becomes the step the run withholds
+// returned tokens for; admitted, it starts with its temporary named to it as
+// NTS_GATE_STEP_DISK. A step that is then short of slots ends its wait, so the
+// recorded wait and its "admitted after" count disk alone. Nothing is sized or claimed: a write that runs the
 // filesystem out is ENOSPC, retried as infrastructure (disk-full). The
 // temporary is removed once the step's scope has drained.
 // ---------------------------------------------------------------------------
@@ -1224,235 +1045,33 @@ function releaseDisk(name) {
   try { rmSync(admission.path, { recursive: true, force: true }); }
   finally { admission.lease.release(); }
 }
-// A step's share of what the ledger can ever give the run: a run whose every
-// slot is busy with unmeasured steps fits in it.
-const shareOf = (step, units = width(step.name)) => machineShare(capacity, units, SLOTS);
-const testForecast = (step,slots) => rustTestForecast(HISTORY,rustTests??[],slots,
-  Math.min(unmeasuredLimit(capacity),shareOf(step,slots)),shareOf(step,1));
-function sizing(step) {
-  let sized = MEMORY.get(step.name);
-  if (!sized) {
-    const unit = step.elastic ? "token" : "step";
-    const share=shareOf(step,step.elastic?1:width(step.name));
-    const {bytes,basis}=step.name==='tests'?(rustTests?testForecast(step,width(step.name)):{bytes:share,basis:'share'})
-      :unitReservation(HISTORY,{step:step.name},unit,share);
-    // Unmeasured, the whole step reserves at most the widest step's share.
-    const most = basis === "measured" ? Infinity : Math.floor(unmeasuredLimit(capacity) / (step.elastic ? width(step.name) : 1));
-    sized = { unit, bytes: Math.max(1, Math.min(bytes, most)), basis };
-    MEMORY.set(step.name, sized);
-  }
-  return sized;
+// A step's measured peak at `slots`, whole: a fixed step's own, an elastic
+// step's per token times the tokens it can hold, the Rust tests' from their
+// units; undefined while it was never measured here.
+/** @param {number} slots */
+const testForecast = (slots) => rustTestForecast(HISTORY, rustTests ?? [], slots);
+/** @param {typeof STEPS[number]} step @param {number} [slots] */
+function forecast(step, slots = width(step.name)) {
+  if (step.name === "tests" && rustTests) return testForecast(slots).peak;
+  const peak = stepPeak(HISTORY, step.name, step.elastic ? "token" : "step");
+  return peak === undefined ? undefined : step.elastic ? peak * width(step.name) : peak;
 }
-/** @param {typeof STEPS[number]} step @param {string} [phase] */
-function sizingPhase(step, phase) {
-  const whole = sizing(step), sized = phaseReservation(HISTORY, step.name, phase, whole);
-  return { ...sized, phaseSized: sized !== whole };
-}
-/** Every planned step's reservation, once the machine's size is known. */
-const planMemory = () => { for (const name of plan) sizing(BY_NAME.get(name)); };
-const tokenBytes = (step) => sizing(step).bytes;
-// A fixed step's reservation; an elastic step's for `slots` tokens, as it is
-// counted while it runs without a token server, and while it drains.
-const stepBytes = (step, slots = width(step.name)) => step.name==='tests'&&rustTests
-  ? testForecast(step,slots).bytes : step.elastic
-  ? sizing(step).bytes * slots : sizingPhase(step, step.memoryPhases?.[0]).bytes;
-// What a step's tools size their workers by (NTS_GATE_STEP_MEMORY_BYTES): its
-// grant at its full width and a margin above it, never below one census
-// worker's own cap.
-const stepBudget = (step) => Math.max(withMargin(Math.min(capacity, stepBytes(step))), workerCapBytes(env));
 const PAGE = 4096;
 const pages = (bytes) => Math.ceil(bytes / PAGE) * PAGE;
-// A grant and a block or a quarter of it more, whichever is more.
-const withMargin = (grant) => pages(grant + Math.max(BLOCK, grant / 4));
-// A step's MemoryMax: twice what it was measured to hold (a grant is
-// RESERVATION_PER_PEAK times that), never below its grant and a margin, and
-// never past what the machine could ever give the run. Only a runaway
-// reaches it.
-const runawayBound = (grant) => Math.min(pages(capacity), Math.max(withMargin(grant), pages(2 * grant / RESERVATION_PER_PEAK)));
-// How near its grant a running step's charge comes before the run grows it:
-// within an eighth of it.
-const nearGrant = (grant) => grant / 8;
-const MIB = 2 ** 20;
-// What a step grows by beyond what it is over by: a quarter of its grant, at
-// least 64 MiB -- a block for a 4 GiB step, never a block of the run's memory
-// for one whose processes merely start near a small reservation.
-const growthOf = (grant) => Math.max(grant / 4, 64 * MIB);
-// The tokens an elastic step holds now; while it drains, its whole width.
-const tokensOf = (name, r) => r.draining ? r.slots : tok.held.get(name) ?? 0;
-// What an elastic step's tokens are counted for: each sized one at its size,
-// each other at its step's unit; while it drains, its whole width of units.
-const heldBytes = (name, r) => elasticHeldBytes(tokensOf(name, r), r.draining ? undefined : tok.sized.get(name), tokenBytes(BY_NAME.get(name)));
-// What a running step is granted: a fixed step its reservation; an elastic
-// step its held tokens'; each with what it grew by while it ran.
-function grantOf(name, r) {
-  const step = BY_NAME.get(name);
-  return (r.elastic ? heldBytes(name, r) : r.phase?.current.bytes ?? stepBytes(step, r.slots)) + r.extra;
+// A step's MemoryMax (see "Memory"): only a runaway reaches it.
+/** @param {typeof STEPS[number]} step @param {number} [slots] */
+function runawayBound(step, slots) {
+  const peak = forecast(step, slots);
+  return Math.min(pages(capacity), peak === undefined ? pages(unmeasuredLimit(capacity)) : Math.max(BLOCK, pages(2 * peak)));
 }
-// What its runaway bound is reckoned from: its grant, and for an elastic step
-// holding less than one token's share, one token's share all the same, for
-// its idle workers, which the run does not count (starting it takes no
-// memory, as above).
-function limitOf(name, r) {
-  const step = BY_NAME.get(name);
-  return r.elastic ? Math.max(heldBytes(name, r), tokenBytes(step)) + r.extra : grantOf(name, r);
-}
-/** @type {{bytes:number, draining:boolean, controller:AbortController, withdrawn:boolean} | null} */
-let growth = null;
-/** @type {Promise<void> | null} */
-let drainReturn = null;
-// What the run must hold for the first step that waits only for memory to
-// start beside what runs (schedule); 0 when none waits.
-let memoryWanted = 0;
-let withholdBytes = 0;
-let memoryCheck = null;
-let phaseReturnBytes = 0;
-const memoryRecord = { peak_bytes: 0, waited_s: 0, growths: 0, withdrawn: 0, shrinks: 0, outranked: 0, outranked_s: 0,
-  steps_grown: 0, steps_killed: 0 };
-// The ledger's last answer to `outranked`, when it was read, and since when it has been yes.
-let outrankedNow = false, outrankedRead = 0, outrankedSince = 0, outrankedLook = null;
-/** @type {ReadonlySet<string> | null} */
-let yieldingCohort = null;
-const reserved = () => reservation?.bytes ?? 0;
-// Draining grants belong to running work, even when an equal-rank waiter
-// makes no priority-yield signal. New starts use only the ordinary promise.
-const reservedForStarts = () => Math.max(0, reserved() - (reservation?.drained ?? 0));
+// What a step's tools size their workers by (NTS_GATE_STEP_MEMORY_BYTES): its
+// runaway bound, never below one census worker's own cap.
+/** @param {typeof STEPS[number]} step @param {number} [slots] */
+const stepBudget = (step, slots) => Math.max(runawayBound(step, slots), workerCapBytes(env));
+/** The steps this run has no measured peak for in this target's history. */
+const unmeasured = () => plan.filter(name => forecast(BY_NAME.get(name)) === undefined);
 
-// What could use a larger reservation beside what runs and what a waiting
-// step has claimed. Ordinary growth considers the oldest fitting offer per
-// step. One slot while yielding needs only the smallest attainable offer.
-/** @param {ReturnType<typeof used>} u */
-function tokenDemand(u, withheld = withholdBytes, withheldSlots = withhold) {
-  if (!tokenAddr || tokenSlots(u.slots, withheldSlots) <= 0) return u.bytes;
-  let target, admission, minimum, canWaitForRoom;
-  const considered = new Set();
-  for (const w of tok.offers()) {
-    const {ceiling, cohort} = admission ??= tokenAdmission(u.bytes);
-    if (considered.has(w.step) || cohort && !cohort.has(w.step)) continue;
-    const active = running.get(w.step);
-    if (!active || active.draining || active.admissionFailure) continue;
-    const row = BY_NAME.get(w.step);
-    if (!row || (row.fe && u.fe >= FRONTENDS)) continue;
-    const bytes = caseFootprint(row, w.bytes, u.bytes + withheld);
-    if (bytes > ceiling) {
-      if (!outrankedNow && bytes <= capacity) {
-        // A fixed handoff keeps its slots for admission. Only work occupying
-        // slots beyond those handoffs can finish and make memory available.
-        const occupied = u.slots + u.riding;
-        canWaitForRoom ??= occupied === 0 ||
-          occupied === waitingPhases().reduce((sum, {slots}) => sum + slots, 0);
-        if (canWaitForRoom) minimum = Math.min(minimum ?? bytes, bytes);
-      }
-      continue;
-    }
-    if (!outrankedNow) considered.add(w.step);
-    target = target === undefined ? bytes : outrankedNow ? Math.min(target, bytes) : Math.max(target, bytes);
-  }
-  return target ?? minimum ?? u.bytes;
-}
-/** @param {ReturnType<typeof used>} u */
-const tokenShort = u => Math.max(0, tokenDemand(u) - reserved());
-
-// The run's memory as the case costs record it: a token waits for memory
-// while `token_short_bytes` is above zero.
-const memoryState = () => {
-  const u = used();
-  return { reserved_bytes: reserved(), used_bytes: u.bytes, withheld_bytes: withholdBytes, wanted_bytes: memoryWanted,
-    token_short_bytes: Math.max(0, tokenShort(u)), growing_bytes: growth?.bytes ?? 0 };
-};
-
-// A token the pool could not grant for memory: look again once the grant is
-// over, outside the pool's own loop.
-function wantMemory() {
-  memoryCheck ??= setImmediate(() => {
-    memoryCheck = null;
-    const returned = rejectUnfittableCases();
-    const cohortReturned = rejectBlockedControllers();
-    if (returned || cohortReturned) schedule();
-    else adjustMemory();
-  });
-}
-
-/** @param {string} name @param {{admissionFailure?:string, draining:boolean, want:number, scope:{kill():void}}} r @param {string} reason */
-function failAdmission(name, r, reason) {
-  if (r.admissionFailure || r.draining || stopping) return;
-  r.admissionFailure = reason;
-  r.want = 0;
-  process.stderr.write(`-- ${name}: ${reason}\n`);
-  r.scope.kill();
-}
-
-function rejectUnfittableCases() {
-  const ceiling = growthCeiling();
-  let returned = false;
-  for (const w of tok.offers()) {
-    const r = running.get(w.step), row = BY_NAME.get(w.step);
-    if (!r || !row || r.draining || r.admissionFailure) continue;
-    if (caseFootprint(row, w.bytes, r.extra) <= ceiling) continue;
-    // A case can only be terminally over budget once its own controller's
-    // non-returnable charge is known. Active cases can still return memory.
-    const idle = tokensOf(w.step, r) === 0;
-    if (idle && r.extra > 0) sampleStep(r);
-    const standing = idle ? standingGrant(r, returnIdleMargin()) : 0;
-    const bytes = caseFootprint(row, w.bytes, standing);
-    const path = w.memory?.identity.path;
-    if (bytes > capacity) {
-      failAdmission(w.step, r, memoryRefusal(w.step, bytes, capacity, path ? `case ${path}` : "case", standing));
-    } else if (idle && standing < r.extra) {
-      r.extra = standing;
-      r.want = 0;
-      returned = true;
-    }
-  }
-  return returned;
-}
-
-function rejectBlockedControllers() {
-  if (running.size < 2) return false;
-  const waiting = Array.from(tok.offers()).flatMap(w => {
-    const step = BY_NAME.get(w.step);
-    return step && running.get(w.step)?.elastic ? [{w, step}] : [];
-  });
-  if (!waiting.length) return false;
-  const names = new Set(waiting.map(({w}) => w.step));
-  const phases = waitingPhases();
-  const handingOff = new Set(phases.map(({step}) => step));
-  if ([...running].some(([name, r]) => r.elastic
-    ? r.draining || r.admissionFailure || tokensOf(name, r) !== 0 || !names.has(name)
-    : !handingOff.has(name))) return false;
-  const u = used();
-  // Pending starts and higher ranks can stop withholding slots. Parked
-  // handoffs keep theirs until they can advance or one of the steps ends.
-  const slots = tokenSlots(u.slots, 0, false);
-  /** @param {typeof STEPS[number]} step */
-  const canTakeSlot = step => slots > 0 && (!step.fe || u.fe < FRONTENDS);
-  /** @param {number} held @param {number} ceiling */
-  const fits = (held, ceiling) => phases.some(({growth}) => held + growth <= ceiling) ||
-    waiting.some(({w, step}) => canTakeSlot(step) && caseFootprint(step, w.bytes, held) <= ceiling);
-  if (fits(u.bytes, growthCeiling())) return false;
-
-  // Every running step waits at a handoff or at lease admission. Return
-  // obsolete forecasts before deciding whether any of them can fit.
-  const returned = returnIdleGrants(phases.length === 0 && returnIdleMargin());
-  const standing = used().bytes;
-  if (fits(standing, capacity)) return returned;
-
-  // Remove one controller's footprint first. Reconsider the remaining
-  // handoffs and leases after its scope closes.
-  const {w, step} = waiting[0];
-  const bytes = caseFootprint(step, w.bytes, standing);
-  const path = w.memory?.identity.path;
-  const subject = path ? `case ${path}` : "case";
-  const cohort = phases.length ? phases.map(({step, name}) => `pending ${step} phase ${name}`).join(", ") : `${running.size} idle controllers`;
-  const phase = phases[0];
-  const reason = phase && !canTakeSlot(step)
-    ? memoryRefusal(phase.step, standing + phase.growth, capacity, `phase ${phase.name} with ${w.step} ${subject}`) +
-      `. ${w.step} ${subject} has no free ${slots <= 0 ? "execution" : "frontend"} slot`
-    : memoryRefusal(w.step, bytes, capacity, `${subject} with ${cohort}`, standing);
-  failAdmission(w.step, running.get(w.step), reason);
-  return false;
-}
-
-// What a step's slice holds now, on the ledger's own basis.
+// What a step's slice holds now, on the history's basis.
 function chargeOf(scope) {
   return sampleCgroup(scope.group,()=>host.cgroupCharge(scope.group),0);
 }
@@ -1460,252 +1079,92 @@ function sampleStep(r) {
   try {
     r.charge = chargeOf(r.scope);
     r.peakCharge = Math.max(r.peakCharge ?? 0, r.charge);
-    if (r.phase) r.phase.current.peak = Math.max(r.phase.current.peak, r.charge);
   }
   catch(error) {if(isCommandExit(error))throw error; if(error instanceof HostObservationError)throw error; /* the slice went as it was read */ }
 }
 
-/** @param {ActivePhase} phase @param {import('./scopes/step-scope.ts').MemoryEvents | null} events
- * @param {number} grant @param {number} bound */
-function phaseRecord(phase, events, grant, bound) {
-  const killed = events && events.own_oom > phase.events.own_oom ? events.oom_kill - phase.events.oom_kill : 0;
-  return { name: phase.name, started_at: phase.started, ended_at: new Date().toISOString(),
-    reserved_bytes: phase.bytes, basis: phase.basis, phase_sized: phase.phaseSized, peak_bytes: phase.peak, grant_bytes: grant,
-    bound_bytes: bound, killed, over: killed > 0 || phase.peak > phase.bytes };
-}
-
-/** @param {typeof STEPS[number]} step @param {{phase?:StepPhases, draining:boolean, want:number}} r @param {string} name */
-async function requestPhase(step, r, name) {
-  const phases = r.phase;
-  if (!phases || stopping || r.draining || phases.next || name !== step.memoryPhases?.[phases.finished.length + 1]) {
-    throw Error(`${step.name}: unexpected memory phase ${name} after ${phases?.current.name ?? 'dispatch'}`);
-  }
-  /** @type {PromiseWithResolvers<void>} */
-  const {promise, resolve, reject} = Promise.withResolvers();
-  phases.next = {name, ...sizingPhase(step, name), growth:0, resolve, reject};
-  r.want = 0;
-  schedule();
-  return promise;
-}
-
-function advancePhases() {
-  for (const [name, r] of running) {
-    /** @type {StepPhases | undefined} */
-    const phases = r.phase;
-    if (!phases?.next || phases.applying || r.draining || r.admissionFailure) continue;
-    const next = phases.next;
-    next.growth = 0;
-    sampleStep(r);
-    const grant = grantOf(name, r), oldBound = r.scope.workerLimit;
-    // Old work can still be draining. Retain its promise until the lower
-    // boundary can accommodate the charge, without forcing an OOM at handoff.
-    const bytes = next.phaseSized ? next.bytes : Math.max(next.bytes, grant);
-    if (bytes > grant && bytes > capacity) {
-      failAdmission(name, r, memoryRefusal(name, bytes, capacity, `phase ${next.name}`));
-      continue;
-    }
-    const max = runawayBound(bytes);
-    if (max < oldBound && r.charge + nearGrant(max) > max) continue;
-    const more = Math.max(0, bytes - grant);
-    if (more > 0 && used().bytes + more > reserved()) {
-      next.growth = more;
-      continue;
-    }
-    r.extra += more;
-    r.grown += more;
-    // Keep the old promise during the kernel update, or the newly admitted
-    // larger one if growth was needed. Neither watcher can move the cap here.
-    phases.applying = (async () => {
-      await r.scope.caseLimit(0);
-      await r.scope.limit({max});
-      if (r.draining || stopping) return;
-      if (r.scope.limits.max !== max || r.scope.workerLimit !== max) throw Error(`${name}: memory phase ${next.name} bound was not applied`);
-      sampleStep(r);
-      const events = r.scope.memoryEvents();
-      const finished = phaseRecord(phases.current, events, grant, oldBound);
-      phases.finished.push(finished);
-      phases.current = {name:next.name, bytes:next.bytes, basis:next.basis, phaseSized:next.phaseSized,
-        peak:r.charge, started:finished.ended_at, events};
-      phases.next = undefined;
-      r.extra = bytes - next.bytes;
-      phaseReturnBytes += Math.max(0, grant - bytes);
-      process.stderr.write(`-- ${name}: memory phase ${next.name}, ${gib(grant)} to ${gib(bytes)} (${next.phaseSized ? next.basis : 'whole-step forecast'}; bound ${gib(max)})\n`);
-      caseCosts?.record({event:'phase.memory', step:name, phase:next.name, previous:finished, memory:memoryState()});
-      next.resolve();
-      setImmediate(schedule);
-    })().catch(error => {
-      if (isCommandExit(error)) throw error;
-      next.reject(error);
-      if (!r.draining && !stopping) stop(`memory phase ${name}/${next.name}: ${String(error)}`);
-    }).finally(() => { phases.applying = undefined; });
-  }
-}
-
-function waitingPhases() {
-  const phases = [];
-  for (const [step, r] of running) {
-    /** @type {PendingPhase | undefined} */
-    const next = r.phase?.next;
-    if (next?.growth && !r.draining && !r.admissionFailure) phases.push({step, name:next.name, growth:next.growth, slots:r.slots});
-  }
-  return phases;
-}
-
-function yieldIdleForHandoffs() {
-  const u = used(), phases = waitingPhases(), ceiling = growthCeiling();
-  if (!phases.length || phases.some(({growth}) => u.bytes + growth <= ceiling)) return false;
-  const cases = tokenDemand(u, 0, 0);
-  // Give back obsolete forecasts when no handoff or selectable case can use
-  // the current footprint. The next admission pass sees both at the new size.
-  return (cases === u.bytes || cases > ceiling) && returnIdleGrants();
-}
-// Every SAMPLE_MS: each running step's charge; a step whose charge nears its
-// grant, or passed it, wants more -- a quarter of its grant, at least 64 MiB,
-// beyond what it is over by -- which the reservation's slack gives at once,
-// or else the run's growth; and each slice's runaway bound follows its grant.
-// The charge leaves out file pages and reclaimable slab, as the ledger's
-// does. Yielding keeps this already-started cohort able to finish; pending
-// steps remain forbidden by schedule's start check.
-// The same clock samples what the gate run holds on the landing p90's basis
-// (live-admission.ts's RunPeakSampler), for the trial log.
+// Every SAMPLE_MS: what the gate run holds on the landing p90's basis, each
+// running step's charge, each worker boundary held to its cases' caps, and
+// the run's growth still to come for the line.
 const memoryClock = setInterval(() => { runPeaks?.sample(); watchMemory(); }, SAMPLE_MS);
 memoryClock.unref();
-/** @param {{extra:number,charge:number}} r */
-const standingGrant = (r, returnMargin = false) => Math.min(r.extra, returnMargin ? r.charge : peakReservation([Math.max(1, r.charge)]));
-const returnIdleMargin = () => outrankedNow && reservation?.higherPriorityWait?.()?.shortfallBytes === 0;
-function returnIdleGrants(returnMargin = false) {
-  let returned = false;
-  for (const [name, r] of running) {
-    if (!r.elastic || r.draining || r.admissionFailure || tokensOf(name, r) !== 0) continue;
-    if (r.extra > 0) sampleStep(r);
-    const retained = standingGrant(r, returnMargin);
-    returned ||= retained < r.extra;
-    r.extra = retained;
-    r.want = 0;
-  }
-  return returned;
-}
 function watchMemory() {
   if (stopping || summaryWritten) return;
-  if (reservation && !reservation.active()) {
-    stop(`memory: gate run reservation ${reservation.id} ended while the run was active`);
-    return;
-  }
   account();
-  if (reservation) outranked();
-  let ceilingChanged = false;
-  if (observedGrowthCapacity !== undefined && reservation?.growthCapacity && host.now() - growthCapacityAt >= 1000) {
-    const previous = growthCeiling();
-    observedGrowthCapacity = reservation.growthCapacity();
-    growthCapacityAt = host.now();
-    ceilingChanged = previous !== growthCeiling();
-  }
-  let idleReturned=false, returnMargin;
   for (const [name, r] of running) {
-    if (r.draining || r.admissionFailure) continue;
+    if (r.draining) continue;
     sampleStep(r);
-    if (r.phase?.next) continue;
-    // Idle pooled workers have no case promise while priority yields. Their
-    // actual charge retains the same margin; historic extras may return only
-    // as those resources drain. Active cases keep their complete grant.
-    if((outrankedNow||observedGrowthCapacity!==undefined&&growthCeiling()<capacity)&&r.elastic&&tokensOf(name,r)===0){
-      returnMargin ??= returnIdleMargin();
-      const retained=standingGrant(r,returnMargin);
-      idleReturned ||= retained<r.extra||r.want>0;r.extra=retained;r.want=0;
-      continue;
-    }
-    const grant = limitOf(name, r);
-    if (stopping) { r.want = 0; continue; }
-    if (r.charge >= grant - nearGrant(grant)) r.want = Math.max(r.want, Math.ceil((Math.max(0, r.charge - grant) + growthOf(grant)) / MIB) * MIB);
+    // A worker boundary follows the caps its cases registered, and is lowered
+    // only once its charge is clear of the lower figure.
+    void r.scope.caseLimit(Math.max(caseMemory.caps(name), Math.min(r.scope.workerLimit, Math.ceil((r.charge ?? 0) * 1.25))))
+      .catch(error => stop(`case memory: ${name} worker cap failed: ${error.message}`));
   }
-  feedSteps();
+  memoryRecord.peak_bytes = Math.max(memoryRecord.peak_bytes, runPeaks?.peakBytes() ?? 0);
   publishToCome();
-  for (const [name, r] of running) if (!r.draining && !r.admissionFailure && !r.phase?.next) applyBound(name, r);
-  if (ceilingChanged || idleReturned || [...running.values()].some(r => r.phase?.next)) schedule();
-  else if ([...running.values()].some(r => r.want > 0)) adjustMemory();
 }
-// The run's growth still to come, for the live line, from its running steps
-// (step-scheduling.ts's partsToCome).
-const stepsToCome = () => partsToCome([...running].map(([name, r]) => ({ grant: grantOf(name, r), charge: r.charge ?? 0,
-  basis: r.phase?.current.basis ?? sizing(BY_NAME.get(name)).basis })), reserved());
-// What it published last, and when. A rise is published at once, a fall of
-// more than a few blocks at most once a second; one write at a time.
-let toComePublished = Math.floor(BLOCK / RESERVATION_PER_PEAK), toComeAt = 0, toComeWriting = false;
+// The run's growth still to come from its running steps, and a step about to
+// start (step-scheduling.ts's partsToCome).
+/** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
+const stepsToCome = (starting, slots) => partsToCome([...[...running].map(([name, r]) => ({ peak: forecast(BY_NAME.get(name), r.slots), charge: r.charge ?? 0 })),
+  ...(starting ? [{ peak: forecast(starting, slots), charge: 0 }] : [])]);
+// What it published last. A change of more than TO_COME_STEP is published at
+// once; the register is this run's own file, which only it writes.
+let toComePublished = 0;
 const TO_COME_STEP = 64 * MIB;
-function publishToCome() {
-  if (!reservation || toComeWriting || stopping || summaryWritten) return;
-  const now = stepsToCome(), at = host.now(), change = now - toComePublished;
-  if (!(change >= TO_COME_STEP || (-change >= 4 * TO_COME_STEP && at - toComeAt >= 1000))) return;
-  toComeWriting = true;
-  // Written only against the bytes it was computed from: a growth or shrink
-  // meanwhile skips it, and the next sample computes again.
-  reservation.toCome(now, reserved()).then(written => { if (written) { toComePublished = now; toComeAt = at; } },
-    error => process.stderr.write(`run.mjs: the memory ledger kept the run's last growth still to come: ${error.message}\n`))
-    .finally(() => { toComeWriting = false; });
-}
-// What running steps want beyond their grants, from the reservation's slack.
-function feedSteps() {
-  for (const [name, r] of running) {
-    if (r.draining || r.phase?.next || r.want <= 0) continue;
-    const free = reserved() - used().bytes - withholdBytes;
-    if (free <= 0) continue;
-    const give = Math.min(r.want, free);
-    r.extra += give;
-    r.want -= give;
-    r.grown += give;
-    process.stderr.write(`-- ${name}: memory grown by ${gib(give)} to ${gib(limitOf(name, r))} (charge ${gib(r.charge)})\n`);
-  }
-}
-// Moves a step's slice's MemoryMax to the runaway bound of its grant. Lowered
-// -- an elastic step's tokens given back -- only once its charge is clear of
-// the lower bound, so no running step is killed for what it already holds.
-function applyBound(name, r) {
-  const held = r.scope.limits.max;
-  let max = runawayBound(limitOf(name, r));
-  if (max < held && r.charge + nearGrant(max) > max) max = held;
-  const cases=caseMemory.caps(name);
-  // Retain a larger boundary until its charges drain, but only an admitted
-  // case cap or grant can raise it. Live use cannot outrun its runaway bound.
-  if(Math.max(max,cases)<r.scope.workerLimit)sampleStep(r);
-  void r.scope.caseLimit(Math.max(cases,Math.min(r.scope.workerLimit,Math.ceil((r.charge??0)*1.25))))
-    .catch(error=>stop(`case memory: ${name} worker cap failed: ${error.message}`));
-  if (max === held) return;
-  r.scope.limit({ max })
-    .catch(error => process.stderr.write(`run.mjs: ${name}'s runaway bound stays at ${gib(r.scope.limits.max)}: ${error.message}\n`));
+/** @param {number} [toCome] */
+function publishToCome(toCome = stepsToCome()) {
+  if (!runJob || stopping || summaryWritten) return;
+  if (Math.abs(toCome - toComePublished) < TO_COME_STEP) return;
+  try { writeStarted(runJob.dir, { ...runJob.entry, toCome }); toComePublished = toCome; }
+  catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`run.mjs: the line keeps the run's last growth still to come: ${error.message}\n`); }
 }
 
-const noteSize = () => { memoryRecord.peak_bytes = Math.max(memoryRecord.peak_bytes, reserved()); };
-
-// Whether a request of higher priority than the run's waits in the ledger (see "Memory").
-function outranked() {
-  if (!reservation) return false;
-  const now = Date.now();
-  if (now - outrankedRead < 1000) return outrankedNow;
-  outrankedRead = now;
-  let answer = false;
-  try { answer = reservation.outranked(); }
-  catch (error) {if(isCommandExit(error))throw error; process.stderr.write(`run.mjs: cannot read the memory ledger's queue: ${error.message}\n`); }
-  if (answer && !outrankedNow) {
-    outrankedSince = now;
-    yieldingCohort = new Set(running.keys());
-    memoryRecord.outranked++;
-    process.stdout.write("  memory: a request of higher priority than the run's waits in the ledger: the run starts no new steps and gives back what it does not use\n");
-  } else if (!answer && outrankedNow) {
-    memoryRecord.outranked_s += (now - outrankedSince) / 1000;
-    yieldingCohort = null;
-    process.stdout.write(`  memory: no request of higher priority waits any more: the run goes on after ${Math.round((now - outrankedSince) / 1000)} s\n`);
-  }
-  outrankedNow = answer;
-  // A token can discover the higher priority waiter before any case starts.
-  // Then no case completion is available to schedule the run again.
-  if (answer && !stopping && !summaryWritten) lookAgain();
-  return answer;
+/**
+ * Registers the run in the line, before anything of it starts, unless it
+ * runs inside another job. The run itself does not wait: its steps do.
+ */
+function registerRun() {
+  capacity = host.memory().totalBytes - 2 * GiB;
+  if (LAUNCHER_JOB || !scopes) return;
+  const owner = processIdentity(process.pid);
+  if (owner === null) throw new Error("this process has no identity in /proc");
+  const dir = lineDir(env), id = randomUUID();
+  /** @type {import('./live-admission.ts').StartedJob} */
+  const entry = { version: STARTED_VERSION, id, rank: PRIORITY, what: `gate run ${RUN_DIR}`, key: null, owner, measure: { cgroup: scopes.group },
+    peakBytes: null, toCome: 0, since: new Date().toISOString() };
+  writeStarted(dir, entry);
+  runJob = { dir, id, entry };
 }
 
-// Outranked, the run may have nothing left that would schedule it again, so
-// it looks at the ledger again every second until it goes on.
-function lookAgain() {
-  outrankedLook ??= setTimeout(() => { outrankedLook = null; schedule(); }, 1000);
+/**
+ * Starts `step` once the machine's line lets it (see "Memory"): its slots
+ * are counted from now, so no other step takes them, and the start commits
+ * the run's growth with this step in it.
+ */
+function admitStart(step, slots, rider) {
+  const controller = new AbortController();
+  admitting = { step, slots, rider, elastic: Boolean(step.elastic && tokenAddr), controller };
+  const asked = host.now();
+  const commit = () => { if (runJob) { const toCome = stepsToCome(step, slots); writeStarted(runJob.dir, { ...runJob.entry, toCome }); toComePublished = toCome; } };
+  admitLive({ rank: PRIORITY, what: `${step.name} of gate run ${RUN_DIR}`, dir: runJob?.dir ?? lineDir(env), host, signal: controller.signal, commit,
+    report: (line) => process.stdout.write(`  ${line}\n`) }).then(started => {
+    admitting = null;
+    if (started.waitedMs >= 1000) { memoryRecord.starts_waited++; memoryRecord.waited_s += (host.now() - asked) / 1000; }
+    if (stopping) { finish(step.name, "NOT RUN", interrupted ?? "stopped", { stopped: true }); if (running.size === 0 && auditPending.size === 0) done(); return; }
+    start(step, slots, rider);
+    schedule();
+  }, error => {
+    admitting = null;
+    if (controller.signal.aborted) {
+      if (!results.has(step.name)) finish(step.name, "NOT RUN", interrupted ?? "stopped", { stopped: true });
+      if (running.size === 0 && auditPending.size === 0) done();
+      return;
+    }
+    const reason = `memory: the machine's line could not admit ${step.name}: ${errorText(error)}`;
+    finish(step.name, "INSTRUMENT", reason, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
+    report(step.name);
+    stop(reason);
+  });
 }
 
 function observeStepBounds() {
@@ -1713,155 +1172,13 @@ function observeStepBounds() {
   for (const r of running.values()) r.observeBound?.(now, u);
 }
 
-/** The steps this run sizes without a measurement of their own in this target's history. */
-const unmeasured = () => plan.filter(name => MEMORY.get(name)?.basis !== "measured");
-
-/**
- * The run's reservation, before anything of it starts: one block, at its
- * priority, with each planned step's own sized from the history.
- */
-async function reserveMemory() {
-  ({ totalBytes } = machineMemory(env));
-  capacity = totalBytes - SYSTEM_FLOOR_BYTES;
-  planMemory();
-  // The reservation the launcher hands over (the landing build's) ends as
-  // this one is admitted. It is the run's to take once: nothing the run
-  // starts carries it, and no re-entry of the gate's environment revives it
-  // (canonical-environment.ts).
-  const replaces = env.NTS_MEMORY_HANDOVER || undefined;
-  delete env.NTS_MEMORY_HANDOVER;
-  // A run always holds its own: its size moves with its steps, which only its
-  // holder can do. One handed down by its launcher stays the launcher's, and
-  // the run draws on what that one has unused first, so a launcher that
-  // waits for its run never holds the run's memory from it.
-  const own = { ...env };
-  delete own[RESERVATION_ENV];
-  const asked = Date.now();
-  // Only the steps' slice can release its charge while the runner yields.
-  // MemAvailable already reflects the runner outside that slice. A head that
-  // needs that base charge lets the runner finish its remaining steps.
-  reservation = await reserve({ bytes: BLOCK, what: `gate run ${RUN_DIR}`, priority: PRIORITY, owner: { cgroup: scopes.group }, unmeasured: unmeasured(), replaces,
-    toCome: Math.floor(BLOCK / RESERVATION_PER_PEAK),
-    drawsOn: LAUNCHER_RESERVATION },
-    { env: own, signal: startupAbort.signal, observe: observeGrowth, report: (line) => process.stdout.write(`  ${line}\n`) });
-  memoryRecord.waited_s += (Date.now() - asked) / 1000;
-  // Its end, under the id its start was given: the reservation's (live-admission.ts).
-  runFollow = trialFollow(reservation.ledger, reservation.id, env, { settle: false, report: (line) => process.stderr.write(`run.mjs: ${line}\n`) });
-  runFollow?.observe(scopes ? scopes.group : null);
-  if (scopes) {
-    runPeaks = new RunPeakSampler(host, PRIORITY, scopes.group);
-    runPeaks.sample();
-    runPeaks.pressure(reservation.ledger, reservation.id, "start", (line) => process.stderr.write(`run.mjs: ${line}\n`));
-  }
-  noteSize();
-}
-
-// After every scheduling pass: grow by what waits, withdraw a growth nothing
-// needs any more, give back slack beyond two blocks. Yielding retains only
-// the already-started cohort's demand and may grow only to let it drain.
-function adjustMemory() {
-  if (stopping || summaryWritten || !reservation || drainReturn) return;
-  // A step whose listing is out may still pass and start what needs it:
-  // the run keeps its memory, and its place in the ledger, until it is back.
-  const listing = auditPending.size > 0;
-  if (!listing && running.size === 0 && reservation.drained > 0) {
-    // Nothing in the finishing cohort remains. Return its protected grant
-    // before a pending step can become new draining work; re-enter next turn.
-    memoryRecord.shrinks++;
-    const owner = reservation, bytes = owner.drained;
-    // Publish the flight before shrink can change the local amount. Every
-    // competing scheduler joins it until the locked rewrite and next turn.
-    drainReturn = Promise.resolve().then(() => owner.shrink(bytes));
-    drainReturn.then(() => setImmediate(() => { drainReturn = null; schedule(); }), error => {
-      drainReturn = null; stop(`memory: cannot return drained grant: ${String(error)}`);
-    });
-    return;
-  }
-  const u = used(), yielding = outranked(), ceiling = growthCeiling();
-  const wanted = [...running.values()].reduce((sum, r) => sum + (r.draining || r.phase?.next ? 0 : r.want), 0);
-  const phases = waitingPhases().map(({growth}) => u.bytes + growth);
-  const drainTarget = Math.max(Math.min(ceiling, u.bytes + wanted), tokenDemand(u, 0, 0), ...phases.filter(bytes => bytes <= ceiling));
-  // Keep pending step wants until sampling feeds them into grants, and the
-  // next step's known need until its growth ticket is published.
-  // Releasing first lets a later neighbour decide inside the handoff gap,
-  // before the ledger can give this admitted run's growth its existing place.
-  const keep = Math.max(1, u.bytes, memoryWanted, Math.min(ceiling, Math.max(drainTarget + withholdBytes, u.bytes + withholdBytes + 2 * BLOCK)));
-  const normalBack = yielding ? reserved() - Math.max(1, u.bytes, drainTarget) : Math.floor((reserved() - keep) / BLOCK) * BLOCK;
-  // A verified phase change can return its obsolete promise even within the
-  // ordinary slack window. Preserve any already claimed demand in this run.
-  const phaseBack = Math.min(phaseReturnBytes,
-    reserved() - Math.max(1, memoryWanted, drainTarget + withholdBytes));
-  const back = Math.max(normalBack, phaseBack);
-  phaseReturnBytes = 0;
-  // A controller stopped for the combined footprint has yet to return its
-  // live charge. Keep the grant for the smaller cohort until that scope closes.
-  if (back > 0 && !listing && ![...running.values()].some(r => r.admissionFailure)) {
-    memoryRecord.shrinks++;
-    reservation.shrink(back).catch(error => process.stderr.write(`run.mjs: the memory ledger kept the ${gib(back)} the run gave back: ${error.message}\n`));
-  }
-  let ordinaryTarget = 0;
-  if (!yielding) {
-    const demand = [memoryWanted, tokenDemand(u), ...phases];
-    // Take fitting work first. When every remaining demand needs unledgered
-    // memory back, keep the smallest useful ticket without rounding it up.
-    const fitting = Math.max(Math.min(ceiling, u.bytes + withholdBytes + wanted), ...demand.filter(bytes => bytes <= ceiling));
-    const waiting = Math.min(...demand.filter(bytes => bytes > ceiling && bytes <= capacity));
-    ordinaryTarget = fitting > reserved() || waiting === Infinity ? fitting : waiting;
-  }
-  const target = yielding ? drainTarget : ordinaryTarget;
-  const gap = target - reserved();
-  // A higher head can need the live charge of this cohort back. A block of
-  // slack can keep its completion lease queued even when that lease fits now.
-  const bytes = yielding || target > ceiling ? gap : Math.min(Math.ceil(gap / BLOCK) * BLOCK, ceiling - reserved());
-  const draining = bytes > 0 && bytes <= Math.ceil(Math.max(0, drainTarget - reserved()) / BLOCK) * BLOCK;
-  if (growth) {
-    // Running work can drain while this ticket waits. Keep a useful partial
-    // grant, but withdraw an excess before its stale size blocks a fitting job.
-    // Its finally schedules the replacement only after cancellation settles.
-    if ((bytes < growth.bytes || yielding && !growth.draining) && !growth.withdrawn) { growth.withdrawn = true; growth.controller.abort(); }
-    return;
-  }
-  if (bytes <= 0 || yielding && !draining) return;
-  const controller = new AbortController(), asked = Date.now();
-  growth = { bytes, draining, controller, withdrawn: false };
-  reservation.grow(bytes, { signal: controller.signal, draining }).then(() => {
-    // Admission has just confirmed this much room. Use it at the next start
-    // instead of waiting for the sampler to replace an older shortfall.
-    if (reservation?.growthCapacity && observedGrowthCapacity !== undefined)
-      observedGrowthCapacity = Math.max(observedGrowthCapacity, reserved());
-    memoryRecord.growths++;
-    noteSize();
-  }, error => {
-    if (controller.signal.aborted) { memoryRecord.withdrawn++; return; }
-    // The ledger failed under the run: no step can be given memory now.
-    reportMemoryFailure(error,line=>process.stderr.write(line+"\n"),stop);
-  }).finally(() => {
-    memoryRecord.waited_s += (Date.now() - asked) / 1000;
-    growth = null;
-    // A grant can settle immediately. Let sampling, feeding and child exits
-    // run before the next adjustment instead of chaining fulfilled promises.
-    setImmediate(schedule);
-  });
-}
-
 function schedule() {
-  // A priority recheck can fire while the oracle seal is being captured.
   // The empty queue during startup does not mean that every step has drained.
-  if (preparing || stopping || summaryWritten || drainReturn) return;
-  if (running.size === 0 && (reservation?.drained ?? 0) > 0) { adjustMemory(); return; }
-  rejectUnfittableCases();
-  const yielding = outranked();
-  if ([...running.values()].some(r => r.phase?.next)) {
-    advancePhases();
-    if (yieldIdleForHandoffs()) advancePhases();
-  }
-  let progressed = true;
+  if (preparing || stopping || summaryWritten) return;
+  let progressed = !admitting;
   while (progressed) {
     progressed = false;
     withhold = 0;
-    withholdBytes = 0;
-    memoryWanted = 0;
-    let unledgeredWanted = 0;
     for (const name of pending) {
       const step = BY_NAME.get(name);
       if (!step) throw Error(`unknown gate step ${name}`);
@@ -1875,9 +1192,9 @@ function schedule() {
       }
       if (b?.wait) continue;
       // A step whose temporary statfs refused reads statfs again before
-      // anything else: while it waits for disk it withholds no slot, keeps
-      // back no returned token and asks the ledger for no memory. Admitted
-      // here, it takes nothing: its start below reads statfs once more.
+      // anything else: while it waits for disk it withholds no slot and keeps
+      // back no returned token. Admitted here, it takes nothing: its start
+      // below reads statfs once more.
       const waitingDisk = diskAdmissions.get(name);
       if (waitingDisk && !waitingDisk.lease) {
         const admitted = admitDisk(name, false);
@@ -1892,75 +1209,48 @@ function schedule() {
         progressed = true;
         break;
       }
-      if (yielding) continue;
       const u = used();
       const granted = admit(step, u);
-      if (granted.impossible) {
-        finish(name, "FAIL", granted.impossible);
-        pending = pending.filter((n) => n !== name);
-        process.stderr.write(`-- ${name}: ${granted.impossible}\n`);
-        report(name);
-        if (FAIL_FAST) { stop(FAIL_FAST_STOP); return; }
-        progressed = true;
-        break;
-      }
       if (granted.slots === 0) {
-        // Short of slots or memory, it no longer waits for disk.
+        // Short of slots, it no longer waits for disk.
         const refused = diskAdmissions.get(name);
         if (refused && !refused.lease) endDiskWait(refused);
-        const short = granted.short ?? 0;
-        if (short > 0 && !memoryWanted) memoryWanted = reserved() + short;
-        unledgeredWanted ||= granted.unledgeredTarget ?? 0;
-        // The first step in order that waits for slots or memory has tokens
-        // kept for it as elastic workers give them back, or elastic steps --
-        // which ask again the moment a case ends -- would take each one as it
-        // frees and a fixed step would wait for a gap that never comes. Its
-        // memory is kept too once the reservation holds it beside the fixed
-        // steps; until then it comes from a growth (see "Memory").
-        // Returning elastic grants cannot free resources held by fixed steps.
-        // Reserve only if those returns could make the candidate fit.
+        // The first step in order that waits for slots has tokens kept for it
+        // as elastic workers give them back, or elastic steps -- which ask
+        // again the moment a case ends -- would take each one as it frees and
+        // a fixed step would wait for a gap that never comes. Returning
+        // elastic grants cannot free slots held by fixed steps: keep them only
+        // if those returns could make the candidate fit.
         if (!step.elastic && !withhold && !(step.lock && u.locks.has(step.lock))) {
-          const fixed = used(false), ceiling = growthCeiling() - (reservation?.drained ?? 0);
-          const slots = fittingWidth(step, Math.min(width(name), SLOTS - fixed.slots, step.fe ? FRONTENDS - fixed.fe : Infinity), ceiling - fixed.bytes);
-          if (slots > 0) {
-            const bytes = stepBytes(step, slots);
-            withhold = fixedReservation({ ...step, min: Math.min(slots, step.min ?? Math.max(1, Math.ceil(step.slots / 2))) }, bytes, fixed,
-              { slots: SLOTS, bytes: ceiling, fe: FRONTENDS });
-            withholdBytes = withhold && fixed.bytes + bytes <= reservedForStarts() ? bytes : 0;
-          }
+          withhold = fixedReservation({ ...step, min: Math.min(width(name), step.min ?? Math.max(1, Math.ceil(step.slots / 2))) }, used(false),
+            { slots: SLOTS, fe: FRONTENDS });
         }
         continue;
       }
-      // Its temporary first: waiting for disk, it holds no slot and no memory.
+      // Its temporary first: waiting for disk, it holds no slot.
       if (step?.ownTemporary) {
         const admitted = admitDisk(step.name);
         if (admitted === null) continue;
         if (admitted === false) { progressed = true; break; }
       }
       pending = pending.filter((n) => n !== name);
-      start(step, granted.slots, granted.rider);
-      progressed = true;
+      // One start waits in the machine's line at a time; it schedules again once it starts.
+      admitStart(step, granted.slots, granted.rider);
       break;
     }
-    // A fixed step waiting on unledgered memory leaves fitting fixed demand
-    // visible. It can ask for its exact minimum once that work has run.
-    memoryWanted ||= unledgeredWanted;
   }
   grant();
-  if (rejectBlockedControllers()) grant();
-  adjustMemory();
-  if (pending.length === 0 && running.size === 0 && auditPending.size === 0) done();
-  else if (outrankedNow && !summaryWritten) lookAgain();
+  if (pending.length === 0 && running.size === 0 && !admitting && auditPending.size === 0) done();
 }
 
 function start(step, slots, rider = false) {
   const bound = boundOf(step);
-  const testUnits=step.name==='tests'&&rustTests?testForecast(step,slots):undefined;
+  const testUnits=step.name==='tests'&&rustTests?testForecast(slots):undefined;
   let scope;
   // Its slice bounds a runaway from the start (see "Memory").
-  const elastic = Boolean(step.elastic && tokenAddr), grant = elastic ? tokenBytes(step) : stepBytes(step, slots);
+  const elastic = Boolean(step.elastic && tokenAddr);
   const startupDirectory = elastic ? join(normalized.temporary.path, "worker-startup", step.name) : undefined;
-  try { scope = scopes.step({ max: runawayBound(grant) }); }
+  try { scope = scopes.step({ max: runawayBound(step, slots) }); }
   catch (error) {if(isCommandExit(error))throw error;
     finish(step.name, "INSTRUMENT", `step scope setup failed: ${error.message}`, { instrument: { kind: "tooling-setup", verdict: "INSTRUMENT" } });
     report(step.name); stop(`step scope setup failed: ${error.message}`); return;
@@ -1979,14 +1269,6 @@ function start(step, slots, rider = false) {
   let firstCpu;
   try { firstCpu = sampleCpu(); }
   catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
-  const firstPhase = step.memoryPhases?.[0];
-  /** @type {StepPhases | undefined} */
-  const phase = firstPhase === undefined ? undefined : {
-    current: {name:firstPhase, ...sizingPhase(step, firstPhase), started:new Date().toISOString(), peak:0, events:{own_oom:0,oom_kill:0}},
-    finished: [],
-  };
-  /** @type {ReturnType<StepPhaseChannel['dispatch']> | undefined} */
-  const phaseDispatch = phase && phaseChannel?.dispatch(name => requestPhase(step, owned, name));
   const log = join(RUN_DIR, `${step.name}.log`);
   const timeFile = join(RUN_DIR, `${step.name}.gnu-time`);
   rmSync(join(RUN_DIR, `${step.name}.instrument.json`), { force: true });
@@ -1999,16 +1281,13 @@ function start(step, slots, rider = false) {
   treeAudit?.started(step.name);
   const child = spawn(launch.command, launch.args, {
     cwd: ROOT,
-    env: stepEnv(step, slots, scope, startupDirectory, phaseDispatch?.handoff),
+    env: stepEnv(step, slots, scope, startupDirectory),
     stdio: ["ignore", fd, fd],
     detached: true,
   });
   closeSync(fd);
   const started = Date.now();
-  // `extra`: what it grew by while it ran; `want`: what it waits to grow by;
-  // `grown`: what it grew by in all.
-  const owned = { child, slots, started, rider, elastic, scope, phase, draining: false, overBound: false, peakCharge: undefined,
-    charge: 0, extra: 0, want: 0, grown: 0, admissionFailure: /** @type {string | undefined} */ (undefined) };
+  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0 };
   running.set(step.name, owned);
   lifecycle?.started(step.name);
   // **Past its bound the step is stopped through its own scope** and held: its
@@ -2031,11 +1310,9 @@ function start(step, slots, rider = false) {
   /** @type {string | undefined} */
   let startupReadFailure;
   owned.observeBound = (now, u, /** @type {import("./step-bound.ts").CpuSample | undefined} */ cpu) => {
-    const held = tokensOf(step.name, owned);
-    const waiting = stepBoundWait({ elastic, held, outranked: outrankedNow,
-      requests: Iterator.from(tok.offers()).filter(request => request.step === step.name).map(request => request.bytes ?? tokenBytes(step)),
+    const held = tok.held.get(step.name) ?? 0;
+    const waiting = stepBoundWait({ elastic, held, requests: tok.waiting.some(request => request.step === step.name),
       freeSlots: SLOTS - u.slots - withhold, freeFrontends: step.fe ? FRONTENDS - u.fe : Infinity,
-      freeBytes: tokenFreeBytes(u.bytes),
       disk: diskWaitsNow().some(wait => wait.cgroup === scope.group || wait.cgroup.startsWith(`${scope.group}/`)) });
     if (cpu) startupByLease.clear();
     let starting = 0;
@@ -2065,7 +1342,6 @@ function start(step, slots, rider = false) {
     boundTimer.unref();
   };
   const checkBound = () => {
-    outranked();
     let sample;
     try { sample = sampleCpu(); }
     catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
@@ -2101,11 +1377,6 @@ function start(step, slots, rider = false) {
     // the sampling interval is measured by it.
     sampleStep(owned);
     owned.draining = true;
-    phaseDispatch?.revoke();
-    if (owned.phase?.next) {
-      owned.phase.next.reject(Error(`${step.name}: step ended during the phase handoff`));
-      await owned.phase.applying;
-    }
     let drained, cleanupError, entered, entryError;
     try { entered = scope.entry(); } catch (error) {if(isCommandExit(error))throw error; entryError = `step scope entry was not proved: ${error.message}`; }
     try { drained = await scope.drain(); }
@@ -2158,34 +1429,26 @@ function start(step, slots, rider = false) {
     try { oracleCapture = captureCost(step.name, log); } catch (error) {if(isCommandExit(error))throw error; captureProblem = error.message; }
     for(const line of text.split('\n'))if(line.startsWith('check telemetry:'))caseCosts?.errors.push(`${step.name}: ${line}`);
     account();
-    // What the step held at most, sampled on the ledger's basis, against the
-    // most the run counted it for: its reservation, or one token's for each
-    // of the most tokens it held at once. `memory_peak_bytes`, the slice's own
-    // memory.peak read once its last process had exited, is the exact bound,
-    // page cache included.
+    // What the step held at most, sampled on the history's basis, per unit:
+    // the step, or one token of the most it held at once. `memory_peak_bytes`,
+    // the slice's own memory.peak read once its last process had exited, is
+    // the exact figure, page cache included.
     const units = step.elastic ? Math.max(1, elastic ? tok.peak.get(step.name) ?? 0 : slots) : 1;
-    const sized = testUnits ?? sizing(step), peak = owned.peakCharge ?? null, reservedBytes = testUnits ? grant : sized.bytes * units;
-    // What it was counted for at its end, what it grew by, its runaway
-    // bound, and the processes the kernel killed there (`memory.events`, read
-    // as its slice emptied).
+    const peak = owned.peakCharge ?? null, measuredPeak = forecast(step, slots);
+    // Its measured peak, its runaway bound, and the processes the kernel
+    // killed there (`memory.events`, read as its slice emptied).
     let events = null;
     try { events = scope.memoryEvents(); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit; /* the slice was never read */ }
-    const phases = owned.phase && [...owned.phase.finished,
-      phaseRecord(owned.phase.current, events, limitOf(step.name, owned), scope.workerLimit)];
-    const phaseKilled = phases?.findLast(row => row.killed > 0);
-    const memory = { peak_bytes: peak, reserved_bytes: reservedBytes, over: (peak !== null && peak > reservedBytes) || (phases?.some(row => row.over) ?? false), basis: sized.basis,
-      grant_bytes: limitOf(step.name, owned), grown_bytes: owned.grown, bound_bytes: scope.workerLimit,supervisor_bound_bytes:scope.limits.max,
-      killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0, ...(phases ? {phases} : {}),
+    const memory = { peak_bytes: peak, measured_peak_bytes: measuredPeak ?? null, bound_bytes: scope.workerLimit, supervisor_bound_bytes: scope.limits.max,
+      killed: events === null ? null : events.own_oom > 0 ? events.oom_kill : 0,
       // Why the kernel killed any of its processes (step-scope.ts's killCause).
       kill_cause: events === null ? null : killCause(events, ancestorsAtStart, ancestorOoms(host, scope.group)) };
-    if (owned.grown > 0) memoryRecord.steps_grown++;
     if (memory.killed > 0) memoryRecord.steps_killed++;
     const extra = { exit: code, signal, wall, cpu, user, sys, cpu_measure:measurement?.cpu_measure,gnu_time:gnuTime,maxrss_kb: maxrss, slots, log, started_at: new Date(started).toISOString(), scope: drained, scope_entry: entered,
       diagnostics:stepDiagnostics, memory, memory_peak_bytes: scope.memoryPeakBytes, ...(diskSummaries.has(step.name) ? { disk: diskSummaries.get(step.name) } : {}), bound_s: bound.seconds, bound_basis: bound.basis,
       bound_cpu_s: cpuBound,
       bound_clock: { execution_s: execution, startup_s: boundState.startup_s, admission_wait_s: boundState.waited_s, cpu_s: boundState.cpu_s, cpu_lost_s: boundState.cpu_lost_s,
         stalled_s: boundState.stalled_s, ...(STEP_CEILING === undefined ? {} : { wall_ceiling_s: STEP_CEILING }) } };
-    caseMemory.flush(step.name);
     if (oracleCapture) extra.oracle_capture = oracleCapture;
     if (elastic) Object.assign(extra, { elastic: true, peak_tokens: tok.peak.get(step.name) ?? 0, token_s: Math.round(tok.used.get(step.name) ?? 0) });
     if(testUnits)Object.assign(extra,{test_units:{forecast:testUnits,cpu_basis:testUnits.missing.length?'safety-allowance':'measured',
@@ -2207,8 +1470,6 @@ function start(step, slots, rider = false) {
     if (cleanupError || spawnError) {
       const reason = cleanupError ?? `step scope launch failed: ${spawnError.message}`;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "tooling-cleanup", verdict: "INSTRUMENT", reason } });
-    } else if (owned.admissionFailure) {
-      finish(step.name, "FAIL", owned.admissionFailure, extra);
     } else if (owned.overBound) {
       const reason = boundFailure;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "step-bound", verdict: "INSTRUMENT", reason } });
@@ -2218,11 +1479,9 @@ function start(step, slots, rider = false) {
       finish(step.name, "NOT RUN", interrupted ? `stopped: ${interrupted}` : "stopped by fail-fast", { ...extra, stopped: true });
     } else if (entryError) {
       finish(step.name, "INSTRUMENT", entryError, { ...extra, instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason: entryError } });
-    } else if (phaseKilled || memory.killed > 0 && (signal || code !== 0) && !instrument) {
+    } else if (memory.killed > 0 && (signal || code !== 0) && !instrument) {
       // Killed at its runaway bound: memory, never a verdict about the change.
-      const result = phaseKilled ?? memory;
-      const subject = phaseKilled ? `phase ${phaseKilled.name}` : 'the step';
-      const reason = `memory: the kernel killed ${result.killed} process(es) of ${subject} at its runaway bound of ${gib(result.bound_bytes)} (counted for ${gib(result.grant_bytes)}); ${signal ? `killed by ${signal}` : `exit ${code}`}`;
+      const reason = `memory: the kernel killed ${memory.killed} process(es) of the step at its runaway bound of ${gib(memory.bound_bytes)} (measured peak ${measuredPeak === undefined ? "unmeasured" : gib(measuredPeak)}); ${signal ? `killed by ${signal}` : `exit ${code}`}`;
       finish(step.name, "INSTRUMENT", reason, { ...extra, instrument: { kind: "memory-pressure", verdict: "INSTRUMENT", reason } });
     } else if (memory.kill_cause === "machine" && (signal || code !== 0) && !instrument) {
       // Killed by the machine running out, under no cgroup limit: pressure
@@ -2239,18 +1498,9 @@ function start(step, slots, rider = false) {
     auditPending.delete(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
-    if (peak > 0 && !owned.overBound && !owned.admissionFailure && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
-      observations.set(step.name, { unit: sized.unit, peak: Math.ceil(peak / units) });
+    if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
+      observations.set(step.name, { unit: step.elastic ? "token" : "step", peak: Math.ceil(peak / units) });
     }
-    if (phases && !cleanupError && !spawnError) {
-      // Completed earlier phases still measure their full lifetimes. A
-      // killed phase's sampled peak is a lower bound. Only use that sample
-      // for learning if it actually observed the phase exceeding its grant.
-      const completedPhases = phases.slice(0, owned.overBound || results.get(step.name).verdict === "NOT RUN" ? -1 : undefined);
-      phaseObservations.set(step.name, completedPhases.filter(row => row.killed === 0 || row.peak_bytes > row.reserved_bytes)
-        .map(row => ({name:row.name, peak:row.peak_bytes})));
-    }
-    if (memory.over) reservation?.noteOver(step.name).catch(error => process.stderr.write(`run.mjs: the memory ledger's entry does not say ${step.name} is over: ${error.message}\n`));
     report(step.name);
     if (step.name === "build" && results.get("build").verdict === "PASS") identify();
     if (results.get(step.name).verdict === "FAIL" && FAIL_FAST && !stopping) {
@@ -2267,16 +1517,16 @@ function stop(why) {
   if (stopping) { if (why.startsWith("signal")) interrupted = why; return; }
   stopping = true;
   startupAbort.abort(new Error(why));
-  // A growth that waits is withdrawn: nothing will start to use it.
-  growth?.controller.abort();
   interrupted = why;
+  // A start that waits in the line is withdrawn: its step is not run.
+  admitting?.controller.abort();
   for (const name of pending) finish(name, "NOT RUN", why, { stopped: true });
   pending = [];
   for (const [, r] of running) {
     try { r.scope.kill(); }
     catch (error) {if(isCommandExit(error))throw error; scopeCleanup = { state: "error", reason: `cannot cancel ${r.scope.slice}: ${error.message}` }; }
   }
-  if (running.size === 0 && auditPending.size === 0 && !preparing) done();
+  if (running.size === 0 && !admitting && auditPending.size === 0 && !preparing) done();
 }
 
 // **The binaries every step runs are a copy named by their content**, made once
@@ -2372,7 +1622,6 @@ function runIsGreen(failures=[]) {
 }
 
 async function writeSummary() {
-  if (outrankedNow) memoryRecord.outranked_s += (Date.now() - outrankedSince) / 1000;
   if (!identities.nts) {
     if (testCompiler) identities.nts = { path: testCompiler, sha256: null };
     else identify(false);
@@ -2427,15 +1676,12 @@ async function writeSummary() {
     const how = r.verdict === "SKIPPED" ? (r.accepted ? `  [accepted: ${skipPolicy(name, r.reason)}]` : `  [red; NTS_GATE_ACCEPT_SKIP=${name} accepts it]`) : "";
     const why = r.verdict === "PASS" ? "" : `  ${r.reason}${host}${how}`;
     lines.push(`  ${tag} ${name.padEnd(24)}${t}${c}${why}`);
-    if (r.memory?.over) lines.push(color(33, `  OVER     ${name.padEnd(24)} held ${gib(r.memory.peak_bytes)}, past its ${gib(r.memory.reserved_bytes)} reservation`));
   }
   for (const s of slow) {
     lines.push(color(31, `  SLOWER   ${s.name.padEnd(24)} ${s.kind} ${Math.round(s.now)}s, ${s.ratio.toFixed(1)}x its baseline of ${Math.round(s.was)}s (tooling/gate/times.tsv)`));
   }
-  if (memoryRecord.steps_grown || memoryRecord.steps_killed) {
-    lines.push(`  memory: ${memoryRecord.steps_grown} step(s) grown while they ran, ${memoryRecord.steps_killed} killed at their runaway bounds`);
-  }
-  lines.push(`  ${plan.length} requested: ${counts.PASS} PASS, ${counts.FAIL} FAIL, ${counts.INSTRUMENT} INSTRUMENT, ${counts.SKIPPED} SKIPPED, ${counts["NOT RUN"]} NOT RUN in ${Math.round(wall)}s  (slots ${SLOTS}, memory ${gib(memoryRecord.peak_bytes)} at most at ${PRIORITY} priority, ${Math.round(memoryRecord.waited_s)}s waited, frontends ${FRONTENDS})`);
+  if (memoryRecord.steps_killed) lines.push(`  memory: ${memoryRecord.steps_killed} step(s) killed at their runaway bounds`);
+  lines.push(`  ${plan.length} requested: ${counts.PASS} PASS, ${counts.FAIL} FAIL, ${counts.INSTRUMENT} INSTRUMENT, ${counts.SKIPPED} SKIPPED, ${counts["NOT RUN"]} NOT RUN in ${Math.round(wall)}s  (slots ${SLOTS}, memory ${gib(memoryRecord.peak_bytes)} at most at ${PRIORITY} rank, ${Math.round(memoryRecord.waited_s)}s waited in the line, frontends ${FRONTENDS})`);
   if (FAIL_FAST) lines.push(color(33, "  NTS_GATE_FAIL_FAST: the first FAIL stopped the rest; they are NOT RUN, not passed"));
   lines.push(`  logs: ${RUN_DIR}`);
   for (const name of red) {
@@ -2469,12 +1715,11 @@ async function writeSummary() {
     tree_writes: treeAudit ? { excluded: treeAudit.excluded, shared: treeAudit.shared, known: treeAudit.known, failure: treeAudit.failure ?? null, walks_ms: treeAudit.walksMs, walks: treeAudit.walks } : null,
     identities,
     budget: { slots: SLOTS, frontends: FRONTENDS },
-    // The run's reservation in the machine's memory ledger: its largest size,
-    // and how long its requests waited in the ledger's queue, all told.
-    // The steps it sized without a measurement of their own, and those that
-    // held more than they reserved (each step's row says by how much).
-    memory: { priority: PRIORITY, reservation: reservation?.id ?? null, capacity_bytes: capacity, ...memoryRecord,
-      history: HISTORY_FILE, unmeasured: unmeasured(), over: plan.filter(name => results.get(name)?.memory?.over) },
+    // The run's memory: its rank, its registration in the machine's line,
+    // the most it held, how long its step starts waited in the line, and the
+    // steps with no measured peak in this target's history.
+    memory: { priority: PRIORITY, job: runJob?.id ?? LAUNCHER_JOB ?? null, capacity_bytes: capacity, ...memoryRecord,
+      history: HISTORY_FILE, unmeasured: unmeasured() },
     requested: plan,
     accept_skip: [...ACCEPT_SKIP],
     steps: plan.map((name) => ({ name, ...results.get(name) })),
@@ -2502,7 +1747,7 @@ async function writeSummary() {
     const rust=results.get('tests');
     const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
-      return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name), phases: phaseObservations.get(name) };
+      return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
     }),rustTests:rust?.verdict==='PASS'||rust?.verdict==='FAIL'?rust.test_units?.observed:undefined }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
@@ -2592,10 +1837,10 @@ ntsBin = testCompiler ?? resolve(env.NTS_BIN ?? join(target, "release/nts"));
 suiteBin = resolve(env.NTS_SUITE_BIN ?? join(dirname(ntsBin), "nts-suite"));
 if(plan.includes('tests')){
   try{rustTests=rustTestSelection(env,()=>cargoRuntimeTargets(ROOT).filter(row=>row.unitTests).map(row=>row.source));}
-  catch(error){if(isCommandExit(error))throw error;process.stderr.write('tests scheduling: target inventory unavailable; using the safety allowance and machine share: '+String(error)+'\n');}
+  catch(error){if(isCommandExit(error))throw error;process.stderr.write('tests scheduling: target inventory unavailable; using the safety allowance and the unmeasured bound: '+String(error)+'\n');}
 }
 takeTreeLock();
-// Reports and the tree lock outlive the broker, all workers and the ledger.
+// Reports and the tree lock outlive the broker, all workers and the run's line registration.
 registerCommandCloser('gate run report '+RUN_DIR,{
   close:async({failures})=>{
     if(failures.length)scopeCleanup={state:'error',reason:failures.join('; ')};
@@ -2610,12 +1855,11 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
   close:async()=>{
     if(!summaryWritten)stop('command completed before the gate finished');
     await startupClosed;await runClosed;
-    growth?.controller.abort();clearTimeout(outrankedLook);clearInterval(costClock);clearInterval(memoryClock);
+    admitting?.controller.abort();clearInterval(costClock);clearInterval(memoryClock);
     /** @type {unknown[]} */
     const failures=[];
     try{tok.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{await tok.closed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    try{await phaseChannel?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     if(checkStream){
       try{await checkStream.close();}catch(error){if(isCommandExit(error))throw error;caseCosts?.errors.push(`check telemetry close: ${String(error)}`);}
       caseCosts?.errors.push(...checkStream.errors);
@@ -2623,26 +1867,24 @@ registerCommandCloser('gate run resources '+RUN_DIR,{
     try{diagnostics?.close();}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);failures.push(error);}
     try{if(resolutionSession){await closeNodeResolutionSession(resolutionSession);await resolutionClosed;}}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     // The gate run's peak and its cache-inclusive cgroup memory.peak are
-    // evidence for the trial log. The landing owner (landing/run.ts) writes
-    // the whole-landing peak that can size landing headroom.
-    if(scopes&&reservation){
+    // evidence in the line's log. The landing owner (landing/run.ts) writes
+    // the whole-landing peak that sizes the landing headroom.
+    if(scopes){
       /** @type {number | null} */
       let peak=null;
-      const trialReport=(/** @type {string} */ line)=>process.stderr.write(`run.mjs: ${line}\n`);
+      const logReport=(/** @type {string} */ line)=>process.stderr.write(`run.mjs: ${line}\n`);
+      const dir=runJob?.dir??lineDir(env);
       try{peak=host.cgroupMemoryPeak(scopes.group);}
       catch(error){if(isCommandExit(error))throw error;}
       try{
         runPeaks?.sample();
         const held=runPeaks?.peakBytes()??null;
-        if(held!==null)recordRunPeak(reservation.ledger,PRIORITY,`gate run ${RUN_DIR}`,held,peak,trialReport);
-        runPeaks?.pressure(reservation.ledger,reservation.id,"end",trialReport);
+        if(held!==null)recordRunPeak(dir,PRIORITY,`gate run ${RUN_DIR}`,held,peak,logReport);
+        runPeaks?.pressure(dir,runJob?.id??RUN_DIR,"end",logReport);
       }catch(error){if(isCommandExit(error))throw error;}
-      try{runFollow?.observe(scopes.group);runFollow?.end(peak);}
-      catch(error){if(isCommandExit(error))throw error;}
     }
+    try{if(runJob)leaveStarted(runJob.dir,runJob.id);}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{scopes?.close();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    try{reservation?.release();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
-    try{await reservation?.closed;}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     try{binaryPin?.release();}catch(error){if(isCommandExit(error))throw error;failures.push(error);}
     const setupLog=join(RUN_DIR,"oracle-setup.log");
     try{if(!existsSync(setupLog))writeFileSync(setupLog,"");terminalOracleSetup=captureCost(null,setupLog);}
@@ -2735,16 +1977,15 @@ function settings() {
     const read = (f) => host.cgroupText(path, f).trim();
     cgroup = `  cgroup ${path}: memory.max ${read("memory.max")}, memory.high ${read("memory.high")}, cpu.max ${read("cpu.max")}\n`;
   } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
-  // The reading the memory ledger decides by.
+  // The reading the machine's line decides by.
   let memory = "memory unread";
-  try { const m = machineMemory(env); memory = `${(m.totalBytes / GiB).toFixed(1)}G total, ${(m.availableBytes / GiB).toFixed(1)}G available`; } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
+  try { const m = host.memory(); memory = `${(m.totalBytes / GiB).toFixed(1)}G total, ${(m.availableBytes / GiB).toFixed(1)}G available`; } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
   return `  machine: ${cores} cores, ${memory}, load ${readFileSync("/proc/loadavg", "utf8").split(" ").slice(0, 3).join(" ")}\n` +
     cgroup + `  environment:\n${lines.join("\n")}\n`;
 }
-// The run's scopes and its memory come before anything of it runs: every
-// step's slice is under the run's own, the run's reservation in the memory
-// ledger is measured as that slice, and the capture below runs inside the
-// reservation. Without either, no step can run.
+// The run's scopes and its registration come before anything of it runs:
+// every step's slice is under the run's own, and the run's entry in the
+// machine's line is measured as that slice. Without either, no step can run.
 let setupFailure=preparedCompilerFailure??seedSetupFailure??doctestSetupFailure, dependencySealFailure;
 try { if(!setupFailure)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json") }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
@@ -2753,7 +1994,14 @@ if(!setupFailure&&scopes){
   try{diagnostics?.attachWorkers(scopes.pressureEndpoint());}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);setupFailure=`host observation setup failed: ${error}`;}
 }
 if (!setupFailure) {
-  try { await reserveMemory(); }
+  try {
+    registerRun();
+    if (scopes) {
+      runPeaks = new RunPeakSampler(host, PRIORITY, scopes.group);
+      runPeaks.sample();
+      runPeaks.pressure(runJob?.dir ?? lineDir(env), runJob?.id ?? RUN_DIR, "start", (line) => process.stderr.write(`run.mjs: ${line}\n`));
+    }
+  }
   catch (error) {if(isCommandExit(error))throw error; if (!stopping) setupFailure = error.message; }
 }
 // Only a run with a step that may use the oracle captures and seals its
@@ -2766,10 +2014,6 @@ if (!setupFailure && !stopping && oracleRun) {
 if (!stopping && !setupFailure && !dependencySealFailure) {
   tokenAddr = await tok.start();
   if (!tokenAddr) process.stderr.write("run.mjs: no token server; elastic steps run at fixed slot counts\n");
-  if (plan.some(name => BY_NAME.get(name)?.memoryPhases)) {
-    try { phaseChannel = new StepPhaseChannel(); await phaseChannel.ready; }
-    catch (error) { if (isCommandExit(error)) throw error; setupFailure = `memory phase channel: ${String(error)}`; }
-  }
   pending = order(plan);
   // The tree's tracked files: an excused write to one is still named (tree-writes.ts).
   // A tree that is no checkout of its own tracks nothing; a checkout that cannot
@@ -2789,12 +2033,12 @@ if (!stopping && !setupFailure && !dependencySealFailure) {
 }
 preparing = false;
 process.stdout.write(
-  `gate: ${plan.length} step(s), ${SLOTS} slots, memory from the ledger at ${PRIORITY} priority, ${FRONTENDS} frontends; logs in ${RUN_DIR}\n` +
+  `gate: ${plan.length} step(s), ${SLOTS} slots, starts in the machine's line at ${PRIORITY} rank, ${FRONTENDS} frontends; logs in ${RUN_DIR}\n` +
     `  nts ${ntsBin}${pinned.nts ? ` (run as ${pinned.nts})` : ""}\n` + settings() +
     `  steps: ${plan.join(" ")}\n` +
     (oracleRun ? "" : "  oracle: not captured; every requested step is treeOnly\n") +
-    `  memory sized by ${HISTORY_FILE}` + (MEMORY.size && unmeasured().length
-      ? `; unmeasured there, sized by the largest of their kind or their share of the machine: ${unmeasured().join(" ")}\n` : "\n"),
+    `  memory measured in ${HISTORY_FILE}` + (unmeasured().length
+      ? `; unmeasured there, bounded by the widest step's share of the machine: ${unmeasured().join(" ")}\n` : "\n"),
 );
 if (stopping) {
   done();

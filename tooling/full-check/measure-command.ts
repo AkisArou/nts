@@ -4,19 +4,15 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // **The run is held when it stops progressing, never because it was slowed.**
 // The bound (step-bound.ts's ProgressBound) samples the run's slice every
 // second: its CPU (cpu.stat), the time its tasks were runnable while higher
-// ranks had the CPUs (cpu.pressure), its waits in the machine's memory ledger
-// (memory-ledger.ts's ledgerWait), and its runner's step lifecycle
-// (run-lifecycle.ts). Its ledger waits and CPU lost to other work spend
-// nothing. A wait is its own request, one that could fit were every admitted
-// job to end, or a yield to higher-ranked requests the ledger's decision
-// would not admit even were the run gone, which wait on other work's memory;
-// a yield to one that waits on the run's own memory is no wait, nor is a
-// request that waits for memory nobody reserved. The run is held when it has
+// ranks had the CPUs (cpu.pressure), its runner's waits in its run's own line
+// (live-admission.ts's lineWait: a step start waiting for room), and its
+// runner's step lifecycle (run-lifecycle.ts). Its line waits and CPU lost to
+// other work spend nothing. The run is held when it has
 // stalled -- neither run, been runnable nor waited -- for its stall bound;
 // when no step has run, started or finished for its lifecycle bound, outside
 // its waits and lost CPU, which catches a spinner no step bounds; or when it has used its
 // CPU bound, the backstop a slowed run cannot reach. There is no wall bound:
-// every wait it excuses ends when the admitted work it waits on ends, and
+// every wait it excuses ends when the started work it waits on ends, and
 // that work has its own bound.
 //
 // **A disk wait is named, never excused.** A temporary request of the run's
@@ -36,17 +32,17 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // **The run competes at the rank its controller names** (ranks.ts): the full
 // check's own, or a culprit search's for a probe. Its slice takes that rank's
 // CPU weight, its processes that rank's OOM score (`placeForOom`: a probe
-// starts inside the full check's unit, at its score), and its ledger waits
+// starts inside the full check's unit, at its score), and its line waits
 // are read at that rank.
 //
 // **The controller admits the run** (live-admission.ts) before its slice
 // exists: it waits in the machine's line at the run's rank, so a candidate
 // whose own code predates live admission is admitted by this code, whatever
-// its own does. The candidate's own ledger is its run folder's
-// (`runLedger`, set by measure.ts as an owned value, which no candidate's
-// canonical environment counts as an experiment): stale files of the
-// machine's ledgers can never hold it, and its own waits there are read for
-// the bound. A test's owned NTS_MEMORY_LEDGER stands for both. What it measured is kept
+// its own does. The candidate's own line is its run folder's (`runLedger`,
+// set by measure.ts as an owned value, which no candidate's canonical
+// environment counts as an experiment): stale files of the machine's line can
+// never hold it, its steps count only its own growth, and its waits there are
+// read for the bound. A test's owned NTS_MEMORY_LEDGER stands for both. What it measured is kept
 // in the run folder while it runs (MEASUREMENT_PROGRESS), for
 // `service.ts --status`.
 import { spawn } from "node:child_process";
@@ -64,9 +60,8 @@ import { durableBytes } from "../gate/durable-record.ts";
 import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { alive, LEDGER_DIR, LEDGER_ENV, ledgerGrowth, ledgerWait, placeForOom, PRIORITIES, processIdentity, type LedgerWait, type Priority, type ProcessIdentity } from "../gate/memory-ledger.ts";
-import { admitLive, trialSample, TrialFollow } from "../gate/live-admission.ts";
-import { keepRankSlices } from "../gate/rank-slices.ts";
+import { admitLive, alive, LINE_DIR, LINE_ENV, lineWait, processIdentity, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
+import { placeForOom, PRIORITIES, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
 import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
@@ -83,8 +78,11 @@ export const MEASUREMENT_SETUP_HANG_MS = 30_000;
 /** The scope's descriptor for its readiness byte, closed before the command runs. */
 const READY_FD = 9;
 
-/** The ledger a measured run's own code reserves in: one of its own, in its run folder. */
+/** The line a measured run's own code waits in: one of its own, in its run folder (an older candidate's ledger). */
 export const runLedger = (run: string) => join(run, "ledger");
+
+/** A run's wait in its own line: a step start that waits for room. */
+export type RunWait = LineWait & { kind: "memory" };
 
 /** A run's bounds: stalled seconds; seconds with no step progress, or null for
  * a runner that publishes no lifecycle; and CPU seconds, or null when no
@@ -98,8 +96,8 @@ export type MeasurementProgress = Omit<ProgressState, "expired"> & {
   rank?: Priority;
   /** The run slice's cgroup. */
   group: string;
-  /** The run's ledger wait: its own request and what is queued ahead of it, or the request it yields to; and since when this observer has seen it. */
-  waiting: (LedgerWait & { observed_since: string }) | null;
+  /** The run's wait in its own line, and since when this observer has seen it. */
+  waiting: (RunWait & { observed_since: string }) | null;
   /** The run's disk wait (disk-capacity.ts) and since when this observer has seen it, and the stall it has taken; absent from an older receipt. */
   disk?: (TemporaryDiskWait & { observed_since: string }) | null;
   disk_stalled_s?: number;
@@ -141,7 +139,7 @@ type MeasurementSample = {
   now: number;
   wallNow: number;
   cpu: CpuSample;
-  wait: LedgerWait | null;
+  wait: RunWait | null;
   disk: TemporaryDiskWait | null;
   steps?: StepLifecycle;
 };
@@ -169,11 +167,10 @@ export class MeasurementBound {
     const { now, cpu, wait, disk, steps } = sample, observed_since = new Date(sample.wallNow).toISOString();
     const stalledBefore = this.#state?.stalled_s ?? 0;
     this.#state = this.#bound.observe(now, wait?.kind, cpu, steps);
-    // Like a ledger wait, the interval belongs to the disk wait at its start.
+    // Like a line wait, the interval belongs to the disk wait at its start.
     if (this.#disk) this.#diskStalled += this.#state.stalled_s - stalledBefore;
     const previousWait = this.#waiting;
-    this.#waiting = wait === null ? null : previousWait?.kind === wait.kind && previousWait.id === wait.id
-      && previousWait.behind?.id === wait.behind?.id ? previousWait : { ...wait, observed_since };
+    this.#waiting = wait === null ? null : previousWait?.id === wait.id ? previousWait : { ...wait, observed_since };
     this.#disk = disk === null ? null : { ...disk, observed_since: this.#disk?.id === disk.id ? this.#disk.observed_since : observed_since };
     if (disk) this.#lastDisk = disk;
     return this.#state.expired
@@ -238,12 +235,12 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   }
   const unit = `nts-full-check-measure-${randomUUID()}`;
   const env = process.env, host = hostObservations(env);
-  // The line this controller admits the run in, and the ledger the run's own code reserves in.
-  const ownedLedger = env[LEDGER_ENV];
-  if ((env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined) && !ownedLedger) {
-    throw new Error(`fixture memory ledger capability missing: ${LEDGER_ENV}`);
+  // The line this controller admits the run in, and the line the run's own code waits in.
+  const ownedLine = env[LINE_ENV];
+  if ((env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined) && !ownedLine) {
+    throw new Error(`fixture line capability missing: ${LINE_ENV}`);
   }
-  const line = ownedLedger ?? LEDGER_DIR, ledger = ownedLedger ?? runLedger(run);
+  const line = ownedLine ?? LINE_DIR, own = ownedLine ?? runLedger(run);
   const writer = processIdentity(process.pid)!;
   const publish = (file: string, reason: string): boolean => {
     try { durableBytes(join(run, file), reason + "\n"); return true; }
@@ -276,15 +273,15 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     } catch (error) { console.error("full check progress receipt:", error); }
   };
   const cpu = (): CpuSample => ({ usageUsec: host.cgroupCpu(group).usageUsec, waitingUsec: host.cgroupPressure(group).resources.cpu.some.totalUsec });
-  let ledgerFailure: string | undefined;
-  // The wait named now holds until the next sample. A ledger that cannot be
+  let lineFailure: string | undefined;
+  // The wait named now holds until the next sample. A line that cannot be
   // read excuses nothing.
-  const wait = (): LedgerWait | null => {
-    try { const found = ledgerWait(ledger, group, rank, env); ledgerFailure = undefined; return found; }
+  const wait = (): RunWait | null => {
+    try { const found = lineWait(own, group); lineFailure = undefined; return found && { ...found, kind: "memory" }; }
     catch (error) {
-      const failure = `full check run bound cannot read the memory ledger: ${String(error)}`;
-      if (failure !== ledgerFailure) console.error(failure);
-      ledgerFailure = failure;
+      const failure = `full check run bound cannot read its run's line: ${String(error)}`;
+      if (failure !== lineFailure) console.error(failure);
+      lineFailure = failure;
       return null;
     }
   };
@@ -313,8 +310,6 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     if (!bound) return;
     const now = host.now();
     const reason = bound.observe({ now, wait: wait(), cpu: cpu(), steps: steps(), disk: diskWait(), wallNow: host.wallNow() });
-    // Each sample's cgroup reading and peak: a bound may stop the slice before the end is written.
-    follow?.observe(group); followPeak();
     if (reason) expire(reason);
     if (expired || now - written >= RECEIPT_MS) { receipt(true); written = now; }
   };
@@ -342,12 +337,6 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   };
   // The setup stage reached, which a setup that ends without the run names.
   let stage = "finding its own unit";
-  // The trial's follow of the run's start, and the most its slice has held.
-  let follow: TrialFollow | undefined, peak: number | null = null;
-  const followPeak = () => {
-    try { if (group) peak = Math.max(peak ?? 0, host.cgroupMemoryPeak(group)); } catch { /* evidence only: the last reading stands */ }
-    return peak;
-  };
   const stop = () => {
     try { if (acquired) stopToolingSlice(slice); }
     catch (error) {
@@ -380,21 +369,14 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     const owner = requireOwnUnit();
     // The run starts when the machine's line lets it, before anything of it exists.
     stage = "waiting in the memory line";
-    const machine = line === LEDGER_DIR;
-    // Its start counts what the line's admitted jobs are still expected to
-    // take; its own growth is in its run folder's ledger, which the line does not read (#1201).
-    const started = await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, signal: cancelled.signal, growth: () => ledgerGrowth(line, host), report: message => console.error(message),
-      ...(machine ? { prepare: observation => { try { keepRankSlices(observation.landingP90Bytes, host.now()); } catch (error) { console.error(`memory: the rank slices' properties could not be set: ${String(error)}`); } },
-        sample: () => trialSample(host) } : {}) });
+    // Its start counts what the line's started jobs are still expected to
+    // take; its own growth is in its run folder's line, which the machine's
+    // line does not read (#1201).
+    await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, signal: cancelled.signal, report: message => console.error(message) });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;
     group = startBoundSlice(slice,owner,{rank});acquired=true;
-    // This process owns the run's slice for its whole life, so it writes the
-    // start's end in the trial log: the candidate's own code reserves in a
-    // ledger of its own, or in none it knows of (live-admission.ts's TrialFollow).
-    follow = new TrialFollow(line, started.id, host, { settle: false, report: message => console.error(message) });
-    follow.observe(group);
     stage = "placing its OOM score";
     placeForOom(rank, line => console.error(line));
     stage = `starting the run's scope ${unit}`;
@@ -445,10 +427,6 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     }
   } finally {
     try {
-      // Before the slice goes, failed or held runs included; a slice a bound
-      // already stopped ends with what its samples last read.
-      follow?.observe(group);
-      follow?.end(followPeak());
       stop();
     } finally {
       closed.resolve();

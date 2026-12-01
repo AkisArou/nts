@@ -3,7 +3,6 @@
 import {spawn} from 'node:child_process';
 import {basename} from 'node:path';
 import {CaseMemoryLease,caseIdentity} from './case-memory.ts';
-import {caseHistoryFile,readCaseHistory,writeCaseHistory,KEPT_PEAKS,type CaseHistory,type CaseObservation} from './step-scheduling.ts';
 import type {HostObservations} from './host-observations.ts';
 import {readLimits,readCgroupIdentity,type CgroupIdentity} from './scopes/memory-limits.ts';
 import {ToolingInstrumentError} from './step-result.ts';
@@ -11,7 +10,7 @@ import {ToolingInstrumentError} from './step-result.ts';
 export type CaseTokenRequest={step:string;lease?:string;context:string|null;answered?:boolean;memory?:CaseMemoryLease};
 type WorkerBoundary={group:string;raise(bytes:number):Promise<void>};
 type RegisteredWorker={group:string;scope:string;cap:number;groupIdentity:CgroupIdentity;scopeIdentity:CgroupIdentity};
-type BrokerOptions={root:string;env:NodeJS.ProcessEnv;host:HostObservations;boundary(step:string):WorkerBoundary;report(message:string):void};
+type BrokerOptions={root:string;host:HostObservations;boundary(step:string):WorkerBoundary;report(message:string):void};
 function decoded(text:string|null):Record<string,unknown>{
   if(text?.startsWith('json64:'))return JSON.parse(Buffer.from(text.slice(7),'base64url').toString('utf8')) as Record<string,unknown>;
   throw Error('case memory: a leased token has no declared case identity');
@@ -46,28 +45,21 @@ function registeredWorkerPresent(worker:RegisteredWorker):boolean{
 }
 
 export class CaseMemoryBroker {
-  #histories=new Map<string,CaseHistory>();
-  #completed=new Map<string,CaseObservation[]>();
   #workers=new Map<string,Map<string,RegisteredWorker>>();
   #options:BrokerOptions;
   constructor(options:BrokerOptions){this.#options=options;}
-  prepare(request:CaseTokenRequest,bootstrapBytes?:number):void{
+  prepare(request:CaseTokenRequest):void{
     if(!request.lease)throw Error('case memory: a token request requires an explicit case or step lease');
-    const {root,env,host}=this.#options;
+    const {root,host}=this.#options;
     const identity=caseIdentity(request.step,decoded(request.context),root);
     request.memory=new CaseMemoryLease(identity,{
-      history:step=>{let history=this.#histories.get(step);if(!history){history=readCaseHistory(caseHistoryFile(step,env,root));this.#histories.set(step,history);}return history;},
-      completed:(step,row)=>{
-        const rows=this.#completed.get(step)??[];rows.push(row);this.#completed.set(step,rows);
-        const history=new Map(this.#histories.get(step));history.set(row.key,[...history.get(row.key)??[],row.peak].slice(-KEPT_PEAKS));this.#histories.set(step,history);
-      },
       open:group=>{
         const meter=host.scopeMemoryPeak(group);
         if(!meter.resettable){meter.close();throw Error('case memory: per-case worker peak meter cannot reset');}
         meter.reset();
         return {charge:()=>host.cgroupCharge(group),peak:()=>meter.read(),close:()=>meter.close()};
       },
-    },bootstrapBytes);
+    });
   }
   caps(step:string):number{
     const workers=this.#workers.get(step);
@@ -118,15 +110,9 @@ export class CaseMemoryBroker {
   async completed(request:CaseTokenRequest):Promise<void>{
     const lease=request.memory;if(!lease)return;
     const groups=lease.groups;
-    lease.close(Boolean(request.answered));
+    lease.close();
     // A lost controller cannot return its CPU token while its workers
     // still run. The broker owns these exact authenticated slice names.
     if(!request.answered)for(const group of groups)await stopWorker(basename(group));
-  }
-  flush(step:string):void{
-    const rows=this.#completed.get(step);if(!rows?.length)return;
-    const warning=writeCaseHistory(caseHistoryFile(step,this.#options.env,this.#options.root),rows);
-    if(warning)this.#options.report('case memory history: '+warning);
-    this.#completed.delete(step);
   }
 }

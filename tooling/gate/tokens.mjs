@@ -32,7 +32,7 @@ const ENABLED = WHERE !== "" && !process.env.NTS_GATE_TOKEN_HELD;
 
 /**
  * A client of the token pool at `where` (`host:port`) asking for `step`.
- * `acquire(context, signal, bytes)` resolves to the release of one granted token:
+ * `acquire(context, signal)` resolves to the release of one granted token:
  * calling it closes the connection, and calling it again does nothing.
  * `signal` aborting while the request waits withdraws it, and the runner,
  * which orders the withdrawal against its grant, decides the outcome: still
@@ -41,15 +41,12 @@ const ENABLED = WHERE !== "" && !process.env.NTS_GATE_TOKEN_HELD;
  * and returns (the census feed counts it as a returned offer). A runner that
  * goes away before answering a withdrawal leaves no grant to hold: `null`.
  * Aborting before the request is sent closes the connection: `null`.
- * `bytes`, when given, is the memory the case was measured to hold: the
- * runner grants the token when that fits and counts it at that size.
  */
 export function tokenClient(where, step) {
   const i = where.lastIndexOf(":");
   const address = { host: where.slice(0, i), port: Number(where.slice(i + 1)) };
-  const acquire = (context, signal, bytes) => {
+  const acquire = (context, signal) => {
     if(!context||!(typeof context.project==='string'&&context.project.trim()||context.scope==='step'))return Promise.reject(new Error('tokens.mjs: declare a case project or an explicit step lease'));
-    if (bytes !== undefined && !(Number.isSafeInteger(bytes) && bytes > 0)) return Promise.reject(new Error(`tokens.mjs: a token's size is a positive whole number of bytes, not ${bytes}`));
     if (signal?.aborted) return Promise.resolve(null);
     return new Promise((resolve, reject) => {
       const lease=randomUUID();
@@ -86,7 +83,7 @@ export function tokenClient(where, step) {
       sock.on("connect", () => {
         const label = context || process.env.NTS_GATE_CASE_COSTS_DIR ? ` json64:${Buffer.from(JSON.stringify(context ?? {})).toString("base64url")}` : "";
         requested = true;
-        sock.write(`want ${step} ${process.pid}${bytes === undefined ? "" : ` bytes:${bytes}`}${lease?` lease:${lease}`:''}${label}\n`);
+        sock.write(`want ${step} ${process.pid}${lease?` lease:${lease}`:''}${label}\n`);
       });
       sock.on("data", (d) => {
         buf += d;
@@ -132,13 +129,13 @@ const gate = ENABLED ? tokenClient(WHERE, STEP) : null;
 
 /**
  * This process's step's token from the gate's pool (`tokenClient`'s
- * `acquire`), of `bytes` when the case's size is known. Outside a gate it
+ * `acquire`). Outside a gate it
  * resolves at once to a release that does nothing.
  */
-export async function acquireToken(context, signal, bytes) {
+export async function acquireToken(context, signal) {
   if(!gate)return () => {};
   assertOwnedValueHandoff(process.env);
-  const release=await gate.acquire(context,signal,bytes);
+  const release=await gate.acquire(context,signal);
   if(!release)return null;
   try{assignOwnedValues(process.env,{NTS_GATE_TOKEN_HELD:'1'});}
   catch(primary){

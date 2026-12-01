@@ -1,0 +1,133 @@
+// A heavy job's admission outside any gate step: an agent's census run by
+// hand, a benchmark tool, the full check's hourly count. It waits its turn in
+// the machine's line (live-admission.ts), registers as a started job so the
+// starts after it count what it is still expected to take, and on its end
+// adds the most it held to its key's history (step-scheduling.ts), which is
+// how its next run's growth is known. Nothing is reserved or held for it.
+//
+// A job started inside another (JOB_ENV in its environment: a gate step's
+// tools, an admit.ts command, a landing's build) starts at once and registers
+// nothing: the job it runs in counts its memory.
+//
+// It is measured as its owner's process tree: the anonymous and shared
+// memory its processes map, workers in scopes of their own included, since a
+// scope does not change a process's parent. A job that has a cgroup of its
+// own (admit.ts's job slice) names it instead.
+import { randomUUID } from "node:crypto";
+import { Worker } from "node:worker_threads";
+import { hostObservations, hostObservationEnvironment, HostObservationError } from "./host-observations.ts";
+import { admitLive, JOB_ENV, leaveStarted, lineDir, processIdentity, STARTED_VERSION, writeStarted, type JobMeasure, type JointAdmission, type StartedJob } from "./live-admission.ts";
+import { historyFile, jobPeak, KEY, readCostHistory, writeCostHistory } from "./step-scheduling.ts";
+import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
+import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
+import { registerCommandCloser } from "../differential/command-entry/main.ts";
+
+/** A job admitted outside any step: its key in the scheduling history, and what it is, in words. */
+export type JobRequest = { key: string; what: string };
+
+/** A started job's handle. `release` ends it once; `closed` settles when its sampler has drained. */
+export type JobAdmission = {
+  id: string;
+  /** True inside another job: nothing waited, nothing is registered or measured. */
+  inherited: boolean;
+  /** What its children inherit (JOB_ENV), already set in the environment it was given. */
+  env: Record<string, string>;
+  release(): void;
+  closed: Promise<void>;
+};
+
+const SAMPLER = new URL("./memory-watch.ts", import.meta.url);
+
+/**
+ * Samples `measure` on a thread of this process (memory-watch.ts): a job that
+ * blocks in a child process is sampled all the same. `stop` ends it and
+ * returns the most it saw.
+ */
+export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.ProcessEnv, report: (line: string) => void): { stop(): number; closed: Promise<void> } {
+  const cell = new BigInt64Array(new SharedArrayBuffer(8));
+  const terminal = newWorkerTerminal();
+  let lifecycle: ReturnType<typeof workerLifecycle> | undefined, fixtureFailure: Error | undefined;
+  try {
+    // The file-backed sampler owns its flags. Eval modes and parent preloads
+    // describe the caller, and cannot be applied to this Worker entry.
+    const worker = new Worker(SAMPLER, { execArgv: [], workerData: { measure, peak: cell.buffer, terminal: terminal.buffer, observations: hostObservationEnvironment(env) } });
+    lifecycle = workerLifecycle(worker, `memory: ${key} sampler`, report, workerDrainClock(env), terminal);
+    worker.postMessage({ kind: "start" });
+    // A sampler that fails leaves the job less measured, never stopped.
+    worker.on("error", error => { if (error instanceof Error && error.name === "HostObservationError") fixtureFailure = error; });
+  } catch (error) { if (error instanceof HostObservationError) throw error; report(`memory: ${key} sampler did not start: ${String(error)}`); }
+  return {
+    closed: lifecycle?.closed ?? Promise.resolve(),
+    stop() {
+      try { if (fixtureFailure) throw fixtureFailure; return Number(Atomics.load(cell, 0)); }
+      finally { lifecycle?.stop(); }
+    },
+  };
+}
+
+/** The measured peak of `key` in `env`'s history, or null when never measured. */
+export function keyPeak(key: string, env: NodeJS.ProcessEnv): number | null {
+  if (!KEY.test(key)) throw new TypeError(`memory: a job's key is lower-case words joined by hyphens, not ${JSON.stringify(key)}`);
+  const history = readCostHistory(historyFile(env), () => {});
+  return jobPeak(history, key) ?? null;
+}
+
+/** Adds `peak` to `key`'s history in `env`; a warning when it could not. */
+export function recordJobPeak(key: string, peak: number, env: NodeJS.ProcessEnv): string | undefined {
+  return writeCostHistory(historyFile(env), { jobs: [{ key, peak }] });
+}
+
+/** The entry a job registers once its start is decided. */
+export function startedEntry(id: string, request: JobRequest, rank: Priority, measure: JobMeasure, peakBytes: number | null): StartedJob {
+  const owner = processIdentity(process.pid);
+  if (owner === null) throw new Error("this process has no identity in /proc");
+  return { version: STARTED_VERSION, id, rank, what: request.what, key: request.key, owner, measure, peakBytes, toCome: null, since: new Date().toISOString() };
+}
+
+/**
+ * Waits for this job's turn in the line and registers it; the job runs once
+ * this resolves. Its environment (`options.env`, this process's by default)
+ * names the line, the history and the rank (PRIORITY_ENV), and gains JOB_ENV
+ * until the job is released, so the processes it starts run inside it.
+ */
+export async function admitJob(request: JobRequest,
+  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void; measure?: JobMeasure; joint?: JointAdmission } = {}): Promise<JobAdmission> {
+  const env = options.env ?? process.env;
+  const report = options.report ?? (line => process.stderr.write(`${line}\n`));
+  const peakBytes = keyPeak(request.key, env);
+  const inside = env[JOB_ENV];
+  if (inside) return { id: inside, inherited: true, env: {}, release: () => {}, closed: Promise.resolve() };
+  const rank = priorityOf(env), dir = lineDir(env), host = hostObservations(env);
+  rankForOom(rank, report);
+  const measure = options.measure ?? { tree: process.pid };
+  const id = randomUUID(), entry = startedEntry(id, request, rank, measure, peakBytes);
+  await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, commit: () => writeStarted(dir, entry),
+    ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
+  let sampler: ReturnType<typeof samplePeak>;
+  try { sampler = samplePeak(measure, request.key, env, report); }
+  catch (error) { leaveStarted(dir, id); throw error; }
+  const before = env[JOB_ENV];
+  env[JOB_ENV] = id;
+  let released = false;
+  const release = () => {
+    // A second call does nothing: the peak goes to the history once.
+    if (released) return;
+    released = true;
+    let peak = 0;
+    try { peak = sampler.stop(); }
+    finally {
+      leaveStarted(dir, id);
+      if (env[JOB_ENV] === id) { if (before === undefined) delete env[JOB_ENV]; else env[JOB_ENV] = before; }
+    }
+    if (peak <= 0) return;
+    const warning = recordJobPeak(request.key, peak, env);
+    if (warning) report(`memory: ${request.key}'s peak is not in its history: ${warning}`);
+  };
+  const closed = sampler.closed;
+  // Process-lifetime owners report sampler failure through its lifecycle.
+  // Scoped owners still receive the rejection when they await this boundary.
+  void closed.catch(() => {});
+  const unregister = registerCommandCloser(`memory admission ${request.key}`, { close: release, closed: () => closed });
+  void closed.then(unregister, unregister);
+  return { id, inherited: false, env: { [JOB_ENV]: id }, release, closed };
+}

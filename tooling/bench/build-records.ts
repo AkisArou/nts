@@ -1,4 +1,3 @@
-import {caseCohort} from '../gate/case-cohort.ts';
 import {gitArguments} from "../gate/git-arguments/main.ts";
 import {runAsCommand} from "../differential/command-entry/main.ts";
 import {publishUserManagerFault} from "../differential/command-entry/host-state-receipt.ts";
@@ -16,7 +15,7 @@ import { closeMemoryRun, memoryRun } from "../census/worker-memory.ts";
 import type { Backend } from "../census/typescript-record.ts";
 import { provenanceOf } from "../conformance/pin.ts";
 import { createFeed, type CaseToken } from "../gate/admission.ts";
-import { reserveJob, type JobRequest } from "../gate/memory-ledger.ts";
+import { admitJob, type JobAdmission, type JobRequest } from "../gate/job-admission.ts";
 import { acquireToken,runWithToken,releaseToken } from "../gate/tokens.mjs";
 import { CommandNotMeasuredError } from "../gate/active-command.ts";
 import { failureIdentityFrame } from "../gate/failure-identity.ts";
@@ -189,42 +188,34 @@ function publish(file: string, contents: string): void {
 /** One compile cell: a case on a backend. */
 export interface CompileCell { path: string; backend: Backend }
 
-/**
- * The memory `lanes` compiles at once reserve outside a gate: what one lane
- * of this job held at most in its earlier runs, times the lanes, and never
- * more than their caps. The history keeps the peak per lane, so a run of any
- * width reserves by it (memory-ledger.ts's jobSizing).
- */
+/** The job `lanes` compiles at once are outside a gate: its peak goes to the key's history. */
 export function recordsJob(lanes: number, what: string): JobRequest {
-  return { key: "bench-compile-records", units: lanes, atMostBytes: lanes * COMPILE_CAP_BYTES, what };
+  return { key: "bench-compile-records", what: `${what} (${lanes} lane${lanes === 1 ? "" : "s"})` };
 }
 
 /**
  * Run `cells` (a benchmark case's compile on a backend, or its count) on up
  * to `lanes` at once, taken in their order: each holds one of the gate's
- * tokens while it runs (`token`, tokens.mjs's; none outside a gate), and none
- * starts while the job's reservation is outranked (admission.ts's feed). The
+ * tokens while it runs (`token`, tokens.mjs's; none outside a gate). The
  * outcomes come back in the cells' order, whatever order the cells ended in,
  * and `ended` hears each as it ends. The first cell that throws stops the
  * feed: the ones running then end, and it is thrown, so nothing is measured
  * past it, as one at a time.
  */
 export async function runCells<Cell extends { path: string; backend: string }, Outcome>(cells: readonly Cell[], lanes: number, compile: (cell: Cell, lane: number) => Promise<Outcome>,
-  { token = (cell, signal) => acquireToken({ project: cell.path, backend: cell.backend }, signal), outranked = () => false, ended = () => {},cohort }: {
+  { token = (cell, signal) => acquireToken({ project: cell.path, backend: cell.backend }, signal), ended = () => {} }: {
     token?: (cell: Cell, signal: AbortSignal) => Promise<(() => void) | null>;
-    outranked?: () => boolean;
     ended?: (cell: Cell, outcome: Outcome) => void;
-    cohort?:ReturnType<typeof caseCohort>;
   } = {}): Promise<Outcome[]> {
   assert.ok(Number.isSafeInteger(lanes) && lanes >= 1, `compile lanes are a whole number of at least 1, not ${lanes}`);
   const outcomes: Outcome[] = new Array(cells.length), stop = new AbortController();
   let failure: { error: unknown } | undefined;
   const cellToken: CaseToken = (entry, signal) => token(cells[Number(entry)]!, signal);
-  const feed = createFeed(cells.map((_, index) => String(index)), { token: cellToken, outranked,pause:cohort?.pause,resume:cohort?.resume });
+  const feed = createFeed(cells.map((_, index) => String(index)), { token: cellToken });
   const lane = async (index: number) => {
     for (;;) {
-      let taken: { cell: number; release: () => void;leave:()=>void } | undefined;
-      await feed.feed({ write: (entry, release) => { taken = { cell: Number(entry), release,leave:cohort?.enter()??(()=>{}) }; }, end: () => {}, exited: () => failure !== undefined, signal: stop.signal });
+      let taken: { cell: number; release: () => void } | undefined;
+      await feed.feed({ write: (entry, release) => { taken = { cell: Number(entry), release }; }, end: () => {}, exited: () => failure !== undefined, signal: stop.signal });
       if (taken === undefined) return;
       const active=taken;
       try {
@@ -234,7 +225,7 @@ export async function runCells<Cell extends { path: string; backend: string }, O
       } catch (error) {
         failure ??= { error };
         stop.abort();
-      } finally { try{await releaseToken(taken.release);}finally{taken.leave();} }
+      } finally { await releaseToken(taken.release); }
     }
   };
   await Promise.all(Array.from({ length: Math.min(lanes, cells.length) }, (_, index) => lane(index)));
@@ -266,7 +257,7 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
   // How many compile at once: --jobs; else inside a gate, the step's workers,
   // each of which holds one of its tokens while it compiles; else the census's
   // width. Outside a gate no token is asked: the full check's records run is
-  // at its low CPU weight, and its reservation gives way in the ledger.
+  // at its low CPU weight.
   const width = jobs ?? (process.env.NTS_GATE_JOBS ? Number(process.env.NTS_GATE_JOBS) : DEFAULT_LANES);
   assert.ok(Number.isSafeInteger(width) && width >= 1, `the step's workers are a whole number of at least 1, not ${process.env.NTS_GATE_JOBS}`);
   const binary = resolve(process.env.NTS_BIN ?? join(ROOT, "target/release/nts"));
@@ -282,7 +273,7 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
   const shown = (file: string) => { const local = relative(ROOT, file); return local.startsWith("..") || isAbsolute(local) ? file : local; };
   const base = process.env.TMPDIR ?? join(homedir(), ".cache/nts/benchmark-records"); mkdirSync(base, { recursive: true });
   const scratch = mkdtempSync(join(base, "compile-"));
-  let reservation: Awaited<ReturnType<typeof reserveJob>> | undefined;
+  let reservation: JobAdmission | undefined;
   const changes: CompileChange[] = [];
   try {
     // Every compile under COMPILE_CAP_BYTES, in the benches step as in the
@@ -324,16 +315,15 @@ export async function runBuildRecords(args = process.argv.slice(2)): Promise<num
     const order = [...cells.filter(one => slow.has(one.path)), ...cells.filter(one => !slow.has(one.path))];
     const lanes = Math.min(width, order.length), measured = new Map<string, BenchmarkOutcome>();
     if (lanes > 0) {
-      // The compiles' memory, reserved once: the step's, inside one; alone,
-      // what each lane held in this job's earlier runs, times the lanes.
-      reservation = await reserveJob(recordsJob(lanes, `benchmark compile records (${mode}), ${lanes} at once`), { report: message => console.error(message) });
-      const held = reservation,cohort=caseCohort(held,process.env,new AbortController().signal,message=>console.error(message));
+      // The compiles' memory, admitted once: the step's, inside one; alone,
+      // a start of its own in the machine's line.
+      reservation = await admitJob(recordsJob(lanes, `benchmark compile records (${mode})`), { report: message => console.error(message) });
       // Each compile on a lane of its own (worker-memory.ts), at
       // COMPILE_CAP_BYTES, under an aggregate that holds every lane's cap: a
       // compile meets no limit but its own, as it would alone.
       memoryRun(lanes * COMPILE_CAP_BYTES);
       const outcomes = await runCells(order, lanes, (one, lane) => observeCompile({ backend: one.backend, project: projects.get(one.path)!, output: join(scratch, `output-${lane}`),
-        binary, root: ROOT, env: environment }), { outranked: () => held.outranked(),cohort, ended: (one, outcome) => console.log(`${one.backend} ${one.path}: ${outcome.kind}`) });
+        binary, root: ROOT, env: environment }), { ended: (one, outcome) => console.log(`${one.backend} ${one.path}: ${outcome.kind}`) });
       for (const [index, one] of order.entries()) measured.set(cell(one.path, one.backend), outcomes[index]!);
     }
     // The rows in the order one compile at a time keeps them, whatever order the compiles ended in.

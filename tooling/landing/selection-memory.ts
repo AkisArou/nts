@@ -2,18 +2,17 @@
 //
 // Selecting a commit's owed steps evaluates the rules at both endpoints of
 // its range, each in a worker of its own (gate/owed-range.ts), and holds a
-// few GiB while it does. It is heavy work, so it reserves through the
-// machine's one ledger like any other job: under one stable key, sized only
-// from that key's measured history in the tree it selects for, at the rank
+// few GiB while it does. It is heavy work, so it starts through the
+// machine's line like any other job: under one stable key, whose measured
+// history in the tree it selects for says what it still takes, at the rank
 // its caller's code names. The landing service's selection is a landing's;
 // an agent's `check.ts --dry-run` is an agent's, so a landing's selection
-// outranks it and it yields to it.
+// goes ahead of it in the line.
 //
-// The service hands the selection's reservation on to its run
-// (run.ts's `handover`): the landing build takes it over, or the gate run
-// when nothing is built, so nothing is admitted between the selection and
-// the work it chose.
-import { reserveJob, type JobRequest, type Reservation } from "../gate/memory-ledger.ts";
+// The selection ends before the work it chose starts, which is admitted on
+// its own: a landing's slice keeps its headroom for the whole time the
+// service runs (live-admission.ts), so nothing waits for a gap between them.
+import { admitJob, type JobAdmission, type JobRequest } from "../gate/job-admission.ts";
 import { PRIORITY_ENV, type Priority } from "../gate/ranks.ts";
 
 /** Who selects: the landing service, or an agent's `--dry-run`. */
@@ -26,11 +25,11 @@ export const SELECTION_KEY = "landing-selection";
 export const SELECTION_RANK = { service: "landing", "dry-run": "agent" } as const satisfies Record<SelectionCaller, Priority>;
 
 /**
- * The job a selection reserves as: its key (a whole job: the selection is one
- * process and its endpoint workers), what it says in the ledger, and the
- * environment it reserves in -- `env` with the caller's rank and the target
- * whose history sizes it (the tree it selects for: the landing tree's for the
- * service, the agent's own for `--dry-run`).
+ * The job a selection starts as: its key (a whole job: the selection is one
+ * process and its endpoint workers), what it says in the line, and the
+ * environment it starts in -- `env` with the caller's rank and the target
+ * whose history measures it (the tree it selects for: the landing tree's for
+ * the service, the agent's own for `--dry-run`).
  */
 export function selectionJob(caller: SelectionCaller, commit: string, target: string, env: NodeJS.ProcessEnv = process.env): { request: JobRequest; env: NodeJS.ProcessEnv } {
   const what = `landing selection of ${commit.slice(0, 12)}${caller === "service" ? "" : " (--dry-run)"}`;
@@ -38,19 +37,19 @@ export function selectionJob(caller: SelectionCaller, commit: string, target: st
 }
 
 /**
- * Reserve a selection's memory, waiting its turn at its caller's rank; a wait
- * is said through `report` as it starts. Release it (once, idempotently) when
- * the selection's work is done or handed on; its peak then goes to the key's
- * history. Inside a reservation already (an `admit.ts` job), it is that one.
+ * Start a selection, waiting its turn at its caller's rank; a wait is said
+ * through `report` as it starts. Release it (once, idempotently) when the
+ * selection is done; its peak then goes to the key's history. Inside a job
+ * already (an `admit.ts` job), it is that one.
  */
 export function holdSelection(caller: SelectionCaller, commit: string, target: string,
-  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void } = {}): Promise<Reservation> {
+  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; report?: (line: string) => void } = {}): Promise<JobAdmission> {
   const job = selectionJob(caller, commit, target, options.env);
-  return reserveJob(job.request, { env: job.env, ...(options.signal ? { signal: options.signal } : {}), ...(options.report ? { report: options.report } : {}) });
+  return admitJob(job.request, { env: job.env, ...(options.signal ? { signal: options.signal } : {}), ...(options.report ? { report: options.report } : {}) });
 }
 
-/** End a selection's reservation if its run did not already take it over, and wait for its peak to be written. */
-export async function closeSelection(hold: Reservation | undefined): Promise<void> {
+/** End a selection, and wait for its peak to be written. Ending it again does nothing. */
+export async function closeSelection(hold: JobAdmission | undefined): Promise<void> {
   if (hold === undefined) return;
   hold.release();
   await hold.closed;

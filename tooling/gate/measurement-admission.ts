@@ -1,10 +1,12 @@
 // CPU tickets carry queue position, never a memory promise. All ticket changes
-// and the nonblocking CPU acquisition run under the memory ledger's flock.
-// The directory mutex stays compatible with measurements on older commits.
+// and the nonblocking CPU acquisition run under the machine line's flock
+// (live-admission.ts). The directory mutex stays compatible with measurements
+// on older commits.
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { LEDGER_DIR, processIdentity, queueOrder, type JointAdmission, type Priority, type ProcessIdentity } from "./memory-ledger.ts";
+import { lineDir, processIdentity, type JointAdmission, type ProcessIdentity } from "./live-admission.ts";
+import { PRIORITIES, type Priority } from "./ranks.ts";
 import { coreTicks, QuietWindow } from "./measurement.ts";
 
 export class MeasurementBusy extends Error { status = 75; }
@@ -14,9 +16,12 @@ const live = (owner: ProcessIdentity) => {
   return now?.boot === owner.boot && now?.start === owner.start;
 };
 
-/** Tickets live with the ledger, on cache disk, while the legacy mutex keeps its shared path. */
-export const measurementQueue = (lock: string, ledger = process.env.NTS_MEMORY_LEDGER ?? LEDGER_DIR): string =>
-  join(ledger, "measurements", createHash("sha256").update(resolve(lock)).digest("hex"));
+/** Rank, then arrival. */
+const queueOrder = (a: Ticket, b: Ticket) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || a.seq - b.seq;
+
+/** Tickets live with the line, on cache disk, while the legacy mutex keeps its shared path. */
+export const measurementQueue = (lock: string, line = lineDir()): string =>
+  join(line, "measurements", createHash("sha256").update(resolve(lock)).digest("hex"));
 
 export function measurementAdmission(options: { lock: string; priority: Priority; wait: boolean; quiet: boolean; report(line: string): void }):
   JointAdmission & { close(): void } {
@@ -67,7 +72,7 @@ export function measurementAdmission(options: { lock: string; priority: Priority
       if (tickets.sort(queueOrder)[0]?.id !== id) {
         quiet = undefined;
         if (!options.wait) throw new MeasurementBusy("with-lock: another measurement is ahead in the queue; not starting another");
-        if (!queued) { report(`with-lock: queued for CPUs 4-5 (${priority}), holding no memory reservation`); queued = true; }
+        if (!queued) { report(`with-lock: queued for CPUs 4-5 (${priority}), outside the machine's line`); queued = true; }
         return false;
       }
       if (!free) { quiet = undefined; return false; }
@@ -82,6 +87,8 @@ export function measurementAdmission(options: { lock: string; priority: Priority
       return false;
     },
     acquire() {
+      // Held across an OOM retry (admit.ts): the measurement keeps its CPUs.
+      if (held) return true;
       mkdirSync(dirname(lock), { recursive: true });
       try { mkdirSync(lock); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
@@ -94,7 +101,10 @@ export function measurementAdmission(options: { lock: string; priority: Priority
     close() {
       remove(file);
       remove(`${file}.next`);
-      if (held) { held = false; remove(join(lock, "pid")); rmdirSync(lock); }
+      if (held) {
+        held = false; remove(join(lock, "pid"));
+        try { rmdirSync(lock); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
     },
   };
 }

@@ -38,7 +38,9 @@ import {landingLayout} from './layout.ts';
 import { recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { closeSelection, holdSelection } from "./selection-memory.ts";
-import type { Reservation } from "../gate/memory-ledger.ts";
+import type { JobAdmission } from "../gate/job-admission.ts";
+import { landingProtection, lineDir } from "../gate/live-admission.ts";
+import { ensureRankSlices } from "../gate/rank-slices.ts";
 import { DOCTEST_PREPARATION, landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { selectionInfrastructure } from "../gate/owed-range.ts";
@@ -66,8 +68,8 @@ export type Config = {
   env?: NodeJS.ProcessEnv;
   effects?: ServiceEffects;
   select: (base: string, tip: string, paths: string[]) => Selected;
-  /** Reserves a selection's memory at the landing's rank, before `select`; the run takes it over (selection-memory.ts). */
-  holdSelection: (tip: string, signal?: AbortSignal) => Promise<Reservation>;
+  /** Starts a selection in the machine's line at the landing's rank, before `select` (selection-memory.ts). */
+  holdSelection: (tip: string, signal?: AbortSignal) => Promise<JobAdmission>;
   prepare: (tip: string) => void;
   runSteps: (options: RunOptions) => Promise<Ran>;
   watchWithdrawals:typeof createWithdrawalWatch;
@@ -102,6 +104,12 @@ export type ServiceEffects = {
   verdict: typeof writeLandingVerdict;
   inventories?: { policy: typeof prepareInventoryPolicy; publish: typeof publishInventories; assert: typeof assertInventoryPublication };
   prune: typeof prune;
+  /**
+   * Gives the rank slices their kernel properties for a landing p90
+   * (rank-slices.ts's ensureRankSlices). The service is their one writer: it
+   * runs main's code, and the p90 only changes when a landing records its peak.
+   */
+  slices: (landingP90Bytes: number) => string[];
 };
 const liveServiceEffects: ServiceEffects = {
   git: {
@@ -123,8 +131,21 @@ const liveServiceEffects: ServiceEffects = {
   verdict: writeLandingVerdict,
   inventories: { policy: prepareInventoryPolicy, publish: publishInventories, assert: assertInventoryPublication },
   prune,
+  slices: ensureRankSlices,
 };
 const effectsOf = (config: Config) => config.effects ?? liveServiceEffects;
+
+/**
+ * The rank slices' properties from the landing p90 the line's log holds now:
+ * at the service's start, and after each landing, which may have recorded a
+ * peak. A failure is said; the slices keep what they hold.
+ */
+function keepRankSlices(config: Config): void {
+  try {
+    const changed = effectsOf(config).slices(landingProtection(lineDir(config.env ?? process.env)));
+    if (changed.length) config.log(`rank slices set: ${changed.join(" ")}`);
+  } catch (error) { config.log(`rank slices keep their last properties: ${error instanceof Error ? error.message : String(error)}`); }
+}
 
 export type Drained = { state: "drained" | "busy" | "restart" | "held"; answered: Result[] };
 export async function drain(config: Config): Promise<Drained> {
@@ -154,6 +175,7 @@ export async function drain(config: Config): Promise<Drained> {
       return { state: "held", answered };
     }
     pushIfBehind(config);
+    keepRankSlices(config);
     const disk=effectsOf(config).disk(config);
     for (;;) {
       if(withdrawals.error){watcherFailed(withdrawals.error);return {state:'held',answered};}
@@ -175,7 +197,7 @@ export async function drain(config: Config): Promise<Drained> {
       const entry=queue.take();
       if(!entry){
         if(reading&&!reading.admitted){
-          queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:`waiting for disk: ${diskHeld.map(held=>held.id).join(' ')}: ${describeReading(reading)}; automatic retry at original arrival; no run reservation is held`});
+          queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:`waiting for disk: ${diskHeld.map(held=>held.id).join(' ')}: ${describeReading(reading)}; automatic retry at original arrival; nothing is held`});
           await effects.waitForDisk(config.diskRecheckMs??DISK_RECHECK_MS);continue;
         }
         break;
@@ -188,6 +210,7 @@ export async function drain(config: Config): Promise<Drained> {
       finally{cancellation.close();currentHold=undefined;}
       answered.push(result);
       config.log(`${result.state.toUpperCase()} ${short(entry.sha)}: ${result.message}`);
+      keepRankSlices(config);
       if (result.state === "held" && queue.checking()?.inventoryPublication) {
         reportHold(result.message);
         return { state: "held", answered };
@@ -393,7 +416,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `held: ${(error as Error).message}` }) };
   }
   queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, message: `selecting ${short(tip)}'s steps on main ${short(base)}` });
-  let selectionHold: Reservation;
+  let selectionHold: JobAdmission;
   try { selectionHold = await config.holdSelection(tip, cancellation?.signal); }
   catch (error) {
     if (cancellation?.signal.aborted) return { answer: queue.answer(entry, { state: "withdrawn", base, tip, message: "withdrawn while its selection waited for memory" }) };
@@ -406,6 +429,8 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       const message = `the rules could not select ${short(tip)}'s steps: ${(error as Error).message}`;
       return { answer: queue.answer(entry, { state: selectionInfrastructure(error) ? "held" : "refused", base, tip, message }) };
     }
+    // The selection's work is done: its peak goes to its history before the steps it chose start.
+    await closeSelection(selectionHold);
     const selectedAt = effectsOf(config).wallNow();
     const steps = landingSteps(selected.selection);
     reportRustRecordDecisions(selected.rustRecords,config.log);
@@ -429,7 +454,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       ran = await config.runSteps({ tree: config.tree, target: config.target, run, commit: tip, steps, interop: selected.interop, doctests: selected.doctests,
         ...(selected.tooling ? { tooling: selected.tooling } : {}),
         ...(selected.rust ? { rust: selected.rust } : {}),
-        rustRecords:selected.rustRecords,handover:selectionHold,
+        rustRecords:selected.rustRecords,
         inventoryPolicy: legacyTypes ? undefined : inventoryPolicy,
         ceiling: landingCeiling(selected.selection.estimate.seconds),
         env: config.env,signal:cancellation?.signal,drainRetry:cancellation?.waitForRetry,

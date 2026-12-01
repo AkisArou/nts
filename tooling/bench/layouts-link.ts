@@ -8,7 +8,7 @@ import {join,resolve} from "node:path";
 import {body,orderingWarnings,symbolOrder,textSymbols,type Symbol} from "./layouts.ts";
 import {readOnlyConstants} from "./layouts-elf.ts";
 import {random} from "./layouts-interval.ts";
-import {reserveJob} from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import {createHash} from "node:crypto";
 
 export type LinkArm={name:string;command:string;args:string[];cwd:string;hot:string[]};
@@ -22,7 +22,7 @@ function diskFloor(out:string){
 }
 
 /** A layout job's memory, reserved once: what its earlier runs held, per the scheduling history. */
-export const reserveLayoutJob=(what:string)=>reserveJob({key:"bench-layouts",what});
+export const reserveLayoutJob=(what:string)=>admitJob({key:"bench-layouts",what});
 
 export async function linkLayouts(plan:LinkPlan,out:string){
   if(plan.arms.length!==2||new Set(plan.arms.map(a=>a.name)).size!==2||plan.seeds.length<5||new Set(plan.seeds).size!==plan.seeds.length)throw Error("two arms and five unique seeds required");

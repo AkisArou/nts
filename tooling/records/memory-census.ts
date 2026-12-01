@@ -16,7 +16,7 @@ import {activeCommand} from '../gate/active-command.ts';
 import {pendingLine,refreshLine} from './pending.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
 import {acceptedRevision,acceptedRevisionData} from '../gate/accepted-revision-data.ts';
-import {reserveJob} from '../gate/memory-ledger.ts';
+import { admitJob } from '../gate/job-admission.ts';
 import {projectInputOwner,type ProjectInputs} from '../gate/project-inputs.ts';
 import type {ProjectRequest} from '../gate/project-discovery.ts';
 import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
@@ -189,7 +189,7 @@ export async function writeMemoryCensuses(root:string,names:readonly string[],bi
  assert.equal(pin.binary_sha256,compiler,'memory census compiler differs from its pin provenance');
  const inputs=censusInputScope(root),identities=inputs.read(names);
  const base=env.TMPDIR??join(root,'target');mkdirSync(base,{recursive:true});const scratch=mkdtempSync(join(base,'record-'));
- const lease=await reserveJob({key:'memory-census',what:'static memory census observations'});
+ const lease=await admitJob({key:'memory-census',what:'static memory census observations'});
  try {for(const name of names){
   const project=projectFor(root,`${CASES}/${name}`,scratch);
   const result=await activeCommand(binary,['regions',project,'--census','--rc','--backend','c','--checkers','1'],{cwd:root,env:compileEnvironment(env,scratch,binary)});

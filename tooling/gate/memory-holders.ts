@@ -1,6 +1,6 @@
 // Who holds the machine's memory now: each cgroup's resident charge, split
-// into what admitted ledger jobs use and what nobody reserved. A request that
-// waits says so (memory-ledger.ts), and so does `admit.ts --status`.
+// into what started jobs use and what no job counts. `admit.ts --status`
+// shows it.
 //
 // **The rows** are the user's cgroups to a bounded depth: the children of the
 // user's systemd manager (`user@<uid>.service`), a slice among them expanded
@@ -12,22 +12,20 @@
 // that no row holds -- other users, system services, kernel memory outside
 // these cgroups, caches MemAvailable cannot reclaim -- is one remainder.
 //
-// **Attribution.** An admitted job's measured use arrives as parts, each in
-// the cgroup that holds it (memory-ledger.ts's measure: its cgroup's charge,
-// and each process of its owner's tree outside that cgroup, in its own
-// cgroup). A part belongs to the deepest row that contains its cgroup, so a
-// run root inside nts.slice, or a borrower inside its ancestor's measure, is
-// counted once, where it lives. The ledger already counts a borrower's
-// processes in the borrower's measure only. What a row's charge holds beyond
-// its parts is unledgered: processes no reservation counts.
+// **Attribution.** A started job's use (live-admission.ts's register) arrives
+// as parts, each in the cgroup that holds it: its own cgroup's charge, or its
+// owner's process tree, in the owner's cgroup. A part belongs to the deepest
+// row that contains its cgroup, so a run root inside nts.slice is counted
+// once, where it lives. What a row's charge holds beyond its parts is
+// unattributed: processes no started job counts.
 import {sampleCgroup,HostObservationError,type HostObservations} from './host-observations.ts';
 import type {Priority} from './ranks.ts';
 
-/** Bytes a job uses, in the cgroup that holds them; null when the ledger knows no cgroup for them. */
+/** Bytes a job uses, in the cgroup that holds them; null when no cgroup is known for them. */
 export type HeldPart = {group:string|null;bytes:number};
 export type HeldJob = {id:string;what:string;priority:Priority;parts:readonly HeldPart[]};
 export type HolderJob = {id:string;what:string;priority:Priority;bytes:number};
-export type HolderRow = {cgroup:string;charge_bytes:number;ledgered_bytes:number;unledgered_bytes:number;jobs:HolderJob[]};
+export type HolderRow = {cgroup:string;charge_bytes:number;started_bytes:number;other_bytes:number;jobs:HolderJob[]};
 export type MemoryHolders = {
   /** The user slice the rows are listed under. */
   root:string;
@@ -36,7 +34,7 @@ export type MemoryHolders = {
   rows:HolderRow[];
   /** Not available, and held by no row. */
   elsewhere_bytes:number;
-  /** Ledgered use in no listed row. */
+  /** Started jobs' use in no listed row. */
   unplaced:HolderJob[];
 };
 
@@ -75,12 +73,12 @@ function listRows(host:HostObservations,slice:string,manager:string):[string,num
   return rows;
 }
 
-/** The census: a pure reading of supplied observations and the ledger's own measured parts. */
+/** The census: a pure reading of supplied observations and the started jobs' measured parts. */
 export function memoryHolders(host:HostObservations,jobs:readonly HeldJob[]):MemoryHolders{
   const {slice,manager}=userManager(host.ownCgroup());
   const {availableBytes,totalBytes}=host.memory();
   const listed=listRows(host,slice,manager);
-  const rows=new Map<string,HolderRow>(listed.map(([cgroup,charge])=>[cgroup,{cgroup,charge_bytes:charge,ledgered_bytes:0,unledgered_bytes:0,jobs:[]}]));
+  const rows=new Map<string,HolderRow>(listed.map(([cgroup,charge])=>[cgroup,{cgroup,charge_bytes:charge,started_bytes:0,other_bytes:0,jobs:[]}]));
   // Deepest first: a row that contains another's cgroup only takes what the inner one does not.
   const deepest=[...rows.keys()].sort((a,b)=>b.length-a.length);
   const unplaced=new Map<string,HolderJob>();
@@ -97,9 +95,9 @@ export function memoryHolders(host:HostObservations,jobs:readonly HeldJob[]):Mem
   for(const [cgroup,held] of byRow){
     const row=rows.get(cgroup)!;
     row.jobs=[...held.values()].sort((a,b)=>b.bytes-a.bytes);
-    row.ledgered_bytes=row.jobs.reduce((sum,job)=>sum+job.bytes,0);
+    row.started_bytes=row.jobs.reduce((sum,job)=>sum+job.bytes,0);
   }
-  for(const row of rows.values())row.unledgered_bytes=Math.max(0,row.charge_bytes-row.ledgered_bytes);
+  for(const row of rows.values())row.other_bytes=Math.max(0,row.charge_bytes-row.started_bytes);
   const ordered=[...rows.values()].sort((a,b)=>b.charge_bytes-a.charge_bytes||a.cgroup.localeCompare(b.cgroup));
   const notAvailable=Math.max(0,totalBytes-availableBytes);
   const charged=ordered.reduce((sum,row)=>sum+row.charge_bytes,0);
@@ -115,19 +113,19 @@ function rowName(holders:MemoryHolders,cgroup:string):string{
   const manager=MANAGER.exec(cgroup);
   return manager&&cgroup.length>manager[0].length?cgroup.slice(manager[0].length).replace(/^\//,''):cgroup.startsWith(`${holders.root}/`)?cgroup.slice(holders.root.length+1):cgroup;
 }
-/** What a row holds: unledgered, or its ledgered jobs and what is left beside them. */
+/** What a row holds: unattributed, or its started jobs and what is left beside them. */
 function rowHeld(row:HolderRow):string{
-  if(row.ledgered_bytes===0)return 'unledgered';
-  return `ledgered ${row.jobs.map(job=>`${gib(job.bytes)} ${label(job)}`).join(', ')}`+(row.unledgered_bytes>0?`; ${gib(row.unledgered_bytes)} unledgered`:'');
+  if(row.started_bytes===0)return 'unattributed';
+  return `started ${row.jobs.map(job=>`${gib(job.bytes)} ${label(job)}`).join(', ')}`+(row.other_bytes>0?`; ${gib(row.other_bytes)} unattributed`:'');
 }
 
-/** One line: the `top` rows by charge, each marked ledgered (with its jobs) or unledgered, and the remainder. */
+/** One line: the `top` rows by charge, each marked with its started jobs or unattributed, and the remainder. */
 export function describeHolders(holders:MemoryHolders,top=6):string{
   const shown=holders.rows.filter(row=>row.charge_bytes>0).slice(0,top)
-    .map(row=>`${rowName(holders,row.cgroup)} ${gib(row.charge_bytes)}${row.ledgered_bytes===0?' unledgered':`: ${rowHeld(row)}`}`);
+    .map(row=>`${rowName(holders,row.cgroup)} ${gib(row.charge_bytes)}${row.started_bytes===0?' unattributed':`: ${rowHeld(row)}`}`);
   const unplaced=holders.unplaced.map(job=>`${gib(job.bytes)} ${label(job)}`).join(', ');
   return `memory: held now, of ${gib(holders.not_available_bytes)} not available: ${shown.join(' | ')||'no cgroup holds any'}`
-    +(unplaced?` | ledgered in no listed cgroup: ${unplaced}`:'')
+    +(unplaced?` | started jobs in no listed cgroup: ${unplaced}`:'')
     +`; ${gib(holders.elsewhere_bytes)} outside these cgroups (system, kernel, caches)`;
 }
 
@@ -136,6 +134,6 @@ export function describeHolderRows(holders:MemoryHolders,top=12):string[]{
   const rows=holders.rows.filter(row=>row.charge_bytes>0).slice(0,top)
     .map(row=>`    ${gib(row.charge_bytes).padStart(10)}  ${rowName(holders,row.cgroup)}  ${rowHeld(row)}`);
   return [`  held now, of ${gib(holders.not_available_bytes)} not available:`,...rows,
-    ...holders.unplaced.map(job=>`    ${gib(job.bytes).padStart(10)}  (no listed cgroup)  ledgered ${label(job)}`),
+    ...holders.unplaced.map(job=>`    ${gib(job.bytes).padStart(10)}  (no listed cgroup)  started ${label(job)}`),
     `    ${gib(holders.elsewhere_bytes).padStart(10)}  outside these cgroups (system, kernel, caches)`];
 }

@@ -89,11 +89,12 @@ async function dryRun(root: string, sha: string, argv: string[]): Promise<number
       }
       say("the landing runs these again on the change rebased onto the newest main");
     };
-    // The tree checks, in this pool tree at its HEAD: the selection's reservation is handed on to them.
+    // The tree checks, in this pool tree at its HEAD, once the selection has ended.
     // Whatever keeps them from running here exits 3.
+    await closeSelection(hold);
     if (!tree || !registeredRunTrees(POOL_HOME, [{ path: tree }]).length) { plan(new Set()); return notRun(`they run in a task's pool tree; ${tree || process.cwd()} is not one`); }
     return await inOwnTree(tree, "dry run", signal => runTreeChecks(root, tree, sha, steps, selected.selection.estimate.seconds, signal,
-      { handover: hold, plan, inventoryPolicy: landingInventoryPolicy({ root }, base) }),
+      { plan, inventoryPolicy: landingInventoryPolicy({ root }, base) }),
       reason => { plan(new Set()); return notRun(reason); });
   } finally { await closeSelection(hold); }
 }

@@ -38,7 +38,7 @@ import { availableParallelism, homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { flagsOf, HARNESS_FILE, materialise, workspace } from "./project.ts";
-import { reserveJob } from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import { provenanceOf } from "../conformance/pin.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -206,7 +206,7 @@ let next = 0;
 const started = Date.now();
 // The checker over the test262 corpus: its memory, reserved once for the
 // whole run, by what its earlier runs held per worker.
-await reserveJob({ key: "semantic-codes", units: jobs, what: `semantic-codes over ${records.length} file(s)` }, { report: (line) => console.log(line) });
+await admitJob({ key: "semantic-codes", what: `semantic-codes over ${records.length} file(s)` }, { report: (line) => console.log(line) });
 console.log(`  checking ${records.length} file(s) with ${jobs} worker(s)`);
 await Promise.all(
   Array.from({ length: jobs }, async (_, slot) => {

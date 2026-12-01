@@ -11,7 +11,7 @@ import { homedir, setPriority } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {prepareOracles,preparedOracle,OracleCompileBudgetError,ORACLE_COMPILE_MEMORY_BYTES,type OraclePreparation} from "./oracle-batch.ts";
-import {reserveJob} from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
 import {isCommandExit} from './command-entry/main.ts';
 import {oracleIdentity} from "./oracle-services.ts";
@@ -657,7 +657,7 @@ async function main() {
   // for the whole recording, by what earlier recordings held. The measuring
   // child a named recording starts runs inside it.
   if (named || ["plan", "plan-rc", "record"].includes(mode!)) {
-    await reserveJob({ key: "record-oracles", what: `record-oracles ${named ? `${arguments_.length} fixture(s)` : mode}` },
+    await admitJob({ key: "record-oracles", what: `record-oracles ${named ? `${arguments_.length} fixture(s)` : mode}` },
       { report: line => console.error(line) });
     await withPreparedOracle(()=>{}, {entry:import.meta.url,ambient:true,owned:oracleCommandOptions(process.env,{CARGO_BUILD_JOBS:'integer',NTS_BENCH_CPUS:'measurement-cpu',NTS_CPU_EVENTS:'text',NTS_ORACLE_PLAN_BIN:'text'})});
   }

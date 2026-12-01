@@ -9,21 +9,19 @@
 // `returnedOffers`). The workers themselves never ask: what they run is
 // already counted.
 //
-// The pool's memory is the job's reservation in the machine's memory ledger
-// (memory-ledger.ts's `reserveJob`): inside a gate step, the run's; alone, its
-// own, sized by what the pool's earlier runs under its key held per worker,
-// never more than the resident run's aggregate budget, which the kernel
-// enforces anyway. No case asks for memory of its own, and while the
-// reservation is outranked no new case starts.
+// The pool's memory is its job's (job-admission.ts's `admitJob`): inside a
+// gate step, the run's; alone, its own start in the machine's line, whose
+// peak goes to its key's history. The resident run's aggregate budget is the
+// kernel's cap on it. No case asks for memory of its own.
 import { PressureError, ToolingInstrumentError } from "../gate/step-result.ts";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createFeed, type CaseToken,type FeedOffer } from "../gate/admission.ts";
-import { cgroupCharge, reserveJob, type Reservation } from "../gate/memory-ledger.ts";
+import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
+import { parseCgroupCharge as cgroupCharge } from "../gate/host-observations.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryRun, memoryCause, memoryDisposition, caseBudgetMessage, memoryEvents, type MemoryCounters, type MemoryCause } from "./worker-memory.ts";
-import {caseCohort} from '../gate/case-cohort.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {registerCaseScope,releaseToken,type TokenRelease} from '../gate/case-context.ts';
 
@@ -39,15 +37,15 @@ export type ResidentPoolOptions = {
   onRow: (row: any) => void;
   report?: (message: string) => void;
   token: CaseToken;
-  /** What the job's memory reservation is for, when the pool has to make one. */
+  /** What the job is, when the pool admits one of its own. */
   what?: string;
-  /** Its key in the scheduling history, when the pool has to make one: its earlier runs' peaks size it. */
+  /** Its key in the scheduling history, when the pool admits one of its own: where its peak goes. */
   key?: string;
   /** Reclaim a warm producer's heaps after this many completed cases. */
   recycleAfterCases?: number;
   /**
    * Reclaim them at once after a case that leaves its worker holding more
-   * than this, on the memory ledger's basis (cgroupCharge): a heavy case's
+   * than this, on the history's basis (cgroupCharge): a heavy case's
    * heaps are then neither held through the cases after it nor measured as
    * theirs. `charge` reads a worker slice's charge (its group).
    */
@@ -71,12 +69,11 @@ type Dispatch = { path: string; ordinal: number };
 type Pressure = { dispatch?: Dispatch; cause: "aggregate-pressure" | "system-pressure"; kills: number };
 
 async function round({ jobs, memory, workerBytes, command = process.execPath, args, onRow, report = () => {}, token, recycleAfterCases, recycleAboveBytes, charge = sliceCharge }: ResidentPoolOptions,
-  work: Dispatch[], isolated: boolean, reservation: Reservation, accounting:{returnedOffers:number}, indexOffset = 0): Promise<Pressure[]> {
+  work: Dispatch[], isolated: boolean, accounting:{returnedOffers:number}, indexOffset = 0): Promise<Pressure[]> {
   const exclusive = isolated || Math.min(jobs, work.length) === 1;
-  // Asked before each case, which takes far longer than the ledger's answer.
-  const stop=new AbortController(),cohort=caseCohort(reservation,process.env,stop.signal,report);
+  const stop=new AbortController();
   const queue = createFeed(work.map((_, index) => String(index)), {
-    token: (entry, signal) => token(work[Number(entry)]!.path, signal), outranked: () => reservation.outranked(),pause:cohort.pause,resume:cohort.resume,
+    token: (entry, signal) => token(work[Number(entry)]!.path, signal),
   });
   const pressure: Pressure[] = [];
   const incidents:unknown[]=[];
@@ -90,18 +87,14 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
       await returned;
       const offered=await queue.reserve({signal:stop.signal,exited:()=>stop.signal.aborted,end:()=>{}});
       if(!offered)break;
-      const leave=cohort.tryEnter();
-      if(!leave){await offered.return();continue;}
       let bound:ReturnType<MemoryRun['worker']>|undefined;
       let childClosed:Promise<void>=Promise.resolve(),draining:Promise<void>|undefined,feedFlight:Promise<unknown>=Promise.resolve();
       const drain=()=>draining??=Promise.resolve().then(async()=>{
         const failures:unknown[]=[];
         try{await childClosed;}catch(error){failures.push(error);}
         try{await returned;}catch(error){failures.push(error);}
-        let scopeDrained=true;
-        if(bound){try{bound.close();await bound.closed;}catch(error){scopeDrained=false;failures.push(error);}}
-        if(!offered.committed){try{await offered.return();}catch(error){scopeDrained=false;failures.push(error);}}
-        if(scopeDrained)leave();
+        if(bound){try{bound.close();await bound.closed;}catch(error){failures.push(error);}}
+        if(!offered.committed){try{await offered.return();}catch(error){failures.push(error);}}
         if(failures.length)throw new AggregateError(failures,'resident worker generation failed to drain');
       });
       try{
@@ -119,7 +112,7 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
         const child = spawn("systemd-run", scope.argv, { stdio: ["pipe", "pipe", "inherit"], env: scope.env });
         const stopped = new AbortController();
         let exited = false;
-        let restarting = false,priorityYield=false;
+        let restarting = false;
         let resolveClosed!:()=>void;childClosed=new Promise<void>(resolve=>{resolveClosed=resolve;});
         let completedCases = 0;
         let active: Dispatch | undefined;
@@ -207,7 +200,6 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
             const offer=await queue.reserve({
               end:()=>child.stdin.end(),exited:()=>exited||restarting,
               signal:AbortSignal.any([stopped.signal,stop.signal]),
-              yield:async()=>{priorityYield=true;restarting=true;current.stop(scope);await drain();},
             });
             if(!offer)return;
             try{await dispatch(offer);}
@@ -251,8 +243,7 @@ async function round({ jobs, memory, workerBytes, command = process.execPath, ar
           try {
             const entered = current.ready(scope);
             current.stop(scope);
-            if(priorityYield){if(active!==undefined)throw Error('priority yield attempted to stop an active case');restarting=true;}
-            else if (active !== undefined) {
+            if (active !== undefined) {
               restarting = finish(undefined,`controller exited ${signal??code}`);
             } else if (!restarting) {
               const after = current.counters();
@@ -339,21 +330,18 @@ export async function runMemoryWorkers(options: ResidentPoolOptions): Promise<Re
   let budgetBytes: number;
   try { budgetBytes = memory.effectiveBudgetBytes(); }
   catch (error) { memory.close();await memory.closed; throw error; }
-  let reservation: Reservation;
-  try {
-    reservation = await reserveJob({ key: options.key ?? "resident-workers", units: Math.max(1, options.jobs), atMostBytes: budgetBytes,
-      what: options.what ?? `resident workers for ${paths.length} case(s)` }, { report });
-  }
+  let job: JobAdmission;
+  try { job = await admitJob({ key: options.key ?? "resident-workers", what: options.what ?? `resident workers for ${paths.length} case(s)` }, { report }); }
   catch (error) { memory.close();await memory.closed; throw error; }
-  try { return await rounds(options, budgetBytes, reservation); }
-  // A reservation this pool made ends with it; one it ran inside is its job's.
-  finally { if (!reservation.inherited) { reservation.release(); await reservation.closed; } }
+  try { return await rounds(options, budgetBytes); }
+  // A job this pool started ends with it; one it ran inside is its job's.
+  finally { job.release(); await job.closed; }
 }
 
-async function rounds(options: ResidentPoolOptions, budgetBytes: number, reservation: Reservation): Promise<ResidentPoolSummary> {
+async function rounds(options: ResidentPoolOptions, budgetBytes: number): Promise<ResidentPoolSummary> {
   const { paths, jobs, report = () => {} } = options;
   const accounting={returnedOffers:0};
-  const pressure = await round(options, paths.map((path, ordinal) => ({ path, ordinal })), false, reservation,accounting);
+  const pressure = await round(options, paths.map((path, ordinal) => ({ path, ordinal })), false, accounting);
   const replays = pressure.filter((p): p is Pressure & { dispatch: Dispatch } => p.dispatch !== undefined);
   const summary: ResidentPoolSummary = {
     pressureRequeues: replays.length,
@@ -365,12 +353,12 @@ async function rounds(options: ResidentPoolOptions, budgetBytes: number, reserva
   };
   for (const { dispatch } of replays.sort((a, b) => a.dispatch.ordinal - b.dispatch.ordinal)) {
     const isolated = new MemoryRun({ budgetBytes });
-    await round({ ...options, memory: isolated, jobs: 1 }, [dispatch], true, reservation,accounting, jobs + summary.isolatedReplays);
+    await round({ ...options, memory: isolated, jobs: 1 }, [dispatch], true, accounting, jobs + summary.isolatedReplays);
     summary.isolatedReplays++;
   }
   summary.returnedOffers=accounting.returnedOffers;
   report(`resident pressure requeues: ${summary.pressureRequeues}; idle restarts ${summary.idlePressureRestarts}; aggregate kills ${summary.aggregatePressureKills}; system-wide kills ${summary.systemPressureKills}; isolated replays ${summary.isolatedReplays}; returned offers ${summary.returnedOffers}`);
-  if (paths.length > 0 && summary.pressureRequeues / paths.length > 0.05) report("resident pressure advisory: over 5% of cases needed isolated replay; review the aggregate reservation");
+  if (paths.length > 0 && summary.pressureRequeues / paths.length > 0.05) report("resident pressure advisory: over 5% of cases needed isolated replay; review the aggregate budget");
   return summary;
 }
 import {assignOwnedValues} from '../gate/environment-values.ts';

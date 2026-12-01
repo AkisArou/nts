@@ -20,7 +20,7 @@ import { executableSize, sizeToolchain, verifySizeArtifacts, type SizeObservatio
 import { EXECUTABLE_SIZE_KIND } from "./executable-size-cell.ts";
 import { readLaunchMarker } from "./launch-marker.ts";
 import { PEAK_RSS_KIND, peakRssCell, type Sized } from "./peak-rss-cell.ts";
-import { reserveJob } from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import { optionalFile } from "../gate/reader-inputs/main.ts";
 // Bun consults this configuration in the repository cwd used below.
 export const BUN_CONFIGURATION = optionalFile(new URL("../../bunfig.toml", import.meta.url));
@@ -424,7 +424,7 @@ export async function hostColumns(
 ): Promise<Hosts> {
   // Building and running a case's host columns: inside a reservation (a
   // benchmark session's), that one; alone, what this job held before.
-  await reserveJob({ key: "bench-host-columns", what: `benchmark host columns for ${name}` });
+  await admitJob({ key: "bench-host-columns", what: `benchmark host columns for ${name}` });
   const pins = pinnedComparators(root),
     directory = join(out, name + ".hosts");
   mkdirSync(directory, { recursive: true });
@@ -564,7 +564,7 @@ export async function launchColumns(root: string, name: string, out: string, nts
   if (head !== commit) throw new ToolingInstrumentError("tooling-setup", `the checkout moved to ${head.slice(0, 12)} during a session measuring ${commit.slice(0, 12)}`);
   const marker = readLaunchMarker(root, name), peak = marker.metric === "peak-rss", size = marker.metric === "executable-size";
   const tools = size ? sizeToolchain() : undefined;
-  await reserveJob({ key: "bench-host-columns", what: `benchmark launch row for ${name}` });
+  await admitJob({ key: "bench-host-columns", what: `benchmark launch row for ${name}` });
   const pins = pinnedComparators(root), directory = join(out, name + ".launch");
   rmSync(directory, { recursive: true, force: true });
   mkdirSync(directory, { recursive: true });

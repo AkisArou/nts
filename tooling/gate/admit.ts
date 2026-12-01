@@ -1,80 +1,79 @@
-// Run a command once the machine's memory ledger admits it, or say what the
-// ledger holds:
+// Run a command once the machine's line admits it, or say what the line holds:
 //
-//   node tooling/gate/admit.ts --key <name> [--workers <N> | --case <path>] [--at-most <N|8G>] [--memory-max <N|8G>] [--priority <rank>] [--what <label>] -- <command> [args...]
-//   node tooling/gate/admit.ts --bytes <N|8G> [--memory-max <N|8G>] [--priority <rank>] [--what <label>] -- <command> [args...]
+//   node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority <rank>] [--what <label>] -- <command> [args...]
 //   node tooling/gate/admit.ts --status [--json]
 //
-// With `--key`, the command reserves what its earlier runs under that key
-// were measured to hold in the scheduling history of the target
-// it runs against (memory-ledger.ts's `jobSizing`), never more than
-// `--at-most` (its own kernel cap, say). Its peak is watched while it runs
-// and added to that history once it ends, so its next run reserves by it.
-// A key binds whole-job sizing when --workers is absent, or worker sizing
-// when it is supplied. Its meaning cannot change. Every sample keeps the
-// whole peak and its measured width; worker forecasts use that width.
-// A key sized per case (step-scheduling.ts's CASE_KEYS: `hir-compare`)
-// takes `--case <path>` instead, one case of the work per admission: it
-// reserves that case's own peaks, and its peak joins that case's history,
-// so a run of many cases holds only what its running cases need. Such a
-// key refuses a call without `--case`, naming the per-case route.
-// Without an observation of its own, the job has no forecast: admission asks
-// for its live margin and the ledger follows its use until that first peak.
-// With `--bytes`, it reserves that much, and nothing is measured: the live
-// line counts only its live use's margin as its growth still to come.
+// The command waits its turn in the machine's line (live-admission.ts), at
+// its rank (`--priority`, else NTS_MEMORY_PRIORITY's, else an agent's),
+// printing a line when it starts waiting and one when it starts. It is
+// registered as a started job for as long as it runs, so the starts after it
+// count what `--key`'s earlier runs say it is still expected to take; its
+// peak, sampled while it runs, joins that key's history (step-scheduling.ts).
+// Nothing is reserved or held for it.
 //
-// It waits its turn in the ledger (./memory-ledger.ts), printing a line when
-// it starts waiting and one when it is admitted, and then *becomes* the
-// command (execve). In #1144's trial the machine's ledger only records, and
-// its turn is the live line's (./live-admission.ts): rank, then arrival, and
-// room above the start floor. The command keeps this process's pid and start time, and
-// those name the reservation's owner. So the reservation lasts exactly as long
-// as the command, however the command ends: the next decision drops it once
-// the command has exited. The command receives its signals itself, which no
-// wrapper process could promise: a wrapper either drops a signal sent only to
-// it, or passes on a second copy of one sent to its whole process group. The
-// exit status is the command's own.
+// **It runs in a slice of its own** among every rank's work, at its rank's
+// CPU weight and OOM score, bound to the unit it was started in, so stopping
+// that unit stops it (scopes/bound-slice.ts). `--memory-max` caps that slice,
+// without swap. The command runs in a scope inside the slice, in a process
+// group of its own; this process stays beside it, outside the slice, passes
+// on a SIGINT, SIGTERM or SIGHUP it receives to the command's group, and
+// exits with the command's status (128 plus the signal for a signal).
 //
-// Started inside another reservation (NTS_MEMORY_RESERVATION, set by the
-// handle of whoever reserved), it runs at once inside that one. Without
-// --priority, its priority is NTS_MEMORY_PRIORITY's, else an agent's.
+// **A command the machine's OOM killer took runs once more.** When the
+// command ends, its slice's memory events say whether the kernel killed
+// anything in it, and why (scopes/step-scope.ts's `killCause`): at the
+// slice's own `--memory-max`, or a limit inside it, the command's own
+// failure, never retried; at an enclosing cgroup's limit, not the machine's
+// either; with no limit reached, the machine ran out of memory, which is
+// infrastructure, not the command. That kill is recorded (`oom-retry` in the
+// line's log, which `--status` shows) and the command waits its turn again,
+// in its first place, and runs once more. A second machine kill is recorded
+// and ends with the command's status, named as infrastructure: it is never
+// retried again. A command ended by a signal it was passed is never retried.
 //
-// The command competes for CPU at its priority, as for memory (ranks.ts):
-// started outside `nts.slice` (an agent's shell or unit), it becomes the
-// command through systemd-run, in a scope of its own among every rank's work
-// at its rank's CPU weight, bound to the unit it was started in, so that
-// stopping that unit stops it as before (scopes/bound-slice.ts's
-// `rankedScopeArgs`). Inside `nts.slice` it already runs in a run of its rank
-// and stays where it is. `--memory-max` caps that scope's memory, without
-// swap, wherever it runs.
+// Started inside another job (JOB_ENV, set for a gate step's tools and an
+// admit.ts command's), it runs at once inside that one, registers nothing,
+// and becomes the command (execve), as its retry belongs to the job outside.
 //
-// Exit status: the command's; 125 when admit itself fails (usage, the
-// ledger, a size that can never fit), 126 when the command cannot be run, 127
-// when it is not found. A SIGINT, SIGTERM or SIGHUP while it waits withdraws
-// its request, and admit then ends by that signal.
+// With `--measurement-lock` (with-lock.sh), it also takes the measurement
+// CPUs: their queue is waited in outside the line, so a CPU wait holds nobody
+// behind it, and the CPUs are taken with the start under the line's lock.
 //
-// `--status` prints the reservations admitted (what each is for, its
-// priority, what it reserved and uses now, its owner and since when, the steps
-// or jobs it sized without a measurement of their own, and those that held
-// more than they reserved) and the queue in its order (what each request
-// asks, and how long it has waited), then who holds the machine's memory by
-// cgroup, each marked ledgered (with its jobs) or unledgered
-// (memory-holders.ts); `--json`, the same as `check.ts status
-// --json`'s envelope: version, kind ("memory") and at, numbers as numbers.
-import { accessSync, constants, existsSync, statSync, writeSync } from "node:fs";
-import {prepareCommandExec,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
+// Exit status: the command's; 125 when admit itself fails (usage, a slice
+// that cannot start), 126 when the command cannot be run, 127 when it is not
+// found. A SIGINT, SIGTERM or SIGHUP while it waits withdraws it, and admit
+// then ends by that signal.
+//
+// `--status` prints the line in its order (what each waiter is, its rank,
+// how long it has waited), the started jobs (what each holds now, its
+// measured peak and the growth still to come the line counts for it), the
+// OOM retries of the last day, and who holds the machine's memory by cgroup
+// (memory-holders.ts); `--json`, the same as `check.ts status --json`'s
+// envelope: version, kind ("memory") and at, numbers as numbers.
+import { spawn } from "node:child_process";
+import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { gib, jobSizing, ledgerStatus, parseBytes, PRIORITIES, priorityOf, rankForOom, reserve, watchPeak, type JobSizing, type LedgerStatus, type Priority } from "./memory-ledger.ts";
+import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
+import { hostObservations, type HostObservations } from "./host-observations.ts";
+import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
+  writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
+import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
-import { rankedScopeArgs } from "./scopes/bound-slice.ts";
-import { describeHolderRows } from "./memory-holders.ts";
+import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
+import { ancestorOoms, killCause, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
+import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
+import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
+import { PRIORITIES, priorityOf, rankForOom, type Priority } from "./ranks.ts";
 
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
 const RANK_WIDTH = Math.max(...PRIORITIES.map(rank => rank.length));
-const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--workers <N> | --case <path>] [--at-most <N|8G>] [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
-  + `       node tooling/gate/admit.ts --bytes <N|8G> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
+const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
   + "       node tooling/gate/admit.ts --status [--json]";
+/** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
+export const MACHINE_KILL_RUNS = 2;
+const SIGNAL_CODE: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
 
 class Refusal extends Error {
   status: number;
@@ -92,11 +91,11 @@ function say(line: string): void {
   try { writeSync(2, `${line}\n`); } catch { /* there is nowhere left to say it */ }
 }
 
-type Options = { bytes: number; job: (JobSizing & { key: string }) | null; priority: Priority; what: string; command: string; args: string[]; memoryMax?: number;
+type Options = { key: string; priority: Priority; what: string; command: string; args: string[]; memoryMax?: number;
   measurement?: { lock: string; wait: boolean; quiet: boolean } };
 
 function parse(argv: readonly string[]): Options {
-  let bytes: number | undefined, what: string | undefined, key: string | undefined, workers: number | undefined, atMost: number | undefined, memoryMax: number | undefined, unit: string | undefined;
+  let what: string | undefined, key: string | undefined, memoryMax: number | undefined;
   let priority: Priority | undefined;
   let measurementLock: string | undefined, measurementWait = false, measurementQuiet = true;
   let at = 0;
@@ -108,22 +107,13 @@ function parse(argv: readonly string[]): Options {
       if (given === undefined) throw new Refusal(`${flag} needs a value`, 125, true);
       return given;
     };
-    if (flag === "--bytes") {
-      try { bytes = parseBytes(value()); } catch (error) { throw new Refusal((error as Error).message, 125, true); }
-    } else if (flag === "--at-most") {
-      try { atMost = parseBytes(value()); } catch (error) { throw new Refusal((error as Error).message, 125, true); }
-    } else if (flag === "--memory-max") {
+    if (flag === "--memory-max") {
       try { memoryMax = parseBytes(value()); } catch (error) { throw new Refusal((error as Error).message, 125, true); }
     } else if (flag === "--measurement-lock") measurementLock = resolve(value());
     else if (flag === "--measurement-wait") measurementWait = true;
     else if (flag === "--measurement-no-quiet") measurementQuiet = false;
     else if (flag === "--key") key = value();
-    else if (flag === "--case") unit = value();
-    else if (flag === "--workers") {
-      const given = value();
-      if (!/^[1-9]\d*$/.test(given) || !Number.isSafeInteger(Number(given))) throw new Refusal(`--workers is a positive whole number, not ${given}`, 125, true);
-      workers = Number(given);
-    } else if (flag === "--priority") {
+    else if (flag === "--priority") {
       const given = value();
       if (!(PRIORITIES as readonly string[]).includes(given)) throw new Refusal(`--priority is one of ${PRIORITIES.join(", ")}, not ${given}`, 125, true);
       priority = given as Priority;
@@ -131,16 +121,10 @@ function parse(argv: readonly string[]): Options {
     else throw new Refusal(`unknown argument ${arg}; the command goes after --`, 125, true);
   }
   const [command, ...args] = argv.slice(at + 1);
-  if ((bytes === undefined) === (key === undefined)) throw new Refusal("one of --key and --bytes says what to reserve", 125, true);
-  if (key === undefined && (workers !== undefined || atMost !== undefined || unit !== undefined)) throw new Refusal("--workers, --case and --at-most size a --key", 125, true);
+  if (key === undefined) throw new Refusal("--key names the job in the scheduling history", 125, true);
   if (command === undefined || command === "") throw new Refusal("no command after --", 125, true);
   try { priority ??= priorityOf(process.env); } catch (error) { throw new Refusal((error as Error).message, 125); }
-  let job: Options["job"] = null;
-  if (key !== undefined) {
-    try { job = { key, ...jobSizing({ key, units: workers, atMostBytes: atMost, ...(unit === undefined ? {} : { case: resolve(unit) }) }) }; }
-    catch (error) { throw new Refusal((error as Error).message, 125, error instanceof TypeError); }
-  }
-  return { bytes: job?.bytes ?? bytes!, job, priority, what: what ?? [command, ...args].join(" "), command, args, ...(memoryMax === undefined ? {} : { memoryMax }),
+  return { key, priority, what: what ?? [command, ...args].join(" "), command, args, ...(memoryMax === undefined ? {} : { memoryMax }),
     ...(measurementLock === undefined ? {} : { measurement: { lock: measurementLock, wait: measurementWait, quiet: measurementQuiet } }) };
 }
 
@@ -165,48 +149,238 @@ function locate(command: string): string {
   throw seen ? new Refusal(`${command}: not executable`, 126) : new Refusal(`${command}: command not found`, 127);
 }
 
-/**
- * The admitted reservations, each one that draws on another beneath it,
- * indented, with its share of that one.
- */
-function admittedRows(admitted: LedgerStatus["admitted"], clock: (iso: string) => string): string[] {
-  const ids = new Set(admitted.map(entry => entry.id)), beneath = new Map<string, LedgerStatus["admitted"]>();
-  for (const entry of admitted) if (entry.draws_on !== null && ids.has(entry.draws_on)) beneath.set(entry.draws_on, [...beneath.get(entry.draws_on) ?? [], entry]);
-  const rows: string[] = [], shown = new Set<string>();
-  const show = (entry: LedgerStatus["admitted"][number], depth: number) => {
-    if (shown.has(entry.id)) return;
-    shown.add(entry.id);
-    const pad = "  ".repeat(depth);
-    rows.push(`    ${pad}${entry.priority.padEnd(RANK_WIDTH)} ${gib(entry.bytes).padStart(10)}, using ${gib(entry.used_bytes).padStart(10)}  `
-      + `pid ${entry.owner_pid}  since ${clock(entry.since)}${entry.live ? "" : "  (its owner has exited)"}  ${entry.what}`
-      + (entry.drawn_bytes ? `\n      ${pad}drew ${gib(entry.drawn_bytes)} of it on the reservation above` : "")
-      + (entry.unmeasured.length ? `\n      ${pad}unmeasured (${entry.liveUse ? "live use and margin" : "sized by the largest of its kind, or its share of the machine"}): ${entry.unmeasured.join(" ")}` : "")
-      + (entry.over.length ? `\n      ${pad}over (held more than it reserved): ${entry.over.join(" ")}` : ""));
-    for (const child of beneath.get(entry.id) ?? []) show(child, depth + 1);
-  };
-  for (const entry of admitted) if (entry.draws_on === null || !ids.has(entry.draws_on)) show(entry, 0);
-  // Anything left (a loop no ledger writes) is shown flat.
-  for (const entry of admitted) show(entry, 0);
-  return rows;
+/** The program and arguments that run `file`: a script without an interpreter line runs under the shell, as execvp does. */
+function invocation(file: string, args: readonly string[]): string[] {
+  const head = Buffer.alloc(4);
+  let fd: number | undefined;
+  try { fd = openSync(file, "r"); readSync(fd, head, 0, 4, 0); } catch { /* the exec says why */ } finally { if (fd !== undefined) closeSync(fd); }
+  const known = head.subarray(0, 2).toString("latin1") === "#!" || head.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  return known ? [file, ...args] : ["/bin/sh", file, ...args];
 }
 
-/** The ledger's state as a person reads it. */
-function describeStatus(status: LedgerStatus): string {
-  const { machine } = status;
+// ---------------------------------------------------------------------------
+// The machine's kills.
+// ---------------------------------------------------------------------------
+
+/** A cgroup's memory events through `host`: over its subtree, and its own limit's `oom` from memory.events.local. */
+export function cgroupEvents(host: Pick<HostObservations, "cgroupText">, group: string): MemoryEvents {
+  const count = (file: string) => {
+    const text = host.cgroupText(group, file);
+    return (name: string) => Number(new RegExp(`^${name} (\\d+)$`, "m").exec(text)?.[1] ?? NaN);
+  };
+  const all = count("memory.events"), local = count("memory.events.local");
+  const events = { max: all("max"), oom: all("oom"), oom_kill: all("oom_kill"), own_oom: local("oom") };
+  if (!Object.values(events).every(Number.isSafeInteger)) throw new Error(`${group}/memory.events lacks a memory event count`);
+  return events;
+}
+
+/** What happened in one run of the command: the events since its start, against those when it started. */
+export function runKill(before: MemoryEvents, after: MemoryEvents, ancestorsBefore: readonly (number | null)[], ancestorsAfter: readonly (number | null)[]): KillCause | null {
+  return killCause({ oom: after.oom - before.oom, oom_kill: after.oom_kill - before.oom_kill, own_oom: after.own_oom - before.own_oom }, ancestorsBefore, ancestorsAfter);
+}
+
+/** Whether a run that ended with `cause` runs again: only the machine's kill, and only while runs are left. */
+export function retriesMachineKill(cause: KillCause | null, run: number, signalled: boolean): boolean {
+  return cause === "machine" && !signalled && run < MACHINE_KILL_RUNS;
+}
+
+// ---------------------------------------------------------------------------
+// Running the command.
+// ---------------------------------------------------------------------------
+
+type Ended = { code: number | null; signal: NodeJS.Signals | null };
+const statusOf = (ended: Ended) => ended.code ?? 128 + (SIGNAL_CODE[ended.signal ?? ""] ?? 1);
+
+/** One run of the command in `slice`'s scope, in a process group of its own; resolves when it ends. */
+function runOnce(launcher: string, slice: string, program: readonly string[], env: NodeJS.ProcessEnv, onStart: (pid: number) => void): Promise<Ended> {
+  return new Promise((done, fail) => {
+    const child = spawn(launcher, ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", `--slice=${slice}`,
+      `--unit=nts-job-${randomUUID()}`, "--", ...program], { stdio: "inherit", env, detached: true });
+    child.once("error", fail);
+    child.once("spawn", () => onStart(child.pid!));
+    child.once("exit", (code, signal) => done({ code, signal }));
+  });
+}
+
+/** Waits for `joint`'s turn and takes it, inside another job: there is no line to wait in. */
+async function takeJoint(dir: string, joint: JointAdmission, signal: AbortSignal): Promise<void> {
+  for (;;) {
+    signal.throwIfAborted();
+    const lock = lockLine(dir);
+    if (lock !== null) {
+      try { if (joint.ready() && joint.acquire()) return; } finally { lock.release(); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
+/** Inside another job: take the CPUs if asked, then become the command, in a capped scope when asked. */
+async function insideJob(options: Options, file: string, joint: (JointAdmission & { close(): void }) | undefined): Promise<void> {
+  const placement = (() => {
+    try { return rankedScopeArgs(options.priority, process.env, options.memoryMax === undefined ? {} : { memoryMax: String(options.memoryMax) }); }
+    catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
+  })();
+  const launcher = placement === null ? null : locate("systemd-run");
+  const execve = process.execve?.bind(process);
+  if (execve === undefined) throw new Refusal(`node ${process.version} cannot become another program (process.execve)`, 125);
+  prepareCommandExec();
+  if (joint) {
+    const waiting = new AbortController();
+    const unregister = registerCommandCloser("measurement " + options.what, { cancel: () => waiting.abort(), close: () => { waiting.abort(); } });
+    try { await takeJoint(lineDir(), joint, waiting.signal); }
+    catch (error) { joint.close(); if (waiting.signal.aborted) return; throw error; }
+    finally { unregister(); }
+  }
+  rankForOom(options.priority, say);
+  const program = invocation(file, options.args);
+  try {
+    if (placement !== null) execve(launcher!, ["systemd-run", ...placement, ...program], process.env);
+    else execve(program[0]!, [program[0] === "/bin/sh" ? "sh" : options.command, ...program.slice(1)], process.env);
+  } catch (error) {
+    joint?.close();
+    throw new Refusal(`cannot run ${options.command}: ${(error as Error).message}`, 126);
+  }
+}
+
+async function main(argv: readonly string[]): Promise<number | undefined> {
+  if (argv[0] === "--status") { status(argv); return undefined; }
+  const options = parse(argv);
+  const file = locate(options.command);
+  const joint = options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
+  if (process.env[JOB_ENV]) { await insideJob(options, file, joint); return undefined; }
+  const launcher = locate("systemd-run");
+  const env = process.env, host = hostObservations(env), dir = lineDir(env);
+  let owner: string;
+  try { owner = requireOwnUnit(); } catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
+  const peakBytes = keyPeak(options.key, env);
+  rankForOom(options.priority, say);
+  const waiting = new AbortController();
+  let child: number | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
+  const id = randomUUID();
+  let entry: StartedJob | undefined;
+  const cleanup = () => {
+    let peak = 0;
+    try { peak = sampler?.stop() ?? 0; } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
+    sampler = undefined;
+    leaveStarted(dir, id);
+    joint?.close();
+    if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
+    if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
+  };
+  let ended: Promise<unknown> = Promise.resolve();
+  const unregister = registerCommandCloser("admission " + options.what, {
+    cancel: reason => {
+      waiting.abort();
+      if (reason.kind !== "signal" || child === undefined) return;
+      // The command runs in a group of its own: a signal to this process reaches it only from here.
+      signalled = true;
+      try { process.kill(-child, reason.signal); } catch { /* it has ended */ }
+    },
+    close: () => { waiting.abort(); },
+    closed: async () => { await ended; cleanup(); },
+  });
+  try {
+    const name = newToolingSlice(false, env, options.priority);
+    let group: string;
+    try { group = startBoundSlice(name, owner, { rank: options.priority, ...(options.memoryMax === undefined ? {} : { max: options.memoryMax }) }); }
+    catch (error) { throw new Refusal(`cannot start the command's slice ${name}: ${(error as Error).message}`, 125); }
+    slice = name;
+    entry = startedEntry(id, { key: options.key, what: options.what }, options.priority, { cgroup: group }, peakBytes);
+    const childEnv = { ...env, [JOB_ENV]: id, NTS_TOOLING_SLICE: name };
+    let arrived: number | undefined;
+    for (let run = 1; ; run++) {
+      let start;
+      try {
+        start = await admitLive({ rank: options.priority, what: options.what, dir, host, key: options.key, id, report: say, signal: waiting.signal,
+          commit: () => writeStarted(dir, entry!), ...(joint ? { joint } : {}), ...(arrived === undefined ? {} : { arrived }) });
+      } catch (error) {
+        if (waiting.signal.aborted) return undefined;
+        throw error;
+      }
+      arrived = start.arrived;
+      sampler ??= samplePeak({ cgroup: group }, options.key, env, say);
+      const before = cgroupEvents(host, group), ancestorsBefore = ancestorOoms(host, group);
+      const running = runOnce(launcher, name, invocation(file, options.args), childEnv, pid => { child = pid; });
+      ended = running.catch(() => {});
+      let result: Ended;
+      try { result = await running; }
+      catch (error) { throw new Refusal(`cannot run ${options.command}: ${(error as Error).message}`, 126); }
+      finally { child = undefined; }
+      let cause: KillCause | null = null;
+      try { cause = runKill(before, cgroupEvents(host, group), ancestorsBefore, ancestorOoms(host, group)); }
+      catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill is named: ${String(error)}`); }
+      if (cause === "machine") {
+        const retry = retriesMachineKill(cause, run, signalled);
+        appendLog(dir, { kind: "oom-retry", id, key: options.key, what: options.what, rank: options.priority, run, retried: retry,
+          status: statusOf(result), cgroup: group }, say);
+        if (!retry) {
+          say(`admit: ${options.what} was killed by the machine's OOM killer ${run === 1 ? "" : "again "}with no memory limit reached (infrastructure); `
+            + (signalled ? "it was being stopped, so it is not run again" : "not retried again"));
+          return statusOf(result);
+        }
+        say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
+        leaveStarted(dir, id);
+        continue;
+      }
+      return statusOf(result);
+    }
+  } finally {
+    // The closer drains on the owner's own exit; a direct return drains here.
+    unregister();
+    cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// --status.
+// ---------------------------------------------------------------------------
+
+export type LineStatus = {
+  version: 1; kind: "memory"; at: string; line_dir: string;
+  machine: { total_bytes: number; available_bytes: number };
+  line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
+  started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null; to_come_bytes: number }[];
+  oom_retries: Record<string, unknown>[];
+  holders: MemoryHolders | { unavailable: string };
+};
+
+/** The line, its started jobs, the last day's OOM retries and who holds the machine's memory. */
+export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
+  const host = hostObservations(env), dir = lineDir(env), now = host.wallNow();
+  const started = readStarted(dir).map(job => {
+    let charge: number | null = null;
+    try { charge = jobCharge(job.measure, host); } catch { /* gone as it was read */ }
+    return { job, charge };
+  });
+  let holders: LineStatus["holders"];
+  try {
+    const jobs: HeldJob[] = started.map(({ job, charge }) => ({ id: job.id, what: job.what, priority: job.rank,
+      parts: [{ group: "cgroup" in job.measure ? job.measure.cgroup : null, bytes: charge ?? 0 }] }));
+    holders = memoryHolders(host, jobs);
+  } catch (error) { holders = { unavailable: error instanceof Error ? error.message : String(error) }; }
+  const machine = host.memory();
+  return { version: 1, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
+    machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
+    line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
+    started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
+      charge_bytes: charge, peak_bytes: job.peakBytes, to_come_bytes: jobGrowth(job, charge ?? 0) })),
+    oom_retries: recentOomRetries(dir, now - 24 * 3_600_000),
+    holders };
+}
+
+/** The status as a person reads it. */
+function describeStatus(status: LineStatus): string {
   const clock = (iso: string) => iso.slice(11, 19);
   const lines = [
-    `memory ledger ${status.ledger} at ${status.at}`,
-    `  machine: ${gib(machine.total_bytes)}, ${gib(machine.available_bytes)} available; ${gib(status.pending_bytes)} promised to running jobs, `
-      + `${gib(machine.floor_bytes)} kept for the system; room for ${gib(Math.max(0, status.room_bytes))}`,
-    `  admitted (${status.admitted.length})${status.admitted.length ? ":" : ": none"}`,
-    ...admittedRows(status.admitted, clock),
-    `  waiting (${status.waiting.length})${status.waiting.length ? ":" : ": none"}`,
-    ...status.waiting.map((entry, at) => `    ${String(at + 1).padStart(2)}. ${entry.priority.padEnd(RANK_WIDTH)} ${entry.grows === null ? "" : "grows by "}${gib(entry.bytes)}  `
-      + `waited ${Math.round(entry.waited_s)} s  pid ${entry.waiter_pid}${entry.live ? "" : "  (gone)"}  ${entry.what}`),
-    // The trial's live line, where it decides (#1144); a ledger whose queue decides has none.
-    ...(status.admission === "live" ? [`  admission: the live line decides; the ledger only records what it would have held`,
-      `  live line (${status.line.length})${status.line.length ? ":" : ": none"}`] : []),
+    `machine line ${status.line_dir} at ${status.at}`,
+    `  machine: ${gib(status.machine.total_bytes)}, ${gib(status.machine.available_bytes)} available`,
+    `  waiting (${status.line.length})${status.line.length ? ":" : ": none"}`,
     ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
+    `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
+    ...status.started.map(job => `    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
+      + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}, ${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`),
+    `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
+    ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";
@@ -215,82 +389,16 @@ function describeStatus(status: LedgerStatus): string {
 function status(argv: readonly string[]): void {
   const extra = argv.filter(arg => arg !== "--status" && arg !== "--json");
   if (extra.length) throw new Refusal(`--status takes only --json, not ${extra.join(" ")}`, 125, true);
-  const state = ledgerStatus();
+  const state = lineStatus();
   // To fd 1 itself, as `say` writes fd 2: a status reader may be a pipe.
   writeSync(1, argv.includes("--json") ? `${JSON.stringify(state, null, 2)}\n` : describeStatus(state));
 }
 
-async function main(argv: readonly string[]): Promise<void> {
-  if (argv[0] === "--status") return status(argv);
-  const options = parse(argv);
-  const file = locate(options.command);
-  // Where the command will run, settled before it waits: a shell outside any
-  // user-manager unit is refused now, not after its turn came.
-  const placement = (priority: Priority, env: NodeJS.ProcessEnv) => {
-    try { return rankedScopeArgs(priority, env, options.memoryMax === undefined ? {} : { memoryMax: String(options.memoryMax) }); }
-    catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
-  };
-  const launcher = placement(options.priority, process.env) === null ? null : locate("systemd-run");
-  const execve = process.execve?.bind(process);
-  if (execve === undefined) throw new Refusal(`node ${process.version} cannot become another program (process.execve)`, 125);
-  // Node ignores SIGPIPE and SIGXFSZ, and execve keeps a signal ignored while
-  // it returns a caught one to its default. Catching both here gives the
-  // command the dispositions it would have had had it been started directly.
-  prepareCommandExec();
-  const waiting = new AbortController();
-  let stoppedBy: NodeJS.Signals | undefined;
-  let reservation: Awaited<ReturnType<typeof reserve>>|undefined;
-  const joint = options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
-  const cleanup = () => joint?.close();
-  let setupComplete!:()=>void;
-  const setupClosed=new Promise<void>(resolve=>{setupComplete=resolve;});
-  const unregister=registerCommandCloser('admission '+options.what,{
-    cancel:reason=>{if(reason.kind==='signal')stoppedBy??=reason.signal;waiting.abort();},
-    close:()=>{waiting.abort();reservation?.release();cleanup();},
-    closed:async()=>{await setupClosed;await reservation?.closed;},
-  });
-  try{
-  try {
-    reservation = await reserve({ bytes: options.bytes, what: options.what, priority: options.priority,
-      liveUse: options.job?.basis === "live",
-      // --bytes states a size; the live line trusts only a measured forecast.
-      declared: options.job === null,
-      unmeasured: options.job && options.job.basis !== "measured" ? [options.job.key] : [] },
-      // A keyed job's peak watcher outlives this process, which becomes the command: it follows the start (memory-watch.ts).
-      { report: say, signal: waiting.signal, joint, followed: options.job !== undefined });
-  } catch (error) {
-    cleanup();
-    if (stoppedBy === undefined) throw error;
-    // The entry owns the signal status after this withdrawal is complete.
-    return;
+runAsCommand(import.meta.url, async () => {
+  try { return await main(process.argv.slice(2)); }
+  catch (error: unknown) {
+    say(`${error instanceof MeasurementBusy ? "" : "admit: "}${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof Refusal && error.usage) say(USAGE);
+    return error instanceof Refusal || error instanceof MeasurementBusy ? error.status : 125;
   }
-  // Watched from outside: this process becomes the command, ranked for the
-  // OOM killer by its priority (memory-ledger.ts's OOM_SCORE).
-  if (options.job && !reservation.inherited) watchPeak(reservation, options.job);
-  rankForOom(priorityOf(reservation.env), say);
-  const env = { ...process.env, ...reservation.env };
-  // At the reservation's own priority: an inherited one's is its ancestor's.
-  const scope = launcher === null ? null : placement(priorityOf(reservation.env), env);
-  let failure: unknown;
-  // The shell keeps this pid, validates the lock's owner and owns its EXIT trap.
-  // On success no JS callback survives; on exec failure cleanup remains ours.
-  // systemd-run keeps this pid too: it moves itself into the scope and execs.
-  try { if (scope !== null) execve(launcher!, ["systemd-run", ...scope, file, ...options.args], env); else execve(file, [options.command, ...options.args], env); }
-  catch (error) { failure = error; }
-  if (scope === null && (failure as NodeJS.ErrnoException).code === "ENOEXEC") {
-    // A script without an interpreter line: what execvp does, the shell runs it.
-    try { execve("/bin/sh", ["sh", file, ...options.args], env); }
-    catch (error) { failure = error; }
-  }
-  throw new Refusal(`cannot run ${options.command}: ${(failure as Error).message}`, 126);
-  }finally{
-    try{reservation?.release();cleanup();await reservation?.closed;}
-    finally{setupComplete();unregister();}
-  }
-}
-
-runAsCommand(import.meta.url,async()=>{try{await main(process.argv.slice(2));return undefined;}catch(error:unknown){
-  say(`${error instanceof MeasurementBusy ? "" : "admit: "}${error instanceof Error ? error.message : String(error)}`);
-  if (error instanceof Refusal && error.usage) say(USAGE);
-  return error instanceof Refusal || error instanceof MeasurementBusy ? error.status : 125;
-}});
+});

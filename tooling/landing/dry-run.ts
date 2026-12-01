@@ -15,7 +15,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostObservations } from "../gate/host-observations.ts";
-import type { Reservation } from "../gate/memory-ledger.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { STEPS } from "../gate/step-table.mjs";
 import { LANDING_HOME } from "./layout.ts";
@@ -54,8 +53,6 @@ export function describeTreeChecks(ran: Ran, read: (path: string) => string = pa
 export type TreeCheckOptions = {
   runSteps?: typeof runLanding; home?: string; owned?: Record<string, string>; caller?: NodeJS.ProcessEnv;
   inventoryPolicy?: InventoryPolicy;
-  /** The selection's reservation, handed on to the run's first request (run.ts). */
-  handover?: Reservation;
   /** Told, before anything runs, which steps will run now: none when the tree refuses them. */
   plan?: (runs: ReadonlySet<string>) => void;
 };
@@ -87,7 +84,6 @@ export async function runTreeChecks(root: string, tree: string, commit: string, 
       tree, target: join(tree, "target"), run, commit, steps, priority: "agent", signal, env,
       failFast: false, ceiling: landingCeiling(estimate_s),
       ...(options.inventoryPolicy ? { inventoryPolicy: { ...options.inventoryPolicy, emit: false } } : {}),
-      ...(options.handover ? { handover: options.handover } : {}),
       ...(options.owned ? { owned: options.owned } : {}),
       hold: reason => say(`held: ${reason}`),
     });

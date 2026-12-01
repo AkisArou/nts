@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import {diskDevice,type DiskSpace,type HostObservations} from '../gate/host-observations.ts';
-import {reserveJob} from '../gate/memory-ledger.ts';
+import { admitJob } from '../gate/job-admission.ts';
 import {assertStateVersion,assertWritableState} from '../gate/state-version.ts';
 import {sharedCheckout} from '../landing/git.ts';
 import {layout} from './layout.ts';
@@ -158,7 +158,7 @@ export const ntsCacheName=(name:string)=>/^nts(?:[-_.]|$)/.test(name);
 async function main(file:string):Promise<void>{
   const capacity=new DiskCapacity({pool:null});
   const deadline=capacity.host.now()+WALK_BUDGET_MS;
-  const job=await reserveJob({key:'disk-census',what:'daily disk census'},{report:console.log});
+  const job=await admitJob({key:'disk-census',what:'daily disk census'},{report:console.log});
   try{
     const cache=join(homedir(),'.cache'),repo=process.cwd();
     const paths=[sharedCheckout(repo),...readdirSync(cache).filter(ntsCacheName).map(name=>join(cache,name))];

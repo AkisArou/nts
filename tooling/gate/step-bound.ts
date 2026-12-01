@@ -57,7 +57,7 @@ export const LANDING_CEILING_FLOOR_S = 15 * 60;
 export type StepBound = { seconds: number; basis: "stated" | "derived" | "ceiling" };
 export type BoundRow = { name: string; bound?: number; treeOnly?: boolean };
 
-export type BoundWait = "memory" | "priority" | "slots" | "frontends" | "disk";
+export type BoundWait = "memory" | "slots" | "frontends" | "disk";
 
 /** A gate-owned admission wait, with no case executing, consumes no execution
  * budget. A script without a pending request still consumes it, as does a
@@ -66,22 +66,17 @@ export type BoundWait = "memory" | "priority" | "slots" | "frontends" | "disk";
  * fixed step can declare; an elastic step's case holding a token still
  * consumes the budget through it. Its CPU still spends the CPU bound, and a
  * landing's ceiling and the full check's run bound still spend its time,
- * since what holds the disk may never end on its own. */
+ * since what holds the disk may never end on its own. `memory` is a wait in
+ * the machine's line, which only a run as a whole declares (the full check's
+ * run bound): a step starts only once the line has let it. */
 export function stepBoundWait(state: {
-  elastic: boolean; held: number; outranked: boolean; requests: Iterable<number>;
-  freeSlots: number; freeFrontends: number; freeBytes: number; disk: boolean;
+  elastic: boolean; held: number; requests: boolean;
+  freeSlots: number; freeFrontends: number; disk: boolean;
 }): BoundWait | undefined {
   if (state.disk && (!state.elastic || state.held === 0)) return "disk";
-  if (!state.elastic || state.held > 0) return;
-  if (state.outranked) return "priority";
-  let waitingForMemory = false;
-  for (const bytes of state.requests) {
-    if (state.freeSlots <= 0) return "slots";
-    if (state.freeFrontends <= 0) return "frontends";
-    if (bytes <= state.freeBytes) return;
-    waitingForMemory = true;
-  }
-  if (waitingForMemory) return "memory";
+  if (!state.elastic || state.held > 0 || !state.requests) return;
+  if (state.freeSlots <= 0) return "slots";
+  if (state.freeFrontends <= 0) return "frontends";
 }
 
 /** A cgroup's CPU counters at one moment: what it ran (cpu.stat usage_usec)
@@ -123,8 +118,8 @@ const LIMIT_ORDER: readonly ProgressLimit[] = ["execution_s", "stall_s", "lifecy
  * **The one bound owner** of gate work: a step's execution budget
  * (run.mjs) and the full check's run bound (full-check/measure-command.ts).
  * Each interval between observations is the state the previous observation
- * named. A declared wait (the ledger's memory or priority, the runner's slots
- * or frontends) spends nothing. Otherwise, given CPU samples of the work's
+ * named. A declared wait (the machine's line, the runner's slots or
+ * frontends, a disk wait) spends nothing. Otherwise, given CPU samples of the work's
  * cgroup, the time it was runnable but given no CPU is CPU lost to other
  * work, which a higher rank takes by design (ranks.ts), and spends nothing
  * either; the rest is used, and what of it the work did not run is stalled.
@@ -203,7 +198,7 @@ const seconds = (value: number) => Math.round(value);
 /** What a bound measured, in words: the progress a held reason names. */
 export function progressSummary(state: ProgressState): string {
   const waits = Object.entries(state.waited_s).filter(([, value]) => value > 0)
-    .map(([kind, value]) => `${seconds(value)} s ${kind === "priority" ? "behind higher-ranked work" : `for ${kind}`}`);
+    .map(([kind, value]) => `${seconds(value)} s for ${kind}`);
   return `in ${seconds(state.wall_s)} s it ran ${state.cpu_s.toFixed(1)} cpu-s, lost ${seconds(state.cpu_lost_s)} s to higher-ranked CPU work`
     + `${waits.length ? `, waited ${waits.join(", ")}` : ""} and stalled ${seconds(state.stalled_s)} s`;
 }

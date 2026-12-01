@@ -47,12 +47,6 @@
   "tooling/gate/case-memory-broker.ts": {
     "user-manager": 2
   },
-  "tooling/gate/memory-ledger.ts": {
-    "user-manager": 1
-  },
-  "tooling/gate/memory-watch-scope.ts": {
-    "user-manager": 2
-  },
   "tooling/gate/rank-slices.ts": {
     "user-manager": 1
   },

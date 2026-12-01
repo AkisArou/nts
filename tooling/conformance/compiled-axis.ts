@@ -2,7 +2,7 @@
 import {existsSync,mkdirSync,readFileSync,readdirSync,writeFileSync} from "node:fs";
 import {dirname,join,resolve} from "node:path";
 import {activeCommand,commandMemoryFailure,CommandNotMeasuredError} from "../gate/active-command.ts";
-import {reserveJob} from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
 import {ToolingInstrumentError,PressureError,CaseBudgetError} from "../gate/step-result.ts";
 import {memoryEvents} from "../census/worker-memory.ts";
 import {reportCheckFailure,checkFailurePolicy} from "../differential/check-report.ts";
@@ -17,7 +17,7 @@ const modules=selected.length?selected:readdirSync(join(root,"runtime/node")).fi
 // Building the runtime's node modules as addons and running node's tests on
 // them: their memory, reserved once for every module by what earlier runs
 // held, and the processes this starts run inside it.
-const reservation=await reserveJob({key:"compiled-axis",what:`compiled axis over ${modules.length} node module(s)`});
+const reservation=await admitJob({key:"compiled-axis",what:`compiled axis over ${modules.length} node module(s)`});
 const env=nodeEnvironment(process.env,{NTS_ADDON_OUT:out,...reservation.env});
 writeFileSync(join(out,"axis.environment.json"),JSON.stringify(env,null,2)+"\n");
 const incomplete:unknown[]=[];

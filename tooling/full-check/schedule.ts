@@ -1,7 +1,7 @@
 // Wide runs follow verified during idle time, at most once per minimum gap.
 // A completed run of the same verified ending after the nightly slot answers
 // that night. All dates and observations come from the caller.
-import type { Priority } from "../gate/memory-ledger.ts";
+import type { Priority } from "../gate/ranks.ts";
 import type { RunRecord } from "./state.ts";
 
 export type Schedule = { nightly: string };
@@ -26,9 +26,9 @@ function at(day: Date, clock: string): Date {
 
 export type WideDecision = { due: "nightly" | "advanced" | null; waiting: string | null };
 
-export function wideMemoryWaiter(waiting: readonly { priority: Priority; live: boolean; what: string }[]): string | null {
-  const first = waiting.find(entry => entry.live && entry.priority !== "full-check");
-  return first ? `${first.priority} memory request waits: ${first.what}` : null;
+export function wideMemoryWaiter(waiting: readonly { rank: Priority; what: string }[]): string | null {
+  const first = waiting.find(entry => entry.rank !== "full-check");
+  return first ? `${first.rank} job waits in the machine's line: ${first.what}` : null;
 }
 
 /** Eligibility does not consume a start: only the actual run changes last. */

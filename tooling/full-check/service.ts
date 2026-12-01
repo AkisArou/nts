@@ -81,7 +81,9 @@ import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
-import { readLedger, reserveJob, type Priority } from "../gate/memory-ledger.ts";
+import { admitJob } from "../gate/job-admission.ts";
+import { alive, lineDir, readLine } from "../gate/live-admission.ts";
+import type { Priority } from "../gate/ranks.ts";
 import {nodeToolchain} from '../gate/toolchain.ts';
 import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
@@ -1965,7 +1967,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
     gate: pinnedGate(layout, ROOT, stamp),
     queue: landingQueue(),
     landedTimes,
-    memoryWaiter: () => wideMemoryWaiter(readLedger().waiting),
+    memoryWaiter: () => wideMemoryWaiter(readLine(lineDir(), alive)),
     restartTarget: () => handoff.aborted ? String(handoff.reason) : null,
     reaches: (base, tip, steps) => rangeReaches(git, base, tip, steps),
     reachEach: (base, tip, commits) => rangeReachEach(git, base, tip, commits),
@@ -2144,14 +2146,13 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
 
 const minutes = (seconds: number) => `${Math.round(seconds / 60)} min`;
 
-/** The live measurement in a line: its progress against its bounds, and what its own waiting request is queued behind. */
+/** The live measurement in a line: its progress against its bounds, and what of it waits in its own line. */
 export function measurementText(m: NonNullable<FullCheckStatus["measurement"]>): string {
   const waits = Object.entries(m.waited_s).filter(([, value]) => value > 0).map(([kind, value]) => `${kind} ${Math.round(value)} s`);
   return `${m.run}${m.rank === undefined ? "" : ` (${m.rank} rank)`}: ran ${m.cpu_s.toFixed(0)}${m.bounds.cpu_s === null ? "" : ` of ${m.bounds.cpu_s}`} cpu-s in ${Math.round(m.wall_s)} s, `
     + `stalled ${Math.round(m.stalled_s)} of ${m.bounds.stall_s} s${m.bounds.lifecycle_s === null ? "" : `, outside steps ${Math.round(m.outside_s)} of ${m.bounds.lifecycle_s} s`}`
     + `, lost ${Math.round(m.cpu_lost_s)} s to higher-ranked CPU work${waits.length ? `, waited ${waits.join(", ")}` : ""}`
-    + `${!m.waiting ? "" : m.waiting.kind === "priority" ? `; it yields to ${m.waiting.what} (${m.waiting.priority}, ${m.waiting.id}), which waits on other work's memory`
-      : `; its request ${m.waiting.what} (${m.waiting.id}) waits ${m.waiting.behind ? `behind ${m.waiting.behind.what} (${m.waiting.behind.priority}, ${m.waiting.behind.id})` : "for room"}`}`
+    + `${!m.waiting ? "" : `; its ${m.waiting.what} (${m.waiting.id}) waits in its line`}`
     + `${m.waiting ? ` since ${m.waiting.observed_since}${m.waited_now_s === null ? "" : `, ${minutes(m.waited_now_s)}`}` : ""}`
     + `${m.disk ? `; ${describeDiskWait(m.disk)}, since ${m.disk.observed_since}` : ""}`;
 }
@@ -2356,7 +2357,7 @@ async function main(argv: readonly string[]): Promise<number> {
       const selected = countWithController(layout);
       if (selected !== null) return selected;
     } else if (ROOT !== layout.controllerRun) throw Error("the hourly count runs only in its installed controller trees");
-    const job=await reserveJob({key:'full-check-count',what:'hourly full-check count'},
+    const job=await admitJob({key:'full-check-count',what:'hourly full-check count'},
       {env:{...launcherEnvironment(),CARGO_TARGET_DIR:layout.target,NTS_MEMORY_PRIORITY:'full-check'},report:stamp});
     try{countOnce(countEffects(layout));}
     finally{job.release();await job.closed;}

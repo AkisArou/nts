@@ -16,7 +16,7 @@ import {gateCommand,gateCpus,inheritedCpus} from './affinity.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {hostObservations} from './host-observations.ts';
 import {infrastructureProbe} from './infrastructure-probe.ts';
-import {reserveJob} from './memory-ledger.ts';
+import { admitJob } from './job-admission.ts';
 import {finishRunTemporary} from './run-temporary.ts';
 import {requireOwnUnit,startBoundSlice} from './scopes/bound-slice.ts';
 import {cpuControls} from './scopes/cpu-limits.ts';
@@ -110,7 +110,7 @@ async function round(directory:string):Promise<number>{
   const planned=gateEnvironment(process.env,{run:join(directory,'environment'),oracleRoot:ROOT,owned:{NTS_MEMORY_PRIORITY:'agent'}});
   // Disk first: a wait for disk never holds the experiment's memory reservation.
   await new DiskCapacity({env:planned.env}).admit(join(ROOT,'target'),'the tooling-load experiment');
-  const job=await reserveJob({key:'tooling-load',what:'tooling suite under synthetic CPU load'},{env:planned.env});
+  const job=await admitJob({key:'tooling-load',what:'tooling suite under synthetic CPU load'},{env:planned.env});
   let good=false,acquired=false,childClosed:Promise<{status:number|null;signal:NodeJS.Signals|null}>|undefined;
   let status=2,primary:unknown,outcome:Record<string,unknown>|undefined;
   let configuration:ReturnType<typeof cargoConfiguration>|undefined;

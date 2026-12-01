@@ -29,21 +29,16 @@
 //          baseline, or a cost that is what its build cache lacks
 //   ownTemporary  the step has a temporary of its own in the run's
 //          registered temporary, which the runner admits by statfs against
-//          its filesystem's floor (admission.ts) before its slots and memory
-//          and names to the step (NTS_GATE_STEP_DISK). Nothing sizes it. Only
+//          its filesystem's floor (admission.ts) before its slots and its
+//          start in the machine's line, and names to the step (NTS_GATE_STEP_DISK). Nothing sizes it. Only
 //          a fixed step may declare one (stepTableProblem)
-//   memoryPhases  ordered phases of a fixed step. After joining the previous
-//          phase's work, the step waits for the runner to admit the next phase.
-//   bootstrapCaseMemory  use an elastic step's measured token forecast for
-//          a case until that case has a measured forecast of its own.
 //   doc    what it proves, for the summary's reader
 //
-// No row says how much memory its step needs: what the run reserves for a
-// step is what the step was measured to hold in its target's scheduling
-// history (step-scheduling.ts), per token for an elastic step.
+// No row says how much memory its step needs: what a step holds is measured
+// in its target's scheduling history (step-scheduling.ts), per token for an
+// elastic step, and bounds its runaways (run.mjs, "Memory").
 // ---------------------------------------------------------------------------
 import { statedBoundProblem } from "./step-bound.ts";
-import { KEY } from "./step-scheduling.ts";
 
 export const STEPS = [
   // Its history is the last build's, which a warm cache makes seconds; a cold
@@ -138,7 +133,7 @@ export const STEPS = [
   // The same tests under the file observer: wide, so its bound is its own.
   // Its capture's first claim, before any run of it is measured: it held
   // 4.8 GiB at 1e421fac88 with its validation reports beside it (#761 record).
-  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 5400, memoryPhases: ["traced-tests", "coverage"], ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
+  { name: "rust-inputs", slots: 8, min: 4, lock: "cargo", after: ["build"], bound: 5400, ownTemporary: true, doc: "a change to every tracked file a Rust test opens owes the tests",
     capabilities: ["jvm"],
   },
   { name: "corpus", slots: 8, min: 4, nts: true, fe: true, doc: "invalid HIR 0, uncompilable C 0, unverifiable class 0",
@@ -151,7 +146,7 @@ export const STEPS = [
   // Each benchmark row's count holds a token: one nts-bench --count of its
   // own build directory (native-counts.ts). Its bound is stated until a
   // committed baseline derives one.
-  { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, bootstrapCaseMemory: true, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
+  { name: "native-counts", bound: 5400, elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "every benchmark row's nts C and nts LLVM instruction counts stay inside their band of verified's" },
   { name: "example-refusals", elastic: true, slots: 8, min: 2, nts: true, fe: true, doc: "per-example refusal counts match the table" },
   { name: "config", slots: 1, treeOnly: true, doc: "nts.config.ts files coherent" },
   { name: "react-sources", slots: 1, doc: "vendored React sources match the manifest" },
@@ -221,15 +216,7 @@ export function stepPrerequisites(step) {
 export function stepTableProblem(steps = STEPS) {
   for (const s of steps) { const problem = statedBoundProblem(s); if (problem) return problem; }
   for (const row of steps) {
-    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean, memoryPhases?: string[], bootstrapCaseMemory?: unknown }} */ (row);
-    if (s.bootstrapCaseMemory !== undefined && (s.bootstrapCaseMemory !== true || !s.elastic)) {
-      return `${s.name} declares bootstrapCaseMemory, which must be true and belongs to an elastic step`;
-    }
-    const phases = s.memoryPhases;
-    if (phases !== undefined && (s.elastic || !Array.isArray(phases) || phases.length < 2 ||
-        new Set(phases).size !== phases.length || !phases.every(phase => typeof phase === "string" && KEY.test(phase)))) {
-      return `${s.name}: memory phases require a fixed step and at least two distinct phase names`;
-    }
+    const s = /** @type {{ name: string, ownTemporary?: unknown, elastic?: boolean }} */ (row);
     if (s.ownTemporary === undefined) continue;
     if (s.ownTemporary !== true) return `${s.name} declares ownTemporary as ${String(s.ownTemporary)}; it is true or absent`;
     if (s.elastic) return `${s.name} declares a temporary of its own, which only a fixed step's runner can admit before its start`;

@@ -1,15 +1,16 @@
-// The memory owner of one tokened case. Forecasts decide admission; the
-// independent hard cap decides whether the case exhausted its budget.
+// The memory owner of one tokened case: its identity, the kernel caps of the
+// worker scopes it runs in, and what it held. Nothing sizes a case or waits
+// for its memory; its hard cap decides whether it exhausted its budget.
 import {isAbsolute,relative,resolve} from 'node:path';
-import {caseMemoryKey,caseReservation,peakReservation,type CaseIdentity,type CaseHistory,type CaseObservation} from './step-scheduling.ts';
 import {CgroupDeparted} from './host-observations.ts';
 
+/** A case, by step, backend and path: compiler and content identities never enter it. */
+export type CaseIdentity={step:string;backend:string;path:string};
+/** A case's printable key. */
+export function caseMemoryKey(identity:CaseIdentity):string{return JSON.stringify([identity.step,identity.backend,identity.path]);}
+
 export type CaseMemoryMeter={charge():number;peak():number;close():void};
-export type CaseMemoryEffects={
-  history(step:string):CaseHistory;
-  completed(step:string,observation:CaseObservation):void;
-  open(group:string):CaseMemoryMeter;
-};
+export type CaseMemoryEffects={open(group:string):CaseMemoryMeter};
 
 /** Content and compiler identities are deliberately absent: a new compiler
  * still needs the memory the same case held on the preceding compiler. */
@@ -38,22 +39,14 @@ const contains=(parent:string,child:string)=>child===parent||child.startsWith(pa
 export class CaseMemoryLease {
   readonly identity:CaseIdentity;
   readonly key:string;
-  readonly forecast:number|undefined;
-  readonly #bootstrapBytes:number;
   #effects:CaseMemoryEffects;
   #scopes=new Map<string,{cap:number;meter:CaseMemoryMeter}>();
   #charge=0;
   #peak=0;
   #closed=false;
-  constructor(identity:CaseIdentity,effects:CaseMemoryEffects,bootstrapBytes=0){
+  constructor(identity:CaseIdentity,effects:CaseMemoryEffects){
     this.identity=identity;this.key=caseMemoryKey(identity);this.#effects=effects;
-    this.forecast=caseReservation(effects.history(identity.step),this.key);
-    this.#bootstrapBytes=bootstrapBytes;
   }
-  /** Seed an unmeasured case when its step has a measured forecast. Live use
-   * and margin can outgrow either forecast. */
-  get bytes(){return Math.max(this.forecast??this.#bootstrapBytes,peakReservation([Math.max(1,this.#charge)]));}
-  get measured(){return this.forecast!==undefined;}
   get closed(){return this.#closed;}
   get charge(){return this.#charge;}
   get peak(){return this.#peak;}
@@ -104,11 +97,10 @@ export class CaseMemoryLease {
   #discard(group:string):void{
     for(const [path,scope] of this.#scopes)if(contains(group,path)){scope.meter.close();this.#scopes.delete(path);}
   }
-  close(record=true):void{
+  close():void{
     if(this.#closed)return;
     try{
       this.sample();
-      if(record&&this.#peak>0)this.#effects.completed(this.identity.step,{key:this.key,peak:this.#peak});
     }finally{
       this.#closed=true;
       for(const scope of this.#scopes.values())scope.meter.close();

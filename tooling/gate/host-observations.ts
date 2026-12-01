@@ -99,12 +99,6 @@ export class CgroupObservations {
   /** A PID-dependent operation requires a complete, named membership. */
   members(group:string,retained?:string):number[]{return namedMembers(group,this.population(group,retained));}
 }
-// Native ownership acquisition is a safety observation even in a resource
-// fixture. Its reads still belong to the same cgroup observation owner.
-export const cgroupOwnershipInode=(group:string)=>new CgroupObservations().inode(group);
-export const cgroupOwnershipMembers=(group:string)=>new CgroupObservations().members(group);
-export const cgroupOwnershipPopulation=(group:string)=>new CgroupObservations().population(group);
-export const cgroupOwnershipAccounted=(group:string)=>new CgroupObservations().observe(group,'memory.current presence',()=>existsSync(`/sys/fs/cgroup${checkedGroup(group)}/memory.current`));
 /** Physical run-root identity for read-only tree attribution, never resource policy. */
 export const cgroupOwnershipIdentity=(group:string):{device:string;inode:string}=>new CgroupObservations().observe(group,'ownership identity',()=>{
   const value=statSync(`/sys/fs/cgroup${group}`,{bigint:true});return {device:String(value.dev),inode:String(value.ino)};
@@ -126,19 +120,6 @@ export function parseMemberDeclaration(value:unknown,name='resident.members decl
 }
 export function sampleCgroup<T>(group:string,read:()=>T,departed:T):T{
   try{return read();}catch(error){if(error instanceof CgroupDeparted&&error.group===group)return departed;throw error;}
-}
-export const retainedCgroupCharge=(host:HostObservations,ref:RetainedCgroup)=>sampleCgroup(ref.path,()=>host.cgroupCharge(ref.path,ref.inode),0);
-export const retainedCgroupMembers=(host:HostObservations,ref:RetainedCgroup)=>sampleCgroup(ref.path,()=>host.cgroupMembers(ref.path,ref.inode),[]);
-export const retainedCgroupPopulation=(host:HostObservations,ref:RetainedCgroup)=>sampleCgroup(ref.path,()=>host.cgroupPopulation(ref.path,ref.inode),{pids:[],unnamed:0});
-/** Keep the cause chain where the failure is reported, while the summary
- * retains the short reason. The runner routes growth failures here. */
-export function reportMemoryFailure(error:unknown,report:(line:string)=>void,stop:(reason:string)=>void):void{
-  const seen=new Set<unknown>();let cause:unknown=error;
-  while(cause!==undefined&&!seen.has(cause)){
-    seen.add(cause);report(cause instanceof Error?cause.stack??String(cause):String(cause));
-    cause=cause instanceof Error?cause.cause:undefined;
-  }
-  stop(`memory: ${error instanceof Error?error.message:String(error)}`);
 }
 export type MachineMemory = {availableBytes:number;totalBytes:number};
 /** A statfs reading on a mount. The mount ID distinguishes bind aliases of
@@ -274,12 +255,12 @@ function textFile(value:unknown,name:string):string {
   try{return readFileSync(value,'utf8');}catch(error){throw new HostObservationError(`cannot read host observation ${name}: ${String(error)}`);}
 }
 
-export function parseMemory(text:string):MachineMemory|null {
+function parseMemory(text:string):MachineMemory|null {
   const read=(name:string)=>new RegExp(`^${name}:\\s+(\\d+) kB$`,'m').exec(text)?.[1];
   const available=read('MemAvailable'),total=read('MemTotal');
   return available===undefined||total===undefined?null:{availableBytes:Number(available)*1024,totalBytes:Number(total)*1024};
 }
-export function parseProcessCharge(text:string):number {
+function parseProcessCharge(text:string):number {
   const read=(name:string)=>Number(new RegExp(`^${name}:\\s+(\\d+) kB$`,'m').exec(text)?.[1]??0)*1024;
   return read('RssAnon')+read('RssShmem');
 }

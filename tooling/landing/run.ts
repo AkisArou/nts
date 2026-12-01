@@ -19,19 +19,17 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 // their libraries (`--no-compiler`) in the same admitted preparation, and its
 // doctest row keeps that preparation's evidence.
 //
-// **Memory is the machine's memory ledger's to give** (tooling/gate/
-// memory-ledger.ts), at the priority the caller names (NTS_MEMORY_PRIORITY):
-// the service's runs at the landing priority, ahead of agents' work and the
-// full check, and an agent's own `check.ts rerun` at the agent priority, so
-// a queued landing takes the memory a rerun reserved but does not use
-// instead of waiting at one priority for the rerun to finish (#672). The
-// build waits its turn for what this tree's landing builds held, in a
-// reservation this process holds; the runner's first request takes it over,
-// and the runner holds the steps'.
+// **Memory is the machine's line's to admit** (tooling/gate/live-admission.ts),
+// at the rank the caller names (NTS_MEMORY_PRIORITY): the service's runs at
+// the landing rank, ahead of agents' work and the full check, and an agent's
+// own `check.ts rerun` at the agent rank. The build starts as a job of its
+// own in the line (`landing-build`), and ends before the gate run, whose
+// steps each start in the line in turn. A landing's slice keeps its headroom
+// the whole time (live-admission.ts), so nothing waits for the gap between.
 //
 // **Memory pressure is a wait, never a verdict.** A step the runner reports as
 // an instrument failure of kind memory-pressure runs again, alone, in a run
-// whose reservation waits until memory allows, keeping every result that
+// whose steps start once the line has room, keeping every result that
 // completed. **A full disk is a wait too**: a step whose own error was ENOSPC
 // (instrument kind disk-full) runs again once, after its filesystem admits
 // again by statfs; a second disk-full holds the change by name, never
@@ -80,13 +78,13 @@ import {rankGroup,recordRunPeak} from '../gate/live-admission.ts';
 import { STANDING_GATE_POLICY } from "../gate/verdict-policy.ts";
 import { cpus } from "node:os";
 import { machineBudget } from "./selection.ts";
-import { closeSelection } from "./selection-memory.ts";
 import { nodePin } from "../bootstrap/node.ts";
 import { nodeToolchain } from "../gate/toolchain.ts";
 import { candidateCommandAsync,certifyCandidateGroups } from "./candidate-environment.ts";
-import { STEPS } from "../gate/step-table.mjs";
 import { isListedLine, isRefreshLine } from "../records/pending.ts";
-import { LEDGER_DIR, LEDGER_ENV, reserveJob, type Priority, type Reservation } from "../gate/memory-ledger.ts";
+import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
+import { lineDir } from "../gate/live-admission.ts";
+import type { Priority } from "../gate/ranks.ts";
 import { validContract, type VerdictContract } from "../gate/verdict-contract.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { INVENTORY_POLICY, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
@@ -140,13 +138,6 @@ export type RunOptions = {
   env?: NodeJS.ProcessEnv;
   /** The priority this run reserves memory at: the service's landings by default; `check.ts rerun` names an agent's. */
   priority?: Priority;
-  /**
-   * The caller's selection reservation (selection-memory.ts), handed on with
-   * no admission gap: the build's reservation takes it over, or, with nothing
-   * to prepare, the gate run's first request does. The caller still closes it
-   * when the run returns; a reservation already taken over closes at once.
-   */
-  handover?: Reservation;
   /** Told when memory pressure sends steps back to run again. */
   hold?: (reason: string) => void;
   /** The command that builds the compiler; cargo in `nts-dev` by default. */
@@ -264,7 +255,6 @@ export function cancelReason(reason: unknown): string {
 }
 
 /** The workers a landing build is sized by: the gate's build step's, its row's slots. */
-const BUILD_WIDTH = STEPS.find(row => row.name === "build")!.slots;
 
 /**
  * The environment a landing run starts from: the launcher's host
@@ -304,7 +294,7 @@ export type LandingRunEffects = {
   files: RunFiles;
   toolchain(tree: string, launcher: NodeJS.ProcessEnv, installations?: string): ReturnType<typeof nodeToolchain>;
   environment: typeof gateEnvironmentError;
-  reserve: typeof reserveJob;
+  reserve: typeof admitJob;
   disk: (env: NodeJS.ProcessEnv) => Pick<DiskCapacity, "admit">;
   /** Resolves once the user manager answers; past its bound, a named fault. */
   userManagerAnswers: (options: { signal?: AbortSignal }) => Promise<void>;
@@ -329,7 +319,7 @@ export const liveLandingRunEffects: LandingRunEffects = {
   files: runFiles,
   toolchain: (tree, launcher, installations) => nodeToolchain(nodePin(tree), launcher, installations),
   environment: gateEnvironmentError,
-  reserve: reserveJob,
+  reserve: admitJob,
   disk: env => new DiskCapacity({ env }),
   userManagerAnswers,
   command: gateCommand,
@@ -383,7 +373,7 @@ export async function runLanding(options: RunOptions, effects: LandingRunEffects
         try { effects.files.appendFileSync(log, `${diagnostic}\n`); }
         catch (error) { console.error(`${diagnostic}. Cannot write ${log} (${String(error)})`); }
       }
-      if (peak > 0) recordRunPeak(env[LEDGER_ENV] ?? options.handover?.ledger ?? LEDGER_DIR, "landing", `landing ${options.run}`, peak, null,
+      if (peak > 0) recordRunPeak(lineDir(env), "landing", `landing ${options.run}`, peak, null,
         undefined, ran !== undefined && !lifetime.signal.aborted && measuredWholeLanding(options.steps, ran));
     } finally { lifetime.complete(); }
   }
@@ -459,17 +449,9 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
     catch (error) { return finish("held", `the tree's gate could not say what its steps need: ${(error as Error).message}`); }
     if (environment) return finish("held", `environment: ${environment}`);
 
-    // **The landing holds one reservation from its build to its gate run's
-    // admission.** It reserves landing-build in this process, so the build runs
-    // inside it, and hands it to the gate run (NTS_MEMORY_HANDOVER): the
-    // decision that admits the run's first request ends it, under the ledger's
-    // lock, so nothing is admitted between the two. A job admitted in the
-    // seconds between a build and its gate run held that run's growth for the
-    // rest of the run (#615). The selection that chose the steps hands its own
-    // reservation on the same way: the build's takes it over, or, with nothing
-    // to prepare, the gate run's.
-    const handover=options.handover&&!options.handover.inherited?options.handover:undefined;
-    let hold: Reservation | undefined,drain:Promise<void>|undefined,primary:{error:unknown}|undefined;
+    // **The build is a job of its own in the machine's line** (landing-build),
+    // which ends before the gate run starts; the build runs inside it.
+    let hold: JobAdmission | undefined,drain:Promise<void>|undefined,primary:{error:unknown}|undefined;
     let compilerPin: BinaryPin | undefined;
     const preparationName=options.steps.includes('build')?'build':'doctests';
     let doctestPreparation:StepResult['preparation'];
@@ -478,26 +460,23 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       try{hold?.release();}catch(error){errors.push(error);}
       try{await hold?.closed;}catch(error){errors.push(error);}
       if(errors.length===1)throw errors[0];
-      if(errors.length)throw new AggregateError(errors,'landing build reservation failed to drain');
+      if(errors.length)throw new AggregateError(errors,'landing build admission failed to drain');
     })();
     try {
       if (options.steps.includes("build")||options.steps.includes('doctests')) {
         const log = preparationLog(options,1);
         try {
-          hold = await effects.reserve({ key: "landing-build", units: BUILD_WIDTH, what: `landing build of ${options.commit.slice(0, 12)}`,
-            ...(handover ? { replaces: handover.id } : {}) },
+          hold = await effects.reserve({ key: "landing-build", what: `landing build of ${options.commit.slice(0, 12)}` },
             { env: { ...launcher, ...owned },signal:options.signal, report: line => appendFileSync(log, `${line}\n`) });
           lifetime.move();
         } catch (error) {
           options.signal?.throwIfAborted();
           appendFileSync(log, `${String(error)}\n`);
-          const reason = `its memory was not reserved: ${(error as Error).message}`;
+          const reason = `the machine's line did not admit it: ${(error as Error).message}`;
           results.push({ name: preparationName, verdict: "INSTRUMENT", reason, log });
           for (const step of rest.filter(step=>step!==preparationName)) results.push({ name: step, verdict: "NOT RUN", needs: preparationName, reason: `needs ${preparationName} preparation, which is INSTRUMENT` });
           return finish("held", `${preparationName}: ${reason}`);
         }
-        // Taken over: the selection's peak goes to its history before the build starts.
-        await closeSelection(handover);
         let diskFullRetried = false, managerRetried = false;
         for (let attempt = 1; ; attempt++) {
           options.signal?.throwIfAborted();
@@ -521,7 +500,9 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
           for (const step of rest.filter(step=>step!==preparationName)) results.push({ name: step, verdict: "NOT RUN", needs: preparationName, reason: `needs ${preparationName} preparation, which is ${built.verdict}` });
           return built.verdict === "FAIL" ? finish("red", `${preparationName} FAIL; log ${built.log}`) : finish("held", `${preparationName}: ${built.reason}`);
         }
-      } else hold = handover;
+      }
+      // The build's job ends here: the gate run's steps start in the line themselves.
+      await closeBuildHold();
       if (!rest.length) return finish("green", "green");
       let stepOwned: Record<string,string> = owned;
       const build = results.find(row => row.name === "build" && row.verdict === "PASS");
@@ -549,7 +530,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
           return finish("held", reason);
         }
       }
-      const ran=await finishSteps(options, effects, selected.node, launcher, stepOwned, rest, results, finish, hold,closeBuildHold);
+      const ran=await finishSteps(options, effects, selected.node, launcher, stepOwned, rest, results, finish);
       const doctests=results.find(row=>row.name==='doctests');
       if(doctests&&doctestPreparation)doctests.preparation=doctestPreparation;
       return ran;
@@ -590,16 +571,14 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
  * not take it over never needs it again.
  */
 async function finishSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, rest: readonly string[],
-  results: StepResult[], finish: (state: Ran["state"], message: string) => Ran, hold: Reservation | undefined,closeBuildHold:()=>Promise<void>): Promise<Ran> {
+  results: StepResult[], finish: (state: Ran["state"], message: string) => Ran): Promise<Ran> {
   const rows = new Map<string, StepResult>();
   const diskFull = new Set<string>(), unanswered = new Set<string>();
   let pending = [...rest];
   for (let attempt = 1; pending.length; attempt++) {
     options.signal?.throwIfAborted();
     const dir = attempt === 1 ? options.run : join(options.run, `attempt-${attempt}`);
-    const handover: Record<string, string> = attempt === 1 && hold && !hold.inherited ? { NTS_MEMORY_HANDOVER: hold.id } : {};
-    const measured = await runSteps(options, effects, node, launcher, { ...owned, NTS_GATE_RUN_DIR: dir, NTS_GATE_STEPS: pending.join(" "), ...handover }, dir, pending);
-    if (attempt === 1) await closeBuildHold();
+    const measured = await runSteps(options, effects, node, launcher, { ...owned, NTS_GATE_RUN_DIR: dir, NTS_GATE_STEPS: pending.join(" ") }, dir, pending);
     if ("held" in measured) { for (const step of pending) rows.set(step, { name: step, verdict: "NOT RUN", reason: measured.held }); results.push(...rest.map(step => rows.get(step)!)); return finish("held", measured.held); }
     for (const row of measured.rows) rows.set(row.name, { ...row, ...(attempt > 1 ? { attempt } : {}) });
     // The first disk-full runs again once; a second is held by name, or takes its real verdict.

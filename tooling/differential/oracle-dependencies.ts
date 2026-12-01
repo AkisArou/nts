@@ -18,7 +18,7 @@ import {activeCommand} from '../gate/active-command.ts';
 import {TemporaryAdmission,type TemporaryAdmissionContext,type TemporaryWait} from '../gate/admission.ts';
 import type {TemporaryDiskLease} from '../gate/disk-capacity.ts';
 import {hostObservations,type HostObservations} from '../gate/host-observations.ts';
-import {reserveJob} from '../gate/memory-ledger.ts';
+import {admitJob,type JobAdmission} from '../gate/job-admission.ts';
 import {MemoryRun} from '../census/worker-memory.ts';
 import {createRunOracleImage,type RunTemporary} from '../gate/run-temporary.ts';
 import {CaseBudgetError,ToolingInstrumentError} from '../gate/step-result.ts';
@@ -226,8 +226,8 @@ const liveCapture:DependencyCaptureIO={
 async function runDependencyBuild(capability:DependencyCapability,inputSha256:string,env:NodeJS.ProcessEnv,signal:AbortSignal|undefined,accept:(result:BuildResult)=>void){
   // A gate step uses its reservation. Standalone captures are bounded by
   // their previous captures and the same resident ceiling.
-  let reservation:Awaited<ReturnType<typeof reserveJob>>;
-  try{reservation=await reserveJob({key:'oracle-dependency-capture',atMostBytes:CAPTURE_BYTES,what:'oracle dependency capture'},{env,signal,report:message=>process.stderr.write(message+'\n')});}
+  let reservation:JobAdmission;
+  try{reservation=await admitJob({key:'oracle-dependency-capture',what:'oracle dependency capture'},{env,signal,report:message=>process.stderr.write(message+'\n')});}
   catch(error){if(signal?.aborted)throw new ToolingInstrumentError('tooling-setup','oracle dependency capture canceled while it waited for memory');throw error;}
   const memory=new MemoryRun({budgetBytes:CAPTURE_BYTES,id:'oracledependency'+process.pid});
   try{
