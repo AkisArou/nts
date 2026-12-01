@@ -86,10 +86,10 @@ import { preciseChange } from "./precise-changes.ts";
 import { mergeRuleMetadata } from "./rule-metadata.ts";
 import { selectRange, SelectionInfrastructureError, selectionInfrastructure, stepSuccessorProblem, withCommittedSelectorSource, withSelectorSources } from "./owed-range.ts";
 import {parseNameStatus,contentChanges} from "./change-paths.ts";
-import {discoverToolingTests,isToolingTest,readToolingTestExclusions,toolingTestStep,TOOLING_TEST_EXCLUSIONS} from "./tooling-discovery.ts";
+import {discoverToolingTests,isToolingTest,readToolingTestExclusions,toolingNeedsCompiler,toolingTestStep,TOOLING_TEST_EXCLUSIONS} from "./tooling-discovery.ts";
 import {lintsPath} from "./test-code.ts";
 import { STEP_SUCCESSORS } from "./step-successors.ts";
-import { STEPS } from "./step-table.mjs";
+import { STEPS, stepPrerequisites } from "./step-table.mjs";
 import { programOracleConsumers } from "./program-oracle-consumers.ts";
 import { moduleGraph } from "./module-closure.ts";
 import { corpusProjectsFor } from "./corpus-region.ts";
@@ -2535,7 +2535,7 @@ export function owed(changes,options,observations=selectorObservations(options))
       for (const dir of observations.testDependents(root)) {
         const crate = all.get(dir);
         const via = dir === root ? path : `${path} (through ${crate.name})`;
-        const compiled = ['clippy', 'rustfmt',
+        const compiled = ['build', 'clippy', 'rustfmt',
           ...(crate.runtimeTargets.some((/** @type {{unitTests:boolean}} */ target) => target.unitTests) ? ['tests'] : []),
           ...(crate.doctests ? ['doctests'] : [])];
         const row = add('a Rust compile input through Cargo', via, compiled, {precise, wide:false}, null, toolingOf(path), compiledTargets);
@@ -2616,10 +2616,7 @@ export function owed(changes,options,observations=selectorObservations(options))
         row.steps.push("doctests");
         row.doctests = [...new Set([...(row.doctests ?? []), name])];
       }
-      if (compileReaders.size) {
-        add("a Cargo source identity input", path, ["build"], {precise:true});
-        addCrateRules(path, added, compileReaders, null);
-      }
+      addCrateRules(path, added, compileReaders, null);
       if (precise === "classification meaning") ordinary = true;
       continue;
     }
@@ -2641,10 +2638,10 @@ export function owed(changes,options,observations=selectorObservations(options))
     // A settled rule is the claim that no gate step reaches the path, which is
     // the question an unplaced instrument leaves open.
     if (unrun && !settled) unplaced = "an instrument no step's scripts were found to run";
-    // What Cargo compiles or configures owes clippy, rustfmt and the Rust
-    // tests. It places nothing: a Rust input no rule reads still owes the
+    // Rust sources and configuration owe the build, lints and tests.
+    // This places nothing: a Rust input no rule reads still owes the
     // full gate below.
-    if (observations.rustInput(path)) add(RUST_INPUT, path, RUST_STEPS, { wide: false });
+    if (observations.rustInput(path)) add(RUST_INPUT, path, ["build", ...RUST_STEPS], { wide: false });
     // The test timing lint reads every test file and shared fixture module as
     // data, by its own predicate: exactly those owe its step. Like the Rust
     // input, this reader places nothing.
@@ -2825,9 +2822,19 @@ export function gateSteps(rules) {
   }
   const owedSteps = new Set(rules.flatMap((r) => r.steps));
   // The Rust checks lead when owed: they hold the longest steps.
-  const lead = [...RUST_STEPS.filter(s => owedSteps.has(s)), ...ALWAYS.steps];
-  const rest = rules.flatMap((r) => r.steps).filter((s) => !lead.includes(s) && s !== "build" && landing(s));
-  return withTypeScriptOracles(["build", ...lead, ...new Set(rest)]);
+  const lead = [...["build", ...RUST_STEPS].filter(s => owedSteps.has(s)), ...ALWAYS.steps];
+  const rest = rules.flatMap((r) => r.steps).filter((s) => !lead.includes(s) && landing(s));
+  return withTypeScriptOracles([...lead, ...new Set(rest)]);
+}
+
+/** The direct gate run executes these steps without applying landing deferrals.
+ * @param {readonly string[]} steps @param {readonly string[]|null} [toolingFiles] */
+export function gateRunSteps(steps, toolingFiles = null) {
+  const selected = new Set(steps);
+  const compiler = STEPS.some(step => selected.has(step.name) && stepPrerequisites(step).includes("build"))
+    || selected.has("tooling") && toolingNeedsCompiler(toolingFiles);
+  return !selected.has("build") && compiler
+    ? ["build", ...steps] : steps;
 }
 
 // **Seen to select before it is trusted**, on the three changes that motivated it.
@@ -2986,18 +2993,22 @@ function main() {
     };
     const rules = selection ? [...new Map(selection.views.flatMap(v => v.rules).map(r => [JSON.stringify(r), r])).values()] : currentRules();
     const steps = selection ? selection.checks.steps === "all" ? selection.views[1].catalogue : selection.checks.steps : gateSteps(rules);
+    const scopedTooling = selection ? selection.checks.tooling?.split("\n") : toolingOwed(rules);
+    const toolingFiles = Array.isArray(scopedTooling) ? scopedTooling : null;
+    const runSteps = gateRunSteps(steps, toolingFiles);
     const projects = selection ? selection.checks.interop?.split(/\s+/) ?? null : interopOwed(rules);
     return ()=>{
       const narrowed = Array.isArray(projects) ? ` NTS_INTEROP_PROJECTS="${projects.join(" ")}"` : "";
       const docCrates = selection ? selection.checks.doctests?.split(/\s+/) ?? [] : [...new Set(rules.flatMap(r => r.doctests ?? []))];
       const docEnv = docCrates.length ? ` NTS_DOCTEST_CRATES="${docCrates.join(" ")}"` : "";
+      const toolingEnv = toolingFiles ? ` NTS_TOOLING_FILES='${toolingFiles.join("\n").replaceAll("'", "'\\''")}'` : "";
       // A bare all.sh is every step there is, which only the runner and the gate
       // trees' inputs owe; the full gate is every core step, so it is a list
       // (`WIDE` is what the full check adds after landing).
       const every = selection ? selection.checks.steps === "all" : rules.some((r) => r.full && r.wide);
       const gate = every
         ? "sh tooling/gate/all.sh   # the full gate"
-        : `NTS_GATE_STEPS="${steps.join(" ")}"${narrowed}${docEnv} sh tooling/gate/all.sh${rules.some((r) => r.full) ? "   # every core step" : ""}`;
+        : `NTS_GATE_STEPS="${runSteps.join(" ")}"${narrowed}${docEnv}${toolingEnv} sh tooling/gate/all.sh${rules.some((r) => r.full) ? "   # every core step" : ""}`;
       const arm = (a) => `${a.if ? `if ${a.if}: ` : ""}${a.asks}\n        ${a.run}`;
       console.log(`  ${changes.length} path(s) changed in ${selectorTree()}`);
       if (selection) console.log(`  rules: union of base ${selection.base.slice(0,12)} and candidate ${selection.tip.slice(0,12)}`);
@@ -3021,11 +3032,15 @@ function main() {
       }
       if (argv.includes("--run")) {
         console.log(`\n  running them in ${selectorTree()}\n`);
-        const env = { ...process.env, NTS_GATE_STEPS: steps.join(" ") };
+        /** @type {NodeJS.ProcessEnv} */
+        const env = { ...process.env, NTS_GATE_STEPS: runSteps.join(" ") };
         delete env.NTS_INTEROP_PROJECTS;
         delete env.NTS_DOCTEST_CRATES;
+        delete env.NTS_TOOLING_FILES;
+        delete env.NTS_TOOLING_DEFERRED;
         if (Array.isArray(projects)) env.NTS_INTEROP_PROJECTS = projects.join(" ");
         if (docCrates.length) env.NTS_DOCTEST_CRATES = docCrates.join(" ");
+        if (toolingFiles) env.NTS_TOOLING_FILES = toolingFiles.join("\n");
         const run = spawnSync("sh", ["tooling/gate/all.sh"], { cwd: selectorTree(), stdio: "inherit", env });
         const left = rules.flatMap((r) => r.arms).length;
         console.log(`\n  gate steps: ${run.status === 0 ? "green" : `FAILED (exit ${run.status ?? run.signal})`}; ${left} arm(s) above are still yours`);

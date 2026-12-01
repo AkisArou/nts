@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { gateSteps, owed, TREE_CHECKS } from "./owed.mjs";
+import { gateRunSteps, gateSteps, owed, TREE_CHECKS } from "./owed.mjs";
 import { preciseChange } from "./precise-changes.ts";
 
 const change = (path: string, before: string, after: string) => ({ path, before, after, sameMode: true });
@@ -65,7 +65,9 @@ test("ordinary C/TypeScript comments retain byte audits; fixtures and unknown sy
   assert.deepEqual(steps("standalone/example.ts","// old\n","// new\n"),TREE_CHECKS,"comments outside declared byte populations retain their precise checks");
   const fixture = steps("tests/programs/arith/src/main.ts", "// old\n", "// new\n");
   assert.ok(fixture.includes("examples"));
-  assert.ok(steps("tooling/cli/unsupported.ts", "let r=/a/; // old", "let r=/a/; // new").includes("build"));
+  const cli = steps("tooling/cli/unsupported.ts", "let r=/a/; // old", "let r=/a/; // new");
+  assert.ok(!cli.includes("build"));
+  assert.deepEqual(gateRunSteps(cli), ["build", ...cli]);
   const mixed = gateSteps(owed([{ path: "docs/new.md", added: true }, { path: "compiler/core/src/hir/escape.rs" }]));
   for (const name of ["memory", "rc", "llvm-rc", "tests"]) assert.ok(mixed.includes(name), name);
 });

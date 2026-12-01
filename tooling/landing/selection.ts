@@ -24,7 +24,7 @@ import {STEP_CPU_MEASURE,GNU_CPU_MEASURE,readStepBaseline} from '../gate/step-ti
 // doctests need preparation, their measured preparation supplies the serial
 // term. Unmeasured work costs a minute at its full width by default.
 //
-// **A prerequisite runs with every step that needs it** (a row's `needs`):
+// **A prerequisite runs with every step that needs it** (from the step table):
 // it joins the landing steps, it cannot move while a step that never moves
 // needs it, and moving a step to the full check moves every step that needs
 // it. A prerequisite nothing left needs goes too.
@@ -33,6 +33,8 @@ import {STEP_CPU_MEASURE,GNU_CPU_MEASURE,readStepBaseline} from '../gate/step-ti
 import { readFileSync } from "node:fs";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { usableWidth } from "../gate/step-scheduling.ts";
+import { stepPrerequisites } from "../gate/step-table.mjs";
+import { toolingNeedsCompiler } from "../gate/tooling-discovery.ts";
 
 export type Form =
   | { form: "tree" }
@@ -42,7 +44,7 @@ export type Form =
   | { form: "after" };
 export type Table = Readonly<Record<string, Form>>;
 /** A step's row in tooling/gate/step-table.mjs, as far as the selection reads it. */
-export type StepRow = { readonly name: string; readonly slots?: number; readonly fe?: boolean; readonly needs?: readonly string[]; readonly treeOnly?: boolean };
+export type StepRow = { readonly name: string; readonly slots?: number; readonly fe?: boolean; readonly nts?: boolean; readonly needs?: readonly string[]; readonly treeOnly?: boolean };
 /**
  * What the rules select for a range (owed-range.ts): the steps a landing owes,
  * or every step all.sh defines, and `reach`, every step the rules name, the
@@ -187,7 +189,11 @@ export function landingSelection(input: SelectionInput): Selection {
       else deferred.push({ step, why: "sample not built yet", sample: row.sample });
     } else deferred.push({ step, why: "after landing" });
   }
-  const needs = (step: string): readonly string[] => input.rows.get(step)?.needs ?? [];
+  const toolingCompiler = chosen.has("tooling") && input.tooling !== undefined && toolingNeedsCompiler(input.tooling.files, input.tooling.deferred);
+  const needs = (step: string): readonly string[] => {
+    const row = input.rows.get(step);
+    return stepPrerequisites(step === "tooling" && toolingCompiler ? { ...row, nts: true } : row);
+  };
   for (const queue = [...chosen.keys()]; queue.length;) {
     const step = queue.shift()!;
     for (const prerequisite of needs(step)) {
@@ -239,7 +245,7 @@ export function landingSelection(input: SelectionInput): Selection {
     if (kept.has(s.step)) kept = without(s.step, kept);
   }
   for (const s of [...costliest].reverse()) {
-    if (kept.has(s.step)) continue;
+    if (kept.has(s.step) || s.form === "prerequisite") continue;
     const back = withStep(s.step, kept);
     if (cost(back).seconds <= target) kept = back;
   }

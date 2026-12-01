@@ -2,7 +2,7 @@ import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {randomUUID} from 'node:crypto';
-import {chmodSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {appendFileSync,chmodSync,mkdirSync,readFileSync,readdirSync,renameSync,writeFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import {fixture} from './run-fixture.ts';
@@ -24,7 +24,7 @@ import {API} from "typescript/sync";
 import {SourceFacts} from "../gate/source-facts.ts";
 
 /** A waiter in the run's unit: once a disk wait is recorded, the disk returns to `freeBytes`. */
-const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
+const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>({setup:`
     import {DiskCapacity} from ${JSON.stringify(new URL('../gate/disk-capacity.ts',import.meta.url).href)};
     import {ownMemory} from ${JSON.stringify(new URL('../gate/test-memory.ts',import.meta.url).href)};
     import {waitFor} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
@@ -32,23 +32,26 @@ const readmit=(f:ReturnType<typeof fixture>,freeBytes:number)=>`
     let ended=false;
     const readmitted=waitFor('a recorded disk wait',()=>capacity.diskWaits().length>0,{stopped:()=>ended?'the run ended without one':undefined})
       .then(()=>ownMemory(${JSON.stringify(join(f.own,'memory'))},{disk:{freeBytes:${freeBytes},freeInodes:100}}));
-  `;
+  `,close:'ended=true;await readmitted;'});
 
-function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:Partial<RunOptions>={},prelude=''):Ran{
+function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit?:string,extra:Partial<RunOptions>={},
+  hooks:{setup?:string;close?:string}={}):Ran{
   const unit='nts-test-disk-run-'+randomUUID(),output=join(f.own,'drained.json');
   t.after(()=>{testUserManager('systemctl', ['stop',unit], { env:fixtureEnvironment(t) });});
   const code=generatedJavaScript(`
-    import {runLanding} from ${JSON.stringify(new URL('./run.ts',import.meta.url).href)};
+    import {liveLandingRunEffects,runLanding} from ${JSON.stringify(new URL('./run.ts',import.meta.url).href)};
     import {registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
     import {readLedger} from ${JSON.stringify(new URL('../gate/memory-ledger.ts',import.meta.url).href)};
     import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
     import {declareOwnMembers} from ${JSON.stringify(new URL('../gate/test-cgroup-members.ts',import.meta.url).href)};
     declareOwnMembers(${JSON.stringify(f.memory)},[process.pid]);
-    ${prelude}
+    const options=${JSON.stringify(f.options(steps,{...(commit?{commit}:{}),...extra}))};
+    const effects={...liveLandingRunEffects};
+    ${hooks.setup??''}
     let result;
     registerCommandCloser('disk run fixture',{close:context=>durableRecord(${JSON.stringify(output)},{result,context,ledger:readLedger(${JSON.stringify(f.memory.NTS_MEMORY_LEDGER)})})});
-    result=await runLanding(${JSON.stringify(f.options(steps,{...(commit?{commit}:{}),...extra}))});
-    ${prelude?'ended=true;await readmitted;':''}
+    result=await runLanding(options,effects);
+    ${hooks.close??''}
   `);
   const env=fixtureEnvironment(t),setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
   const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code], { env });
@@ -136,6 +139,95 @@ test('a compiler or doctest preparation below the floor waits for statfs, then r
   }
 });
 
+for(const mode of ['prepared','corrupt','interrupted'] as const)test('a mixed landing handles its '+mode+' compiler handoff',t=>{
+  const f=fixture(t);
+  const steps=['build','tests','tooling'];
+  const build=f.options(steps).build!;
+  const compilerScript='#!/bin/sh\nprintf "%s\\n" "nts 1"\n';
+  appendFileSync(build[0]!,'printf "prepared suite\\n" > "$CARGO_TARGET_DIR/nts-dev/nts-suite"\nchmod +x "$CARGO_TARGET_DIR/nts-dev/nts-suite"\n');
+  const cache=join(f.target,'..','nts-gate','bin-v2');
+  const hooks:Parameters<typeof inUnit>[5]={};
+  if(mode==='prepared'){
+    appendFileSync(build[0]!,`cat > "$CARGO_TARGET_DIR/nts-dev/nts" <<'COMPILER'\n${compilerScript}COMPILER\n`);
+    f.control('tests','disk-full');
+    f.control('tooling','exec sh -c \'test ! -e "$CARGO_TARGET_DIR/nts-dev/nts" && "$NTS_BIN"\'');
+    hooks.setup=`
+      import {rmSync} from 'node:fs';
+      import {PREPARED_COMPILER} from ${JSON.stringify(new URL('../gate/binary-pins.ts',import.meta.url).href)};
+      effects.candidate=(node,request,env,controls)=>{
+        // The build has already leased its outputs. Model Cargo unlinking its
+        // target while the verified pin is still the step's executable.
+        if(request.owned[PREPARED_COMPILER])rmSync(request.owned.NTS_BIN,{force:true});
+        return liveLandingRunEffects.candidate(node,request,env,controls);
+      };
+    `;
+  }
+  if(mode==='corrupt')hooks.setup=`
+    import {PREPARED_COMPILER} from ${JSON.stringify(new URL('../gate/binary-pins.ts',import.meta.url).href)};
+    effects.candidate=(node,request,env,controls)=>{
+      if(request.owned[PREPARED_COMPILER]){
+        const receipt=JSON.parse(request.owned[PREPARED_COMPILER]);
+        receipt.bundle.sha256='0'.repeat(64);
+        request={...request,owned:{...request.owned,[PREPARED_COMPILER]:JSON.stringify(receipt)}};
+      }
+      return liveLandingRunEffects.candidate(node,request,env,controls);
+    };
+  `;
+  if(mode==='interrupted'){
+    f.control('tests','stuck');
+    hooks.setup=`
+      import assert from 'node:assert/strict';
+      import {existsSync,readdirSync} from 'node:fs';
+      import {join} from 'node:path';
+      import {waitFor} from ${JSON.stringify(new URL('../gate/test-wait.ts',import.meta.url).href)};
+      import {WithdrawalRequested} from ${JSON.stringify(new URL('./withdrawal-watch.ts',import.meta.url).href)};
+      const abort=new AbortController();
+      options.signal=abort.signal;
+      let ended=false;
+      const withdraw=waitFor('the tests step to start',()=>existsSync(${JSON.stringify(join(f.controls,'tests.started'))}),{
+        stopped:()=>ended?result.message:undefined,
+      }).then(()=>{
+        const cache=${JSON.stringify(cache)},[bundle]=readdirSync(cache).filter(name=>/^[a-f0-9]{64}$/.test(name));
+        assert.equal(readdirSync(join(cache,bundle,'holders')).length,1,'landing holds the bundle during the runner');
+        abort.abort(new WithdrawalRequested('prepared-compiler-fixture'));
+      });
+    `;
+    hooks.close='ended=true;await withdraw;';
+  }
+  const toolingFile=mode==='prepared'?'tooling/gate/benchmark-shadow.test.ts':'tooling/gate/run-producers.test.ts';
+  const result=inUnit(t,f,steps,undefined,{tooling:{files:[toolingFile],deferred:[]}},hooks);
+  const [bundle]=readdirSync(cache).filter(name=>/^[a-f0-9]{64}$/.test(name));
+  assert.ok(bundle);
+  assert.deepEqual(readdirSync(join(cache,bundle,'holders')),[],'the landing releases the compiler lease');
+  if(mode==='interrupted'){
+    assert.equal(result.state,'cancelled',result.message);
+    assert.match(result.message,/withdrawal requested for prepared-compiler-fixture/);
+    return;
+  }
+  const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8'));
+  assert.deepEqual([...summary.requested].sort(),['tests','tooling']);
+  if(mode==='corrupt'){
+    assert.equal(result.state,'held',result.message);
+    assert.match(result.message,/prepared compiler handoff: .*bundle digest disagrees with its members/);
+    assert.equal(summary.identities.nts.sha256,null);
+    assert.deepEqual(f.calls(),[]);
+    return;
+  }
+  assert.equal(result.state,'green',result.message);
+  const [compiler,tests,tooling]=result.steps;
+  assert.ok(compiler?.binaries?.nts);
+  assert.ok(compiler?.binaries?.['nts-suite']);
+  assert.deepEqual(tests?.binaries,compiler.binaries);
+  assert.deepEqual(tooling?.binaries,compiler.binaries);
+  assert.equal(tests?.attempt,2,'the retry inherits the original pin');
+  const pinned=join(cache,bundle,'nts');
+  assert.equal(summary.identities.nts.pinned,pinned);
+  assert.equal(readFileSync(pinned,'utf8'),compilerScript);
+  assert.equal(readFileSync(join(cache,bundle,'nts-suite'),'utf8'),'prepared suite\n');
+  assert.match(readFileSync(join(f.run,'tooling.log'),'utf8'),/^nts 1$/m);
+  assert.deepEqual(f.calls().sort(),[`tests nts-dev ${pinned} 1`,`tests nts-dev ${pinned} 1`,`tooling nts-dev ${pinned} 1`]);
+});
+
 /**
  * The landing's build through the real build owner (tooling/gate/build.ts),
  * which reads its own disk again. The command first moves the fixture's disk
@@ -170,9 +262,34 @@ test('the build owner waits for statfs when the disk moves below the floor after
   assert.match(log,/the nts-dev build waits for disk: 39\.0 GiB free/);
 });
 
+/** The successful retry stands in for Cargo and supplies the real replay pin receipt. */
+function testsOnlyRetryReceipt(f:ReturnType<typeof fixture>,control:'disk-full'|'output-disk-full'){
+  const script=join(f.own,'workspace-tests.mjs');
+  writeFileSync(script,generatedJavaScript(`
+    import {createHash} from 'node:crypto';
+    import {mkdirSync,writeFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    import {durableRecord} from ${JSON.stringify(new URL('../gate/durable-record.ts',import.meta.url).href)};
+    import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from ${JSON.stringify(new URL('../gate/test-profile.ts',import.meta.url).href)};
+    const env=process.env,invocation=testInvocation('workspace',[],env),compiler=join(invocation.profileDirectory,'nts');
+    const source='#!/bin/sh\\nexit 0\\n',artifacts=join(env.TMPDIR,'workspace-artifacts.json');
+    mkdirSync(invocation.profileDirectory,{recursive:true});
+    writeFileSync(compiler,source,{mode:0o755});
+    durableRecord(artifacts,{version:2,status:0,buildFinished:true,workspaceCompiler:{path:compiler,
+      sha256:createHash('sha256').update(source).digest('hex')}});
+    const pin=pinWorkspaceTestCompiler(invocation,artifacts);
+    try{publishWorkspaceTestPin(env.NTS_GATE_RUN_DIR,'tests',invocation,pin);}
+    finally{pin.release();}
+  `));
+  const command=join(f.tree,'tooling/gate/all.sh');
+  const branch=`\n    ${control}) [ -e "$controls/$step.full" ] && `;
+  writeFileSync(command,replaceOnce(readFileSync(command,'utf8'),branch+'exit 0;',branch+`exec node ${JSON.stringify(script)};`));
+}
+
 test('a disk-full step runs again once after readmission; a second disk-full holds the landing by name',t=>{
   for(const control of ['disk-full','always-disk-full']){
     const f=fixture(t);f.control('tests',control);
+    if(control==='disk-full')testsOnlyRetryReceipt(f,control);
     const result=inUnit(t,f,['tests']);
     const [tests]=result.steps;
     if(control==='disk-full'){
@@ -190,6 +307,7 @@ test('a step whose own output says ENOSPC runs again once; printing it and faili
   // prints-disk-full: the text every time, and a failure of its own.
   for(const control of ['output-disk-full','prints-disk-full']){
     const f=fixture(t);f.control('tests',control);
+    if(control==='output-disk-full')testsOnlyRetryReceipt(f,control);
     const result=inUnit(t,f,['tests']);
     const [tests]=result.steps;
     assert.equal(f.calls().filter(call=>call.startsWith('tests ')).length,2,`${control}: exactly one retry`);

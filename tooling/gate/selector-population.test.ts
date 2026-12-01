@@ -38,7 +38,7 @@ test('the complete Cargo population is selected through private range endpoints 
   assert.deepEqual(selected.candidateNewPaths?.paths,[path]);assert.equal(selected.rustRecords,undefined,'no selector record is consulted');
   assert.ok(selected.checks.steps.includes('tooling'));
   assert.equal(selected.views.some(view=>view.rules.some(rule=>rule.name==='owes the full gate')),false);
-  assert.deepEqual([...selected.checks.steps].sort(),['build','jvm-members','old-paths','test-host','test-timing','tooling','tooling-types'],'a tooling leaf owes no Rust step, and a new test owes the timing lint');
+  assert.deepEqual([...selected.checks.steps].sort(),['jvm-members','old-paths','test-host','test-timing','tooling','tooling-types'],'a tooling leaf owes no Rust step, and a new test owes the timing lint');
   assert.ok(selected.checks.tooling?.split('\n').includes(path),'the new test owes itself');
   assert.ok(selected.checks.tooling!.split('\n').length<20,'and the few files whose type project reads it, never the whole suite');
 });

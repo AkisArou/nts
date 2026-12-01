@@ -24,6 +24,45 @@ export type BinaryPinDiagnostics={warnings:string[];notices:string[]};
 const missing=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
 
 export const NATIVE_COUNTS_STEP='native-counts';
+export const PREPARED_COMPILER='NTS_GATE_PREPARED_COMPILER';
+
+export function gateBinaryPinRoot(env:NodeJS.ProcessEnv):string {
+  return join(env.XDG_CACHE_HOME??join(env.HOME??'/tmp','.cache'),'nts-gate','bin-v2');
+}
+
+/** A bundle's address is the digest of its member names and digests in name order. */
+export function binaryBundleIdentity(members:Readonly<Record<string,string>>) {
+  const entries=Object.entries(members).sort(([a],[b])=>a<b?-1:a>b?1:0);
+  return {entries,sha256:createHash('sha256').update(JSON.stringify(entries)).digest('hex')};
+}
+
+export type PreparedCompiler = {
+  version:1;
+  pinned:string;
+  sha256:string;
+  pin_lock:PinTiming;
+  bundle:{sha256:string;members:Record<string,string>};
+};
+
+/** The landing retains the lease while a runner verifies and uses its bytes. */
+export function verifyPreparedCompiler(raw:string,root:string) {
+  const receipt=JSON.parse(raw) as PreparedCompiler;
+  if(receipt?.version!==1||typeof receipt.sha256!=='string'||!HASH.test(receipt.sha256)||!receipt.bundle?.members
+      ||receipt.bundle.members.nts!==receipt.sha256)throw Error('invalid compiler digest in receipt');
+  const {entries,sha256}=binaryBundleIdentity(receipt.bundle.members);
+  if(sha256!==receipt.bundle.sha256)throw Error('bundle digest disagrees with its members');
+  const directory=join(resolve(root),sha256);
+  if(receipt.pinned!==join(directory,'nts'))throw Error('pin path is outside the named bundle');
+  const paths=Object.fromEntries(entries.map(([name,digest])=>{
+    if(!/^[a-zA-Z0-9_-]+$/.test(name)||typeof digest!=='string'||!HASH.test(digest))throw Error('invalid bundle member '+name);
+    const path=join(directory,name);
+    if(!lstatSync(path).isFile()||createHash('sha256').update(readFileSync(path)).digest('hex')!==digest)
+      throw Error('pinned bundle member digest mismatch: '+path);
+    return [name,path];
+  }));
+  return {paths,receipt};
+}
+
 export function gateBinarySources(nts:string,suite:string):Record<string,string>{
   const directory=dirname(nts);
   return {
@@ -194,8 +233,7 @@ export function pinBinaries(options:Options):BinaryPin{
     }
     if(members.nts!==options.hash)
       throw Error('compiler changed while staging binary pin');
-    const pairs=Object.entries(members).sort(([a],[b])=>a<b?-1:a>b?1:0);
-    const bundleSha256=createHash('sha256').update(JSON.stringify(pairs)).digest('hex'),dir=join(root,bundleSha256);
+    const {entries,sha256:bundleSha256}=binaryBundleIdentity(members),dir=join(root,bundleSha256);
     const leasePath=join(dir,'holders',row.token+'.json');lease=leasePath;
     for(const name of Object.keys(members))paths[name]=join(dir,name);
     // Complete and flush the holder privately, too. No fsync (which can wait
@@ -211,7 +249,7 @@ export function pinBinaries(options:Options):BinaryPin{
       }
       published=true;
     });
-    for(const [name,digest]of pairs){
+    for(const [name,digest]of entries){
       const actual=createHash('sha256').update(readFileSync(paths[name]!)).digest('hex');
       if(actual!==digest){
         reportCorruption(root,dir,row,{version:1,member:name,expected:digest,actual});

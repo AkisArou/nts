@@ -97,7 +97,8 @@ import {FAIL_FAST_STOP} from './fail-fast.ts';
 //   NTS_GATE_COSTS_DIR    the run's history and cost files (<target>/gate-costs,
 //                         unless the launcher's code owns another, as a test does)
 
-import {gateBinarySources, NATIVE_COUNTS_STEP, pinBinaries as leaseBinaries} from "./binary-pins.ts";
+import {gateBinaryPinRoot, gateBinarySources, NATIVE_COUNTS_STEP, PREPARED_COMPILER,
+  pinBinaries as leaseBinaries, verifyPreparedCompiler} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
 import {HostObservationError,reportMemoryFailure,sampleCgroup} from "./host-observations.ts";
@@ -109,6 +110,8 @@ import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
 import {RESERVATION_PER_PEAK, partsToCome, peakReservation, historyFile, elasticHeldBytes, inheritedStepWork, machineShare, orderStepStarts, phaseReservation, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, unitReservation, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
+import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
+import {collectorArguments, toolingNeedsCompiler} from './tooling-discovery.ts';
 import {STEP_PHASE_CHANNEL, StepPhaseChannel} from "./step-phase.ts";
 import {STEP_SUCCESSORS} from "./step-successors.ts";
 import {RunLifecycleFeed} from "./run-lifecycle.ts";
@@ -251,11 +254,13 @@ else process.env.PATH = env.PATH;
 // (reserveMemory), and each step runs inside the run's.
 if (LAUNCHER_RESERVATION) env[RESERVATION_ENV] = LAUNCHER_RESERVATION;
 reportEnvironment(normalized.report);
-// `NTS_BIN` defaults to the build this run makes, not to `./target/release/nts`:
-// with CARGO_TARGET_DIR elsewhere the old default gated whatever another session
-// last built into ./target (the-gate-drives-target-release-nts).
-const ntsBin = resolve(env.NTS_BIN ?? join(target, "release/nts"));
-const suiteBin = resolve(env.NTS_SUITE_BIN ?? join(dirname(ntsBin), "nts-suite"));
+/** @type {string} */
+let ntsBin;
+/** @type {string} */
+let suiteBin;
+/** @type {string|undefined} */
+let testCompiler;
+let toolingCompiler = false;
 const host = normalized.observations;
 // The temporary disk waits recorded now (admission.ts): a step whose own
 // slice holds one spends no execution time on it (stepBoundWait). Unreadable
@@ -455,6 +460,12 @@ let plan = [];
 /** @type {string[] | undefined} */
 let rustTests;
 
+/** @param {{name:string}} step */
+function stepCompiler(step) {
+  if (testCompiler && workspaceTestStep(step.name)) return undefined;
+  return pinned.nts ?? ntsBin;
+}
+
 /** @param {string | undefined} startupDirectory
  * @param {string} [phaseHandoff] */
 function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
@@ -477,7 +488,9 @@ function stepEnv(step, slots, scope, startupDirectory, phaseHandoff) {
   // "every knob at once" and undo the slot split.
   delete e.NTS_JOBS;
   delete e.NTS_GATE_STEPS;
-  e.NTS_BIN = pinned.nts ?? ntsBin;
+  const compiler = stepCompiler(step);
+  if (compiler === undefined) delete e.NTS_BIN;
+  else e.NTS_BIN = compiler;
   e.NTS_SUITE_BIN = pinned.suite ?? suiteBin;
   e.NTS_CHECKERS = "1";
   e.CARGO_TARGET_DIR = target;
@@ -736,7 +749,7 @@ function blockedBy(step) {
   for (const d of step.after ?? []) {
     if (plan.includes(d) && (!results.has(d) || auditPending.has(d))) return { wait: true };
   }
-  if (step.nts && plan.includes("build")) {
+  if (usesCompiler(step) && plan.includes("build")) {
     const r = results.get("build");
     if (r === undefined || auditPending.has("build")) return { wait: true };
     if (r.verdict !== "PASS") return { notRun: `needs build, which is ${r.verdict}` };
@@ -744,11 +757,18 @@ function blockedBy(step) {
   return null;
 }
 
+/** @param {{name:string,nts?:boolean}} step */
+function usesCompiler(step) {
+  return step.nts === true || step.name === "tooling" && toolingCompiler;
+}
+
 function preflight(step) {
-  if (!step.nts) return null;
-  if (step.name === NATIVE_COUNTS_STEP)
-    return pinned.nts ? null : `native counts held: no compiler pin for ${ntsBin}`;
-  if (!existsSync(ntsBin)) return `no compiler at ${ntsBin}`;
+  if (!usesCompiler(step)) return null;
+  const compiler = stepCompiler(step);
+  if (step.name === NATIVE_COUNTS_STEP && !pinned.nts)
+    return `native counts held: no compiler pin for ${compiler}`;
+  if (compiler === undefined) return "no compiler selected";
+  if (!existsSync(compiler)) return `no compiler at ${compiler}`;
   return null;
 }
 
@@ -2215,6 +2235,7 @@ function start(step, slots, rider = false) {
     }
     await scanned;
     failTreeWrites(step.name);
+    recordWorkspaceTestCompiler(step.name);
     auditPending.delete(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
@@ -2265,18 +2286,22 @@ function stop(why) {
 // same immutable executable identity, even when a worktree rebuilds its output.
 /** @type {{nts?:string,suite?:string,protocol?:string,planner?:string}} */
 const pinned = {};
-const PIN_ROOT = join(env.XDG_CACHE_HOME ?? join(env.HOME ?? "/tmp", ".cache"), "nts-gate", "bin-v2");
+const PIN_ROOT = gateBinaryPinRoot(env);
 /** @type {import('./binary-pins.ts').BinaryPin | undefined} */
 let binaryPin;
+/** @param {Record<string,string>} paths */
+function bindPinnedPaths(paths) {
+  pinned.nts=paths.nts;
+  pinned.suite=paths['nts-suite'];
+  pinned.protocol=paths['nts-test262-protocol'];
+  pinned.planner=paths['oracle-plan'];
+}
 function pinBinaries() {
   const compiler = identities.nts;
   if (!compiler?.sha256 || binaryPin) return;
   // The lease is acquired before any step can receive these paths.
   binaryPin = leaseBinaries({root:PIN_ROOT,hash:compiler.sha256,run:RUN_DIR,binaries:gateBinarySources(ntsBin,suiteBin)});
-  pinned.nts=binaryPin.paths.nts;
-  pinned.suite=binaryPin.paths['nts-suite'];
-  pinned.protocol=binaryPin.paths['nts-test262-protocol'];
-  pinned.planner=binaryPin.paths['oracle-plan'];
+  bindPinnedPaths(binaryPin.paths);
   compiler.pinned=pinned.nts;
   compiler.pin_lock=binaryPin.timing;
   compiler.bundle={sha256:binaryPin.bundleSha256,members:binaryPin.members};
@@ -2286,6 +2311,24 @@ function identify(acquirePin = true) {
   identities.nts = { path: ntsBin, sha256: sha256(ntsBin) };
   identities.nts_suite = { path: suiteBin, sha256: sha256(suiteBin) };
   if (acquirePin) pinBinaries();
+}
+
+/** @param {string} name */
+function recordWorkspaceTestCompiler(name) {
+  if (!testCompiler || !workspaceTestStep(name)) return;
+  try {
+    const identity = readWorkspaceTestPin(RUN_DIR, name, testCompiler);
+    if (identities.nts && (identities.nts.sha256 !== identity.sha256 || identities.nts.bundle?.sha256 !== identity.bundle.sha256))
+      throw Error(`${name}: workspace test compiler receipt disagrees with the run's replay pin`);
+    identities.nts ??= identity;
+  } catch (error) {
+    if (isCommandExit(error)) throw error;
+    const result = results.get(name);
+    if (result?.verdict === "PASS") {
+      const reason = errorText(error);
+      results.set(name, { ...result, verdict: "INSTRUMENT", reason, instrument: { kind: "tooling-setup", verdict: "INSTRUMENT", reason } });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2330,7 +2373,10 @@ function runIsGreen(failures=[]) {
 
 async function writeSummary() {
   if (outrankedNow) memoryRecord.outranked_s += (Date.now() - outrankedSince) / 1000;
-  if (!identities.nts) identify(false);
+  if (!identities.nts) {
+    if (testCompiler) identities.nts = { path: testCompiler, sha256: null };
+    else identify(false);
+  }
   identities.node = process.version;
   for (const name of plan) if (!results.has(name)) finish(name, "NOT RUN", interrupted ?? "never scheduled", interrupted ? { stopped: true } : {});
   await treeAudit?.scan();
@@ -2531,6 +2577,19 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 checkTable();
 plan = requested();
+if (plan.includes("tooling")) {
+  const {listed,deferred} = collectorArguments([], env);
+  toolingCompiler = toolingNeedsCompiler(listed.length ? listed : null, deferred);
+}
+const plannedRows = plan.map(name => ({ name, nts: usesCompiler({ name, nts: BY_NAME.get(name)?.nts }) }));
+/** @type {string|undefined} */
+const preparedCompiler = JSON.parse(env[ENVIRONMENT_CONTEXT] ?? 'null')?.owned[PREPARED_COMPILER];
+if (preparedCompiler !== undefined) assignOwnedValues(env, {[PREPARED_COMPILER]: undefined});
+testCompiler = preparedCompiler === undefined
+  ? workspaceTestCompiler(plannedRows, env, ROOT, normalized.report.experiments, target)
+  : undefined;
+ntsBin = testCompiler ?? resolve(env.NTS_BIN ?? join(target, "release/nts"));
+suiteBin = resolve(env.NTS_SUITE_BIN ?? join(dirname(ntsBin), "nts-suite"));
 if(plan.includes('tests')){
   try{rustTests=rustTestSelection(env,()=>cargoRuntimeTargets(ROOT).filter(row=>row.unitTests).map(row=>row.source));}
   catch(error){if(isCommandExit(error))throw error;process.stderr.write('tests scheduling: target inventory unavailable; using the safety allowance and machine share: '+String(error)+'\n');}
@@ -2628,6 +2687,21 @@ const dirty = git("status", "--porcelain", "--untracked-files=no");
 identities.dirty = dirty === null ? null : dirty.split("\n").filter(Boolean).length;
 let doctestSetupFailure;
 let seedSetupFailure;
+let preparedCompilerFailure;
+if (preparedCompiler !== undefined) {
+  try {
+    if (plan.includes("build")) throw Error("the runner also selected build");
+    const {paths,receipt} = verifyPreparedCompiler(preparedCompiler, PIN_ROOT);
+    bindPinnedPaths(paths);
+    identities.nts = {path: ntsBin, pinned: receipt.pinned, sha256: receipt.sha256, pin_lock: receipt.pin_lock, bundle: receipt.bundle};
+    identities.nts_suite = {path: suiteBin, sha256: receipt.bundle.members["nts-suite"] ?? null};
+  } catch (error) {
+    if (isCommandExit(error)) throw error;
+    preparedCompilerFailure = "prepared compiler handoff: " + errorText(error);
+    identities.nts = {path: ntsBin, sha256: null};
+    identities.nts_suite = {path: suiteBin, sha256: null};
+  }
+}
 if(seedCommit!==undefined){
   const harness = git('-C',resolve(HARNESS,'../..'),'rev-parse','HEAD');
   const recipe = sha256(BUILD);
@@ -2636,13 +2710,14 @@ if(seedCommit!==undefined){
   else if(!harness || !recipe)seedSetupFailure='native counts held: the controller build recipe has no identity';
   else identities.count_seed={commit:seedCommit,harness,build_recipe_sha256:recipe};
 }
-if(plan.includes('doctests')){
+if(!preparedCompilerFailure&&plan.includes('doctests')){
   try{
     const receipt=await prepareGateDoctests(plan,env,RUN_DIR,target,ROOT,startupAbort.signal);
     assignOwnedValues(env,{NTS_DOCTEST_PREPARATION:receipt});
   }catch(error){if(isCommandExit(error))throw error;doctestSetupFailure=String(error);}
 }
-if (!seedSetupFailure && !plan.includes("build")) identify();
+// The workspace test step pins its compiler after Cargo refreshes it.
+if (!seedSetupFailure && !plan.includes("build") && !testCompiler && preparedCompiler === undefined) identify();
 // **Every setting that changes how hard a step runs, at the top of the log.**
 // On 2026-10-06 a wrapper exported NTS_JOBS=1-2 and RUST_TEST_THREADS=1-2 and
 // the logs never said so: `tests` took 690 s instead of 450 and `test262-cases`
@@ -2670,7 +2745,7 @@ function settings() {
 // step's slice is under the run's own, the run's reservation in the memory
 // ledger is measured as that slice, and the capture below runs inside the
 // reservation. Without either, no step can run.
-let setupFailure=seedSetupFailure??doctestSetupFailure, dependencySealFailure;
+let setupFailure=preparedCompilerFailure??seedSetupFailure??doctestSetupFailure, dependencySealFailure;
 try { if(!setupFailure)scopes = new GateScopes(env, { rank: PRIORITY, ownerFile: join(ROOT, "target/gate-scope-owner.json") }); }
 catch (error) {if(isCommandExit(error))throw error; setupFailure = `step scope setup failed: ${error.message}`; }
 if(diagnosticsFailure)setupFailure=`host observation setup failed: ${diagnosticsFailure}`;

@@ -441,6 +441,33 @@ test('withdrawing a disk-held entry answers it immediately and the idle service 
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
 });
 
+test('a tests-only landing waits for disk before prepare and lets a docs landing pass',async t=>{
+  const f=service(t,{diskRecheckMs:20}),input='tooling/bench/layouts-native-result.ts';
+  const rust=f.task('fix/runtime-input',{[input]:'export const runtime = 1;\n'});
+  const docs=f.task('fix/disk-notes',{'docs/disk-notes.md':'# Disk\n'});
+  f.pool.give('fix/disk-notes');
+  f.fixture.observe({freeBytes:39*GB,freeInodes:100});
+  const first=f.submit('fix/runtime-input',rust.sha),second=f.submit('fix/disk-notes',docs.sha);
+  f.config.select=(_base,_tip,paths)=>paths.includes(input)
+    ? {...choice(['tests']),rust:['tooling/bench/tests/integration.rs']} : choice(['old-paths']);
+  const prepare=f.config.prepare,run=f.config.runSteps;
+  const prepared:boolean[]=[],executed:string[][]=[];
+  f.config.prepare=tip=>{prepared.push(f.s.snapshot(tip).files.has(input));prepare(tip);};
+  f.config.runSteps=async options=>{executed.push([...options.steps]);return run(options);};
+  f.effects.waitForDisk=async()=>{
+    assert.deepEqual(prepared,[false],'only docs prepare below the floor');
+    assert.deepEqual(executed,[['old-paths']]);
+    assert.ok(f.queue.result(first.id)?.diskHold);
+    assert.equal(f.queue.result(second.id)?.state,'landed');
+    assert.equal(f.reservations.size,0);
+    f.fixture.observe({freeBytes:40*GB,freeInodes:100});
+  };
+  const result=await drain(f.config);
+  assert.deepEqual(result.answered.map(row=>[row.id,row.state]),[[first.id,'held'],[second.id,'landed'],[first.id,'landed']]);
+  assert.deepEqual(prepared,[false,true]);
+  assert.deepEqual(executed,[['old-paths'],['tests']]);
+});
+
 test("main moved during a check: the change is checked again on the new main", async t => {
   let moved = false;
   const f = service(t);

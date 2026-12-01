@@ -69,6 +69,8 @@ import {ENVIRONMENT_EXPERIMENT} from '../gate/canonical-environment.ts';
 import {FIXTURE_DEPENDENCY_CACHE} from '../gate/cache-capabilities.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
 import { gateEnvironmentError } from "../gate/environment.ts";
+import { hostEnvironment } from "../gate/host-environment.ts";
+import { PREPARED_COMPILER, gateBinaryPinRoot, gateBinarySources, pinBinaries, type BinaryPin, type PreparedCompiler } from "../gate/binary-pins.ts";
 import { diskFullFromOutput,instrumentPolicy,readStepInstrument,textOnlyDiskFull } from "../gate/step-result.ts";
 import { TEST_PROFILE } from "../gate/test-profile.ts";
 import {DiskCapacity} from '../gate/disk-capacity.ts';
@@ -310,6 +312,7 @@ export type LandingRunEffects = {
   candidate: typeof candidateCommandAsync;
   instrument: typeof readStepInstrument;
   certifyGateDrain: typeof certifyGateDrain;
+  pinCompiler?: typeof pinBinaries;
 };
 
 const runFiles: RunFiles = { mkdirSync, existsSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync };
@@ -333,6 +336,7 @@ export const liveLandingRunEffects: LandingRunEffects = {
   candidate: candidateCommandAsync,
   instrument: readStepInstrument,
   certifyGateDrain,
+  pinCompiler: pinBinaries,
 };
 
 function measuredWholeLanding(steps: readonly string[], ran: Ran): boolean {
@@ -466,6 +470,7 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
     // to prepare, the gate run's.
     const handover=options.handover&&!options.handover.inherited?options.handover:undefined;
     let hold: Reservation | undefined,drain:Promise<void>|undefined,primary:{error:unknown}|undefined;
+    let compilerPin: BinaryPin | undefined;
     const preparationName=options.steps.includes('build')?'build':'doctests';
     let doctestPreparation:StepResult['preparation'];
     const closeBuildHold=()=>drain??=(async()=>{
@@ -518,14 +523,40 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
         }
       } else hold = handover;
       if (!rest.length) return finish("green", "green");
-      const ran=await finishSteps(options, effects, selected.node, launcher, owned, rest, results, finish, hold,closeBuildHold);
+      let stepOwned: Record<string,string> = owned;
+      const build = results.find(row => row.name === "build" && row.verdict === "PASS");
+      if (build && effects.pinCompiler) {
+        try {
+          const hash = build.binaries?.nts;
+          if (!hash) throw Error("the build recorded no nts digest");
+          const pinHost = hostObservations({ ...launcher, ...owned });
+          compilerPin = effects.pinCompiler({
+            root: gateBinaryPinRoot(hostEnvironment(launcher)), hash, run,
+            binaries: gateBinarySources(owned.NTS_BIN, owned.NTS_SUITE_BIN),
+            now: () => pinHost.now(), wallNow: () => pinHost.wallNow(),
+          });
+          for (const [member, digest] of Object.entries(build.binaries ?? {})) {
+            if (digest && compilerPin.members[member] !== digest) throw Error(member + " changed after the build");
+          }
+          const receipt: PreparedCompiler = { version: 1, pinned: compilerPin.paths.nts!, sha256: hash,
+            pin_lock: compilerPin.timing,
+            bundle: { sha256: compilerPin.bundleSha256, members: compilerPin.members } };
+          stepOwned = { ...owned, [PREPARED_COMPILER]: JSON.stringify(receipt) };
+        } catch (error) {
+          options.signal?.throwIfAborted();
+          const reason = "prepared compiler handoff: " + String(error);
+          for (const step of rest) results.push({ name: step, verdict: "NOT RUN", reason });
+          return finish("held", reason);
+        }
+      }
+      const ran=await finishSteps(options, effects, selected.node, launcher, stepOwned, rest, results, finish, hold,closeBuildHold);
       const doctests=results.find(row=>row.name==='doctests');
       if(doctests&&doctestPreparation)doctests.preparation=doctestPreparation;
       return ran;
     } catch(error){primary={error};throw error;}
     finally {
-      try{await closeBuildHold();}
-      catch(error){if(primary!==undefined&&primary.error!==error)throw new AggregateError([primary.error,error],'landing failed and its build reservation failed to drain');throw error;}
+      try{try{compilerPin?.release();}finally{await closeBuildHold();}}
+      catch(error){if(primary!==undefined&&primary.error!==error)throw new AggregateError([primary.error,error],'landing failed and its preparation failed to drain');throw error;}
     }
   };
   let ran:Ran;

@@ -131,6 +131,41 @@ test("a prerequisite runs with every step that needs it, and moves with them", (
   assert.equal(fixed.fits, false);
 });
 
+test("each compiler consumer that runs at landing brings the build", () => {
+  for (const step of STEPS) {
+    if (!step.nts) continue;
+    const landingTable: Table = { ...table, [step.name]: { form: "as-is" } };
+    const s = select([step.name], [], { table: landingTable });
+    assert.equal(s.landing.find(row => row.step === "build")?.form, "prerequisite", step.name);
+    assert.equal(landingSteps(s)[0], "build", step.name);
+  }
+});
+
+test("a deferred benchmark check leaves its build to the full check", () => {
+  const tooling = select(["benchmark-identities", "benches", "tooling"], ["tooling/bench/build-records.ts"],
+    { tooling: { files: ["tooling/bench/build-records.test.ts"], deferred: [] } });
+  assert.deepEqual(names(tooling), ["benchmark-identities", "tooling"]);
+  assert.equal(why(tooling, "benches"), "not its own fixtures");
+
+  const fixture = ["benchmarks/cases/example/src/main.ts"];
+  const inBudget = select(["benches"], fixture);
+  assert.deepEqual(names(inBudget), ["benches", "build"]);
+  const overBudget = select(["benches"], fixture, { cost: fromHistory({ benches: measured(30000) }) });
+  assert.deepEqual(names(overBudget), []);
+  assert.equal(why(overBudget, "benches"), "over the budget");
+});
+
+test("landing builds for compiler-consuming tooling files that will run", () => {
+  const consumer = "tooling/gate/benchmark-shadow.test.ts", privateCompiler = "tooling/bench/build-records.test.ts";
+  const picked = select(["tooling"], [consumer], { tooling: { files: [consumer], deferred: [] } });
+  assert.deepEqual(landingSteps(picked), ["build", "tooling"]);
+  assert.equal(picked.landing.find(row => row.step === "build")?.form, "prerequisite");
+  const deferred = select(["tooling"], [privateCompiler, consumer], { tooling: { files: [privateCompiler], deferred: [consumer] } });
+  assert.deepEqual(landingSteps(deferred), ["tooling"]);
+  const whole = select(["tooling"], [], { tooling: { files: null, deferred: [] } });
+  assert.deepEqual(landingSteps(whole), ["build", "tooling"]);
+});
+
 test("an owed step its form defers still runs when a landing step needs it", () => {
   const needy = new Map(rows);
   needy.set("outcomes", { ...rows.get("outcomes")!, needs: ["integrity"] });
@@ -274,8 +309,8 @@ test("the rules and the table together: docs, a tool and the compiler's core", (
   const docs = landingSelection({ owed: owes("docs/landing-example.md"), paths: ["docs/landing-example.md"], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });
   assert.ok(docs.landing.every(l => l.form === "tree"), describeSelection(docs));
   const tool = landingSelection({ owed: owes("tooling/landing/queue.ts"), paths: ["tooling/landing/queue.ts"], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });
-  // A Rust differential test imports this module, so it owes the tests, not clippy.
-  assert.deepEqual(names(tool), ["build", "jvm-members", "old-paths", "services-smoke", "test-host", "tests", "tooling", "tooling-types"]);
+  // A Rust differential test imports this module at runtime.
+  assert.deepEqual(names(tool), ["jvm-members", "old-paths", "services-smoke", "test-host", "tests", "tooling", "tooling-types"]);
   // The core reaches the CLI and the suite through the crate graph, which add
   // their seconds-long checks (config, test262); its suites run after landing.
   const core = landingSelection({ owed: owes("compiler/core/src/landing-example.rs"), paths: ["compiler/core/src/landing-example.rs"], catalogue, table, inCorpus, rows, cost: fromHistory(), budget });

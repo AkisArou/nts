@@ -3,8 +3,9 @@ import {CARGO_OWNER} from './cargo.ts';
 // Cargo's JSON reports prove the files came from the selected profile; the
 // manifest and environment checks also cover settings absent from that report.
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {accessSync,constants,readFileSync,realpathSync,statSync} from 'node:fs';
-import {isAbsolute,relative,resolve,sep} from 'node:path';
+import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
 import {completeBuild} from './build-completion.ts';
@@ -13,6 +14,9 @@ import {ENVIRONMENT_CONTEXT,assertSealedOracleRun} from '../differential/oracle-
 import {durableRecord} from './durable-record.ts';
 import {ownedProcessGroup} from './process-group.ts';
 import {registerCommandCloser} from '../differential/command-entry/main.ts';
+import {canonicalLocation} from './source-containment.ts';
+import {assignOwnedValues} from './environment-values.ts';
+import {binaryBundleIdentity,gateBinaryPinRoot,pinBinaries,type BinaryPin,type PinTiming} from './binary-pins.ts';
 
 export const TEST_PROFILE='nts-dev';
 export const TEST_INCREMENTAL='1';
@@ -78,6 +82,82 @@ export function testInvocation(route:TestRoute,selection:readonly string[]=[],en
   return invocation;
 }
 
+/** Without a gate build or an explicit compiler, workspace tests drive the
+ * binary that their own Cargo invocation builds before replay.
+ */
+export function workspaceTestStep(name:string):boolean {
+  return name==='tests'||name==='rust-inputs';
+}
+export function workspaceTestCompiler(steps:readonly {readonly name:string;readonly nts?:boolean}[],env:NodeJS.ProcessEnv,cwd:string,experiments:readonly {name:string}[],target=env.CARGO_TARGET_DIR):string|undefined {
+  if(experiments.some(entry=>entry.name==='NTS_BIN')||steps.some(step=>step.name==='build'||step.nts)||!steps.some(step=>workspaceTestStep(step.name)))return undefined;
+  const {profileDirectory}=testInvocation('workspace',[],{...env,CARGO_TARGET_DIR:target},cwd);
+  const compiler=resolve(profileDirectory,'nts');
+  try{
+    if(env.NTS_BIN===undefined||canonicalLocation(resolve(cwd,env.NTS_BIN))===canonicalLocation(compiler))return compiler;
+  }catch(error){fail('tooling/gate/test-profile.ts cannot resolve workspace NTS_BIN '+compiler+': '+String(error));}
+  return undefined;
+}
+
+type WorkspaceCompiler = { path:string; sha256:string };
+
+/** A successful Cargo build must report its normal binary at the owned path. */
+function workspaceCompilerEvidence(invocation:TestInvocation,artifacts:readonly unknown[]):WorkspaceCompiler {
+  const compiler=resolve(invocation.profileDirectory,'nts');
+  try{
+    const path=realpathSync(compiler);
+    if(!artifacts.some(row=>{
+      const artifact=row as {executable?:unknown;profile?:{test?:unknown};target?:{name?:unknown;kind?:unknown}};
+      return artifact.profile?.test===false&&artifact.target?.name==='nts'&&Array.isArray(artifact.target.kind)
+        &&artifact.target.kind.includes('bin')&&typeof artifact.executable==='string'
+        &&canonicalLocation(artifact.executable)===path;
+    }))throw Error('Cargo did not report the workspace NTS_BIN');
+    accessSync(path,constants.X_OK);
+    return {path,sha256:createHash('sha256').update(readFileSync(path)).digest('hex')};
+  }catch(error){fail('tooling/gate/test-profile.ts cannot bind the workspace NTS_BIN at '+compiler+': '+String(error));}
+}
+
+/** Retain the compiler proved by Cargo after its replay and scratch have drained. */
+export function pinWorkspaceTestCompiler(invocation:TestInvocation,receipt:string) {
+  const compiler=resolve(invocation.profileDirectory,'nts');
+  try{
+    const evidence=JSON.parse(readFileSync(receipt,'utf8')) as {version?:unknown;status?:unknown;buildFinished?:unknown;workspaceCompiler?:WorkspaceCompiler};
+    if(evidence.version!==2||evidence.status!==0||evidence.buildFinished!==true)throw Error('incomplete Cargo artifact receipt');
+    const observed=evidence.workspaceCompiler;
+    if(!observed||observed.path!==realpathSync(compiler))throw Error('Cargo receipt does not name this compiler');
+    return pinBinaries({root:gateBinaryPinRoot(invocation.env),hash:observed.sha256,
+      run:invocation.env.NTS_GATE_RUN_DIR??dirname(receipt),binaries:{nts:observed.path}});
+  }catch(error){fail('tooling/gate/test-profile.ts cannot pin workspace NTS_BIN at '+compiler+': '+String(error));}
+}
+
+type WorkspacePinIdentity=WorkspaceCompiler&{pinned:string;pin_lock:PinTiming;bundle:{sha256:string;members:Record<string,string>}};
+const digest=/^[0-9a-f]{64}$/;
+function workspacePinReceipt(run:string,step:string):string {
+  if(!workspaceTestStep(step))fail('no workspace test compiler receipt for '+step);
+  return join(run,step+'.workspace-compiler.json');
+}
+
+/** The pin's owner reports what replay uses before handing it to any reader. */
+export function publishWorkspaceTestPin(run:string,step:string,invocation:TestInvocation,pin:BinaryPin):void {
+  const identity={path:resolve(invocation.profileDirectory,'nts'),sha256:pin.members.nts!,pinned:pin.paths.nts!,
+    pin_lock:pin.timing,bundle:{sha256:pin.bundleSha256,members:pin.members}} satisfies WorkspacePinIdentity;
+  durableRecord(workspacePinReceipt(run,step),{version:1,identity});
+}
+
+export function readWorkspaceTestPin(run:string,step:string,compiler:string):WorkspacePinIdentity {
+  const receipt=workspacePinReceipt(run,step);
+  try{
+    const row=JSON.parse(readFileSync(receipt,'utf8')) as {version?:unknown;identity?:WorkspacePinIdentity};
+    const pin=row.identity;
+    if(row.version!==1||!pin||pin.path!==compiler||typeof pin.sha256!=='string'||!digest.test(pin.sha256)
+      ||typeof pin.pinned!=='string'||!isAbsolute(pin.pinned)||basename(pin.pinned)!=='nts'
+      ||!pin.bundle||typeof pin.bundle.sha256!=='string'||!digest.test(pin.bundle.sha256)||basename(dirname(pin.pinned))!==pin.bundle.sha256
+      ||pin.bundle.members?.nts!==pin.sha256||Object.keys(pin.bundle.members).length!==1
+      ||!pin.pin_lock||![pin.pin_lock.waitMs,pin.pin_lock.heldMs].every(ms=>Number.isFinite(ms)&&ms>=0))throw Error('invalid identity for '+compiler);
+    if(binaryBundleIdentity(pin.bundle.members).sha256!==pin.bundle.sha256)throw Error('bundle digest disagrees with its members');
+    return pin;
+  }catch(error){fail('workspace test compiler receipt for '+step+' at '+receipt+': '+String(error));}
+}
+
 /** Every compiler artifact, including a doctest's input library, belongs below
  * the selected profile. A false test flag cannot hide a wrong-profile file. */
 export function assertTestArtifact(invocation:TestInvocation,value:unknown):boolean {
@@ -93,11 +173,17 @@ export function assertTestArtifact(invocation:TestInvocation,value:unknown):bool
   return true;
 }
 
-export async function runTestProfile(route:TestRoute,selection:readonly string[]=[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),evidence?:{artifacts?:string;requireFresh?:boolean}):Promise<number> {
+export async function runTestProfile(route:TestRoute,selection:readonly string[]=[],env:NodeJS.ProcessEnv=process.env,cwd=process.cwd(),evidence?:{artifacts?:string;requireFresh?:boolean;replayCompiler?:boolean}):Promise<number> {
   if(evidence?.artifacts&&!isAbsolute(evidence.artifacts))fail('artifact evidence needs an absolute path');
   const invocation=testInvocation(route,selection,env,cwd);
   assertPreparedInnerTests(invocation);
   assertTestProfileManifest(readFileSync(resolve(cwd,'Cargo.toml'),'utf8'));
+  if(evidence?.replayCompiler){
+    if(route!=='workspace'||!evidence.artifacts||invocation.env.NTS_BIN!==undefined)fail('workspace replay compiler requires a Cargo receipt and no explicit NTS_BIN');
+    // A Cargo-phase reader must name the missing compiler instead of
+    // discovering a previous executable through its own fallback.
+    assignOwnedValues(invocation.env,{NTS_BIN:resolve(dirname(evidence.artifacts),'NTS_BIN-unavailable-before-replay','tooling/gate/test-profile.ts')});
+  }
   // Validate the exact values handed to spawn, not a separate policy projection.
   assertTestInvocation(invocation);
   await new DiskCapacity({env:invocation.env}).admit(resolve(invocation.profileDirectory,'..'),'the '+route+' Rust test build');
@@ -142,7 +228,8 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   const status=await statusPromise;
   group?.assertEmpty();
   if(pending)line(pending);
-  if(evidence?.artifacts)durableRecord(evidence.artifacts,{version:2,status,buildFinished,artifacts:artifactRows,buildScripts,
+  const workspaceCompiler=status===0&&buildFinished&&!problem&&evidence?.replayCompiler?workspaceCompilerEvidence(invocation,artifactRows):undefined;
+  if(evidence?.artifacts)durableRecord(evidence.artifacts,{version:2,status,buildFinished,artifacts:artifactRows,buildScripts,workspaceCompiler,
     invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args},
     buildNamespace:status===0&&artifacts&&buildFinished?realpathSync(invocation.targetDirectory):invocation.targetDirectory});
   if(problem)throw problem;
@@ -172,6 +259,7 @@ export function assertPreparedInnerTests(invocation:TestInvocation):void{
 
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const args=process.argv.slice(2),artifacts=args[0]==='--artifacts'?args.splice(0,2)[1]:undefined;
+  const replayCompiler=args[0]==='--workspace-replay-compiler';if(replayCompiler)args.shift();
   const [route,...selection]=args;
-  runTestProfile(route as TestRoute,selection,process.env,process.cwd(),artifacts?{artifacts}:undefined).then(status=>{process.exitCode=status;},error=>{if(error instanceof ToolingInstrumentError)publishToolingFailure(error);console.error('NOT MEASURED: '+String(error));process.exitCode=2;});
+  runTestProfile(route as TestRoute,selection,process.env,process.cwd(),{artifacts,replayCompiler}).then(status=>{process.exitCode=status;},error=>{if(error instanceof ToolingInstrumentError)publishToolingFailure(error);console.error('NOT MEASURED: '+String(error));process.exitCode=2;});
 }

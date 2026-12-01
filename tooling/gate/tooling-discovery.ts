@@ -1,14 +1,66 @@
 import {gitArguments} from "./git-arguments/main.ts";
 // Discover test entries, rather than maintaining a second catalogue of folders.
 import {execFileSync} from "node:child_process";
+import {createRequire} from "node:module";
 import {readdirSync,readFileSync} from "node:fs";
 import {dirname,join,relative,resolve} from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import {publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
+import {inspectSourceBatches,type SourceInput} from "./source-facts.ts";
 
 const SOURCE=fileURLToPath(new URL('../..',import.meta.url));
 export const TOOLING_TEST_EXCLUSIONS=relative(SOURCE,fileURLToPath(new URL('./tooling-test-exclusions.json',import.meta.url)));
 export type ToolingTestExclusion={path:string;reason:string;step:string};
+// Test entries that consume the gate compiler. The discovery audit below
+// checks ambient reads against this declaration. Fixture-owned NTS_BIN
+// assignments and reads in generated subprocess source do not use that pin.
+const COMPILER_TOOLING_TESTS = new Set([
+  "tooling/census/native-output.test.ts",
+  "tooling/census/output-checkpoint.test.ts",
+  "tooling/census/sampling-cli.test.ts",
+  "tooling/census/test262-census.test.ts",
+  "tooling/differential/program-oracles.test.ts",
+  "tooling/gate/artifact-reuse.test.ts",
+  "tooling/gate/benchmark-shadow.test.ts",
+  "tooling/gate/dex-shadow.test.ts",
+  "tooling/gate/oracle-entry-sessions.test.ts",
+  "tooling/gate/step-result.test.ts",
+  "tooling/gate/tooling-file-wiring.test.ts",
+  "tooling/gate/unicode-census.test.ts",
+  "tooling/gate/unicode-version.test.ts",
+  "tooling/gate/verifier-worker-infrastructure.test.ts",
+]);
+const COMPILER_ENV = new Set(["NTS_BIN", "NTS_SUITE_BIN", "NTS_TEST262_PROTOCOL"]);
+
+export function toolingNeedsCompiler(files:readonly string[]|null,deferred:readonly string[]=[]):boolean {
+  const skipped=new Set(deferred);
+  return [...(files??COMPILER_TOOLING_TESTS)].some(path=>!skipped.has(path)&&COMPILER_TOOLING_TESTS.has(path));
+}
+
+export function validateToolingCompilerReads(inputs:Iterable<SourceInput>):void {
+  const candidates=[...inputs].filter(({file,source})=>COMPILER_TOOLING_TESTS.has(file)||/NTS_BIN|NTS_SUITE_BIN|NTS_TEST262_PROTOCOL/.test(source));
+  if(!candidates.length)return;
+  const {API}=createRequire(import.meta.url)('typescript/sync') as typeof import('typescript/sync');
+  const api=new API();
+  try{
+    inspectSourceBatches(api,candidates,facts=>{
+      const {ast}=facts;
+      const direct=facts.nodes.some(node=>{
+        if(!ast.isPropertyAccessExpression(node)&&!ast.isElementAccessExpression(node))return false;
+        const name=facts.name(node);
+        if(!name.startsWith('process.env.')||!COMPILER_ENV.has(name.slice('process.env.'.length)))return false;
+        const parent=facts.parents.get(node);
+        return !parent||(!ast.isDeleteExpression(parent)&&!(ast.isBinaryExpression(parent)&&parent.left===node&&parent.operatorToken.kind===ast.SyntaxKind.EqualsToken));
+      });
+      const destructured=facts.variables.some(row=>row.initializer&&facts.name(row.initializer)==='process.env'&&ast.isObjectBindingPattern(row.name)
+        &&row.name.elements.some(element=>{
+          const key=element.propertyName??element.name;
+          return key!==undefined&&COMPILER_ENV.has(facts.code(key).replace(/^['"]|['"]$/g,''));
+        }));
+      if((direct||destructured)!==COMPILER_TOOLING_TESTS.has(facts.file))throw new Error(`${facts.file}: ${direct||destructured?'reads the gate compiler without a tooling compiler prerequisite':'no longer reads the gate compiler'}; update tooling/gate/tooling-discovery.ts`);
+    });
+  }finally{api.close();}
+}
 export function isToolingTest(path:string):boolean {
   return /^tooling\/(?:[^/]+\/)*[^/]+\.test\.(?:ts|mjs)$/.test(path)
     &&!path.split("/").some(part=>["node_modules",".",".."].includes(part))&&!path.includes("\\");
@@ -89,6 +141,7 @@ export function discoverToolingTests(root:string):{files:string[];exclusions:Too
   const excluded=new Set(exclusions.map(row=>row.path));
   const files=collectToolingTests(root).filter(path=>!excluded.has(path));
   validateToolingCoverage(inventory,files,exclusions);
+  validateToolingCompilerReads(files.map(file=>({file,source:readFileSync(join(root,file),'utf8')})));
   return {files,exclusions,inventoryCount:inventory.length};
 }
 /** What a collection runs: every collected entry, or the listed ones. */

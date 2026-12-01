@@ -48,7 +48,8 @@ import { exitAfterOutput } from "../differential/command-entry/main.ts";
 import {assertTestLayout} from './test-layout.ts';
 import {fileObserverArguments,prepareFileObserver} from './file-input-observer.ts';
 import {publishInputTrace,readTestArtifactTargets,readTestBuildStatus,readDoctestCalls} from './rust-test-inputs.ts';
-import {testInvocation} from './test-profile.ts';
+import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
+import {assignOwnedValues} from './environment-values.ts';
 import {cargoConfiguration} from './cargo.ts';
 import {ToolingInstrumentError,publishToolingFailure,readStepInstrument} from './step-result.ts';
 import {durableRecord} from './durable-record.ts';
@@ -102,7 +103,8 @@ try {
 const jobs = measurementRun ? process.env.NTS_GATE_JOBS : process.env.NTS_TESTS_JOBS ?? process.env.NTS_GATE_JOBS;
 const JOBS = Math.max(1, Number(jobs ?? Math.min(8, cpus().length)));
 const TEST_OWNER = fileURLToPath(new URL("./test-profile.ts", import.meta.url));
-const profileDirectory=testInvocation('workspace',[],process.env,ROOT).profileDirectory;
+const testBuild=testInvocation('workspace',[],process.env,ROOT);
+const {profileDirectory}=testBuild,workspaceCompiler=process.env.NTS_BIN===undefined;
 const workRoot=createTestScratchRoot(process.env.TMPDIR??tmpdir(),'nts-tests-'),work=workRoot.path;
 registerCommandCloser('scratch gate/tests.mjs',{close:()=>{verifyTestScratchRoot(workRoot.receipt);rmSync(work,{recursive:true,force:true});}});
 
@@ -150,7 +152,7 @@ const started = Date.now();
 // recorded costs are keyed by the target's root source, which the landing
 // reads to estimate a narrowed run.
 const artifactFile=traceDirectory?join(traceDirectory,'artifacts.json'):join(work,'artifacts.json');
-const ownerArgs=[...(artifactFile?['--artifacts',artifactFile]:[]),"workspace"];
+const ownerArgs=['--artifacts',artifactFile,...(workspaceCompiler?['--workspace-replay-compiler']:[]),"workspace"];
 const cargoTrace=traceDirectory?join(traceDirectory,'cargo.raw.gz'):undefined;
 const cargoImageSession=cargoTrace&&imageReader&&fileObserver?observerImageSession(imageReader,fileObserver.receipt,join(traceDirectory,'cargo.image-reader.log'),process.env):undefined;
 const cargoStdio=/** @type {import('node:child_process').StdioOptions} */(cargoImageSession?['ignore','pipe','pipe',cargoImageSession.input,cargoImageSession.output]:['ignore','pipe','pipe']);
@@ -190,7 +192,7 @@ catch(error){if(isCommandExit(error))throw error;cargoTraceFailure??=traceFailur
 if(cargoStatusKnown&&cargoStatus!==0){
   // The first pass executes real doctests. Its owner's Cargo status is product
   // evidence even when the separate filesystem census could not complete.
-  console.log(firstOut.split("\n").filter((l)=>/^(error|warning: unused|test .* FAILED|failures:|---- |test result:)/.test(l)).slice(0,60).join("\n"));
+  console.log(firstOut.split("\n").filter((l)=>/^(error|NOT MEASURED|warning: unused|test .* FAILED|failures:|---- |test result:)/.test(l)).slice(0,60).join("\n"));
   console.log(`  test-profile workspace (building, doctests, recording) exited ${cargoStatus??first.signal}`);
   if(cargoTraceFailure)console.error('NOT MEASURED: '+cargoTraceFailure.message);
   exitCommand(1);
@@ -212,6 +214,15 @@ const doctests = (firstOut.match(/^\s+Doc-tests /gm) ?? []).length;
 if (recorded.length === 0) {
   console.log(`  NOT MEASURED: cargo ran no test binary through ${runnerVar}, so nothing was tested`);
   exitCommand(1);
+}
+if(workspaceCompiler){
+  const pin=pinWorkspaceTestCompiler(testBuild,artifactFile);
+  registerCommandCloser('workspace test compiler pin',{close:()=>pin.release()});
+  if(process.env.NTS_GATE_RUN_DIR&&process.env.NTS_GATE_STEP)
+    publishWorkspaceTestPin(process.env.NTS_GATE_RUN_DIR,process.env.NTS_GATE_STEP,testBuild,pin);
+  const values={NTS_BIN:pin.paths.nts};
+  assignOwnedValues(process.env,values);
+  for(const entry of recorded)assignOwnedValues(entry.env,values);
 }
 /** @type {ReturnType<typeof readTestArtifactTargets>|undefined} */
 let artifactTargets;

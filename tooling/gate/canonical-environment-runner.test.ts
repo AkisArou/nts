@@ -1,6 +1,7 @@
 import { testUserManager, spawnTestUnit } from "./test-unit.ts";
 // One gate process proves canonical handoff, owned observations, summary and drain.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {test,type TestContext} from 'node:test';
 import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -17,11 +18,11 @@ import {LEGACY_NATIVE_COUNTS_SKIP,STANDING_GATE_POLICY} from './verdict-policy.t
 
 // The runner seals oracle dependencies through this stand-in, which records
 // that it was called; the step script below is each step's whole command.
-function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string){
+function runnerFixture(t:TestContext,name:string,steps:string,stepScript:string,workspaceCompiler=false){
   const {dir:run,root,git}=scratchRepo(t,name),gate=join(root,'tooling/gate');
   const memory=gateFixtureMemory(join(run,'memory'),root);
   mkdirSync(gate,{recursive:true});
-  copyModuleClosure(['tooling/gate/run.mjs'],root);
+  copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/test-scratch.ts'],root);
   const preparation=new URL('./canonical-environment.ts',import.meta.url);
   writeFileSync(join(gate,'canonical-environment.ts'),generatedJavaScript(
     `export * from ${JSON.stringify(preparation.href)};
@@ -44,7 +45,8 @@ fi
 `);
   const base={...fixtureEnvironment(t),HOME:join(run,'home'),JAVA_HOME:'/jdk with spaces'};
   const directory=join(base.HOME,'.cache/canary');
-  const compiler=join(run,'fixture-nts');
+  const compiler=workspaceCompiler?join(run,'target','nts-dev','nts'):join(run,'fixture-nts');
+  if(workspaceCompiler)mkdirSync(join(run,'target','nts-dev'),{recursive:true});
   writeFileSync(compiler,'#!/bin/sh\nexit 99\n',{mode:0o755});
   const planned=gateEnvironment({...base,LANG:'en_US.UTF-8',NODE_OPTIONS:'--max-old-space-size=8192',PRIVATE_TOKEN:'hidden'},
     {run:directory,oracleRoot:root,owned:{...STANDING_GATE_POLICY,NTS_GATE_STEPS:steps,
@@ -77,6 +79,68 @@ durableRecord(env.NTS_GATE_RUN_DIR+'/observed-'+env.NTS_GATE_STEP+'.json',{depen
 if(env.NTS_GATE_STEP==='records')assertSealedOracleRun(env);
 `;
 const undeclared=/gate step records is treeOnly in tooling\/gate\/step-table\.mjs, which declares that it uses no oracle, but it started an oracle run/;
+
+const freshCompiler="#!/bin/sh\nprintf '%s\\n' fresh\n";
+for(const mode of ['published','missing','inconsistent'] as const)test(`a tests-only summary handles the ${mode} workspace compiler receipt`,t=>{
+  const {actual,directory,planned,summary,step}=runnerFixture(t,`workspace-pin-${mode}`,'tests',`
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {durableRecord} from './durable-record.ts';
+import {pinWorkspaceTestCompiler,publishWorkspaceTestPin,testInvocation} from './test-profile.ts';
+import {createTestScratchRoot,verifyTestScratchRoot} from './test-scratch.ts';
+import {registerCommandCloser} from '../differential/command-entry/main.ts';
+const env=process.env,run=env.NTS_GATE_RUN_DIR,step=env.NTS_GATE_STEP,mode=${JSON.stringify(mode)};
+assert.equal(env.NTS_BIN,undefined,'the warm path cannot be handed to Cargo or replay');
+const scratch=createTestScratchRoot(env.TMPDIR,'nts-tests-');
+durableRecord(join(run,'fixture-scratch.json'),scratch.receipt);
+registerCommandCloser('scratch gate/tests.mjs',{close:()=>{
+  verifyTestScratchRoot(scratch.receipt);
+  rmSync(scratch.path,{recursive:true,force:true});
+}});
+const invocation=testInvocation('workspace',[],env),compiler=join(invocation.profileDirectory,'nts');
+const fresh=${JSON.stringify(freshCompiler)};
+writeFileSync(compiler,fresh);
+const artifact=join(scratch.path,'artifacts.json');
+durableRecord(artifact,{version:2,status:0,buildFinished:true,workspaceCompiler:{path:compiler,sha256:createHash('sha256').update(fresh).digest('hex')}});
+const pin=pinWorkspaceTestCompiler(invocation,artifact);
+registerCommandCloser('workspace test compiler pin',{close:()=>pin.release()});
+if(mode!=='missing')publishWorkspaceTestPin(run,step,invocation,pin);
+const replacement='#!/bin/sh\\nprintf replacement\\n';
+writeFileSync(compiler,replacement);
+const replay=spawnSync(pin.paths.nts,[],{encoding:'utf8'});
+assert.equal(replay.status,0,replay.stderr);
+assert.equal(replay.stdout,'fresh\\n');
+if(mode==='inconsistent'){
+  const receipt=join(run,step+'.workspace-compiler.json'),row=JSON.parse(readFileSync(receipt,'utf8'));
+  const replacementDigest=createHash('sha256').update(replacement).digest('hex');
+  row.identity.sha256=replacementDigest;
+  row.identity.bundle.members.nts=replacementDigest;
+  durableRecord(receipt,row);
+}
+`,true);
+  if(mode==='published'){
+    assert.equal(actual.status,0,actual.stdout+actual.stderr);
+    assert.equal(step('tests').verdict,'PASS');
+    const identity=summary.identities.nts,hash=createHash('sha256').update(freshCompiler).digest('hex');
+    assert.equal(identity.sha256,hash);
+    assert.equal(identity.bundle.members.nts,hash);
+    assert.equal(identity.path,join(planned.env.CARGO_TARGET_DIR!,'nts-dev','nts'));
+    const scratch=JSON.parse(readFileSync(join(directory,'fixture-scratch.json'),'utf8'));
+    assert.equal(existsSync(scratch.path),false,'the tests step disposes of its scratch');
+    assert.equal(readFileSync(identity.pinned,'utf8'),freshCompiler);
+    assert.equal(identity.pinned,join(planned.env.XDG_CACHE_HOME!,'nts-gate','bin-v2',identity.bundle.sha256,'nts'));
+    assert.notEqual(readFileSync(identity.path,'utf8'),freshCompiler);
+  }else{
+    assert.equal(actual.status,1,actual.stdout+actual.stderr);
+    assert.equal(step('tests').verdict,'INSTRUMENT');
+    assert.match(step('tests').reason,/workspace test compiler receipt for tests/);
+    if(mode==='inconsistent')assert.match(step('tests').reason,/bundle digest disagrees with its members/);
+    assert.equal(summary.identities.nts.sha256,null,'the target replacement is not evidence');
+  }
+});
 
 test('a run of only treeOnly steps captures no oracle dependencies, and an oracle entry in one fails by its name',t=>{
   const {actual,directory,step,sealed}=runnerFixture(t,'tree-only-runner','rustfmt records',observe);

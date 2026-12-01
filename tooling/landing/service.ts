@@ -49,6 +49,7 @@ import {DiskCapacity,type DiskReading,type PacedDisk} from '../gate/disk-capacit
 import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {hostObservations} from '../gate/host-observations.ts';
+import {workspaceTestStep} from '../gate/test-profile.ts';
 import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
 import { assertInventoryPublication, keepCheckedDiagnostics, observationInventoryPolicy, observedTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
 
@@ -418,7 +419,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     else {
       if(queue.withdrawRequested(entry.id))return { answer: queue.answer(entry,{state:'withdrawn',base,tip,run,message:'withdrawn before the landing tree was prepared'}) };
       // A selection that builds waits for its target's disk beside the queue.
-      if(steps.includes('build')||steps.includes('doctests')){
+      if(steps.includes('build')||steps.includes('doctests')||steps.some(workspaceTestStep)){
         const {reading}=(disk??effectsOf(config).disk(config)).read();
         if(!reading.admitted)return { answer: queue.answer(entry,{state:'held',base,tip,run,message:`held for disk: ${describeReading(reading)}; its build returns at its original arrival once statfs admits`,
           diskHold:{target:resolve(config.target),freeBytes:reading.freeBytes,floorBytes:reading.floorBytes,mount:reading.mount}}) };

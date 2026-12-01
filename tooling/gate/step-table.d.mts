@@ -21,5 +21,6 @@ export type StepRow = {
   doc: string;
 };
 export const STEPS: readonly StepRow[];
+export function stepPrerequisites(step: Readonly<Pick<StepRow, "needs" | "nts">> | undefined): readonly string[];
 /** What is wrong with the table, or null. */
 export function stepTableProblem(steps?: readonly StepRow[]): string | null;

@@ -204,6 +204,13 @@ export const STEPS = [
   { name: "interop", elastic: true, slots: 6, min: 3, nts: true, fe: true, favoured: true, doc: "interop projects build and run" },
 ];
 
+/** A selected compiler consumer needs the build alongside its declared prerequisites.
+ * @param {{readonly needs?: readonly string[], readonly nts?: boolean}|undefined} step */
+export function stepPrerequisites(step) {
+  const declared = step?.needs ?? [];
+  return step?.nts && !declared.includes('build') ? ['build', ...declared] : declared;
+}
+
 /**
  * What is wrong with the table, or null: a stated bound that is not a positive
  * number of seconds, a step that depends on no step, or steps that wait for one

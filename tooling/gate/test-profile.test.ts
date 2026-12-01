@@ -4,10 +4,12 @@ import {fileURLToPath} from 'node:url';
 import {OracleFilesystem} from '../differential/oracle-filesystem.ts';
 import {setupOracleTestEnvironment,oracleTestEnvironment} from '../differential/oracle-test-fixture.ts';
 import {spawnSync} from 'node:child_process';
-import {copyFileSync,existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {copyFileSync,existsSync,mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {createRequire} from 'node:module';
-import {assertTestArtifact,assertTestInvocation,assertTestProfileManifest,assertPreparedInnerTests,testInvocation,TEST_PROFILE_MANIFEST,TEST_ROUTES} from './test-profile.ts';
+import {assertTestArtifact,assertTestInvocation,assertTestProfileManifest,assertPreparedInnerTests,runTestProfile,testInvocation,TEST_PROFILE_MANIFEST,TEST_ROUTES} from './test-profile.ts';
+import * as profileOwner from './test-profile.ts';
+import {standalonePolicy} from './canonical-environment.ts';
 import {inspectCargoTestCalls,inspectShellCargoTests} from './test-profile-audit.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {newTestScratch} from './test-scratch.ts';
@@ -77,6 +79,74 @@ test('manifest and caller conflicts cannot silently select another build',()=>{
   for(const args of [['--release'],['--profile','release'],['--profile=release'],['--config','profile.nts-dev.incremental=false']]){
     assert.throws(()=>testInvocation('inner',args,{}),/Rust test profile/);
   }
+});
+
+test('a tests-only gate run uses the workspace test compiler with no caller override',t=>{
+  const {workspaceTestCompiler}=profileOwner;
+  const root=newTestScratch('workspace-test-compiler');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const target=join(root,'target'),stale=join(target,'release','nts'),fresh=join(target,'nts-dev','nts');
+  for(const [path,contents] of [[stale,'stale release'],[fresh,'fresh workspace test compiler']] as const){
+    mkdirSync(dirname(path),{recursive:true});writeFileSync(path,contents);
+  }
+  const env={},tests=[{name:'tests'}];
+  const picked=workspaceTestCompiler(tests,env,root,[]);
+  assert.equal(picked,fresh);
+  assert.equal(readFileSync(picked,'utf8'),'fresh workspace test compiler');
+  assert.deepEqual(standalonePolicy(env,{}),[]);
+  assert.equal(workspaceTestCompiler([{name:'rust-inputs'}],env,root,[]),fresh);
+  assert.throws(()=>workspaceTestCompiler(tests,{...env,CARGO_INCREMENTAL:'0'},root,[]),/Rust test profile: workspace requires CARGO_INCREMENTAL=1/);
+  const alias=join(root,'build-alias');symlinkSync(target,alias);
+  assert.equal(workspaceTestCompiler(tests,{NTS_BIN:join(alias,'nts-dev','nts')},root,[]),fresh);
+  assert.equal(workspaceTestCompiler(tests,{NTS_BIN:stale},root,[]),undefined);
+
+  const explicit={NTS_BIN:stale},owned:Record<string,string>={};
+  const experiments=standalonePolicy(explicit,owned);
+  assert.deepEqual(experiments,[{name:'NTS_BIN',value:stale}]);
+  assert.equal(owned.NTS_BIN,stale);
+  assert.equal(workspaceTestCompiler(tests,{...env,...owned},root,experiments),undefined);
+  assert.equal(workspaceTestCompiler([...tests,{name:'build'},{name:'examples',nts:true}],{NTS_BIN:fresh},root,[]),undefined);
+});
+
+test('workspace test replay pins only the compiler proved by Cargo',async t=>{
+  const root=newTestScratch('workspace-replay-pin');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const target=join(root,'target'),compiler=join(target,'nts-dev','nts'),stale=join(target,'release','nts');
+  const bin=join(root,'bin'),receipt=join(root,'cargo.json'),observation=join(root,'cargo-probe.json');
+  mkdirSync(bin);
+  for(const [path,value] of [[compiler,'warm stale profile'],[stale,'stale release']] as const){
+    mkdirSync(dirname(path),{recursive:true});writeFileSync(path,'#!/bin/sh\nprintf "%s" '+JSON.stringify(value)+'\n',{mode:0o755});
+  }
+  writeFileSync(join(root,'Cargo.toml'),'[workspace]\n'+manifest.split(/(?=^\[)/m).find(part=>part.startsWith('[profile.nts-dev]')));
+  writeFileSync(join(bin,'rustup'),'#!/bin/sh\nprintf \'no overrides\\n\'\n',{mode:0o755});
+  writeFileSync(join(bin,'cargo'),`#!${process.execPath}
+const {spawnSync}=require('node:child_process'),{writeFileSync}=require('node:fs');
+const {durableRecord}=require(${JSON.stringify(new URL('./durable-record.ts',import.meta.url).pathname)});
+const compiler=${JSON.stringify(compiler)},probe=process.env.NTS_BIN??${JSON.stringify(stale)};
+const tried=spawnSync(probe,[]);
+durableRecord(${JSON.stringify(observation)},{probe,failure:tried.error?.code});
+writeFileSync(compiler,'#!/bin/sh\\nprintf fresh\\n');
+const executable=process.env.TEST_WRONG_COMPILER?compiler+'-other':compiler;
+console.log(JSON.stringify({reason:'compiler-artifact',filenames:[executable],executable,profile:{test:false,debuginfo:0},target:{name:'nts',kind:['bin']}}));
+console.log(JSON.stringify({reason:'build-finished',success:true}));
+`,{mode:0o755});
+  const env={...fixtureEnvironment(t),...ownMemory(join(root,'owned')),PATH:bin,CARGO_TARGET_DIR:target,CARGO_INCREMENTAL:undefined,NTS_BIN:undefined};
+  const evidence={artifacts:receipt,replayCompiler:true};
+  assert.equal(await runTestProfile('workspace',[],env,root,evidence),0);
+  const attempted=JSON.parse(readFileSync(observation,'utf8'));
+  assert.match(attempted.probe,/NTS_BIN-unavailable-before-replay.*tooling\/gate\/test-profile\.ts$/);
+  assert.equal(attempted.failure,'ENOENT','Cargo cannot fall back to either stale binary');
+  const invocation=testInvocation('workspace',[],env,root);
+  const pin=profileOwner.pinWorkspaceTestCompiler(invocation,receipt);
+  try{
+    writeFileSync(compiler,'#!/bin/sh\nprintf replaced\n');
+    const replay=spawnSync(pin.paths.nts!,[],{encoding:'utf8'});
+    assert.equal(replay.status,0,replay.stderr);
+    assert.equal(replay.stdout,'fresh');
+    assert.throws(()=>profileOwner.pinWorkspaceTestCompiler(invocation,receipt),/compiler changed while staging binary pin/);
+  }finally{pin.release();}
+  const missing=join(root,'missing.json'),rows=JSON.parse(readFileSync(receipt,'utf8'));
+  delete rows.workspaceCompiler;writeFileSync(missing,JSON.stringify(rows));
+  assert.throws(()=>profileOwner.pinWorkspaceTestCompiler(invocation,missing),/Cargo receipt does not name this compiler/);
+  await assert.rejects(runTestProfile('workspace',[],{...env,TEST_WRONG_COMPILER:'1'},root,evidence),/Cargo did not report the workspace NTS_BIN/);
 });
 
 for(const route of TEST_ROUTES)test(route+' executes Cargo through the owner with artifact evidence',t=>{

@@ -27,7 +27,7 @@ import {RUST_RUNTIME_DECLARATIONS,rustSelectorTrust} from './rust-selector-selec
 import {FULL_GATE_RECORD,parseFullGateRecord} from './full-gate-census.ts';
 import {checkedInventoryOutput} from './landing-inventory-output.ts';
 import {readDependencyCatalog} from '../inputs/dependency-catalog.ts';
-import {discoverToolingTests} from './tooling-discovery.ts';
+import {discoverToolingTests,validateToolingCompilerReads} from './tooling-discovery.ts';
 import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture,stockSelectorFacts} from './selector-observations-fixture.ts';
 import {fullSelectorRepository} from './selector-repository-fixture.ts';
 import {withCommittedSelectorSource} from './owed-range.ts';
@@ -913,18 +913,37 @@ test("an undeclared tooling path owes the whole suite by name; a declared one it
   assert.ok(Array.isArray(policy.toolingOwed(owed([{path:"tooling/gate/ledger-history.ts",added:false}]))));
 });
 
-test("a Rust input owes clippy, rustfmt and the Rust tests; a file only tooling reads owes none",()=>{
+test("a Rust input owes build, lints and Rust tests",()=>{
   for(const path of ["tooling/bench/src/main.rs","tooling/cli/src/main.rs","compiler/core/src/lib.rs","Cargo.lock","tooling/bench/Cargo.toml","runtime/c/nts_runtime.h"]){
     const steps=gateSteps(owed([{path,added:false}]));
-    for(const step of policy.RUST_STEPS)assert.ok(steps.includes(step),path+" owes "+step);
+    for(const step of ["build",...policy.RUST_STEPS])assert.ok(steps.includes(step),path+" owes "+step);
   }
   // The differential crate executes its TypeScript modules: inside the crate,
   // they owe its tests. A module a Rust test's declaration imports owes the tests.
   assert.ok(gateSteps(owed([{path:"tooling/differential/oracle-filesystem.ts",added:false}])).includes("tests"));
   // Control: a module no Rust test reads.
   const leaf=gateSteps(owed([{path:"tooling/gate/ledger-history.ts",added:false}]));
-  for(const step of policy.RUST_STEPS)assert.ok(!leaf.includes(step),step);
+  for(const step of ["build",...policy.RUST_STEPS])assert.ok(!leaf.includes(step),step);
   assert.ok(!gateSteps(owed([{path:"docs/workflow.md",added:false}])).includes("clippy"));
+});
+
+test("the direct gate run builds for every step that drives the compiler",()=>{
+  for(const step of STEPS){
+    if(step.nts)assert.deepEqual(policy.gateRunSteps([step.name]),["build",step.name],step.name);
+  }
+  assert.deepEqual(policy.gateRunSteps(["typescript-oracles","tooling"],["tooling/bench/build-records.test.ts"]),["typescript-oracles","tooling"]);
+  assert.deepEqual(policy.gateRunSteps(["tooling"],["tooling/gate/benchmark-shadow.test.ts"]),["build","tooling"]);
+  assert.deepEqual(policy.gateRunSteps(["build","benches"]),["build","benches"]);
+});
+
+test("tooling compiler discovery rejects a new ambient compiler reader by name",()=>{
+  const file='tooling/bench/new-tooling.test.ts';
+  for(const source of ['const compiler = process.env.NTS_BIN;',
+    'const {NTS_BIN: compiler} = process.env;',
+    'import {env} from "node:process"; const compiler = env["NTS_BIN"];']){
+    assert.throws(()=>validateToolingCompilerReads([{file,source}]),/tooling\/bench\/new-tooling\.test\.ts: reads the gate compiler/);
+  }
+  validateToolingCompilerReads([{file,source:`const fixtureEnv = { NTS_BIN: '/private/compiler' }; const generated = 'process.env.NTS_BIN';`}]);
 });
 
 test("the pinned count build keeps active-command's declared Rust test targets without Rust lints",()=>{
@@ -1013,12 +1032,22 @@ test("tooling beside Cargo owes the tests only through an actual reader",()=>{
   const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
   assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,'current');
   const ask=(/** @type {string} */ path)=>owed([{path,added:false}],trust);
-  for(const path of ['tooling/bench/build-records.ts','tooling/gate/tree-writes.ts']){
-    assert.ok(gateSteps(ask(path)).includes('tooling'),path);
-    assert.equal(policy.rustOwed(ask(path)),null,path);
+  const rustChecks=['build',...policy.RUST_STEPS];
+  for(const path of ['tooling/bench/build-records.ts','tooling/bench/build-records.test.ts','tooling/gate/tree-writes.ts']){
+    const rules=ask(path),steps=gateSteps(rules);
+    assert.ok(steps.includes('tooling'),path);
+    for(const step of rustChecks)assert.ok(!steps.includes(step),`${path} owes ${step}`);
+    assert.equal(policy.rustOwed(rules),null,path);
   }
+  const workload='tooling/bench/workload-serialization.json';
+  assert.ok(covering(policy.rustCompileInputs(),workload).has('tooling/bench'),'the bench workload test embeds this JSON');
+  const workloadRules=ask(workload);
+  assert.ok(workloadRules.some(rule=>rule.name==='a Rust compile input through Cargo'));
+  superset(gateSteps(workloadRules),rustChecks,workload);
   const leaf='tooling/bench/layouts-native-result.ts',runner='tooling/bench/tests/integration.rs';
-  assert.deepEqual(policy.rustOwed(ask(leaf)),[runner]);
+  const leafRules=ask(leaf);
+  assert.deepEqual(policy.rustOwed(leafRules),[runner]);
+  assert.ok(!gateSteps(leafRules).includes('build'),leaf);
   assert.ok(gateSteps(ask('tooling/gate/active-command.ts')).includes('tests'));
   const oracle='tooling/differential/oracle-runtime.ts';
   assert.ok(covering(policy.rustCompileInputs(),oracle).has('tooling/differential'),'the native build reads the oracle recipe');
@@ -1248,7 +1277,7 @@ test("the offline Node migration inventory owes its discovered tooling tests", (
     assert.ok(rules.some(rule => rule.name === "the node migration work-list inventory"));
     assert.ok(!rules.some(rule => rule.full), path);
     // A test file is test code, which the timing lint reads.
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
+    assert.deepEqual(gateSteps(rules).sort(), ["jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
     for (const step of ["addons", "profile", "integrity", "bench-agree", "interop"])
       assert.ok(!gateSteps(rules).includes(step), `${path} does not execute ${step}`);
   }
@@ -1261,7 +1290,7 @@ test("the offline Node transcription proof owes its discovered tooling tests", (
     assert.ok(rules.some(rule => rule.name === "the node transcription proof"));
     assert.ok(!rules.some(rule => rule.full), path);
     // A test file is test code, which the timing lint reads.
-    assert.deepEqual(gateSteps(rules).sort(), ["build", "jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
+    assert.deepEqual(gateSteps(rules).sort(), ["jvm-members", "old-paths", "test-host", ...(path.includes(".test.") ? ["test-timing"] : []), "tooling", "tooling-types"], path);
   }
   assert.ok(owed([{path:"tooling/conformance/unplaced-transcription.mjs",added:true}]).some(rule => rule.full));
 });
@@ -1316,7 +1345,7 @@ test('standalone Android instruments owe their own manual proof',()=>{
     const path='tooling/android/'+script,rules=owed([{path,added:false}]);
     assert.ok(!rules.some(rule=>rule.full),path);
     // The JVM member catalogue also inspects the tooling tree.
-    assert.deepEqual(gateSteps(rules).sort(),['build','jvm-members','old-paths','test-host','tooling-types'],path);
+    assert.deepEqual(gateSteps(rules).sort(),['jvm-members','old-paths','test-host','tooling-types'],path);
     assert.ok(rules.some(rule=>rule.arms.some(arm=>arm.run?.includes('sh '+path))),path+' has a manual proof');
   }
   assert.ok(owed([{path:'tooling/android/unknown-instrument.sh',added:true}]).some(rule=>rule.fallback));
@@ -1801,7 +1830,7 @@ test("Chromium manual assets keep policy checks while matched tooling sources ow
     "runtime/chromium/embedder/program/check.ts", "runtime/chromium/docs/lib-dom.md", "runtime/chromium/dom/types/dom-testing.d.ts",
   ]) {
     // The runtime is a Rust input: compiled or read by the Rust tests.
-    const expected=p.startsWith('tooling/')?[...new Set([...always,'jvm-members','tooling-types',...(p.endsWith('.ts')?['tooling']:[])])].sort():[...new Set([...always,...policy.RUST_STEPS])].sort();
+    const expected=p.startsWith('tooling/')?[...new Set([...always,'jvm-members','tooling-types',...(p.endsWith('.ts')?['tooling']:[])])].sort():[...new Set([...always,'build',...policy.RUST_STEPS])].sort();
     assert.deepEqual([...stepsFor(p)].sort(), expected, p);
   }
 });
