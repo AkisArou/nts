@@ -1483,7 +1483,7 @@
         "tooling/gate/oracle-records.test.ts": 2,
         "tooling/gate/owed-range.test.ts": 12,
         "tooling/gate/owed-range.ts": 18,
-        "tooling/gate/owed.mjs": 167,
+        "tooling/gate/owed.mjs": 163,
         "tooling/gate/owed.test.mjs": 82,
         "tooling/gate/precise-changes.test.ts": 1,
         "tooling/gate/run.mjs": 133,
@@ -1513,7 +1513,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:73e095a43eae12805d388b5dec1568dd68ab2a8cfd488a6e156051939700f8ac"
+      "source": "sha256:c708555134bad6330cf9c19a4ebcd20e17d325fa71ab44357092596f3cc270e0"
     }
   }
 }
