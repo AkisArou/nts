@@ -211,7 +211,9 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
             "sortWriteback",
             "(Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayD;)V".into(),
         ),
-        "slice" | "slice_ref" => ("slice", format!("(L{class};DD)L{class};")),
+        // `_value` for the reason `concat_value` gives below: an erased element
+        // is a reference here, so the receiver's class chooses the method.
+        "slice" | "slice_ref" | "slice_value" => ("slice", format!("(L{class};DD)L{class};")),
         // `_value` joins the two above rather than needing a third method:
         // the class comes from what the array *holds*, and an `NtsValue` is a
         // reference here, so all three are `NtsArrayL.concat`. The C lane needs

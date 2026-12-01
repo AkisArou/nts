@@ -397,11 +397,10 @@ pub(super) fn settle_by_binding(
 /// than the asymmetry. [`settled_global_type`] is this plus the one thing that
 /// really is about slots.
 ///
-/// The two filters are the price of taking the settled one. Every write that
-/// settles an evolving array's type *grows* it, so the type is only usable
-/// where those writes can actually be performed: not for a counted element
-/// ([`growth_can_fill`]) and not out of order ([`dense_prefix_writes`]).
-/// Failing either, the unsettled type is handed back rather than nothing, which
+/// Every indexed write that settles an evolving array's type *grows* it, so
+/// the type is only usable when those writes fill a dense prefix
+/// ([`dense_prefix_writes`]).
+/// Otherwise, the unsettled type is handed back rather than nothing, which
 /// keeps the diagnostic the literal gives -- it names the construct, where a
 /// global of unrepresentable type does not.
 pub(super) fn settled_declaration_type(probe: &FuncBuilder, name_node: NodeId) -> Option<HirType> {
@@ -410,27 +409,9 @@ pub(super) fn settled_declaration_type(probe: &FuncBuilder, name_node: NodeId) -
         .clone()
         .filter(|ty| !is_an_unsettled_array(ty))
         .or_else(|| {
-            // **`growth_can_fill` is a question about *indexed* writes**, and
-            // its own doc says so: "those writes are `xs[0] = v` on an array
-            // that does not have a slot 0 yet, so every one of them grows". A
-            // name filled by `push` has no such write --- `nts_array_push_ref`
-            // appends a reference perfectly well --- so requiring it there
-            // rejects a type nothing was going to grow by index.
-            //
-            // `tests/programs/growable` is the case: `const parts = []` filled by
-            // `parts.push("p" + String(i))` in a loop. It lowered until this
-            // derivation was shared with locals, and then refused, because the
-            // element is counted and the filter did not ask whether any indexed
-            // write existed. `dense_prefix_writes` answers both halves at once
-            // -- whether the indexed writes are an in-order prefix, and how
-            // many there were.
             probe
                 .evolved_type(name_node)
-                .filter(|ty| match dense_prefix_writes(probe, name_node) {
-                    None => false,
-                    Some(writes) if writes.count == 0 => true,
-                    Some(_) => growth_can_fill(ty),
-                })
+                .filter(|_| dense_prefix_writes(probe, name_node).is_some())
         })
         // **And failing that, what the pushes supply.** Reached only when no
         // reference carried a type at all, which is the evolving array the
@@ -452,15 +433,11 @@ pub(super) fn settled_declaration_type(probe: &FuncBuilder, name_node: NodeId) -
         //     const xs = []; xs[0] = 7; xs[1] = 8; xs[1];       lowered
         //     const xs = []; xs[0] = 7; xs[1] = 8; xs.length;   refused
         //
-        // `growth_can_fill` applies here and not to the push arm, because
-        // these writes really do grow by index -- which is the distinction
-        // that whole function is about.
         .or_else(|| {
             dense_prefix_writes(probe, name_node)
                 .filter(|writes| writes.count > 0)
                 .and_then(|writes| writes.element)
                 .map(|element| HirType::Managed(ManagedType::Array(Box::new(element))))
-                .filter(growth_can_fill)
         })
         .or(declared)
         // **An evolving global initialised with an absence holds both.**
@@ -527,8 +504,7 @@ pub(super) fn settled_global_type(
 
 /// Are this name's indexed writes `[0]`, `[1]`, ... in that order?
 ///
-/// **The second half of the question `growth_can_fill` asks**, and the half
-/// that was missing. Every write that settles an evolving array's type grows it,
+/// Every indexed write that settles an evolving array's type grows it,
 /// and growth is *by one* -- `xs[5] = v` on a length-1 array wants four holes,
 /// a hole reads as `undefined`, and a dense array of numbers has no room for
 /// one. So the runtime aborts, with no diagnostic and nothing naming the
@@ -780,64 +756,6 @@ fn pushed_element_type(probe: &FuncBuilder, name_node: NodeId) -> Option<HirType
         }
     }
     settled.map(|element| HirType::Managed(ManagedType::Array(Box::new(element))))
-}
-
-/// Can the writes that settled this type actually be performed?
-///
-/// Only asked of a type [`is_an_unsettled_array`] rejected -- one the *writes*
-/// settled rather than the declaration. Those writes are `xs[0] = v` on an
-/// array that does not have a slot 0 yet, so every one of them grows, and
-/// growth is **not supported for a counted element**: `rc.rs` pairs each store
-/// with a load of what the slot was holding, and at `index == length` there is
-/// no such slot to load -- `array_write_may_grow` is where that is written
-/// down, and the ledger row for `xs[xs.length] = v` carries why.
-///
-/// Without this the type would be settled, the literal would build, and the
-/// first write would **abort** -- `nts: refused: index 0 is outside [0, 0)`,
-/// exit 134, no diagnostic. Refusing the literal, which is what happens when
-/// the type stays unsettled, names the construct instead. Measured: a
-/// `var xs = []; xs[0] = "a"` at module scope did exactly that, one build after
-/// the settled type started arriving.
-///
-/// Lifting this is one design rather than a patch -- an explicit reserve before
-/// `rc.rs`'s load, so the slot exists by the time anything reads it.
-///
-/// # This guards one spelling of four, measured 2026-09-21
-///
-/// The sentence above used to end "and it lifts the annotated spelling at the
-/// same time, which diverges from node today for the same reason". That is
-/// true and it is a quarter of the picture. Growing an array of **references**
-/// by an index write, with `xs[0] = "a"` on an empty one:
-///
-/// ```text
-///     const xs = [];          at module scope   REFUSED here      <- this
-///     const xs: string[] = []; at module scope  ABORTS at run time
-///     const xs = [];          in a function     ABORTS at run time
-///     const xs: string[] = []; in a function    ABORTS at run time
-/// ```
-///
-/// The abort is `nts: refused: index 0 is outside [0, 0)`, exit 134, with
-/// **zero compile-time refusals** -- which is the failure this function's third
-/// paragraph describes and then guards against in one position out of four.
-/// Pre-existing: a binary built 2026-09-18 aborts identically.
-///
-/// Two controls place it exactly. An array of **numbers** grows by index write
-/// in every position and agrees with node, and `push` works in every position
-/// for references too -- so what is unsupported is the *growing index write*
-/// on a counted element, not growth and not references.
-///
-/// Extending this check is not the fix. It is asked of a declaration, and the
-/// other three spellings have a perfectly good declared type; what distinguishes
-/// them is what the program later *does* to the name. Either a program-wide
-/// question like [`dense_prefix_writes`] asked of every array-typed
-/// binding, or a bounds-analysis one -- refuse a write `bounds.rs` can prove is
-/// past the end -- and the second is the one that would also catch `xs[9] = v`
-/// on a populated array.
-fn growth_can_fill(ty: &HirType) -> bool {
-    let HirType::Managed(ManagedType::Array(element)) = ty else {
-        return true;
-    };
-    !element.may_hold_a_reference()
 }
 
 /// `never[]` at any depth: the checker saying this literal decides nothing.

@@ -117,3 +117,43 @@ fn a_typed_signature_over_whole_numbers_is_narrowed_with_its_closures() {
     assert_eq!(declared.params[1].ty, int, "{entry}'s parameter");
     assert_eq!(declared.return_type, int, "{entry}'s result");
 }
+
+/// Reference counting resolves a growing write's slot with a runtime helper
+/// handed the array and the index, after lowering chose the typed signatures.
+/// `demo`'s `kept[next] = () => ...` writes into an array of a typed
+/// signature, and the verifier called that signature entered from elsewhere
+/// (`TypedSignatureEntered`) when the helper's index and the array itself were
+/// read as values that could become its elements. Both C and LLVM prepare
+/// it, and the signature stays typed.
+#[test]
+fn a_counted_slot_resolution_enters_no_typed_signature() {
+    let config = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/programs/an-object-handed-through-a-function-value/tsconfig.json")
+        .canonicalize_utf8()
+        .expect("the fixture is checked in");
+    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .expect("snapshot");
+    assert!(!snapshot.has_errors());
+    for backend in [
+        nts_core::hir::backend::Backend::C,
+        nts_core::hir::backend::Backend::Llvm,
+    ] {
+        let options = hir::Options {
+            provider: hir::Memory::ReferenceCounting,
+            ..hir::Options::new(backend, nts_core::hir::EntryUnwind::Terminal)
+        };
+        let prepared = match hir::prepare_with(&snapshot, &options) {
+            Ok(prepared) => prepared,
+            Err(hir::Unprepared::Invalid(problems)) => panic!("{backend:?}: {problems:?}"),
+            Err(hir::Unprepared::Rejected(errors)) => panic!("{backend:?}: {errors:?}"),
+        };
+        let program = &prepared.program;
+        assert!(program.uncompiled.is_empty(), "{:?}", program.uncompiled);
+        assert!(
+            !program.typed_signatures.is_empty(),
+            "{backend:?}: the closures' signature stays typed"
+        );
+    }
+}

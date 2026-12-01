@@ -625,8 +625,8 @@ fn count_ops(
 ) -> Counted {
     let layouts = declared.layouts;
     let Settled { map, live, .. } = settled;
-    // Read before anything below rewrites an op: no rewrite changes what an op
-    // reads (an append and a twin keep their arguments), so it stays exact.
+    // Read the original operations before rewriting them. A counted array
+    // overwrite can replace its scalar index but still reads the same owners.
     let reads = own::LastReads::of(func, original, terminator);
     let mut ops = Vec::with_capacity(original.len());
     let mut moved = rustc_hash::FxHashSet::default();
@@ -739,7 +739,7 @@ fn count_ops(
             let previous = if map.settles(*value) || map.initializes(*value) {
                 None
             } else {
-                load_slot(func, declared, &mut ops, &kind)
+                load_slot(func, declared, &mut ops, *value, &kind)
             };
             // Storing is a hand-off like any other, so it can be a move: if the
             // value dies in this block it will be released at the end of it, and
@@ -1120,21 +1120,60 @@ fn field_declared(layouts: &[Layout], object: &HirType, field: u32) -> Option<Hi
         .map(|held| held.ty.clone())
 }
 
+/// Validate a counted write's index and make an empty slot if it appends.
+fn writable_array_slot(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    array: ValueId,
+    index: ValueId,
+) -> ValueId {
+    let word = HirType::Int {
+        signed: false,
+        bits: 32,
+    };
+    let (helper, index_ty) = if super::array_index_fits_word(&func.value(index).ty) {
+        ("nts_check_or_grow_fn", word.clone())
+    } else {
+        ("nts_slot_or_grow_fn", HirType::NUMBER)
+    };
+    let origin = func.value(index).origin.clone();
+    let index = if func.value(index).ty == index_ty {
+        index
+    } else {
+        let converted = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+        func.values.push(Op {
+            kind: OpKind::Convert(index),
+            ty: index_ty,
+            origin: origin.clone(),
+        });
+        ops.push(converted);
+        converted
+    };
+    let slot = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+    func.values.push(Op {
+        kind: OpKind::Call {
+            callee: super::Callee::External(helper.to_owned()),
+            args: vec![array, index],
+            frame: None,
+        },
+        ty: word,
+        origin,
+    });
+    ops.push(slot);
+    slot
+}
+
 /// Read what a slot holds, so that the store about to overwrite it can give up
 /// the reference it was keeping.
 ///
 /// The load takes over the slot's reference rather than making one of its own --
 /// a move, like every other hand-off here -- so it is not retained, and the
 /// release that follows the store is what consumes it.
-///
-/// An element load carries the same bounds test as the store, on the same array
-/// and the same index. If the index is out of range the load traps where the
-/// store would have, which is the same program. If bounds elimination can prove
-/// the store safe, it proves the load safe by the same facts.
 fn load_slot(
     func: &mut Func,
     declared: Declared<'_>,
     ops: &mut Vec<ValueId>,
+    store_id: ValueId,
     store: &OpKind,
 ) -> Option<ValueId> {
     // The type of the *slot*, not of the value about to go into it.
@@ -1226,20 +1265,37 @@ fn load_slot(
             index,
             value,
             checked,
-        } => (
-            OpKind::ArrayGet {
-                array: *array,
-                index: *index,
-                checked: *checked,
-            },
-            match &func.values[array.0 as usize].ty {
+        } => {
+            // The array may grow and move its storage here. Use the validated
+            // index for both accesses and let each read the current storage.
+            let (index, checked) = if *checked && super::array_write_may_grow(func, *array) {
+                let slot = writable_array_slot(func, ops, *array, *index);
+                func.values[store_id.0 as usize].kind = OpKind::ArraySet {
+                    array: *array,
+                    index: slot,
+                    value: *value,
+                    checked: false,
+                };
+                (slot, false)
+            } else {
+                (*index, *checked)
+            };
+            let ty = match &func.value(*array).ty {
                 HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
                     (**element).clone()
                 }
-                _ => func.values[value.0 as usize].ty.clone(),
-            },
-            func.values[value.0 as usize].origin.clone(),
-        ),
+                _ => func.value(*value).ty.clone(),
+            };
+            (
+                OpKind::ArrayGet {
+                    array: *array,
+                    index,
+                    checked,
+                },
+                ty,
+                func.value(*value).origin.clone(),
+            )
+        }
         _ => return None,
     };
     let id = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));

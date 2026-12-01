@@ -2141,6 +2141,8 @@ fn call_text(
     let arguments = abi_arguments(func, callee, args, context, origin, declared)?;
     let call_name = match callee {
         Callee::Direct(target) => context.program.function(target),
+        Callee::External(name) if name == "nts_check_or_grow_fn" => "nts_check_or_grow".to_owned(),
+        Callee::External(name) if name == "nts_slot_or_grow_fn" => "nts_slot_or_grow".to_owned(),
         _ => target.to_owned(),
     };
 
@@ -5044,7 +5046,13 @@ fn slot_expression(
         func.values[array.0 as usize].ty,
         HirType::Managed(ManagedType::View(_))
     );
-    if matches!(func.values[index.0 as usize].ty, HirType::Int { .. }) {
+    let index_type = &func.value(index).ty;
+    let word = if growing {
+        nts_core::hir::array_index_fits_word(index_type)
+    } else {
+        matches!(index_type, HirType::Int { .. })
+    };
+    if word {
         let helper = match (view, growing) {
             (true, _) => "nts_view_check",
             (false, true) => "nts_check_or_grow",

@@ -2075,7 +2075,12 @@ fn index_lines(
         // need narrowing is exactly the one where saying `i32` and meaning
         // `i64` is wrong. Found by a benchmark whose counter is bounded by a
         // length rather than a constant.
-        let helper = match (view, integral, growing) {
+        let word = if growing {
+            nts_core::hir::array_index_fits_word(held)
+        } else {
+            integral
+        };
+        let helper = match (view, word, growing) {
             (true, true, _) => "nts_view_check_fn",
             (true, false, _) => "nts_view_index_fn",
             (false, true, false) => "nts_check_fn",

@@ -211,6 +211,16 @@ fn foreign_to(program: &Program, found: &HirType, want: &HirType) -> Option<usiz
                 _ => Some(at),
             }
         }
+        // A number or a boolean is never a function value, so nothing is
+        // unerased into the signature. A runtime helper handed an index beside
+        // an array of closures (`nts_slot_or_grow_fn`, which reference
+        // counting inserts to resolve a growing write's slot) is the case.
+        (found, _) if found.is_scalar() => None,
+        // An array beside a signature's array, at a helper, can only give up
+        // its elements (`concat`, `extend`); the array itself is never a
+        // function. That includes the signature's own array handed to a
+        // helper as its receiver.
+        (HirType::Managed(ManagedType::Array(found)), _) => foreign_to(program, found, want),
         // Anything else standing where a signature is wanted -- an erased
         // value, chiefly -- is an unerase that was left implicit.
         _ => signature_of(program, want),
@@ -258,4 +268,70 @@ pub(super) fn descends(program: &Program, layout: usize, ancestor: usize) -> boo
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HirType, ManagedType, Program, TypeId, foreign_to};
+    use crate::hir::Layout;
+
+    fn signature(id: u32) -> Layout {
+        Layout {
+            types: vec![TypeId(id)],
+            name: format!("Fn__{id}"),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            interfaces: Vec::new(),
+            base: None,
+        }
+    }
+
+    fn object(id: u32) -> HirType {
+        HirType::Managed(ManagedType::Object(TypeId(id)))
+    }
+
+    fn array(element: HirType) -> HirType {
+        HirType::Managed(ManagedType::Array(Box::new(element)))
+    }
+
+    /// What a runtime helper's arguments enter, beside an array of `Fn__3`.
+    ///
+    /// Reference counting resolves a growing write's slot with
+    /// `nts_slot_or_grow_fn(array, index)` after lowering chose the typed
+    /// signatures. The index and the array itself enter nothing, or the
+    /// verifier calls `Fn__3` entered (`an-object-handed-through-a-function-value`
+    /// under `--rc`). Another signature's closures, an erased value and an
+    /// erased array still enter it.
+    #[test]
+    fn a_helper_argument_enters_a_signature_only_as_a_value_that_can_be_a_function() {
+        let program = Program {
+            layouts: vec![signature(3), signature(4)],
+            ..Program::default()
+        };
+        let want = object(3);
+        for scalar in [
+            HirType::NUMBER,
+            HirType::Bool,
+            HirType::Int {
+                signed: false,
+                bits: 32,
+            },
+        ] {
+            assert_eq!(foreign_to(&program, &scalar, &want), None, "{scalar:?}");
+        }
+        assert_eq!(foreign_to(&program, &array(object(3)), &want), None);
+        assert_eq!(foreign_to(&program, &object(3), &want), None);
+
+        assert_eq!(foreign_to(&program, &array(object(4)), &want), Some(0));
+        assert_eq!(foreign_to(&program, &object(4), &want), Some(0));
+        assert_eq!(
+            foreign_to(&program, &array(HirType::Erased), &want),
+            Some(0)
+        );
+        assert_eq!(foreign_to(&program, &HirType::Erased, &want), Some(0));
+        assert_eq!(
+            foreign_to(&program, &HirType::Managed(ManagedType::String), &want),
+            Some(0)
+        );
+    }
 }
