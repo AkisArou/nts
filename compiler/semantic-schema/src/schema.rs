@@ -76,7 +76,8 @@ use crate::origin::Origin;
 /// 57: checked value declaration provenance and compatible ambient-global links.
 /// 58: checked Node timer provider type and entry points.
 /// 59: `GeneratedReason::StackGuard`, the generated origin of a stack check.
-pub const SCHEMA_VERSION: u32 = 59;
+/// 60: `ambient_values` and `ambient_members` with `AmbientValue`, `AmbientAccess` and `AmbientMember`.
+pub const SCHEMA_VERSION: u32 = 60;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -196,6 +197,8 @@ pub struct SemanticSnapshot {
     pub signatures: Vec<SignatureRecord>,
     /// Indexed by [`NodeId`]. Flattened from the native AST into nts child slots.
     pub nodes: Vec<NodeRecord>,
+    /// The exceptional value references whose checker binding is erased.
+    pub ambient_values: std::collections::BTreeMap<NodeId, AmbientValue>,
     /// Index signatures of a type — `[key: string]: T`.
     ///
     /// The single fact that decides representation: a type with an index
@@ -1187,6 +1190,26 @@ pub enum NodeData {
     ListLength(u32),
 }
 
+/// The value provenance of a bare reference to an erased namespace declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientValue {
+    pub declaration: SymbolId,
+    pub access: AmbientAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmbientAccess {
+    /// The checked runtime identity also carried in the node's symbol slot.
+    Read(SymbolId),
+    Incompatible {
+        supplier: SymbolId,
+        expected: String,
+        actual: String,
+    },
+    Unbound,
+    Write,
+}
+
 /// One node of the flattened AST.
 ///
 /// Arena identities, source origins and semantic syntax roles are owned by nts,
@@ -1197,7 +1220,9 @@ pub struct NodeRecord {
     pub origin: Origin,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    /// Resolved symbol, where the node names one.
+    /// Resolved symbol, where the node names one. For a compatible ambient read
+    /// this is its runtime supplier. The original declaration is in
+    /// [`SemanticSnapshot::ambient_values`].
     pub symbol: Option<SymbolId>,
     /// Nts-owned variable-kind, ambient and optional-chain facts. The frontend
     /// projects named adapter attributes into these stable bits.
@@ -1590,6 +1615,51 @@ impl SemanticSnapshot {
         format!("`{}` ({meanings}, {library}, {declared})", symbol.name)
     }
 
+    fn validate_ambient_values(&self) -> Result<(), SnapshotError> {
+        for (&node, value) in &self.ambient_values {
+            self.check_node(node.0)?;
+            check(
+                value.declaration.0,
+                "ambient value declaration",
+                self.symbols.len(),
+            )?;
+            let declaration = &self.symbols[value.declaration.0 as usize];
+            let node = &self.nodes[node.0 as usize];
+            let (symbol, supplier) = match &value.access {
+                AmbientAccess::Read(supplier) => (*supplier, Some(*supplier)),
+                AmbientAccess::Incompatible { supplier, .. } => {
+                    (value.declaration, Some(*supplier))
+                }
+                AmbientAccess::Unbound | AmbientAccess::Write => (value.declaration, None),
+            };
+            if let Some(supplier) = supplier {
+                check(supplier.0, "ambient value supplier", self.symbols.len())?;
+                if supplier == value.declaration
+                    || self.symbols[supplier.0 as usize].name != declaration.name
+                {
+                    return Err(SnapshotError::Project(format!(
+                        "invalid ambient supplier for `{}`",
+                        declaration.name
+                    )));
+                }
+            }
+            if node.kind != NodeKind::Syntax(crate::syntax::IDENTIFIER)
+                || node.symbol != Some(symbol)
+                || !declaration.declarations.iter().any(|id| {
+                    self.nodes
+                        .get(id.0 as usize)
+                        .is_some_and(|node| node.flags & crate::syntax::NODE_FLAGS_AMBIENT != 0)
+                })
+            {
+                return Err(SnapshotError::Project(format!(
+                    "invalid ambient reference to `{}`",
+                    declaration.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_symbols(&self) -> Result<(), SnapshotError> {
         for symbol in &self.symbols {
             self.check_key(&symbol.name)?;
@@ -1724,6 +1794,7 @@ impl SemanticSnapshot {
         }
 
         self.validate_symbols()?;
+        self.validate_ambient_values()?;
         if let Some(timers) = self.node_timers {
             check(timers.timeout.0, "type", self.types.len())?;
             self.check_node(timers.schedule.0)?;
@@ -1868,6 +1939,7 @@ impl SemanticSnapshot {
             well_known_symbols,
             signatures,
             nodes,
+            ambient_values,
             index_signatures,
             base_types,
             type_arguments,
@@ -1892,6 +1964,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, well_known_symbols)?;
         encode(&mut bytes, signatures)?;
         encode(&mut bytes, nodes)?;
+        encode(&mut bytes, ambient_values)?;
         encode(&mut bytes, diagnostics)?;
         encode(&mut bytes, &by_key(index_signatures))?;
         encode(&mut bytes, &by_key(base_types))?;

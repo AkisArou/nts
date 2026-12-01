@@ -204,6 +204,224 @@ impl<'p> Node<'p> {
     }
 }
 
+/// A bare reference whose checker binding is erased by namespace emission.
+#[derive(Debug)]
+pub enum AmbientReference {
+    Read,
+    Write,
+}
+
+/// A checked runtime identity and the result of comparing its type.
+#[derive(Debug)]
+pub struct AmbientSupplier<'p> {
+    pub symbol: Symbol<'p>,
+    pub mismatch: Option<(String, String)>,
+}
+
+impl<'p> Node<'p> {
+    #[must_use]
+    pub fn ambient_reference(self, symbol: Symbol<'p>) -> Option<AmbientReference> {
+        use tsrs_ast::{Kind, ModifierFlags, NodeFlags};
+
+        // Const enum members are substituted at the access during emit.
+        // The ambient enum's name need not survive as a runtime binding.
+        if self.native.kind() != Kind::Identifier
+            || !symbol.native.flags().intersects(
+                SymbolFlags::Variable
+                    | SymbolFlags::Class
+                    | SymbolFlags::RegularEnum
+                    | SymbolFlags::Module
+                    | SymbolFlags::Function,
+            )
+            || symbol.native.parent().is_some()
+            || !symbol
+                .native
+                .value_declaration()
+                .is_some_and(|declaration| {
+                    declaration.flags().intersects(NodeFlags::Ambient)
+                        || declaration
+                            .modifier_flags()
+                            .intersects(ModifierFlags::Ambient)
+                })
+        {
+            return None;
+        }
+        let shorthand = self.native.parent().is_some_and(|parent| {
+            parent.kind() == Kind::ShorthandPropertyAssignment && parent.name() == Some(self.native)
+        });
+        if !shorthand
+            && (tsrs_ast::is_declaration_name(self.native)
+                || tsrs_ast::is_identifier_name(self.native)
+                || !tsrs_ast::is_in_expression_context(self.native))
+        {
+            return None;
+        }
+        let mut erased = false;
+        for declaration in symbol.declarations() {
+            if let Some(emits) = declaration.value_declaration() {
+                let namespace =
+                    std::iter::successors(declaration.native.parent(), |at| at.parent())
+                        .find(|at| at.kind() == Kind::ModuleBlock)?;
+                if emits || namespace.flags().intersects(NodeFlags::Ambient) {
+                    return None;
+                }
+                let statement = std::iter::successors(Some(declaration.native), |at| at.parent())
+                    .find(|at| at.parent() == Some(namespace))?;
+                if statement.modifier_flags().intersects(ModifierFlags::Export) {
+                    return None;
+                }
+                erased = true;
+            }
+        }
+        if !erased {
+            return None;
+        }
+        let mut target = self.native;
+        while let Some(wrapper) = target.parent()
+            && matches!(
+                wrapper.kind(),
+                Kind::ParenthesizedExpression
+                    | Kind::AsExpression
+                    | Kind::TypeAssertionExpression
+                    | Kind::SatisfiesExpression
+                    | Kind::NonNullExpression
+            )
+            && wrapper.expression() == Some(target)
+        {
+            target = wrapper;
+        }
+        Some(if tsrs_ast::is_assignment_target(target) {
+            AmbientReference::Write
+        } else {
+            AmbientReference::Read
+        })
+    }
+
+    #[must_use]
+    pub fn shorthand_ambient_symbol(self) -> Option<Symbol<'p>> {
+        let parent = self.native.parent()?;
+        if self.native.kind() != tsrs_ast::Kind::Identifier
+            || parent.kind() != tsrs_ast::Kind::ShorthandPropertyAssignment
+            || parent.name() != Some(self.native)
+        {
+            return None;
+        }
+        let file = self.source_file();
+        let symbol = file
+            .with_checker(|checker| checker.get_shorthand_assignment_value_symbol(Some(parent)))?;
+        Some(Symbol::new(symbol, file))
+    }
+
+    /// The bound local tables are per declaration occurrence, including the
+    /// individual bodies of merged namespaces. Consult those, never the merged
+    /// export table, for a bare identifier that survived namespace emission.
+    #[must_use]
+    pub fn ambient_supplier(self, ambient: Symbol<'p>) -> Option<AmbientSupplier<'p>> {
+        let file = self.source_file();
+        let name = ambient.native.name();
+        let lexical = {
+            let _scope = file.native_scope();
+            let mut child = self.native;
+            let mut supplier = None;
+            while let Some(scope) = child.parent() {
+                if let Some(candidate) = scope.locals().and_then(|table| table.lookup(name))
+                    && !tsrs_ast::is_global_source_file(scope)
+                    && self.emits_lexical_binding(candidate, scope, child)
+                {
+                    supplier = Some(candidate);
+                    break;
+                }
+                child = scope;
+            }
+            supplier
+        };
+        let supplier = if let Some(local) = lexical {
+            Symbol::new(local.export_symbol().unwrap_or(local), file)
+        } else {
+            let global = file.with_checker(|checker| {
+                checker.get_global_symbol_exported(name, SymbolFlags::Value, None)
+            })?;
+            Symbol::new(global, file)
+        };
+        if supplier == ambient {
+            return None;
+        }
+        // The global table also owns the emitted top-level bindings of
+        // scripts. A script const has the same literal type as a module const.
+        let source = lexical.is_some()
+            || supplier.declarations().any(|declaration| {
+                declaration.value_declaration() == Some(true)
+                    && !declaration.source_file().is_default_library()
+            });
+        let mismatch = file.with_checker(|checker| {
+            let expected = checker.get_type_of_symbol_exported(ambient.native);
+            let actual = checker.get_type_of_symbol_exported(supplier.native);
+            let matches = if source {
+                checker.is_type_identical_to(actual, expected)
+                    || checker.get_base_type_of_literal_type_exported(actual) == expected
+            } else {
+                actual == expected
+            };
+            (!matches).then(|| {
+                let mut display = |ty| {
+                    let text = checker.type_to_string_ex_exported(
+                        ty,
+                        Some(self.native),
+                        TypeFormatFlags::None,
+                        None,
+                    );
+                    crate::strings::display(text.as_bytes())
+                };
+                (display(expected), display(actual))
+            })
+        });
+        Some(AmbientSupplier {
+            symbol: supplier,
+            mismatch,
+        })
+    }
+
+    fn emits_lexical_binding(
+        self,
+        candidate: P<NativeSymbol>,
+        scope: P<tsrs_ast::Node>,
+        child: P<tsrs_ast::Node>,
+    ) -> bool {
+        use tsrs_ast::Kind;
+
+        let file = self.source_file();
+        if candidate.flags().intersects(SymbolFlags::Alias) {
+            return file.emits_import_alias(candidate);
+        }
+        // Namespace-exported variables are emitted as properties, including in
+        // their own namespace block. Lowered module exports can substitute
+        // an object property as well. Functions and classes have local bindings.
+        let exports_to_object = matches!(scope.kind(), Kind::ModuleDeclaration | Kind::ModuleBlock)
+            || (scope.kind() == Kind::SourceFile && !file.keeps_es_import_bindings());
+        if exports_to_object
+            && candidate
+                .export_symbol()
+                .is_some_and(|export| export.flags().intersects(SymbolFlags::Variable))
+        {
+            return false;
+        }
+        if candidate.flags().intersects(SymbolFlags::ConstEnum) && !file.preserves_const_enums() {
+            return false;
+        }
+        let parameter_environment =
+            tsrs_ast::is_function_like(Some(scope)) && scope.body() != Some(child);
+        Symbol::new(candidate, file)
+            .declarations()
+            .any(|declaration| {
+                declaration.value_declaration() == Some(true)
+                    && (!parameter_environment
+                        || std::iter::successors(Some(declaration.native), |at| at.parent())
+                            .take_while(|at| *at != scope)
+                            .any(|at| at.kind() == Kind::Parameter))
+            })
+    }
+}
+
 impl<'p> File<'p> {
     #[must_use]
     pub fn module_symbol(self) -> Option<Symbol<'p>> {

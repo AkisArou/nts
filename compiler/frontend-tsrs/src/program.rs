@@ -1112,6 +1112,68 @@ impl<'s> File<'s> {
             "only capture-phase views may ask questions, after their checker was initialized",
         ))
     }
+    pub(crate) fn keeps_es_import_bindings(self) -> bool {
+        let format = self
+            .project
+            .program
+            .get_emit_module_format_of_file(self.native_source());
+        format.is_non_node_esm() || format == tsrs_core::ModuleKind::PRESERVE
+    }
+
+    pub(crate) fn preserves_const_enums(self) -> bool {
+        self.project.program.options().should_preserve_const_enums()
+    }
+
+    pub(crate) fn emits_import_alias(self, symbol: P<tsrs_ast::Symbol>) -> bool {
+        use tsrs_ast::{Kind, ModifierFlags};
+        let Some(declaration) = symbol.declarations().first().copied() else {
+            return false;
+        };
+        let equals = declaration.kind() == Kind::ImportEqualsDeclaration;
+        if equals {
+            // Exported import-equals in a namespace is an assignment to its
+            // object. A local import-equals instead declares a variable.
+            if declaration
+                .modifier_flags()
+                .intersects(ModifierFlags::Export)
+                && declaration
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == Kind::ModuleBlock)
+            {
+                return false;
+            }
+        } else if !self.keeps_es_import_bindings() {
+            // CommonJS and other lowered module formats can rewrite ordinary
+            // import references to a generated module receiver.
+            return false;
+        }
+        let source = self.native_source();
+        let verbatim = self
+            .project
+            .program
+            .options()
+            .verbatim_module_syntax
+            .is_true();
+        self.with_checker(|checker| {
+            if checker.get_type_only_alias_declaration(symbol).is_some()
+                || !checker
+                    .get_symbol_flags_exported(symbol)
+                    .intersects(tsrs_ast::SymbolFlags::Value)
+            {
+                return false;
+            }
+            if verbatim {
+                return true;
+            }
+            // The emitter's reference marks include uses in other syntax
+            // roles such as export specifiers and metadata. The capture
+            // checker ordinarily answers only the questions a snapshot needs.
+            checker.get_diagnostics_exported(&tsrs_core::Context::background(), source);
+            let resolver = checker.new_emit_resolver(tsrs_printer::new_emit_context());
+            resolver.is_referenced_alias_declaration(checker, declaration)
+        })
+    }
+
     pub(crate) fn node_view(self, native: P<tsrs_ast::Node>) -> Option<crate::Node<'s>> {
         let source = tsrs_ast::get_source_file_of_node(native)?;
         let index = *self.project.file_index.get(&source)?;

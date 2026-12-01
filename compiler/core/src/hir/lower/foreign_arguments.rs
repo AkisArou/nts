@@ -1321,8 +1321,8 @@ impl FuncBuilder<'_> {
                         .and_then(|text| text.as_utf8())
                         .map(str::to_owned)
                         .ok_or_else(|| self.unsupported(name, "a label whose name is computed"))?;
-                    let symbol = self.shorthand_value_symbol(name, &key)?;
-                    (key, self.lower_named_value(name, symbol)?)
+                    let value = self.lower_shorthand_value(name, &key)?;
+                    (key, value)
                 }
                 _ => {
                     return Err(self

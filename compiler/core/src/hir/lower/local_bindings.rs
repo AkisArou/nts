@@ -696,6 +696,15 @@ impl FuncBuilder<'_> {
         at: NodeId,
         text: &str,
     ) -> Result<nts_semantic_schema::SymbolId, Diagnostic> {
+        self.check_ambient_value(at)?;
+        if let Some(nts_semantic_schema::AmbientValue {
+            access: nts_semantic_schema::AmbientAccess::Read(supplier),
+            ..
+        }) = self.snapshot.ambient_values.get(&at)
+        {
+            return Ok(*supplier);
+        }
+
         let spelled = |snapshot: &SemanticSnapshot, symbol: u32| {
             snapshot
                 .symbols
@@ -755,6 +764,18 @@ impl FuncBuilder<'_> {
         }
 
         Err(self.unsupported(at, "a shorthand naming nothing in scope"))
+    }
+
+    pub(super) fn lower_shorthand_value(
+        &mut self,
+        at: NodeId,
+        name: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.snapshot.ambient_values.contains_key(&at) {
+            return self.lower_identifier(at);
+        }
+        let symbol = self.shorthand_value_symbol(at, name)?;
+        self.lower_named_value(at, symbol)
     }
 
     /// Everything a name can denote, keyed by the symbol rather than by the

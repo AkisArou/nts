@@ -1218,10 +1218,15 @@ impl FuncBuilder<'_> {
             Some(syntax::TEMPLATE_EXPRESSION) => self.lower_template(id),
             Some(syntax::TAGGED_TEMPLATE_EXPRESSION) => self.lower_tagged_template(id),
             Some(syntax::DELETE_EXPRESSION) => self.lower_delete(id),
-            Some(syntax::TYPE_OF_EXPRESSION) => match self.intrinsic_typeof(id) {
-                Some(provided) => Ok(provided),
-                None => self.lower_typeof(id),
-            },
+            Some(syntax::TYPE_OF_EXPRESSION) => {
+                if let Some(&operand) = self.children(id).first() {
+                    self.check_ambient_value_root(operand)?;
+                }
+                match self.intrinsic_typeof(id) {
+                    Some(provided) => Ok(provided),
+                    None => self.lower_typeof(id),
+                }
+            }
             Some(syntax::VOID_EXPRESSION) => self.lower_void(id),
             Some(syntax::REGULAR_EXPRESSION_LITERAL) => Err(self.unsupported(
                 id,

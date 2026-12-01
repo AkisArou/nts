@@ -360,12 +360,12 @@ fn type_augmentation_and_compatible_ambient_declarations_keep_global_values() {
 }
 
 #[test]
-fn a_namespace_ambient_cannot_skip_an_enclosing_runtime_binding() {
+fn a_namespace_ambient_reads_an_enclosing_runtime_binding() {
     with_source(
         r"const Math = { floor: (n: number): number => n + 100 };
 const NaN = 5;
 namespace Inner {
-    declare const Math: typeof globalThis.Math;
+    declare const Math: { floor: (n: number) => number };
     declare const NaN: number;
     export function floor(n: number): number { return Math.floor(n); }
     export function constant(): number { return NaN; }
@@ -384,7 +384,11 @@ export function constantControl(): number { return NaN; }",
                 }
             }
             let lowered = super::lower(semantic);
-            assert!(lowered.program.refused_bodies().next().is_some());
+            assert!(
+                lowered.program.refused_bodies().next().is_none(),
+                "{:?}",
+                lowered.program.refused_bodies().collect::<Vec<_>>(),
+            );
             assert!(lowered.program.funcs.iter().all(|function| {
                 function.values.iter().all(|value| {
                     !matches!(

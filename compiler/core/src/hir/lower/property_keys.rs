@@ -941,11 +941,10 @@ impl FuncBuilder<'_> {
                 let [name] = children.as_slice() else {
                     return Err(self.unsupported(id, "a shorthand property of unexpected shape"));
                 };
-                let symbol = self.shorthand_value_symbol(
+                let value = self.lower_shorthand_value(
                     *name,
                     text.public_name().expect("a shorthand has a public name"),
                 )?;
-                let value = self.lower_named_value(*name, symbol)?;
                 Ok((text, value))
             }
             // `property_name` refuses every other kind above, so this cannot be

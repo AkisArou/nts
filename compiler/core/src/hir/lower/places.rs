@@ -647,6 +647,7 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn place_of(&mut self, target: NodeId) -> Result<Place, Diagnostic> {
+        self.check_ambient_value(self.through_assertions(target))?;
         // **Parentheses around a target change nothing about where it writes.**
         // `(x) = 5`, `(x)++`, `(o.k) = 7` and `for ((v) of xs)` are all
         // ordinary JavaScript -- the grammar's *cover* production, which is why

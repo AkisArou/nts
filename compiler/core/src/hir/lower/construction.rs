@@ -72,6 +72,7 @@ impl FuncBuilder<'_> {
     /// Invalid or incompatible value provenance must survive ordinary lowering
     /// as a named refusal, even when it disqualifies an intrinsic.
     pub(super) fn check_value_identity(&self, at: NodeId) -> Result<(), Diagnostic> {
+        self.check_ambient_value_root(at)?;
         let root = self.member_access(at).map_or(at, |(object, _)| object);
         let root = self.through_assertions(root);
         if self.kind_of(root) == Some(syntax::IDENTIFIER)
@@ -85,6 +86,42 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(root, &error.to_string()));
         }
         Ok(())
+    }
+
+    pub(super) fn check_ambient_value_root(&self, at: NodeId) -> Result<(), Diagnostic> {
+        if self.snapshot.ambient_values.is_empty() {
+            return Ok(());
+        }
+        let mut root = self.through_assertions(at);
+        while let Some((object, _)) = self.member_access(root) {
+            root = self.through_assertions(object);
+        }
+        self.check_ambient_value(root)
+    }
+
+    pub(super) fn check_ambient_value(&self, at: NodeId) -> Result<(), Diagnostic> {
+        use nts_semantic_schema::AmbientAccess;
+
+        let Some(value) = self.snapshot.ambient_values.get(&at) else {
+            return Ok(());
+        };
+        let name = &self.snapshot.symbols[value.declaration.0 as usize].name;
+        match &value.access {
+            AmbientAccess::Read(_) => Ok(()),
+            AmbientAccess::Incompatible { expected, actual, .. } => Err(self.unsupported(
+                at,
+                &format!(
+                    "a read of ambient `{name}` declared as `{expected}` whose runtime supplier has type `{actual}`"
+                ),
+            )),
+            AmbientAccess::Unbound => Err(self.unsupported(
+                at,
+                &format!("an erased ambient binding `{name}` without a runtime supplier"),
+            )),
+            AmbientAccess::Write => Err(self.unsupported(
+                at, &format!("a write to erased ambient binding `{name}`"),
+            )),
+        }
     }
 
     /// The shared identity reader for builtin calls, members and construction.

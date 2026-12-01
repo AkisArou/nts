@@ -1,9 +1,11 @@
 //! Symbol resolution, including aliases and declarations in other source files.
 
-use nts_frontend_tsrs::{InternalName, JsString, Symbol, SymbolClassification, SymbolName};
+use nts_frontend_tsrs::{
+    AmbientReference, InternalName, JsString, Symbol, SymbolClassification, SymbolName,
+};
 use nts_semantic_schema::{
-    AmbientGlobal, Library, PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord,
-    ValueDeclaration, ValueProvenance,
+    AmbientAccess, AmbientGlobal, AmbientValue, Library, NodeId, PropertyKey, SnapshotError,
+    SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration, ValueProvenance,
 };
 
 use super::{Capture, PathRole, arena_index};
@@ -135,10 +137,43 @@ impl<'p> Capture<'p, '_> {
             if !self.queries[index].symbols {
                 continue;
             }
-            if let Some(symbol) = self.native_nodes[index].and_then(nts_frontend_tsrs::Node::symbol)
+            if let Some(node) = self.native_nodes[index]
+                && let Some(symbol) = node.symbol()
             {
-                let id = self.intern_symbol(symbol)?;
-                self.snapshot.nodes[index].symbol = Some(id);
+                let resolved = self.intern_symbol(symbol)?;
+                self.snapshot.nodes[index].symbol = Some(resolved);
+                let ambient = node.shorthand_ambient_symbol().unwrap_or(symbol);
+                let Some(reference) = node.ambient_reference(ambient) else {
+                    continue;
+                };
+                let declaration = self.intern_symbol(ambient)?;
+                self.snapshot.nodes[index].symbol = Some(declaration);
+                let access = match reference {
+                    AmbientReference::Read => match node.ambient_supplier(ambient) {
+                        None => AmbientAccess::Unbound,
+                        Some(supplier) => {
+                            let supplier_id = self.intern_symbol(supplier.symbol)?;
+                            if let Some((expected, actual)) = supplier.mismatch {
+                                AmbientAccess::Incompatible {
+                                    supplier: supplier_id,
+                                    expected,
+                                    actual,
+                                }
+                            } else {
+                                self.snapshot.nodes[index].symbol = Some(supplier_id);
+                                AmbientAccess::Read(supplier_id)
+                            }
+                        }
+                    },
+                    AmbientReference::Write => AmbientAccess::Write,
+                };
+                self.snapshot.ambient_values.insert(
+                    NodeId(arena_index(index)?),
+                    AmbientValue {
+                        declaration,
+                        access,
+                    },
+                );
             }
         }
         for index in 0..self.files.len() {

@@ -228,13 +228,13 @@ fn an_exported_ambient_value_retains_its_module_supplier() {
 }
 
 #[test]
-fn namespace_ambient_values_do_not_link_past_enclosing_source_bindings() {
+fn namespace_ambient_reads_record_their_lexical_suppliers() {
     let project = Project::new(
         "namespace-ambient",
         r"const Math = { floor: (n: number): number => n + 100 };
 const NaN = 5;
 namespace Inner {
-    declare const Math: typeof globalThis.Math;
+    declare const Math: { floor: (n: number) => number };
     declare const NaN: number;
     export function floor(n: number): number { return Math.floor(n); }
     export function constant(): number { return NaN; }
@@ -243,6 +243,17 @@ export function control(n: number): number { return Math.floor(n) + NaN; }
 export function shadowed(n: number): number { return Inner.floor(n) + Inner.constant(); }",
     );
     let snapshot = project.capture();
+    assert_eq!(snapshot.ambient_values.len(), 2);
+    for value in snapshot.ambient_values.values() {
+        let nts_semantic_schema::AmbientAccess::Read(supplier) = value.access else {
+            panic!("expected a checked read, got {value:?}");
+        };
+        let ambient = &snapshot.symbols[value.declaration.0 as usize];
+        let supplier = &snapshot.symbols[supplier.0 as usize];
+        assert_eq!(supplier.name, ambient.name);
+        assert!(supplier.builtin.is_none());
+        assert_ne!(supplier.declarations, ambient.declarations);
+    }
     for name in ["Math", "NaN"] {
         let local: Vec<_> = symbols(&snapshot, name)
             .into_iter()
@@ -258,6 +269,37 @@ export function shadowed(n: number): number { return Inner.floor(n) + Inner.cons
             );
         }
     }
+}
+
+#[test]
+fn a_namespace_exported_variable_does_not_supply_the_erased_bare_read() {
+    let source = r"const value = 29;
+namespace Outer {
+    export const value = 31;
+    export namespace Inner {
+        declare const value: number;
+        export function read(): number { return value; }
+    }
+}
+export function probe(): number { return Outer.Inner.read(); }";
+    let project = Project::new("namespace-exported-property", source);
+    let snapshot = project.capture();
+    assert_eq!(snapshot.ambient_values.len(), 1);
+    let value = snapshot.ambient_values.values().next().unwrap();
+    let nts_semantic_schema::AmbientAccess::Read(supplier) = value.access else {
+        panic!("expected the enclosing value, got {value:?}");
+    };
+    let [declaration] = snapshot.symbols[supplier.0 as usize]
+        .declarations
+        .as_slice()
+    else {
+        panic!("expected one supplier declaration");
+    };
+    let span = snapshot.nodes[declaration.0 as usize].origin.location.span;
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        "value = 29"
+    );
 }
 
 #[test]

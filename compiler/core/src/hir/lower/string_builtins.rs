@@ -63,6 +63,13 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "a tagged template of unexpected shape"));
         };
         let (tag, template) = (*tag, *template);
+        self.check_value_identity(tag)?;
+        let bare = self.through_assertions(tag);
+        let tag = if self.snapshot.ambient_values.contains_key(&bare) {
+            bare
+        } else {
+            tag
+        };
         self.a_raising_body_carries_this_call(id)?;
         let target = self
             .snapshot

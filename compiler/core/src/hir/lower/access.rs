@@ -422,6 +422,7 @@ impl FuncBuilder<'_> {
         reason = "keep semantic text and key projection beside its existing dispatch"
     )]
     pub(super) fn lower_property_access(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        self.check_ambient_value_root(id)?;
         self.check_class_binding(id)?;
         if let Some(value) = self.foreign_property_read(id)? {
             return Ok(value);
