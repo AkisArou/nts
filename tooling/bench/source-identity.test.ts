@@ -2,14 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cargoSync } from "../gate/cargo.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { testScratch } from "../gate/test-scratch.ts";
-import { digestOf, sourceDigest, sourceRoots, uncoveredDepInfo, type SourceBinary } from "./source-identity.ts";
+import { digestOf, requireCoveredDepInfo, sourceDigest, sourceRoots, uncoveredDepInfo, type SourceBinary } from "./source-identity.ts";
+import { acceptedRevision, acceptedRevisionData } from "../gate/accepted-revision-data.ts";
+import { scratchRepo } from "../landing/scratch-repo.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const BINARIES: { binary: SourceBinary; crate: string }[] = [{ binary: "nts", crate: "nts-cli" }, { binary: "nts-bench", crate: "nts-bench" }];
@@ -137,4 +139,46 @@ test("every repository file a binary's dep-info names lies under its roots or a 
   assert.deepEqual(uncoveredDepInfo(info(read), "nts", without), ["tooling/config/src/profiles/data.json"]);
   assert.deepEqual(uncoveredDepInfo(info(["Cargo.lock", "tooling/bootstrap/awfy.pin"]), "nts-bench", roots.replace(" tooling/bootstrap/awfy.pin", "")), ["tooling/bootstrap/awfy.pin"]);
   assert.throws(() => uncoveredDepInfo("target/release/nts: /x/y.rs\n", "nts", roots), /names no Cargo.lock/);
+});
+
+test("binary dep-info owns the linked include's target at the nominated revision", t => {
+  const {root,git,commit}=scratchRepo(t,"linked-source-identity");
+  const alias="tooling/bench/src/bench-input.txt",target="tooling/bench/build-records.ts";
+  const recipe="tooling/cli/source-roots.txt",roots="nts-bench: Cargo.lock tooling/bench/src",pins="\npinned: third_party/node-source\n";
+  commit({"Cargo.lock":"","tooling/bench/src/control.txt":"covered", [target]:"export {};",[recipe]:roots+pins},"binary inputs");
+  symlinkSync("../build-records.ts",join(root,alias));
+  git(["add",alias]);
+  const linked=commit({},"compile through the link");
+  const binary=join(root,"nts-bench");
+  const info=(path:string)=>writeFileSync(binary+".d",binary+": "+join(root,"Cargo.lock")+" "+join(root,path)+"\n");
+  const verify=(revision=linked)=>requireCoveredDepInfo(binary,"nts-bench",root,revision);
+  info("tooling/bench/src/control.txt");
+  assert.doesNotThrow(()=>verify());
+  info(alias);
+  assert.throws(()=>verify(),/reads files outside its source roots.*tooling\/bench\/build-records\.ts/);
+  const covered=commit({[recipe]:roots+" "+target+pins},"cover the bytes behind the include");
+  assert.doesNotThrow(()=>verify(covered));
+  unlinkSync(join(root,alias));
+  symlinkSync("control.txt",join(root,alias));
+  assert.throws(()=>verify(),/bench-input\.txt.*link resolution differs from the nominated revision/);
+});
+
+test("the tracked CocoaPods Chirp.h link and its endpoint are covered together",t=>{
+  const main=acceptedRevision(root);
+  assert.ok(!("error" in main),JSON.stringify(main));
+  const link=main.show(acceptedRevisionData(new URL("../../tests/interop/macos-pods/Pods/Headers/Public/Chirp/Chirp.h",import.meta.url)));
+  const header=main.show(acceptedRevisionData(new URL("../../tests/interop/macos-pods/Chirp/Classes/Chirp.h",import.meta.url)));
+  assert.equal(link,"../../../../Chirp/Classes/Chirp.h");
+  assert.equal(typeof header,"string");
+  const repo=scratchRepo(t,"chirp-source-identity");
+  const pods="tests/interop/macos-pods",alias=pods+"/Pods/Headers/Public/Chirp/Chirp.h",target=pods+"/Chirp/Classes/Chirp.h";
+  const recipe="tooling/cli/source-roots.txt";
+  repo.commit({"Cargo.lock":"",[target]:header as string,[recipe]:"nts: Cargo.lock "+pods+"\npinned: third_party/node-source\n"},"covered Chirp header");
+  mkdirSync(dirname(join(repo.root,alias)),{recursive:true});
+  symlinkSync(link,join(repo.root,alias));
+  repo.git(["add",alias]);
+  const revision=repo.commit({},"tracked Chirp alias");
+  const binary=join(repo.root,"nts");
+  writeFileSync(binary+".d",binary+": "+join(repo.root,"Cargo.lock")+" "+join(repo.root,alias)+"\n");
+  assert.doesNotThrow(()=>requireCoveredDepInfo(binary,"nts",repo.root,revision));
 });

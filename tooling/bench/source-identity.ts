@@ -6,12 +6,13 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, normalize, relative, sep } from "node:path";
+import { dirname, normalize, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import {binarySourceRoots,type SourceBinary} from "../gate/source-root-recipe.ts";
+import {repositoryInputPath,workingRepositoryEntries,type RepositoryLookup} from "../gate/repository-input-path.ts";
 
 export const SOURCE_ROOTS = fileInput(new URL("../cli/source-roots.txt", import.meta.url));
 const ORACLE_RECIPE = fileInput(new URL("../differential/oracle-runtime.ts", import.meta.url));
@@ -75,24 +76,66 @@ export function requireSourceDigest(root: string, commit: string, binary: Source
 
 const within = (path: string, roots: readonly string[]) => roots.some((root) => path === root || path.startsWith(root + "/"));
 
+function committedEntries(root:string,commit:string,read:(path:string)=>string):RepositoryLookup {
+  const listing=execFileSync("git",gitArguments(["ls-tree","-r","-t","-z","--full-tree",commit]),{cwd:root,encoding:"utf8",maxBuffer:1<<28});
+  const modes=new Map<string,string>();
+  for(const entry of listing.split("\0")){
+    if(!entry)continue;
+    const tab=entry.indexOf("\t");
+    if(tab<0)throw new ToolingInstrumentError("tooling-setup","unreadable tree entry at "+commit);
+    modes.set(entry.slice(tab+1),entry.slice(0,6));
+  }
+  const links=new Map<string,string>();
+  return path=>{
+    const mode=modes.get(path);
+    if(mode===undefined)return undefined;
+    if(mode==="120000"){
+      if(!links.has(path))links.set(path,read(path));
+      return {kind:"link",text:links.get(path)!};
+    }
+    return {kind:mode==="040000"?"directory":mode==="100644"||mode==="100755"?"file":"other"};
+  };
+}
+
 /**
  * The repository files a binary's Cargo dep-info names that its digest does
- * not cover: outside its roots and every pinned path. Dep-info lists what
- * rustc and the build scripts read, by absolute path; the workspace is the
- * directory of the Cargo.lock it names, and what the build wrote under
- * `target/` is output, not source.
+ * not cover. A followed link's own entry and the destination it resolves to
+ * must both be covered, including each intermediate link.
  */
 export function uncoveredDepInfo(depInfo: string, binary: SourceBinary, text = readFileSync(fileURLToPath(SOURCE_ROOTS), "utf8"),
-  read?: (path:string)=>string): string[] {
+  read?: (path:string)=>string, revision?:{root:string;entries:RepositoryLookup}): string[] {
   const colon = depInfo.search(/(?<!\\):\s/);
   if (colon < 0) throw new ToolingInstrumentError("tooling-setup", "unreadable dep-info");
-  const paths = depInfo.slice(colon + 1).split("\n")[0]!.trim().split(/(?<!\\)\s+/).filter(Boolean).map((path) => normalize(path.replaceAll("\\ ", " ")));
-  const lock = paths.find((path) => path.endsWith(sep + "Cargo.lock"));
+  const paths = depInfo.slice(colon + 1).split("\n")[0]!.trim().split(/(?<!\\)\s+/).filter(Boolean).map(path=>path.replaceAll("\\ ", " "));
+  const lock = paths.map(path=>normalize(path)).find(path=>revision?path===revision.root+sep+"Cargo.lock":path.endsWith(sep+"Cargo.lock"));
   if (!lock) throw new ToolingInstrumentError("tooling-setup", "dep-info names no Cargo.lock, so its workspace is unknown");
   const workspace = dirname(lock), roots = sourceRoots(binary, text, read), pinned = sourceRoots("pinned", text, read);
-  return [...new Set(paths.map((path) => relative(workspace, path).split(sep).join("/")))]
-    .filter((path) => !path.startsWith("../") && path !== ".." && !path.startsWith("target/"))
-    .filter((path) => !within(path, roots) && !within(path, pinned)).sort();
+  const live=workingRepositoryEntries(workspace),missing=new Set<string>();
+  const resolveRead=(path:string,entries:RepositoryLookup)=>repositoryInputPath(path,part=>
+    within(part,pinned)?{kind:"directory"}:entries(part));
+  for(const absolute of new Set(paths)){
+    if(!absolute.startsWith(workspace+sep))continue;
+    const path=absolute.slice(workspace.length+1).split(sep).join("/");
+    if(path.startsWith("target/")&&posix.normalize(path).startsWith("target/"))continue;
+    let resolved:ReturnType<typeof resolveRead>;
+    try{
+      resolved=resolveRead(path,live);
+      if(revision){
+        const committed=resolveRead(path,revision.entries);
+        if((resolved.links.size||committed.links.size)&&(resolved.path!==committed.path||resolved.kind!==committed.kind||
+          JSON.stringify([...resolved.links])!==JSON.stringify([...committed.links])))
+          throw Error("link resolution differs from the nominated revision");
+        resolved=committed;
+      }
+      if(resolved.links.size&&resolved.kind!=="file"&&resolved.kind!=="directory")
+        throw Error("linked input has no owned target: "+resolved.path);
+    }catch(error){
+      throw new ToolingInstrumentError("tooling-setup","cannot resolve "+binary+" dep-info input "+path+": "+String(error),{cause:error});
+    }
+    for(const input of [...resolved.links.keys(),resolved.path])
+      if(!within(input,roots)&&!within(input,pinned))missing.add(input);
+  }
+  return [...missing].sort();
 }
 
 /** The build treats a proven uncovered source as a red verdict. */
@@ -105,9 +148,10 @@ export class UncoveredBinaryInputs extends ToolingInstrumentError {
 
 /** A binary's own dep-info (`<binary>.d` beside it) must name nothing its digest misses. */
 export function requireCoveredDepInfo(binary: string, which: SourceBinary, root:string, commit:string): void {
+  root=resolve(root);
   const file = binary + ".d";
   if (!existsSync(file)) throw new ToolingInstrumentError("tooling-setup", `${file} is missing: the dep-info Cargo writes beside ${which} says what its digest must cover`);
   const {text,read}=committedRecipe(root,commit);
-  const uncovered = uncoveredDepInfo(readFileSync(file, "utf8"), which,text,read);
+  const uncovered = uncoveredDepInfo(readFileSync(file, "utf8"), which,text,read,{root,entries:committedEntries(root,commit,read)});
   if (uncovered.length) throw new UncoveredBinaryInputs(which,uncovered);
 }

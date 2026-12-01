@@ -13,12 +13,13 @@ import {ownedProcessGroup} from './process-group.ts';
 import {ToolingInstrumentError,publishToolingFailure} from './step-result.ts';
 import {gitArguments} from './git-arguments/main.ts';
 import {requireCoveredDepInfo,UncoveredBinaryInputs} from '../bench/source-identity.ts';
+import {cargoArtifactVerifier,compilerArtifact,type CompilerArtifact} from './cargo-artifact-receipts.ts';
 
 type BuildEffects = {
   remove: (file:string)=>void;
   admit:(target:string,what:string,env:NodeJS.ProcessEnv)=>Promise<void>;
   cargo:typeof captureCargo;
-  verifySources:(cwd:string,stdout:string)=>void;
+  verifySources:(cwd:string,artifacts:readonly CompilerArtifact[])=>void;
   runTests:typeof runTestProfile;
 };
 async function captureCargo(args:readonly string[],options:{cwd:string;env:NodeJS.ProcessEnv}){
@@ -32,45 +33,55 @@ async function captureCargo(args:readonly string[],options:{cwd:string;env:NodeJ
   const stop=()=>group?.signal('SIGKILL');
   child.once('exit',()=>{try{stop();}catch(error){cleanup=error;}});
   const unregister=registerCommandCloser('Cargo compiler build',{cancel:stop,close:async()=>{await completed;group?.assertEmpty();}});
-  const receipts:string[]=[];
+  const artifacts:CompilerArtifact[]=[];
   let bytes=0;
   const lines=createInterface({input:child.stdout,crlfDelay:Infinity});
   // Meter raw bytes before readline can retain an unterminated record.
-  const countOutput=(chunk:Buffer)=>{
-    bytes+=chunk.length;
-    if(bytes<=(64<<20)||fault)return;
-    fault=new Error('Cargo artifact receipt exceeds 64 MiB');
+  const refuse=(error:Error)=>{
+    fault=error;
     try{stop();}catch(error){cleanup??=error;}
     lines.close();
+  };
+  const countOutput=(chunk:Buffer)=>{
+    bytes+=chunk.length;
+    if(bytes>(64<<20)&&!fault)refuse(new Error('Cargo artifact receipt exceeds 64 MiB'));
   };
   child.stdout.prependListener('data',countOutput);
   lines.on('line',line=>{
     if(fault)return;
-    if(line.startsWith('{'))receipts.push(line);
+    const artifact=compilerArtifact(line);
+    if(artifact)artifacts.push(artifact);
     else process.stdout.write(line+'\n');
   });
   try{
     const result=await completed;
     if(cleanup)throw cleanup;
     group?.assertEmpty();
-    return {...result,error:fault,stdout:fault?'':receipts.join('\n')};
+    if(result.status===0&&!fault&&artifacts.length){
+      const {cwd,env}=options;
+      const profile=args[args.indexOf('--profile')+1]!;
+      const root=resolve(cwd,env.CARGO_TARGET_DIR??'target');
+      const verify=cargoArtifactVerifier({cwd,env,args,profileDirectory:resolve(root,env.CARGO_BUILD_TARGET??'',profile)});
+      for(const row of artifacts)verify(row);
+    }
+    return {...result,error:fault,artifacts:fault?[]:artifacts};
   }finally{child.stdout.off('data',countOutput);lines.close();unregister();}
 }
-function verifySources(cwd:string,stdout:string):void{
+function verifySources(cwd:string,artifacts:readonly CompilerArtifact[]):void{
   const revision=execFileSync('git',gitArguments(['rev-parse','HEAD']),{cwd,encoding:'utf8'}).trim();
   const names=['nts','nts-bench'] as const;
-  const executables=new Map<string,string>();
-  for(const line of stdout.split('\n')){
-    if(!line.startsWith('{'))continue;
-    const row=JSON.parse(line) as {reason?:string;target?:{name:string;kind:string[]};executable?:string|null};
-    if(row.reason!=='compiler-artifact'||!row.target?.kind.includes('bin')||!names.some(name=>name===row.target?.name))continue;
+  const executables=new Map<string,{file:string;packageId:string}>();
+  for(const row of artifacts){
+    if(!row.target.kind.includes('bin')||!names.some(name=>name===row.target.name))continue;
     const {name}=row.target;
-    if(!row.executable||!isAbsolute(row.executable)||executables.has(name))
+    const previous=executables.get(name);
+    if(!row.executable||!isAbsolute(row.executable)||
+      previous&&(previous.file!==row.executable||previous.packageId!==row.package_id))
       throw new ToolingInstrumentError('tooling-setup','build: invalid Cargo executable receipt for '+name);
-    executables.set(name,row.executable);
+    executables.set(name,{file:row.executable,packageId:row.package_id});
   }
   for(const name of names){
-    const executable=executables.get(name);
+    const executable=executables.get(name)?.file;
     if(!executable)throw new ToolingInstrumentError('tooling-setup','build: Cargo reported no executable for '+name);
     requireCoveredDepInfo(executable,name,cwd,revision);
   }
@@ -104,7 +115,7 @@ export async function build(args:readonly string[],env:NodeJS.ProcessEnv=process
     const ran=await effects.cargo(['build','--profile',profile!,'--message-format=json-render-diagnostics'],{cwd,env});
     if(ran.error||ran.signal)throw new ToolingInstrumentError('tooling-setup','build: Cargo '+(ran.error?.message??'killed by '+ran.signal));
     if(ran.status!==0)return ran.status??2;
-    try{effects.verifySources(cwd,ran.stdout);}
+    try{effects.verifySources(cwd,ran.artifacts);}
     catch(error){
       if(!(error instanceof UncoveredBinaryInputs))throw error;
       console.error(error.message);

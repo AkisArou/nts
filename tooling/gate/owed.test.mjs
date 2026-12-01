@@ -32,7 +32,7 @@ import {assertAcceptedDocumentationClosures,documentationReaders,selectorFixture
 import {fullSelectorRepository} from './selector-repository-fixture.ts';
 import {withCommittedSelectorSource} from './owed-range.ts';
 import {linkTree} from '../inputs/linker.ts';
-import {cargoBuildInputs,cargoIncludeInputs,rustIncludes} from './rust-compile-inputs.ts';
+import {cargoBuildInputs,cargoCompileInventory,rustIncludes} from './rust-compile-inputs.ts';
 import {fileInput} from './reader-inputs/main.ts';
 
 test('the real selector self-test preserves ordinary order with an explicit missing catalog',t=>{
@@ -1070,16 +1070,22 @@ test("Cargo's default watch survives, and computed includes resolve or refuse by
   writeFileSync(join(root,script),'fn main() { println!("cargo:rerun-if-changed=data.json"); }\n');
   assert.deepEqual([...covering(watch(),crate+'/data.json')],[crate]);
   assert.equal(covering(watch(),crate+'/neighbour.json').size,0);
+  writeFileSync(join(root,script),'fn main() { println!("cargo:rerun-if-env-changed=NTS_SUITE_LAYOUT"); }\n');
+  assert.deepEqual(cargoBuildInputs(root,script,crate),[script]);
   const source=crate+'/src/main.rs';
   assert.deepEqual(rustIncludes(source,'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.ts"))',crate),
-    {paths:[crate+'/x.ts'],sources:[],directories:[],generated:false});
+    {paths:[crate+'/x.ts'],sources:[],generated:false});
   assert.throws(()=>rustIncludes(source,'include_bytes!(fixture_path!())',crate),/unsupported include_bytes! path in tooling\/fixture\/src\/main\.rs:1/);
 });
 
-test('the Node timers include macro owes frontend Rust checks for its literal directory',()=>{
+test('the Node timers include macro owes frontend Rust checks for its six literal calls',()=>{
   const crate='compiler/frontend-ts',source=crate+'/src/node_timers.rs',directory='runtime/node/timers';
   const rust=readFileSync(fileInput(new URL('../../compiler/frontend-ts/src/node_timers.rs',import.meta.url)),'utf8');
-  assert.deepEqual(rustIncludes(source,rust,crate),{paths:[],sources:[],directories:[directory],generated:false});
+  const timerPaths=['bundled/native.ts','bundled/host.ts','bundled/activity.ts','src/timeout.ts','src/linkedlist.ts','src/priority-queue.ts']
+    .map(path=>directory+'/'+path);
+  assert.deepEqual(rustIncludes(source,rust,crate),{paths:timerPaths,sources:[],generated:false});
+  assert.throws(()=>rustIncludes(source,rust.replace('source!("bundled/native.ts")','source!(ENTRY)'),crate),
+    /unsupported source! literal argument in compiler\/frontend-ts\/src\/node_timers\.rs:\d+/);
   for(const operands of [
     'env!("CARGO_MANIFEST_DIR"), "/../../runtime/node/timers", $path',
     'env!("CARGO_MANIFEST_DIR"), "/../../runtime/node/timers/", $path, ".ts"',
@@ -1089,13 +1095,17 @@ test('the Node timers include macro owes frontend Rust checks for its literal di
     /unsupported include_str! path in compiler\/frontend-ts\/src\/node_timers\.rs:1/);
 
   const inputs=policy.rustCompileInputs(),trust=rustSelectorTrust(fileURLToPath(new URL('../..',import.meta.url)));
-  for(const path of [directory+'/src/timeout.ts',directory+'/tsconfig.json']){
+  for(const path of timerPaths){
     assert.ok(covering(inputs,path).has(crate),path);
     const rules=owed([{path,added:false}],trust);
     assert.ok(rules.some(rule=>rule.name==='a Rust compile input through Cargo'),path);
     assert.ok(gateSteps(rules).includes('clippy'),path);
     const targets=policy.rustOwed(rules);
     assert.ok(Array.isArray(targets)&&targets.includes(crate+'/tests/integration.rs'),path);
+  }
+  for(const path of [directory+'/tsconfig.json',directory+'/test/delay-honoured.js']){
+    assert.ok(!covering(inputs,path).has(crate),path);
+    assert.ok(!covering(inputs.behavioral??inputs,path).has(crate),path);
   }
   assert.ok(!covering(inputs,directory+'-sibling/src/timeout.ts').has(crate));
 });
@@ -1214,14 +1224,66 @@ test("shared Rust module includes use each Cargo target's manifest and build con
   ].join('\n'));
   put('compiler/test-support/more.inc','const ROOT: &str = include_str!("../../docs/README.md");');
   put('docs/README.md','old');
-  const includes=cargoIncludeInputs(root,targets,[]);
+  const {includes}=cargoCompileInventory(root,targets,[]);
   for(const {directory} of targets){
     assert.deepEqual(includes.get(directory),new Set(['tooling/bench/build-records.ts',directory+'/data.json','compiler/test-support/more.inc','docs/README.md']));
   }
   put('compiler/test-support/more.inc','include!(concat!(env!("OUT_DIR"), "/generated.rs"));');
   const builds=[{source:'tooling/bench/build.rs',directory:'tooling/bench'}];
-  assert.doesNotThrow(()=>cargoIncludeInputs(root,targets.slice(0,1),builds));
-  assert.throws(()=>cargoIncludeInputs(root,targets,builds),/more\.inc uses OUT_DIR without a Cargo build owner in tooling\/cli/);
+  assert.doesNotThrow(()=>cargoCompileInventory(root,targets.slice(0,1),builds));
+  assert.throws(()=>cargoCompileInventory(root,targets,builds),/more\.inc uses OUT_DIR without a Cargo build owner in tooling\/cli/);
+  put('src/root.rs','const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/README.md"));');
+  assert.deepEqual(cargoCompileInventory(root,[{source:'src/root.rs',directory:''}],[]).includes.get(''),new Set(['docs/README.md']));
+});
+
+test("Cargo selects and costs target-only edits behind raw, plain, linked and non-.rs Rust inputs",t=>{
+  const root=testScratch(t,'rust-followed-inputs'),crate='tooling/bench';
+  const put=(/** @type {string} */ path,/** @type {string} */ value)=>{
+    const file=join(root,path);mkdirSync(join(file,'..'),{recursive:true});writeFileSync(file,value);
+  };
+  put('Cargo.toml','[workspace]\nresolver="2"\nmembers=["tooling/bench"]\n');
+  put(crate+'/Cargo.toml','[package]\nname="nts-bench"\nversion="0.0.0"\nedition="2021"\n');
+  put(crate+'/src/lib.rs','');
+  put(crate+'/tests/integration.rs',[
+    '#[path = "module.md"] mod compiled;',
+    'const RAW: &str = r#include_str!("../build-records.ts");',
+    'const PLAIN: &str = include_str!("../plain-control.txt");',
+    'include!("source-link.inc");',
+  ].join('\n'));
+  put(crate+'/build-records.ts','export {};');
+  put(crate+'/plain-control.txt','plain control');
+  put(crate+'/tests/module.md','pub fn r#mod() {}');
+  put(crate+'/tests/logical.txt','logical include context');
+  put('data/actual.inc','const LINKED: &str = r#include_str!("logical.txt");');
+  symlinkSync('../../../data/actual.inc',join(root,crate,'tests/source-link.inc'));
+  const env=fixtureEnvironment(t);
+  const init=spawnSync('git',gitArguments(['init','--quiet','--initial-branch=main']),{cwd:root,env,encoding:'utf8'});
+  assert.equal(init.status,0,init.stderr);
+  const paths=[crate+'/build-records.ts',crate+'/plain-control.txt','data/actual.inc',crate+'/tests/logical.txt',crate+'/tests/module.md'];
+  const selector=new URL('./owed.mjs',import.meta.url).href;
+  const fixture=new URL('./selector-observations-fixture.ts',import.meta.url).href;
+  const script=`
+    import {covering,owed,rustCompileInputs,rustCompilePaths} from ${JSON.stringify(selector)};
+    import {selectorFixture} from ${JSON.stringify(fixture)};
+    const crate=${JSON.stringify(crate)}, paths=${JSON.stringify(paths)}, observations=selectorFixture();
+    observations.rustCompileInputs=rustCompileInputs;
+    observations.crates=()=>new Map([[crate,{name:'nts-bench',runtimeTargets:[{unitTests:true}],doctests:false}]]);
+    observations.testDependents=directory=>[directory];
+    observations.dependents=()=>[];
+    const rows=paths.map(path=>{
+      const change={path,added:false,sameMode:true,least:true};
+      const rules=owed([change],undefined,observations);
+      return {owners:[...covering(rustCompileInputs(),path)],cost:rustCompilePaths([change]),steps:rules.flatMap(rule=>rule.steps)};
+    });
+    process.stdout.write(JSON.stringify(rows));`;
+  const ran=spawnSync(process.execPath,['--input-type=module','-e',script],{cwd:root,env,encoding:'utf8'});
+  assert.equal(ran.status,0,ran.stdout+ran.stderr);
+  const rows=JSON.parse(ran.stdout);
+  for(const [index,path] of paths.entries()){
+    assert.deepEqual(rows[index].owners,[crate],path);
+    assert.deepEqual(rows[index].cost,[path],path);
+    superset(rows[index].steps,['build','clippy','tests'],path);
+  }
 });
 
 test("Rust compile readers survive documentation, classification and result precision",()=>{

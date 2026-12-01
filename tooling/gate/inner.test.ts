@@ -30,6 +30,7 @@ import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import { hangDeadline, waitFor, type HangDeadline } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
+import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
 
 const PACKAGES = [
@@ -117,13 +118,16 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   writeFileSync(join(tree, ".gitignore"), "target/\n");
   const fresh = `if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
   writeFileSync(join(bin, "cargo"), `#!${process.execPath}
-import {appendFileSync,existsSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
+import {appendFileSync,existsSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
+${fixtureCargoEvidence}
+const testTarget=fixtureTarget('fixture','test');
 const args=process.argv.slice(2);appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args)+'\\n');
 if(args[0]==='metadata') {
   assert.ok(process.env.NTS_GATE_RUN_DIR.startsWith(${JSON.stringify(join(root,'home/.cache/nts-inner')+'/')}),'metadata inherited the outer environment');
   assert.equal(JSON.parse(process.env.NTS_GATE_ENV_CONTEXT).temporary.path,process.env.TMPDIR);
   writeFileSync(${JSON.stringify(calls+'.metadata-environment')},'canonical inner environment');
-  console.log(JSON.stringify({packages:[]}));
+  if(args.includes('--no-deps'))console.log(JSON.stringify({packages:[]}));
+  else fixtureMetadata([testTarget]);
 }
 if(args[0]==='fmt'&&${holdFmt}) {
   writeFileSync(${JSON.stringify(calls+'.fmt-started')},'');
@@ -135,7 +139,10 @@ if(args[0]==='build') {
 ${build ? build({ calls, compiler, fresh }) : `  if(${fails}) process.exit(23);\n  ${fresh}`}
 }
 if(args[0]==='test') {
-  console.log(JSON.stringify({reason:'compiler-artifact',filenames:[${JSON.stringify(join(tree,'target/nts-dev/deps/fixture'))}],profile:{test:true,debuginfo:0}}));
+  const artifact=${JSON.stringify(join(tree,'target/nts-dev/deps/fixture'))};
+  mkdirSync(${JSON.stringify(join(tree,'target/nts-dev/deps'))},{recursive:true});
+  writeFileSync(artifact,'fixture artifact');
+  fixtureArtifact(testTarget,artifact,{test:true});
   console.log(JSON.stringify({reason:'build-finished',success:true}));
   if(process.env.NTS_BIN!==${JSON.stringify(compiler)}||process.env.NTS_CHECKERS!=='1') process.exit(24);
   const ran=spawnSync(process.env.NTS_BIN,[],{encoding:'utf8'}); if(ran.status!==0||ran.stdout.trim()!=='fresh') process.exit(25);

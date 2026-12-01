@@ -20,7 +20,7 @@ function pathLiteral(token:RustToken|undefined,file:string):string{
   for(const part of parts){if(part==='..'&&named)throw Error('Rust module path has an unsupported interior parent component: '+file);if(part!=='.'&&part!==''&&part!=='..')named=true;}
   return path;
 }
-const contains=(nodes:readonly RustToken[],word:string):boolean=>nodes.some(node=>!node.literal&&(node.text===word||node.children&&contains(node.children,word)));
+const contains=(nodes:readonly RustToken[],word:string):boolean=>nodes.some(node=>!node.literal&&(!node.rawIdentifier&&node.text===word||node.children&&contains(node.children,word)));
 
 /** directory is the compiler's current module directory. Root modules and
  * explicit #[path] loads use their containing directory; a normal foo.rs
@@ -41,12 +41,12 @@ export function rustModuleEdges(file:string,source:string,directory:string):Rust
         }else if(values[0]?.text==='cfg_attr'&&contains(values,'path'))throw Error('conditional Rust module path needs an explicit owner: '+file);
         index+=inner?2:1;continue;
       }
-      if(node.text==='pub'){
+      if(node.text==='pub'&&!node.rawIdentifier){
         if(nodes[index+1]?.text==='(')index++;
         continue;
       }
-      if(node.text==='mod'){
-        const rawName=nodes[++index]?.text,name=rawName?.replace(/^r#/,''),body=nodes[++index];
+      if(node.text==='mod'&&!node.rawIdentifier){
+        const name=nodes[++index]?.text,body=nodes[++index];
         if(!name||!/^[A-Za-z_]\w*$/.test(name)||!body)throw Error('unsupported Rust module declaration: '+file);
         if(body.text==='{'){
           const next=selectedPath===undefined?posix.join(moduleDirectory,name):posix.join(pathDirectory,selectedPath);

@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixtureCargoEvidence } from "./cargo-artifact-fixture.ts";
 
 // doctests.ts with a stand-in cargo that records how it was called. The
 // variables it reads are the test's own: a run's NTS_TEST_PROFILE is not.
@@ -16,10 +17,15 @@ function doctests(env: Record<string, string | undefined>) {
     writeFileSync(join(root,"Cargo.toml"),"[workspace]\n"+profile);
     writeFileSync(cargo, `#!${process.execPath}
 const {durableRecord}=require(${JSON.stringify(new URL("./durable-record.ts",import.meta.url).pathname)});
-const {mkdirSync}=require('node:fs'),{join}=require('node:path'),args=process.argv.slice(2);
+const {mkdirSync,writeFileSync}=require('node:fs'),{join}=require('node:path'),args=process.argv.slice(2);
+${fixtureCargoEvidence}
+const library=fixtureTarget('nts_core','lib');
+if(args[0]==='metadata'){fixtureMetadata([library]);process.exit(0);}
 if(args.includes('--list')){
-  mkdirSync(process.env.CARGO_TARGET_DIR,{recursive:true});
-  console.log(JSON.stringify({reason:'compiler-artifact',filenames:[join(process.env.CARGO_TARGET_DIR,'nts-dev/libnts_core.rlib')],profile:{debuginfo:0},fresh:false}));
+  const profile=join(process.env.CARGO_TARGET_DIR,'nts-dev'),file=join(profile,'libnts_core.rlib');
+  mkdirSync(profile,{recursive:true});
+  writeFileSync(file,'fixture library artifact');
+  fixtureArtifact(library,file);
   console.log(JSON.stringify({reason:'build-finished',success:true}));
 }else{
   durableRecord(process.env.DOC_CAPTURE,{args,checkers:process.env.NTS_CHECKERS,incremental:process.env.CARGO_INCREMENTAL});process.exit(7);

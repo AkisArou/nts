@@ -1,7 +1,7 @@
 // Rust test resources belong to a fixture, never to the process shared by
 // all cases in a harness. Tokenize literals/comments before inspecting code;
 // product snippets inside raw strings are not the test's resource constructors.
-export type RustToken={text:string;start:number;end:number;literal?:boolean;children?:RustToken[]};
+export type RustToken={text:string;start:number;end:number;literal?:boolean;rawIdentifier?:boolean;children?:RustToken[]};
 export type RustPidSite={start:number;end:number;line:number;test:boolean;source:string};
 export type RustPidInspection={paths:RustPidSite[];reads:RustPidSite[];selfSpawns:RustPidSite[]};
 
@@ -29,7 +29,8 @@ export function rustTokens(source:string):RustToken[]{
       if(closing[c]){at++;const children=tokens(closing[c]);out.push({text:c,start,end:at,children});continue;}
       if(')]}'.includes(c))throw Error('unbalanced Rust delimiter');
       const identifier=/^(?:r#)?[A-Za-z_]\w*/.exec(source.slice(at));
-      if(identifier){at+=identifier[0].length;out.push({text:identifier[0],start,end:at});continue;}
+      if(identifier){at+=identifier[0].length;out.push({text:identifier[0].replace(/^r#/,''),
+        ...(identifier[0].startsWith('r#')?{rawIdentifier:true}:{}),start,end:at});continue;}
       const pair=source.slice(at,at+2);at+=pair==='::'?2:1;out.push({text:source.slice(start,at),start,end:at});
     }
     if(close)throw Error('unclosed Rust delimiter');return out;

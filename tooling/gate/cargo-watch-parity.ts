@@ -20,16 +20,21 @@ function watchRoots(paths:ReadonlySet<string>):Set<string>{
   return new Set([...paths].filter(path=>!(path!=='.'&&covers(paths,dirname(path)))));
 }
 
-function reportedWatches(root:string,directory:string,output:string):Set<string>{
-  const paths=new Set<string>();
+function reportedWatches(root:string,directory:string,output:string){
+  const paths=new Set<string>(),environment=new Set<string>();
   for(const line of output.split(/\r?\n/)){
+    const variable=/^cargo::?rerun-if-env-changed=(.*)$/.exec(line)?.[1];
+    if(variable!==undefined){
+      if(!variable)throw Error('Cargo watch has no environment variable: '+directory+' emitted '+JSON.stringify(line));
+      environment.add(variable);continue;
+    }
     const raw=/^cargo::?rerun-if-changed=(.*)$/.exec(line)?.[1];
     if(raw===undefined)continue;
     const path=raw&&local(root,resolve(root,directory,raw));
     if(!path)throw Error('Cargo watch has no repository path: '+directory+' emitted '+JSON.stringify(raw));
     paths.add(path);
   }
-  return paths;
+  return {paths,environment};
 }
 
 function depInfo(artifact:Artifact):string[]{
@@ -67,8 +72,8 @@ function depInfoInputs(root:string,file:string):Set<string>{
   }));
 }
 
-function compare(owner:string,expected:ReadonlySet<string>,actual:ReadonlySet<string>,what:string,problems:string[],directories?:ReadonlySet<string>):void{
-  for(const path of actual)if(!expected.has(path)&&!(directories&&covers(directories,path)))
+function compare(owner:string,expected:ReadonlySet<string>,actual:ReadonlySet<string>,what:string,problems:string[],linked?:ReadonlySet<string>):void{
+  for(const path of actual)if(!expected.has(path)&&!linked?.has(path))
     problems.push(owner+' '+what+' emitted but not decoded: '+path);
   for(const path of expected)if(!actual.has(path))problems.push(owner+' '+what+' decoded but not emitted: '+path);
 }
@@ -80,33 +85,50 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
   const metadata=cargoMetadata(root),{builds,sources}=cargoCompileTargets(metadata,root);
   const packages=new Map(metadata.packages.map(pkg=>[pkg.id,local(root,dirname(pkg.manifest_path))]));
   const {includes,modules}=cargoCompileInventory(root,sources,builds);
+  const buildKey=(packageId:string,source:string|undefined,name:string,kind:readonly string[])=>JSON.stringify([packageId,source,name,kind]);
+  const inventory=new Map(builds.map(target=>[buildKey(target.packageId,target.source,target.name,target.kind),target]));
+  const active=new Map<string,{target:typeof builds[number];artifacts:Artifact[]}>();
+  for(const artifact of receipt.artifacts){
+    if(packages.get(artifact.package_id)===undefined||!artifact.target.kind.includes('custom-build'))continue;
+    const source=local(root,artifact.target.src_path);
+    const target=inventory.get(buildKey(artifact.package_id,source,artifact.target.name,artifact.target.kind));
+    if(!target)throw Error('Cargo reported an unknown build-script artifact for '+artifact.package_id+': '+artifact.target.src_path);
+    const unit=active.get(target.packageId)??{target,artifacts:[]};
+    unit.artifacts.push(artifact);active.set(target.packageId,unit);
+  }
+  const executions=new Map<string,BuildScript[]>();
+  for(const script of receipt.buildScripts){
+    if(packages.get(script.package_id)===undefined)continue;
+    if(!active.has(script.package_id))throw Error('Cargo reported a build-script execution without an artifact for '+script.package_id);
+    const scripts=executions.get(script.package_id)??[];
+    scripts.push(script);executions.set(script.package_id,scripts);
+  }
   const owned=new Map<string,ReadonlySet<string>>();
   const problems:string[]=[];
   let watches=0,depFiles=0;
-  for(const {source,directory} of builds){
+  for(const {target:{source,directory,packageId},artifacts} of active.values()){
     const decoded=cargoBuildInventory(root,source,directory);
     const expected=new Set(decoded.watches);
     if(decoded.defaultWatch)expected.add(directory||'.');
-    owned.set(directory,expected);
-    const scripts=receipt.buildScripts.filter(script=>(packages.get(script.package_id)??null)===(directory||'.'));
-    if(!scripts.length)throw Error('Cargo did not report a build-script execution for '+source);
+    owned.set(packageId,expected);
+    const scripts=executions.get(packageId);
+    if(!scripts)throw Error('Cargo did not report a build-script execution for '+packageId+': '+source);
     for(const script of scripts){
       if(!isAbsolute(script.out_dir)||local(receipt.buildNamespace,script.out_dir)===undefined)
         throw Error(source+' reported OUT_DIR outside Cargo’s build namespace: '+script.out_dir);
       const output=join(dirname(script.out_dir),'output');
-      const actual=reportedWatches(root,directory,readFileSync(output,'utf8'));
-      watches+=actual.size;
-      if(!actual.size)actual.add(directory||'.');
-      compare(source,watchRoots(expected),watchRoots(actual),'watch',problems);
+      const {paths,environment}=reportedWatches(root,directory,readFileSync(output,'utf8'));
+      watches+=paths.size+environment.size;
+      if(!paths.size&&!environment.size)paths.add(directory||'.');
+      compare(source,watchRoots(expected),watchRoots(paths),'watch',problems);
+      compare(source,decoded.environment,environment,'environment watch',problems);
     }
-    const compiled=receipt.artifacts.filter(artifact=>artifact.target.kind.includes('custom-build')&&local(root,artifact.target.src_path)===source);
-    if(!compiled.length)throw Error('Cargo did not report a build-script artifact for '+source);
-    for(const artifact of compiled){
+    for(const artifact of artifacts){
       const files=depInfo(artifact);
       if(!files.length)throw Error('Cargo did not write build-script dep-info for '+source);
       for(const file of files){
         depFiles++;
-        compare(source,decoded.compiles,depInfoInputs(root,file),'build-script dep-info',problems,decoded.directories);
+        compare(source,decoded.compiles,depInfoInputs(root,file),'build-script dep-info',problems,decoded.linked);
       }
     }
   }
@@ -125,12 +147,12 @@ export function checkCargoWatches(root:string,receipt:CargoReceipt):{builders:nu
         // Build outputs belong to Cargo's receipt. Everything else in the
         // repository must be a module, include or watch of this package.
         if(namespace&&(path===namespace||path.startsWith(namespace+'/')))continue;
-        if(!modules.get(directory)?.has(path)&&!(embeds&&covers(embeds,path))&&!covers(owned.get(directory)??new Set(),path))
+        if(!modules.get(directory)?.has(path)&&!embeds?.has(path)&&!covers(owned.get(artifact.package_id)??new Set(),path))
           problems.push(source+' target dep-info emitted but not decoded: '+path);
       }
     }
   }
-  return {builders:builds.length,watches,depInfo:depFiles,problems:[...new Set(problems)].sort()};
+  return {builders:active.size,watches,depInfo:depFiles,problems:[...new Set(problems)].sort()};
 }
 
 runAsCommand(import.meta.url,async()=>{

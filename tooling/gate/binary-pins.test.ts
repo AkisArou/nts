@@ -1,15 +1,19 @@
 import { spawnTestUnit, startTestUnit, testUserManager } from "./test-unit.ts";
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {chmodSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,statSync,utimesSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {binaryPinDiagnostics,gateBinarySources,pinBinaries,observePinOwner,type PinOwnerObservation} from './binary-pins.ts';
 import {build} from './build.ts';
+import {compilerArtifact} from './cargo-artifact-receipts.ts';
+import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
+import {TEST_PROFILE_MANIFEST} from './test-profile.ts';
 import {processIdentity} from '../landing/lock.ts';
 import {testScratch} from './test-scratch.ts';
 import {count,type CountInput} from '../full-check/count.ts';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {copyModuleClosure} from './module-closure-fixture.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {lockChild} from '../landing/lock-fixture.ts';
@@ -23,7 +27,7 @@ import {sourceDigest} from '../bench/source-identity.ts';
 import {readSnapshots} from '../records/native-counts.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
-import {withoutHanded} from './test-memory.ts';
+import {ownMemoryEnv,withoutHanded} from './test-memory.ts';
 
 function fixture(t:TestContext){
   const cache=testScratch(t,'binary-pins'),root=join(cache,'nts-gate','bin-v2');mkdirSync(root,{recursive:true});
@@ -44,15 +48,17 @@ test('the nightly build selection builds nts-bench and the pin includes its dige
     remove:()=>assert.fail('no doctest receipt for these plans'),
     admit:async()=>assert.fail('no doctest build to admit'),
     runTests:async()=>assert.fail('no doctest prerequisites for these plans'),
-    verifySources:(cwd,stdout)=>{
+    verifySources:(cwd,artifacts)=>{
       assert.equal(cwd,f.cache);
-      assert.match(stdout,/compiler-artifact/);
+      assert.equal(artifacts[0]?.executable,bench);
     },
     cargo:async args=>{
       assert.deepEqual(args,['build','--profile','release','--message-format=json-render-diagnostics'],'the complete release workspace supplies the nightly pair');
       writeFileSync(bench,'count executable');
-      const artifact={reason:'compiler-artifact',target:{name:'nts-bench',kind:['bin']},executable:bench};
-      return {status:0,signal:null,error:undefined,stdout:JSON.stringify(artifact)};
+      const artifact={reason:'compiler-artifact' as const,package_id:'fixture',manifest_path:join(f.cache,'Cargo.toml'),
+        target:{name:'nts-bench',kind:['bin'],src_path:join(f.cache,'main.rs')},filenames:[bench],executable:bench,
+        profile:{test:false,debuginfo:0},fresh:false};
+      return {status:0,signal:null,error:undefined,artifacts:[artifact]};
     },
   };
   assert.equal(existsSync(bench),false);
@@ -67,6 +73,67 @@ test('the nightly build selection builds nts-bench and the pin includes its dige
     assert.equal(readFileSync(pin.paths['nts-bench']!,'utf8'),'count executable');
     assert.equal(pin.members['nts-bench'],createHash('sha256').update('count executable').digest('hex'));
   }finally{pin.release();}
+});
+
+test('arbitrary compiler stdout cannot supply a Cargo executable receipt',()=>{
+  assert.equal(compilerArtifact('{not valid JSON'),undefined);
+  assert.equal(compilerArtifact('{"reason":"compiler-artifact","executable":"/fake/nts"}'),undefined);
+  assert.equal(compilerArtifact('{"reason":"compiler-artifact","package_id":oops'),undefined);
+  assert.equal(compilerArtifact('{"reason":"compiler-artifact","package_id":"fixture"}'),undefined);
+});
+
+test('both Cargo receipt readers discriminate real artifacts from proc-macro stdout',t=>{
+  const repo=scratchRepo(t,'build-proc-macro-output');
+  const deceptive='{"reason":"compiler-artifact","target":{"name":"nts","kind":["bin"]},"executable":"/fake/nts"}';
+  const framed=deceptive.replace('"target":','"package_id":"fixture","target":');
+  const phantom=JSON.stringify({package_id:'phantom-package',reason:'compiler-artifact',manifest_path:join(repo.root,'Cargo.toml'),
+    target:{name:'nts',kind:['bin'],src_path:join(repo.root,'src/nts.rs')},executable:'/fake/nts',filenames:['/fake/nts'],
+    profile:{test:false,debuginfo:0},fresh:false});
+  const profile=readFileSync(TEST_PROFILE_MANIFEST,'utf8').split(/(?=^\[)/m).find(part=>part.startsWith('[profile.nts-dev]'))!;
+  const source='const _: &str = include_str!("../Cargo.lock");\nfixture_macro::emit!();\nfn main() {}\n';
+  repo.commit({
+    'Cargo.toml':'[package]\nname="build-output-fixture"\nversion="0.0.0"\nedition="2024"\n'+
+      '[dependencies]\nfixture-macro={path="macros"}\n[[bin]]\nname="nts"\npath="src/nts.rs"\n[[bin]]\nname="nts-bench"\npath="src/bench.rs"\n'+profile,
+    'Cargo.lock':'version = 4\n[[package]]\nname = "build-output-fixture"\nversion = "0.0.0"\ndependencies = ["fixture-macro"]\n'+
+      '[[package]]\nname = "fixture-macro"\nversion = "0.0.0"\n',
+    'macros/Cargo.toml':'[package]\nname="fixture-macro"\nversion="0.0.0"\nedition="2024"\n[lib]\nproc-macro=true\n',
+    'macros/src/lib.rs':`use proc_macro::TokenStream;
+#[proc_macro]
+pub fn emit(_: TokenStream) -> TokenStream {
+    println!("{}", r#"{not JSON"#);
+    println!("{}", r#"${deceptive}"#);
+    println!("{}", r#"${framed}"#);
+    if std::env::var_os("PRINT_PHANTOM").is_some() {
+        println!("{}", r#"${phantom}"#);
+    }
+    TokenStream::new()
+}`,
+    'src/nts.rs':source,'src/bench.rs':source,
+    'tooling/cli/source-roots.txt':'nts: Cargo.lock src macros\nnts-bench: Cargo.lock src macros\npinned: third_party/node-source\n',
+  },'compile-time stdout and binary coverage');
+  const receipt=join(repo.root,'artifacts.json'),env=ownMemoryEnv(join(repo.dir,'machine'),repo.env);
+  const run=(command:string,args:string[],arm:string)=>spawnSync(process.execPath,
+    [fileURLToPath(new URL(command,import.meta.url)),...args],{cwd:repo.root,encoding:'utf8',
+      env:{...env,CARGO_TARGET_DIR:join(repo.root,arm),CARGO_BUILD_JOBS:'1',PRINT_PHANTOM:arm==='phantom'?'1':undefined}});
+  const readers=[
+    {command:'./build.ts',args:['--profile','release']},
+    {command:'./test-profile.ts',args:['--artifacts',receipt,'workspace','--no-run','--locked','--offline']},
+  ];
+  for(const {command,args} of readers){
+    const ran=run(command,args,'target');
+    assert.equal(ran.status,0,ran.stdout+ran.stderr);
+    for(const noise of ['{not JSON',deceptive,framed])assert.ok(ran.stdout.includes(noise),ran.stdout);
+    if(command==='./build.ts')assert.match(ran.stdout,/Binary source coverage: nts and nts-bench/);
+    else {
+      const saved=readFileSync(receipt,'utf8');
+      assert.doesNotMatch(saved,/\/fake\/nts|"package_id":"fixture"/);
+      rmSync(receipt);
+    }
+    const refused=run(command,args,'phantom');
+    assert.equal(refused.status,2,refused.stdout+refused.stderr);
+    assert.match(refused.stderr,/Cargo compiler-artifact: unknown resolved package phantom-package/);
+    assert.equal(existsSync(receipt),false);
+  }
 });
 
 test('the controller prepares and runs a verified seed in the historical checkout',t=>{
@@ -125,7 +192,10 @@ exec node tooling/bench/native-counts.ts
 import assert from 'node:assert/strict';
 import {copyFileSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+${fixtureCargoEvidence}
 assert.equal(process.cwd(),${JSON.stringify(tree)});
+const targets=['nts','nts-bench'].map(name=>fixtureTarget(name,'bin'));
+if(process.argv[2]==='metadata'){fixtureMetadata(targets);process.exit(0);}
 assert.deepEqual(process.argv.slice(2),['build','--profile','release','--message-format=json-render-diagnostics']);
 assert.equal(process.env.NTS_GATE_STEP,undefined);
 // It runs as a started job of its own, never inside the enclosing step's.
@@ -136,12 +206,13 @@ const release=join(process.env.CARGO_TARGET_DIR,'release');
 mkdirSync(release,{recursive:true});
 writeFileSync(join(release,'nts'),'compiler');
 copyFileSync(${JSON.stringify(bench)},join(release,'nts-bench'));
-for (const name of ['nts','nts-bench']) {
+for (const row of targets) {
+  const {name}=row;
   const executable=join(release,name);
   const inputs=[join(process.cwd(),'Cargo.lock')];
   if(name==='nts-bench')inputs.push(join(process.cwd(),'tooling/bench/src/main.rs'));
   writeFileSync(executable+'.d',executable+': '+inputs.join(' ')+'\\n');
-  console.log(JSON.stringify({reason:'compiler-artifact',target:{name,kind:['bin']},executable}));
+  fixtureArtifact(row,executable,{executable});
 }
 `));
   chmodSync(cargo,0o755);

@@ -14,6 +14,7 @@ import {lineView,readStarted} from "./live-admission.ts";
 import {GateResource} from "./gate-resource.ts";
 import { testScratch } from "./test-scratch.ts";
 import {TEST_PROFILE_MANIFEST} from './test-profile.ts';
+import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
 
 const script = readFileSync(new URL("./pinned.sh", import.meta.url), "utf8");
 
@@ -93,6 +94,10 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
 (async()=>{
   const assert=await import('node:assert/strict'),fs=await import('node:fs');
   const {readStarted}=await import(${JSON.stringify(memory)});
+  ${fixtureCargoEvidence}
+  const library=fixtureTarget('private','lib');
+  const binaries=['nts','nts-bench'].map(name=>fixtureTarget(name,'bin'));
+  if(process.argv[2]==='metadata'){fixtureMetadata([library,...binaries]);return;}
   const id=process.env.NTS_MACHINE_JOB,line=process.env.NTS_MEMORY_LEDGER;
   assert.ok(id,'Cargo preparation runs inside no started job');
   const entry=readStarted(line).find(row=>row.id===id);assert.ok(entry,'Cargo preparation job is not registered');
@@ -100,8 +105,10 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
   if(process.argv.includes('--doc')){
     assert.equal(${docs},true,'unselected doctests were prepared');
     assert.deepEqual(process.argv.slice(-2),['--','--list']);
-    fs.mkdirSync(${JSON.stringify(join(target,'nts-dev'))},{recursive:true});
-    console.log(JSON.stringify({reason:'compiler-artifact',filenames:[${JSON.stringify(join(target,'nts-dev/deps/private'))}],profile:{test:false,debuginfo:0},fresh:false}));
+    fs.mkdirSync(${JSON.stringify(join(target,'nts-dev/deps'))},{recursive:true});
+    const file=${JSON.stringify(join(target,'nts-dev/deps/private'))};
+    fs.writeFileSync(file,'fixture artifact');
+    fixtureArtifact(library,file);
     console.log(JSON.stringify({reason:'build-finished',success:true}));
     console.log('DOCTEST prerequisites prepared under '+id);return;
   }
@@ -122,7 +129,7 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
       const executable=directory+'/'+name;
       fs.writeFileSync(executable,'fixture executable');
       fs.writeFileSync(executable+'.d',executable+': '+process.cwd()+'/Cargo.lock\\n');
-      console.log(JSON.stringify({reason:'compiler-artifact',target:{name,kind:['bin']},executable}));
+      fixtureArtifact(binaries.find(row=>row.name===name),executable,{executable});
     }
   }
   process.exitCode=${cargoStatus};

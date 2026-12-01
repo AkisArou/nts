@@ -162,8 +162,11 @@ export function cargoRustTargetInventory(value:unknown,root:string,scope:'worksp
       // Cargo's doctest setting is independent of test and applies only to
       // library targets: https://doc.rust-lang.org/cargo/reference/cargo-targets.html#the-doctest-field
       const doctests=entry.doctest&&identity.kind.some(kind=>['lib','rlib','dylib','cdylib','staticlib','proc-macro'].includes(kind));
-      if(sources.has(identity.source))fail('ambiguous Cargo source owner '+identity.source);
-      sources.add(identity.source);targets.push({...identity,unitTests:entry.test,doctests});
+      if(!identity.kind.includes('custom-build')){
+        if(sources.has(identity.source))fail('ambiguous Cargo source owner '+identity.source);
+        sources.add(identity.source);
+      }
+      targets.push({...identity,unitTests:entry.test,doctests});
     }
     groups.set(crate,targets);
   }

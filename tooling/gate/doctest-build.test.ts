@@ -12,6 +12,7 @@ import {ownMemory} from './test-memory.ts';
 import {randomUUID} from 'node:crypto';
 import {durableRecord} from './durable-record.ts';
 import {whileWaitingForDisk} from './disk-wait-fixture.ts';
+import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
 
 test('listing doctests prepares the identical graph, including dev dependency features',t=>{
   const root=testScratch(t,'doctest-build'),target=join(root,'external-target');
@@ -90,9 +91,17 @@ test('the first non-fresh artifact stops the owned Cargo graph, including its wa
   writeFileSync(join(root,'Cargo.toml'),'[workspace]\n'+profile);
   writeFileSync(join(bin,'rustup'),'#!/bin/sh\nprintf \'no overrides\\n\'\n',{mode:0o755});
   writeFileSync(join(bin,'cargo'),`#!${process.execPath}
-const {spawn}=require('node:child_process'),{join}=require('node:path');
+const {spawn}=require('node:child_process'),{join}=require('node:path'),{mkdirSync,writeFileSync}=require('node:fs');
+${fixtureCargoEvidence}
+const library=fixtureTarget('cold','lib');
+if(process.argv[2]==='metadata'){fixtureMetadata([library]);process.exit(0);}
 const child=spawn(process.execPath,['-e',"process.on('message',()=>{});process.send('ready');"],{stdio:['ignore','inherit','inherit','ipc']});
-child.once('message',()=>console.log(JSON.stringify({reason:'compiler-artifact',filenames:[join(process.env.CARGO_TARGET_DIR,'nts-dev/libcold.rlib')],profile:{debuginfo:0},fresh:false})));
+child.once('message',()=>{
+  mkdirSync(join(process.env.CARGO_TARGET_DIR,'nts-dev'),{recursive:true});
+  const file=join(process.env.CARGO_TARGET_DIR,'nts-dev/libcold.rlib');
+  writeFileSync(file,'cold fixture artifact');
+  fixtureArtifact(library,file);
+});
 // This graph cannot finish by itself. Its controller and child must both be stopped.
 `,{mode:0o755});
   const base=fixtureEnvironment(t),env={...base,PATH:bin+':'+base.PATH,CARGO_TARGET_DIR:target,CARGO_INCREMENTAL:undefined,NTS_TEST_PROFILE:undefined,

@@ -19,6 +19,7 @@ import {inspectRecordPublications} from './test-readiness.ts';
 import {ownMemory} from './test-memory.ts';
 import {readStepInstrument} from './step-result.ts';
 import {whileWaitingForDisk} from './disk-wait-fixture.ts';
+import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
 
 const manifest=readFileSync(TEST_PROFILE_MANIFEST,'utf8');
 for(const route of TEST_ROUTES)test(route+' waits for its disk floor before Cargo, through its actual command',async t=>{
@@ -119,13 +120,17 @@ test('workspace test replay pins only the compiler proved by Cargo',async t=>{
   writeFileSync(join(bin,'rustup'),'#!/bin/sh\nprintf \'no overrides\\n\'\n',{mode:0o755});
   writeFileSync(join(bin,'cargo'),`#!${process.execPath}
 const {spawnSync}=require('node:child_process'),{writeFileSync}=require('node:fs');
+${fixtureCargoEvidence}
+const binary=fixtureTarget('nts','bin');
+if(process.argv[2]==='metadata'){fixtureMetadata([binary]);process.exit(0);}
 const {durableRecord}=require(${JSON.stringify(new URL('./durable-record.ts',import.meta.url).pathname)});
 const compiler=${JSON.stringify(compiler)},probe=process.env.NTS_BIN??${JSON.stringify(stale)};
 const tried=spawnSync(probe,[]);
 durableRecord(${JSON.stringify(observation)},{probe,failure:tried.error?.code});
 writeFileSync(compiler,'#!/bin/sh\\nprintf fresh\\n');
 const executable=process.env.TEST_WRONG_COMPILER?compiler+'-other':compiler;
-console.log(JSON.stringify({reason:'compiler-artifact',filenames:[executable],executable,profile:{test:false,debuginfo:0},target:{name:'nts',kind:['bin']}}));
+if(executable!==compiler)writeFileSync(executable,'another fixture executable');
+fixtureArtifact(binary,executable,{executable});
 console.log(JSON.stringify({reason:'build-finished',success:true}));
 `,{mode:0o755});
   const env={...fixtureEnvironment(t),...ownMemory(join(root,'owned')),PATH:bin,CARGO_TARGET_DIR:target,CARGO_INCREMENTAL:undefined,NTS_BIN:undefined};
@@ -166,7 +171,7 @@ process.exit(7);
   const actual=JSON.parse(readFileSync(capture,'utf8'));
   assert.deepEqual(actual,{args:testInvocation(route,selection,{}).args,incremental:'1',checkers:'1'});
   const reported=JSON.parse(readFileSync(artifacts,'utf8'));
-  assert.equal(reported.version,2);assert.equal(reported.status,7);assert.equal(reported.buildFinished,false);assert.equal(reported.artifacts.length,1);assert.deepEqual(reported.buildScripts,[]);
+  assert.equal(reported.version,2);assert.equal(reported.status,7);assert.equal(reported.buildFinished,false);assert.deepEqual(reported.artifacts,[]);assert.deepEqual(reported.buildScripts,[]);
   rmSync(capture);
   const refused=spawnSync(process.execPath,[new URL('./test-profile.ts',import.meta.url).pathname,route],{cwd:root,encoding:'utf8',env:{...fixtureEnvironment(t),PATH:bin,CARGO_INCREMENTAL:'0'}});
   assert.equal(refused.status,2,refused.stdout+refused.stderr);

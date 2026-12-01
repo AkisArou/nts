@@ -152,15 +152,19 @@ tests are owed by `compiler/`, `runtime/`, Rust sources, Cargo's manifests,
 lock and configuration, the toolchain pin, format and lint configuration, and
 files named by a Cargo build or Rust include. An explicit build watch covers
 its declared paths. Cargo's default watch covers its package when its build
-emits no path watch. Landing estimates use compile readers from the same
-committed endpoints that select the checks. A path the Rust tests read at run
-time owes the tests alone, through `tooling/gate/rust-runtime-inputs.json`'s
-declarations and the modules they import, walked fresh like any step's entries.
+emits neither a path nor an environment watch. Landing estimates use compile
+readers from the same committed endpoints that select the checks. A path the
+Rust tests read at run time owes the tests alone, through
+`tooling/gate/rust-runtime-inputs.json`'s declarations and the modules they
+import, walked fresh like any step's entries.
 Changes to Cargo manifests, build scripts, and incorporated modules and
 recipes owe `cargo-watch-parity` before landing. It compiles the workspace
 with the shared Rust test profile and compares the selector's decoded
-readers with the watches and dep-info reported by that Cargo invocation.
-The build checks both binaries' dep-info against their commit's source roots.
+readers with the watches and dep-info of that invocation's build units.
+Selection retains the all-platform Cargo inventory. A linked include owns
+each link it traverses and the resolved repository file. Unresolved or
+external link targets fail by name. The build checks both binaries' dep-info
+against their commit's source roots and link targets.
 Every other ordinary landing owes only `old-paths`, `test-host` and
 `tooling-types` beyond its readers.
 
@@ -2632,7 +2636,8 @@ the first node task.
 - **Cargo data is attributed to its readers.** A Rust include names its
   exact file. A non-Rust file in a tooling package owes Rust checks through
   its build or runtime reader. Cargo's default package watch still applies
-  when a build emits no path watch. An unmodeled build watch fails by name.
+  when a build emits neither a path nor an environment watch. An unmodeled
+  build watch fails by name.
   The decoder supplies fast selection. Emitted watches and dep-info
   determine parity for a landing that changes their producers.
   Landing cost buckets read compile ownership from the committed endpoints.

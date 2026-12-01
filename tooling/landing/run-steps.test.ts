@@ -243,7 +243,7 @@ test("a direct build and doctests selection compiles both profiles before step s
         own(options.env);
         assert.deepEqual(args, ["build", "--profile", "release", "--message-format=json-render-diagnostics"]);
         calls.push("release compiler");
-        return { status: 0, signal: null, error: undefined, stdout: "" };
+        return { status: 0, signal: null, error: undefined, artifacts: [] };
       },
       async runTests(route, args, env, cwd, evidence) {
         own(env!);

@@ -58,7 +58,8 @@ test('resolved in-root nonmembers and patched packages link without becoming wor
   assert.ok(linkage.packages[0]!.dependencies.some(row=>row.name==='patched'&&row.rename==='patched_alias'&&row.target==='cfg(unix)'));
   assert.deepEqual([...cargoRustRuntimeTargets(metadata,'/source').values()].flat().map(row=>row.source),['app/tests.rs']);
   const compile=cargoCompileTargets(metadata,'/source');
-  assert.deepEqual(compile.builds,[{source:'vendor/build.rs',directory:'vendor'}]);
+  assert.deepEqual(compile.builds,[{source:'vendor/build.rs',directory:'vendor',
+    name:'build-script-build',kind:['custom-build'],packageId:'vendor'}]);
   assert.ok(compile.sources.some(row=>row.source==='vendor/lib.rs'&&row.directory==='vendor'));
 });
 test('library linking terminates on dependency cycles without inheriting standalone harnesses',()=>{

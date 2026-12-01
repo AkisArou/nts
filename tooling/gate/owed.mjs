@@ -105,7 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
-import {cargoBuildInputScopes,cargoBuildProducers,cargoIncludeInputs,coversCompileInput} from './rust-compile-inputs.ts';
+import {cargoBuildInputScopes,cargoBuildProducers,cargoCompileInventory,coversCompileInput} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -2300,8 +2300,7 @@ class InputMap extends Map {
   }
 }
 
-/** Package owners of Rust embeds and declared Cargo build watches.
- * An include owns its named file or its literal macro-parameter directory.
+/** Package owners of Rust embeds, non-.rs modules and Cargo build watches.
  * A Cargo watch owns its requested path, including Cargo's default watch.
  * The behavioral projection leaves source identity watches to Cargo.
  * @returns {Map<string,Set<string>> & {behavioral?:InputMap}} */
@@ -2315,11 +2314,18 @@ export function rustCompileInputs() {
       for(const input of inputs.all)map.add(input,directory);
       for(const input of inputs.behavioral)behavioral.add(input,directory);
     }
-    for(const [directory,inputs] of cargoIncludeInputs(root,sources,builds)){
+    const {includes,modules}=cargoCompileInventory(root,sources,builds);
+    for(const [directory,inputs] of includes){
       for(const input of inputs){
         map.add(input,directory);
         behavioral.add(input,directory);
       }
+    }
+    // Rust sources already have lexical and target-level reach. Cargo's
+    // module declarations supply the same costs for other file extensions.
+    for(const [directory,paths] of modules)for(const path of paths)if(!path.endsWith('.rs')){
+      map.add(path,directory);
+      behavioral.add(path,directory);
     }
     return Object.assign(map,{behavioral});
   });

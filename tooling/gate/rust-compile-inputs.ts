@@ -4,6 +4,7 @@ import {rustTokens,type RustToken} from './rust-test-paths.ts';
 import {rustModuleEdges,rustChildDirectory} from './rust-modules.ts';
 import {binarySourceRoots,type SourceBinary} from './source-root-recipe.ts';
 import {oracleRecipePaths} from './oracle-recipe-paths.ts';
+import {repositoryInputPath,workingRepositoryEntries} from './repository-input-path.ts';
 
 const includes=new Set(['include','include_str','include_bytes']);
 const sourceRoots='tooling/cli/source-roots.txt';
@@ -36,26 +37,50 @@ function normalized(base:string,path:string,owner:string):string{
   return result;
 }
 
-export type RustIncludes={paths:string[];sources:string[];directories:string[];generated:boolean};
-/** Literal paths, concat of literals, and Cargo's two directory variables.
- * A final macro parameter after a manifest-relative directory owns that prefix.
- * An unsupported macro operand names the source and line instead of losing
- * its dependency. Only an actual Cargo build may own an OUT_DIR include. */
-export function rustIncludes(file:string,source:string,crate:string):RustIncludes{
-  const paths=new Set<string>(),sources=new Set<string>(),directories=new Set<string>();
+type IncludePath=(base:string,path:string,owner:string)=>string;
+export type RustIncludes={paths:string[];sources:string[];generated:boolean};
+
+/** Literal paths, concatenation and Cargo's directory variables. A local
+ * literal-parameter macro is decoded at its call sites. */
+export function rustIncludes(file:string,source:string,crate:string,resolvePath:IncludePath=normalized):RustIncludes{
+  const paths=new Set<string>(),sources=new Set<string>();
+  const tokens=rustTokens(source);
+  const local=new Map<string,{body:readonly RustToken[];parameter:string;definition:RustToken}>();
+  const lineOf=(token:RustToken)=>source.slice(0,token.start).split('\n').length;
+  for(let index=0;index<tokens.length;index++){
+    const declaration=tokens[index]!;
+    if(declaration.text!=='macro_rules')continue;
+    const bang=tokens[index+1],name=tokens[index+2],definition=tokens[index+3];
+    if(bang?.text!=='!'||!name||!definition?.children)continue;
+    const [matcher,equal,arrow,expansion,terminator,...rest]=definition.children;
+    const matched=matcher?.children,parameter=matched?.[1]?.text,body=expansion?.children;
+    if(matcher?.text!=='('||matched?.length!==4||matched[0]?.text!=='$'||!parameter||!/^[A-Za-z_]\w*$/.test(parameter)||
+      matched[2]?.text!==':'||matched[3]?.text!=='literal'||
+      equal?.text!=='='||arrow?.text!=='>'||expansion?.text!=='{'||!body||body.length!==3||
+      !includes.has(body[0]!.text)||!macro(body,0)||terminator&&terminator.text!==';'||rest.length)continue;
+    const usesParameter=(nodes:readonly RustToken[]):boolean=>nodes.some((token,at)=>
+      token.text==='$'&&nodes[at+1]?.text===parameter||!!token.children&&usesParameter(token.children));
+    if(!usesParameter(body))continue;
+    const fail=()=>Error('Rust compile input: unsupported scope of '+name.text+'! in '+file+':'+lineOf(declaration));
+    // Restrict expansion to lexical calls in this file. Attributes, re-exports
+    // and external modules can expose a template beyond this population.
+    if(tokens[index-1]?.text==='['||local.has(name.text)||rustModuleEdges(file,source,posix.dirname(file)).length)throw fail();
+    walk(tokens,(scope,at)=>{
+      if(scope[at]?.text!==name.text||scope[at]===name||scope[at-1]?.text==='.')return;
+      if(scope[at-1]?.text==='::'||!macro(scope,at))throw fail();
+    });
+    local.set(name.text,{body,parameter,definition});
+  }
   let generated=false;
-  walk(rustTokens(source),(tokens,index)=>{
-    const name=tokens[index]!.text,args=macro(tokens,index);
-    if(!includes.has(name)||!args)return;
+  const decode=(name:string,args:readonly RustToken[],site:RustToken)=>{
     const add=(path:string)=>{
       paths.add(path);
       if(name==='include')sources.add(path);
     };
-    const failure=()=>Error('Rust compile input: unsupported '+name+'! path in '+file+':'+
-      source.slice(0,tokens[index]!.start).split('\n').length);
+    const failure=()=>Error('Rust compile input: unsupported '+name+'! path in '+file+':'+lineOf(site));
     const literal=rustString(args[0]);
     if(literal!==undefined&&(args.length===1||args.length===2&&args[1]!.text===',')){
-      add(normalized(posix.dirname(file),literal,file));return;
+      add(resolvePath(posix.dirname(file),literal,file));return;
     }
     const parts=args[0]?.text==='concat'?macro(args,0):undefined;
     if(!parts||args.length!==3&&!(args.length===4&&args[3]?.text===','))throw failure();
@@ -69,13 +94,6 @@ export function rustIncludes(file:string,source:string,crate:string):RustInclude
       outDir=name==='OUT_DIR';
     }
     for(let at=offset;at<parts.length;at+=2){
-      // A trailing parameter can choose a descendant of this literal directory.
-      // Cargo's dep-info checks that the expanded path falls within the claim.
-      if(variable&&!outDir&&suffix.startsWith('/')&&suffix.endsWith('/')&&parts[at]?.text==='$'&&
-        /^[A-Za-z_]\w*$/.test(parts[at+1]?.text??'')&&
-        (parts.length===at+2||parts.length===at+3&&parts[at+2]?.text===',')){
-        directories.add(normalized(base,suffix.slice(1)||'.',file));return;
-      }
       const part=rustString(parts[at]);
       if(part===undefined||at+1<parts.length&&parts[at+1]!.text!==',')throw failure();
       suffix+=part;
@@ -85,26 +103,67 @@ export function rustIncludes(file:string,source:string,crate:string):RustInclude
       if(suffix.slice(1).split('/').some(part=>!part||part==='.'||part==='..')||suffix.includes('\\'))throw failure();
       generated=true;return;
     }
-    add(normalized(base,variable?suffix.slice(1):suffix,file));
-  });
-  return {paths:[...paths],sources:[...sources],directories:[...directories],generated};
+    add(resolvePath(base,variable?suffix.slice(1):suffix,file));
+  };
+  const definitions=new Set([...local.values()].map(template=>template.definition));
+  function visit(scope:readonly RustToken[]):void{
+    for(let index=0;index<scope.length;index++){
+      const token=scope[index]!,args=macro(scope,index),template=local.get(token.text);
+      if(args&&includes.has(token.text))decode(token.text,args,token);
+      if(args&&template){
+        const literal=args[0];
+        if(args.length!==1||rustString(literal)===undefined)
+          throw Error('Rust compile input: unsupported '+token.text+'! literal argument in '+file+':'+lineOf(token));
+        const substitute=(nodes:readonly RustToken[]):RustToken[]=>nodes.flatMap((node,at)=>{
+          if(node.text==='$'&&nodes[at+1]?.text===template.parameter)return [literal!];
+          if(node.text===template.parameter&&nodes[at-1]?.text==='$')return [];
+          return [node.children?{...node,children:substitute(node.children)}:node];
+        });
+        const expanded=substitute(template.body);
+        decode(expanded[0]!.text,macro(expanded,0)!,token);
+      }
+      if(token.children&&!definitions.has(token))visit(token.children);
+    }
+  }
+  visit(tokens);
+  return {paths:[...paths],sources:[...sources],generated};
 }
 
 type Read=(path:string)=>string;
 type CompileTarget={source:string;directory:string};
-function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(path:string)=>boolean,generatedOwned:boolean,seen=new Set<string>()){
-  const files=new Map<string,string>(),inputs=new Set<string>(),directories=new Set<string>();
+function compileSourcePopulation(root:string,entry:string,crate:string,read:Read,exists:(path:string)=>boolean,generatedOwned:boolean,seen=new Set<string>(),lookup=workingRepositoryEntries(root)){
+  const files=new Map<string,string>(),inputs=new Set<string>(),linked=new Set<string>();
+  const follow=(spelling:string,owner:string)=>{
+    try{
+      const resolved=repositoryInputPath(spelling,lookup);
+      if(resolved.links.size){
+        if(resolved.kind!=='file')throw Error('linked input has no regular target: '+resolved.path);
+        for(const link of resolved.links.keys())linked.add(link);
+        linked.add(resolved.path);
+      }
+      return resolved;
+    }catch(error){throw Error('Rust compile input in '+owner+': '+String(error),{cause:error});}
+  };
+  const includePath:IncludePath=(base,spelling,owner)=>{
+    const path=normalized(base,spelling,owner),raw=base?base+'/'+spelling:spelling;
+    const resolved=follow(raw,owner);
+    if(resolved.links.size&&spelling.split('/').includes('..')){
+      const logical=follow(path,owner);
+      if(resolved.path!==logical.path||[...resolved.links.keys()].join('\0')!==[...logical.links.keys()].join('\0'))
+        throw Error('Rust compile input in '+owner+': unsupported parent traversal through a link: '+raw);
+    }
+    return path;
+  };
   const pending=[{path:entry,directory:posix.dirname(entry)}];
   while(pending.length){
     const {path,directory}=pending.pop()!;
     const key=JSON.stringify([path,directory]);
     if(seen.has(key))continue;
     seen.add(key);
-    const source=read(path);files.set(path,source);
-    const includes=rustIncludes(path,source,crate);
+    const source=read(follow(path,path).path);files.set(path,source);
+    const includes=rustIncludes(path,source,crate,includePath);
     if(includes.generated&&!generatedOwned)throw Error('Rust compile input: '+path+' uses OUT_DIR without a Cargo build owner in '+crate);
     for(const input of includes.paths)inputs.add(input);
-    for(const input of includes.directories)directories.add(input);
     for(const included of includes.sources)
       pending.push({path:included,directory:posix.dirname(included)});
     for(const edge of rustModuleEdges(path,source,directory)){
@@ -113,7 +172,7 @@ function compileSourcePopulation(entry:string,crate:string,read:Read,exists:(pat
       pending.push({path:found[0]!,directory:rustChildDirectory(found[0]!,edge.explicitPath)});
     }
   }
-  return {files,inputs,directories};
+  return {files,inputs,linked};
 }
 
 /** A shared source is visited under each compiling package's manifest and
@@ -126,23 +185,24 @@ export function cargoCompileInventory(root:string,targets:readonly CompileTarget
     const source=readFileSync(resolve(root,path),'utf8');text.set(path,source);return source;
   };
   const exists=(path:string)=>existsSync(resolve(root,path));
+  const lookup=workingRepositoryEntries(root),entries=new Map<string,ReturnType<typeof lookup>>();
+  const cached=(path:string)=>{
+    if(!entries.has(path))entries.set(path,lookup(path));
+    return entries.get(path);
+  };
   for(const {source,directory} of targets){
     const seen=seenByCrate.get(directory)??new Set<string>();
     const includes=inputs.get(directory)??new Set<string>(),compiled=modules.get(directory)??new Set<string>();
     seenByCrate.set(directory,seen);inputs.set(directory,includes);modules.set(directory,compiled);
-    const reached=compileSourcePopulation(source,directory,read,exists,generated.has(directory),seen);
+    const reached=compileSourcePopulation(root,source,directory,read,exists,generated.has(directory),seen,cached);
     for(const path of reached.inputs)includes.add(path);
-    for(const path of reached.directories)includes.add(path);
+    for(const path of reached.linked)includes.add(path);
     for(const path of reached.files.keys())compiled.add(path);
   }
   return {includes:inputs,modules};
 }
 
-export function cargoIncludeInputs(root:string,targets:readonly CompileTarget[],builds:readonly CompileTarget[]){
-  return cargoCompileInventory(root,targets,builds).includes;
-}
-
-type Watch={literal:string[];computed:number};
+type Watch={literal:string[];computed:number;environment:Set<string>};
 function staticString(operand:readonly RustToken[]):string|undefined{
   if(operand.length===1)return rustString(operand[0]);
   const args=operand.length===3&&operand[0]?.text==='concat'?macro(operand,0):undefined;
@@ -161,7 +221,7 @@ function stdoutDestination(operand:readonly RustToken[]):boolean{
   return tail.length===0||sameTokens(tail,'.lock()');
 }
 
-function watchFormat(tokens:readonly RustToken[],index:number,file:string,source:string):{path:string;computed:boolean}|undefined{
+function watchFormat(tokens:readonly RustToken[],index:number,file:string,source:string):{value:string;computed:boolean;environment:boolean}|undefined{
   const method=tokens[index]?.text;
   const writes=method==='writeln'||method==='write';
   if(!writes&&method!=='println'&&method!=='print')return;
@@ -179,7 +239,7 @@ function watchFormat(tokens:readonly RustToken[],index:number,file:string,source
     return;
   }
   const [first,...later]=format.split(/\r?\n/);
-  const names=['cargo:rerun-if-changed=','cargo::rerun-if-changed='];
+  const names=['cargo:rerun-if-changed=','cargo::rerun-if-changed=','cargo:rerun-if-env-changed=','cargo::rerun-if-env-changed='];
   // If interpolation can supply the directive name, absence cannot be
   // established from a static prefix. Opaque output must be named.
   const opaque=(line:string)=>{
@@ -190,22 +250,25 @@ function watchFormat(tokens:readonly RustToken[],index:number,file:string,source
   const name=names.find(name=>first!.startsWith(name));
   if(name){
     if(!stdout)throw unresolved('destination',destination!);
-    const path=first!.slice(name.length);
-    return {path,computed:operands.length>formatIndex+1||/[{}]/.test(path)};
+    const value=first!.slice(name.length),computed=operands.length>formatIndex+1||/[{}]/.test(value);
+    const environment=name.endsWith('-env-changed=');
+    if(environment&&(computed||!value))throw unresolved('environment watch',operand);
+    return {value,computed,environment};
   }
   if(stdout&&opaque(first!))throw unresolved('format',operand);
   return undefined;
 }
 
 function rerunDirectives(sources:ReadonlyMap<string,string>,crate:string):Watch{
-  const literal:string[]=[];let computed=0;
+  const literal:string[]=[],environment=new Set<string>();let computed=0;
   for(const [path,source] of sources)walk(rustTokens(source),(tokens,index)=>{
     const watch=watchFormat(tokens,index,path,source);
     if(watch===undefined)return;
-    if(!watch.computed)literal.push(normalized(crate,watch.path,path));
+    if(watch.environment)environment.add(watch.value);
+    else if(!watch.computed)literal.push(normalized(crate,watch.value,path));
     else computed++;
   });
-  return {literal,computed};
+  return {literal,computed,environment};
 }
 
 function rustFunction(tokens:readonly RustToken[],name:string):readonly RustToken[]|undefined{
@@ -333,7 +396,7 @@ function generatorInputs(read:Read):string[]{
   const dereference=(operand:readonly RustToken[]):readonly RustToken[]=>{
     let value=operand;
     const seen=new Set<string>();
-    while(value.length===1&&!value[0]?.literal&&/^(?:r#)?[A-Za-z_]\w*$/.test(value[0]?.text??'')){
+    while(value.length===1&&!value[0]?.literal&&/^[A-Za-z_]\w*$/.test(value[0]?.text??'')){
       const name=value[0]!.text;
       if(seen.has(name))return fail('constant cycle '+name,operand);
       seen.add(name);
@@ -512,31 +575,32 @@ export function cargoBuildProducers(root:string,builds:readonly CompileTarget[])
   const producers=new Set<string>();
   const read=(path:string)=>readFileSync(resolve(root,path),'utf8'),exists=(path:string)=>existsSync(resolve(root,path));
   for(const {source,directory} of builds){
-    const {files,inputs,directories}=compileSourcePopulation(source,directory,read,exists,false);
-    for(const path of [...files.keys(),...inputs,...directories,...(buildRecipe(source)?.recipeInputs??[])])producers.add(path);
+    const {files,inputs,linked}=compileSourcePopulation(root,source,directory,read,exists,false);
+    for(const path of [...files.keys(),...inputs,...linked,...(buildRecipe(source)?.recipeInputs??[])])producers.add(path);
   }
   return producers;
 }
 
 /** Keep compiler inputs separate from Cargo's emitted watch population. */
 export function cargoBuildInventory(root:string,entry:string,crate:string,read:Read=path=>readFileSync(resolve(root,path),'utf8')){
-  const {files:sources,inputs,directories}=compileSourcePopulation(entry,crate,read,path=>existsSync(resolve(root,path)),false);
-  const {literal,computed}=rerunDirectives(sources,crate);
+  const {files:sources,inputs,linked}=compileSourcePopulation(root,entry,crate,read,path=>existsSync(resolve(root,path)),false);
+  const {literal,computed,environment}=rerunDirectives(sources,crate);
   const recipe=buildRecipe(entry);
   if(computed!==(recipe?.computed??0))
     throw Error('Rust build input: unresolved computed cargo:rerun-if-changed in '+entry+
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
-  // Cargo's default package scan applies when the script emits no path watch.
+  // Both kinds of explicit rerun directives disable Cargo's default scan.
   const behavioralWatches=new Set([...literal,...(recipe?.paths?.(read)??[])]);
   // emit_source_identity watches the bytes that contribute to version
   // metadata. Other watches can affect the behavior of the built package.
   const watches=new Set([...behavioralWatches,...(recipe?.identityPaths?.(read)??[])]);
-  return {compiles:new Set([...sources.keys(),...inputs]),directories,watches,behavioralWatches,defaultWatch:watches.size===0};
+  return {compiles:new Set([...sources.keys(),...inputs]),linked,watches,behavioralWatches,environment,
+    defaultWatch:watches.size===0&&environment.size===0};
 }
 
 export function cargoBuildInputScopes(root:string,entry:string,crate:string,read?:Read){
-  const {compiles,directories,watches,behavioralWatches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
-  const common=[...compiles,...directories,...defaultWatch?[crate||'.']:[]];
+  const {compiles,linked,watches,behavioralWatches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
+  const common=[...compiles,...linked,...defaultWatch?[crate||'.']:[]];
   return {all:[...new Set([...common,...watches])],behavioral:[...new Set([...common,...behavioralWatches])]};
 }
 

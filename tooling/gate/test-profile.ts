@@ -17,6 +17,7 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {canonicalLocation} from './source-containment.ts';
 import {assignOwnedValues} from './environment-values.ts';
 import {binaryBundleIdentity,gateBinaryPinRoot,pinBinaries,type BinaryPin,type PinTiming} from './binary-pins.ts';
+import {cargoArtifactVerifier,compilerArtifact,type CompilerArtifact} from './cargo-artifact-receipts.ts';
 
 export const TEST_PROFILE='nts-dev';
 export const TEST_INCREMENTAL='1';
@@ -187,9 +188,10 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   // Validate the exact values handed to spawn, not a separate policy projection.
   assertTestInvocation(invocation);
   await new DiskCapacity({env:invocation.env}).admit(resolve(invocation.profileDirectory,'..'),'the '+route+' Rust test build');
+  const verifyFresh=evidence?.requireFresh?cargoArtifactVerifier(invocation):undefined;
   const child=spawn(process.execPath,[CARGO_OWNER,...invocation.args],{cwd,env:invocation.env,detached:true,stdio:['inherit','pipe','inherit']});
   let group:ReturnType<typeof ownedProcessGroup>;
-  let pending='',artifacts=0,buildFinished=false,problem:unknown;
+  let pending='',buildFinished=false,buildSucceeded=false,problem:unknown;
   const stop=()=>group?.signal('SIGKILL');
   const statusPromise=new Promise<number>((done,reject)=>{
     child.once('error',error=>reject(new ToolingInstrumentError('tooling-setup','Rust test profile: cannot start cargo',{cause:error})));
@@ -199,16 +201,24 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   const unregister=registerCommandCloser('Cargo test command',{cancel:stop,close:async()=>{await statusPromise;group?.assertEmpty();}});
   try{
   try{group=ownedProcessGroup(child);}catch(error){problem=error;}
-  const artifactRows:unknown[]=[],buildScripts:unknown[]=[];
+  const artifactRows:CompilerArtifact[]=[],buildScripts:unknown[]=[];
   const line=(text:string)=>{
+    if(buildFinished){process.stdout.write(text+'\n');return;}
+    const artifact=compilerArtifact(text);
+    if(artifact){
+      try{
+        if(verifyFresh){
+          verifyFresh(artifact);assertTestArtifact(invocation,artifact);
+          if(!artifact.fresh)fail('doctests compiled an artifact instead of reusing its build preparation');
+        }
+        artifactRows.push(artifact);
+      }catch(error){if(!problem){problem=error;stop();}}
+      return;
+    }
     let value:unknown;
     try{value=JSON.parse(text);}catch{process.stdout.write(text+'\n');return;}
     const event=value as {reason?:unknown;message?:{rendered?:unknown}};
-    if(!buildFinished&&event&&typeof event==='object'&&['compiler-artifact','compiler-message','build-script-executed','build-finished'].includes(String(event.reason))){
-      try{if(assertTestArtifact(invocation,event)){
-        artifacts++;if(evidence?.requireFresh&&(event as {fresh?:unknown}).fresh!==true)fail('doctests compiled an artifact instead of reusing its build preparation');
-        if(evidence?.artifacts)artifactRows.push(event);
-      }}catch(error){if(!problem){problem=error;stop();}}
+    if(event&&typeof event==='object'&&['compiler-message','build-script-executed','build-finished'].includes(String(event.reason))){
       if(event.reason==='build-script-executed'){
         const script=event as {package_id?:unknown;out_dir?:unknown};
         if(typeof script.package_id!=='string'||!script.package_id||typeof script.out_dir!=='string'||!isAbsolute(script.out_dir)
@@ -218,8 +228,7 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
       if(event.reason==='compiler-message'&&typeof event.message?.rendered==='string')process.stdout.write(event.message.rendered);
       if(event.reason==='build-finished'){
         buildFinished=true;
-        if((event as {success?:unknown}).success===true&&!problem&&artifacts&&route==='workspace'
-          &&selection.every(arg=>['--no-run','--locked','--offline','--frozen'].includes(arg)))completeBuild(cwd,TEST_PROFILE,invocation.profileDirectory);
+        buildSucceeded=(event as {success?:unknown}).success===true;
       }
     }else process.stdout.write(text+'\n');
   };
@@ -228,14 +237,22 @@ export async function runTestProfile(route:TestRoute,selection:readonly string[]
   const status=await statusPromise;
   group?.assertEmpty();
   if(pending)line(pending);
-  const workspaceCompiler=status===0&&buildFinished&&!problem&&evidence?.replayCompiler?workspaceCompilerEvidence(invocation,artifactRows):undefined;
-  if(evidence?.artifacts)durableRecord(evidence.artifacts,{version:2,status,buildFinished,artifacts:artifactRows,buildScripts,workspaceCompiler,
-    invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args},
-    buildNamespace:status===0&&artifacts&&buildFinished?realpathSync(invocation.targetDirectory):invocation.targetDirectory});
   if(problem)throw problem;
-  if(status===0&&!artifacts)fail(route+' produced no compiler-artifact evidence');
-  if(status===0&&!buildFinished)fail(route+' produced no build-finished evidence');
-  if(evidence?.requireFresh)console.log('doctests: reused '+artifacts+' fresh Cargo artifacts; compiled 0');
+  if(status===0){
+    if(!artifactRows.length)fail(route+' produced no compiler-artifact evidence');
+    if(!buildSucceeded)fail(route+' produced no successful build-finished evidence');
+    if(!verifyFresh){
+      const verify=cargoArtifactVerifier(invocation);
+      for(const row of artifactRows){verify(row);assertTestArtifact(invocation,row);}
+    }
+    if(route==='workspace'&&selection.every(arg=>['--no-run','--locked','--offline','--frozen'].includes(arg)))
+      completeBuild(cwd,TEST_PROFILE,invocation.profileDirectory);
+  }
+  const workspaceCompiler=status===0&&evidence?.replayCompiler?workspaceCompilerEvidence(invocation,artifactRows):undefined;
+  if(evidence?.artifacts)durableRecord(evidence.artifacts,{version:2,status,buildFinished,artifacts:status===0?artifactRows:[],buildScripts,workspaceCompiler,
+    invocation:{cwd:invocation.cwd,profileDirectory:invocation.profileDirectory,args:invocation.args},
+    buildNamespace:status===0?realpathSync(invocation.targetDirectory):invocation.targetDirectory});
+  if(evidence?.requireFresh&&status===0)console.log('doctests: reused '+artifactRows.length+' fresh Cargo artifacts; compiled 0');
   return status;
   }finally{unregister();}
 }

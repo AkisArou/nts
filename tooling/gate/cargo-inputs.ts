@@ -1,5 +1,5 @@
 // One Node-only Cargo inventory feeds crate reach and portable test identities.
-import {dirname,relative,resolve,sep} from 'node:path';
+import {dirname,isAbsolute,relative,resolve,sep} from 'node:path';
 import type {execFileSync} from 'node:child_process';
 import {infrastructureProbe,type InfrastructureProbe} from './infrastructure-probe.ts';
 import {cargoOutput,withCargoConfigurationSync} from './cargo.ts';
@@ -79,10 +79,29 @@ export function cargoRuntimeTargets(root:string){
 /** Workspace targets and the repository-local dependencies Cargo compiles.
  * A dependency can own a build script without belonging to this workspace. */
 export function cargoCompileTargets(metadata:CargoMetadata,root:string){
-  const builds:{source:string;directory:string}[]=[],sources:{source:string;directory:string}[]=[];
+  type Target=RustInputTarget&{directory:string;packageId:string};
+  const builds:Target[]=[],sources:Target[]=[];
+  const directoryOf=(path:string)=>relative(root,dirname(path)).split(sep).join('/');
+  const local=(path:string)=>{
+    const part=relative(root,path);
+    return part!=='..'&&!part.startsWith('..'+sep)&&!isAbsolute(part);
+  };
+  const packages=new Map(metadata.packages.filter(row=>local(row.manifest_path)).map(row=>[directoryOf(row.manifest_path),row]));
+  const byId=new Map(metadata.packages.map(row=>[row.id,row]));
+  const nodes=new Map(metadata.resolve.nodes.map(node=>[node.id,node]));
   for(const [directory,targets] of cargoRustTargetInventory(metadata,root,'compile'))
-    for(const {source,kind} of targets)
-      (kind.includes('custom-build')?builds:sources).push({source,directory});
+    for(const {source,name,kind} of targets){
+      const owner=packages.get(directory)!;
+      const target={source,name,kind,directory,packageId:owner.id};
+      if(!kind.includes('custom-build')){sources.push(target);continue;}
+      // The decoder inspects this script's sources. An in-tree dependency can
+      // emit watch directives on its behalf, outside that source population.
+      const declared=owner.dependencies.find(dep=>dep.kind==='build'&&dep.path&&local(dep.path));
+      const linked=nodes.get(owner.id)!.deps.find(dep=>dep.dep_kinds.some(route=>route.kind==='build')&&local(byId.get(dep.pkg)!.manifest_path));
+      if(declared||linked)throw Error('Rust build input: '+source+' has an unsupported repository-local build-dependency: '+
+        (declared?`${declared.name} (${relative(root,declared.path!)})`:linked!.pkg));
+      builds.push(target);
+    }
   return {builds,sources};
 }
 
