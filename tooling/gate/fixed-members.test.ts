@@ -6,9 +6,7 @@ import {once} from 'node:events';
 import {readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {setImmediate} from 'node:timers/promises';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
-import {fixedMembersProbe} from './fixed-members-probe.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import { waitFor } from './test-wait.ts';
@@ -18,7 +16,6 @@ import {ownMemory} from './test-memory.ts';
 import {CgroupDeparted,HostObservationError,hostObservations} from './host-observations.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
 import {GateScopes} from './scopes/step-scope.ts';
-import {entryUsage,type LedgerEntry} from './memory-ledger.ts';
 
 test('a named unit declares only its logical entry PID and exec preserves its exit status',t=>{
   const root=testScratch(t,'fixed-unit-entry'),unit='nts-847-members-entry-'+randomUUID();
@@ -33,21 +30,6 @@ test('a named unit declares only its logical entry PID and exec preserves its ex
   const result=JSON.parse(child.stdout) as {pid:number;group:string};
   assert.deepEqual(hostObservations(env).cgroupMembers(result.group),[result.pid]);
   assert.throws(()=>hostObservations(env).cgroupMembers('/unlisted'),/resident.members has no cgroup/);
-});
-
-test('the default acquired owner needs declared membership and its 100 MiB charge is counted once',t=>{
-  const root=testScratch(t,'fixed-default-owner'),unit='nts-847-fixed-owner-'+randomUUID();
-  const env=fixtureEnvironment(t);
-  t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
-  const code=fixedMembersProbe(fileURLToPath(new URL('../..',import.meta.url)),join(root,'observations'));
-  const child=spawnTestUnit([...toolingSliceArgs(env,'agent'),'--unit='+unit,'--collect','--wait','--pipe','--quiet',
-    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
-    ...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([name,value])=>'--setenv='+name+'='+value),
-    process.execPath,'--input-type=module','-e',code], { env });
-  assert.equal(child.status,0,child.stdout+child.stderr);
-  const result=JSON.parse(child.stdout) as {missing:{error?:string};declared:number};
-  assert.match(result.missing.error??'',/HostObservationError: host observation resident.members has no cgroup/);
-  assert.equal(result.declared,100*2**20,'the owner is inside its declared cgroup charge, not charged a second time as an outside tree process');
 });
 
 test('concurrent declarations retain all groups and PIDs without overwriting the reading',async t=>{
@@ -98,8 +80,7 @@ test('an exact creation receipt binds logical actors and closes as departed for 
   assert.deepEqual(host.cgroupMembers(ref.path,ref.inode),[]);
   declareFixedMembers(env,ref.path+'/logical-step',[process.pid]);
   assert.deepEqual(host.cgroupMembers(ref.path,ref.inode),[process.pid]);
-  const entry={owner:{pid:process.pid},measure:{tree:true,cgroup:ref}} as LedgerEntry;
-  assert.equal(entryUsage(entry,{env}),bytes,'logical actors inside the charge are not counted twice');
+  assert.equal(host.cgroupCharge(ref.path,ref.inode),bytes,'logical actors inside the charge are not counted twice');
   const child=scopes.step({max:128*2**20}),childRef=host.acquireCgroup(child.group);
   assert.throws(()=>host.cgroupMembers(childRef.path,childRef.inode),/resident.members has no cgroup/);
   assert.throws(()=>host.cgroupMembers(ref.path,'wrong-inode'),error=>error instanceof HostObservationError&&!(error instanceof CgroupDeparted));

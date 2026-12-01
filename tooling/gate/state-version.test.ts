@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {assertStateVersion,assertWritableState,futureStateVersion,FutureStateVersionError} from './state-version.ts';
 import {versionedRecord,withStateLock} from './state-file.ts';
-import {readCostHistory,writeCostHistory,unitReservation,caseHistoryFile,caseMemoryKey,readCaseHistory,writeCaseHistory,caseReservation} from './step-scheduling.ts';
+import {readCostHistory,writeCostHistory,stepPeak} from './step-scheduling.ts';
 import {STEP_CPU_MEASURE} from './step-time.ts';
 import {emptyState,readState,writeState} from '../full-check/state.ts';
 import {newJob,readOutcome,writeOutcome,start,type Units} from '../full-check/background.ts';
@@ -42,7 +42,7 @@ test('v8 history readers name a v9 read-only view and both publications leave it
  assert.equal(history.steps.size,0);assert.equal(history.jobs.size,0);assert.ok(history.unsupportedVersion);
  assert.match(warnings.join('\n'),/unsupported future state version 9/);
  for(const observed of [{steps:[{name:'format',verdict:'PASS',cpu:9,cpu_measure:STEP_CPU_MEASURE,memory:{unit:'step' as const,peak:1024}}]},
-   {jobs:[{key:'landing-build',basis:'worker' as const,width:1,peak:2048}]}]){
+   {jobs:[{key:'landing-build',peak:2048}]}]){
   assert.match(writeCostHistory(file,observed)??'',/future state version 9/);assert.equal(readFileSync(file,'utf8'),future);
  }
 });
@@ -50,13 +50,13 @@ test('v8 history readers name a v9 read-only view and both publications leave it
 test('supported v3 memory migrates, and a stale controller cannot erase a newer runner history',t=>{
  const root=testScratch(t,'history-mixed'),file=join(root,'steps.json'),peak=200*2**20;
  writeFileSync(file,json({version:3,steps:{format:{cpu:1,memory:{unit:'step',peaks:[peak]}}},jobs:{}}));
- const before=readCostHistory(file);assert.equal(unitReservation(before,{step:'format'},'step',0).bytes,250*2**20);
- assert.equal(writeCostHistory(file,{jobs:[{key:'landing-build',basis:'worker' as const,width:1,peak:20*2**20}]}),undefined);
+ const before=readCostHistory(file);assert.equal(stepPeak(before,'format','step'),peak);
+ assert.equal(writeCostHistory(file,{jobs:[{key:'landing-build',peak:20*2**20}]}),undefined);
  const migrated=JSON.parse(readFileSync(file,'utf8'));assert.equal(migrated.version,8);assert.deepEqual(migrated.steps.format.memory.peaks,[peak]);
- const current=readCostHistory(file);assert.equal(unitReservation(current,{step:'format'},'step',0).bytes,250*2**20);
+ const current=readCostHistory(file);assert.equal(stepPeak(current,'format','step'),peak);
  // Runner publishes a new version after the old controller read its view.
  const future=json({...migrated,version:9,runner:'new'});writeFileSync(file,future);
- assert.match(writeCostHistory(file,{jobs:[{key:'landing-build',basis:'worker' as const,width:1,peak:30*2**20}]})??'',/future state version 9/);
+ assert.match(writeCostHistory(file,{jobs:[{key:'landing-build',peak:30*2**20}]})??'',/future state version 9/);
  assert.equal(readFileSync(file,'utf8'),future);
 });
 
@@ -95,19 +95,3 @@ test('future run ownership refuses claiming, reaping, completion and close',t=>{
 });
 
 
-test('v2 case history keeps its measured migration and a v3 file survives reads and publication',t=>{
- const root=testScratch(t,'case-history-future'),env={NTS_GATE_COSTS_DIR:root};
- const file=caseHistoryFile('program-oracles',env),legacy=join(root,'cases/program-oracles.json');
- mkdirSync(join(root,'cases'));const path='tests/programs/control',key=caseMemoryKey({step:'program-oracles',backend:'node',path});
- const old=json({version:1,cases:{[path]:[200*2**20]}});writeFileSync(legacy,old);
- assert.equal(caseReservation(readCaseHistory(file),key),250*2**20);
- assert.equal(writeCaseHistory(file,[{key,peak:300*2**20}]),undefined);
- assert.equal(JSON.parse(readFileSync(file,'utf8')).version,2);
- assert.equal(readFileSync(legacy,'utf8'),old,'migration never rewrites the old namespace');
- assert.equal(caseReservation(readCaseHistory(file),key),375*2**20);
- const future='{ "version": 3, "cases": "new-format", "opaque": true }\n',warnings:string[]=[];
- writeFileSync(file,future);assert.equal(readCaseHistory(file,line=>warnings.push(line)).size,0);
- assert.match(warnings.join('\n'),/future state version 3/);
- assert.match(writeCaseHistory(file,[{key,peak:400*2**20}])??'',/future state version 3/);
- assert.equal(readFileSync(file,'utf8'),future);assert.equal(readFileSync(legacy,'utf8'),old);
-});

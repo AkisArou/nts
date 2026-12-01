@@ -19,7 +19,7 @@ import { instrumentPolicy, publishToolingFailure, readStepInstrument } from "./s
 import { HostStateError } from "./host-state.ts";
 import { completedHostFault } from "./tooling-test-runner.ts";
 import { readRunLifecycle } from "./run-lifecycle.ts";
-import { COST_HISTORY_NAME, COST_HISTORY_VERSION, usableWidth } from "./step-scheduling.ts";
+import { COST_HISTORY_NAME, usableWidth } from "./step-scheduling.ts";
 import { STEPS } from "./step-table.mjs";
 import { spawnTest, waitFor } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
@@ -28,7 +28,6 @@ import { removable } from "./run-temporary.ts";
 import { randomUUID } from "node:crypto";
 import { hostObservations } from "./host-observations.ts";
 import { ownMemory } from "./test-memory.ts";
-import { processIdentity, type LedgerEntry } from "./memory-ledger.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
 import { cpuList, effectiveCeiling, gateCpus, inheritedCpus } from "./affinity.ts";
 import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
@@ -38,17 +37,15 @@ import type { Priority } from "./ranks.ts";
 const baseline = () => readStepBaseline(readFileSync(new URL("./times.tsv", import.meta.url), "utf8"));
 
 test("only a gate-owned admission wait with no executing case suspends a step's execution budget", () => {
-  const ready = { elastic:true, held:0, outranked:false, requests:[8,4], freeSlots:1, freeFrontends:1, freeBytes:4, disk:false };
+  const ready = { elastic:true, held:0, requests:true, freeSlots:1, freeFrontends:1, disk:false };
   assert.equal(stepBoundWait(ready), undefined, "one eligible request can execute");
-  assert.equal(stepBoundWait({...ready,freeBytes:3}), "memory");
   assert.equal(stepBoundWait({...ready,freeSlots:0}), "slots");
   assert.equal(stepBoundWait({...ready,freeFrontends:0}), "frontends");
-  assert.equal(stepBoundWait({...ready,outranked:true,requests:[]}), "priority", "a yielding feed asks for no new token");
-  assert.equal(stepBoundWait({...ready,held:1,outranked:true,freeBytes:0}), undefined, "an executing case consumes the budget throughout");
-  assert.equal(stepBoundWait({...ready,requests:[],freeBytes:0}), undefined, "a script with no admission request consumes the budget");
-  assert.equal(stepBoundWait({...ready,elastic:false,outranked:true}), undefined, "a fixed step's work is not tracked by tokens");
+  assert.equal(stepBoundWait({...ready,held:1,freeSlots:0}), undefined, "an executing case consumes the budget throughout");
+  assert.equal(stepBoundWait({...ready,requests:false,freeSlots:0}), undefined, "a script with no admission request consumes the budget");
+  assert.equal(stepBoundWait({...ready,elastic:false,freeSlots:0}), undefined, "a fixed step's work is not tracked by tokens");
   assert.equal(stepBoundWait({...ready,elastic:false,disk:true}), "disk", "a fixed step's own recorded disk wait");
-  assert.equal(stepBoundWait({...ready,requests:[],disk:true}), "disk", "an elastic script holding no token waits for disk");
+  assert.equal(stepBoundWait({...ready,requests:false,disk:true}), "disk", "an elastic script holding no token waits for disk");
   assert.equal(stepBoundWait({...ready,held:1,disk:true}), undefined, "a case holding a token consumes the budget through a disk wait");
 });
 
@@ -57,10 +54,10 @@ const spent = (state: ReturnType<ProgressBound["observe"]>) => ({ used_s: state.
 test("admission waits leave execution time intact, while a landing's wall ceiling always expires", () => {
   const clock = new ProgressBound({ execution_s: 2 }, 0);
   clock.observe(0,"memory");
-  assert.equal(clock.observe(10_000,"priority").expired,undefined);
+  assert.equal(clock.observe(10_000,"slots").expired,undefined);
   assert.equal(clock.observe(11_000).expired,undefined);
   assert.equal(clock.observe(12_000).expired,undefined);
-  assert.deepEqual(spent(clock.observe(13_000)), {used_s:2,waited_s:{memory:10,priority:1},expired:"execution_s"});
+  assert.deepEqual(spent(clock.observe(13_000)), {used_s:2,waited_s:{memory:10,slots:1},expired:"execution_s"});
   const landing = new ProgressBound({ execution_s: 2, wall_s: 3 }, 0);
   landing.observe(0,"memory");
   assert.deepEqual(spent(landing.observe(3000,"memory")),{used_s:0,waited_s:{memory:3},expired:"wall_s"});
@@ -74,10 +71,10 @@ const cpu = (ran: number, waited = 0) => ({ usageUsec: ran * 1e6, waitingUsec: w
 test("a run's waits suspend its stall bound, and declared waits spend nothing however little it runs", () => {
   const bound = new ProgressBound({ stall_s: 5 }, 0);
   bound.observe(0, "memory", cpu(0));
-  const waited = bound.observe(600_000, "priority", cpu(0.5));
+  const waited = bound.observe(600_000, "disk", cpu(0.5));
   assert.deepEqual([waited.stalled_s, waited.waited_s, waited.cpu_s, waited.expired], [0, { memory: 600 }, 0.5, undefined]);
   const after = bound.observe(1_200_000, undefined, cpu(0.5));
-  assert.deepEqual([after.stalled_s, after.waited_s, after.expired], [0, { memory: 600, priority: 600 }, undefined]);
+  assert.deepEqual([after.stalled_s, after.waited_s, after.expired], [0, { memory: 600, disk: 600 }, undefined]);
 });
 
 test("CPU progress feeds a run's bound: what it runs, and what higher ranks take from it, is not a stall", () => {
@@ -148,7 +145,7 @@ test("a sampled bound divides the undeclared time between samples at the next on
   // Lost CPU never exceeds the undeclared time it is set against.
   const capped = new ProgressBound({ execution_s: 100 }, 0);
   capped.observe(0, undefined, cpu(0));
-  capped.observe(500, "priority");
+  capped.observe(500, "slots");
   assert.deepEqual([capped.observe(1000, undefined, cpu(0, 1)).cpu_lost_s, capped.observe(1000).used_s], [0.5, 0]);
 });
 
@@ -242,14 +239,14 @@ type FixtureRun = { owned?: Record<string, string>; format?: string[]; advance?:
   /** records frees format's disk until format's wait ends, then takes it below the floor again and ends; licenses, after records, says whether format started, then frees the disk. */
   diskFlips?: boolean;
   /** While format waits for disk, records (elastic) takes this many pairs of tokens at once and returns them, before it frees the disk. */
-  recordsTokenPairs?: number; phaseFixture?: "empty" | "measured" | "runaway" };
+  recordsTokenPairs?: number };
 
 /**
  * A real runner in a scratch repository running `steps`, in a unit of its own
  * stopped by name: `format` runs its command or never finishes, `records`
  * finishes at once.
  */
-function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, diskFlips = false, recordsTokenPairs = 0, phaseFixture }: FixtureRun = {}) {
+function runFixture(t: { after: (fn: () => void) => void }, steps: string, bounds: Record<string, number>, { owned = {}, format, advance, rank, live = false, rows = {}, observations = {}, history, recordsFreesDisk = false, diskFlips = false, recordsTokenPairs = 0 }: FixtureRun = {}) {
   // The run's own TMPDIR inside a gate; the runner's directory sits under the fixture's HOME/.cache.
   const own = newTestScratch("step-bound");
   t.after(() => { writeFileSync(join(own, "release"), "the test is over"); removable(own); rmSync(own, { recursive: true, force: true }); });
@@ -278,16 +275,6 @@ export { stepTableProblem };
   const counters = live ? { cpu: { kind: "live" as const }, pressure: { kind: "live" as const } } : advance ? { clock: { kind: "fixed" as const, now: 0 } } : {};
   const memory = gateFixtureMemory(join(own, "memory"), root, { ...counters, ...observations });
   if (history !== undefined) { mkdirSync(memory.NTS_GATE_COSTS_DIR, { recursive: true }); writeFileSync(join(memory.NTS_GATE_COSTS_DIR, COST_HISTORY_NAME), JSON.stringify(history)); }
-  const blocker = phaseFixture === "runaway" ? { id: randomUUID(), bytes: 4 * 2 ** 30, what: "phase fixture admission blocker" } : null;
-  if (blocker) {
-    // Another admitted job has an unused promise in this fixture's ledger.
-    const owner = processIdentity(process.pid)!;
-    const entry: LedgerEntry = { ...blocker, version: 2, seq: 0, priority: "agent", owner, waiter: owner,
-      measure: { tree: false, cgroup: null }, since: new Date().toISOString(), grows: null };
-    const admitted = join(memory.NTS_MEMORY_LEDGER, "admitted");
-    mkdirSync(admitted, { recursive: true });
-    writeFileSync(join(admitted, blocker.id + ".json"), JSON.stringify(entry));
-  }
   writeFileSync(join(gate, "payload.mjs"), `
 import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -295,45 +282,7 @@ import { spawnSync } from "node:child_process";
 import { durableRecord } from ${JSON.stringify(pathToFileURL(join(source, "durable-record.ts")).href)};
 const own = ${JSON.stringify(own)}, format = ${JSON.stringify(format ?? null)}, advance = ${JSON.stringify(advance ?? null)}, recordsFreesDisk = ${JSON.stringify(recordsFreesDisk)}, diskFlips = ${JSON.stringify(diskFlips)}, recordsTokenPairs = ${JSON.stringify(recordsTokenPairs)};
 const observations = ${JSON.stringify(memory.NTS_HOST_OBSERVATIONS)};
-const phaseFixture = ${JSON.stringify(phaseFixture ?? null)};
-const blocker = ${JSON.stringify(blocker)};
 const step = process.env.NTS_GATE_STEP;
-if (phaseFixture) {
-  const waitFor = (directory, condition) => new Promise(resolve => {
-    const ready = () => { if (condition()) { watcher.close(); resolve(); } };
-    const watcher = watch(directory, ready);
-    ready();
-  });
-  if (step === "format") {
-    const {stepPhaseClient} = await import("./step-phase.ts");
-    await stepPhaseClient()("tail");
-    if (phaseFixture === "runaway") {
-      await waitFor(own, () => existsSync(own + "/neighbor-ready.json"));
-      const {readLedger, SYSTEM_FLOOR_BYTES} = await import("./memory-ledger.ts");
-      const meminfo = ${JSON.stringify(memory.NTS_MEMINFO)};
-      const availableKiB = (SYSTEM_FLOOR_BYTES + blocker.bytes) / 1024;
-      const low = readFileSync(meminfo, "utf8").replace(/^MemAvailable:.*$/m, "MemAvailable: " + availableKiB + " kB");
-      writeFileSync(meminfo + ".next", low);
-      renameSync(meminfo + ".next", meminfo);
-      const ledger = ${JSON.stringify(memory.NTS_MEMORY_LEDGER)};
-      const live = Buffer.alloc(200 * 2 ** 20, 1);
-      await waitFor(ledger + "/waiting", () => {
-        const { admitted, waiting } = readLedger(ledger);
-        return admitted.some(row => row.id === blocker.id && row.live) && waiting.some(row => row.grows !== null && row.fits === true);
-      });
-      durableRecord(own + "/growth-denied.json", {live:live[0]});
-      // The child touches more than the acknowledged MemoryMax. Ignore its
-      // exit code so that only the runner's own OOM evidence holds this step.
-      spawnSync(process.execPath, ["-e", "Buffer.alloc(1200 * 2 ** 20, 1)"], {stdio:"inherit"});
-    }
-  } else if (phaseFixture === "runaway") {
-    durableRecord(own + "/neighbor-ready.json", {ready:true});
-    const run = process.env.NTS_GATE_RUN_DIR;
-    await waitFor(run, () => existsSync(run + "/format.time"));
-    durableRecord(own + "/neighbor-survived.json", {alive:true});
-  }
-  console.log(step + " phase fixture complete");
-} else {
 const release = () => new Promise(resolve => { const watcher = watch(own, () => { if (existsSync(own + "/release")) { watcher.close(); resolve(); } }); });
 // A step handed its temporary says what it was handed, and that it ran.
 if (process.env.NTS_GATE_STEP === "format") durableRecord(own + "/format-started.json", { disk: process.env.NTS_GATE_STEP_DISK ? JSON.parse(process.env.NTS_GATE_STEP_DISK) : null });
@@ -428,7 +377,6 @@ if (process.env.NTS_GATE_STEP === "format" && advance) {
   console.log("format waits for a release that comes only after the test");
   await release();
 } else console.log("records finished");
-}
 `);
   writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh
 if [ "$1" = --list ]; then
@@ -456,7 +404,6 @@ fi
     process.execPath, join(gate, "run.mjs")]);
   type Row = { name: string; verdict: string; reason: string; log: string; bound_s: number; bound_basis: string; wall: number; bound_cpu_s: number;
     disk?: { attempts: number; waited_s: number };
-    memory: { phases?: {name:string;phase_sized:boolean;reserved_bytes:number;grant_bytes:number;killed:number;over:boolean}[] };
     bound_clock: { execution_s: number; admission_wait_s: Partial<Record<string, number>>; cpu_s: number; cpu_lost_s: number; stalled_s: number };
     instrument?: { kind: string; verdict: string; reason: string }; scope?: { populated: number } };
   assert.ok(existsSync(join(run, "summary.json")), `the runner wrote no summary (exit ${result.status}):\n${result.stdout}${result.stderr}`);
@@ -464,33 +411,6 @@ fi
   const step = (name: string) => summary.steps.find(row => row.name === name)!;
   return { result, summary, run, own, costs: memory.NTS_GATE_COSTS_DIR, format: step("format"), records: step("records") };
 }
-
-for (const mode of ["empty", "measured", "runaway"] as const) test(`memory phase runner control with ${mode} history or demand`, t => {
-  const MiB = 2 ** 20, GiB = 1024 * MiB, widePeak = Math.floor(1.6 * GiB);
-  const tailPeak = 64 * MiB;
-  const history = {version:COST_HISTORY_VERSION, cpu_measure:STEP_CPU_MEASURE, jobs:{}, steps:{
-    format:{memory:{unit:"step",peaks:[widePeak]}, ...(mode === "empty" ? {} : {phases:{tail:[tailPeak]}})},
-    records:{memory:{unit:"step",peaks:[Math.floor(0.8 * GiB)]}},
-  }};
-  const f = runFixture(t, mode === "runaway" ? "format records" : "format", {format:60,records:60},
-    {rows:{format:{memoryPhases:["wide","tail"]}}, history, phaseFixture:mode, observations:{resident:{kind:"live"}}});
-  const phases = f.format.memory.phases;
-  assert.deepEqual(phases?.map(row => [row.name,row.phase_sized,row.reserved_bytes]),
-    [["wide",false,2 * GiB], ["tail",mode !== "empty",mode === "empty" ? 2 * GiB : 128 * MiB]]);
-  if (mode !== "runaway") {
-    assert.equal(f.format.verdict, "PASS", f.result.stderr);
-    assert.equal(phases?.at(-1)?.killed, 0);
-    return;
-  }
-  assert.equal(f.format.verdict, "INSTRUMENT", f.result.stdout + f.result.stderr);
-  assert.equal(f.format.instrument?.kind, "memory-pressure", f.result.stdout + f.result.stderr);
-  assert.match(f.format.reason, /phase tail at its runaway bound/);
-  assert.equal(phases?.at(-1)?.over, true);
-  assert.equal(phases?.at(-1)?.killed, 1);
-  assert.ok(existsSync(join(f.own,"growth-denied.json")), "the next growth remained queued");
-  assert.equal(f.records.verdict, "PASS");
-  assert.ok(existsSync(join(f.own,"neighbor-survived.json")));
-});
 
 test("a step past its bound is stopped through its scope and held, its log kept, and the run finishes", t => {
   const { result, summary, format, records } = runFixture(t, "format records", { format: 3 }, { live: true });

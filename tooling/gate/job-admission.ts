@@ -43,7 +43,7 @@ const SAMPLER = new URL("./memory-watch.ts", import.meta.url);
  * blocks in a child process is sampled all the same. `stop` ends it and
  * returns the most it saw.
  */
-export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.ProcessEnv, report: (line: string) => void): { stop(): number; closed: Promise<void> } {
+export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.ProcessEnv, report: (line: string) => void): { current(): number; stop(): number; closed: Promise<void> } {
   const cell = new BigInt64Array(new SharedArrayBuffer(8));
   const terminal = newWorkerTerminal();
   let lifecycle: ReturnType<typeof workerLifecycle> | undefined, fixtureFailure: Error | undefined;
@@ -58,6 +58,8 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
   } catch (error) { if (error instanceof HostObservationError) throw error; report(`memory: ${key} sampler did not start: ${String(error)}`); }
   return {
     closed: lifecycle?.closed ?? Promise.resolve(),
+    /** The most the sampler has seen so far. */
+    current: () => Number(Atomics.load(cell, 0)),
     stop() {
       try {
         if (fixtureFailure) throw fixtureFailure;

@@ -13,8 +13,8 @@ import {fixtureEnvironment} from './test-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {waitFor} from './test-wait.ts';
 import {ownMemory} from './test-memory.ts';
-import {reserve,readLedger,type Reservation} from './memory-ledger.ts';
-import {caseMemoryKey,caseHistoryFile,readCaseHistory,writeCaseHistory,historyFile,writeCostHistory} from './step-scheduling.ts';
+import {lineView} from './live-admission.ts';
+import {historyFile,writeCostHistory} from './step-scheduling.ts';
 import {toolingSliceArgs} from './tooling-slice.ts';
 import {oracleWorkspaceFixture} from '../differential/oracle-workspace-fixture.ts';
 import {generatedJavaScript} from './generated-javascript.ts';
@@ -75,20 +75,19 @@ durableRecord(${JSON.stringify(receipt)},[process.env,fixture].map(env=>Object.f
   assert.equal(existsSync(join(run,'tmp')),false);
 });
 
-for(const scenario of ['ordinary','full','oversized'] as const)test(`real tooling files ${scenario==='full'?'wait on full supplied memory then enter':scenario==='oversized'?'refuse a head lease beyond the pool budget by name':'enter beside two ordinary agent jobs'}`,async t=>{
-  const full=scenario==='full',oversized=scenario==='oversized';
+test('real tooling files enter, each in its own leased worker, and a nested runner keeps its own line',async t=>{
   const own=testScratch(t,'tooling-file-wiring'),root=join(own,'repo'),run=join(own,'run'),target=join(own,'target'),gate=join(root,'tooling/gate');
   copyModuleClosure(['tooling/gate/run.mjs','tooling/gate/tooling-runner.ts','tooling/gate/test-cgroup-members.ts','tooling/gate/test-environment.ts','tooling/gate/test-wait.ts','tooling/gate/test-unit.ts'],root);
   const {cache}=oracleWorkspaceFixture(t,root,{mode:'private',coldInstall:true});
   const listed=spawnSync('sh',[new URL('./all.sh',source).pathname,'--list'],{env:fixtureEnvironment(t),encoding:'utf8'});
   assert.equal(listed.status,0,listed.stderr);
   let independentCache:ReturnType<typeof import('../inputs/dependency-inputs.ts').fixtureDependencyCache>|undefined;
-  const independent=full||oversized?undefined:{root:join(own,'nested-repo'),run:join(own,'nested-run'),target:join(own,'nested-target'),marker:join(own,'nested-marker.json'),memory:gateFixtureMemory(join(own,'nested-memory'),join(own,'nested-repo'))};
-  if(independent){
+  const independent={root:join(own,'nested-repo'),run:join(own,'nested-run'),target:join(own,'nested-target'),marker:join(own,'nested-marker.json'),memory:gateFixtureMemory(join(own,'nested-memory'),join(own,'nested-repo'))};
+  {
     copyModuleClosure(['tooling/gate/run.mjs'],independent.root);
     independentCache=oracleWorkspaceFixture(t,independent.root,{mode:'private',coldInstall:true}).cache;
     mkdirSync(join(independent.target,'release'),{recursive:true});writeFileSync(join(independent.target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
-    const observe=`const fs=require('node:fs');if(process.env.NTS_MEMORY_LEDGER!==${JSON.stringify(independent.memory.NTS_MEMORY_LEDGER)})throw Error('nested runner escaped its supplied ledger');fs.writeFileSync(${JSON.stringify(independent.marker)},JSON.stringify({ledger:process.env.NTS_MEMORY_LEDGER,reservation:process.env.NTS_MEMORY_RESERVATION}));`;
+    const observe=`const fs=require('node:fs');if(process.env.NTS_MEMORY_LEDGER!==${JSON.stringify(independent.memory.NTS_MEMORY_LEDGER)})throw Error('nested runner escaped its supplied line');fs.writeFileSync(${JSON.stringify(independent.marker)},JSON.stringify({ledger:process.env.NTS_MEMORY_LEDGER,job:process.env.NTS_MACHINE_JOB}));`;
     writeFileSync(join(independent.root,'tooling/gate/nested-marker.mjs'),generatedJavaScript(observe.replace("const fs=require('node:fs');","import fs from 'node:fs';")));
     writeGateFixtureScript(join(independent.root,'tooling/gate/all.sh'),`#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\nnode tooling/gate/nested-marker.mjs\nfi\n`);
   }
@@ -96,24 +95,24 @@ for(const scenario of ['ordinary','full','oversized'] as const)test(`real toolin
   // Explicit live kernel wiring; admission still uses the complete supplied
   // fixture below. The production owner alone reads the child scope's group.
   const observeCgroup='import{hostObservations}from '+JSON.stringify(join(gate,'host-observations.ts'))+';process.stdout.write(hostObservations({}).ownCgroup());';
-  const nestedControl=independent?`const own=${JSON.stringify({...independent,cache:independentCache?.owned})};
+  const nestedControl=`const own=${JSON.stringify({...independent,cache:independentCache?.owned})};
 const before=lineView(process.env.NTS_MEMORY_LEDGER).started.map(row=>row.id).sort();
 const env=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run:own.run,oracleRoot:own.root,owned:{...own.memory,...own.cache,CARGO_TARGET_DIR:own.target}}).env;
-if(env.NTS_MEMORY_LEDGER===process.env.NTS_MEMORY_LEDGER||env.NTS_MEMORY_RESERVATION)throw Error('nested runner inherited the outer file reservation');
+if(env.NTS_MEMORY_LEDGER===process.env.NTS_MEMORY_LEDGER||env.NTS_MACHINE_JOB)throw Error('nested runner inherited the outer job');
 const unit='nts-test-file-nested-'+randomUUID();t.after(()=>testUserManager('systemctl',['stop',unit]));
 const command=fixedMembersUnitCommand([process.execPath,own.root+'/tooling/gate/run.mjs','format']);
 const child=spawnTestUnit(['--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=120','-p','LimitCORE=0','--working-directory='+own.root,...Object.entries(env).filter(([,value])=>value!==undefined).map(([key,value])=>'--setenv='+key+'='+value),...command]);
 if(child.status!==0)throw Error(child.stdout+child.stderr);
 const observed=JSON.parse(readFileSync(own.marker,'utf8'));
-if(observed.ledger!==own.memory.NTS_MEMORY_LEDGER||!observed.reservation)throw Error('nested runner did not reserve in its private ledger');
-if(lineView(own.memory.NTS_MEMORY_LEDGER).started.length)throw Error('nested runner left a private reservation');
-if(JSON.stringify(lineView(process.env.NTS_MEMORY_LEDGER).started.map(row=>row.id).sort())!==JSON.stringify(before))throw Error('nested runner reserved in the outer ledger');`:'';
+if(observed.ledger!==own.memory.NTS_MEMORY_LEDGER||!observed.job)throw Error('nested runner did not start in its private line');
+if(lineView(own.memory.NTS_MEMORY_LEDGER).started.length)throw Error('nested runner left its private registration');
+if(JSON.stringify(lineView(process.env.NTS_MEMORY_LEDGER).started.map(row=>row.id).sort())!==JSON.stringify(before))throw Error('nested runner registered in the outer line');`;
   for(const [index,path] of paths.entries())writeFileSync(join(root,path),generatedJavaScript(`import{test}from'node:test';import{existsSync,readFileSync,writeFileSync}from'node:fs';import{randomUUID}from'node:crypto';
 import{toolingSliceArgs}from ${JSON.stringify(join(gate,'tooling-slice.ts'))};
 import{readLimits}from ${JSON.stringify(join(gate,'scopes/memory-limits.ts'))};import{inResidentWorker}from ${JSON.stringify(join(root,'tooling/census/worker-memory.ts'))};
 import{hostObservations}from ${JSON.stringify(join(gate,'host-observations.ts'))};import{waitFor}from ${JSON.stringify(join(gate,'test-wait.ts'))};
 import{spawnTestUnit,startTestUnit,testUserManager}from ${JSON.stringify(join(gate,'test-unit.ts'))};
-import{gateEnvironment}from ${JSON.stringify(join(gate,'canonical-environment.ts'))};import{readLedger}from ${JSON.stringify(join(gate,'memory-ledger.ts'))};
+import{gateEnvironment}from ${JSON.stringify(join(gate,'canonical-environment.ts'))};import{lineView}from ${JSON.stringify(join(gate,'live-admission.ts'))};
 import{fixedMembersUnitCommand}from ${JSON.stringify(join(gate,'test-cgroup-members.ts'))};
 import{fixtureEnvironment}from ${JSON.stringify(join(gate,'test-environment.ts'))};
 test('file ${index}',async t=>{if(inResidentWorker()||process.env.NTS_CENSUS_POOL_WORKER)throw Error('a tooling entry inherited census worker policy');
@@ -145,11 +144,9 @@ await new Promise(resolve=>{const check=()=>{if(existsSync(${JSON.stringify(go)}
 const child=spawn(process.execPath,[${JSON.stringify(join(gate,'tooling-runner.ts'))},...${JSON.stringify(paths.map(path=>join(root,path)))}],{stdio:'inherit'});
 process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(code??2)));`));
   writeGateFixtureScript(join(gate,'all.sh'),`#!/bin/sh\nif [ "$1" = --list ]; then\ncat <<'NAMES'\n${listed.stdout.trim()}\nNAMES\nelse\nexec node ${JSON.stringify(driver)}\nfi\n`);
-  // With 12 GiB available the runner can start, and per-file growth needs
-  // room currently promised to the two agent jobs.
-  const memoryDir=join(own,'memory'),reading={totalKiB:31*2**20,availableKiB:(full?12:20)*2**20,
+  const memoryDir=join(own,'memory'),reading={totalKiB:31*2**20,availableKiB:20*2**20,
     resident:{kind:'fixed' as const,defaultBytes:128*2**20},scopePeak:{kind:'fixed' as const,bytes:128*2**20,resettable:true}};
-  const memory=gateFixtureMemory(memoryDir,root,reading),holders:Reservation[]=[];
+  const memory=gateFixtureMemory(memoryDir,root,reading);
   declareOwnMembers(memory,[process.pid]);
   // One supplied execution worker makes ordering observable without a host
   // timing assumption or a production parallelism override.
@@ -157,38 +154,20 @@ process.exitCode=await new Promise(resolve=>child.once('close',code=>resolve(cod
   observations.width={logical:1,available:1};durableRecord(memory.NTS_HOST_OBSERVATIONS,observations);
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   durableRecord(join(memory.NTS_GATE_COSTS_DIR,'tooling-files.json'),Object.fromEntries(paths.map((path,index)=>[path,index+1])));
-  t.after(async()=>{for(const holder of holders)holder.release();await Promise.all(holders.map(holder=>holder.closed));});
-  for(const what of ['ordinary one','ordinary two'])holders.push(await reserve({bytes:4*GiB,priority:'agent',what},{env:memory,used:()=>0,report:()=>{}}));
   assert.equal(writeCostHistory(historyFile(memory),{steps:[{name:'tooling',memory:{unit:'step',peak:16*GiB}}],jobs:[]}),undefined);
-  assert.equal(writeCaseHistory(caseHistoryFile('tooling',memory,root),paths.map((path,index)=>({key:caseMemoryKey({step:'tooling',backend:'node',path}),peak:oversized&&index===1?64*GiB:2.5*GiB}))),undefined);
   mkdirSync(join(target,'release'),{recursive:true});writeFileSync(join(target,'release/nts'),'#!/bin/sh\nexit 0\n',{mode:0o755});
   const planned=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefined}),{run,oracleRoot:root,owned:{...memory,...cache.owned,CARGO_TARGET_DIR:target}});
   const child=start(t,root,planned.env,join(gate,'run.mjs'),['tooling']);
   await waitFor('the elastic tooling payload to start',()=>existsSync(ready),{stopped:child.stopped});
   writeFileSync(go,'go');
-  if(full){
-    await waitFor('the runner to queue attainable per-file memory growth',()=>lineView(memory.NTS_MEMORY_LEDGER).waiting.some(row=>row.grows!==null&&row.fits===true),{stopped:child.stopped});
-    assert.ok(holders.every(holder=>holder.active()&&holder.bytes===4*GiB),'both jobs still hold their promises');
-    assert.ok(paths.every((_,index)=>!existsSync(join(own,'entered-'+index))),'no file starts before its memory grant');
-    await Promise.all(holders.map(holder=>holder.shrink(3*GiB)));
-  }
   const code=await child.closed;
-  if(oversized){
-    assert.notEqual(code,0,child.output());
-    assert.match(child.output(),/second[.]test[.]mjs.*cannot fit the run's maximum reservation/);
-    assert.ok(paths.every((_,index)=>!existsSync(join(own,'entered-'+index))),'an impossible head starts no file');
-    assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,2,'the refused runner returned its reservation');
-    return;
-  }
   assert.equal(code,0,child.output());
   assert.ok(paths.every((_,index)=>existsSync(join(own,'entered-'+index))),child.output());
   const summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8')) as {steps:{elastic?:boolean;verdict:string}[]};
   assert.equal(summary.steps[0]?.elastic,true);assert.equal(summary.steps[0]?.verdict,'PASS');
-  const history=readCaseHistory(caseHistoryFile('tooling',memory,root));
-  for(const path of paths)assert.equal(history.get(caseMemoryKey({step:'tooling',backend:'node',path}))?.at(-1),128*2**20,'each lease retained its final scope peak');
   const costs=JSON.parse(readFileSync(join(memory.NTS_GATE_COSTS_DIR,'tooling-files.json'),'utf8')) as Record<string,number>;
   assert.deepEqual(Object.keys(costs).sort(),[...paths].sort());assert.ok(paths.every(path=>costs[path]!>0),'each completed entry published its scheduling cost');
-  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,2,'the runner drained its reservation, leaving only the ordinary jobs');
+  assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]},'the runner left its line');
 });
 
 test('one resident controller executes successive tooling entries in fresh child processes',async t=>{
@@ -310,7 +289,5 @@ runAsCommand(import.meta.url,async()=>{const result=await runToolingFiles({files
   assert.equal(code===0,outcome==='pass',child.output());
   assert.equal(JSON.parse(readFileSync(marker,'utf8')).count,1,'the selector source owner ran exactly once');
   assert.match(child.output(),/ordinary neighbour/,'other files retained their result');
-  const cases=readCaseHistory(caseHistoryFile('tooling',memory,root));
-  assert.ok(cases.has(caseMemoryKey({step:'tooling',backend:'node',path:'tooling/gate/owed.mjs'})),'the selector used its stable source case lease');
-  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,0,'the complete step drained both leases');
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).started.length,0,'the complete step left the register');
 });

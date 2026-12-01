@@ -332,6 +332,8 @@ export type StartedJob = {
   /** The growth its holder publishes (a gate run's, from its running steps), in place of peak less charge. */
   toCome: number | null;
   since: string;
+  /** The most it has held so far, as its own sampler publishes it (admit.ts): evidence for `admit.ts --status`, never a decision's input. */
+  sampledPeak?: number;
 };
 
 const startedFile = (id: string) => `${id}.json`;
@@ -345,7 +347,7 @@ function validStarted(value: unknown): value is StartedJob {
   if (typeof owner !== "object" || owner === null || !Number.isSafeInteger(owner.pid) || typeof owner.boot !== "string" || typeof owner.start !== "string") return false;
   if (typeof measure !== "object" || measure === null || !(typeof measure.cgroup === "string" || Number.isSafeInteger(measure.tree))) return false;
   const bytes = (n: unknown) => n === null || (Number.isSafeInteger(n) && (n as number) >= 0);
-  return bytes(job.peakBytes) && bytes(job.toCome);
+  return bytes(job.peakBytes) && bytes(job.toCome) && (job.sampledPeak === undefined || bytes(job.sampledPeak));
 }
 
 /** The started jobs in `dir` whose owners still run; a departed owner's entry is removed. */

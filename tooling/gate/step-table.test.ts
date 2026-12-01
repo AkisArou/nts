@@ -45,13 +45,6 @@ test("a step's own temporary is declared true, on a fixed step", () => {
   assert.equal(stepTableProblem([{ name: "a", slots: 1, doc: "", ownTemporary: true, elastic: true }]), "a declares a temporary of its own, which only a fixed step's runner can admit before its start");
 });
 
-test("memory phase names are distinct and belong to a fixed step", () => {
-  const fixed = {name:"a",slots:1,doc:""};
-  assert.equal(stepTableProblem([{...fixed,memoryPhases:["wide","tail"]}]), null);
-  assert.match(stepTableProblem([{...fixed,memoryPhases:["wide","wide"]}]) ?? "", /distinct phase names/);
-  assert.match(stepTableProblem([{...fixed,elastic:true,memoryPhases:["wide","tail"]}]) ?? "", /require a fixed step/);
-});
-
 test("the runner refuses a table whose steps wait for one another, before any step starts", t => {
   const own = newTestScratch("step-table-run");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), run = join(own, "home/.cache/gate-run"), started = join(own, "started");

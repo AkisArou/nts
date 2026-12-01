@@ -22,7 +22,7 @@ import { rankedScopeArgs, rankProperties, rankRoot, startBoundSlice, underRankSl
 import { cpuControls } from "./scopes/cpu-limits.ts";
 import { scopeArgs } from "./affinity.ts";
 import { GateScopes } from "./scopes/step-scope.ts";
-import { readLedger } from "./memory-ledger.ts";
+import { lineView } from "./live-admission.ts";
 import { historyFile, readCostHistory } from "./step-scheduling.ts";
 import { removable } from "./run-temporary.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -119,7 +119,7 @@ test("the landing service and the full check's units ask for their rank's weight
 function fixture(t: TestContext) {
   const root = newTestScratch("ranks"), units: string[] = [];
   const memory = ownMemory(join(root, "memory"), { availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" } });
-  const env = gateEnvironment(fixtureEnvironment(t, { NTS_MEMORY_RESERVATION: undefined }), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
+  const env = gateEnvironment(fixtureEnvironment(t, { NTS_MACHINE_JOB: undefined }), { run: join(root, "canonical"), standalone: true, owned: memory }).env;
   const scopes = new GateScopes(env,{rank:"agent"});
   t.after(() => {
     for (const unit of units) testUserManager("systemctl", ["stop", unit], { env: fixtureEnvironment(t) });
@@ -163,31 +163,31 @@ test("the kernel holds each rank's unit at its weight: a job's scope at its rank
 
 const OBSERVATIONS = new URL("./host-observations.ts", import.meta.url).href, LIMITS = new URL("./scopes/memory-limits.ts", import.meta.url).href;
 
-test("an admitted job moved into its own scope keeps its pid, its cap and its accounting: the peak it records is its scope's", async t => {
+test("an admitted job runs in a slice of its own inside its run's slice, under its cap, and the peak it records is its slice's", async t => {
   const f = fixture(t), report = join(f.root, "report.json"), release = join(f.root, "release");
   writeFileSync(release, "");
-  // The job: hold 256 MiB; say where it runs, its scope's limits and the peak its scope saw; wait to be released.
+  // The job: hold 256 MiB; say where it runs, its slice's limits and the peak its scope saw; wait to be released.
   const body = "const fs=require('node:fs'),held=Buffer.alloc(256*2**20,1);(async()=>{"
     + "const {hostObservations}=await import(process.argv[3]),{readLimits}=await import(process.argv[4]);"
-    + "const host=hostObservations({}),group=host.ownCgroup(),meter=host.ownScopeMemoryPeak();"
-    + "const watcher=fs.watch(process.argv[2],()=>{watcher.close();fs.writeFileSync(process.argv[1],JSON.stringify({pid:process.pid,group,limits:readLimits(group),peak:meter.read(),held:held.length}));});"
+    + "const host=hostObservations({}),group=host.ownCgroup(),meter=host.ownScopeMemoryPeak(),slice=group.slice(0,group.lastIndexOf('/'));"
+    + "const watcher=fs.watch(process.argv[2],()=>{watcher.close();fs.writeFileSync(process.argv[1],JSON.stringify({pid:process.pid,group,limits:readLimits(slice),peak:meter.read(),held:held.length}));});"
     + "fs.writeFileSync(process.argv[1]+'.ready',String(process.pid));})();";
   // Started outside nts.slice, as from an agent's shell; admit.ts is the unit's main
-  // process, and the job must keep that pid through systemd-run's move. The cap and
-  // the run's slice say where its scope goes.
+  // process, and it supervises the job, which runs in a scope of a slice of its own.
   const job = f.start([], [process.execPath, ADMIT, "--key", "ranks-move", "--memory-max", "1G", "--", process.execPath, "-e", body, report, release, OBSERVATIONS, LIMITS],
     { service: true, owned: { NTS_TOOLING_SLICE: f.slice } });
-  await waitFor("the job and its watcher to observe its allocation", () => existsSync(report + ".ready")
-    && (lineView(f.memory.NTS_MEMORY_LEDGER).started.find(entry => entry.live)?.sampledPeak ?? 0) >= 256 * MiB, { stopped: job.ended });
+  await waitFor("the job and its sampler to observe its allocation", () => existsSync(report + ".ready")
+    && (lineView(f.memory.NTS_MEMORY_LEDGER).started[0]?.sampledPeak ?? 0) >= 256 * MiB, { stopped: job.ended });
   const mainPid = testUserManager("systemctl", ["show", `${job.unit}.service`, "--property=MainPID", "--value"]).stdout.trim();
-  assert.equal(readFileSync(report + ".ready", "utf8"), mainPid, "the command is admit.ts's own process, after systemd-run's move");
+  assert.notEqual(readFileSync(report + ".ready", "utf8"), mainPid, "admit.ts stays beside its command to supervise it");
   writeFileSync(release, "finish");
   assert.equal((await job.done).status,0,job.stderr);
   const seen = JSON.parse(readFileSync(report, "utf8")) as { pid: number; group: string; limits: { max: number; swap: number }; peak: number; held: number };
-  assert.match(seen.group, new RegExp(`/${f.slice.replaceAll(".", "\\.")}/run-[^/]+\\.scope$`), "a scope of its own, inside its run's slice");
-  assert.deepEqual([seen.limits.max, seen.limits.swap], [2 ** 30, 0]);
+  assert.match(seen.group, new RegExp(`/${f.slice.slice(0, -6).replaceAll(".", "\\.")}-r[a-z0-9]{8}\\.slice/nts-job-[^/]+\\.scope$`), "a slice of its own, inside its run's slice");
+  assert.deepEqual([seen.limits.max, seen.limits.swap], [2 ** 30, 0], "the slice holds its --memory-max, without swap");
   const recorded = readCostHistory(historyFile(f.memory)).jobs.get("ranks-move")!.observations.at(-1)!.peak;
   assert.ok(recorded >= 256 * MiB, `the recorded peak ${recorded} holds the job's allocation`);
   assert.ok(Math.abs(recorded - seen.peak) <= seen.peak / 4,
     `the recorded peak (${(recorded / MiB).toFixed(0)} MiB) follows the job's own scope (${(seen.peak / MiB).toFixed(0)} MiB)`);
+  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] }, "the job left the register");
 });

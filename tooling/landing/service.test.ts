@@ -99,10 +99,13 @@ function observedService(overrides: Partial<Config> = {}) {
     recordCosts:(_home,ran,kind)=>{updateLandingCosts(new Map(),ran,kind);},
     verdict:(home,input)=>writeLandingVerdict(home,input,store),
     prune:()=>[],
+    slices:p90=>{slices.push(p90);return [];},
   };
   const release=pool.release.bind(pool);
   pool.release=(...args)=>{trace.push("release tree");return release(...args);};
   const reservations=new Map<string,{what:string;priority:string;held:ReturnType<typeof testReservation>}>();
+  // The rank slices' p90s the service set, in order (its one writer).
+  const slices:number[]=[];
   const runSteps = async (options:RunOptions):Promise<Ran>=>{
     trace.push("check");
     checked.push(options.commit);
@@ -135,7 +138,7 @@ function observedService(overrides: Partial<Config> = {}) {
   };
   const submit=(branch:string,sha:string,first=false)=>queue.submit(sha,{branch,first});
   return {
-    fixture,s,pool,files,host,config,effects,queue,logs,checked,trace,task,submit,reservations,store,runSteps,
+    fixture,s,pool,files,host,config,effects,queue,logs,checked,trace,task,submit,reservations,slices,store,runSteps,
     main:s.main,origin:()=>s.remote.get("refs/heads/main"),
     status:(at=now)=>describeLandingStatus(queue,locked?42:null,at,name=>name.startsWith("refs/remotes/")?s.remote.get("refs/heads/main")!:revParse(git,name)),
     watchFault:(error:Error)=>watcher!.emit("error",error),
@@ -270,13 +273,12 @@ test("a successful landing migrates held trees' presence while the verified cont
   assert.ok(f.logs.some(line => line.includes("worker presence (task worker) in the version-1 shape: detached")), f.logs.join("\n"));
 });
 
-test("the service's selection reserves at the landing's rank and hands its reservation to the run it chose; a selection that stops a change releases it", async t => {
-  const handed: [string | undefined, string | undefined, boolean | undefined][] = [];
+test("the service's selection starts at the landing's rank and ends before the run it chose; a selection that stops a change ends it too", async t => {
+  const open: number[] = [];
   const f=service(t);
   const green=f.config.runSteps;
   f.config.runSteps=async options=>{
-    const entry=f.reservations.get(options.handover?.id??"");
-    handed.push([entry?.what,entry?.priority,options.handover?.active()]);
+    open.push(f.reservations.size);
     return green(options);
   };
   const a = f.task("fix/a", { "src/a.txt": "a\n" });
@@ -284,9 +286,10 @@ test("the service's selection reserves at the landing's rank and hands its reser
   const landed = await drain(f.config);
   assert.deepEqual(landed.answered.map(r => r.state), ["landed"]);
   const tip = f.queue.result(landed.answered[0]!.id)!.tip!;
-  assert.deepEqual(handed, [[`landing selection of ${tip.slice(0, 12)}`, "landing", true]], "its run got the live reservation the selection held");
-  assert.equal(f.reservations.size,0,"closed once the run returned");
-  // A selection that refuses, holds or owes nothing ends its reservation too.
+  assert.deepEqual(open, [0], `the selection of ${tip.slice(0, 12)} ended before its run started`);
+  assert.equal(f.reservations.size,0);
+  assert.equal(f.slices.length,2,"the service sets the rank slices at its start and after each landing");
+  // A selection that refuses, holds or owes nothing ends too.
   for (const select of [() => { throw new Error("broken rules"); }, () => ({ selection: selection([]), kind: "other" as const, interop: null, doctests: null })]) {
     const g = service(t, { select });
     const b = g.task("fix/b", { "src/b.txt": "b\n" });

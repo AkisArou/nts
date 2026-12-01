@@ -60,6 +60,7 @@ import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveS
   writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
+import { WATCH_MS } from "./memory-watch.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
@@ -71,6 +72,8 @@ const RANKS = PRIORITIES.join("|");
 const RANK_WIDTH = Math.max(...PRIORITIES.map(rank => rank.length));
 const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
   + "       node tooling/gate/admit.ts --status [--json]";
+/** How much more the job must have held before its register entry says so again. */
+const PUBLISH_STEP = 64 * 2 ** 20;
 /** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
 export const MACHINE_KILL_RUNS = 2;
 const SIGNAL_CODE: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
@@ -259,6 +262,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   const id = randomUUID();
   let entry: StartedJob | undefined;
   const cleanup = () => {
+    if (publishing !== undefined) { clearInterval(publishing); publishing = undefined; }
     let peak = 0;
     try { peak = sampler?.stop() ?? 0; } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
     sampler = undefined;
@@ -268,6 +272,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
   };
   let ended: Promise<unknown> = Promise.resolve();
+  // What it has held so far, published in its register entry for --status as it grows.
+  let published = 0, publishing: ReturnType<typeof setInterval> | undefined;
   const unregister = registerCommandCloser("admission " + options.what, {
     cancel: reason => {
       waiting.abort();
@@ -298,7 +304,15 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
         throw error;
       }
       arrived = start.arrived;
-      sampler ??= samplePeak({ cgroup: group }, options.key, env, say);
+      if (sampler === undefined) {
+        const own = sampler = samplePeak({ cgroup: group }, options.key, env, say);
+        publishing = setInterval(() => {
+          const peak = own.current();
+          if (peak < published + PUBLISH_STEP || entry === undefined) return;
+          try { writeStarted(dir, { ...entry, sampledPeak: peak }); published = peak; } catch { /* the next sample tries again */ }
+        }, WATCH_MS);
+        publishing.unref();
+      }
       const before = cgroupEvents(host, group), ancestorsBefore = ancestorOoms(host, group);
       const running = runOnce(launcher, name, invocation(file, options.args), childEnv, pid => { child = pid; });
       ended = running.catch(() => {});
@@ -339,7 +353,8 @@ export type LineStatus = {
   version: 1; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
   line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
-  started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null; to_come_bytes: number }[];
+  started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
+    sampled_peak_bytes: number | null; to_come_bytes: number }[];
   oom_retries: Record<string, unknown>[];
   holders: MemoryHolders | { unavailable: string };
 };
@@ -363,7 +378,7 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
     started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
-      charge_bytes: charge, peak_bytes: job.peakBytes, to_come_bytes: jobGrowth(job, charge ?? 0) })),
+      charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0) })),
     oom_retries: recentOomRetries(dir, now - 24 * 3_600_000),
     holders };
 }
@@ -378,7 +393,8 @@ function describeStatus(status: LineStatus): string {
     ...status.line.map((waiter, at) => `    ${String(at + 1).padStart(2)}. ${waiter.rank.padEnd(RANK_WIDTH)} waited ${Math.round(waiter.waited_s)} s  pid ${waiter.pid}  ${waiter.what}`),
     `  started (${status.started.length})${status.started.length ? ":" : ": none"}`,
     ...status.started.map(job => `    ${job.rank.padEnd(RANK_WIDTH)} holds ${job.charge_bytes === null ? "?" : gib(job.charge_bytes)}, `
-      + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}, ${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`),
+      + `${job.peak_bytes === null ? "unmeasured" : `peak ${gib(job.peak_bytes)}`}${job.sampled_peak_bytes === null ? "" : `, held ${gib(job.sampled_peak_bytes)} at most so far`}, `
+      + `${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),

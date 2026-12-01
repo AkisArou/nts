@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {pathToFileURL} from "node:url";
 import {ownMemory,withoutHanded} from "./test-memory.ts";
-import {admittedEntry,readLedger} from "./memory-ledger.ts";
+import {lineView,readStarted} from "./live-admission.ts";
 import {GateResource} from "./gate-resource.ts";
 import { testScratch } from "./test-scratch.ts";
 import {TEST_PROFILE_MANIFEST} from './test-profile.ts';
@@ -85,17 +85,17 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
   const parent=gateEnvironment(fixture,{run:join(directory,"parent"),owned:{NTS_GATE_STEP:"tooling"}});
   const env=withoutHanded(parent.env);
   assignTestValues(env,{NTS_GATE_STEP:undefined,NTS_GATE_STEP_ATTEMPT:undefined,NTS_GATE_STEP_RESULT:undefined,
-    NTS_GATE_STEP_MEMORY_BYTES:undefined,NTS_GATE_CASE_COSTS_DIR:undefined,NTS_MEMORY_HANDOVER:undefined});
+    NTS_GATE_STEP_MEMORY_BYTES:undefined,NTS_GATE_CASE_COSTS_DIR:undefined});
   const git = (...args:string[]) => execFileSync("git", gitArguments(args), {cwd:root,env:fixture,encoding:"utf8"}).trim();
-  const memory = pathToFileURL(join(tree, "tooling/gate/memory-ledger.ts")).href;
+  const memory = pathToFileURL(join(tree, "tooling/gate/live-admission.ts")).href;
   const cargo = join(bin, "cargo");
   writeFileSync(cargo, `#!${process.execPath}
 (async()=>{
   const assert=await import('node:assert/strict'),fs=await import('node:fs');
-  const {admittedEntry}=await import(${JSON.stringify(memory)});
-  const id=process.env.NTS_MEMORY_RESERVATION,ledger=process.env.NTS_MEMORY_LEDGER;
-  assert.ok(id,'Cargo preparation has no memory reservation');
-  const entry=admittedEntry(ledger,id);assert.ok(entry,'Cargo preparation reservation is not live');
+  const {readStarted}=await import(${JSON.stringify(memory)});
+  const id=process.env.NTS_MACHINE_JOB,line=process.env.NTS_MEMORY_LEDGER;
+  assert.ok(id,'Cargo preparation runs inside no started job');
+  const entry=readStarted(line).find(row=>row.id===id);assert.ok(entry,'Cargo preparation job is not registered');
   assert.equal(process.env.CARGO_TARGET_DIR,${JSON.stringify(target)});
   if(process.argv.includes('--doc')){
     assert.equal(${docs},true,'unselected doctests were prepared');
@@ -131,11 +131,9 @@ for (const outcome of [0,23,'missing receipt','oversized partial receipt'] as co
   writeFileSync(join(root, "tooling/gate/all.sh"), `#!/bin/sh
 node --input-type=module - <<'JS'
 import assert from 'node:assert/strict';
-import {admittedEntry,readLedger} from './tooling/gate/memory-ledger.ts';
-assert.equal(process.env.NTS_MEMORY_RESERVATION,undefined,'the build reservation leaked into gate entry');
-for(const entry of lineView(process.env.NTS_MEMORY_LEDGER).started){
-  assert.equal(admittedEntry(process.env.NTS_MEMORY_LEDGER,entry.id),null,'a live build owner survives gate entry');
-}
+import {readStarted} from './tooling/gate/live-admission.ts';
+assert.equal(process.env.NTS_MACHINE_JOB,undefined,'the build job leaked into gate entry');
+assert.deepEqual(readStarted(process.env.NTS_MEMORY_LEDGER),[],'a live build job survives gate entry');
 console.log('GATE after build owner exited');
 ${docs?`const {assertDoctestPreparation}=await import('./tooling/gate/doctest-preparation-receipt.ts');assertDoctestPreparation({CARGO_TARGET_DIR:process.env.CARGO_TARGET_DIR,NTS_DOCTEST_PREPARATION:${JSON.stringify(join(directory,'run/doctest-build.json'))}});`:''}
 JS
@@ -150,7 +148,7 @@ JS
   try{
     await waitFor("pinned Cargo admitted barrier",()=>/^BUILD (.*)$/m.test(stdout),{stopped:()=>closed?stdout+stderr:undefined});
     const row=JSON.parse(/^BUILD (.*)$/m.exec(stdout)![1]!) as {id:string;owner:number;cargo:number};
-    assert.equal(admittedEntry(owned.NTS_MEMORY_LEDGER,row.id)?.owner.pid,row.owner);
+    assert.equal(readStarted(owned.NTS_MEMORY_LEDGER).find(entry=>entry.id===row.id)?.owner.pid,row.owner);
     assert.doesNotMatch(stdout,/GATE after build owner exited/);assert.equal(lineView(owned.NTS_MEMORY_LEDGER).started.length,1);
     if(outcome==='oversized partial receipt'){
       child.stdin.write('x');
@@ -159,7 +157,7 @@ JS
     }else child.stdin.end('x');
     assert.deepEqual(await done,{status,signal:null},stdout+stderr);
     assert.equal(stdout.includes("GATE after build owner exited"),status===0);
-    assert.equal(admittedEntry(owned.NTS_MEMORY_LEDGER,row.id),null,'the preparation owner is gone before the route returns');
+    assert.equal(readStarted(owned.NTS_MEMORY_LEDGER).find(entry=>entry.id===row.id),undefined,'the preparation job is gone before the route returns');
     if(status===0)assert.match(stdout,/GATE after build owner exited/);
     if(outcome==='missing receipt')assert.match(stderr,/Cargo reported no executable for nts-bench/);
     assert.equal(stdout.includes('DOCTEST prerequisites prepared under'),docs&&status===0,stdout+stderr);

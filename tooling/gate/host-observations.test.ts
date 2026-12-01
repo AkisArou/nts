@@ -6,12 +6,13 @@ import {startTestUnit} from './test-unit.ts';
 import {existsSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,hostObservations,observeCensusAllocatedBytes,parseCgroupCpu,CgroupObservations,CgroupDeparted,HostObservationError,retainedCgroupCharge,retainedCgroupMembers,retainedCgroupPopulation,reportMemoryFailure,type CgroupFiles} from './host-observations.ts';
+import {HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT,hostObservations,observeCensusAllocatedBytes,parseCgroupCpu,CgroupObservations,CgroupDeparted,HostObservationError,type CgroupFiles} from './host-observations.ts';
 import {infrastructureProbes} from './infrastructure-probe.ts';
 import {gateEnvironment,assertLandingEnvironment} from './canonical-environment.ts';
 import {hostEnvironment,acquireHostObservations} from './host-environment.ts';
 import {TemporaryAdmission} from './admission.ts';
-import {reserve,reserveJob,readLedger,lockLedger,entryUsage,type LedgerEntry} from './memory-ledger.ts';
+import {admitJob} from './job-admission.ts';
+import {lineView} from './live-admission.ts';
 import {waitFor} from './test-wait.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
@@ -204,34 +205,26 @@ test('temporary admission obeys the same owned disk even when the path cannot be
 });
 
 
-test('a missing sampler observation fails its job and still releases the owned ledger',async t=>{
+test('a missing sampler observation fails its job and still leaves the owned line',async t=>{
   const root=testScratch(t,'host-observations-sampler'),env=ownMemory(root);
   declareOwnMembers(env,[process.pid]);
   const reports:string[]=[];
-  const job=await reserveJob({key:'fixture-job',what:'owned sampler control'},{env,report:line=>reports.push(line)});
+  const job=await admitJob({key:'fixture-job',what:'owned sampler control'},{env,report:line=>reports.push(line)});
+  assert.equal(lineView(env.NTS_MEMORY_LEDGER).started.length,1);
   const file=env.NTS_HOST_OBSERVATIONS,value=JSON.parse(readFileSync(file,'utf8'));
   delete value.resident;
   writeFileSync(file,JSON.stringify(value));
-  let settled=false;
-  const closed=job.closed.then(()=>{settled=true;},error=>{settled=true;throw error;});
-  const failure=assert.rejects(closed,/memory: fixture-job sampler failed: host observation resident/);
+  const failure=assert.rejects(job.closed,/memory: fixture-job sampler failed: host observation resident/);
   t.after(async()=>{
     try{job.release();}catch(error){assert.match(String(error),/host observation resident/);}
     await failure;
   });
   await waitFor('the sampler to report the missing resident observation',()=>reports.some(line=>line.includes('sampler failed: host observation resident')));
-  const lock=lockLedger(env.NTS_MEMORY_LEDGER);assert.ok(lock);
-  try{
-    assert.throws(()=>job.release(),/host observation resident/);
-    await Promise.resolve();
-    assert.equal(settled,false,'a sampler failure cannot bypass the pending ledger deletion');
-    assert.equal(lineView(env.NTS_MEMORY_LEDGER).started.length,1);
-  }finally{lock.release();}
+  assert.throws(()=>job.release(),/host observation resident/);
   await failure;
-  assert.deepEqual(lineView(env.NTS_MEMORY_LEDGER),{waiting:[],started:[]});
-  assert.equal((env as NodeJS.ProcessEnv).NTS_MEMORY_RESERVATION,undefined);
+  assert.deepEqual(lineView(env.NTS_MEMORY_LEDGER),{waiting:[],started:[]},'a sampler failure cannot keep the job registered');
+  assert.equal((env as NodeJS.ProcessEnv).NTS_MACHINE_JOB,undefined);
 });
-
 
 test('the fixture CLI supplies every shared environment field and gate classification follows that list',t=>{
   const root=testScratch(t,'host-observations-cli');
@@ -307,11 +300,10 @@ for(const code of ['ENODEV','ENOENT','ESRCH'])for(const operation of ['cgroup.pr
 test(`a listed scope departing at ${operation} with ${code} ends only its membership sample`,t=>{
   const f=cgroupFiles(),reader=new CgroupObservations(f.files),env=ownMemory(testScratch(t,'departed-membership'));
   const host={...hostObservations(env),cgroupCharge:(group:string,inode?:string)=>reader.charge(group,inode),cgroupMembers:(group:string,inode?:string)=>reader.members(group,inode),cgroupPopulation:(group:string,inode?:string)=>reader.population(group,inode)};
-  const entry={owner:{pid:process.pid},measure:{tree:true,cgroup:{path:f.root,inode:f.root}}} as LedgerEntry;
-  assert.deepEqual(host.cgroupMembers(f.root),[11,12]);assert.equal(entryUsage(entry,{host}),123);
+  assert.deepEqual(host.cgroupMembers(f.root),[11,12]);assert.equal(host.cgroupCharge(f.root),123);
   f.fail(f.child,operation,code);
-  assert.equal(entryUsage(entry,{host}),123,'the surviving step retains its own charge');
-  assert.ok(f.hits()>0,'the ledger routes the operation through its observation owner');
+  assert.equal(host.cgroupCharge(f.root),123,'the surviving step retains its own charge');
+  assert.ok(f.hits()>0,'the operation goes through its observation owner');
   assert.deepEqual(host.cgroupMembers(f.root),[11]);
   assert.throws(()=>host.cgroupMembers(f.child),error=>error instanceof CgroupDeparted&&error.group===f.child&&(error.cause as NodeJS.ErrnoException).code===code);
 });
@@ -347,18 +339,6 @@ test('a never-observed scope is a named error, never a departed sample',()=>{
   }
 });
 
-test('retained root samples finish on departure and preserve other instrument failures',t=>{
-  const f=cgroupFiles(),reader=new CgroupObservations(f.files),env=ownMemory(testScratch(t,'retained-departure'));
-  const host={...hostObservations(env),cgroupCharge:(group:string,inode?:string)=>reader.charge(group,inode),cgroupMembers:(group:string,inode?:string)=>reader.members(group,inode),cgroupPopulation:(group:string,inode?:string)=>reader.population(group,inode)};
-  const ref={path:f.child,inode:f.child};
-  assert.equal(retainedCgroupCharge(host,ref),123);assert.deepEqual(retainedCgroupMembers(host,ref),[12]);
-  assert.deepEqual(retainedCgroupPopulation(host,ref),{pids:[12],unnamed:0});
-  f.fail(f.child,'stat','ENODEV');assert.equal(retainedCgroupCharge(host,ref),0);assert.deepEqual(retainedCgroupMembers(host,ref),[]);
-  assert.deepEqual(retainedCgroupPopulation(host,ref),{pids:[],unnamed:0});
-  f.fail(f.child,'stat','EIO');assert.throws(()=>retainedCgroupCharge(host,ref),/stat.*EIO/);
-  assert.throws(()=>retainedCgroupPopulation(host,ref),/stat.*EIO/);
-});
-
 test('zero cgroup members retain population and charge but supply no complete PID list',t=>{
   const f=cgroupFiles(),original=f.files.text;
   let procs='123\n0\n',childProcs='0\n0\n';
@@ -372,11 +352,7 @@ test('zero cgroup members retain population and charge but supply no complete PI
   let signals=0;
   assert.throws(()=>{for(const _pid of reader.members(f.root))signals++;},/cgroup \/owned complete PIDs unavailable: 3 unnamed/);
   assert.equal(signals,0,'an incomplete PID projection grants no per-PID action');
-  // No process-tree scan is needed: both the group charge and the named
-  // exclusion are supplied observations, independent of real PID 123.
-  const entry={owner:{pid:123},measure:{tree:false,cgroup:{path:f.root,inode:f.root}}} as LedgerEntry;
-  assert.equal(entryUsage(entry,{host}),123,'unnamed members retain the full cgroup charge');
-  assert.equal(entryUsage(entry,{host,exclude:123}),100);
+  assert.equal(host.cgroupCharge(f.root),123,'unnamed members retain the full cgroup charge');
   procs='123\n123\n0\n';
   assert.deepEqual(reader.population(f.root),{pids:[123],unnamed:3},'kernel repeats of a named PID do not duplicate its identity');
   childProcs='123\n0\n0\n';
@@ -404,14 +380,6 @@ test('fixed population declarations retain unnamed members and reject malformed 
     writeFileSync(env.NTS_HOST_OBSERVATIONS,JSON.stringify({...complete,resident:{...complete.resident,members:{'/owned':value}}}));
     assert.throws(()=>host.cgroupPopulation('/owned'),/resident.members declaration is invalid for \/owned/);
   }
-});
-
-test('a growth rejection reports its full stack and cause before stopping the run',()=>{
-  const cause=Object.assign(Error('supplied EIO read'),{code:'EIO'}),failure=new HostObservationError('named observation failed',{cause});
-  const lines:string[]=[],stops:string[]=[];
-  reportMemoryFailure(failure,line=>lines.push(line),reason=>stops.push(reason));
-  assert.deepEqual(lines,[failure.stack,cause.stack]);assert.deepEqual(stops,['memory: named observation failed']);
-  assert.match(lines.join('\n'),/host-observations.test.ts/);
 });
 
 test('a live child scope exits between samples without changing its completed verdict',async t=>{
@@ -447,9 +415,7 @@ test('physical acquisition never supplies an undeclared fixed membership observa
   const run=new MemoryRun({budgetBytes:128*2**20,id:'members-acquisition'});
   t.after(async()=>{run.close();await run.closed;});
   assert.throws(()=>host.cgroupMembers(run.group),/host observation resident.members has no cgroup/);
-  const held=await reserve({bytes:1,what:'acquired members control',owner:{cgroup:run.group}},{env});
-  t.after(async()=>{held.release();await held.closed;});
-  const ref=lineView(env.NTS_MEMORY_LEDGER).started.find(entry=>entry.id===held.id)!.measure.cgroup!;
+  const ref=host.acquireCgroup(run.group);
   assert.equal(ref.path,run.group);assert.ok(ref.inode);
   assert.throws(()=>host.cgroupMembers(run.group),/host observation resident.members has no cgroup/);
   assert.throws(()=>hostObservations(env).cgroupMembers(run.group),/host observation resident.members has no cgroup/,'acquisition provenance does not supply membership to a new sampler');
@@ -460,8 +426,3 @@ test('physical acquisition never supplies an undeclared fixed membership observa
   assert.throws(()=>host.cgroupMembers('/unexpected'),/host observation resident.members has no cgroup \/unexpected/);
 });
 
-test('tree plus cgroup accounting refuses an omitted membership observation',t=>{
-  const root=testScratch(t,'members-omitted'),group='/owned',host=hostObservations(ownMemory(root,{resident:{kind:'fixed',defaultBytes:0,cgroups:{[group]:123},processes:{[process.pid]:45}}}));
-  const entry={owner:{pid:process.pid},measure:{tree:true,cgroup:{path:group,inode:'retained'}}} as LedgerEntry;
-  assert.throws(()=>entryUsage(entry,{host}),/host observation resident.members has no cgroup \/owned/);
-});

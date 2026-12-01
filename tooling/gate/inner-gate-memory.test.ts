@@ -1,15 +1,15 @@
 import {fixedMembersUnitCommand} from './test-cgroup-members.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 import {fixtureEnvironment} from "./test-environment.ts";
-// An inner gate run is admitted by the memory reading and the memory ledger its
-// test gives it, never the host's memory or the machine's queue. A run waits in
-// the ledger (memory-ledger.ts) until its first block of memory fits, and
-// inside a full gate the host can sit low: an inner run reading the host, or
-// queueing behind the machine's own jobs, then waits, silently, until the
-// tooling runner's watchdog calls the file hung (canonical-environment.test.ts,
-// in the landing run of 11-07, under a runner that admits before its first
-// step). Every test that starts a real runner gives it its own reading and
-// ledger through gateEnvironment's owned values, as this one does.
+// An inner gate run is admitted by the memory reading and the line its test
+// gives it, never the host's memory or the machine's line. A run's step starts
+// wait in the line (live-admission.ts) until the machine has room above the
+// start floor, and inside a full gate the host can sit low: an inner run
+// reading the host, or waiting behind the machine's own jobs, then waits,
+// silently, until the tooling runner's watchdog calls the file hung
+// (canonical-environment.test.ts, in the landing run of 11-07). Every test
+// that starts a real runner gives it its own reading and line through
+// gateEnvironment's owned values, as this one does.
 //
 //   node --test tooling/gate/inner-gate-memory.test.ts
 //
@@ -35,12 +35,11 @@ import {spawnTest} from "./test-wait.ts";
 import {startTestUnit, testUserManager } from "./test-unit.ts";
 import {userManager} from "./user-manager.ts";
 import {newTestScratch} from "./test-scratch.ts";
-import {readLedger} from "./memory-ledger.ts";
+import {lineView} from "./live-admission.ts";
 import {toolingSliceArgs} from "./tooling-slice.ts";
 
 const GATE = fileURLToPath(new URL("./", import.meta.url));
-const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
-const WAITING = /memory: gate run .* waits for 1\.0 GiB \(agent\)/;
+const WAITING = /memory: examples of gate run .* waits \(agent\)/;
 
 function fixture(t: TestContext) {
   const own = newTestScratch("inner-gate-memory-run");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
@@ -84,8 +83,8 @@ test("an inner gate run admits a case against its own ample reading", t => {
   assert.doesNotMatch(ran.stdout, WAITING);
 });
 
-test("an inner gate run whose reading has no room for it waits in its own ledger, whatever the host has, and is stopped by its unit", async t => {
-  // 2.5 GiB available, 2 of them kept for the system: not one block.
+test("an inner gate run whose reading has no room for it waits in its own line, whatever the host has, and is stopped by its unit", async t => {
+  // 2.5 GiB available: below the line's 4 GiB start floor.
   const f = fixture(t), { env, memory } = f.planned("low", 2.5 * 2 ** 20);
   const unit = `nts-test-inner-gate-memory-${randomUUID().slice(0, 8)}`;
   t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env:fixtureEnvironment(t) }); });
@@ -109,46 +108,11 @@ test("an inner gate run whose reading has no room for it waits in its own ledger
   if (!waiting) await ended;
   assert.ok(waiting, "the run waits for memory its reading does not show");
   assert.equal(existsSync(f.started), false, "no case started while it waits");
-  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).waiting.length, 1, "it waits in its own ledger, not the machine's");
+  assert.equal(lineView(memory.NTS_MEMORY_LEDGER).waiting.length, 1, "it waits in its own line, not the machine's");
   const stopped = userManager("systemctl", ["stop", `${unit}.service`], { phase: "tooling-cleanup" });
   assert.equal(stopped.status, 0, stopped.stderr);
   await ended;
   const state = testUserManager("systemctl", ["is-active", `${unit}.service`], { env:fixtureEnvironment(t) }).stdout.trim();
   assert.notEqual(state, "active", "nothing of the run outlives its unit");
   assert.equal(existsSync(f.started), false, "the held case never ran");
-});
-
-// A holder whose gate run needs memory: the run always reserves its own
-// (run.mjs), and at the holder's priority, with no room beside the holder, it
-// would wait for ever, since the holder ends only when its run does. The run
-// draws on the holder's unused reservation instead: the one its environment
-// names, as when admit.ts becomes the run's shell, or else its nearest
-// ancestor process's, as when a launcher's canonical environment dropped the
-// name (inner.ts, check.ts rerun).
-test("a holder at an agent's priority starts a gate run that needs more than the room beside it: the run is admitted inside the holder's reservation", async t => {
-  for (const [how, command] of [
-    ["named in the run's environment", '"$0" "$1"'],
-    ["the run's ancestor, its environment dropped", 'env -u NTS_MEMORY_RESERVATION "$0" "$1"; exit $?'],
-  ] as const) await t.test(how, async t => {
-    // 14.5 GiB available of 30.5: the holder's 12 leave 0.5 beside it, less than the run's first block.
-    const f = fixture(t), { env, memory } = f.planned("holder", 14.5 * 2 ** 20), ledger = memory.NTS_MEMORY_LEDGER;
-    const unit = `nts-test-inner-gate-holder-${randomUUID().slice(0, 8)}`;
-    t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env:fixtureEnvironment(t) }); });
-    const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`);
-    const { child, ended } = startTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--pipe", "-p", "LimitCORE=0", "-p", "TimeoutStopSec=5s",
-      `--working-directory=${f.root}`, ...setenv, process.execPath, ADMIT, "--bytes", "12G", "--what", "holder", "--",
-      ...fixedMembersUnitCommand(["sh", "-c", command, process.execPath, join(f.gate, "run.mjs")])], {env:fixtureEnvironment(t)});
-    let output = "";
-    const seen = (line: string) => { output += `${line}\n`; };
-    createInterface({ input: child.stdout }).on("line", seen);
-    createInterface({ input: child.stderr }).on("line", seen);
-    const { status: code } = await ended;
-    assert.equal(code, 0, output);
-    assert.ok(existsSync(f.started), "the run beneath the holder ran its case");
-    assert.match(output, /memory: gate run \S+ drew 1\.0 GiB of its 1\.0 GiB on holder's unused reservation/);
-    assert.doesNotMatch(output, /waits (for|to grow)/, "nothing of it waited");
-    const left = readLedger(ledger);
-    assert.deepEqual([left.waiting, left.admitted.map(entry => [entry.what, entry.live])], [[], [["holder", false]]],
-      "the run released its own, and the holder's ended with its command, for the next decision to drop");
-  });
 });

@@ -1,17 +1,15 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {fixture} from './run-fixture.ts';
 import {runLanding,launcherEnvironment} from './run.ts';
 import {candidateCommandAsync} from './candidate-environment.ts';
 import {WithdrawalRequested,WithdrawalWatch} from './withdrawal-watch.ts';
 import {Queue} from './queue.ts';
-import {readLedger} from '../gate/memory-ledger.ts';
+import {lineView} from '../gate/live-admission.ts';
 import {waitFor} from '../gate/test-wait.ts';
 import {ownMemory} from '../gate/test-memory.ts';
-import {historyFile,writeCostHistory} from '../gate/step-scheduling.ts';
-import {STEPS} from '../gate/step-table.mjs';
 
 test('cancelling a GNU time wrapped candidate reaches and joins its actual payload',async t=>{
   const f=fixture(t),options=f.options([]),ready=join(f.controls,'ready'),done=join(f.controls,'done'),release=join(f.controls,'release');
@@ -41,10 +39,9 @@ test('an already requested withdrawal starts neither a compiler nor an admission
 });
 
 test('withdrawal removes a pending build admission without starting the compiler',async t=>{
-  const f=fixture(t),abort=new AbortController(),workers=STEPS.find(row=>row.name==='build')!.slots;
-  mkdirSync(f.memory.NTS_GATE_COSTS_DIR,{recursive:true});
-  assert.equal(writeCostHistory(historyFile(f.memory),{jobs:[{key:'landing-build',basis:'worker',width:workers,peak:Math.floor(8*2**30/workers/1.25)*workers}]}),undefined);
-  ownMemory(join(f.own,'memory'),{availableKiB:4*2**20});
+  // 3 GiB available: below the line's 4 GiB start floor.
+  const f=fixture(t),abort=new AbortController();
+  ownMemory(join(f.own,'memory'),{availableKiB:3*2**20});
   const pending=runLanding(f.options(['build'],{signal:abort.signal}));
   try{
     await waitFor('the build admission request',()=>lineView(f.memory.NTS_MEMORY_LEDGER).waiting.length===1);
@@ -58,7 +55,7 @@ test('withdrawal removes a pending build admission without starting the compiler
   }finally{abort.abort(new WithdrawalRequested('cleanup'));ownMemory(join(f.own,'memory'));await pending;}
 });
 
-test('withdrawal of a running build joins the timed payload before releasing its reservation and publishing',async t=>{
+test('withdrawal of a running build joins the timed payload before ending its job and publishing',async t=>{
   const f=fixture(t),abort=new AbortController(),ready=join(f.controls,'build-ready'),done=join(f.controls,'build-done'),release=join(f.controls,'release');
   const source=`import {existsSync,watch,writeFileSync} from 'node:fs';
 import {registerCommandCloser} from ${JSON.stringify(new URL('../differential/command-entry/main.ts',import.meta.url).href)};
