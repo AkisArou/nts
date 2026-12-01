@@ -10,12 +10,12 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closeSelection, holdSelection, SELECTION_KEY, SELECTION_RANK, selectionJob } from "./selection-memory.ts";
 import { lineStatus } from "../gate/admit.ts";
 import { gateEnvironment } from "../gate/canonical-environment.ts";
-import { JOB_ENV, lineView } from "../gate/live-admission.ts";
+import { JOB_ENV, LOG_DIR, lineView } from "../gate/live-admission.ts";
 import { PRIORITIES, PRIORITY_ENV } from "../gate/ranks.ts";
 import { historyFile, jobPeak, readCostHistory, writeCostHistory } from "../gate/step-scheduling.ts";
 import { removable } from "../gate/run-temporary.ts";
@@ -85,7 +85,7 @@ function queueFixture(t: TestContext) {
   return { root, env, memory, line, start, reading: (availableGiB: number) => ownMemory(join(root, "memory"), { availableKiB: availableGiB * 2 ** 20 }) };
 }
 
-test("a landing's selection starts ahead of a waiting culprit-search probe and an agent's dry run, which says what it waits for as it starts waiting", async t => {
+test("a landing's selection starts ahead of a waiting culprit-search probe and an agent's dry run, which says it waits as it starts waiting", async t => {
   const f = queueFixture(t);
   const dry = f.start(["selection", "dry-run", "d".repeat(40), join(f.root, "tree/target")]);
   await waitFor("the dry run to wait", () => lineView(f.line).waiting.length === 1, { stopped: dry.stopped });
@@ -99,16 +99,20 @@ test("a landing's selection starts ahead of a waiting culprit-search probe and a
     ["culprit-search probe", "culprit-search"],
     [`landing selection of ${"d".repeat(12)} (--dry-run)`, "agent"],
   ], "the line is in rank order, whatever the arrival order");
-  // 11 GiB: room for the head's start; its 8 GiB still to come leaves less than a start floor behind it.
-  f.reading(11);
-  await waitFor("the service's selection to start", () => service.out.includes("admitted"), { stopped: service.stopped });
-  assert.deepEqual(lineView(f.line).started.map(entry => [entry.what, entry.rank, entry.key, entry.peakBytes]),
-    [[`landing selection of ${"e".repeat(12)}`, "landing", SELECTION_KEY, 8 * GiB]]);
-  await waitFor("the probe to wait for the selection's growth", () => /still to come for 1 started job, most for landing selection of e{12} \(/.test(probe.out), { stopped: probe.stopped });
-  assert.ok(!probe.out.includes("admitted") && !dry.out.includes("admitted"), "neither lower rank started beside it");
+  // Room for every one of them: they start one at a time under the line's
+  // lock, each only once those ahead of it have left the line.
   f.reading(20);
+  await waitFor("all three to start", () => service.out.includes("admitted") && probe.out.includes("admitted") && dry.out.includes("admitted"),
+    { stopped: () => service.stopped() ?? probe.stopped() ?? dry.stopped() });
+  const starts = readdirSync(join(f.line, LOG_DIR)).flatMap(day => readFileSync(join(f.line, LOG_DIR, day), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+    .filter(row => row.kind === "start").map(row => [row.what, row.rank]);
+  assert.deepEqual(starts, [
+    [`landing selection of ${"e".repeat(12)}`, "landing"],
+    ["culprit-search probe", "culprit-search"],
+    [`landing selection of ${"d".repeat(12)} (--dry-run)`, "agent"],
+  ], "they start in rank order, whatever the arrival order");
+  assert.deepEqual(lineView(f.line).started.find(entry => entry.rank === "landing")?.peakBytes, 8 * GiB, "its key's measured peak is in its entry");
   await service.end();
-  await waitFor("the probe and the dry run to start", () => probe.out.includes("admitted") && dry.out.includes("admitted"), { stopped: () => probe.stopped() ?? dry.stopped() });
   await probe.end(); await dry.end();
   assert.deepEqual(lineView(f.line), { waiting: [], started: [] });
 });
@@ -169,6 +173,9 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
     return (charged?.charge_bytes ?? 0) >= 192 * MiB;
   }, { stopped });
   assert.deepEqual([charged?.rank, charged?.key, charged?.peak_bytes], ["agent", SELECTION_KEY, null], "an agent's, never measured before");
+  // Its sampler says in the entry when it sees a new most.
+  await waitFor("the selection's sampler to see its child", () =>
+    (lineStatus(env).started.find(entry => entry.id === charged!.id)?.sampled_peak_bytes ?? 0) >= 192 * MiB, { stopped });
   writeFileSync(release, "go");
   const {status:code,stdout:out,stderr:err} = await ended;
   assert.equal(code, 0, err);

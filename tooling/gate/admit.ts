@@ -60,7 +60,6 @@ import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveS
   writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
-import { WATCH_MS } from "./memory-watch.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
 import { ancestorOoms, killCause, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
@@ -72,8 +71,6 @@ const RANKS = PRIORITIES.join("|");
 const RANK_WIDTH = Math.max(...PRIORITIES.map(rank => rank.length));
 const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8G>] [--priority ${RANKS}] [--what <label>] -- <command> [args...]\n`
   + "       node tooling/gate/admit.ts --status [--json]";
-/** How much more the job must have held before its register entry says so again. */
-const PUBLISH_STEP = 64 * 2 ** 20;
 /** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
 export const MACHINE_KILL_RUNS = 2;
 const SIGNAL_CODE: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
@@ -261,19 +258,20 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   let child: number | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
   const id = randomUUID();
   let entry: StartedJob | undefined;
-  const cleanup = () => {
-    if (publishing !== undefined) { clearInterval(publishing); publishing = undefined; }
-    let peak = 0;
-    try { peak = sampler?.stop() ?? 0; } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
+  // The most any run of the command held: each run's sampler ends with it.
+  let peak = 0;
+  const stopSampler = () => {
+    try { peak = Math.max(peak, sampler?.stop() ?? 0); } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
     sampler = undefined;
+  };
+  const cleanup = () => {
+    stopSampler();
     leaveStarted(dir, id);
     joint?.close();
     if (peak > 0) { const warning = recordJobPeak(options.key, peak, env); if (warning) say(`memory: ${options.key}'s peak is not in its history: ${warning}`); }
     if (slice !== undefined) { const ending = slice; slice = undefined; try { stopToolingSlice(ending); } catch (error) { say(`admit: ${String(error)}`); } }
   };
   let ended: Promise<unknown> = Promise.resolve();
-  // What it has held so far, published in its register entry for --status as it grows.
-  let published = 0, publishing: ReturnType<typeof setInterval> | undefined;
   const unregister = registerCommandCloser("admission " + options.what, {
     cancel: reason => {
       waiting.abort();
@@ -304,15 +302,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
         throw error;
       }
       arrived = start.arrived;
-      if (sampler === undefined) {
-        const own = sampler = samplePeak({ cgroup: group }, options.key, env, say);
-        publishing = setInterval(() => {
-          const peak = own.current();
-          if (peak < published + PUBLISH_STEP || entry === undefined) return;
-          try { writeStarted(dir, { ...entry, sampledPeak: peak }); published = peak; } catch { /* the next sample tries again */ }
-        }, WATCH_MS);
-        publishing.unref();
-      }
+      // Sampled while it runs, the most it has held so far published in its entry for --status.
+      sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, entry });
       // Events that cannot be read name no kill: the command still runs, and is not run again.
       let before: MemoryEvents | null = null;
       try { before = cgroupEvents(host, group); }
@@ -337,6 +328,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
           return statusOf(result);
         }
         say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
+        stopSampler();
         leaveStarted(dir, id);
         continue;
       }
