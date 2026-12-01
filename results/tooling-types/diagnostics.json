@@ -693,6 +693,7 @@
         "tooling/full-check/run-environment-fixture.ts",
         "tooling/full-check/run-retention.test.ts",
         "tooling/full-check/run-retention.ts",
+        "tooling/full-check/runner-base-memory.test.ts",
         "tooling/full-check/schedule.test.ts",
         "tooling/full-check/schedule.ts",
         "tooling/full-check/scratch-prune.test.ts",
@@ -1512,7 +1513,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:690e3f6aa5b06da52a58754cccac93f33bc0760fc7a2aa326fc3ce21a03d4d4c"
+      "source": "sha256:1cf24250e1c8ca3215fb702c0e10c6d2da78104d2bb0625652246998315cf395"
     }
   }
 }
