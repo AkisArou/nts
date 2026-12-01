@@ -1288,6 +1288,27 @@ test('product type-project inputs reach the existing strict checker step',()=>{
   }
 });
 
+test('standalone Android instruments owe their own manual proof',()=>{
+  for(const script of ['allocation-sweep.sh','aot-minima.sh','arm-barrier.sh','barrier.sh','on-device.sh','proxy-app.sh','ref-bytes-on-device.sh']){
+    const path='tooling/android/'+script,rules=owed([{path,added:false}]);
+    assert.ok(!rules.some(rule=>rule.full),path);
+    // The JVM member catalogue also inspects the tooling tree.
+    assert.deepEqual(gateSteps(rules).sort(),['build','jvm-members','old-paths','test-host','tooling-types'],path);
+    assert.ok(rules.some(rule=>rule.arms.some(arm=>arm.run?.includes('sh '+path))),path+' has a manual proof');
+  }
+  assert.ok(owed([{path:'tooling/android/unknown-instrument.sh',added:true}]).some(rule=>rule.fallback));
+  assert.ok(gateSteps(owed([{path:'tooling/android/agrees-on-device.sh',added:false}])).includes('on-device'));
+});
+
+test('the oracle runtime-paths config is placed by its strict type project',()=>{
+  const path='tooling/differential/runtime-paths/tsconfig.json',rules=owed([{path,added:false}]);
+  assert.ok(!rules.some(rule=>rule.full),path);
+  assert.ok(covering(stepInputs(),path).has('tooling-types'),path);
+  const steps=gateSteps(rules);
+  assert.ok(steps.includes('tooling-types'),path);
+  for(const step of [...policy.RUST_STEPS,'on-device','dex'])assert.ok(!steps.includes(step),path+' does not owe '+step);
+});
+
 test('the TypeScript and test262 data pins owe their suite readers',()=>{
   for(const family of ['typescript','test262'])for(const added of [false,true]){
     const path='tooling/bootstrap/'+family+'.pin',rules=owed([{path,added}]);

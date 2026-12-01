@@ -547,6 +547,30 @@ export const RULES = [
       { kind: "valid", asks: "does each script still only pass its arguments to check-report/main.ts and its exit through, with no decision of its own", run: "read it against the declines, project and compare commands in tooling/differential/check-report/main.ts, then one hand run of each" },
     ],
   },
+  // The Android gate invokes agrees-on-device.sh and dexes.sh. These exact
+  // paths belong to separate, hand-run device instruments. on-device.sh calls
+  // barrier.sh, and allocation-sweep.sh calls ref-bytes-on-device.sh.
+  ...Object.entries({
+    "allocation-sweep.sh": {
+      asks: "what do the compiled and reference cases allocate on HotSpot and ART in a fresh bigint row",
+      run: "sweep_root=\"$HOME/.cache/nts-scratch/${NTS_ISSUE:?set NTS_ISSUE to the issue number}\" && mkdir -p \"$sweep_root\""
+        + " && sweep_dir=$(mktemp -d \"$sweep_root/allocation-sweep.XXXXXX\")"
+        + " && sh tooling/android/allocation-sweep.sh \"$sweep_dir/out.tsv\" bigint"
+        + " && awk -F '\\t' 'NR==2 && NF==5 && $1==\"bigint\" && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $5~/^[0-9]+$/ {measured=1} END {exit !(NR==2 && measured)}' \"$sweep_dir/out.tsv\"",
+    },
+    "aot-minima.sh": { asks: "what are the minimum AOT times across sittings", run: "sh tooling/android/aot-minima.sh awfy-permute" },
+    "arm-barrier.sh": { asks: "does the ARM64 boot image emit a release store for the volatile field", run: "sh tooling/android/arm-barrier.sh" },
+    "barrier.sh": { asks: "does ART emit the volatile publication barrier in the device suite", run: "sh tooling/android/barrier.sh" },
+    "on-device.sh": { asks: "do the JVM backend's Java suites pass on ART", run: "sh tooling/android/on-device.sh" },
+    "proxy-app.sh": { asks: "what proxy settings does the Android framework propagate to a real app", run: "sh tooling/android/proxy-app.sh" },
+    "ref-bytes-on-device.sh": { asks: "what does the reference case allocate on HotSpot and ART", run: "sh tooling/android/ref-bytes-on-device.sh generator" },
+  }).map(([script, proof]) => ({
+    name: `the standalone Android instrument ${script}`,
+    when: (/** @type {string} */ p) => p === `tooling/android/${script}`,
+    settled: true,
+    steps: [],
+    arms: [{ kind: "answers", ...proof }],
+  })),
   {
     name: "standalone native conformance probes",
     when: p => /^tooling\/conformance\/(?:binding-probe\.sh|fuzz-runtime\.mjs|native-link\.ts)$/.test(p),

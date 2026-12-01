@@ -14,6 +14,7 @@ export const TYPE_PROJECTS:readonly TypeProject[]=[
   {project:projectConfig(new URL('../conformance/ecmascript/icu-compiled/tsconfig.c.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'runtime/ecmascript/providers/icu/c'}]},
   {project:projectConfig(new URL('../conformance/ecmascript/icu-compiled/tsconfig.jvm.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'runtime/ecmascript/providers/icu/java',recursive:true}]},
   {project:projectConfig(new URL('../../compiler/codegen/jvm/tsconfig.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'compiler/codegen/jvm'}]},
+  {project:projectConfig(new URL('../differential/runtime-paths/tsconfig.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'tooling/differential/runtime-paths'}]},
 ];
 
 export const typeProjectName=(definition:TypeProject)=>relative(ROOT,fileURLToPath(definition.project.url)).split(sep).join('/');

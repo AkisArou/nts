@@ -69,32 +69,33 @@ test('record auditing accepts an inventory deletion only with the owner observin
 });
 
 
-function sixProjectTree(t:{after(fn:()=>void):void}):string{
-  const root=testScratch(t,'six-type-projects');
-  const subjects=['tooling/subject.ts',BINDING,'runtime/web-platform/test/wpt/subject.ts',
-    'runtime/ecmascript/providers/icu/c/subject.ts','runtime/ecmascript/providers/icu/java/subject.ts','compiler/codegen/jvm/subject.ts'];
-  for(const [index,definition]of TYPE_PROJECTS.entries()){
-    const name=typeProjectName(definition),file=subjects[index]!;
-    put(root,file,'export const answer=1;');
+function registeredProjectTree(t:{after(fn:()=>void):void}):string{
+  const root=testScratch(t,'registered-type-projects');
+  for(const definition of TYPE_PROJECTS){
+    const name=typeProjectName(definition),configDir=dirname(join(root,name));
+    const files=definition.population.map(({directory,member})=>join(directory,member??'subject.ts'));
+    for(const file of files)put(root,file,'export const answer=1;');
     put(root,name,JSON.stringify({extends:join(SOURCE,'tsconfig.base.json'),compilerOptions:{
-      rootDir:relative(dirname(join(root,name)),root),types:[],allowJs:true,checkJs:true,noCheck:false,
+      rootDir:relative(configDir,root),types:[],allowJs:true,checkJs:true,noCheck:false,
       composite:false,incremental:false,declaration:false,declarationMap:false,emitDeclarationOnly:false,noEmit:true,
-    },files:[relative(dirname(join(root,name)),join(root,file))]}));
+    },files:files.map(file=>relative(configDir,join(root,file))),include:definition.policy==='tooling'?['**/*']:[]}));
   }
   put(root,TOOLING_DIAGNOSTICS,serializeDiagnosticRecord({version:2,projects:{}}));return root;
 }
-test('one six-project delta has identical identities and applies with either root spelling',async t=>{
-  const source=sixProjectTree(t),normal=sixProjectTree(t),slash=sixProjectTree(t),delta=join(testScratch(t,'six-type-delta'),'delta.json');
+test('one delta for all registered type projects applies with either root spelling',async t=>{
+  const source=registeredProjectTree(t),normal=registeredProjectTree(t),slash=registeredProjectTree(t),delta=join(testScratch(t,'registered-type-delta'),'delta.json');
+  const projects=TYPE_PROJECTS.map(typeProjectName).sort();
   assert.equal(recordPending(source,['type-checks'],runner,()=>{},new Map(),delta),0);
-  const carried=parseDelta(readFileSync(delta,'utf8'));assert.equal(carried.rows.length,6);
+  const carried=parseDelta(readFileSync(delta,'utf8'));
+  assert.deepEqual(carried.rows.map(row=>row.case).sort(),projects);
   const names=carried.rows.map(row=>({kind:row.kind,name:row.case}));
   for(const root of [normal,slash]){
     const canonical=sourceDigests(root,names),trailing=sourceDigests(root+'/',names);
     assert.deepEqual(trailing,canonical,'a separator spelling cannot change any project identity');
     for(const row of carried.rows)assert.equal(canonical.get(row.kind+'\0'+row.case),row.sources,row.case);
   }
-  assert.deepEqual(await applyDelta(normal,carried,{say:()=>{}}),{applied:6,already:0,skipped:0});
-  assert.deepEqual(await applyDelta(slash+'/',carried,{say:()=>{}}),{applied:6,already:0,skipped:0});
+  assert.deepEqual(await applyDelta(normal,carried,{say:()=>{}}),{applied:projects.length,already:0,skipped:0});
+  assert.deepEqual(await applyDelta(slash+'/',carried,{say:()=>{}}),{applied:projects.length,already:0,skipped:0});
   assert.deepEqual(readTypeRecord(normal),readTypeRecord(slash));
-  assert.equal(Object.keys(readTypeRecord(normal).projects).length,6);
+  assert.deepEqual(Object.keys(readTypeRecord(normal).projects).sort(),projects);
 });
