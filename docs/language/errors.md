@@ -237,12 +237,18 @@ from them on demand ([Decisions](#decisions)).
     and run no program code (`runtime::READS_THE_STACK`), so a field passed
     to the next call (`sum(tree.left)`) is not retained across the check.
   - **The thrown error is a class the program has:** lowering lays out the
-    provided `RangeError` in every program, through the path a builtin's
-    thrown error takes, because a lowered program is prepared for any backend
-    and only preparation knows where a check goes. Every decision lowering
-    makes of a class therefore covers it: a caught overflow prints as node
+    provided `RangeError`, through the path a builtin's thrown error takes,
+    in every program whose calls can close a cycle, so every decision
+    lowering makes of a class covers it: a caught overflow prints as node
     prints it, is `instanceof RangeError` and `Error`, and a cast to either
-    holds. The stack checks only look it up.
+    holds. Only preparation knows where a check goes, so lowering asks a
+    superset of its question (`stack_checks::can_overflow`): a call through
+    a slot enters every body taking that kind of receiver, and a runtime
+    call handed an object every class's own `toString`. A program with no
+    such cycle carries no class it never throws. Preparation, on every
+    backend, holds each cycle it finds to lowering's answer and stops as a
+    compiler defect where lowering had none. The stack checks only look the
+    class up.
   - **The thrown error leaves any call region whole:** it is built from
     immortal strings and moved to the heap by `nts_region_detach` when a
     region made it, so a recursive allocator keeps its region. The region

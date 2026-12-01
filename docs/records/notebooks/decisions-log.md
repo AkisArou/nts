@@ -5653,3 +5653,15 @@ pays 1.03x, and TLS descriptors would make it 1.32x (#1174). And a recursive
 builder's tree is now held for the builder's own raise, not for its caller's
 interval, because the memory report does not read liveness on a raise edge: a
 precision gap of the report, #1173, with a test pinning it.
+
+Laying the class out in every program cost every program its printer, and
+every JVM program a `RangeError` class nothing throws; six core and JVM tests
+of lowering caught it. Lowering now lays the class out only where its calls
+can close a cycle, asked of the lowered program through a reading widened to
+a superset of the prepared program's (`stack_checks::can_overflow`): its
+tables are not complete when classes are laid out, so a call through a slot
+enters every body taking that kind of receiver, and a runtime call handed an
+object every class's own `toString` the implicit-call plan names.
+Preparation holds each cycle it finds to that answer, on every backend, and
+stops as a compiler defect where lowering had none. The cases each kind of
+call closes are `compiler/core/tests/stack_overflow_class.rs`.
