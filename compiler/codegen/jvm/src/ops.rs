@@ -14,19 +14,62 @@ use std::fmt::Write as _;
 
 use nts_codegen_common::Copy;
 use nts_core::hir::{
-    BinOp, BlockId, Callee, HirType, ManagedType, OpKind, Terminator, UnOp, ValueId,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Terminator, UnOp, ValueId,
 };
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::code::{Code, Label};
 use nts_jvm_emitter::{Compare, Kind, Pool, insn};
 
 use crate::body::{Emitter, Placed, RUNTIME, comparison, refuse};
-use crate::types;
+use crate::types::{self, ArrayGrowth};
 
 /// A map call re-spelled to take its key, and a value it stores, unboxed: the
 /// arguments to push, and the owner, member and descriptor to invoke. See
 /// `Emitter::unboxed_call`.
 type UnboxedCall = (Vec<ValueId>, (&'static str, &'static str, String));
+
+#[derive(Clone, Copy)]
+struct RuntimeInvocation<'a> {
+    value: ValueId,
+    args: &'a [ValueId],
+    receiver: Option<ValueId>,
+    method: (&'a str, &'a str, &'a str),
+}
+
+fn array_helper_receiver(name: &str) -> Option<usize> {
+    match name {
+        "nts_promise_all"
+        | "nts_map_keys_into"
+        | "nts_map_values_into"
+        | "nts_json_syntax_message"
+        | "nts_json_key_index"
+        | "nts_json_string"
+        | "nts_json_number"
+        | "nts_json_mismatch"
+        | "nts_json_missing" => Some(1),
+        _ if name.starts_with("nts_array_") => Some(0),
+        _ => None,
+    }
+}
+
+pub(crate) fn array_subject(func: &Func, value: ValueId) -> Option<ValueId> {
+    let subject = match &func.value(value).kind {
+        OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. } | OpKind::Length(array) => {
+            *array
+        }
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } => *args.get(array_helper_receiver(name)?)?,
+        _ => return None,
+    };
+    matches!(
+        func.value(subject).ty,
+        HirType::Managed(ManagedType::Array(_))
+    )
+    .then_some(subject)
+}
 
 /// The runtime helpers this backend can call, and how each is spelled on the JVM.
 ///
@@ -249,9 +292,8 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
 /// `holds` is `"D"`, `"Z"` or `"L"`, as for [`array_external`], or `"V"` for
 /// an erased array, which keeps the whole tagged value where a reference
 /// array keeps only its payload. That one is its own member, `allValues`,
-/// because in a growable program its wrapper is `NtsArrayL`, the reference
-/// array's class, so no descriptor could tell the two apart. A growable
-/// program's promises arrive in an `NtsArrayL` too.
+/// because its growable representation shares `NtsArrayL` with reference
+/// arrays. This overload takes both arrays in the selected transport.
 #[must_use]
 pub fn promise_all_external(holds: &str, grows: bool) -> (&'static str, &'static str, String) {
     let member = if holds == "V" { "allValues" } else { "all" };
@@ -276,8 +318,8 @@ pub fn promise_all_external(holds: &str, grows: bool) -> (&'static str, &'static
 /// one entry point per kind of that array -- the destination is the subject,
 /// as the values array is for [`promise_all_external`], and by the same rule:
 /// `holds` is `"D"`, `"Z"`, `"L"` or `"V"`, and an erased array is a member of
-/// its own because a growable program holds it in `NtsArrayL` as it holds a
-/// reference array. `None` for another name.
+/// its own because its growable representation shares `NtsArrayL` with
+/// reference arrays. `None` for another name.
 #[must_use]
 pub fn table_fill_external(
     name: &str,
@@ -308,10 +350,8 @@ pub fn table_fill_external(
 /// (`hir/lower/json_parse.rs`), the same seven names `runtime/c/nts_json.c`
 /// defines. `None` for another name.
 ///
-/// The tape is a `number[]`, so its form is the program's: a bare `[D` where
-/// no array grows and an `NtsArrayD` where one does (`shape.grows`, decided
-/// for the whole program). `NtsJson` takes either, so `grows` picks the
-/// overload here and no call site rewrites a descriptor.
+/// A tape can be a bare `[D` or an `NtsArrayD`. Its allocation or operand
+/// determines the `NtsJson` overload.
 #[must_use]
 pub fn json_external(name: &str, grows: bool) -> Option<(&'static str, &'static str, String)> {
     const STRING: &str = "Ljava/lang/String;";
@@ -1581,8 +1621,8 @@ fn boxed_primitive(want: &str) -> Option<(&'static str, &'static str)> {
 ///
 /// Two, and each is here because a program reaches it. `[Z` is the one
 /// primitive a *declared* parameter binds as a plain `T[]`, since `boolean` has
-/// no typed array and every other primitive array binds to a view that
-/// `arrays_can_grow` does not touch. `[I` arrives the other way: a **varargs
+/// no typed array and every other primitive array binds to a fixed-extent
+/// view. `[I` arrives the other way: a **varargs
 /// pack**, which the compiler builds itself out of plain numbers, so the
 /// binder's mapping says nothing about it.
 ///
@@ -1601,6 +1641,15 @@ fn grown_array(want: &str) -> Option<(&'static str, &'static str)> {
     match want {
         "[Z" => Some(("grownZ", "Lnts/rt/NtsArrayZ;")),
         "[I" => Some(("grownI", "Lnts/rt/NtsArrayD;")),
+        _ => None,
+    }
+}
+
+fn wrapped_array(descriptor: &str) -> Option<(&'static str, &'static str)> {
+    match descriptor {
+        "Lnts/rt/NtsArrayL;" => Some(("nts/rt/NtsArrayL", "[Ljava/lang/Object;")),
+        "Lnts/rt/NtsArrayD;" => Some(("nts/rt/NtsArrayD", "[D")),
+        "Lnts/rt/NtsArrayZ;" => Some(("nts/rt/NtsArrayZ", "[Z")),
         _ => None,
     }
 }
@@ -1727,7 +1776,11 @@ impl Emitter<'_> {
             // been refused. Bisecting from TypeScript found it. This names the
             // operation, before anything downstream is emitted.
             let before = code.depth();
-            self.operation(code, pool, value)?;
+            let shape = self.shape;
+            self.shape = shape.value(self.func, value);
+            let emitted = self.operation(code, pool, value);
+            self.shape = shape;
+            emitted?;
             if code.depth() != before {
                 return Err(refuse(
                     self.func,
@@ -1816,7 +1869,7 @@ impl Emitter<'_> {
                 self.string_operation(code, pool, value, &op.kind, &op.ty, &origin)?
             }
             OpKind::ArrayNew { .. } | OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
-                self.array_operation(code, pool, &op.kind, &op.ty, &origin)?
+                self.array_operation(code, pool, value, &op.kind, &op.ty, &origin)?
             }
             OpKind::Erase { .. } | OpKind::TagOf { .. } | OpKind::Unerase { .. } => {
                 self.erasure(code, pool, value, &op.kind, &op.ty, &origin)?
@@ -2054,7 +2107,8 @@ impl Emitter<'_> {
         let Some(entry) = self.program.globals.get(index as usize) else {
             return Err(refuse(self.func, "a global this program does not declare"));
         };
-        let Some(descriptor) = types::descriptor(self.shape, &entry.ty) else {
+        let Some(descriptor) = types::descriptor(self.shape.global(index as usize), &entry.ty)
+        else {
             return Err(refuse(self.func, "a global of unrepresentable type"));
         };
         let name = self.program.global_field(index as usize).to_owned();
@@ -2132,6 +2186,9 @@ impl Emitter<'_> {
                 &name,
                 &descriptor,
             );
+            if matches!(entry.ty, HirType::Managed(ManagedType::Array(_))) {
+                self.narrow_result(code, pool, &entry.ty, &descriptor, origin)?;
+            }
             return Ok(Placed::OnStack);
         };
         // The value's type and the global's have to be the same type, and on
@@ -2147,7 +2204,10 @@ impl Emitter<'_> {
         // stays: it is the only place in this compiler where the two types have
         // to be *identical* rather than merely both pointers.
         let held = self.ty(stored).clone();
-        if types::descriptor(self.shape, &held).as_deref() != Some(descriptor.as_str()) {
+        if held != entry.ty
+            && types::descriptor(self.shape.value(self.func, stored), &held).as_deref()
+                != Some(descriptor.as_str())
+        {
             // **Identical descriptors, unless both sides are objects.** The
             // array case above is a `VerifyError` and stays refused: `[I` and
             // `[D` are unrelated types to the verifier and no relation between
@@ -2191,6 +2251,7 @@ impl Emitter<'_> {
             self.assignable_types(&held, &entry.ty)?;
         }
         self.load(code, pool, stored)?;
+        self.cast_for_storage(code, pool, stored, &descriptor, origin);
         code.put_static(
             origin,
             pool,
@@ -2292,7 +2353,7 @@ impl Emitter<'_> {
         let Some(want) = types::descriptor(self.shape, result) else {
             return Ok(());
         };
-        if want == returns {
+        if want == returns || (want == "Ljava/lang/Object;" && returns != types::VALUE_DESCRIPTOR) {
             return Ok(());
         }
         if returns == types::VALUE_DESCRIPTOR {
@@ -2342,6 +2403,100 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    /// Convert a fresh runtime result or a read-only helper operand to the
+    /// other array ABI. Mutable receivers use the selected representation.
+    fn copy_array_storage(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        from: &str,
+        to: &str,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<(), Diagnostic> {
+        let Some((owner, storage)) = wrapped_array(from) else {
+            return Err(refuse(
+                self.func,
+                "a runtime array copy without wrapper storage",
+            ));
+        };
+        if storage == "[Ljava/lang/Object;" {
+            let Some(element) = to.strip_prefix('[') else {
+                return Err(refuse(
+                    self.func,
+                    "a reference array copy without an element descriptor",
+                ));
+            };
+            code.const_int(origin, pool, 0);
+            code.new_array(origin, pool, element);
+            code.invoke_static(
+                origin,
+                pool,
+                types::ARRAYS,
+                "objects",
+                "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;)[Ljava/lang/Object;",
+            );
+            code.check_cast(origin, pool, to);
+        } else {
+            if storage != to {
+                return Err(refuse(
+                    self.func,
+                    "a runtime array copy across different primitive widths",
+                ));
+            }
+            code.const_double(origin, pool, 0.0);
+            code.const_double(origin, pool, f64::INFINITY);
+            code.invoke_static(origin, pool, owner, "slice", &format!("({from}DD){from}"));
+            code.get_field(origin, pool, owner, "items", storage);
+        }
+        Ok(())
+    }
+
+    fn adjust_read_array_argument(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        (arg, growth): (ValueId, ArrayGrowth),
+        want: &str,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<(), Diagnostic> {
+        if !matches!(self.ty(arg), HirType::Managed(ManagedType::Array(_))) {
+            return Ok(());
+        }
+        let shape = self.shape.array(growth);
+        let Some(have) = types::descriptor(shape, self.ty(arg)) else {
+            return Ok(());
+        };
+        match (wrapped_array(&have), wrapped_array(want)) {
+            (None, Some((wrapper, storage))) if have.starts_with('[') => {
+                let accepts = if have.starts_with("[L") || have.starts_with("[[") {
+                    storage
+                } else {
+                    &have
+                };
+                code.invoke_static(
+                    origin,
+                    pool,
+                    wrapper,
+                    "adopt",
+                    &format!("({accepts}){want}"),
+                );
+            }
+            (Some(_), None) if want.starts_with('[') => {
+                // Object[] names the helper overload. A helper returning an
+                // array can preserve the operand's actual component type.
+                let bare = types::descriptor(self.shape.array(ArrayGrowth::Fixed), self.ty(arg));
+                let storage = if want == "[Ljava/lang/Object;" {
+                    bare.as_deref().unwrap_or(want)
+                } else {
+                    want
+                };
+                self.copy_array_storage(code, pool, &have, storage, origin)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The arguments of an external call, each brought to the type the
     /// descriptor declares for it.
     fn push_arguments(
@@ -2378,8 +2533,12 @@ impl Emitter<'_> {
     /// type with no layout, so the slot holds null or a value from outside the
     /// compiled set, and `checkcast` passes null. A value that is not the
     /// class fails here, naming it, rather than at its first use.
-    fn unerase_layoutless(
-        &mut self,
+    ///
+    /// Arrays use the same cast at a common storage boundary. An absent value
+    /// carries no allocation site, so its local descriptor can differ from
+    /// the descriptor of a field or parameter that also holds live arrays.
+    pub(crate) fn cast_for_storage(
+        &self,
         code: &mut Code,
         pool: &mut Pool,
         arg: ValueId,
@@ -2389,8 +2548,14 @@ impl Emitter<'_> {
         let object = nts_jvm_emitter::descriptor::object(types::OBJECT);
         let is_object = matches!(self.ty(arg), HirType::Managed(ManagedType::Object(_)))
             && types::descriptor(self.shape, self.ty(arg)).as_deref() == Some(object.as_str());
-        if is_object && want != object && want.starts_with('L') {
-            code.check_cast(origin, pool, &want[1..want.len() - 1]);
+        let array_cast = matches!(self.ty(arg), HirType::Managed(ManagedType::Array(_)))
+            && if want.starts_with('[') {
+                self.array_growth(arg) != ArrayGrowth::Fixed
+            } else {
+                wrapped_array(want).is_some() && self.array_growth(arg) != ArrayGrowth::Growable
+            };
+        if (is_object && want != object && want.starts_with('L')) || array_cast {
+            code.check_cast(origin, pool, want);
         }
     }
 
@@ -2495,8 +2660,8 @@ impl Emitter<'_> {
                 };
                 code.invoke_static(origin, pool, types::ARRAYS, to, &format!("([D){other}"));
             }
-            // **Under `arrays_can_grow` the wrapper's `items` is longer
-            // than its `length`**, so even the same-element case cannot be
+            // The wrapper's `items` can be longer than its `length`, so even
+            // the same-element case cannot be
             // handed over: the callee would see trailing slots the program
             // does not consider part of the array. A copy, which is what
             // the cost table has always said this costs and what this
@@ -2506,7 +2671,9 @@ impl Emitter<'_> {
             // type** and lets `Arrays.copyOf` preserve it -- no class
             // constant and no reflection, and the verifier checks the
             // result really is a `String[]`.
-            (other, _) if other.starts_with('[') && self.shape.grows => {
+            (other, _)
+                if other.starts_with('[') && self.array_growth(arg) == ArrayGrowth::Growable =>
+            {
                 if let Some(element) = other.strip_prefix('[').filter(|it| it.starts_with('L')) {
                     code.const_int(origin, pool, 0);
                     // The *element descriptor*, `Ljava/lang/String;` --
@@ -2599,9 +2766,10 @@ impl Emitter<'_> {
     /// Whether this argument is an array shape [`Self::push_foreign_array`]
     /// knows how to hand over.
     fn crosses_as_array(&self, want: &str, arg: ValueId) -> bool {
-        let held = types::descriptor(self.shape, self.ty(arg));
+        let held = types::descriptor(self.shape.value(self.func, arg), self.ty(arg));
         view_to_array(want, held.as_deref()).is_some()
-            || (self.shape.grows && (want.starts_with("[L") || grown_array(want).is_some()))
+            || (self.array_growth(arg) == ArrayGrowth::Growable
+                && (want.starts_with("[L") || grown_array(want).is_some()))
     }
 
     /// An array of ours, as the Java array a bound parameter declared.
@@ -2619,7 +2787,7 @@ impl Emitter<'_> {
         want: &str,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<(), Diagnostic> {
-        let held = types::descriptor(self.shape, self.ty(arg));
+        let held = types::descriptor(self.shape.value(self.func, arg), self.ty(arg));
         if let Some((member, signature)) = view_to_array(want, held.as_deref()) {
             code.invoke_static(origin, pool, types::ARRAYS, member, &signature);
             return Ok(());
@@ -2987,6 +3155,9 @@ impl Emitter<'_> {
                 code.dup(origin);
             }
             code.get_field(origin, pool, &owner, &name, &descriptor);
+            if matches!(declared, HirType::Managed(ManagedType::Array(_))) {
+                self.narrow_result(code, pool, &declared, &descriptor, origin)?;
+            }
             code.store(origin, kind, slot);
             if let Some(defined) = defined {
                 code.get_field(origin, pool, &owner, &defined, "Z");
@@ -3047,6 +3218,7 @@ impl Emitter<'_> {
                 code.dup(origin);
             }
             self.load(code, pool, stored)?;
+            self.cast_for_storage(code, pool, stored, &descriptor, origin);
             code.put_field(origin, pool, &owner, &name, &descriptor);
             if let Some(defined) = defined {
                 code.load(origin, Kind::Int, self.flag_slot(stored)?);
@@ -4027,6 +4199,7 @@ impl Emitter<'_> {
         name: &str,
         args: &[ValueId],
         value: ValueId,
+        receiver_growth: ArrayGrowth,
     ) -> Option<(&'static str, &'static str, String)> {
         // The array whose element type picks the overload. For most
         // helpers that is the first argument; `Promise.all` takes the
@@ -4045,7 +4218,21 @@ impl Emitter<'_> {
             subject.as_ref(),
             Some(HirType::Managed(ManagedType::Array(holds))) if **holds == HirType::Erased
         );
-        let found = if let Some(found) = json_external(name, self.shape.grows) {
+        let grows = receiver_growth == ArrayGrowth::Growable;
+        if name == "nts_array_sort_writeback_ref"
+            && grows
+            && let [_, snapshot, order] = *args
+            && self.array_growth(snapshot) == ArrayGrowth::Fixed
+            && types::descriptor(self.shape.value(self.func, order), self.ty(order)).as_deref()
+                == Some("[I")
+        {
+            return Some((
+                "nts/rt/NtsArrayL",
+                "sortWriteback",
+                "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V".to_owned(),
+            ));
+        }
+        let found = if let Some(found) = json_external(name, grows) {
             Some(found)
         } else if name == "nts_promise_all" {
             let holds = if erased {
@@ -4053,7 +4240,7 @@ impl Emitter<'_> {
             } else {
                 element.as_deref().unwrap_or("L")
             };
-            Some(promise_all_external(holds, self.shape.grows))
+            Some(promise_all_external(holds, grows))
         } else if fill {
             // The copy reads the element the table stores, which is a
             // `double`, a `boolean` or a reference. Any other primitive the
@@ -4066,16 +4253,13 @@ impl Emitter<'_> {
                 _ => None,
             };
             match stored.as_deref() {
-                Some(width @ ("D" | "Z")) => table_fill_external(name, width, self.shape.grows),
+                Some(width @ ("D" | "Z")) => table_fill_external(name, width, grows),
                 Some(reference) if reference.starts_with(['L', '[']) => {
-                    table_fill_external(name, if erased { "V" } else { "L" }, self.shape.grows)
+                    table_fill_external(name, if erased { "V" } else { "L" }, grows)
                 }
                 _ => None,
             }
-        } else if self.shape.grows {
-            // A growable program has no bare arrays, so every array
-            // helper is a method on a wrapper and the element-width
-            // overloads below do not apply.
+        } else if grows {
             growable_external(name, element.as_deref().unwrap_or("L"))
                 .map(|(class, member, signature)| (leak(class), member, signature))
                 .or_else(|| external(name))
@@ -4569,13 +4753,94 @@ impl Emitter<'_> {
         Ok(Placed::OnStack)
     }
 
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+    fn array_growth(&self, value: ValueId) -> ArrayGrowth {
+        self.shape.value(self.func, value).array_growth
+    }
+
+    fn load_array_as(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        array: ValueId,
+        growth: ArrayGrowth,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<(), Diagnostic> {
+        self.load(code, pool, array)?;
+        if self.array_growth(array) == ArrayGrowth::Mixed {
+            let descriptor = types::descriptor(self.shape.array(growth), self.ty(array))
+                .ok_or_else(|| refuse(self.func, "a mixed array with no concrete descriptor"))?;
+            code.check_cast(origin, pool, &descriptor);
+        }
+        Ok(())
+    }
+
+    fn select_array(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        array: ValueId,
+        result: ValueId,
+        origin: &nts_semantic_schema::Origin,
+        mut emit: impl FnMut(&mut Self, &mut Code, &mut Pool, ArrayGrowth) -> Result<Placed, Diagnostic>,
+    ) -> Result<Placed, Diagnostic> {
+        let growth = self.array_growth(array);
+        if growth != ArrayGrowth::Mixed {
+            return emit(self, code, pool, growth);
+        }
+        let wrapper = self.growable_class(&self.ty(array).clone())?;
+        let bare = code.label();
+        let done = code.label();
+        self.load(code, pool, array)?;
+        code.instance_of(origin, pool, &wrapper);
+        code.branch_zero(origin, Compare::Eq, bare);
+        if emit(self, code, pool, ArrayGrowth::Growable)? == Placed::OnStack {
+            self.place(code, result, self.ty(result), origin)?;
+        }
+        code.goto(origin, done);
+        code.bind(bare);
+        if emit(self, code, pool, ArrayGrowth::Fixed)? == Placed::OnStack {
+            self.place(code, result, self.ty(result), origin)?;
+        }
+        code.bind(done);
+        Ok(Placed::Stored)
+    }
+
     fn array_operation(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        result: ValueId,
+        kind: &OpKind,
+        ty: &HirType,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        match kind {
+            OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. }
+                if matches!(self.ty(*array), HirType::Managed(ManagedType::Array(_))) =>
+            {
+                self.select_array(
+                    code,
+                    pool,
+                    *array,
+                    result,
+                    origin,
+                    |emitter, code, pool, growth| {
+                        emitter.array_operation_as(code, pool, kind, ty, growth, origin)
+                    },
+                )
+            }
+            _ => self.array_operation_as(code, pool, kind, ty, self.shape.array_growth, origin),
+        }
+    }
+
+    #[expect(clippy::too_many_lines, reason = "array operations by their storage")]
+    fn array_operation_as(
         &mut self,
         code: &mut Code,
         pool: &mut Pool,
         kind: &OpKind,
         ty: &HirType,
+        growth: ArrayGrowth,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
         if let OpKind::ArraySet { array, value, .. } = kind
@@ -4603,36 +4868,31 @@ impl Emitter<'_> {
             // can pay" -- and an `invokestatic` that inlines to a shift and a
             // load is that inlining, on this lane.
             //
-            // Before the growable arms, and not after: `arrays_can_grow` is a
-            // fact about *arrays*. A view cannot grow, its length comes from
-            // the buffer it names, and a program that pushes somewhere must not
-            // put its typed arrays behind a wrapper that has no storage to
-            // wrap.
             OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. }
                 if self.view_receiver(*array).is_some() =>
             {
                 self.view_element(code, pool, kind, origin)
             }
-            // The wrapper, where the program grows an array anywhere. Every
+            // A wrapper at an allocation whose length may change. Every
             // index is a `double` across this boundary, matching the C ABI:
             // that is how it passes a number the compiler knew all along, and
             // it saves a narrowing at each site.
-            OpKind::ArrayNew { length, .. } if self.shape.grows => {
+            OpKind::ArrayNew { length, .. } if growth == ArrayGrowth::Growable => {
                 self.growable_new(code, pool, *length, ty, origin)
             }
             OpKind::ArrayGet {
                 array,
                 index,
                 checked,
-            } if self.shape.grows => {
+            } if growth == ArrayGrowth::Growable => {
                 let class = self.growable_class(&self.ty(*array).clone())?;
                 let (element, holds) = self.growable_element(&self.ty(*array).clone())?;
-                if !*checked {
+                if !*checked && self.array_growth(*array) != ArrayGrowth::Mixed {
                     return self.proved_growable_read(
                         code, pool, *array, *index, ty, &class, &element, holds, origin,
                     );
                 }
-                self.load(code, pool, *array)?;
+                self.load_array_as(code, pool, *array, growth, origin)?;
                 // The subscript by its own kind, not widened to a `double`.
                 //
                 // This path always pushed a `double`, so an `i64` loop counter
@@ -4687,15 +4947,15 @@ impl Emitter<'_> {
                 index,
                 value,
                 checked,
-            } if self.shape.grows => {
+            } if growth == ArrayGrowth::Growable => {
                 let class = self.growable_class(&self.ty(*array).clone())?;
                 let (element, holds) = self.growable_element(&self.ty(*array).clone())?;
-                if !*checked {
+                if !*checked && self.array_growth(*array) != ArrayGrowth::Mixed {
                     return self.proved_growable_store(
                         code, pool, *array, *index, *value, &class, &element, holds, origin,
                     );
                 }
-                self.load(code, pool, *array)?;
+                self.load_array_as(code, pool, *array, growth, origin)?;
                 // The subscript by its own kind, as the read above takes it.
                 // Widened to a `double`, every store paid `i2d` and the
                 // integrality test inside the helper; `awfy-queens`, whose
@@ -4733,9 +4993,12 @@ impl Emitter<'_> {
                 checked,
             } => {
                 let element = self.element_descriptor(&self.ty(*array).clone())?;
-                self.load(code, pool, *array)?;
+                self.load_array_as(code, pool, *array, growth, origin)?;
                 self.checked_subscript(code, pool, *index, *checked, origin)?;
                 code.array_load(origin, &element);
+                if matches!(ty, HirType::Managed(ManagedType::Array(_))) {
+                    self.narrow_result(code, pool, ty, &element, origin)?;
+                }
                 Self::hole_reads_undefined(code, pool, ty, origin);
                 Ok(Placed::OnStack)
             }
@@ -4746,7 +5009,7 @@ impl Emitter<'_> {
                 checked,
             } => {
                 let element = self.element_descriptor(&self.ty(*array).clone())?;
-                self.load(code, pool, *array)?;
+                self.load_array_as(code, pool, *array, growth, origin)?;
                 self.checked_subscript(code, pool, *index, *checked, origin)?;
                 self.load(code, pool, *value)?;
                 code.array_store(origin, &element);
@@ -5131,7 +5394,7 @@ impl Emitter<'_> {
                 "an array operation on something that is not an array",
             ));
         };
-        types::descriptor(self.shape, element).ok_or_else(|| {
+        types::field_descriptor(self.shape.array(ArrayGrowth::Mixed), element).ok_or_else(|| {
             refuse(
                 self.func,
                 &format!("an array of {}", types::describe(element)),
@@ -5158,7 +5421,6 @@ impl Emitter<'_> {
     /// finding a real duplication rather than merely a long function", and here
     /// it found that these six arms have nothing to do with strings at all
     /// beyond having been written next to one.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     fn length_of(
         &mut self,
         code: &mut Code,
@@ -5229,34 +5491,18 @@ impl Emitter<'_> {
                 Ok(Placed::OnStack)
             }
             OpKind::Length(of)
-                if self.shape.grows
-                    && matches!(self.ty(*of), HirType::Managed(ManagedType::Array(_))) =>
+                if matches!(self.ty(*of), HirType::Managed(ManagedType::Array(_))) =>
             {
-                let class = self.growable_class(&self.ty(*of).clone())?;
-                self.load(code, pool, *of)?;
-                // By what the length is *wanted* as. The field is an `int` and
-                // `array.len` is an `i32` upstream now, so reaching it through
-                // a `double`-returning helper emitted `i2d` inside and `d2i`
-                // outside -- `array-predicates` does that five times a
-                // specialization. The subscript and the constructor were given
-                // integral overloads for the same round trip; this is the
-                // third place it occurs and the last one that had none.
-                let integral = matches!(self.kind_of(value)?, Kind::Int | Kind::Long);
-                let (member, produced) = if integral {
-                    ("count", Kind::Int)
-                } else {
-                    ("length", Kind::Double)
-                };
-                let returns = if integral { "I" } else { "D" };
-                code.invoke_static(
-                    origin,
+                self.select_array(
+                    code,
                     pool,
-                    &class,
-                    member,
-                    &format!("(L{class};){returns}"),
-                );
-                self.adapt_to(code, produced, value, origin)?;
-                Ok(Placed::OnStack)
+                    *of,
+                    value,
+                    origin,
+                    |emitter, code, pool, growth| {
+                        emitter.array_length(code, pool, *of, value, growth, origin)
+                    },
+                )
             }
             // A view's length is not its buffer's and is not an
             // `arraylength`: a window onto part of a buffer has its own count,
@@ -5288,14 +5534,6 @@ impl Emitter<'_> {
                 self.adapt_to(code, produced, value, origin)?;
                 Ok(Placed::OnStack)
             }
-            OpKind::Length(of)
-                if matches!(self.ty(*of), HirType::Managed(ManagedType::Array(_))) =>
-            {
-                self.load(code, pool, *of)?;
-                code.array_length(origin);
-                self.adapt_to(code, Kind::Int, value, origin)?;
-                Ok(Placed::OnStack)
-            }
             // Anything else has no length this backend knows how to take, and
             // saying so beats reaching for the array instruction.
             OpKind::Length(of) => Err(refuse(
@@ -5304,6 +5542,39 @@ impl Emitter<'_> {
             )),
             _ => Err(refuse(self.func, "a length operation that is not one")),
         }
+    }
+
+    fn array_length(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        array: ValueId,
+        result: ValueId,
+        growth: ArrayGrowth,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        self.load_array_as(code, pool, array, growth, origin)?;
+        let produced = if growth == ArrayGrowth::Growable {
+            let class = self.growable_class(&self.ty(array).clone())?;
+            let (member, produced) = if self.kind_of(result)? == Kind::Double {
+                ("length", Kind::Double)
+            } else {
+                ("count", Kind::Int)
+            };
+            code.invoke_static(
+                origin,
+                pool,
+                &class,
+                member,
+                &format!("(L{class};){}", produced.descriptor()),
+            );
+            produced
+        } else {
+            code.array_length(origin);
+            Kind::Int
+        };
+        self.adapt_to(code, produced, result, origin)?;
+        Ok(Placed::OnStack)
     }
 
     fn string_operation(
@@ -5573,7 +5844,13 @@ impl Emitter<'_> {
                 "a field of something that is not an object",
             ));
         };
-        let resolved = self.field_ref_of(id, field)?;
+        let mut resolved = self.field_ref_of(id, field)?;
+        if let Some(face) = self.split_type(id)
+            && let Some(descriptor) =
+                crate::field_storage::array_accessor_descriptor(self.shape, face, field)
+        {
+            resolved.2 = descriptor;
+        }
         // **A bound class has no fields of ours, and this is where that stops
         // being true.** A foreign layout is deliberately field-less -- the
         // binding surfaces its members through the table rather than as our
@@ -6983,6 +7260,12 @@ impl Emitter<'_> {
         } else {
             code.invoke_virtual(origin, pool, &owner, &member, &descriptor);
         }
+        // The shared slot can return Object even when this call reaches only
+        // one array representation.
+        if matches!(result, HirType::Managed(ManagedType::Array(_))) {
+            let returns = descriptor.rsplit(')').next().unwrap_or("");
+            self.narrow_result(code, pool, result, returns, origin)?;
+        }
         Ok(if matches!(result, HirType::Void) {
             Placed::Stored
         } else {
@@ -7150,6 +7433,7 @@ impl Emitter<'_> {
                 self.assignable_types(&self.ty(*stored).clone(), &declared)?;
                 self.load(code, pool, *object)?;
                 self.load(code, pool, *stored)?;
+                self.cast_for_storage(code, pool, *stored, &descriptor, origin);
                 self.convert_field(code, pool, &descriptor, &declared, false, origin)?;
                 if let Some(face) = self.split_receiver(*object) {
                     code.invoke_interface(
@@ -7305,6 +7589,15 @@ impl Emitter<'_> {
         if types::descriptor(self.shape, declared).as_deref() == Some(descriptor) {
             return Ok(());
         }
+        if matches!(declared, HirType::Managed(ManagedType::Array(_))) {
+            if reading {
+                if self.wrap_bare_array(code, pool, declared, descriptor, origin) {
+                    return Ok(());
+                }
+                return self.narrow_result(code, pool, declared, descriptor, origin);
+            }
+            return Ok(());
+        }
         if !matches!(declared, HirType::Float { bits: 64 }) {
             return Err(refuse(
                 self.func,
@@ -7363,18 +7656,6 @@ impl Emitter<'_> {
         origin: &nts_semantic_schema::Origin,
     ) -> Result<(), Diagnostic> {
         let returns = descriptor.rsplit(')').next().unwrap_or("");
-        // **A Java array cannot take the representation a growing program
-        // gives every array.** `arrays_can_grow` is whole-program: one `push`
-        // anywhere puts every `ManagedType::Array` behind `NtsArrayL`. That
-        // decision is about arrays *this compiler allocates*; a jar's array is
-        // fixed and not ours to re-lay-out. So the frame said wrapper, the
-        // value was a bare `[Ljava/lang/String;`, and the class did not load
-        // -- with zero diagnostics on the way there, the verifier being the
-        // only thing that noticed.
-        //
-        // Refused by name until a foreign array is its own type rather than
-        // ours. That fix is upstream and written up; this is the difference
-        // between a named refusal and a wrong answer.
         // **A Java array copied into a view, because a view is not an array.**
         // `[I` binds as `Int32Array`, and an `Int32Array` is a window onto a
         // `byte[]`-backed buffer so that two widths can share it and
@@ -7400,7 +7681,7 @@ impl Emitter<'_> {
         }
         if returns.starts_with('[')
             && matches!(result, HirType::Managed(ManagedType::Array(_)))
-            && self.shape.grows
+            && self.shape.array_growth == ArrayGrowth::Growable
         {
             let Some(want) = types::descriptor(self.shape, result) else {
                 return Err(refuse(
@@ -7733,109 +8014,193 @@ impl Emitter<'_> {
                 } else {
                     name.clone()
                 };
-                let found = self.runtime_method(name, args, value);
-                if self.integer_to_string(code, pool, name, args, origin)? {
-                    return Ok(Placed::OnStack);
+                if let Some(array) = array_subject(self.func, value) {
+                    return self.select_array(
+                        code,
+                        pool,
+                        array,
+                        value,
+                        origin,
+                        |emitter, code, pool, growth| {
+                            emitter.runtime_call(
+                                code,
+                                pool,
+                                value,
+                                name,
+                                args,
+                                Some((array, growth)),
+                            )
+                        },
+                    );
                 }
-                let (swapped, unboxed_form) = self.unboxed_call(name, args).unzip();
-                let args = swapped.as_deref().unwrap_or(args);
-                let found = unboxed_form.or(found);
-                // An index this backend holds as an `int`; see `intcall`. The
-                // descriptor is the table's with its return replaced, so the
-                // argument spelling stays the one place it is decided.
-                // **The owner first, then the name it decides.** These were
-                // the other way round, so the name came from one table and the
-                // owner from another and nothing related them.
-                if self.narrowed.contains(&value)
-                    && let Some((owner, _, descriptor)) = &found
-                    && let Some(narrow) = crate::intcall::integral_helper(name, owner)
-                {
-                    let arguments = descriptor.split(')').next().unwrap_or("(").to_owned();
-                    for &arg in args {
-                        self.load(code, pool, arg)?;
-                    }
-                    code.invoke_static(origin, pool, owner, narrow, &format!("{arguments})I"));
-                    return Ok(Placed::OnStack);
-                }
-                // **A bound Java member**, which `external` will never have a
-                // row for: that table is this repository's own helpers, and
-                // this name came out of a jar. The kind travels with the rows
-                // on `Program` rather than in the key, because a key that names
-                // one method twice is not an identity -- `keeps` looks up the
-                // same string.
-                if found.is_none() && nts_core::hir::runtime::is_foreign_key(name) {
-                    return self.foreign_call(code, pool, name, args, result, origin);
-                }
-                let Some((owner, member, descriptor)) = found else {
-                    // The cause, which is that *this table* has no entry, and
-                    // not the remedy, which would be to build the helper.
-                    //
-                    // Those are different and the difference has already cost
-                    // this file once: the coercions were present in
-                    // `NtsRuntime` and absent from `core_external`, and the
-                    // message said the runtime had not built them. Somebody
-                    // reading it goes and writes a method that is already
-                    // there. A refusal naming a remedy reads like a plan, and
-                    // a plausible plan is worse than no plan when it is wrong.
-                    return Err(refuse(
-                        self.func,
-                        &format!("a call to `{name}`, {NO_NAME_FOR}"),
-                    ));
-                };
-                self.push_arguments(code, pool, args, &descriptor, origin)?;
-                code.invoke_static(origin, pool, owner, member, &descriptor);
-                let returns = descriptor.rsplit(')').next().unwrap_or("").to_owned();
-                let returns = returns.as_str();
-                if matches!(result, HirType::Void) {
-                    Self::drop_answer(code, returns, origin);
-                    return Ok(Placed::Stored);
-                }
-                // A helper that takes an array of references has to declare
-                // `Object[]`, and Java arrays are covariant so passing a
-                // `Foo[]` to it verifies -- but the result comes back declared
-                // `Object[]` and the slot it is stored into is a `Foo[]`. The
-                // narrowing the middle end already proved has to be spelled for
-                // the verifier, which knows only what the descriptor said.
-                // A narrowed indexOf result is held as an int even though HIR
-                // declares f64; reconciling it would widen the result again.
-                // A fused result is declared Erased but held as a double, so
-                // reconciling it would checkcast a primitive as NtsValue.
-                // Both retain the representation selected for this value.
-                if self.wrap_bare_array(code, pool, result, returns, origin) {
-                    return Ok(Placed::OnStack);
-                }
-                let held_as_int = self.narrowed.contains(&value) && returns == "I";
-                if !held_as_int && !self.fused.contains(&value) {
-                    self.narrow_result(code, pool, result, returns, origin)?;
-                }
-                return Ok(Placed::OnStack);
+                return self.runtime_call(code, pool, value, name, args, None);
             }
-            // `invokevirtual` on the receiver's *static* class, by name. The
-            // slot is unused: the JVM has its own vtable, and naming the method
-            // is what lets C2 devirtualise through class-hierarchy analysis --
-            // which is why this lane is expected to win the `dispatch` row
-            // rather than merely match it.
-            // A field family's accessor is a slot like any other: the face's
-            // class answers it with the family's default and an owner with
-            // its row (`split_faces::implement`), so the call is the same one.
             Callee::Virtual { slot, declared } => {
                 return self.virtual_call(code, pool, (*slot, declared), args, result, origin);
             }
-            // A closure call is a dispatch like any other, and the only thing
-            // that made it different was that there was nothing to dispatch
-            // *to*: a function type's layout declared no method, so the base a
-            // closure extends had an empty slot.
-            //
-            // With the signature carrying an `abstract_declaration` in that
-            // slot, this is `Callee::Virtual` with the name looked up instead
-            // of given -- and the descriptor comes from the declaration rather
-            // than from the call's own argument types, so every closure of one
-            // type agrees with the base about it by construction.
             Callee::Closure { slot } => {
                 return self.closure_call(code, pool, result, *slot, args, origin);
             }
         };
         self.direct_call(code, pool, value, name, args)
+    }
+
+    fn runtime_call(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        value: ValueId,
+        name: &str,
+        args: &[ValueId],
+        array: Option<(ValueId, ArrayGrowth)>,
+    ) -> Result<Placed, Diagnostic> {
+        let origin = &self.func.value(value).origin.clone();
+        let result = &self.ty(value).clone();
+        let growth = array.map_or(self.shape.array_growth, |(_, growth)| growth);
+        let found = self.runtime_method(name, args, value, growth);
+        if self.integer_to_string(code, pool, name, args, origin)? {
+            return Ok(Placed::OnStack);
+        }
+        let (swapped, unboxed_form) = self.unboxed_call(name, args).unzip();
+        let args = swapped.as_deref().unwrap_or(args);
+        let found = unboxed_form.or(found);
+        // **A bound Java member**, which `external` will never have a
+        // row for: that table is this repository's own helpers, and
+        // this name came out of a jar. The kind travels with the rows
+        // on `Program` rather than in the key, because a key that names
+        // one method twice is not an identity -- `keeps` looks up the
+        // same string.
+        if found.is_none() && nts_core::hir::runtime::is_foreign_key(name) {
+            return self.foreign_call(code, pool, name, args, result, origin);
+        }
+        let Some((owner, mut member, mut descriptor)) = found else {
+            // The cause, which is that *this table* has no entry, and
+            // not the remedy, which would be to build the helper.
+            //
+            // Those are different and the difference has already cost
+            // this file once: the coercions were present in
+            // `NtsRuntime` and absent from `core_external`, and the
+            // message said the runtime had not built them. Somebody
+            // reading it goes and writes a method that is already
+            // there. A refusal naming a remedy reads like a plan, and
+            // a plausible plan is worse than no plan when it is wrong.
+            return Err(refuse(
+                self.func,
+                &format!("a call to `{name}`, {NO_NAME_FOR}"),
+            ));
+        };
+        // The integral variant changes the member and return width. Its
+        // arguments still go through the selected array layouts.
+        if self.narrowed.contains(&value)
+            && let Some(narrow) = crate::intcall::integral_helper(name, owner)
+            && let Some((parameters, _)) = descriptor.split_once(')')
+        {
+            member = narrow;
+            descriptor = format!("{parameters})I");
+        }
+        self.invoke_runtime(
+            code,
+            pool,
+            RuntimeInvocation {
+                value,
+                args,
+                receiver: array.map(|(receiver, _)| receiver),
+                method: (owner, member, &descriptor),
+            },
+            &mut array.into_iter().collect(),
+        )
+    }
+
+    fn invoke_runtime(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        call: RuntimeInvocation<'_>,
+        layouts: &mut Vec<(ValueId, ArrayGrowth)>,
+    ) -> Result<Placed, Diagnostic> {
+        let (owner, member, descriptor) = call.method;
+        let value = call.value;
+        let origin = &self.func.value(value).origin.clone();
+        let result = &self.ty(value).clone();
+        let parameters = nts_jvm_emitter::descriptor::parameters(descriptor).unwrap_or_default();
+
+        // A helper such as concat can read a second array whose layout is
+        // independent of the receiver. Select it with an empty operand stack
+        // and adapt only the read-only operand in the chosen arm.
+        if let Some((&arg, _)) = call.args.iter().zip(&parameters).find(|(arg, want)| {
+            (want.starts_with('[') || wrapped_array(want).is_some())
+                && matches!(self.ty(**arg), HirType::Managed(ManagedType::Array(_)))
+                && self.array_growth(**arg) == ArrayGrowth::Mixed
+                && !layouts.iter().any(|(selected, _)| selected == *arg)
+        }) {
+            return self.select_array(
+                code,
+                pool,
+                arg,
+                value,
+                origin,
+                |emitter, code, pool, growth| {
+                    layouts.push((arg, growth));
+                    let emitted = emitter.invoke_runtime(code, pool, call, layouts);
+                    layouts.pop();
+                    emitted
+                },
+            );
+        }
+
+        for (index, &arg) in call.args.iter().enumerate() {
+            let want = parameters.get(index).copied();
+            let selected = layouts
+                .iter()
+                .find_map(|&(id, layout)| (id == arg).then_some(layout));
+            if let Some(growth) = selected {
+                self.load_array_as(code, pool, arg, growth, origin)?;
+            } else {
+                self.load(code, pool, arg)?;
+            }
+            if let Some(want) = want {
+                if call.receiver != Some(arg) {
+                    let growth = selected.unwrap_or_else(|| self.array_growth(arg));
+                    self.adjust_read_array_argument(code, pool, (arg, growth), want, origin)?;
+                }
+                self.coerce_callback(code, pool, arg, want, origin)?;
+            }
+        }
+        code.invoke_static(origin, pool, owner, member, descriptor);
+        let returns = descriptor.rsplit(')').next().unwrap_or("");
+        if matches!(result, HirType::Void) {
+            Self::drop_answer(code, returns, origin);
+            return Ok(Placed::Stored);
+        }
+        // A helper that takes an array of references has to declare
+        // `Object[]`, and Java arrays are covariant so passing a
+        // `Foo[]` to it verifies -- but the result comes back declared
+        // `Object[]` and the slot it is stored into is a `Foo[]`. The
+        // narrowing the middle end already proved has to be spelled for
+        // the verifier, which knows only what the descriptor said.
+        // A narrowed indexOf result is held as an int even though HIR
+        // declares f64; reconciling it would widen the result again.
+        // A fused result is declared Erased but held as a double, so
+        // reconciling it would checkcast a primitive as NtsValue.
+        // Both retain the representation selected for this value.
+        if self.wrap_bare_array(code, pool, result, returns, origin) {
+            return Ok(Placed::OnStack);
+        }
+        if self.shape.array_growth == ArrayGrowth::Fixed
+            && matches!(result, HirType::Managed(ManagedType::Array(_)))
+            && wrapped_array(returns).is_some()
+        {
+            let want = types::descriptor(self.shape, result).ok_or_else(|| {
+                refuse(self.func, "a fixed runtime result with no array descriptor")
+            })?;
+            self.copy_array_storage(code, pool, returns, &want, origin)?;
+            return Ok(Placed::OnStack);
+        }
+        let held_as_int = self.narrowed.contains(&value) && returns == "I";
+        if !held_as_int && !self.fused.contains(&value) {
+            self.narrow_result(code, pool, result, returns, origin)?;
+        }
+        Ok(Placed::OnStack)
     }
 
     /// Discard a helper's answer where nothing wants it.
@@ -7879,7 +8244,7 @@ impl Emitter<'_> {
         origin: &nts_semantic_schema::Origin,
     ) -> bool {
         if !returns.starts_with('[')
-            || !self.shape.grows
+            || self.shape.array_growth != ArrayGrowth::Growable
             || !matches!(result, HirType::Managed(ManagedType::Array(_)))
         {
             return false;
@@ -8112,7 +8477,7 @@ impl Emitter<'_> {
                 for (at, &arg) in args.iter().enumerate() {
                     self.load(code, pool, arg)?;
                     if let Some(want) = at.checked_sub(1).and_then(|at| parameters.get(at)) {
-                        self.unerase_layoutless(code, pool, arg, want, origin);
+                        self.cast_for_storage(code, pool, arg, want, origin);
                     }
                 }
                 code.invoke_virtual(origin, pool, &owner, &member, &descriptor);
@@ -8263,7 +8628,7 @@ impl Emitter<'_> {
         for (at, &arg) in args.iter().enumerate() {
             self.string_argument(code, pool, target, at, arg)?;
             if let Some(want) = parameters.get(at) {
-                self.unerase_layoutless(code, pool, arg, want, origin);
+                self.cast_for_storage(code, pool, arg, want, origin);
             }
         }
         let method = crate::entry::implementation_name(self.program, target);
@@ -8363,6 +8728,12 @@ impl Emitter<'_> {
                         // An accumulator leaves as the `String` it stands
                         // for: `load` materialises it.
                         self.push_as(code, pool, *value, kind, &origin)?;
+                        if let Some(descriptor) = types::return_descriptor(
+                            self.shape.returned(self.func),
+                            &self.func.return_type,
+                        ) {
+                            self.cast_for_storage(code, pool, *value, &descriptor, &origin);
+                        }
                         code.ret(&origin, Some(kind));
                     }
                     None => code.ret(&origin, None),

@@ -22,7 +22,9 @@
 use crate::program::JvmProgram;
 use nts_codegen_common::symbols::jvm_member_name;
 use nts_codegen_common::{Copy, block_order, destruct, edge_copies};
-use nts_core::hir::{BinOp, BlockId, Func, HirType, OpKind, Terminator, UnOp, ValueId};
+use nts_core::hir::{
+    BinOp, BlockId, Func, HirType, ManagedType, OpKind, Terminator, UnOp, ValueId,
+};
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::code::{Code, Label};
 use nts_jvm_emitter::{Body, Compare, Kind, Pool, VType};
@@ -110,6 +112,9 @@ fn check_signature(package: &str, program: &JvmProgram<'_>, func: &Func) -> Resu
 /// label's frame -- "Bad local variable type ... locals[242] is top" -- and the
 /// module did not load.
 fn puts_label(program: &JvmProgram<'_>, func: &Func, value: ValueId) -> bool {
+    if mixed_array_operation(program, func, value) {
+        return true;
+    }
     match &func.values[value.0 as usize].kind {
         OpKind::Call { .. }
             if matches!(
@@ -191,6 +196,20 @@ fn puts_label(program: &JvmProgram<'_>, func: &Func, value: ValueId) -> bool {
     }
 }
 
+fn mixed_array_operation(program: &JvmProgram<'_>, func: &Func, value: ValueId) -> bool {
+    let mixed = |subject| {
+        types::Shape::of(program).value(func, subject).array_growth == types::ArrayGrowth::Mixed
+    };
+    match &func.value(value).kind {
+        OpKind::Call {
+            callee: nts_core::hir::Callee::External(_),
+            args,
+            ..
+        } => args.iter().copied().any(mixed),
+        _ => crate::ops::array_subject(func, value).is_some_and(mixed),
+    }
+}
+
 /// The values whose slots need a declared verification type.
 ///
 /// A slot needs a declared verification type only where a frame can see
@@ -245,12 +264,14 @@ fn crossing_values(
         // `next` -- so the receiver is live across the labels too and its slot
         // was `Top` at the second arm's `aload`.
         for &value in &block.ops {
-            if matches!(
-                func.values[value.0 as usize].kind,
-                OpKind::SharedFieldGet { .. }
-                    | OpKind::OpenFieldGet { .. }
-                    | OpKind::OpenFieldSet { .. }
-            ) {
+            if mixed_array_operation(program, func, value)
+                || matches!(
+                    func.values[value.0 as usize].kind,
+                    OpKind::SharedFieldGet { .. }
+                        | OpKind::OpenFieldGet { .. }
+                        | OpKind::OpenFieldSet { .. }
+                )
+            {
                 crosses.insert(value);
                 crosses.extend(nts_core::hir::operands_of(
                     &func.values[value.0 as usize].kind,
@@ -453,6 +474,7 @@ pub struct Emitter<'a> {
     /// Slot per value. `None` for a value nothing reads.
     pub(crate) slots: Vec<Option<u16>>,
     pub(crate) locals: Vec<VType>,
+    array_parameter_casts: Vec<(u16, String)>,
     pub(crate) optional: crate::optional::Storage,
     pub(crate) max_locals: u16,
     /// One `int` slot for a materialized comparison, allocated only if used.
@@ -506,6 +528,8 @@ impl<'a> Emitter<'a> {
         let mut next = 0u32;
         let mut optional = crate::optional::Storage::new(func.values.len());
         let mut param_flags = Vec::new();
+        let mut array_parameter_casts = Vec::new();
+        let shape = types::Shape::packaged(program, package);
 
         // Parameters occupy the first slots, in order, whether or not the body
         // reads them: the JVM places arguments there and a gap would shift
@@ -513,13 +537,13 @@ impl<'a> Emitter<'a> {
         let mut param_slot = Vec::with_capacity(func.params.len());
         for (index, param) in func.params.iter().enumerate() {
             let Some(vtype) = crate::builder::parameter_type(
-                types::Shape::packaged(program, package),
+                types::Shape::packaged(program, package).parameter(func, index),
                 func,
                 index,
             ) else {
                 return Err(refuse(func, "a parameter with no verification type"));
             };
-            param_slot.push(u16::try_from(next).unwrap_or(u16::MAX));
+            param_slot.push((u16::try_from(next).unwrap_or(u16::MAX), locals.len()));
             next += u32::from(vtype.slots());
             locals.push(vtype);
             let flag = if crate::optional::split(&param.ty) {
@@ -540,10 +564,25 @@ impl<'a> Emitter<'a> {
         optional.first_free = u16::try_from(next).unwrap_or(u16::MAX);
         for (at, op) in func.values.iter().enumerate() {
             if let OpKind::Param(index) = op.kind
-                && let Some(&slot) = param_slot.get(index as usize)
+                && let Some(&(slot, local)) = param_slot.get(index as usize)
             {
                 slots[at] = Some(slot);
                 optional.flags[at] = param_flags[index as usize];
+                let value_shape =
+                    shape.value(func, ValueId(u32::try_from(at).expect("HIR value index")));
+                // The slot ABI can admit both array representations, while
+                // this implementation receives only one. Narrow before the
+                // first block so every consumer and frame uses the body fact.
+                if matches!(op.ty, HirType::Managed(ManagedType::Array(_)))
+                    && shape.parameter(func, index as usize).array_growth
+                        == types::ArrayGrowth::Mixed
+                    && value_shape.array_growth != types::ArrayGrowth::Mixed
+                    && let Some(VType::Object(class)) = types::vtype(value_shape, &op.ty)
+                    && locals[local] != VType::Object(class.clone())
+                {
+                    locals[local] = VType::Object(class.clone());
+                    array_parameter_casts.push((slot, class));
+                }
             }
         }
 
@@ -577,9 +616,12 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let held = held_differently(&plans, value);
-            let Some(vtype) =
-                held.or_else(|| types::vtype(types::Shape::packaged(program, package), ty))
-            else {
+            let Some(vtype) = held.or_else(|| {
+                types::vtype(
+                    types::Shape::packaged(program, package).value(func, value),
+                    ty,
+                )
+            }) else {
                 return Err(refuse(
                     func,
                     &format!("a value of unrepresentable type: {}", types::describe(ty)),
@@ -648,10 +690,11 @@ impl<'a> Emitter<'a> {
 
         Ok(Self {
             program,
-            shape: types::Shape::packaged(program, package),
+            shape,
             func,
             slots,
             locals,
+            array_parameter_casts,
             optional,
             max_locals: u16::try_from(next).unwrap_or(u16::MAX),
             templates,
@@ -686,12 +729,18 @@ impl<'a> Emitter<'a> {
         let materializes = self.materializes();
         // Two frames' worth of question, answered before emitting rather than
         // after, because the prologue has to come first in the byte stream.
-        let framed = self.order.len() > 1 || materializes;
+        let framed = self.order.len() > 1 || materializes || !self.array_parameter_casts.is_empty();
         self.reserve_scratch(materializes)?;
         self.reserve_optional_storage()?;
         let locals = self.locals.clone();
         let max_locals = self.max_locals;
         let mut code = Code::new(locals, max_locals);
+        for (slot, class) in &self.array_parameter_casts {
+            let origin = &self.func.origin;
+            code.load(origin, Kind::Ref, *slot);
+            code.check_cast(origin, pool, class);
+            code.store(origin, Kind::Ref, *slot);
+        }
 
         // Every non-parameter slot gets a default, which is what lets a frame
         // name a type for all of them (see `nts_jvm_emitter::frames`) -- and is
@@ -930,7 +979,10 @@ pub fn signature(package: &str, program: &JvmProgram<'_>, func: &Func) -> Option
         if program.strings.parameter(func) == Some(index) {
             params.push(crate::builder::DESCRIPTOR.to_owned());
         } else {
-            params.extend(crate::optional::parameters(shape, &param.ty)?);
+            params.extend(crate::optional::parameters(
+                shape.parameter(func, index),
+                &param.ty,
+            )?);
         }
     }
     if let Some(element) = crate::optional::scratch_element(&func.return_type) {
@@ -942,7 +994,7 @@ pub fn signature(package: &str, program: &JvmProgram<'_>, func: &Func) -> Option
         &if program.strings.parameter(func).is_some() {
             crate::builder::DESCRIPTOR.to_owned()
         } else {
-            types::return_descriptor(shape, &func.return_type)?
+            types::return_descriptor(shape.returned(func), &func.return_type)?
         },
     ))
 }
@@ -1016,6 +1068,73 @@ mod tests {
             result_absent: nts_core::hir::Absent::Impossible,
             validation: None,
             written_return_elements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sort_writeback_uses_the_order_tapes_layout() {
+        use nts_core::hir::{ArrayFill, Callee};
+
+        let integer = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let array = |element| {
+            op(
+                OpKind::ArrayNew {
+                    length: ValueId(0),
+                    fill: ArrayFill::Holes,
+                },
+                HirType::Managed(ManagedType::Array(Box::new(element))),
+            )
+        };
+        let string = HirType::Managed(ManagedType::String);
+        for (growing, expected) in [
+            (false, "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V"),
+            (
+                true,
+                "(Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayD;)V",
+            ),
+        ] {
+            let mut values = vec![
+                op(OpKind::ConstInt(1), integer.clone()),
+                array(string.clone()),
+                array(string.clone()),
+                array(integer.clone()),
+            ];
+            if growing {
+                values.push(op(OpKind::ConstInt(0), integer.clone()));
+                values.push(op(
+                    OpKind::ArraySet {
+                        array: ValueId(3),
+                        index: ValueId(0),
+                        value: ValueId(4),
+                        checked: true,
+                    },
+                    HirType::Void,
+                ));
+            }
+            values.push(op(
+                OpKind::Call {
+                    callee: Callee::External("nts_array_sort_writeback_ref".to_owned()),
+                    args: vec![ValueId(1), ValueId(2), ValueId(3)],
+                    frame: None,
+                },
+                HirType::Void,
+            ));
+            let program = Program {
+                funcs: vec![one_block(values, Terminator::Return(None))],
+                ..Program::default()
+            };
+            let emitted = crate::emit(&program);
+            assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+            assert!(
+                emitted.classes.iter().any(|class| class
+                    .bytes
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected.as_bytes())),
+                "the order tape must select {expected}"
+            );
         }
     }
 

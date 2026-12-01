@@ -72,6 +72,15 @@ fn run(example: &str, body: &str) -> Option<String> {
 /// [`run`] for the project at `project`, named `example` in messages and
 /// scratch, answering what it printed and the bytes of the classes it ran.
 fn run_project(project: &Path, example: &str, body: &str) -> Option<(String, Vec<Vec<u8>>)> {
+    run_project_with_entry(project, example, body, None)
+}
+
+fn run_project_with_entry(
+    project: &Path,
+    example: &str,
+    body: &str,
+    entry: Option<&str>,
+) -> Option<(String, Vec<Vec<u8>>)> {
     let (Some(javac), Some(java)) = (tool("javac"), tool("java")) else {
         eprintln!("SKIP execute/{example}: no JDK");
         return None;
@@ -95,7 +104,20 @@ fn run_project(project: &Path, example: &str, body: &str) -> Option<(String, Vec
     // owns these objects, so preparation counts nothing, and a `Retain` the
     // middle end emits regardless -- `hir::suspend`'s -- is dropped with its
     // `Release`.
-    let prepared = common::prepare(&snapshot).expect("prepared HIR should verify");
+    let prepared = if let Some(entry) = entry {
+        use nts_core::hir::{EntryUnwind, Options, backend::Backend, reachable::Roots};
+        nts_core::hir::prepare_with(
+            &snapshot,
+            &Options {
+                provider: nts_codegen_common::provider::host_gc("jvm", false).unwrap(),
+                roots: Roots::Entry(&[entry.to_owned()]),
+                ..Options::new(Backend::Jvm, EntryUnwind::Terminal)
+            },
+        )
+    } else {
+        common::prepare(&snapshot)
+    }
+    .expect("prepared HIR should verify");
 
     let emitted = nts_codegen_jvm::emit(&prepared.program);
     assert!(
@@ -272,12 +294,10 @@ fn a_typed_json_parse_names_the_path_it_mismatches() {
     );
 }
 
-/// The same reads where the program's arrays grow, so every `number[]` is an
-/// `NtsArrayD` and the scan answers `NtsJson.tapeArray`: the other overload
-/// of each kernel, an escaped key decoded before it is compared, and a path
-/// into an array of strings.
+/// Growth reaches the list of inputs. The parse tape remains a bare array
+/// while the parser reads an escaped key and reports a path into a string array.
 #[test]
-fn a_typed_json_parse_reads_a_growable_tape() {
+fn a_typed_json_parse_keeps_its_tape_bare_beside_a_growing_array() {
     let Some((out, classes)) = run_project(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/json-parse-grows"),
         "json-parse-grows",
@@ -294,7 +314,185 @@ fn a_typed_json_parse_reads_a_growable_tape() {
         parsed 2 \u{e9} false\n"
     );
     assert!(
-        names(&classes, "tapeArray"),
-        "a program whose arrays grow reads an NtsArrayD tape"
+        names(&classes, "nts/rt/NtsArrayL") && !names(&classes, "tapeArray"),
+        "the input list grows and the parse tape stays bare"
     );
+}
+
+#[test]
+fn growth_follows_container_elements_and_concrete_receivers() {
+    let project = crate::scratch::StdScratchDir::in_std_target("array-growth-concrete-receivers");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r#"
+        export function popAlias(): number {
+            const inner = [1], outer = [inner];
+            outer.pop()!.push(2);
+            return inner.length;
+        }
+        export function tableAlias(): number {
+            const inner = [1];
+            const table = new Map<string, number[]>();
+            table.set("a", inner);
+            Array.from(table.values())[0]!.push(2);
+            return inner.length;
+        }
+        interface All { items(values: string[]): number }
+        class A implements All { items(values: string[]): number { return values.length; } }
+        class B implements All {
+            items(values: string[]): number { values.push("b"); return values.length; }
+        }
+        function through(receiver: All, values: string[]): number { return receiver.items(values); }
+        export function dispatch(flag: boolean): number {
+            const a = new A(), b = new B();
+            return a.items(["fixed"]) + through(flag ? a : b, ["a"]);
+        }
+        class FixedFields { values: string[] = ["a"]; tag = "fixed"; }
+        class GrowingFields { values: string[] = ["b"]; other = 1; }
+        export function makeFixed(): FixedFields { return new FixedFields(); }
+        export function makeGrowing(): GrowingFields { return new GrowingFields(); }
+        function at(x: FixedFields, i: number): string { return x.values[i]!; }
+        function add(x: GrowingFields): number { return x.values.push("more"); }
+        export function fields(): string { return at(makeFixed(), add(makeGrowing()) - 2); }
+        "#,
+    )
+    .unwrap();
+    let Some((out, classes)) = run_project(
+        &project,
+        "array-growth-concrete-receivers",
+        r"
+        System.out.println((int) nts.gen.Program.popAlias());
+        System.out.println((int) nts.gen.Program.tableAlias());
+        System.out.println((int) nts.gen.Program.dispatch(true));
+        System.out.println((int) nts.gen.Program.dispatch(false));
+        System.out.println(nts.gen.Program.fields());
+        ",
+    ) else {
+        return;
+    };
+    assert_eq!(out, "2\n2\n2\n3\na\n");
+    let classes: Vec<_> = classes
+        .iter()
+        .map(|bytes| nts_jvm_emitter::read::class_file(bytes).unwrap())
+        .collect();
+    for (name, descriptor) in [
+        ("nts/gen/FixedFields", "[Ljava/lang/String;"),
+        ("nts/gen/GrowingFields", "Lnts/rt/NtsArrayL;"),
+    ] {
+        let class = classes
+            .iter()
+            .find(|class| class.binary_name == name)
+            .unwrap();
+        assert!(
+            class
+                .fields
+                .iter()
+                .any(|field| field.descriptor == descriptor)
+        );
+    }
+}
+
+#[test]
+fn mixed_array_helpers_keep_operand_types_and_element_identity() {
+    let project = crate::scratch::StdScratchDir::in_std_target("mixed-array-helpers");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r"
+        function position(a: number[]): number { return a.indexOf(2) | 0; }
+        export function index(flag: boolean): number {
+            const fixed = [1, 2], growing = [1];
+            growing.push(2);
+            return position(flag ? fixed : growing);
+        }
+        export function extend(): number {
+            const inner = [1], source = [inner];
+            const outer = [[0], ...source];
+            outer[1]!.push(2);
+            return inner.length;
+        }
+        export function setValues(): number {
+            const inner = [1], set = new Set<number[]>();
+            set.add(inner);
+            Array.from(set.values())[0]!.push(2);
+            return inner.length;
+        }
+        export function nullableAt(present: boolean): number {
+            const inner = [1];
+            const outer: (number[] | null)[] = [present ? inner : null];
+            const first = outer.at(0);
+            if (first) first.push(2);
+            return inner.length;
+        }
+        function length(...items: string[]): number { return items.length; }
+        export function spread(value: string): number {
+            const items = [value];
+            items.push(value);
+            return length(...items);
+        }
+        ",
+    )
+    .unwrap();
+    let Some((out, _)) = run_project(
+        &project,
+        "mixed-array-helpers",
+        r#"
+        System.out.println((int) nts.gen.Program.index(true));
+        System.out.println((int) nts.gen.Program.index(false));
+        System.out.println((int) nts.gen.Program.extend());
+        System.out.println((int) nts.gen.Program.setValues());
+        System.out.println((int) nts.gen.Program.nullableAt(true));
+        System.out.println((int) nts.gen.Program.nullableAt(false));
+        System.out.println((int) nts.gen.Program.spread("a"));
+        "#,
+    ) else {
+        return;
+    };
+    assert_eq!(out, "1\n1\n2\n2\n2\n1\n2\n");
+}
+
+#[test]
+fn virtual_array_returns_use_the_layout_at_the_call_site() {
+    let project = crate::scratch::StdScratchDir::in_std_target("virtual-array-returns");
+    std::fs::write(
+        project.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("case.ts"),
+        r"
+        interface Identity { pass(a: string[]): string[]; }
+        class A implements Identity { pass(a: string[]): string[] { return a; } }
+        class B implements Identity { pass(a: string[]): string[] { return a; } }
+        export function work(flag: boolean) {
+            const x: Identity = flag ? new A() : new B();
+            const growing = ['a'];
+            growing.push('b');
+            return x.pass(['a']).length + 10 * x.pass(growing).length;
+        }
+        ",
+    )
+    .unwrap();
+    let Some((out, _)) = run_project_with_entry(
+        &project,
+        "virtual-array-returns",
+        r"
+        System.out.println((int) nts.gen.Program.work(true));
+        System.out.println((int) nts.gen.Program.work(false));
+        ",
+        Some("work"),
+    ) else {
+        return;
+    };
+    assert_eq!(out, "21\n21\n");
 }

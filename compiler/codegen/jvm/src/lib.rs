@@ -268,20 +268,6 @@ fn emit_program(
     }
     let mut pool = Pool::new();
     let mut diagnostics = foreign_classes_refused(program);
-    // An array that grows is a wrapper rather than a bare `double[]`, chosen
-    // whole-program because `hir::arrays_can_grow` is: one `push` anywhere and
-    // every array in the program needs a length beside its storage.
-    //
-    // This used to refuse such a program outright, on the plan's reasoning that
-    // the wrapper is a real cost and should be priced before it is built.
-    // Record 0088 priced it: **1.4% here against 4.02x on the native lane**,
-    // because the bare array was already this shape -- a `double[]` is a heap
-    // object with a header, and `xs[i]` is already a reference load, a bounds
-    // check against a field, and a load through it.
-    //
-    // The bare array stays for a program that never grows one. 1.4% is small
-    // and it is not nothing, and the AWFY rows -- which never `push` -- are the
-    // only comparison against hand-written Java this lane has.
     let program_class = body::program_class(package);
     let mut builder = ClassBuilder::new(&program_class, "java/lang/Object");
     builder.access = access::PUBLIC | access::SUPER | access::FINAL;
@@ -291,9 +277,10 @@ fn emit_program(
     // exports it, for the reason the C backend makes it `static`: a name
     // outside the program is a name something outside can collide with.
     for (at, global) in program.globals.iter().enumerate() {
-        let Some(descriptor) =
-            types::descriptor(types::Shape::packaged(program, package), &global.ty)
-        else {
+        let Some(descriptor) = types::descriptor(
+            types::Shape::packaged(program, package).global(at),
+            &global.ty,
+        ) else {
             diagnostics.push(Diagnostic::error(
                 "NTS4002",
                 format!(
@@ -1314,8 +1301,9 @@ fn typed_entry(
     let params = func
         .params
         .iter()
+        .enumerate()
         .skip(1)
-        .map(|param| types::vtype(shape, &param.ty))
+        .map(|(index, param)| types::vtype(shape.parameter(func, index), &param.ty))
         .collect::<Option<Vec<_>>>()?;
     let member = hierarchy::declared_member(program, signature, slot)
         .ok()?
@@ -2056,7 +2044,10 @@ fn naming_method(
     // A bound function's: `"bound "` and its target's, which is field 0,
     // where `lower_bind` stores it.
     let Some(descriptor) = layout.fields.first().and_then(|field| {
-        types::field_descriptor(types::Shape::packaged(program, package), &field.ty)
+        types::field_descriptor(
+            types::Shape::packaged(program, package).field(layout, 0),
+            &field.ty,
+        )
     }) else {
         return Err(Diagnostic::error(
             "NTS4009",
@@ -3110,7 +3101,8 @@ fn generic_signature(
     let shape = types::Shape::packaged(program, package);
     let mut rendered = String::from("(");
     let mut interesting = false;
-    for param in &func.params {
+    for (index, param) in func.params.iter().enumerate() {
+        let shape = shape.parameter(func, index);
         let plain = if entry {
             types::entry_descriptor(shape, &param.ty)?
         } else {
@@ -3125,6 +3117,7 @@ fn generic_signature(
         }
     }
     rendered.push(')');
+    let shape = shape.returned(func);
     match types::parameterised(shape, &func.return_type) {
         Some(generic) => {
             interesting = true;
@@ -3647,9 +3640,11 @@ fn dispatch_forwarders(
         }
 
         let mut locals = vec![VType::Object(types::class_name(package, layout))];
-        for param in target.params.iter().skip(1) {
-            let Some(vtype) = types::vtype(types::Shape::packaged(program, package), &param.ty)
-            else {
+        for (index, param) in target.params.iter().enumerate().skip(1) {
+            let Some(vtype) = types::vtype(
+                types::Shape::packaged(program, package).parameter(target, index),
+                &param.ty,
+            ) else {
                 return Err(Diagnostic::error(
                     "NTS4008",
                     format!("`{func_name}` takes a parameter with no representation"),
@@ -3858,10 +3853,11 @@ fn member_forwarders(
         let mut locals = vec![VType::Object(class.clone())];
         let mut slots = 1u16;
         let mut ok = true;
-        for param in &func.params[1..] {
-            let (Some(vtype), Some(kind)) =
-                (types::vtype(shape, &param.ty), types::kind(&param.ty))
-            else {
+        for (index, param) in func.params.iter().enumerate().skip(1) {
+            let (Some(vtype), Some(kind)) = (
+                types::vtype(shape.parameter(func, index), &param.ty),
+                types::kind(&param.ty),
+            ) else {
                 ok = false;
                 break;
             };
@@ -4021,7 +4017,13 @@ fn bridge_for(
         .get(declared..)
         .unwrap_or_default()
         .iter()
-        .map(|param| types::vtype(types::Shape::packaged(program, package), &param.ty))
+        .enumerate()
+        .map(|(index, param)| {
+            types::vtype(
+                types::Shape::packaged(program, package).parameter(overridden, declared + index),
+                &param.ty,
+            )
+        })
         .collect();
     if let Some(dropped) = dropped
         && narrows_return(package, program, descriptor, &inherited, dropped.len())
@@ -4125,9 +4127,9 @@ pub(crate) fn instance_descriptor(
     func: &nts_core::hir::Func,
 ) -> Option<String> {
     let mut params = Vec::with_capacity(func.params.len());
-    for param in func.params.iter().skip(1) {
+    for (index, param) in func.params.iter().enumerate().skip(1) {
         params.push(types::descriptor(
-            types::Shape::packaged(program, package),
+            types::Shape::packaged(program, package).parameter(func, index),
             &param.ty,
         )?);
     }
@@ -4135,7 +4137,10 @@ pub(crate) fn instance_descriptor(
     let borrowed: Vec<&str> = params.iter().map(String::as_str).collect();
     Some(nts_jvm_emitter::descriptor::method(
         &borrowed,
-        &types::return_descriptor(types::Shape::packaged(program, package), &func.return_type)?,
+        &types::return_descriptor(
+            types::Shape::packaged(program, package).returned(func),
+            &func.return_type,
+        )?,
     ))
 }
 
@@ -4403,13 +4408,17 @@ fn globals_to_write<'p>(
         .globals
         .iter()
         .enumerate()
-        .filter(|(_, global)| {
+        .filter(|(at, global)| {
             // Java's zero is `+0`, by its bits: `-0.0 != 0.0` is false, so a
             // global folded to `-0` -- test262's `var n_zero = -0;` -- went
             // unwritten and read `+0`, and `1 / n_zero` was `Infinity`.
             global.initial.to_bits() != 0.0f64.to_bits()
                 && !matches!(global.ty, nts_core::hir::HirType::Erased)
-                && types::descriptor(types::Shape::packaged(program, package), &global.ty).is_some()
+                && types::descriptor(
+                    types::Shape::packaged(program, package).global(*at),
+                    &global.ty,
+                )
+                .is_some()
         })
         .collect();
     // **An erased global's zero is `undefined`, and Java's is `null`.** The
@@ -4440,8 +4449,11 @@ fn write_globals(
 ) -> Result<(), Diagnostic> {
     for &(at, global) in interesting {
         let origin = global.origin.clone();
-        let descriptor = types::descriptor(types::Shape::packaged(program, package), &global.ty)
-            .ok_or_else(|| initializer_refusal(program, "an unrepresentable global initializer"))?;
+        let descriptor = types::descriptor(
+            types::Shape::packaged(program, package).global(at),
+            &global.ty,
+        )
+        .ok_or_else(|| initializer_refusal(program, "an unrepresentable global initializer"))?;
         match types::kind(&global.ty)
             .ok_or_else(|| initializer_refusal(program, "an unrepresentable global initializer"))?
         {

@@ -1,5 +1,5 @@
-//! One pre-counting memory graph. Stage 2 publishes diagnostics only: no
-//! allocator, counting pass or backend may consult this report yet.
+//! One pre-counting memory graph. Its diagnostic report is independent of
+//! the typed projections that use the graph's solved facts.
 //! The shared escaping-outcome primitive also seals entry conventions; that
 //! primitive computes neither memory homes nor per-value ownership.
 //!
@@ -7,7 +7,7 @@
 //! identity and semantic field identity, and weakly join all possible writes.
 //! In particular, a singleton *site* is never treated as a singleton instance.
 
-use super::{Memory, Program};
+use super::{Memory, Program, ValueId};
 
 mod build;
 mod census;
@@ -28,6 +28,95 @@ pub use report::{
     CaptureWrite, Edge, Frontier, FunctionSummary, Hold, Holder, LegacyAgreement, Outcome, Proof,
     Reached, Report, RetainedBytes, Retention, Root, Site, SlotFact, StoreVersion, Value,
 };
+
+/// The layouts of the arrays a storage position can hold. Joining both
+/// alternatives says nothing about whether either allocation can change size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrayGrowth {
+    #[default]
+    Fixed,
+    Growable,
+    Mixed,
+}
+
+impl ArrayGrowth {
+    #[must_use]
+    pub fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Mixed }
+    }
+}
+
+/// Array representations by final HIR function/value and storage position.
+/// A failed producer has no fixed-array witness.
+#[derive(Debug, Default)]
+pub struct ArrayGrowthFacts {
+    values: Vec<Vec<Option<ArrayGrowth>>>,
+    returns: Vec<Option<ArrayGrowth>>,
+    globals: Vec<Option<ArrayGrowth>>,
+    fields: std::collections::BTreeMap<(usize, usize), ArrayGrowth>,
+    failed: bool,
+}
+
+impl ArrayGrowthFacts {
+    #[must_use]
+    pub fn of(program: &Program) -> Self {
+        if program
+            .funcs
+            .iter()
+            .flat_map(|func| &func.values)
+            .any(|op| is_array(&op.ty))
+        {
+            build::array_growth(program, Limits::default())
+        } else {
+            Self::default()
+        }
+    }
+
+    fn observed(&self, growth: Option<ArrayGrowth>) -> ArrayGrowth {
+        growth.unwrap_or(if self.failed {
+            ArrayGrowth::Growable
+        } else {
+            ArrayGrowth::Fixed
+        })
+    }
+
+    #[must_use]
+    pub fn value(&self, function: usize, value: ValueId) -> ArrayGrowth {
+        self.observed(
+            self.values
+                .get(function)
+                .and_then(|row| row.get(value.0 as usize))
+                .copied()
+                .flatten(),
+        )
+    }
+
+    #[must_use]
+    pub fn returned(&self, function: usize) -> ArrayGrowth {
+        self.observed(self.returns.get(function).copied().flatten())
+    }
+
+    #[must_use]
+    pub fn global(&self, global: usize) -> ArrayGrowth {
+        self.observed(self.globals.get(global).copied().flatten())
+    }
+
+    #[must_use]
+    pub fn field(&self, layout: usize, field: usize) -> Option<ArrayGrowth> {
+        self.fields
+            .get(&(layout, field))
+            .copied()
+            .or(self.failed.then_some(ArrayGrowth::Growable))
+    }
+}
+
+fn is_array(ty: &super::HirType) -> bool {
+    match ty {
+        super::HirType::Managed(super::ManagedType::Array(_)) => true,
+        super::HirType::PossiblyUndefined(payload) => is_array(payload),
+        _ => false,
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {

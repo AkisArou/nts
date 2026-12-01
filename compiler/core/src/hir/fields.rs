@@ -670,12 +670,14 @@ fn allocated_length(func: &super::Func, analysis: &Analysis, value: super::Value
 }
 
 /// Runtime helpers that hand back the array they were given.
-const RETURNS_ITS_ARRAY: &[&str] = &[
+pub(super) const RETURNS_ITS_ARRAY: &[&str] = &[
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_fill_ref",
     "nts_array_fill_foreign",
     "nts_array_reverse",
+    "nts_array_reverse_ref",
+    "nts_array_sort_str",
 ];
 
 /// Whether two layouts put `field` at the same place, holding the same thing.

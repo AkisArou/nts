@@ -26,7 +26,7 @@
 //! `codegen/wasm/src/gc.rs` types a face other owners reach at its root and
 //! dispatches its reads.
 
-use nts_core::hir::{Field, HirType, Layout};
+use nts_core::hir::{Field, Layout};
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::class::access;
 use nts_jvm_emitter::code::Code;
@@ -282,14 +282,9 @@ fn held(
     owner: &Layout,
     at: usize,
 ) -> Option<String> {
-    let field = owner.fields.get(at)?;
-    let name = hierarchy::field_name(program, owner, at)?;
-    let ty = if plan.field(&types::class_name(package, owner), &name) {
-        HirType::Float { bits: 64 }
-    } else {
-        field.ty.clone()
-    };
-    types::field_descriptor(types::Shape::packaged(program, package), &ty)
+    let resolved = hierarchy::resolved_field(program, owner, at)?;
+    let widened = plan.field(&types::class_name(package, resolved.owner), resolved.name);
+    Some(crate::field_storage::plan(program, package, resolved, widened)?.descriptor)
 }
 
 /// The descriptor field `at` of split face `face` is read and written at
@@ -308,7 +303,9 @@ pub(crate) fn field_descriptor(
     at: u32,
 ) -> Option<String> {
     let owner = hierarchy::declares_field(program, face, at as usize);
-    held(program, package, plan, owner, at as usize)
+    let shape = types::Shape::packaged(program, package);
+    crate::field_storage::array_accessor_descriptor(shape, face, at)
+        .or_else(|| held(program, package, plan, owner, at as usize))
 }
 
 /// Every method a split face's interface declares: its slots, then a getter
@@ -819,10 +816,16 @@ fn plain_field_body(
             origin,
         );
     };
-    // The one difference two holders of one field can have: the widen plan
-    // holding it as a `double` in one class and not the other.
+    // The face can join distinct array layouts without changing either
+    // holder's field. A write narrows to the receiving holder's descriptor.
+    let shared_array = wanted == "Ljava/lang/Object;"
+        && matches!(
+            &face.fields[at as usize].ty,
+            nts_core::hir::HirType::Managed(nts_core::hir::ManagedType::Array(_))
+        );
     let (into, out) = match (have.as_str(), wanted.as_str()) {
         (h, w) if h == w => (None, None),
+        (_, _) if shared_array => (None, None),
         ("D", "I") => (Some(insn::I2D), Some(insn::D2I)),
         ("I", "D") => (Some(insn::D2I), Some(insn::I2D)),
         _ => {
@@ -854,6 +857,9 @@ fn plain_field_body(
     code.load(origin, Kind::Ref, 0);
     if writes {
         code.load(origin, kind_of(&wanted), 1);
+        if shared_array && have != wanted {
+            code.check_cast(origin, pool, &have);
+        }
         if let Some(opcode) = into {
             code.convert(origin, opcode, kind_of(&wanted), kind_of(&have));
         }

@@ -315,6 +315,15 @@ public final class NtsArrayL {
         }
     }
 
+    /** A fixed snapshot and order tape have exactly the slots the sort wrote. */
+    public static void sortWriteback(NtsArrayL target, Object[] snapshot, int[] order) {
+        for (int i = 0; i < snapshot.length; i++) {
+            Object value = snapshot[order[i]];
+            if (i < target.length) target.items[i] = value;
+            else push(target, value);
+        }
+    }
+
     public static NtsArrayL reverse(NtsArrayL a) {
         Object[] items = a.items;
         for (int i = 0, j = a.length - 1; i < j; i++, j--) {

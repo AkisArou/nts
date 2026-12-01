@@ -527,18 +527,13 @@ pub fn is_callback_interface(descriptor: &str) -> bool {
     })
 }
 
-/// The program a backend is rendering, and the one whole-program fact that
-/// changes how a type is spelled.
-///
-/// A struct rather than two parameters because `grows` is not a property of the
-/// *type* -- `number[]` is a `[D` in one program and an `NtsArrayD` in another,
-/// and which it is depends on whether anything, anywhere, calls `push`. Passing
-/// the program without it made that decision unavailable at the only place it
-/// could be made.
+pub(crate) use nts_core::hir::memory::ArrayGrowth;
+
+/// A descriptor's program and the array representation of its position.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape<'a> {
     pub program: &'a JvmProgram<'a>,
-    pub grows: bool,
+    pub(crate) array_growth: ArrayGrowth,
     /// The package generated classes land in, as a binary-name prefix.
     ///
     /// **A whole-program fact that changes a type's spelling, which is what
@@ -563,16 +558,43 @@ impl<'a> Shape<'a> {
     pub fn packaged(program: &'a JvmProgram<'a>, package: &'a str) -> Self {
         Self {
             program,
-            grows: nts_core::hir::arrays_can_grow(program),
+            array_growth: ArrayGrowth::Fixed,
             package,
         }
     }
-}
 
-/// The wrapper class for an array of this element type.
-fn growable(shape: Shape<'_>, element: &HirType) -> Option<String> {
-    let _ = shape;
-    Some(nts_jvm_emitter::descriptor::object(wrapper(element)?))
+    pub(crate) fn array(self, array_growth: ArrayGrowth) -> Self {
+        Self {
+            array_growth,
+            ..self
+        }
+    }
+
+    pub(crate) fn value(self, func: &nts_core::hir::Func, value: nts_core::hir::ValueId) -> Self {
+        let growth = self
+            .program
+            .function_index(func)
+            .map_or(ArrayGrowth::Fixed, |at| {
+                self.program.arrays.value(at, value)
+            });
+        self.array(growth)
+    }
+
+    pub(crate) fn parameter(self, func: &nts_core::hir::Func, index: usize) -> Self {
+        self.array(self.program.array_parameter(func, index))
+    }
+
+    pub(crate) fn returned(self, func: &nts_core::hir::Func) -> Self {
+        self.array(self.program.array_return(func))
+    }
+
+    pub(crate) fn global(self, index: usize) -> Self {
+        self.array(self.program.arrays.global(index))
+    }
+
+    pub(crate) fn field(self, owner: &Layout, at: usize) -> Self {
+        self.array(self.program.array_field(owner, at))
+    }
 }
 
 /// The wrapper class for a growable array of this element type.
@@ -947,32 +969,17 @@ pub fn descriptor(shape: Shape<'_>, ty: &HirType) -> Option<String> {
         // how to read the value back. Not a monomorphization.
         HirType::Managed(ManagedType::Promise(_)) => PROMISE_DESCRIPTOR.to_owned(),
         HirType::Managed(ManagedType::Template) => TEMPLATE_DESCRIPTOR.to_owned(),
-        // A bare JVM array, which is what a Java programmer writes and what the
-        // hand-written reference will use. `arraylength` is one instruction,
-        // the bounds check is mandatory *and* eliminated in a counted loop, and
-        // there is no header to lay out.
-        //
-        // Only correct for a program where no array grows: a Java array cannot,
-        // so a growing one needs an object with a `double[]` and a length
-        // inside it. `emit` refuses such a program whole, which is the right
-        // granularity because `arrays_can_grow` is a whole-program property.
-        HirType::Managed(ManagedType::Array(element)) => {
-            if shape.grows {
-                // Whole-program: one `push` anywhere puts every array behind a
-                // wrapper, because an array that grows cannot keep its elements
-                // inline after its own header without moving.
-                //
-                // Record 0088 measured that at **1.4%** here against **4.02x**
-                // on the native lane, so the refusal this replaces was worth
-                // having until the number existed and is not worth having now.
-                // The bare array stays for a program that never grows one,
-                // because 1.4% on the AWFY rows is 1.4% off the only comparison
-                // this lane exists to make.
-                growable(shape, element)?
-            } else {
-                nts_jvm_emitter::descriptor::array_of(&descriptor(shape, element)?)
+        HirType::Managed(ManagedType::Array(element)) => match shape.array_growth {
+            ArrayGrowth::Fixed => nts_jvm_emitter::descriptor::array_of(&field_descriptor(
+                shape.array(ArrayGrowth::Mixed),
+                element,
+            )?),
+            ArrayGrowth::Growable => nts_jvm_emitter::descriptor::object(wrapper(element)?),
+            ArrayGrowth::Mixed => {
+                field_descriptor(shape.array(ArrayGrowth::Mixed), element)?;
+                "Ljava/lang/Object;".to_owned()
             }
-        }
+        },
         // A window onto a buffer, and a *different class per element* -- which
         // is the one place this backend's shape differs from `runtime/c`'s,
         // where one `NtsView` struct carries a kind. The C header says why the
@@ -1119,19 +1126,9 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
             HirType::Managed(ManagedType::Promise(_)) => VType::Object(PROMISE.to_owned()),
             HirType::Managed(ManagedType::String) => VType::Object(STRING.to_owned()),
             HirType::Managed(ManagedType::Template) => VType::Object(TEMPLATE.to_owned()),
-            // An array's *class* constant is named by its descriptor rather
-            // than by an internal name: `[D`, not `D` and not `L[D;`. That is
-            // true of a **bare** array only -- a growable one is an ordinary
-            // class and wants its internal name, and passing the descriptor
-            // there is `ClassFormatError: Illegal class name
-            // "Lnts/rt/NtsArrayD;"` at load.
-            HirType::Managed(ManagedType::Array(element)) if shape.grows => {
-                // The same answer `growable` gives, from the same function --
-                // a second copy of "which wrapper" is exactly the drift that
-                // put `NtsArrayD.pop` where an `NtsValue` was wanted.
-                VType::Object(wrapper(element)?.to_owned())
+            HirType::Managed(ManagedType::Array(_)) => {
+                nts_jvm_emitter::descriptor::verification_type(&descriptor(shape, ty)?)?
             }
-            HirType::Managed(ManagedType::Array(_)) => VType::Object(descriptor(shape, ty)?),
             // The class, not the descriptor: a view is an ordinary object, so
             // this is the `Array`-when-growable case rather than the bare-array
             // one, and passing `Lnts/rt/NtsViewU8;` here is the
@@ -1440,6 +1437,18 @@ mod tests {
             None,
             "a field may not be declared `V`: JVMS 4.3.2"
         );
+        let program = empty();
+        let jvm = JvmProgram::new(&program);
+        let array_of_void = HirType::Managed(ManagedType::Array(Box::new(HirType::Void)));
+        for growth in [
+            ArrayGrowth::Fixed,
+            ArrayGrowth::Growable,
+            ArrayGrowth::Mixed,
+        ] {
+            let shape = Shape::of(&jvm).array(growth);
+            assert_eq!(descriptor(shape, &array_of_void), None);
+            assert_eq!(vtype(shape, &array_of_void), None);
+        }
         let double = HirType::Float { bits: 64 };
         assert_eq!(
             field_descriptor(Shape::of(&JvmProgram::new(&empty())), &double).as_deref(),

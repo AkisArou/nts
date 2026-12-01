@@ -12,13 +12,19 @@
 
 use std::ops::Deref;
 
-use nts_core::hir::{Layout, Program};
+use nts_core::hir::{
+    Callee, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId,
+    memory::{ArrayGrowth, ArrayGrowthFacts},
+};
 use nts_semantic_schema::TypeId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
 pub struct JvmProgram<'a> {
     program: &'a Program,
+    pub(crate) arrays: ArrayGrowthFacts,
+    array_signatures: Vec<ArraySignature>,
+    array_fields: FxHashMap<(usize, usize), ArrayGrowth>,
     /// The first physical layout for each semantic type, shared by JVM facts.
     by_type: FxHashMap<TypeId, usize>,
     pub(crate) bases: crate::hierarchy::Bases,
@@ -252,8 +258,13 @@ impl<'a> JvmProgram<'a> {
         }
         let published = crate::entry::published(program);
         let implementation_names = crate::entry::implementation_names(program, &published);
+        let arrays = ArrayGrowthFacts::of(program);
+        let array_signatures = array_signatures(program, &arrays, &selectors);
         let mut facts = Self {
             program,
+            arrays,
+            array_signatures,
+            array_fields: FxHashMap::default(),
             by_type,
             bases: crate::hierarchy::Bases::default(),
             strings: crate::builder::Plan::new(program),
@@ -275,6 +286,7 @@ impl<'a> JvmProgram<'a> {
         };
         facts.bases = crate::hierarchy::Bases::new(&facts);
         facts.fields = crate::hierarchy::Fields::new(&facts);
+        facts.array_fields = facts.array_field_storage();
         facts.positional = facts.positional_accesses();
         facts.declared = facts.declared_ancestry();
         facts.settle_faces();
@@ -643,6 +655,74 @@ impl<'a> JvmProgram<'a> {
         self.program
     }
 
+    pub(crate) fn function_index(&self, func: &Func) -> Option<usize> {
+        let range = self.program.funcs.as_ptr_range();
+        let at = std::ptr::from_ref(func);
+        range
+            .contains(&at)
+            .then(|| (at as usize - range.start as usize) / std::mem::size_of::<Func>())
+    }
+
+    pub(crate) fn array_parameter(&self, func: &Func, slot: usize) -> ArrayGrowth {
+        self.function_index(func)
+            .and_then(|at| {
+                self.array_signatures[at]
+                    .parameters
+                    .get(slot)
+                    .copied()
+                    .flatten()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn array_return(&self, func: &Func) -> ArrayGrowth {
+        self.function_index(func)
+            .and_then(|at| self.array_signatures[at].returned)
+            .unwrap_or_default()
+    }
+
+    fn array_field_storage(&self) -> FxHashMap<(usize, usize), ArrayGrowth> {
+        let mut fields = FxHashMap::default();
+        for (index, layout) in self.program.layouts.iter().enumerate() {
+            for (at, field) in layout.fields.iter().enumerate() {
+                if matches!(field.ty, HirType::Managed(ManagedType::Array(_)))
+                    && let Some(growth) = self.arrays.field(index, at)
+                    && let Some(owner) =
+                        self.index(crate::hierarchy::declares_field(self, layout, at))
+                {
+                    fields
+                        .entry((owner, at))
+                        .and_modify(|earlier: &mut ArrayGrowth| *earlier = earlier.join(growth))
+                        .or_insert(growth);
+                }
+            }
+        }
+        fields
+    }
+
+    fn observed_array_field(&self, layout: &Layout, at: usize) -> Option<ArrayGrowth> {
+        let owner = crate::hierarchy::declares_field(self, layout, at);
+        self.array_fields.get(&(self.index(owner)?, at)).copied()
+    }
+
+    pub(crate) fn array_field(&self, owner: &Layout, at: usize) -> ArrayGrowth {
+        self.observed_array_field(owner, at).unwrap_or_default()
+    }
+
+    pub(crate) fn array_accessor(&self, face: &Layout, at: u32) -> ArrayGrowth {
+        let own = self.observed_array_field(face, at as usize);
+        self.index(face)
+            .and_then(|index| self.members.get(&index))
+            .into_iter()
+            .flatten()
+            .map(|&holder| &self.program.layouts[holder])
+            .filter(|holder| crate::split_faces::positional(holder, face, at).is_some())
+            .filter_map(|holder| self.observed_array_field(holder, at as usize))
+            .chain(own)
+            .reduce(ArrayGrowth::join)
+            .unwrap_or_default()
+    }
+
     /// `layout`'s index in the program's layouts, if it is one of them.
     #[must_use]
     pub fn index(&self, layout: &Layout) -> Option<usize> {
@@ -759,6 +839,119 @@ impl Deref for JvmProgram<'_> {
     }
 }
 
+#[derive(Debug)]
+struct ArraySignature {
+    parameters: Vec<Option<ArrayGrowth>>,
+    returned: Option<ArrayGrowth>,
+}
+
+/// A dispatch member's descriptor is a contract across its declaration and
+/// implementations. Its representation joins at each array position.
+fn array_signatures(
+    program: &Program,
+    facts: &ArrayGrowthFacts,
+    selectors: &FxHashMap<u32, (&str, Option<TypeId>)>,
+) -> Vec<ArraySignature> {
+    let array = |ty: &HirType| matches!(ty, HirType::Managed(ManagedType::Array(_)));
+    let mut signatures: Vec<_> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(at, func)| {
+            let mut parameters = vec![None; func.params.len()];
+            if !func.abstract_declaration {
+                for (index, op) in func.values.iter().enumerate() {
+                    if let OpKind::Param(slot) = op.kind
+                        && array(&op.ty)
+                        && let Some(parameter) = parameters.get_mut(slot as usize)
+                    {
+                        *parameter = Some(
+                            facts
+                                .value(at, ValueId(u32::try_from(index).expect("HIR value index"))),
+                        );
+                    }
+                }
+            }
+            let returned = (!func.abstract_declaration && array(&func.return_type))
+                .then(|| facts.returned(at));
+            ArraySignature {
+                parameters,
+                returned,
+            }
+        })
+        .collect();
+    let by_name: FxHashMap<_, _> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(at, func)| (func.name.as_str(), at))
+        .collect();
+    let mut groups = program.slot_targets();
+    for (&slot, &(name, _)) in selectors {
+        if let Some(&target) = by_name.get(name) {
+            groups.entry(slot).or_default().push(target);
+        }
+    }
+    for func in &program.funcs {
+        for op in &func.values {
+            if let OpKind::Call {
+                callee: Callee::Virtual { slot, declared },
+                ..
+            } = &op.kind
+                && let Some(&target) = by_name.get(declared.as_str())
+            {
+                groups.entry(*slot).or_default().push(target);
+            }
+        }
+    }
+    for targets in groups.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    loop {
+        let mut changed = false;
+        for targets in groups.values() {
+            let slots = targets
+                .iter()
+                .map(|&at| signatures[at].parameters.len())
+                .max()
+                .unwrap_or(0);
+            for slot in 0..slots {
+                let growth = targets
+                    .iter()
+                    .filter_map(|&at| signatures[at].parameters.get(slot).copied().flatten())
+                    .reduce(ArrayGrowth::join);
+                if let Some(growth) = growth {
+                    for &at in targets {
+                        if program.funcs[at]
+                            .params
+                            .get(slot)
+                            .is_some_and(|param| array(&param.ty))
+                        {
+                            let entry = &mut signatures[at].parameters[slot];
+                            changed |= entry.replace(growth) != Some(growth);
+                        }
+                    }
+                }
+            }
+            let returned = targets
+                .iter()
+                .filter_map(|&at| signatures[at].returned)
+                .reduce(ArrayGrowth::join);
+            if let Some(growth) = returned {
+                for &at in targets {
+                    if array(&program.funcs[at].return_type) {
+                        changed |= signatures[at].returned.replace(growth) != Some(growth);
+                    }
+                }
+            }
+        }
+        if !changed {
+            return signatures;
+        }
+    }
+}
+
 /// Read protocol membership from existing owned slot and generator facts once.
 fn protocol_slots(program: &Program, selectors: impl Iterator<Item = u32>) -> FxHashSet<usize> {
     let mut slots: FxHashSet<usize> = selectors
@@ -834,6 +1027,62 @@ fn public_global_spellings(program: &Program) -> Vec<String> {
 #[cfg(test)]
 mod member_contract_tests {
     use super::*;
+
+    #[test]
+    fn a_growing_alias_keeps_a_same_typed_sibling_bare() {
+        let project = crate::scratch::ScratchDir::in_target("jvm-array-layouts");
+        let config = project.join("tsconfig.json");
+        std::fs::write(
+            &config,
+            r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+        )
+        .expect("write project configuration");
+        std::fs::write(
+            project.join("case.ts"),
+            r#"
+            function throughAlias(array: string[]): string[] { return array; }
+            export function fixed(): string[] { return ["fixed", "sibling"]; }
+            export function resized(): string[] {
+                const array = ["before"];
+                const alias = throughAlias(array);
+                alias[alias.length] = "append";
+                return array;
+            }
+            export function joined(original: boolean): string {
+                const array = original ? fixed() : resized();
+                return array[0]! + array.length;
+            }
+        "#,
+        )
+        .expect("write array layout control");
+        let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .expect("capture array layout control");
+        assert!(!snapshot.has_errors());
+        let prepared = crate::test_common::prepare(&snapshot).expect("valid HIR");
+        let emitted = crate::emit(&prepared.program);
+        assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+        let class = emitted
+            .classes
+            .iter()
+            .find(|class| class.binary_name == "nts/gen/Program")
+            .expect("program class");
+        let class =
+            nts_jvm_emitter::read::class_file(&class.bytes).expect("read the emitted class");
+        for (name, descriptor) in [
+            ("fixed", "()[Ljava/lang/String;"),
+            ("resized", "()Lnts/rt/NtsArrayL;"),
+        ] {
+            assert!(
+                class
+                    .methods
+                    .iter()
+                    .any(|method| method.name == name && method.descriptor == descriptor),
+                "{name} must have descriptor {descriptor}"
+            );
+        }
+    }
 
     #[test]
     fn private_global_names_keep_identity_across_order_and_insertion() {

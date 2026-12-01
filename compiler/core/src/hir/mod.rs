@@ -4550,13 +4550,9 @@ fn store_names_a_slot_that_exists(func: &Func, array: ValueId, index: ValueId) -
     let OpKind::ArrayNew { length, .. } = func.values[array.0 as usize].kind else {
         return false;
     };
-    let OpKind::ConstFloat(allocated) = func.values[length.0 as usize].kind else {
-        return false;
-    };
-    matches!(
-        func.values[index.0 as usize].kind,
-        OpKind::ConstFloat(at) if at >= 0.0 && at < allocated
-    )
+    holes::constant_length(func, length)
+        .zip(holes::constant_length(func, index))
+        .is_some_and(|(allocated, at)| at < allocated)
 }
 
 /// Whether an array's allocated length is still its length.
@@ -4880,6 +4876,25 @@ fn changes_array_length(name: &str) -> bool {
     ]
     .iter()
     .any(|family| name.starts_with(family))
+}
+
+/// The array a length-changing operation mutates. The result of a helper can
+/// be a scalar, a removed element, or an alias of this receiver.
+fn resized_array(func: &Func, kind: &OpKind) -> Option<ValueId> {
+    match kind {
+        OpKind::ArraySet { array, .. } if store_may_grow(func, kind) => Some(*array),
+        OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            ..
+        } if changes_array_length(name)
+            || sets_length(name)
+            || name.starts_with("nts_array_extend") =>
+        {
+            args.first().copied()
+        }
+        _ => None,
+    }
 }
 
 /// Whether a runtime helper writes every slot of the array it is handed: a

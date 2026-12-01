@@ -14,7 +14,7 @@ use super::report::{
 };
 use super::retention;
 use super::summary::Summary;
-use super::{Home, Limits, Multiplicity, Reason, SiteId, Storage};
+use super::{ArrayGrowth, ArrayGrowthFacts, Home, Limits, Multiplicity, Reason, SiteId, Storage};
 
 #[cfg(test)]
 #[path = "build/outcome_tests.rs"]
@@ -2473,6 +2473,12 @@ struct Allocation {
     fallback: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    MemoryReport,
+    ArrayLayout,
+}
+
 struct Builder<'p> {
     program: &'p Program,
     limits: Limits,
@@ -2512,10 +2518,27 @@ struct Builder<'p> {
     /// Every literal, template and static closure: never freed, no counted
     /// fields, so one object serves them all without costing alias precision.
     immortal: Option<Object>,
+    purpose: Purpose,
 }
 
 pub(super) fn analyze(program: &Program, limits: Limits) -> Report {
+    let mut build = solved(program, limits, Purpose::MemoryReport);
+    let start = build.graph.work;
+    build.effects();
+    build
+        .stages
+        .push(("effects".to_owned(), build.graph.work - start));
+    build.finish()
+}
+
+fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
     let mut build = Builder::new(program, limits);
+    build.purpose = purpose;
+    if purpose == Purpose::ArrayLayout {
+        // A summary gives callers the relevant heap effects, but emission
+        // also names the representation of the values inside its body.
+        build.summaries.fill(None);
+    }
     let outside = if build.invalid_input {
         // Invalid input cannot enter a root resolver that reads its operands.
         // The unseen-body walk below still inventories every actual function.
@@ -2556,12 +2579,245 @@ pub(super) fn analyze(program: &Program, limits: Limits) -> Report {
     build
         .stages
         .push(("propagation".to_owned(), build.graph.work - start));
-    let start = build.graph.work;
-    build.effects();
     build
-        .stages
-        .push(("effects".to_owned(), build.graph.work - start));
-    build.finish()
+}
+
+pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFacts {
+    let build = solved(program, limits, Purpose::ArrayLayout);
+    if build.graph.failure.is_some() {
+        return ArrayGrowthFacts {
+            failed: true,
+            ..ArrayGrowthFacts::default()
+        };
+    }
+
+    let graph = &build.graph;
+    let resized = resized_objects(&build);
+
+    // Each emitted allocation instruction has one layout, including when
+    // only one calling context reaches the resize.
+    let mut sites = BTreeSet::new();
+    for &object in &resized {
+        for &member in graph.class_members(object) {
+            if let Some(site) = graph.objects[member].site {
+                let allocation = &build.allocations[site];
+                sites.insert((
+                    build.contexts[allocation.context].function,
+                    allocation.id.value,
+                ));
+            }
+        }
+    }
+    let classify_object = |object| {
+        if resized.contains(&object) {
+            return ArrayGrowth::Growable;
+        }
+        graph
+            .class_members(object)
+            .iter()
+            .map(|&member| {
+                if graph.objects[member].site.is_some_and(|site| {
+                    let allocation = &build.allocations[site];
+                    sites.contains(&(
+                        build.contexts[allocation.context].function,
+                        allocation.id.value,
+                    ))
+                }) {
+                    ArrayGrowth::Growable
+                } else {
+                    ArrayGrowth::Fixed
+                }
+            })
+            .reduce(ArrayGrowth::join)
+            .unwrap_or_default()
+    };
+    let object_growth: BTreeMap<_, _> = (0..graph.objects.len())
+        .filter(|&object| graph.representative(object) == object)
+        .map(|object| (object, classify_object(object)))
+        .collect();
+    let growth = |node: Node| {
+        graph.values[node]
+            .objects
+            .iter()
+            .copied()
+            .map(|object| object_growth[&object])
+            .reduce(ArrayGrowth::join)
+    };
+    let mut facts = ArrayGrowthFacts {
+        values: program
+            .funcs
+            .iter()
+            .map(|func| vec![None; func.values.len()])
+            .collect(),
+        returns: vec![None; program.funcs.len()],
+        globals: build.globals.iter().map(|&node| growth(node)).collect(),
+        fields: array_fields(&build, growth),
+        ..ArrayGrowthFacts::default()
+    };
+    for body in &build.contexts {
+        for (&id, &node) in &body.values {
+            let entry = &mut facts.values[body.function][id.0 as usize];
+            let op = program.funcs[body.function].value(id);
+            if matches!(op.kind, OpKind::ArrayNew { .. }) {
+                *entry = Some(if sites.contains(&(body.function, id.0)) {
+                    ArrayGrowth::Growable
+                } else {
+                    ArrayGrowth::Fixed
+                });
+            } else if super::is_array(&op.ty)
+                && let Some(layout) = growth(node)
+            {
+                *entry = Some(entry.map_or(layout, |earlier| layout.join(earlier)));
+            }
+        }
+        if let Some(layout) = growth(body.result) {
+            let entry = &mut facts.returns[body.function];
+            *entry = Some(entry.map_or(layout, |earlier| layout.join(earlier)));
+        }
+    }
+    facts
+}
+
+fn array_fields(
+    build: &Builder<'_>,
+    growth: impl Fn(Node) -> Option<ArrayGrowth>,
+) -> BTreeMap<(usize, usize), ArrayGrowth> {
+    let fields: Vec<Vec<_>> = build
+        .program
+        .layouts
+        .iter()
+        .map(|layout| {
+            layout
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| super::is_array(&field.ty))
+                .map(|(index, _)| index)
+                .collect()
+        })
+        .collect();
+    let layout_of = |ty: &HirType| {
+        let HirType::Managed(ManagedType::Object(ty)) = ty else {
+            return None;
+        };
+        build
+            .layouts
+            .get(ty)
+            .copied()
+            .filter(|&at| !fields[at].is_empty())
+    };
+    // Project the fields of each actual allocation. Structural views can name
+    // its fields without changing the class that holds them.
+    let mut receivers: BTreeSet<_> = build
+        .allocations
+        .iter()
+        .filter_map(|allocation| {
+            if allocation.backing {
+                return None;
+            }
+            let func = &build.program.funcs[build.contexts[allocation.context].function];
+            let layout = layout_of(&func.value(ValueId(allocation.id.value)).ty)?;
+            Some((layout, build.graph.representative(allocation.object)))
+        })
+        .collect();
+    // Values supplied by an outside caller have no allocation site. The
+    // layouts in which the graph observes them still own physical storage.
+    let outside: BTreeSet<_> = build
+        .graph
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object.site.is_none())
+        .map(|(object, _)| build.graph.representative(object))
+        .collect();
+    for body in &build.contexts {
+        let func = &build.program.funcs[body.function];
+        for (&id, &node) in &body.values {
+            if let Some(layout) = layout_of(&func.value(id).ty) {
+                receivers.extend(
+                    build.graph.values[node]
+                        .objects
+                        .intersection(&outside)
+                        .map(|&object| (layout, object)),
+                );
+            }
+        }
+    }
+    let mut projected = BTreeMap::new();
+    for (layout, object) in receivers {
+        for &field in &fields[layout] {
+            let slot = &build.field_slots[layout][field];
+            if let Some(layout_growth) = build
+                .graph
+                .slots
+                .get(&(object, slot.clone()))
+                .and_then(|&node| growth(node))
+            {
+                projected
+                    .entry((layout, field))
+                    .and_modify(|earlier: &mut ArrayGrowth| *earlier = earlier.join(layout_growth))
+                    .or_insert(layout_growth);
+            }
+        }
+    }
+    projected
+}
+
+fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
+    let graph = &build.graph;
+    let program = build.program;
+    let mut resized = BTreeSet::new();
+    let mut opaque = BTreeSet::new();
+    for (context, body) in build.contexts.iter().enumerate() {
+        let func = &program.funcs[body.function];
+        for (&id, &node) in &body.values {
+            let op = &func.value(id).kind;
+            if let Some(array) = super::super::resized_array(func, op) {
+                resized.extend(
+                    graph.values[build.value(context, array)]
+                        .objects
+                        .iter()
+                        .copied(),
+                );
+            }
+            if let OpKind::Call { callee, args, .. } = op
+                && graph
+                    .unknown_events
+                    .contains_key(&super::events::Origin { context, value: id })
+                && !matches!(callee, Callee::External(name) if super::super::runtime::raising(name).is_some())
+            {
+                for arg in args {
+                    opaque.extend(
+                        graph.values[build.value(context, *arg)]
+                            .objects
+                            .iter()
+                            .copied(),
+                    );
+                }
+                opaque.extend(graph.values[node].objects.iter().copied());
+            }
+        }
+    }
+    let mut contained: BTreeMap<Object, Vec<Node>> = BTreeMap::new();
+    for ((object, _), &node) in &graph.slots {
+        contained
+            .entry(graph.representative(*object))
+            .or_default()
+            .push(node);
+    }
+    let mut pending: Vec<_> = opaque.iter().copied().collect();
+    while let Some(object) = pending.pop() {
+        for &node in contained.get(&object).into_iter().flatten() {
+            for &child in &graph.values[node].objects {
+                if opaque.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    resized.extend(opaque);
+
+    resized
 }
 
 struct CallGraph<'p> {
@@ -2708,21 +2964,17 @@ fn slot_names(program: &Program) -> Vec<Vec<Slot>> {
     program
         .layouts
         .iter()
-        .map(|layout| {
-            layout
-                .fields
-                .iter()
-                .map(|field| {
-                    let owner = if matches!(field.name, super::super::PropertyKey::Private(_)) {
-                        field.declared_by
-                    } else {
-                        None
-                    };
-                    Slot::Field(format!("{:?}@{owner:?}", field.name))
-                })
-                .collect()
-        })
+        .map(|layout| layout.fields.iter().map(field_slot).collect())
         .collect()
+}
+
+fn field_slot(field: &super::super::Field) -> Slot {
+    let owner = if matches!(field.name, super::super::PropertyKey::Private(_)) {
+        field.declared_by
+    } else {
+        None
+    };
+    Slot::Field(format!("{:?}@{owner:?}", field.name))
 }
 
 fn parameters(
@@ -3026,6 +3278,7 @@ impl<'p> Builder<'p> {
             invalid_input: index.invalid_input,
             block: None,
             immortal: None,
+            purpose: Purpose::MemoryReport,
         };
         build.summaries = program
             .funcs
@@ -3638,6 +3891,43 @@ impl<'p> Builder<'p> {
                     self.opaque(context, id, &[*object, *value], "unresolved field write");
                 }
             }
+            OpKind::SharedFieldGet { value, arms, field }
+                if self.purpose == Purpose::ArrayLayout =>
+            {
+                for ty in arms {
+                    if let Some(slot) =
+                        self.field(&HirType::Managed(ManagedType::Object(*ty)), *field)
+                    {
+                        self.graph.load(self.value(context, *value), slot, into);
+                    }
+                }
+            }
+            OpKind::OpenFieldGet { object, arms } if self.purpose == Purpose::ArrayLayout => {
+                for arm in arms {
+                    if let Some(slot) =
+                        self.field(&HirType::Managed(ManagedType::Object(arm.ty)), arm.field)
+                    {
+                        self.graph.load(self.value(context, *object), slot, into);
+                    }
+                }
+            }
+            OpKind::OpenFieldSet {
+                object,
+                arms,
+                value,
+            } if self.purpose == Purpose::ArrayLayout => {
+                for arm in arms {
+                    if let Some(slot) =
+                        self.field(&HirType::Managed(ManagedType::Object(arm.ty)), arm.field)
+                    {
+                        self.graph.store(
+                            self.value(context, *object),
+                            slot,
+                            self.value(context, *value),
+                        );
+                    }
+                }
+            }
             OpKind::ArrayGet { array, .. } => {
                 self.graph
                     .load(self.value(context, *array), Slot::Elements, into);
@@ -3658,6 +3948,28 @@ impl<'p> Builder<'p> {
                     super::super::array_write_may_grow(function, *array);
             }
             OpKind::Call { callee, args, .. } => self.call(context, id, callee, args, repeated),
+            OpKind::Suspend { frame, resume, .. } if self.purpose == Purpose::ArrayLayout => {
+                self.call(
+                    context,
+                    id,
+                    &Callee::Direct(resume.clone()),
+                    &[*frame],
+                    repeated,
+                );
+            }
+            OpKind::PromiseSubscribe { reaction, slot, .. }
+                if self.purpose == Purpose::ArrayLayout
+                    && let Some(target) =
+                        self.reaction_target(&function.value(*reaction).ty, *slot) =>
+            {
+                self.call(
+                    context,
+                    id,
+                    &Callee::Direct(target.to_owned()),
+                    &[*reaction],
+                    repeated,
+                );
+            }
             OpKind::Suspend { promise, frame, .. } => {
                 self.contexts[context].effects.suspension = true;
                 let held: Vec<ValueId> = promise.iter().copied().chain([*frame]).collect();
@@ -3757,6 +4069,15 @@ impl<'p> Builder<'p> {
             }
         }
         for target in targets {
+            if self.purpose == Purpose::ArrayLayout
+                && self.program.funcs[target].abstract_declaration
+                && matches!(callee, Callee::Virtual { .. } | Callee::Closure { .. })
+            {
+                // A declaration is a signature in the slot table. Concrete
+                // rows own the effects of the call; unresolved slots were
+                // already opened above.
+                continue;
+            }
             if self.program.funcs[target].abstract_declaration
                 || self.program.funcs[target].blocks.is_empty()
             {
@@ -3794,6 +4115,17 @@ impl<'p> Builder<'p> {
         }
     }
 
+    fn reaction_target(&self, ty: &HirType, slot: u32) -> Option<&str> {
+        let HirType::Managed(ManagedType::Object(ty)) = ty else {
+            return None;
+        };
+        let layout = self.layouts.get(ty)?;
+        self.program.layouts[*layout]
+            .methods
+            .get(slot as usize)?
+            .as_deref()
+    }
+
     fn apply_summary(&mut self, context: usize, id: ValueId, args: &[ValueId], summary: &Summary) {
         let args: Vec<_> = args.iter().map(|arg| self.value(context, *arg)).collect();
         let into = self.value(context, id);
@@ -3816,14 +4148,24 @@ impl<'p> Builder<'p> {
         let into = self.value(context, id);
         let op = self.program.funcs[self.contexts[context].function].value(id);
         let argument = |slot: usize| args.get(slot).copied();
+        if self.purpose == Purpose::ArrayLayout
+            && (self.array_helper(context, id, name, args, repeated)
+                || self.promise_helper(context, id, name, args, repeated)
+                || self.table_array_contents(context, name, args))
+        {
+            return;
+        }
         let projection = match name {
             "nts_map_get" | "nts_map_value_at" => Some(Slot::Values),
             "nts_map_key_at" => Some(Slot::Keys),
             "nts_array_at"
             | "nts_array_at_ref"
             | "nts_array_at_value"
+            | "nts_array_at_element"
             | "nts_array_element"
             | "nts_array_pop"
+            | "nts_array_pop_ref"
+            | "nts_array_pop_value"
             | "nts_array_shift"
             | "nts_array_shift_ref"
             | "nts_array_shift_value" => Some(Slot::Elements),
@@ -3883,11 +4225,15 @@ impl<'p> Builder<'p> {
                         self.value(context, args[2]),
                     );
                 } else {
-                    for (slot, arg) in args.iter().enumerate().filter(|(slot, _)| *slot != owner) {
-                        let _ = slot;
+                    let contents = if name == "nts_set_add" {
+                        Slot::Keys
+                    } else {
+                        Slot::Elements
+                    };
+                    for (_, arg) in args.iter().enumerate().filter(|(slot, _)| *slot != owner) {
                         self.graph.store(
                             self.value(context, base),
-                            Slot::Elements,
+                            contents.clone(),
                             self.value(context, *arg),
                         );
                     }
@@ -3928,6 +4274,157 @@ impl<'p> Builder<'p> {
             Some(Helper::Raises) => self.opaque(context, id, args, "raised value"),
             _ => self.opaque(context, id, args, name),
         }
+    }
+
+    /// Collection helpers' identity and element flow. These edges are needed
+    /// when a later operation resizes an array obtained through a container.
+    fn array_helper(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+        repeated: bool,
+    ) -> bool {
+        let into = self.value(context, id);
+        if super::super::fields::RETURNS_ITS_ARRAY.contains(&name)
+            && let Some((&base, rest)) = args.split_first()
+        {
+            let receiver = self.value(context, base);
+            self.graph.copy(receiver, into);
+            if name.starts_with("nts_array_fill")
+                && let Some(&value) = rest.first()
+            {
+                self.graph
+                    .store(receiver, Slot::Elements, self.value(context, value));
+            }
+            return true;
+        }
+        if matches!(
+            name,
+            "nts_array_extend" | "nts_array_extend_ref" | "nts_array_extend_foreign"
+        ) && let [target, source] = args
+        {
+            self.transfer_array_contents(
+                self.value(context, *source),
+                Slot::Elements,
+                self.value(context, *target),
+            );
+            return true;
+        }
+        let source_count = match name {
+            "nts_array_slice"
+            | "nts_array_slice_ref"
+            | "nts_array_slice_value"
+            | "nts_array_slice_foreign"
+            | "nts_array_splice"
+            | "nts_array_splice_ref" => 1,
+            "nts_array_concat"
+            | "nts_array_concat_ref"
+            | "nts_array_concat_value"
+            | "nts_array_concat_foreign" => 2,
+            "nts_str_split" => 0,
+            _ => return false,
+        };
+        self.allocation(context, id, Storage::CallResult, repeated);
+        for &source in args.iter().take(source_count) {
+            self.transfer_array_contents(self.value(context, source), Slot::Elements, into);
+        }
+        true
+    }
+
+    /// The table fill writes the original keys or values into the destination.
+    fn table_array_contents(&mut self, context: usize, name: &str, args: &[ValueId]) -> bool {
+        let slot = match name {
+            "nts_map_keys_into" => Slot::Keys,
+            "nts_map_values_into" => Slot::Values,
+            _ => return false,
+        };
+        let [table, array] = args else {
+            return false;
+        };
+        self.transfer_array_contents(
+            self.value(context, *table),
+            slot,
+            self.value(context, *array),
+        );
+        true
+    }
+
+    fn transfer_array_contents(&mut self, source: Node, slot: Slot, target: Node) {
+        let contents = self.graph.node();
+        self.graph.load(source, slot, contents);
+        self.graph.store(target, Slot::Elements, contents);
+    }
+
+    /// A promise's settled value is an internal slot: reference fulfillment,
+    /// adoption, and reading the result all preserve the payload's identity.
+    fn promise_helper(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+        repeated: bool,
+    ) -> bool {
+        let into = self.value(context, id);
+        match (name, args) {
+            ("nts_promise_new", []) => {
+                self.allocation(context, id, Storage::CallResult, repeated);
+            }
+            ("nts_promise_reference" | "nts_promise_value" | "nts_promise_reason", [source]) => {
+                self.graph
+                    .load(self.value(context, *source), Slot::Values, into);
+            }
+            (
+                "nts_promise_fulfill_reference"
+                | "nts_promise_fulfill_pointer"
+                | "nts_promise_fulfill_tagged"
+                | "nts_promise_fulfill_value"
+                | "nts_promise_resolve_value"
+                | "nts_promise_reject"
+                | "nts_promise_reject_value",
+                [promise, value, ..],
+            ) => {
+                let promise = self.value(context, *promise);
+                let value = self.value(context, *value);
+                self.graph.store(promise, Slot::Values, value);
+                if name == "nts_promise_resolve_value" {
+                    self.copy_promise_value(value, promise);
+                }
+            }
+            ("nts_promise_adopt" | "nts_promise_reject_with", [into, from]) => {
+                self.copy_promise_value(self.value(context, *from), self.value(context, *into));
+            }
+            ("nts_promise_all", [promises, values]) => {
+                let payload = self.promise_array_payload(self.value(context, *promises));
+                let values = self.value(context, *values);
+                self.graph.store(values, Slot::Elements, payload);
+                self.allocation(context, id, Storage::CallResult, repeated);
+                self.graph.store(into, Slot::Values, values);
+            }
+            ("nts_promise_race", [promises]) => {
+                let payload = self.promise_array_payload(self.value(context, *promises));
+                self.allocation(context, id, Storage::CallResult, repeated);
+                self.graph.store(into, Slot::Values, payload);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn promise_array_payload(&mut self, array: Node) -> Node {
+        let promises = self.graph.node();
+        let payload = self.graph.node();
+        self.graph.load(array, Slot::Elements, promises);
+        self.graph.load(promises, Slot::Values, payload);
+        payload
+    }
+
+    fn copy_promise_value(&mut self, from: Node, into: Node) {
+        let payload = self.graph.node();
+        self.graph.load(from, Slot::Values, payload);
+        self.graph.store(into, Slot::Values, payload);
     }
 
     fn backing(&mut self, context: usize, id: ValueId, base: Option<ValueId>) {

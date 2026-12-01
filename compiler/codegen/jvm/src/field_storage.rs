@@ -88,7 +88,10 @@ pub(crate) fn plan(
     Some(Field {
         owner: types::class_name(package, owner),
         name: resolved.name.to_owned(),
-        descriptor: types::field_descriptor(types::Shape::packaged(program, package), payload)?,
+        descriptor: types::field_descriptor(
+            types::Shape::packaged(program, package).field(owner, at),
+            payload,
+        )?,
         defined: if optional::split(&ty) {
             Some(program.field_defined_name(owner, at)?.to_owned())
         } else {
@@ -96,6 +99,21 @@ pub(crate) fn plan(
         },
         ty,
     })
+}
+
+/// Positional dispatch joins the physical array descriptors of its holders.
+/// Concrete field accesses continue to use their declaring class's storage.
+pub(crate) fn array_accessor_descriptor(
+    shape: types::Shape<'_>,
+    face: &Layout,
+    at: u32,
+) -> Option<String> {
+    let ty = &face.fields.get(at as usize)?.ty;
+    if matches!(ty, HirType::Managed(nts_core::hir::ManagedType::Array(_))) {
+        types::field_descriptor(shape.array(shape.program.array_accessor(face, at)), ty)
+    } else {
+        None
+    }
 }
 
 /// A field accessor has exactly the existing optional function ABI: split

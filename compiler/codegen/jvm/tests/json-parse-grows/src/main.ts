@@ -1,8 +1,5 @@
-// A typed `JSON.parse` in a program whose arrays grow: the `push` below puts
-// every `number[]` behind an `NtsArrayD` on the JVM, the tape included, so the
-// scan answers `NtsJson.tapeArray` and every read takes that form. Its twin,
-// `compiler/core/tests/programs/a-json-parse-names-the-path-it-mismatches`,
-// grows no array and runs the bare `double[]` form. Run by `execute.rs`.
+// The input list grows through `push`. The typed JSON parser's tape stays
+// fixed, so the JVM uses the bare `double[]` overload. Run by `execute.rs`.
 interface Row {
   id: number;
   tags: string[];

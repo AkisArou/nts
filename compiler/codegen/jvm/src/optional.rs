@@ -425,6 +425,9 @@ impl Emitter<'_> {
             // treat an equal Java carrier as proof that payload types agree.
             self.assignable_types(self.ty(arg), &param.ty)?;
             self.string_argument(code, pool, target, index, arg)?;
+            if let Some(want) = types::descriptor(self.shape.parameter(target, index), &param.ty) {
+                self.cast_for_storage(code, pool, arg, &want, o);
+            }
             if split(&param.ty) {
                 code.load(o, Kind::Int, self.flag_slot(arg)?);
             }
