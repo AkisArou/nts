@@ -39,7 +39,8 @@ import {lineView} from "./live-admission.ts";
 import {toolingSliceArgs} from "./tooling-slice.ts";
 
 const GATE = fileURLToPath(new URL("./", import.meta.url));
-const WAITING = /memory: examples of gate run .* waits \(agent\)/;
+// The run's first heavy start: its oracle dependency capture, or a step.
+const WAITING = /memory: (oracle dependency capture|examples of gate run .*) waits \(agent\)/;
 
 function fixture(t: TestContext) {
   const own = newTestScratch("inner-gate-memory-run");t.after(() => {removable(own);rmSync(own, {recursive:true,force:true});});
