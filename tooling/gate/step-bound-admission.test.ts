@@ -87,6 +87,7 @@ fi
   const ready=join(own,"ready"),go=join(own,"go"),entered=join(own,"entered");
   const attached=join(own,"attached"),ack=join(own,"ack"),runningListing=join(own,"running-listing"),runningScope=join(own,"running-scope");
   const counterFile=counted?join(own,"counters","runtime-node-fs.perf"):undefined;
+  const launcherPaused=join(own,"launcher-paused"),resumeLauncher=join(own,"resume-launcher");
   writeFileSync(clock,"0");
   // Only this runner reads the controlled clock. Record its actual bound
   // observations before allowing the test to advance beyond an admission wait.
@@ -127,6 +128,31 @@ CaseMemoryBroker.prototype.attach=async function(request,worker){
   });
 };`:""}
 `);
+  // Hold the counted caller after it creates the real bounded child, before
+  // spawn returns to cputime. The runner and the child can still progress.
+  const waitModule=JSON.stringify(new URL("./test-wait.ts",import.meta.url).href);
+  const launcherBarrier=`
+import {existsSync,writeFileSync} from "node:fs";
+import {waitFor} from ${waitModule};
+writeFileSync(${JSON.stringify(launcherPaused)},"paused");
+await waitFor("the fixture to release the counted launcher",()=>existsSync(${JSON.stringify(resumeLauncher)}));
+`;
+  const countedLauncher=counted?`
+import childProcess from "node:child_process";
+import {syncBuiltinESMExports} from "node:module";
+import {spawnTest} from ${waitModule};
+const spawn=childProcess.spawn;
+childProcess.spawn=(command,...options)=>{
+  const child=spawn(command,...options);
+  if(command==="systemd-run"){
+    const barrier=spawnTest(process.execPath,["--input-type=module","-e",${JSON.stringify(launcherBarrier)}],
+      {env:${testEnvironmentHandoff()},encoding:"utf8"},"counted launcher handoff");
+    if(barrier.status!==0)throw Error(barrier.stderr||"counted launcher handoff failed");
+  }
+  return child;
+};
+syncBuiltinESMExports();
+`:"";
   const delayedPayload=`
 const env=${testEnvironmentHandoff(["NTS_CENSUS_MEMORY_CAP_KB"])};
 ${counted?'if(!process.argv.includes("--runtime"))throw Error("the runtime integrity handler did not select runtime listings");':""}
@@ -153,6 +179,7 @@ import {runIntegrityListing} from "./integrity-command.ts";
 import {closeMemoryRun} from "../census/worker-memory.ts";
 import {declareOwnMembers} from ${JSON.stringify(new URL("./test-cgroup-members.ts",import.meta.url).href)};
 declareOwnMembers(${testEnvironmentHandoff()},[process.pid]);`:`import {acquireToken} from "./tokens.mjs";`}
+${countedLauncher}
 await new Promise(resolve=>{
   const watcher=watch(${JSON.stringify(own)},()=>{
     if(existsSync(${JSON.stringify(go)})){watcher.close();resolve();}
@@ -201,7 +228,8 @@ ${mode==="active"
   const observation=():Observation|undefined=>existsSync(observed)?JSON.parse(readFileSync(observed,"utf8")):undefined;
   const log=join(run,`${step}.log`);
   const evidence=()=>{
-    const events={ready:existsSync(ready),go:existsSync(go),attached:existsSync(attached),entered:existsSync(entered),running:existsSync(runningListing),bound:observation(),exit:closed};
+    const events={ready:existsSync(ready),go:existsSync(go),attached:existsSync(attached),entered:existsSync(entered),running:existsSync(runningListing),
+      launcherPaused:existsSync(launcherPaused),launcherReleased:existsSync(resumeLauncher),bound:observation(),exit:closed};
     return `${unit} (${run})\nLast events: ${JSON.stringify(events)}\n${output.slice(-8192)}`
       +(existsSync(log)?`\n${step}.log:\n${readFileSync(log,"utf8").slice(-4096)}`:"");
   };
@@ -227,6 +255,7 @@ ${mode==="active"
   };
   const startupRoot=join(planned.temporary.path,"worker-startup",step);
   return {run,step,go,entered,memory,wait,observation,evidence,finish,resume,log,ack,attached,runningListing,runningScope,counterFile,startupRoot,
+    launcherPaused,resumeLauncher,
     interrupt:()=>{
       const sent=testUserManager("systemctl",["kill","--kill-whom=main","--signal=SIGTERM",unit],{env:launcherEnv});
       assert.equal(sent.status,0,sent.stderr);
@@ -306,6 +335,7 @@ for(const [mode,title] of entryCases)test(title,async t=>{
   // The broker can receive attach before the shell publishes this phase.
   await f.wait("the pending worker to publish its broker-ack marker",()=>
     observeWorkerStartups(f.startupRoot,lease).pending.some(description=>description.endsWith(phase)));
+  if(f.counterFile)await f.wait("the counted caller to pause after spawn",()=>existsSync(f.launcherPaused));
   const mixed=mode==="mixed-entry", interrupted=mode.startsWith("interrupt-");
   let runningScope:string|undefined;
   if(mixed){
@@ -323,6 +353,10 @@ for(const [mode,title] of entryCases)test(title,async t=>{
   assert.equal(delayed.expired,null);
   const warned=()=>readFileSync(f.log,"utf8").split("\n").some(line=>
     line.startsWith("bounded worker startup delayed by at least 60000 ms")&&line.includes(phase));
+  if(f.counterFile){
+    assert.equal(warned(),false,f.evidence());
+    writeFileSync(f.resumeLauncher,"resume");
+  }
   await f.wait("the live integrity log to diagnose the crossed 60 s threshold",warned);
   if(f.counterFile){
     const warning=readFileSync(f.log,"utf8").split("\n").find(line=>line.startsWith("bounded worker startup delayed")&&line.includes(phase));

@@ -150,34 +150,36 @@ export function instructionsWork() {
   return probed;
 }
 
-/** Counted commands observe bounded entry without adding an execution sampler.
- * The warning belongs to the enclosing step's stderr, outside perf's pipes.
- * @param {import("node:child_process").ChildProcess} child
+/** Capture the startup clock before spawn. The launcher can reach bounded
+ * entry while its parent is off CPU. The warning goes to the step's stderr.
  * @param {ReturnType<typeof commandWorker>} worker
+ * @returns {((child: import("node:child_process").ChildProcess) => void) | undefined}
  */
-function watchCountedStartup(child, worker) {
+function prepareCountedStartup(worker) {
   const describe = worker?.stepStartup;
   if (!worker || !describe) return;
-  /** @type {NodeJS.Timeout | undefined} */
-  let timer;
-  const stop = () => clearInterval(timer);
   const failed = (/** @type {unknown} */ error) => {
-    stop();
     process.stderr.write(`cannot observe counted worker startup for ${worker.scope.unit}: ${String(error)}\n`);
   };
   try {
     const now = hostObservations(worker.scope.env).now;
     const delayed = stepStartupDelay(now(), COMMAND_STARTUP_BOUND_MS);
-    timer = setInterval(() => {
-      try {
-        if (worker.ready()) { stop(); return; }
-        const reason = delayed(now());
-        if (reason) { stop(); process.stderr.write(`${reason}: ${describe()}\n`); }
-      } catch (error) { failed(error); }
-    }, SAMPLE_MS).unref();
-    child.once("exit", stop);
-    child.once("error", stop);
-  } catch (error) { failed(error); }
+    return child => {
+      const stop = () => clearInterval(timer);
+      const timer = setInterval(() => {
+        try {
+          if (worker.ready()) { stop(); return; }
+          const reason = delayed(now());
+          if (reason) { stop(); process.stderr.write(`${reason}: ${describe()}\n`); }
+        } catch (error) { stop(); failed(error); }
+      }, SAMPLE_MS).unref();
+      child.once("exit", stop);
+      child.once("error", stop);
+    };
+  } catch (error) {
+    failed(error);
+    return undefined;
+  }
 }
 
 /**
@@ -195,12 +197,13 @@ export function spawnCounted(command, args, { counterFile, timeoutMs = 900_000, 
   // Resource ownership wraps perf, so the retained count still begins at the
   // measured command's exec and excludes cgroup setup.
   const worker = commandWorker(launch.command, argsWithCounter, options.env);
+  const watchStartup = prepareCountedStartup(worker);
   let child;
   try {
     child = spawn(worker ? "systemd-run" : launch.command, worker?.scope.argv ?? argsWithCounter,
       { ...options, env: { ...(worker?.scope.env ?? options.env ?? process.env), ...FIXED_AMBIENT } });
   } catch (error) { worker?.close(); throw error; }
-  watchCountedStartup(child, worker);
+  watchStartup?.(child);
   const measurement = new Promise((resolve) => {
     /** @type {string | undefined} */
     let launchError;
