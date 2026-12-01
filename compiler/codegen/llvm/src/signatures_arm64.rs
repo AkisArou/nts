@@ -769,6 +769,30 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_census_frame",
+        returns: "void",
+        params: &["i32", "i64", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_census_native_alloc",
+        returns: "ptr",
+        params: &["i64"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_census_native_free",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_census_site",
+        returns: "i64",
+        params: &["i64"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_check_fn",
         returns: "i32",
         params: &["ptr", "i32"],

@@ -82,6 +82,9 @@ mod refused_names;
 #[path = "remainder.rs"]
 mod remainder;
 
+#[path = "runtime_allocations.rs"]
+mod runtime_allocations;
+
 #[path = "runtime_checkpoint.rs"]
 mod runtime_checkpoint;
 

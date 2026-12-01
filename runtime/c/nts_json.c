@@ -61,6 +61,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#define NTS_RUNTIME_STORAGE
 #include "nts_runtime.h"
 
 #include <stdio.h>
@@ -184,7 +185,7 @@ static void nts_json_reserve(void **items, size_t *capacity, size_t wanted,
   while (grown < wanted) {
     grown *= 2u;
   }
-  void *moved = realloc(*items, grown * size);
+  void *moved = nts_storage_resize(*items, grown * size);
   if (!moved) {
     nts_json_out_of_memory();
   }
@@ -526,7 +527,7 @@ NtsArray *nts_json_tape(const NtsString *source) {
   const Verdict verdict =
       text.wide ? nts_json_scan_wide(&text, &tape, &stack, &stack_capacity)
                 : nts_json_scan_narrow(&text, &tape, &stack, &stack_capacity);
-  free(stack);
+  nts_storage_free(stack);
   NtsArray *out;
   if (verdict.problem == NTS_JSON_FINE) {
     out = nts_array_of_numbers((double)tape.length);
@@ -544,7 +545,7 @@ NtsArray *nts_json_tape(const NtsString *source) {
                    ? (double)nts_json_unit(&text, verdict.at)
                    : -1.0;
   }
-  free(tape.items);
+  nts_storage_free(tape.items);
   return out;
 }
 
@@ -585,7 +586,7 @@ static void nts_json_put_span(Units *out, const Text *text, uint32_t from,
 
 static NtsString *nts_json_finish(Units *out) {
   NtsString *made = nts_str_alloc(out->units, (uint32_t)out->length);
-  free(out->units);
+  nts_storage_free(out->units);
   return made;
 }
 
@@ -822,14 +823,14 @@ NtsString *nts_json_string(const NtsString *source, const NtsArray *tape,
     return nts_str_alloc((const uint16_t *)text.units + start, span);
   }
   uint16_t stack[256];
-  uint16_t *units = span <= 256u ? stack : malloc((size_t)span * 2u);
+  uint16_t *units = span <= 256u ? stack : nts_storage_alloc((size_t)span * 2u);
   if (!units) {
     nts_json_out_of_memory();
   }
   const uint32_t length = nts_json_decode(&text, start, end, units);
   NtsString *made = nts_str_alloc(units, length);
   if (units != stack) {
-    free(units);
+    nts_storage_free(units);
   }
   return made;
 }
@@ -877,7 +878,7 @@ double nts_json_key_index(const NtsString *source, const NtsArray *tape,
   uint32_t decoded_length = 0;
   if (escaped) {
     const uint32_t span = end - start;
-    decoded = span <= 64u ? stack : malloc((size_t)span * 2u);
+    decoded = span <= 64u ? stack : nts_storage_alloc((size_t)span * 2u);
     if (!decoded) {
       nts_json_out_of_memory();
     }
@@ -905,7 +906,7 @@ double nts_json_key_index(const NtsString *source, const NtsArray *tape,
     }
   }
   if (decoded && decoded != stack) {
-    free(decoded);
+    nts_storage_free(decoded);
   }
   return found;
 }
@@ -956,7 +957,8 @@ static void nts_json_put_path(Units *out, const Text *text,
           uint32_t start, close;
           bool escaped;
           nts_json_span(tape, child, &start, &close, &escaped);
-          uint16_t *units = malloc((size_t)(close - start + 1u) * 2u);
+          uint16_t *units =
+              nts_storage_alloc((size_t)(close - start + 1u) * 2u);
           if (!units) {
             nts_json_out_of_memory();
           }
@@ -976,7 +978,7 @@ static void nts_json_put_path(Units *out, const Text *text,
             nts_release((NtsHeader *)quoted);
             nts_release((NtsHeader *)name);
           }
-          free(units);
+          nts_storage_free(units);
           entry = value;
           break;
         }

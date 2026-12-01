@@ -7,6 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::contents::slots::versioning::Lineage;
 use super::super::{Callee, Memory, OpKind, Program, ValueId};
+use super::census::{CensusStorageKind, EmissionSites};
 use super::{Report, Storage};
 
 /// Identity in one detached analysis inventory, unrelated to function indices.
@@ -197,6 +198,43 @@ impl<'p> Index<'p> {
                     .copied(),
             )
             .filter(move |id| self.placed[variant].contains(id))
+    }
+
+    fn emission_sites(&self, report: &Report) -> Result<EmissionSites, String> {
+        let census = report.census();
+        let mut variants = FxHashMap::<_, Vec<_>>::default();
+        for (physical, source) in self.origins.iter().enumerate() {
+            variants.entry(source.as_str()).or_default().push(physical);
+        }
+        let mut by_function = FxHashMap::<_, FxHashMap<_, super::census::SiteSlots>>::default();
+        for (ordinal, site) in (1u32..).zip(&census.sites) {
+            for &variant in variants
+                .get(site.id.function.as_str())
+                .into_iter()
+                .flatten()
+            {
+                let function = &self.program.funcs[variant].name;
+                let slots = by_function.entry(function.clone()).or_default();
+                for value in self.values(variant, ValueId(site.id.value)) {
+                    let slot = slots.entry(value).or_default();
+                    let id = match site.id.storage {
+                        CensusStorageKind::CallStorage => &mut slot.backing,
+                        _ => &mut slot.result,
+                    };
+                    if *id != 0 {
+                        return Err(format!(
+                            "ambiguous allocation census producer {function}:%{} (sites {} and {ordinal})",
+                            value.0, *id
+                        ));
+                    }
+                    *id = ordinal;
+                }
+            }
+        }
+        Ok(EmissionSites {
+            census,
+            by_function,
+        })
     }
 
     fn resolve(&mut self, variant: usize, operation: ValueId, budget: &mut Budget) -> &Targets {
@@ -497,4 +535,21 @@ pub(super) fn compare(
     let mut index = Index::of(program, clones, entries, slots, &mut budget);
     let states = follow(&report.comparison_inputs, &mut index, &mut budget);
     publish(report, &index, &states, provider, &mut budget);
+}
+
+pub(super) fn emission_sites(
+    report: &Report,
+    program: &Program,
+    clones: &FxHashMap<String, String>,
+    entries: &[super::super::own::EntryDecision],
+    slots: &[Lineage],
+) -> Result<EmissionSites, String> {
+    // Neither the solver's work budget nor its incomplete call-graph paths
+    // restrict identity lookup for the sites it did report.
+    let mut budget = Budget {
+        used: 0,
+        limit: usize::MAX,
+        exhausted: false,
+    };
+    Index::of(program, clones, entries, slots, &mut budget).emission_sites(report)
 }

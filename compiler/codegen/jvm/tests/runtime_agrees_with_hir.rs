@@ -489,4 +489,4 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // This population is runtime::declared_names(): scalar-normalization records.
 // nts_str_resize_owned and nts_view_lend_bytes have no such parameter record;
 // their shared helper-catalog enrollment does not add to this measured count.
-const REFUSED_FLOOR: usize = 142;
+const REFUSED_FLOOR: usize = 146;

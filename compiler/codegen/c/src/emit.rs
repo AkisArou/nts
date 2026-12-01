@@ -565,6 +565,7 @@ pub(super) struct Emission<'a> {
     source_symbols: std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'a>>,
     helper_names: [String; 8],
     native_symbols: std::rc::Rc<nts_codegen_common::native_symbols::NativeSymbols<'a>>,
+    census: Option<&'a nts_core::hir::memory::EmissionSites>,
 }
 
 impl<'a> Emission<'a> {
@@ -584,6 +585,7 @@ impl<'a> Emission<'a> {
             source_symbols: std::rc::Rc::clone(&plan.source_symbols),
             helper_names,
             native_symbols: std::rc::Rc::clone(&plan.native_symbols),
+            census: None,
         }
     }
 
@@ -1189,12 +1191,23 @@ pub fn emit(input: &Program, abi: NativeAbi) -> Emitted {
 /// Emit using the caller's shared, immutable entry ABI plan. The returned C
 /// owns its output; only a later publication view borrows the plan's Program.
 #[must_use]
+pub fn emit_planned(plan: &EntryAbi<'_>, abi: NativeAbi) -> Emitted {
+    emit_planned_for_census(plan, abi, None)
+}
+
+/// Render with an explicitly requested memory census.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "assembles the translation unit in dependency order"
 )]
-pub fn emit_planned(plan: &EntryAbi<'_>, abi: NativeAbi) -> Emitted {
-    let emission = Emission::planned(plan);
+pub fn emit_planned_for_census<'p>(
+    plan: &EntryAbi<'p>,
+    abi: NativeAbi,
+    census: Option<&'p nts_core::hir::memory::EmissionSites>,
+) -> Emitted {
+    let mut emission = Emission::planned(plan);
+    emission.census = census;
     let program = &emission;
     let mut writer = CodeWriter::new();
     let mut diagnostics = program.reserved_public_names();
@@ -1287,6 +1300,19 @@ pub fn emit_planned(plan: &EntryAbi<'_>, abi: NativeAbi) -> Emitted {
     // not <stdlib.h>, which declares `div`, a name a TypeScript program is
     // entitled to use.
     writer.line(&origin, format!("#include \"{RUNTIME_HEADER_NAME}\""));
+    if let Some(census) = census {
+        writer.line(
+            &origin,
+            format!(
+                "const uint32_t nts_census_program_site_count = {};",
+                census.census.sites.len()
+            ),
+        );
+        writer.line(
+            &origin,
+            "__attribute__((constructor)) static void __nts_census_require_runtime(void) { (void)nts_census_site(UINT64_C(0)); }",
+        );
+    }
     // A counting build says so, for the counting harness to check
     // (`nts_codegen_common::release::Counting`): under the macro the typed
     // releases below count under, so C's program and its hooks agree.
@@ -5719,6 +5745,13 @@ fn emit_body(
     }
 
     declare_scratches(writer, func, context)?;
+    if let Some(census) = context.program.census {
+        writer.line(
+            &func.origin,
+            "uint64_t __nts_census_scope = nts_census_site(UINT64_C(0));",
+        );
+        census_frame_lines(writer, func, census, true);
+    }
     writer.dedent();
 
     // Only blocks something actually jumps to need a label, and an unreferenced
@@ -5769,12 +5802,61 @@ fn emit_block(
     writer.indent();
 
     for value in &record.ops {
+        let sites = context
+            .program
+            .census
+            .map_or(0, |census| census.operation(func, *value).packed());
+        if sites != 0 {
+            writer.line(
+                &func.value(*value).origin,
+                format!("(void)nts_census_site(UINT64_C({sites}));"),
+            );
+        }
         emit_op(writer, func, *value, context)?;
+        if sites != 0 {
+            writer.line(
+                &func.value(*value).origin,
+                "(void)nts_census_site(UINT64_C(0));",
+            );
+        }
+    }
+    if let Some(census) = context.program.census
+        && matches!(record.terminator, Terminator::Return(_))
+    {
+        census_frame_lines(writer, func, census, false);
+        writer.line(&origin, "(void)nts_census_site(__nts_census_scope);");
     }
     emit_terminator(writer, func, block, next, &origin, context);
 
     writer.dedent();
     Ok(())
+}
+
+fn census_frame_lines(
+    writer: &mut CodeWriter,
+    func: &Func,
+    census: &nts_core::hir::memory::EmissionSites,
+    entering: bool,
+) {
+    for &value in func.blocks.iter().flat_map(|block| &block.ops) {
+        let op = func.value(value);
+        let (site, member) = match op.kind {
+            OpKind::ObjectNew { frame: true } | OpKind::Call { frame: Some(_), .. } => {
+                (census.operation(func, value).result, "frame")
+            }
+            OpKind::NativeLocal { .. } => (0, "storage"),
+            OpKind::NativeBlock { .. } => (0, "block"),
+            _ => continue,
+        };
+        let name = value_name(value);
+        writer.line(
+            &op.origin,
+            format!(
+                "nts_census_frame({site}, sizeof {name}_{member}, {});",
+                u32::from(entering)
+            ),
+        );
+    }
 }
 
 /// The C spelling of a binary operation.
@@ -6417,9 +6499,15 @@ fn memory_op(
     let op = func.value(value);
     let name = value_name(value);
     let text = match &op.kind {
-        OpKind::NativeMalloc { .. } if !context.read.contains(&value) => {
-            native_memory::operation(func, &op.kind, &op.ty, "", &op.origin, context.abi)?
-        }
+        OpKind::NativeMalloc { .. } if !context.read.contains(&value) => native_memory::operation(
+            func,
+            &op.kind,
+            &op.ty,
+            "",
+            &op.origin,
+            context.abi,
+            context.program.census.is_some(),
+        )?,
         OpKind::NativeLocal { .. }
         | OpKind::NativeMalloc { .. }
         | OpKind::NativeFree { .. }
@@ -6430,9 +6518,15 @@ fn memory_op(
         | OpKind::NativeFieldAddress { .. }
         | OpKind::NativeBitLoad { .. }
         | OpKind::NativeBitStore { .. }
-        | OpKind::NativeCopy { .. } => {
-            native_memory::operation(func, &op.kind, &op.ty, &name, &op.origin, context.abi)?
-        }
+        | OpKind::NativeCopy { .. } => native_memory::operation(
+            func,
+            &op.kind,
+            &op.ty,
+            &name,
+            &op.origin,
+            context.abi,
+            context.program.census.is_some(),
+        )?,
         // One predictable branch. The string is compile-time text and is only
         // touched on the path that ends the program.
         OpKind::CellReady { cell, name } => format!(

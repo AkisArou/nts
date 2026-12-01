@@ -5756,6 +5756,8 @@ pub struct Prepared {
     /// Requested pre-counting memory diagnostics. Ordinary preparation does
     /// not run this analysis while no build consumes it.
     pub memory: Option<memory::Report>,
+    /// Physical producers for an explicitly instrumented native emission.
+    pub memory_sites: Option<Result<memory::EmissionSites, String>>,
     /// Fixed-i32 truncating arithmetic, licensed by coupled runtime facts.
     pub accumulators: accumulators::Report,
     /// Identity-based payload proofs and inert cleanup elisions, independent
@@ -6412,7 +6414,7 @@ impl RawProgram {
 
     #[must_use]
     pub fn into_unverified(self, options: &PreparationOptions<'_>) -> Prepared {
-        prepare_lowered(self.lowered, self.foreign, options, false)
+        prepare_lowered(self.lowered, self.foreign, options, MemoryObservation::Off)
     }
 
     /// Prepare with observational memory diagnostics for a reader or test.
@@ -6421,7 +6423,28 @@ impl RawProgram {
     /// Host-managed preparation has no native placement report.
     #[must_use]
     pub fn into_unverified_with_memory(self, options: &PreparationOptions<'_>) -> Prepared {
-        prepare_lowered(self.lowered, self.foreign, options, true)
+        prepare_lowered(
+            self.lowered,
+            self.foreign,
+            options,
+            MemoryObservation::Report,
+        )
+    }
+
+    /// Prepare a native census emission with the usual verification.
+    ///
+    /// # Errors
+    /// As [`Self::into_prepared`].
+    pub fn into_prepared_for_census(
+        self,
+        options: &PreparationOptions<'_>,
+    ) -> Result<Prepared, Unprepared> {
+        finish_preparation(prepare_lowered(
+            self.lowered,
+            self.foreign,
+            options,
+            MemoryObservation::Emission,
+        ))
     }
 }
 
@@ -8592,6 +8615,13 @@ pub fn prepare_unverified(snapshot: &SemanticSnapshot, options: &Options<'_>) ->
         .into_unverified(&PreparationOptions::from(options))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryObservation {
+    Off,
+    Report,
+    Emission,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the passes in their order, one statement each: split, the order is no longer in one place"
@@ -8600,7 +8630,7 @@ fn prepare_lowered(
     mut lowered: lower::Lowered,
     foreign: rustc_hash::FxHashMap<String, runtime::ForeignCall>,
     options: &PreparationOptions<'_>,
-    observe_memory: bool,
+    observation: MemoryObservation,
 ) -> Prepared {
     let specialize_numbers = options.specialize_numbers;
     // First: whether this backend provides each helper a `typeof` asks about,
@@ -8775,7 +8805,7 @@ fn prepare_lowered(
 
     // Stage 2 has diagnostic readers only. Pay for it on explicit demand,
     // detaching the report before legacy placement mutates this revision.
-    let mut memory = (observe_memory && options.provider != Memory::HostGc)
+    let mut memory = (observation != MemoryObservation::Off && options.provider != Memory::HostGc)
         .then(|| memory::Analysis::of(&program).into_report());
 
     // Escape analysis before reference counting, because an object that stays
@@ -8883,6 +8913,17 @@ fn prepare_lowered(
             &slot_versions.lineage,
         );
     }
+    let memory_sites = memory
+        .as_ref()
+        .filter(|_| observation == MemoryObservation::Emission)
+        .map(|report| {
+            report.emission_sites(
+                &program,
+                &region_lineage,
+                &entry_decisions,
+                &slot_versions.lineage,
+            )
+        });
 
     // Report against final value/function identities. This inventory only
     // records Unknown facts; it changes no operation or allocation decision.
@@ -8894,6 +8935,7 @@ fn prepare_lowered(
         slot_versions,
         entry_decisions,
         memory,
+        memory_sites,
         accumulators,
         contents,
         cloned,

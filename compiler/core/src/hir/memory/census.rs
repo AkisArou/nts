@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 
+use super::super::{Func, ValueId};
 use super::{Home, Multiplicity, Reason, Report, RetainedBytes, SiteId, Storage};
 
 const VERSION: u32 = 1;
@@ -61,6 +63,53 @@ wire_kinds! { CensusStorageKind {
     CallResult => "call_result",
     CallStorage => "call_storage",
 }}
+
+impl From<Storage> for CensusStorageKind {
+    fn from(storage: Storage) -> Self {
+        match storage {
+            Storage::Object => Self::Object,
+            Storage::Array => Self::Array,
+            Storage::String => Self::String,
+            Storage::Native => Self::Native,
+            Storage::CallResult => Self::CallResult,
+            Storage::CallStorage => Self::CallStorage,
+        }
+    }
+}
+
+/// Runtime ordinals are one-based indices into the static manifest. Zero
+/// denotes storage with no producer in this census.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SiteSlots {
+    pub result: u32,
+    pub backing: u32,
+}
+
+impl SiteSlots {
+    #[must_use]
+    pub fn packed(self) -> u64 {
+        u64::from(self.result) | (u64::from(self.backing) << 32)
+    }
+}
+
+/// Emission-only view of the census. Physical operation identities belong to
+/// this preparation and must never be written into its Program.
+#[derive(Debug)]
+pub struct EmissionSites {
+    pub census: Census,
+    pub(super) by_function: FxHashMap<String, FxHashMap<ValueId, SiteSlots>>,
+}
+
+impl EmissionSites {
+    #[must_use]
+    pub fn operation(&self, func: &Func, value: ValueId) -> SiteSlots {
+        self.by_function
+            .get(&func.name)
+            .and_then(|sites| sites.get(&value))
+            .copied()
+            .unwrap_or_default()
+    }
+}
 
 wire_kinds! { CensusHomeKind {
     Frame => "frame",
@@ -313,14 +362,7 @@ impl Report {
                     id: CensusId {
                         function: id.function.clone(),
                         value: id.value,
-                        storage: match id.storage {
-                            Storage::Object => CensusStorageKind::Object,
-                            Storage::Array => CensusStorageKind::Array,
-                            Storage::String => CensusStorageKind::String,
-                            Storage::Native => CensusStorageKind::Native,
-                            Storage::CallResult => CensusStorageKind::CallResult,
-                            Storage::CallStorage => CensusStorageKind::CallStorage,
-                        },
+                        storage: id.storage.into(),
                     },
                     origin,
                     contexts,

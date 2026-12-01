@@ -211,7 +211,14 @@ pub(crate) const COMMANDS: &[Command] = &[
     command(
         "emit-c",
         " [project]",
-        &[PROJECT, OUT, ROOTS, PROVIDER, SHAPE],
+        &[
+            PROJECT,
+            OUT,
+            ROOTS,
+            PROVIDER,
+            SHAPE,
+            &[switch("--memory-census")],
+        ],
     ),
     command(
         "emit-llvm",
@@ -222,7 +229,11 @@ pub(crate) const COMMANDS: &[Command] = &[
             ROOTS,
             PROVIDER,
             SHAPE,
-            &[value("--os", "os"), switch("--count-operations")],
+            &[
+                value("--os", "os"),
+                switch("--count-operations"),
+                switch("--memory-census"),
+            ],
         ],
     ),
     command(

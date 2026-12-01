@@ -53,7 +53,12 @@
  * the lowering turns that into the `RangeError` node raises, so the check must
  * survive being compiled. */
 #define NTS_ALLOCATES_OR_NULL __attribute__((malloc))
+/* Some readers allocate scratch whose census effects are observable. */
+#ifdef NTS_MEMORY_CENSUS
+#define NTS_READS_ONLY
+#else
 #define NTS_READS_ONLY __attribute__((pure))
+#endif
 /* On every object struct the compiler emits, and unlike the three above it is
  * not an optimisation: it is what makes the program's own accesses defined.
  * An object is read through other structs' pointers -- a class through its
@@ -1579,6 +1584,12 @@ extern const NtsHeader nts_undefined_reference;
 /* Defined at the top of this header; see there for what it promises. */
 
 NTS_ALLOCATES void *nts_alloc(size_t bytes);
+/* Instrumented emission only. The runtime supplies the definitions only
+ * under NTS_MEMORY_CENSUS and requires the emission's site-count symbol. */
+uint64_t nts_census_site(uint64_t sites);
+void nts_census_frame(uint32_t site, size_t bytes, uint32_t entering);
+void *nts_census_native_alloc(size_t bytes);
+void nts_census_native_free(void *block);
 size_t nts_live_bytes(void);
 void nts_retain(NtsHeader *object);
 /* How many allocated objects still hold a reference.
@@ -4884,6 +4895,24 @@ double nts_node_timer_now(void);
  * here because nothing can reach it: it is a Node global, absent from the
  * default library, so no program this compiler accepts today can call it. It
  * belongs with the profile that declares it. */
+
+/* Private heap storage interface for runtime translation units that need the
+ * census owner in nts_runtime.c. Ordinary builds call the host allocator
+ * directly. These are not generated-code entry points. */
+#ifdef NTS_RUNTIME_STORAGE
+#ifdef NTS_MEMORY_CENSUS
+void *nts_census_backing_alloc(size_t bytes);
+void *nts_census_backing_resize(void *storage, size_t bytes);
+#define nts_storage_alloc(bytes) nts_census_backing_alloc(bytes)
+#define nts_storage_resize(storage, bytes)                                     \
+  nts_census_backing_resize(storage, bytes)
+#define nts_storage_free(storage) nts_census_native_free(storage)
+#else
+#define nts_storage_alloc(bytes) malloc(bytes)
+#define nts_storage_resize(storage, bytes) realloc(storage, bytes)
+#define nts_storage_free(storage) free(storage)
+#endif
+#endif
 
 NTS_RUNTIME_SYMBOLS_END
 

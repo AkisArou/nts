@@ -9,6 +9,7 @@ import {isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {readBenchmarkGroups,groupRows} from '../bench/groups.ts';
 import {projectFor,compileEnvironment} from '../bench/compile-producer.ts';
+import {CENSUS_DRIVER_INPUTS,MEMORY_CENSUS_BENCHMARKS,observeBenchmarkMemory,validateMeasuredCensus,type MeasuredCensus} from '../bench/memory-census.ts';
 import {digestSources} from './recorder-core.ts';
 import {conservativeDirectory,dataDirectory,fileInput} from '../gate/reader-inputs/main.ts';
 import {durableRecord} from '../gate/durable-record.ts';
@@ -32,9 +33,10 @@ const CASES=pathOf(dataDirectory(new URL('../../benchmarks/cases/',import.meta.u
 // Selection owns this instrument's exact static recipe. Compiler implementation
 // and installation belong to the pin provenance and never select census rows.
 export const CENSUS_PRODUCER_INPUTS=[fileInput(new URL('../../compiler/core/src/hir/memory.rs',import.meta.url)),fileInput(new URL('../../compiler/core/src/hir/memory/report.rs',import.meta.url)),fileInput(new URL('../../compiler/core/src/hir/memory/census.rs',import.meta.url)),fileInput(new URL('../cli/src/main.rs',import.meta.url)),fileInput(new URL('../cli/src/arguments.rs',import.meta.url))];
-export const CENSUS_RECIPE_INPUTS=[fileInput(new URL('./memory-census.ts',import.meta.url)),fileInput(new URL('./memory-census-record-family.ts',import.meta.url)),fileInput(new URL('../bench/compile-producer.ts',import.meta.url))];
+export const CENSUS_RECIPE_INPUTS=[fileInput(new URL('./memory-census.ts',import.meta.url)),fileInput(new URL('./memory-census-record-family.ts',import.meta.url)),fileInput(new URL('../bench/compile-producer.ts',import.meta.url)),...CENSUS_DRIVER_INPUTS];
 const GENERATED_CONFIG=pathOf(fileInput(new URL('../../tsconfig.fixtures.json',import.meta.url)));
 export const CENSUS_RECORD_VERSION=2;
+const MEASURED_CENSUS_RECORD_VERSION=3;
 export const CENSUS_VERSION=1;
 export const censusRecord=(name:string)=>{assert.match(name,/^[a-z0-9]+(?:-[a-z0-9]+)*$/);return `${CENSUS_STORE}/${name}.json`;};
 const sha=(text:string|Uint8Array)=>createHash('sha256').update(text).digest('hex');
@@ -102,9 +104,9 @@ export const CENSUS_WIRE_KINDS={
 };
 function reason(value:unknown):string{const row=object(value),kind=text(row.kind);fields(row,'kind detail');assert.ok(CENSUS_WIRE_KINDS.reason.includes(kind),'unknown memory census reason');assert.ok(CENSUS_WIRE_KINDS.detailedReason.includes(kind)?typeof row.detail==='string':row.detail===null);return kind;}
 /** Validate the wire contract and independently reproduce every summary. */
-export function validateCensus(value:unknown):void{
+export function validateCensus(value:unknown,backend:'c'|'llvm'='c'):void{
  const envelope=object(value),census=object(envelope.census);fields(envelope,'preparation sources uncompiled_functions census');fields(census,'schema failure sites by_home by_reason');
- assert.equal(envelope.preparation,'preparation: backend=c provider=ReferenceCounting','foreign memory census preparation');count(envelope.uncompiled_functions);
+ assert.equal(envelope.preparation,`preparation: backend=${backend} provider=ReferenceCounting`,'foreign memory census preparation');count(envelope.uncompiled_functions);
  assert.equal(census.schema,CENSUS_VERSION,'foreign memory census version');if(census.failure!==null)reason(census.failure);
  const sources=new Set<number>();for(const value of list(envelope.sources)){const source=object(value),id=count(source.id);fields(source,'id uri digest');assert.ok(!sources.has(id));sources.add(id);text(source.uri);assert.equal(list(source.digest).length,16);for(const byte of list(source.digest))assert.ok(count(byte)<=255);}
  const location=(value:unknown)=>{const row=object(value);fields(row,'file start end');assert.ok(sources.has(count(row.file)),'unknown census source');assert.ok(count(row.start)<=count(row.end));};
@@ -126,11 +128,45 @@ export function validateCensus(value:unknown):void{
  const summary=(groups:typeof homes)=>[...groups].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([kind,row])=>({kind,sites:row.sites.size,contexts:row.contexts}));
  assert.deepEqual(census.by_home,summary(homes),'forged memory census home summary');assert.deepEqual(census.by_reason,summary(reasons),'forged memory census reason summary');
 }
-export type CensusRecord={version:2;program:string;identity:CensusIdentity;compiler_commit:string;compiler_sha256:string;observation_sha256:string;observation:unknown};
+type CommonRecord={program:string;identity:CensusIdentity;compiler_commit:string;compiler_sha256:string;observation_sha256:string;observation:unknown};
+type NativeCensus=Record<'c'|'llvm',MeasuredCensus>;
+export type CensusRecord=CommonRecord&({version:2}|{version:3;native_sha256:string;native:NativeCensus});
+const measuredPrograms:ReadonlySet<string>=new Set(MEMORY_CENSUS_BENCHMARKS);
+
+function sourceObservations(value:unknown):string[]{
+ return list(object(value).sources).map(value=>{
+  const {uri,digest}=object(value);return JSON.stringify([uri,digest]);
+ }).sort();
+}
+
+function measuredNative(value:unknown,name:string,observation:unknown):NativeCensus{
+ assert.ok(measuredPrograms.has(name),'foreign measured memory census: '+name);
+ const row=object(value);fields(row,'c llvm');
+ const c=validateMeasuredCensus(row.c),llvm=validateMeasuredCensus(row.llvm);
+ const sources=sourceObservations(observation);
+ assert.ok(list(object(observation).sources).some(value=>
+  text(object(value).uri).endsWith(`/benchmarks/cases/${name}/case.ts`)), 'memory census is missing the program source: '+name);
+ for(const [backend,lane] of [['c',c],['llvm',llvm]] as const){
+  validateCensus(lane.manifest,backend);
+  assert.deepEqual(sourceObservations(lane.manifest),sources,`foreign ${backend} census sources: ${name}`);
+ }
+ assert.equal(c.seed,llvm.seed,'distinct native census workload seeds: '+name);
+ assert.equal(c.checksum,llvm.checksum,'distinct native census checksums: '+name);
+ return {c,llvm};
+}
+
 export function parseCensusRecord(value:unknown,name:string):CensusRecord{
- const row=object(value);fields(row,'version program identity compiler_commit compiler_sha256 observation_sha256 observation');assert.equal(row.version,CENSUS_RECORD_VERSION);assert.equal(row.program,name,'foreign memory census program');const identity=object(row.identity);fields(identity,'source recipe producer version');
+ const row=object(value);
+ const measured=row.version===MEASURED_CENSUS_RECORD_VERSION;
+ fields(row,'version program identity compiler_commit compiler_sha256 observation_sha256 observation'+(measured?' native_sha256 native':''));
+ assert.ok(measured||row.version===CENSUS_RECORD_VERSION,'foreign memory census record version');
+ assert.equal(row.program,name,'foreign memory census program');const identity=object(row.identity);fields(identity,'source recipe producer version');
  for(const key of ['source','recipe','producer'])assert.ok(hex(identity[key]),`invalid census ${key} identity`);assert.equal(identity.version,CENSUS_VERSION);
- assert.match(text(row.compiler_commit),/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);assert.ok(hex(row.compiler_sha256));assert.ok(hex(row.observation_sha256));assert.equal(row.observation_sha256,hash(row.observation),'forged memory census observation');validateCensus(row.observation);return {version:CENSUS_RECORD_VERSION,program:name,identity:{source:text(identity.source),recipe:text(identity.recipe),producer:text(identity.producer),version:CENSUS_VERSION},compiler_commit:text(row.compiler_commit),compiler_sha256:text(row.compiler_sha256),observation_sha256:text(row.observation_sha256),observation:row.observation};
+ assert.match(text(row.compiler_commit),/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);assert.ok(hex(row.compiler_sha256));assert.ok(hex(row.observation_sha256));assert.equal(row.observation_sha256,hash(row.observation),'forged memory census observation');validateCensus(row.observation);
+ const common:CommonRecord={program:name,identity:{source:text(identity.source),recipe:text(identity.recipe),producer:text(identity.producer),version:CENSUS_VERSION},compiler_commit:text(row.compiler_commit),compiler_sha256:text(row.compiler_sha256),observation_sha256:text(row.observation_sha256),observation:row.observation};
+ if(!measured)return {version:CENSUS_RECORD_VERSION,...common};
+ assert.equal(row.native_sha256,hash(row.native),'forged dynamic memory census observation: '+name);
+ return {version:MEASURED_CENSUS_RECORD_VERSION,...common,native_sha256:text(row.native_sha256),native:measuredNative(row.native,name,row.observation)};
 }
 /** Accepted main supplies the authority to refresh an unchanged older row.
  * A candidate cannot turn an invented identity into a pending observation. */
@@ -170,7 +206,11 @@ export function censusInventory(root:string,options:CensusCheckOptions={}):{pend
  const names=memoryPrograms(root),identities=(options.inputs??censusInputScope(root)).read(names),pending:string[]=[],refresh:string[]=[];let accepted=options.accepted;
  const store=join(root,CENSUS_STORE);if(existsSync(store))for(const file of readdirSync(store))assert.ok(names.some(name=>`${name}.json`===file),`foreign memory census record: ${file}`);
  for(const name of names){const file=censusRecord(name),path=join(root,file);let stale=!existsSync(path),measured:CensusRecord|undefined;
-  if(!stale){const row=measured=parseCensusRecord(JSON.parse(readFileSync(path,'utf8')),name);stale=hash(row.identity)!==hash(identities.get(name));if(stale){accepted??=acceptedCensuses(root);assert.equal(accepted.get(name),hash(row),'foreign memory census source or recipe identity: '+name);}}
+  if(!stale){
+   const row=measured=parseCensusRecord(JSON.parse(readFileSync(path,'utf8')),name);
+   stale=hash(row.identity)!==hash(identities.get(name))||(measuredPrograms.has(name)&&row.version===CENSUS_RECORD_VERSION);
+   if(stale){accepted??=acceptedCensuses(root);assert.equal(accepted.get(name),hash(row),'foreign memory census source or recipe identity: '+name);}
+  }
   if(stale)pending.push(name);else if(!options.compiler||measured!.compiler_commit!==options.compiler.compiler_commit||measured!.compiler_sha256!==options.compiler.compiler_sha256)refresh.push(name);
  }
  return {pending,refresh};
@@ -189,17 +229,23 @@ export async function writeMemoryCensuses(root:string,names:readonly string[],bi
  assert.equal(pin.binary_sha256,compiler,'memory census compiler differs from its pin provenance');
  const inputs=censusInputScope(root),identities=inputs.read(names);
  const base=env.TMPDIR??join(root,'target');mkdirSync(base,{recursive:true});const scratch=mkdtempSync(join(base,'record-'));
- const lease=await admitJob({key:'memory-census',what:'static memory census observations'});
+ const lease=await admitJob({key:'memory-census',what:'native memory census observations'});
  try {for(const name of names){
   const project=projectFor(root,`${CASES}/${name}`,scratch);
-  const result=await activeCommand(binary,['regions',project,'--census','--rc','--backend','c','--checkers','1'],{cwd:root,env:compileEnvironment(env,scratch,binary)});
+  const environment=compileEnvironment(env,scratch,binary);
+  const result=await activeCommand(binary,['regions',project,'--census','--rc','--backend','c','--checkers','1'],{cwd:root,env:environment});
   assert.equal(result.status,0,`memory census ${name}: ${result.stderr}`);
   const observation:unknown=JSON.parse(result.stdout);validateCensus(observation);
+  const native=measuredPrograms.has(name)?measuredNative(await observeBenchmarkMemory(root,name,project,binary,scratch,environment),name,observation):null;
   assert.equal(censusSourceKey(root,name,inputs),hash(identities.get(name)),'census inputs changed during observation');
-  const row:CensusRecord={version:CENSUS_RECORD_VERSION,program:name,identity:identities.get(name)!,compiler_commit:pin.sha,compiler_sha256:compiler,observation_sha256:hash(observation),observation};
-  const file=join(root,censusRecord(name));if(existsSync(file)){const previous=parseCensusRecord(JSON.parse(readFileSync(file,'utf8')),name);if(hash(previous.identity)===hash(row.identity)&&previous.observation_sha256===row.observation_sha256){console.log(`native memory census unchanged: ${name}`);continue;}}
+  const common:CommonRecord={program:name,identity:identities.get(name)!,compiler_commit:pin.sha,compiler_sha256:compiler,observation_sha256:hash(observation),observation};
+  const row:CensusRecord=native?{version:MEASURED_CENSUS_RECORD_VERSION,...common,native_sha256:hash(native),native}:{version:CENSUS_RECORD_VERSION,...common};
+  const file=join(root,censusRecord(name));if(existsSync(file)){const previous=parseCensusRecord(JSON.parse(readFileSync(file,'utf8')),name);if(hash(previous.identity)===hash(row.identity)&&previous.observation_sha256===row.observation_sha256&&sameMeasurement(previous,row)){console.log(`native memory census unchanged: ${name}`);continue;}}
   durableRecord(file,row,{compact:true});console.log(`recorded memory census: ${name}`);
  }}finally{lease.release();await lease.closed;rmSync(scratch,{recursive:true,force:true});}
+}
+function sameMeasurement(a:CensusRecord,b:CensusRecord):boolean{
+ return a.version===b.version&&(a.version===CENSUS_RECORD_VERSION||(b.version===MEASURED_CENSUS_RECORD_VERSION&&a.native_sha256===b.native_sha256));
 }
 runAsCommand(import.meta.url,async()=>{
  const args=process.argv.slice(2),root=resolve(process.cwd());

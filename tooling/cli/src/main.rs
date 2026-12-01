@@ -896,7 +896,11 @@ fn run_command() -> Result<()> {
                 .position(|a| a == "--out")
                 .and_then(|at| rest.get(at + 1))
                 .map(Utf8PathBuf::from);
-            emit_c(&tsconfig, out.as_deref(), Emission::from_flags()).map(|_| ())
+            let emission = Emission {
+                census: rest.iter().any(|arg| arg == "--memory-census"),
+                ..Emission::from_flags()
+            };
+            emit_c(&tsconfig, out.as_deref(), emission).map(|_| ())
         }
         // The second backend, reading the same HIR. Textual, so it can be read
         // the way `program.c` can -- which is how three bugs were found in the
@@ -923,6 +927,7 @@ fn run_command() -> Result<()> {
             // `tooling/memory`'s counting build: an LLVM module, unlike C,
             // has no preprocessor to decide it later.
             let emission = Emission {
+                census: rest.iter().any(|arg| arg == "--memory-census"),
                 counting: if rest.iter().any(|arg| arg == "--count-operations") {
                     nts_codegen_common::release::Counting::Operations
                 } else {
@@ -930,6 +935,9 @@ fn run_command() -> Result<()> {
                 },
                 ..Emission::from_flags()
             };
+            if emission.census && out.is_none() {
+                bail!("--memory-census requires --out and --rc");
+            }
             match out {
                 Some(out) => emit_c(
                     &project(&rest)?,
@@ -3139,17 +3147,14 @@ fn dump_regions(tsconfig: &Utf8Path, census: bool) -> Result<()> {
         let memory = prepared.memory.as_ref().context(
             "memory census is unavailable for the host-GC provider; select --backend c or llvm",
         )?;
-        let sources: Vec<_> = snapshot.sources.iter().enumerate().map(|(id, source)| {
-            serde_json::json!({"id": id, "uri": source.uri, "digest": source.digest.0})
-        }).collect();
         println!(
             "{}",
-            serde_json::to_string(&serde_json::json!({
-                "preparation": header,
-                "sources": sources,
-                "uncompiled_functions": prepared.program.uncompiled.len(),
-                "census": memory.census(),
-            }))?
+            serde_json::to_string(&memory_manifest(
+                &header,
+                &snapshot.sources,
+                &prepared.program,
+                &memory.census(),
+            ))?
         );
         return Ok(());
     }
@@ -3209,6 +3214,27 @@ fn dump_regions(tsconfig: &Utf8Path, census: bool) -> Result<()> {
         eprintln!("{invalid}");
     }
     Ok(())
+}
+
+fn memory_manifest(
+    header: &str,
+    sources: &[nts_diagnostics::SourceFile],
+    program: &hir::Program,
+    census: &hir::memory::Census,
+) -> serde_json::Value {
+    let sources: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(id, source)| {
+            serde_json::json!({"id": id, "uri": source.uri, "digest": source.digest.0})
+        })
+        .collect();
+    serde_json::json!({
+        "preparation": header,
+        "sources": sources,
+        "uncompiled_functions": program.uncompiled.len(),
+        "census": census,
+    })
 }
 
 fn dump_hir(tsconfig: &Utf8Path) -> Result<()> {
@@ -4345,6 +4371,7 @@ fn build(rest: &[String]) -> Result<()> {
             abi: native_abi(host_os(), host_arch()),
             llvm: None,
             counting: nts_codegen_common::release::Counting::Off,
+            census: false,
         };
         for target in targets_for(name, product, only_os.as_deref())? {
             // **Before anything is written.** A kind whose packaging does not
@@ -9448,6 +9475,8 @@ struct Emission<'a> {
     /// asks for). C needs no flag: its program counts under the same
     /// `NTS_COUNT_OPERATIONS` its runtime is compiled with.
     counting: nts_codegen_common::release::Counting,
+    /// An emitted program and matching runtime built to count allocations.
+    census: bool,
 }
 
 impl Emission<'_> {
@@ -9491,13 +9520,15 @@ impl Emission<'_> {
         &self,
         program: &'p hir::Program,
         symbols: &std::rc::Rc<nts_codegen_common::source_symbols::SourceSymbols<'p>>,
+        census: Option<&'p hir::memory::EmissionSites>,
     ) -> Option<nts_codegen_llvm::Emitted> {
         self.llvm.map(|platform| {
-            nts_codegen_llvm::emit_with_source_symbols(
+            nts_codegen_llvm::emit_for_census(
                 program,
                 platform,
                 std::rc::Rc::clone(symbols),
                 self.counting,
+                census,
             )
         })
     }
@@ -9518,6 +9549,7 @@ impl Emission<'_> {
             abi: native_abi(host_os(), host_arch()),
             llvm: None,
             counting: nts_codegen_common::release::Counting::Off,
+            census: false,
         }
     }
 }
@@ -10038,6 +10070,16 @@ impl Wrote {
 }
 
 fn emit_c(tsconfig: &Utf8Path, out: Option<&Utf8Path>, emission: Emission) -> Result<Wrote> {
+    if emission.census {
+        anyhow::ensure!(
+            out.is_some() && rc_requested(),
+            "--memory-census requires --out and --rc"
+        );
+        anyhow::ensure!(
+            emission.shape != Shape::Addon,
+            "--memory-census requires a standalone native runtime"
+        );
+    }
     let _costs = nts_differential::case_costs::session(tsconfig);
     let mut report = EmissionReport::live();
     let input = EmissionInput::open(tsconfig, emission, &mut report)?;
@@ -10096,10 +10138,12 @@ fn emit_c_prepared(
         build_manifest::Refusals::default()
     };
     let program = prepared.program;
-
-    let symbols = std::rc::Rc::new(emission.source_symbols(&program)?);
-    let plan = nts_codegen_c::EntryAbi::with_source_symbols(&program, std::rc::Rc::clone(&symbols));
-    let emitted = nts_codegen_c::emit_planned(&plan, emission.abi);
+    let census = native_census_sites(&program, prepared.memory_sites.as_ref())?;
+    let program = &program;
+    let symbols = std::rc::Rc::new(emission.source_symbols(program)?);
+    let plan = nts_codegen_c::EntryAbi::with_source_symbols(program, std::rc::Rc::clone(&symbols));
+    let c_census = census.filter(|_| emission.llvm.is_none());
+    let emitted = nts_codegen_c::emit::emit_planned_for_census(&plan, emission.abi, c_census);
     for diagnostic in &emitted.diagnostics {
         report.err(format_args!("{}", locations.diagnostic_line(diagnostic)));
     }
@@ -10109,7 +10153,7 @@ fn emit_c_prepared(
             omissions.named("c backend", name, "the backend did not emit this function");
         }
     }
-    let rendered = out.and_then(|_| emission.llvm_module(&program, &symbols));
+    let rendered = out.and_then(|_| emission.llvm_module(program, &symbols, census));
     if let Some(rendered) = &rendered
         && emission.product.is_some()
     {
@@ -10119,18 +10163,7 @@ fn emit_c_prepared(
         }
     }
     let addon = (emission.shape == Shape::Addon && out.is_some())
-        .then(|| nts_codegen_napi::emit_with(&program, &emitted.refused));
-    if let Some(addon) = &addon {
-        for skipped in &addon.skipped {
-            if emission.product.is_some() {
-                omissions.named("node-api bridge", &skipped.function, &skipped.reason);
-                report.err(format_args!(
-                    "no wrapper for {}: {}",
-                    skipped.function, skipped.reason
-                ));
-            }
-        }
-    }
+        .then(|| emit_native_addon(program, &emitted.refused, emission, &mut omissions, report));
     if emission.product.is_some() {
         omissions.require_complete(emission.allow_partial)?;
     }
@@ -10173,7 +10206,7 @@ fn emit_c_prepared(
     };
 
     let mut wrote = write_c_output(
-        &program,
+        program,
         &emitted,
         out,
         emission,
@@ -10187,13 +10220,81 @@ fn emit_c_prepared(
     if let Some(rendered) = rendered {
         write_llvm_program(&mut locations, &rendered, out, emission, &mut wrote, report)?;
     }
+    if let Some(census) = census {
+        write_native_census(census, program, sources, out, emission, report)?;
+    }
     wrote.omissions = omissions;
     wrote.initializer = symbols.function(hir::lower::MODULE_INIT);
     wrote.objc = program.objc;
-    wrote.winappsdk = bind_winmd::winrt::uses_winappsdk(&program);
+    wrote.winappsdk = bind_winmd::winrt::uses_winappsdk(program);
     wrote.frameworks.clone_from(&program.native_frameworks);
     wrote.libraries.clone_from(&program.native_libraries);
     Ok(wrote)
+}
+
+fn emit_native_addon(
+    program: &hir::Program,
+    refused: &[String],
+    emission: Emission<'_>,
+    omissions: &mut build_manifest::Refusals,
+    report: &mut EmissionReport,
+) -> nts_codegen_napi::Addon {
+    let addon = nts_codegen_napi::emit_with(program, refused);
+    if emission.product.is_some() {
+        for skipped in &addon.skipped {
+            omissions.named("node-api bridge", &skipped.function, &skipped.reason);
+            report.err(format_args!(
+                "no wrapper for {}: {}",
+                skipped.function, skipped.reason
+            ));
+        }
+    }
+    addon
+}
+
+fn native_census_sites<'a>(
+    program: &hir::Program,
+    sites: Option<&'a Result<hir::memory::EmissionSites, String>>,
+) -> Result<Option<&'a hir::memory::EmissionSites>> {
+    let Some(sites) = sites else {
+        return Ok(None);
+    };
+    let sites = sites.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+    anyhow::ensure!(
+        !program.funcs.is_empty(),
+        "the census program has no compiled entry"
+    );
+    anyhow::ensure!(
+        sites.census.failure.is_none(),
+        "allocation census did not complete: {:?}",
+        sites.census.failure
+    );
+    Ok(Some(sites))
+}
+
+fn write_native_census(
+    sites: &hir::memory::EmissionSites,
+    program: &hir::Program,
+    sources: &[nts_diagnostics::SourceFile],
+    out: &Utf8Path,
+    emission: Emission<'_>,
+    report: &mut EmissionReport,
+) -> Result<()> {
+    let backend = if emission.llvm.is_some() { "llvm" } else { "c" };
+    let manifest = memory_manifest(
+        &format!("preparation: backend={backend} provider=ReferenceCounting"),
+        sources,
+        program,
+        &sites.census,
+    );
+    std::fs::write(
+        out.join("memory-census.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    report.out(format_args!(
+        "compile the census runtime with -DNTS_PROVIDER_RC -DNTS_MEMORY_CENSUS"
+    ));
+    Ok(())
 }
 
 /// The LLVM backend's rendering of `program`, written as `program.ll` and

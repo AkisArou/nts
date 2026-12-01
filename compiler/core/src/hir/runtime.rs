@@ -622,6 +622,47 @@ static SIGNATURES: &[Declared] = &[
     ("nts_cancel_delayed", None, None, Raising::NoRaise),
     ("nts_cell_unready", None, None, Raising::Diverges),
     (
+        "nts_census_frame",
+        Some(&[
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_census_native_alloc",
+        Some(&[Some(HirType::Int {
+            bits: 64,
+            signed: false,
+        })]),
+        None,
+        Raising::NoRaise,
+    ),
+    ("nts_census_native_free", None, None, Raising::NoRaise),
+    (
+        "nts_census_site",
+        Some(&[Some(HirType::Int {
+            bits: 64,
+            signed: false,
+        })]),
+        Some(HirType::Int {
+            bits: 64,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
+    (
         "nts_check",
         Some(&[
             None,

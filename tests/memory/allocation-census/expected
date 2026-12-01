@@ -1,0 +1,4 @@
+ideal 3
+allocated 9
+because Seven links are allocated in one call region.
+because The region handle and the global control link each allocate on the heap.

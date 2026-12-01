@@ -28,6 +28,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#define NTS_RUNTIME_STORAGE
 #include "nts_runtime.h"
 
 #if !defined(_WIN32)
@@ -398,9 +399,12 @@ NtsHeader *nts_environment_platform(void) {
  * default one is static because a program that never asks for an environment
  * still has exactly one and it must exist before `main` does -- top-level code
  * allocates, and only four entry points in this file require a host. */
+static inline void *nts_heap_zeroed(size_t bytes, uint32_t site);
+static inline void nts_heap_free(void *block);
+
 NtsEnvironment *nts_environment_create(void) {
   NtsEnvironment *environment =
-      (NtsEnvironment *)calloc(1u, sizeof(NtsEnvironment));
+      (NtsEnvironment *)nts_heap_zeroed(sizeof(NtsEnvironment), 0);
   if (!environment) {
     fprintf(stderr, "nts: out of memory creating an environment\n");
     abort();
@@ -465,7 +469,8 @@ void nts_environment_destroy(NtsEnvironment *environment) {
   if (*link) {
     *link = environment->next;
   }
-  free(environment);
+  nts_heap_free(environment->rejected);
+  nts_heap_free(environment);
 }
 
 /* Sum one counter across every live environment.
@@ -691,6 +696,313 @@ __int128 nts_bigint_unbox(const NtsBigIntBox *box) { return box->value; }
  * it is passed `--rc`. */
 size_t nts_live_bytes(void) { return NTS_TOTAL(bytes_held); }
 
+#ifdef NTS_MEMORY_CENSUS
+#ifndef NTS_PROVIDER_RC
+#error "the memory census requires reference counting"
+#endif
+
+/* The generated module supplies this symbol. Conversely it needs the
+ * census-only entry points below. A mixed link has an undefined symbol. */
+extern const uint32_t nts_census_program_site_count;
+
+typedef struct NtsCensusCounter {
+  uint64_t allocations;
+  uint64_t allocated_bytes;
+  uint64_t live_bytes;
+  uint64_t peak_live_bytes;
+  uint64_t reset_bytes;
+  uint64_t reserved_bytes;
+  uint64_t peak_reserved_bytes;
+} NtsCensusCounter;
+
+typedef struct NtsCensusRegionBlock {
+  size_t unassigned;
+  uint32_t owner;
+  bool attributed_here;
+} NtsCensusRegionBlock;
+
+typedef struct NtsCensusAllocation {
+  void *pointer;
+  size_t live;
+  size_t reserved;
+  uint32_t site;
+  NtsCensusRegionBlock *block;
+  struct NtsCensusAllocation *next;
+  struct NtsCensusAllocation *region_next;
+} NtsCensusAllocation;
+
+static NtsCensusCounter *census_sites;
+static NtsCensusCounter census_total;
+static uint64_t census_shared_region_bytes;
+static uint64_t census_region_resets;
+static _Thread_local uint64_t census_site;
+#define NTS_CENSUS_BUCKETS 65536u
+static NtsCensusAllocation *census_blocks[NTS_CENSUS_BUCKETS];
+
+static _Noreturn void census_fail(const char *reason) {
+  fprintf(stderr, "nts: memory census: %s\n", reason);
+  abort();
+}
+
+static void census_write_row(FILE *file, const NtsCensusCounter *row) {
+  fprintf(file,
+          "{\"allocations\":\"%llu\",\"allocated_bytes\":\"%llu\","
+          "\"live_bytes\":\"%llu\",\"peak_live_bytes\":\"%llu\","
+          "\"reset_bytes\":\"%llu\",\"reserved_bytes\":\"%llu\","
+          "\"peak_reserved_bytes\":\"%llu\"}",
+          (unsigned long long)row->allocations,
+          (unsigned long long)row->allocated_bytes,
+          (unsigned long long)row->live_bytes,
+          (unsigned long long)row->peak_live_bytes,
+          (unsigned long long)row->reset_bytes,
+          (unsigned long long)row->reserved_bytes,
+          (unsigned long long)row->peak_reserved_bytes);
+}
+
+static void census_write(void) {
+  const char *path = getenv("NTS_MEMORY_CENSUS_OUTPUT");
+  if (!path) {
+    return;
+  }
+  FILE *file = fopen(path, "w");
+  if (!file) {
+    census_fail("cannot open NTS_MEMORY_CENSUS_OUTPUT");
+  }
+  fputs("{\"schema\":1,\"total\":", file);
+  census_write_row(file, &census_total);
+  fputs(",\"unattributed\":", file);
+  census_write_row(file, &census_sites[0]);
+  fprintf(
+      file,
+      ",\"shared_region_reserved_bytes\":\"%llu\",\"region_resets\":\"%llu\","
+      "\"sites\":[",
+      (unsigned long long)census_shared_region_bytes,
+      (unsigned long long)census_region_resets);
+  for (uint32_t site = 1; site <= nts_census_program_site_count; ++site) {
+    if (site != 1) {
+      fputc(',', file);
+    }
+    fprintf(file, "{\"ordinal\":%u,\"counts\":", site);
+    census_write_row(file, &census_sites[site]);
+    fputc('}', file);
+  }
+  fputs("]}\n", file);
+  if (ferror(file) || fclose(file) != 0) {
+    census_fail("cannot write NTS_MEMORY_CENSUS_OUTPUT");
+  }
+}
+
+static void census_start(void) {
+  if (census_sites) {
+    return;
+  }
+  census_sites =
+      calloc((size_t)nts_census_program_site_count + 1, sizeof(*census_sites));
+  if (!census_sites || atexit(census_write) != 0) {
+    census_fail("cannot initialize counters");
+  }
+}
+
+__attribute__((constructor)) static void census_require_program(void) {
+  census_start();
+}
+
+uint64_t nts_census_site(uint64_t sites) {
+  census_start();
+  uint64_t previous = census_site;
+  census_site = sites;
+  return previous;
+}
+
+static uint32_t census_result(void) { return (uint32_t)census_site; }
+
+static uint32_t census_backing(void) {
+  uint32_t backing = (uint32_t)(census_site >> 32);
+  return backing ? backing : census_result();
+}
+
+static void census_peak(NtsCensusCounter *row) {
+  if (row->live_bytes > row->peak_live_bytes) {
+    row->peak_live_bytes = row->live_bytes;
+  }
+  if (row->reserved_bytes > row->peak_reserved_bytes) {
+    row->peak_reserved_bytes = row->reserved_bytes;
+  }
+}
+
+/* Live allocations reserve their slices. The first attributed allocation
+ * owns the remaining block, including while it waits on the kept list. */
+static void census_region_capacity(NtsCensusRegionBlock *block, size_t bytes) {
+  if (block->owner) {
+    NtsCensusCounter *row = &census_sites[block->owner];
+    row->reserved_bytes = row->reserved_bytes - block->unassigned + bytes;
+    census_peak(row);
+  } else {
+    census_shared_region_bytes =
+        census_shared_region_bytes - block->unassigned + bytes;
+  }
+  block->unassigned = bytes;
+}
+
+static void census_region_attribute(NtsCensusRegionBlock *block,
+                                    uint32_t site) {
+  if (!block->attributed_here && site) {
+    size_t bytes = block->unassigned;
+    census_region_capacity(block, 0);
+    block->owner = site;
+    block->attributed_here = true;
+    census_region_capacity(block, bytes);
+  }
+}
+
+static void census_record(uint32_t site, size_t live, size_t reserved,
+                          bool region) {
+  census_start();
+  if (site > nts_census_program_site_count) {
+    census_fail("unknown site ordinal");
+  }
+  NtsCensusCounter *row = &census_sites[site];
+  row->allocations++;
+  row->allocated_bytes += live;
+  row->live_bytes += live;
+  row->reserved_bytes += reserved;
+  census_total.allocations++;
+  census_total.allocated_bytes += live;
+  census_total.live_bytes += live;
+  if (!region) {
+    census_total.reserved_bytes += reserved;
+  }
+  census_peak(row);
+  census_peak(&census_total);
+}
+
+static void census_release(uint32_t site, size_t live, size_t reserved,
+                           bool region) {
+  NtsCensusCounter *row = &census_sites[site];
+  row->live_bytes -= live;
+  row->reserved_bytes -= reserved;
+  census_total.live_bytes -= live;
+  if (region) {
+    row->reset_bytes += live;
+    census_total.reset_bytes += live;
+  } else {
+    census_total.reserved_bytes -= reserved;
+  }
+}
+
+void nts_census_frame(uint32_t site, size_t bytes, uint32_t entering) {
+  if (entering) {
+    census_record(site, bytes, bytes, false);
+  } else {
+    census_release(site, bytes, bytes, false);
+  }
+}
+
+static NtsCensusAllocation **census_slot(const void *pointer) {
+  uintptr_t bits = (uintptr_t)pointer >> 4;
+  bits ^= bits >> 19;
+  NtsCensusAllocation **slot = &census_blocks[bits % NTS_CENSUS_BUCKETS];
+  while (*slot && (*slot)->pointer != pointer) {
+    slot = &(*slot)->next;
+  }
+  return slot;
+}
+
+static NtsCensusAllocation *census_remove(const void *pointer) {
+  NtsCensusAllocation **slot = census_slot(pointer);
+  NtsCensusAllocation *allocation = *slot;
+  if (allocation) {
+    *slot = allocation->next;
+  }
+  return allocation;
+}
+
+static NtsCensusAllocation *census_take(void *pointer, size_t live,
+                                        size_t reserved, uint32_t site,
+                                        NtsCensusRegionBlock *block) {
+  if (!pointer) {
+    return NULL;
+  }
+  NtsCensusAllocation **slot = census_slot(pointer);
+  NtsCensusAllocation *allocation = *slot;
+  if (allocation) {
+    /* A heap free-list entry remains reserved until it is reused. */
+    census_release(allocation->site, 0, allocation->reserved, false);
+  } else {
+    allocation = calloc(1, sizeof(*allocation));
+    if (!allocation) {
+      census_fail("cannot allocate counter metadata");
+    }
+    *slot = allocation;
+  }
+  allocation->pointer = pointer;
+  allocation->live = live;
+  allocation->reserved = reserved;
+  allocation->site = site;
+  allocation->block = block;
+  if (block) {
+    census_region_capacity(block, block->unassigned - reserved);
+  }
+  census_record(site, live, reserved, block != NULL);
+  if (block) {
+    census_region_attribute(block, site);
+  }
+  return allocation;
+}
+
+static void census_give(const void *pointer, bool cached) {
+  NtsCensusAllocation **slot = census_slot(pointer);
+  NtsCensusAllocation *allocation = *slot;
+  if (!allocation) {
+    return;
+  }
+  if (cached) {
+    census_release(allocation->site, allocation->live, 0, false);
+    allocation->live = 0;
+  } else {
+    census_release(allocation->site, allocation->live, allocation->reserved,
+                   false);
+    *slot = allocation->next;
+    free(allocation);
+  }
+}
+
+static void census_resize(NtsCensusAllocation *allocation, size_t live,
+                          size_t reserved) {
+  NtsCensusCounter *row = &census_sites[allocation->site];
+  if (live > allocation->live) {
+    uint64_t growth = live - allocation->live;
+    row->allocated_bytes += growth;
+    census_total.allocated_bytes += growth;
+  }
+  row->live_bytes = row->live_bytes - allocation->live + live;
+  row->reserved_bytes = row->reserved_bytes - allocation->reserved + reserved;
+  census_total.live_bytes = census_total.live_bytes - allocation->live + live;
+  NtsCensusRegionBlock *block = allocation->block;
+  if (block) {
+    census_region_capacity(block,
+                           block->unassigned + allocation->reserved - reserved);
+  } else {
+    census_total.reserved_bytes =
+        census_total.reserved_bytes - allocation->reserved + reserved;
+  }
+  allocation->live = live;
+  allocation->reserved = reserved;
+  census_peak(row);
+  census_peak(&census_total);
+}
+
+static void census_relocate(NtsCensusAllocation *allocation, void *pointer,
+                            size_t live, size_t reserved) {
+  census_resize(allocation, live, reserved);
+  NtsCensusAllocation **slot = census_slot(pointer);
+  allocation->pointer = pointer;
+  allocation->next = *slot;
+  *slot = allocation;
+}
+
+#endif
+
 #ifdef NTS_PROVIDER_RC
 /* Whether an uninitialized allocation is filled with a pattern that is not
  * zero, so that reading a slot nobody wrote is visible rather than lucky.
@@ -764,6 +1076,9 @@ typedef struct NtsRegionBlock {
   struct NtsRegionBlock *next;
   /* The whole block, this header included. */
   size_t size;
+#ifdef NTS_MEMORY_CENSUS
+  NtsCensusRegionBlock census;
+#endif
 } NtsRegionBlock;
 
 struct NtsRegion {
@@ -788,6 +1103,10 @@ struct NtsRegion {
   NtsHeader **kept;
   uint32_t kept_len;
   uint32_t kept_cap;
+#ifdef NTS_MEMORY_CENSUS
+  NtsCensusAllocation *census_allocations;
+  NtsRegionBlock *census_block;
+#endif
 };
 
 static void nts_region_window_open(NtsRegion *region) {
@@ -807,6 +1126,9 @@ static NtsRegionBlock *nts_region_block_take(size_t size) {
     NtsRegionBlock *kept = nts_env->region_kept;
     nts_env->region_kept = kept->next;
     nts_env->region_kept_len--;
+#ifdef NTS_MEMORY_CENSUS
+    kept->census.attributed_here = false;
+#endif
     return kept;
   }
   NtsRegionBlock *block = (NtsRegionBlock *)malloc(size);
@@ -815,6 +1137,13 @@ static NtsRegionBlock *nts_region_block_take(size_t size) {
     abort();
   }
   block->size = size;
+#ifdef NTS_MEMORY_CENSUS
+  census_start();
+  block->census = (NtsCensusRegionBlock){0};
+  census_region_capacity(&block->census, size);
+  census_total.reserved_bytes += size;
+  census_peak(&census_total);
+#endif
   return block;
 }
 
@@ -831,6 +1160,10 @@ static void nts_region_block_give(NtsRegionBlock *block) {
     return;
   }
 #endif
+#ifdef NTS_MEMORY_CENSUS
+  census_region_capacity(&block->census, 0);
+  census_total.reserved_bytes -= block->size;
+#endif
   free(block);
 }
 
@@ -846,6 +1179,9 @@ static NTS_NOINLINE void *nts_region_refill(NtsRegion *region, size_t bytes,
     region->blocks->next = own;
     uintptr_t at =
         ((uintptr_t)own + head + align - 1u) & ~(uintptr_t)(align - 1u);
+#ifdef NTS_MEMORY_CENSUS
+    region->census_block = own;
+#endif
     return (void *)at;
   }
   NtsRegionBlock *block = nts_region_block_take(NTS_REGION_BLOCK);
@@ -856,6 +1192,9 @@ static NTS_NOINLINE void *nts_region_refill(NtsRegion *region, size_t bytes,
   uintptr_t at =
       ((uintptr_t)region->top + align - 1u) & ~(uintptr_t)(align - 1u);
   region->top = (unsigned char *)(at + bytes);
+#ifdef NTS_MEMORY_CENSUS
+  region->census_block = block;
+#endif
   return (void *)at;
 }
 
@@ -866,10 +1205,25 @@ static inline void *nts_region_take(NtsRegion *region, size_t bytes,
       ((uintptr_t)region->top + align - 1u) & ~(uintptr_t)(align - 1u);
   if (at + bytes <= (uintptr_t)region->end) {
     region->top = (unsigned char *)(at + bytes);
+#ifdef NTS_MEMORY_CENSUS
+    region->census_block = region->blocks;
+#endif
     return (void *)at;
   }
   return nts_region_refill(region, bytes, align);
 }
+
+#ifdef NTS_MEMORY_CENSUS
+static void *census_region_take(NtsRegion *region, size_t live, size_t bytes,
+                                size_t align, uint32_t site) {
+  void *pointer = nts_region_take(region, bytes, align);
+  NtsCensusAllocation *allocation =
+      census_take(pointer, live, bytes, site, &region->census_block->census);
+  allocation->region_next = region->census_allocations;
+  region->census_allocations = allocation;
+  return pointer;
+}
+#endif
 
 NtsRegion *nts_region_open(void) {
   NtsRegionBlock *block = nts_region_block_take(NTS_REGION_BLOCK);
@@ -885,6 +1239,9 @@ NtsRegion *nts_region_open(void) {
   region->kept = NULL;
   region->kept_len = 0;
   region->kept_cap = 0;
+#ifdef NTS_MEMORY_CENSUS
+  region->census_allocations = NULL;
+#endif
   if (region->outer) {
     nts_region_window_close(region->outer);
   }
@@ -925,6 +1282,20 @@ void nts_region_reset(NtsRegion *region) {
    * last. */
   NtsHeader **kept = region->kept;
   uint32_t kept_len = region->kept_len;
+#ifdef NTS_MEMORY_CENSUS
+  census_region_resets++;
+  for (NtsCensusAllocation *allocation = region->census_allocations;
+       allocation;) {
+    NtsCensusAllocation *next = allocation->region_next;
+    census_remove(allocation->pointer);
+    census_release(allocation->site, allocation->live, allocation->reserved,
+                   true);
+    NtsCensusRegionBlock *block = allocation->block;
+    census_region_capacity(block, block->unassigned + allocation->reserved);
+    free(allocation);
+    allocation = next;
+  }
+#endif
   NtsRegionBlock *block = region->blocks;
   while (block) {
     NtsRegionBlock *next = block->next;
@@ -935,7 +1306,7 @@ void nts_region_reset(NtsRegion *region) {
   for (uint32_t at = 0; at < kept_len; at++) {
     nts_release(kept[at]);
   }
-  free((void *)kept);
+  nts_heap_free(kept);
 }
 
 bool nts_region_owns(const NtsRegion *region, const void *pointer) {
@@ -1019,6 +1390,9 @@ static inline size_t nts_root_index(const void *object) {
 #endif
 
 void *nts_alloc(size_t bytes) {
+#ifdef NTS_MEMORY_CENSUS
+  size_t requested = bytes;
+#endif
   bytes = (bytes + 15u) & ~(size_t)15u;
   nts_env->bytes_held += bytes;
 
@@ -1026,7 +1400,12 @@ void *nts_alloc(size_t bytes) {
   /* No size in front: only `nts_free_block` reads it, and nothing made in a
    * region reaches it. */
   if (__builtin_expect(nts_env->region != NULL, 0)) {
+#ifdef NTS_MEMORY_CENSUS
+    return census_region_take(nts_env->region, requested, bytes, 16u,
+                              census_result());
+#else
     return nts_region_take(nts_env->region, bytes, 16u);
+#endif
   }
   /* Its own allocation, because it will be given back. The size is kept in
    * front of the object so that `nts_free` knows what it is returning without
@@ -1039,6 +1418,10 @@ void *nts_alloc(size_t bytes) {
      * after the size -- which is dead while the block is dead. */
     nts_env->recycled[klass] = *(void **)((unsigned char *)block + 8u);
     nts_root_index_store((unsigned char *)block + 16u, NTS_ROOT_NONE);
+#ifdef NTS_MEMORY_CENSUS
+    census_take((unsigned char *)block + 16u, requested, bytes + 16u,
+                census_result(), NULL);
+#endif
     return (unsigned char *)block + 16u;
   }
 #endif
@@ -1049,6 +1432,10 @@ void *nts_alloc(size_t bytes) {
   }
   *block = bytes;
   nts_root_index_store((unsigned char *)block + 16u, NTS_ROOT_NONE);
+#ifdef NTS_MEMORY_CENSUS
+  census_take((unsigned char *)block + 16u, requested, bytes + 16u,
+              census_result(), NULL);
+#endif
   return (unsigned char *)block + 16u;
 #else
   if (bytes > nts_env->bump_left) {
@@ -1097,10 +1484,16 @@ static void nts_free_block(void *object) {
 #if NTS_RECYCLES
   size_t klass = bytes / NTS_CLASS_STEP;
   if (klass < NTS_CLASSES) {
+#ifdef NTS_MEMORY_CENSUS
+    census_give(object, true);
+#endif
     *(void **)((unsigned char *)block + 8u) = nts_env->recycled[klass];
     nts_env->recycled[klass] = block;
     return;
   }
+#endif
+#ifdef NTS_MEMORY_CENSUS
+  census_give(object, false);
 #endif
   free(block);
 #else
@@ -1155,10 +1548,21 @@ static void nts_elements_free_heap(void *block) { free(block); }
 static void *nts_elements_alloc(size_t bytes) {
 #ifdef NTS_PROVIDER_RC
   if (nts_env->region) {
+#ifdef NTS_MEMORY_CENSUS
+    return census_region_take(nts_env->region, bytes, bytes, NTS_ELEMENT_ALIGN,
+                              census_backing());
+#else
     return nts_region_take(nts_env->region, bytes, NTS_ELEMENT_ALIGN);
+#endif
   }
 #endif
+#ifdef NTS_MEMORY_CENSUS
+  void *block = nts_elements_alloc_heap(bytes);
+  census_take(block, bytes, bytes, census_backing(), NULL);
+  return block;
+#else
   return nts_elements_alloc_heap(bytes);
+#endif
 }
 
 static void nts_elements_free(void *block) {
@@ -1167,18 +1571,101 @@ static void nts_elements_free(void *block) {
     return;
   }
 #endif
+#ifdef NTS_MEMORY_CENSUS
+  census_give(block, false);
+#endif
   nts_elements_free_heap(block);
 }
+
+/* Heap-only storage keeps its lifetime even while a region is active. */
+static inline void *nts_heap_alloc(size_t bytes, uint32_t site) {
+  void *block = malloc(bytes);
+#ifdef NTS_MEMORY_CENSUS
+  census_take(block, bytes, bytes, site, NULL);
+#else
+  (void)site;
+#endif
+  return block;
+}
+
+static inline void nts_heap_free(void *block) {
+#ifdef NTS_MEMORY_CENSUS
+  census_give(block, false);
+#endif
+  free(block);
+}
+
+static inline void *nts_heap_zeroed(size_t bytes, uint32_t site) {
+  void *block = calloc(bytes, 1u);
+#ifdef NTS_MEMORY_CENSUS
+  census_take(block, bytes, bytes, site, NULL);
+#else
+  (void)site;
+#endif
+  return block;
+}
+
+static inline void *nts_heap_resize(void *block, size_t bytes, uint32_t site) {
+#ifdef NTS_MEMORY_CENSUS
+  assert(bytes != 0);
+  NtsCensusAllocation *allocation = block ? census_remove(block) : NULL;
+#else
+  (void)site;
+#endif
+  void *moved = realloc(block, bytes);
+#ifdef NTS_MEMORY_CENSUS
+  if (allocation) {
+    if (moved) {
+      census_relocate(allocation, moved, bytes, bytes);
+    } else {
+      census_relocate(allocation, block, allocation->live,
+                      allocation->reserved);
+    }
+  } else {
+    census_take(moved, bytes, bytes, site, NULL);
+  }
+#endif
+  return moved;
+}
+
+static inline void *nts_side_heap_alloc(size_t bytes) {
+#ifdef NTS_MEMORY_CENSUS
+  return nts_heap_alloc(bytes, census_backing());
+#else
+  return nts_heap_alloc(bytes, 0);
+#endif
+}
+
+#ifdef NTS_MEMORY_CENSUS
+void *nts_census_native_alloc(size_t bytes) {
+  return nts_heap_alloc(bytes, census_result());
+}
+
+void nts_census_native_free(void *block) { nts_heap_free(block); }
+
+void *nts_census_backing_alloc(size_t bytes) {
+  return nts_side_heap_alloc(bytes);
+}
+
+void *nts_census_backing_resize(void *storage, size_t bytes) {
+  return nts_heap_resize(storage, bytes, census_backing());
+}
+#endif
 
 /* The same for a map's table and a buffer's bytes, which `malloc` holds and
  * `free` gives back -- or the active region does both. */
 static void *nts_side_alloc(size_t bytes) {
 #ifdef NTS_PROVIDER_RC
   if (nts_env->region) {
+#ifdef NTS_MEMORY_CENSUS
+    return census_region_take(nts_env->region, bytes, bytes, 16u,
+                              census_backing());
+#else
     return nts_region_take(nts_env->region, bytes, 16u);
+#endif
   }
 #endif
-  return malloc(bytes);
+  return nts_side_heap_alloc(bytes);
 }
 
 /* Zeroed: a region's block may be one a reset kept, and a fresh `ArrayBuffer`
@@ -1186,12 +1673,21 @@ static void *nts_side_alloc(size_t bytes) {
 static void *nts_side_zeroed(size_t bytes) {
 #ifdef NTS_PROVIDER_RC
   if (nts_env->region) {
+#ifdef NTS_MEMORY_CENSUS
+    void *block = census_region_take(nts_env->region, bytes, bytes, 16u,
+                                     census_backing());
+#else
     void *block = nts_region_take(nts_env->region, bytes, 16u);
+#endif
     memset(block, 0, bytes);
     return block;
   }
 #endif
-  return calloc(bytes, 1u);
+#ifdef NTS_MEMORY_CENSUS
+  return nts_heap_zeroed(bytes, census_backing());
+#else
+  return nts_heap_zeroed(bytes, 0);
+#endif
 }
 
 static void nts_side_free(void *block, const char *what) {
@@ -1202,7 +1698,7 @@ static void nts_side_free(void *block, const char *what) {
 #else
   (void)what;
 #endif
-  free(block);
+  nts_heap_free(block);
 }
 
 /* Whether an array's elements still sit in the block the array itself lives in.
@@ -2240,7 +2736,7 @@ static void nts_push(NtsHeader ***buffer, size_t *len, size_t *cap,
   if (*len == *cap) {
     size_t grown = *cap ? *cap * 2u : 64u;
     NtsHeader **moved =
-        (NtsHeader **)realloc((void *)*buffer, grown * sizeof(NtsHeader *));
+        (NtsHeader **)nts_heap_resize(*buffer, grown * sizeof(NtsHeader *), 0);
     if (!moved) {
       fprintf(stderr, "nts: out of memory collecting cycles\n");
       abort();
@@ -4107,6 +4603,9 @@ static inline void nts_str_retire(NtsString *a) {
  * realloc decides whether the storage itself must move. No root can name it. */
 static void *nts_resize_private_string(void *buffer, size_t old_bytes,
                                        size_t new_bytes, size_t preserved) {
+#ifdef NTS_MEMORY_CENSUS
+  size_t requested = new_bytes;
+#endif
   old_bytes = (old_bytes + 15u) & ~(size_t)15u;
   new_bytes = (new_bytes + 15u) & ~(size_t)15u;
 #ifdef NTS_PROVIDER_RC
@@ -4116,6 +4615,13 @@ static void *nts_resize_private_string(void *buffer, size_t old_bytes,
         new_bytes <= (size_t)(region->end - (unsigned char *)buffer)) {
       region->top = (unsigned char *)buffer + new_bytes;
       nts_env->bytes_held = nts_env->bytes_held - old_bytes + new_bytes;
+#ifdef NTS_MEMORY_CENSUS
+      NtsCensusAllocation *allocation = *census_slot(buffer);
+      if (!allocation) {
+        census_fail("region resize has no allocation");
+      }
+      census_resize(allocation, requested, new_bytes);
+#endif
       return buffer;
     }
     if (new_bytes <= old_bytes) {
@@ -4125,6 +4631,12 @@ static void *nts_resize_private_string(void *buffer, size_t old_bytes,
     assert(nts_root_index(buffer) == NTS_ROOT_NONE);
     size_t *block = (size_t *)((unsigned char *)buffer - 16u);
     assert(*block == old_bytes);
+#ifdef NTS_MEMORY_CENSUS
+    NtsCensusAllocation *allocation = census_remove(buffer);
+    if (!allocation) {
+      census_fail("heap resize has no allocation");
+    }
+#endif
     if (old_bytes != new_bytes) {
       block = (size_t *)realloc(block, new_bytes + 16u);
       if (!block) {
@@ -4134,6 +4646,10 @@ static void *nts_resize_private_string(void *buffer, size_t old_bytes,
       *block = new_bytes;
       nts_env->bytes_held = nts_env->bytes_held - old_bytes + new_bytes;
     }
+#ifdef NTS_MEMORY_CENSUS
+    void *result = (unsigned char *)block + 16u;
+    census_relocate(allocation, result, requested, new_bytes + 16u);
+#endif
     return (unsigned char *)block + 16u;
   }
 #else
@@ -4148,7 +4664,11 @@ static void *nts_resize_private_string(void *buffer, size_t old_bytes,
     return buffer;
   }
 #endif
+#ifdef NTS_MEMORY_CENSUS
+  void *moved = nts_alloc(requested);
+#else
   void *moved = nts_alloc(new_bytes);
+#endif
   memcpy(moved, buffer, preserved);
   return moved;
 }
@@ -4614,7 +5134,8 @@ NtsString *nts_str_repeat(const NtsString *s, double times) {
   if (total == 0) {
     return nts_str_alloc(0, 0);
   }
-  uint16_t *units = (uint16_t *)malloc((size_t)total * sizeof(uint16_t));
+  uint16_t *units =
+      (uint16_t *)nts_heap_alloc((size_t)total * sizeof(uint16_t), 0);
   if (!units) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -4623,7 +5144,7 @@ NtsString *nts_str_repeat(const NtsString *s, double times) {
     units[at] = nts_unit(s, at % s->length);
   }
   NtsString *out = nts_str_alloc(units, total);
-  free(units);
+  nts_heap_free(units);
   return out;
 }
 
@@ -5893,7 +6414,8 @@ NtsString *nts_array_to_string(NtsHeader *object) {
   nts_joining[nts_joining_depth++] = object;
   uint32_t count = object->length;
   NtsValue array = nts_value_of_reference((NtsHeader *)object, NTS_TAG_OBJECT);
-  NtsString **parts = count ? malloc(sizeof(NtsString *) * count) : NULL;
+  NtsString **parts =
+      count ? nts_side_heap_alloc(sizeof(NtsString *) * count) : NULL;
   if (count && !parts) {
     fprintf(stderr, NTS_REFUSED "out of memory joining an array\n");
     abort();
@@ -5917,7 +6439,7 @@ NtsString *nts_array_to_string(NtsHeader *object) {
       for (uint32_t done = 0; done < at; done++) {
         nts_release((NtsHeader *)parts[done]);
       }
-      free(parts);
+      nts_heap_free(parts);
       nts_joining[--nts_joining_depth] = NULL;
       return NULL;
     }
@@ -5935,7 +6457,7 @@ NtsString *nts_array_to_string(NtsHeader *object) {
     written += parts[at]->length;
     nts_release(parts[at]);
   }
-  free(parts);
+  nts_heap_free(parts);
   if (wide) {
     NTS_ELEMENTS(out, uint16_t)[total] = 0;
   } else {
@@ -6152,7 +6674,7 @@ NtsArray *nts_array_sort_str(NtsArray *a, uint32_t null_slot) {
    * array unsorted would be the permissive direction: a silent wrong answer in
    * the one situation where the program cannot notice. */
   NtsString **scratch =
-      (NtsString **)malloc((size_t)length * sizeof(NtsString *));
+      (NtsString **)nts_side_heap_alloc((size_t)length * sizeof(NtsString *));
   if (!scratch) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -6178,7 +6700,7 @@ NtsArray *nts_array_sort_str(NtsArray *a, uint32_t null_slot) {
       items[at] = from[at];
     }
   }
-  free(scratch);
+  nts_heap_free(scratch);
   if (absent) {
     nts_release((NtsHeader *)absent);
   }
@@ -7173,7 +7695,8 @@ NtsString *nts_string_from_utf8(const char *bytes, size_t length) {
     memcpy(NTS_ELEMENTS(out, unsigned char), bytes, length);
     return out;
   }
-  uint16_t *units = (uint16_t *)malloc((length + 1u) * sizeof(uint16_t));
+  uint16_t *units =
+      (uint16_t *)nts_side_heap_alloc((length + 1u) * sizeof(uint16_t));
   if (!units) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -7254,7 +7777,7 @@ NtsString *nts_string_from_utf8(const char *bytes, size_t length) {
     units[count++] = 0xFFFDu;
   }
   NtsString *out = nts_str_alloc(units, count);
-  free(units);
+  nts_heap_free(units);
   return out;
 }
 
@@ -7444,7 +7967,7 @@ static double nts_stdio_write(const NtsString *line, bool to_stderr,
   }
   char small[1024];
   size_t most = (size_t)line->length * 3u;
-  char *out = most <= sizeof small ? small : (char *)malloc(most);
+  char *out = most <= sizeof small ? small : (char *)nts_side_heap_alloc(most);
   if (!out) {
     if (!newline)
       return nts_stdio_error(ENOMEM);
@@ -7453,7 +7976,7 @@ static double nts_stdio_write(const NtsString *line, bool to_stderr,
   }
   result = nts_stdio_bytes(stream, out, nts_write_utf8(line, out, false));
   if (out != small) {
-    free(out);
+    nts_heap_free(out);
   }
 finish:
   if (result == 0 && newline && fputc('\n', stream) == EOF) {
@@ -7516,7 +8039,7 @@ static char *nts_cstring_copy(const NtsString *s) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
   }
-  char *out = (char *)malloc((size_t)s->length * 3u + 1u);
+  char *out = (char *)nts_side_heap_alloc((size_t)s->length * 3u + 1u);
   if (!out) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -7542,6 +8065,16 @@ const char *nts_string_to_cstring(const NtsString *s) {
   return nts_cstring_copy(s);
 }
 
+static inline void nts_cstring_handoff(char *copy) {
+#ifdef NTS_MEMORY_CENSUS
+  /* The caller receives a libc allocation and can free it without calling
+   * into the runtime. Only the time before the transfer belongs to nts. */
+  census_give(copy, false);
+#else
+  (void)copy;
+#endif
+}
+
 char *nts_string_to_owned_cstring(const NtsString *s) {
   if (s == NULL) {
     return NULL;
@@ -7551,16 +8084,19 @@ char *nts_string_to_owned_cstring(const NtsString *s) {
   if ((s->flags & NTS_TWO_BYTE) == 0) {
     const unsigned char *bytes = NTS_ELEMENTS(s, unsigned char);
     if (nts_lendable_ascii(bytes, s->length)) {
-      char *out = (char *)malloc((size_t)s->length + 1u);
+      char *out = (char *)nts_side_heap_alloc((size_t)s->length + 1u);
       if (!out) {
         fprintf(stderr, "nts: out of memory\n");
         abort();
       }
       memcpy(out, bytes, (size_t)s->length + 1u);
+      nts_cstring_handoff(out);
       return out;
     }
   }
-  return nts_cstring_copy(s);
+  char *out = nts_cstring_copy(s);
+  nts_cstring_handoff(out);
+  return out;
 }
 
 char **nts_strings_to_cstrings(const NtsArray *array) {
@@ -7589,7 +8125,7 @@ char **nts_strings_to_cstrings(const NtsArray *array) {
     }
     bytes += most;
   }
-  char *block = (char *)malloc(bytes);
+  char *block = (char *)nts_side_heap_alloc(bytes);
   if (!block) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -7604,7 +8140,7 @@ char **nts_strings_to_cstrings(const NtsArray *array) {
   return out;
 }
 
-void nts_cstrings_release(char **c) { free((void *)c); }
+void nts_cstrings_release(char **c) { nts_heap_free(c); }
 
 void nts_view_unlend(const NtsView *view) { (void)view; }
 void nts_string_unlend(const NtsString *string) { (void)string; }
@@ -7723,8 +8259,8 @@ void nts_region_keep(NtsHeader *box, NtsHeader *value) {
   NtsRegion *region = (NtsRegion *)((NtsBoxed *)box)->boxed;
   if (region->kept_len == region->kept_cap) {
     uint32_t grown = region->kept_cap ? region->kept_cap * 2u : 4u;
-    NtsHeader **moved = (NtsHeader **)realloc((void *)region->kept,
-                                              grown * sizeof(NtsHeader *));
+    NtsHeader **moved = (NtsHeader **)nts_heap_resize(
+        region->kept, grown * sizeof(NtsHeader *), 0);
     if (!moved) {
       fprintf(stderr, "nts: out of memory keeping a region's argument\n");
       abort();
@@ -7778,7 +8314,7 @@ void nts_cstring_release(const NtsString *s, const char *c) {
   if (s != NULL && c == (const char *)NTS_ELEMENTS(s, unsigned char)) {
     return;
   }
-  free((void *)c);
+  nts_heap_free((void *)c);
 }
 
 /* The index of the first zero unit, or `length` when there is none. */
@@ -7806,7 +8342,8 @@ const uint16_t *nts_string_to_utf16(const NtsString *s) {
   if (s->flags & NTS_TWO_BYTE) {
     return NTS_ELEMENTS(s, uint16_t);
   }
-  uint16_t *out = (uint16_t *)malloc(((size_t)s->length + 1u) * 2u);
+  uint16_t *out =
+      (uint16_t *)nts_side_heap_alloc(((size_t)s->length + 1u) * 2u);
   if (!out) {
     fprintf(stderr, "nts: out of memory\n");
     abort();
@@ -7823,7 +8360,7 @@ void nts_utf16_release(const NtsString *s, const uint16_t *units) {
   if (s != NULL && units == NTS_ELEMENTS(s, uint16_t)) {
     return;
   }
-  free((void *)units);
+  nts_heap_free((void *)units);
 }
 
 /* A `StringView` parameter: the string the compiled program lent, read where
@@ -8384,7 +8921,8 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
   uint32_t units = s->length;
   /* At most one output unit per input unit: an escape is three units in and at
    * most two out, and everything else is one for one. */
-  uint16_t *out = (uint16_t *)malloc(((size_t)units + 1u) * sizeof(uint16_t));
+  uint16_t *out =
+      (uint16_t *)nts_side_heap_alloc(((size_t)units + 1u) * sizeof(uint16_t));
   if (!out) {
     return NULL;
   }
@@ -8399,13 +8937,13 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
     }
     uint32_t start = at;
     if (at + 2u >= units) {
-      free(out);
+      nts_heap_free(out);
       return NULL;
     }
     int high = nts_uri_hex(nts_unit(s, at + 1u));
     int low = nts_uri_hex(nts_unit(s, at + 2u));
     if (high < 0 || low < 0) {
-      free(out);
+      nts_heap_free(out);
       return NULL;
     }
     uint32_t byte = (uint32_t)(high * 16 + low);
@@ -8436,23 +8974,23 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
       extra = 3;
       point = byte & 0x07u;
     } else {
-      free(out);
+      nts_heap_free(out);
       return NULL;
     }
     for (uint32_t more = 0; more < extra; more++) {
       if (at + 2u >= units || nts_unit(s, at) != '%') {
-        free(out);
+        nts_heap_free(out);
         return NULL;
       }
       int h = nts_uri_hex(nts_unit(s, at + 1u));
       int l = nts_uri_hex(nts_unit(s, at + 2u));
       if (h < 0 || l < 0) {
-        free(out);
+        nts_heap_free(out);
         return NULL;
       }
       uint32_t next = (uint32_t)(h * 16 + l);
       if ((next & 0xC0u) != 0x80u) {
-        free(out);
+        nts_heap_free(out);
         return NULL;
       }
       point = (point << 6) | (next & 0x3Fu);
@@ -8465,7 +9003,7 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
     uint32_t least = extra == 1 ? 0x80u : (extra == 2 ? 0x800u : 0x10000u);
     if (point < least || point > 0x10FFFFu ||
         (point >= 0xD800u && point <= 0xDFFFu)) {
-      free(out);
+      nts_heap_free(out);
       return NULL;
     }
     if (point > 0xFFFFu) {
@@ -8477,7 +9015,7 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
     }
   }
   NtsString *built = nts_uri_string(out, written);
-  free(out);
+  nts_heap_free(out);
   return built;
 }
 
@@ -8490,8 +9028,8 @@ NtsString *nts_encode_uri(const NtsString *s, double component) {
   uint32_t units = s->length;
   /* Three output units per byte, four bytes per code point, and a code point
    * is at least one input unit. */
-  uint16_t *out =
-      (uint16_t *)malloc(((size_t)units * 12u + 1u) * sizeof(uint16_t));
+  size_t scratch_bytes = ((size_t)units * 12u + 1u) * sizeof(uint16_t);
+  uint16_t *out = (uint16_t *)nts_side_heap_alloc(scratch_bytes);
   if (!out) {
     return NULL;
   }
@@ -8503,19 +9041,19 @@ NtsString *nts_encode_uri(const NtsString *s, double component) {
     at++;
     if (point >= 0xD800u && point <= 0xDBFFu) {
       if (at >= units) {
-        free(out);
+        nts_heap_free(out);
         return NULL;
       }
       uint32_t trail = nts_unit(s, at);
       if (trail < 0xDC00u || trail > 0xDFFFu) {
-        free(out);
+        nts_heap_free(out);
         return NULL;
       }
       point = 0x10000u + ((point - 0xD800u) << 10) + (trail - 0xDC00u);
       at++;
     } else if (point >= 0xDC00u && point <= 0xDFFFu) {
       /* A trail with no lead in front of it. */
-      free(out);
+      nts_heap_free(out);
       return NULL;
     }
     if (nts_uri_unescaped(point) ||
@@ -8552,7 +9090,7 @@ NtsString *nts_encode_uri(const NtsString *s, double component) {
     }
   }
   NtsString *built = nts_uri_string(out, written);
-  free(out);
+  nts_heap_free(out);
   return built;
 }
 
@@ -8569,7 +9107,8 @@ double nts_json_number(const NtsString *s, const NtsArray *tape, double at) {
     return nts_decimal_value(NTS_ELEMENTS(s, const char) + start, length);
   }
   char stack[64];
-  char *text = length <= sizeof stack ? stack : (char *)malloc(length);
+  char *text =
+      length <= sizeof stack ? stack : (char *)nts_side_heap_alloc(length);
   if (!text) {
     fprintf(stderr, NTS_REFUSED "out of memory reading a JSON number\n");
     abort();
@@ -8580,7 +9119,7 @@ double nts_json_number(const NtsString *s, const NtsArray *tape, double at) {
   }
   const double value = nts_decimal_value(text, length);
   if (text != stack) {
-    free(text);
+    nts_heap_free(text);
   }
   return value;
 }
@@ -8661,7 +9200,7 @@ double nts_parse_float(const NtsString *s) {
   char stack[64];
   char *text = stack;
   if (length + 1u > sizeof stack) {
-    text = (char *)malloc((size_t)length + 1u);
+    text = (char *)nts_side_heap_alloc((size_t)length + 1u);
     if (!text) {
       return (double)NAN;
     }
@@ -8672,7 +9211,7 @@ double nts_parse_float(const NtsString *s) {
   text[length] = '\0';
   double value = nts_decimal_value(text, length);
   if (text != stack) {
-    free(text);
+    nts_heap_free(text);
   }
   return value;
 }
@@ -8761,13 +9300,13 @@ double nts_str_to_number(const NtsString *s) {
   /* A wide one is copied to bytes. Long enough for every literal a program
    * writes and short enough to sit in a frame; past it a heap copy, since the
    * value is decided by the leading digits and the exponent and neither
-   * survives truncation. `malloc` directly rather than `nts_alloc`: this is
-   * scratch that never becomes an object. Anything above 0x7F settles it. */
+   * survives truncation. The heap copy is scratch that never becomes an
+   * object. Anything above 0x7F settles it. */
   char inline_buffer[256];
   char *text = inline_buffer;
   char *owned = NULL;
   if (length > sizeof inline_buffer) {
-    owned = (char *)malloc(length);
+    owned = (char *)nts_side_heap_alloc(length);
     if (owned == NULL) {
       return (double)NAN;
     }
@@ -8776,13 +9315,13 @@ double nts_str_to_number(const NtsString *s) {
   for (size_t at = 0; at < length; at++) {
     uint32_t unit = nts_unit(s, from + (uint32_t)at);
     if (unit > 0x7Fu) {
-      free(owned);
+      nts_heap_free(owned);
       return (double)NAN;
     }
     text[at] = (char)unit;
   }
   double answer = nts_number_literal(text, length);
-  free(owned);
+  nts_heap_free(owned);
   return answer;
 }
 
@@ -11781,7 +12320,8 @@ struct uv_loop_s *nts_host_loop(void) {
  * queued. */
 static NTS_NOINLINE void nts_queue_grow(NtsQueue *queue) {
   uint32_t capacity = queue->capacity ? queue->capacity * 2u : 16u;
-  NtsTask *items = (NtsTask *)malloc((size_t)capacity * sizeof(NtsTask));
+  NtsTask *items =
+      (NtsTask *)nts_heap_alloc((size_t)capacity * sizeof(NtsTask), 0);
   if (!items) {
     fprintf(stderr, "nts: out of memory growing a task queue\n");
     abort();
@@ -11790,7 +12330,7 @@ static NTS_NOINLINE void nts_queue_grow(NtsQueue *queue) {
   for (uint32_t i = 0; i < queue->len; i++) {
     items[i] = queue->items[(queue->head + i) & (queue->capacity - 1u)];
   }
-  free(queue->items);
+  nts_heap_free(queue->items);
   queue->items = items;
   queue->head = 0;
   queue->capacity = capacity;
@@ -11907,7 +12447,7 @@ static void nts_rejection_candidate(NtsPromise *promise) {
   if (nts_env->rejected_len == nts_env->rejected_cap) {
     uint32_t want = nts_env->rejected_cap == 0 ? 4 : nts_env->rejected_cap * 2;
     NtsPromise **grown =
-        realloc(nts_env->rejected, (size_t)want * sizeof *grown);
+        nts_heap_resize(nts_env->rejected, (size_t)want * sizeof *grown, 0);
     if (grown == 0) {
       fprintf(stderr, "nts: out of memory recording a rejected promise\n");
       abort();
@@ -12307,21 +12847,21 @@ static NtsString *nts_command_line_string(const wchar_t *text) {
 static NtsString *nts_exec_path(void) {
   DWORD capacity = MAX_PATH;
   for (;;) {
-    wchar_t *path = (wchar_t *)malloc(capacity * sizeof(wchar_t));
+    wchar_t *path = (wchar_t *)nts_heap_alloc(capacity * sizeof(wchar_t), 0);
     if (path == NULL) {
       return nts_string_from_utf8("", 0);
     }
     DWORD length = GetModuleFileNameW(NULL, path, capacity);
     if (length == 0) {
-      free(path);
+      nts_heap_free(path);
       return nts_string_from_utf8("", 0);
     }
     if (length < capacity) {
       NtsString *answer = nts_command_line_string(path);
-      free(path);
+      nts_heap_free(path);
       return answer;
     }
-    free(path);
+    nts_heap_free(path);
     capacity *= 2;
   }
 }
@@ -12338,21 +12878,21 @@ static NtsString *nts_exec_path(void) {
 #if defined(__linux__)
   size_t capacity = 256;
   for (;;) {
-    char *path = (char *)malloc(capacity);
+    char *path = (char *)nts_heap_alloc(capacity, 0);
     if (path == NULL) {
       return nts_string_from_utf8("", 0);
     }
     ssize_t length = readlink("/proc/self/exe", path, capacity);
     if (length < 0) {
-      free(path);
+      nts_heap_free(path);
       return nts_string_from_utf8("", 0);
     }
     if ((size_t)length < capacity) {
       NtsString *answer = nts_string_from_utf8(path, (size_t)length);
-      free(path);
+      nts_heap_free(path);
       return answer;
     }
-    free(path);
+    nts_heap_free(path);
     capacity *= 2;
   }
 #else
@@ -12360,11 +12900,11 @@ static NtsString *nts_exec_path(void) {
 #if defined(__APPLE__)
   uint32_t size = 0;
   _NSGetExecutablePath(NULL, &size);
-  char *raw = (char *)malloc(size + 1u);
+  char *raw = (char *)nts_heap_alloc(size + 1u, 0);
   if (raw != NULL && _NSGetExecutablePath(raw, &size) == 0) {
     resolved = realpath(raw, NULL);
   }
-  free(raw);
+  nts_heap_free(raw);
 #else
   if (nts_captured_argc > 0) {
     resolved = realpath(nts_captured_argv[0], NULL);
@@ -12374,7 +12914,7 @@ static NtsString *nts_exec_path(void) {
     return nts_string_from_utf8("", 0);
   }
   NtsString *answer = nts_string_from_utf8(resolved, strlen(resolved));
-  free(resolved);
+  nts_heap_free(resolved);
   return answer;
 #endif
 }

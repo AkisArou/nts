@@ -252,6 +252,7 @@ pub(super) fn operation(
     name: &str,
     origin: &Origin,
     abi: NativeAbi,
+    census: bool,
 ) -> Result<String, Diagnostic> {
     Ok(match *kind {
         OpKind::NativeLocal { .. } => {
@@ -279,7 +280,14 @@ pub(super) fn operation(
                 format!("{name} = {call}")
             }
         }
-        OpKind::NativeFree { pointer } => format!("free({});", value_name(pointer)),
+        OpKind::NativeFree { pointer } => {
+            let free = if census {
+                "nts_census_native_free"
+            } else {
+                "free"
+            };
+            format!("{free}({});", value_name(pointer))
+        }
         // The standard's own conversion, to `uintptr_t`; the widening after it
         // is the identity on every row, where pointers are 64 bits.
         OpKind::NativePointerBits { pointer } => {
@@ -455,7 +463,12 @@ pub(super) fn helpers(writer: &mut CodeWriter, origin: &Origin, program: &Progra
             format!("static inline void *__nts_native_malloc(double {bytes}, size_t {minimum}) {{"),
         );
         writer.line(origin, format!("    if (!({bytes} >= (double){minimum} && {bytes} <= 9007199254740991.0) || trunc({bytes}) != {bytes}) return NULL;"));
-        writer.line(origin, format!("    return malloc((size_t){bytes});"));
+        let allocate = if program.census.is_some() {
+            "nts_census_native_alloc"
+        } else {
+            "malloc"
+        };
+        writer.line(origin, format!("    return {allocate}((size_t){bytes});"));
         writer.line(origin, "}");
     }
     if program.native_funcs().any(|f| {

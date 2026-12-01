@@ -1,10 +1,13 @@
-//! One pre-counting memory graph. Its diagnostic report is independent of
-//! the typed projections that use the graph's solved facts.
+//! One pre-counting memory graph. Diagnostics and instrumented native emission
+//! read its report without changing placement or counting decisions. The graph
+//! separately supplies typed facts about the array layouts each storage position
+//! can hold.
 //! The shared escaping-outcome primitive also seals entry conventions; that
 //! primitive computes neither memory homes nor per-value ownership.
 //!
 //! SSA copies are directional inclusions. Heap slots are keyed by allocation
-//! identity and semantic field identity, and weakly join all possible writes.
+//! identity and semantic field storage, joining all possible writes across
+//! layouts that name the same slot.
 //! In particular, a singleton *site* is never treated as a singleton instance.
 
 use super::{Memory, Program, ValueId};
@@ -36,7 +39,7 @@ mod retention;
 mod summary;
 
 pub use super::regions::placement::Storage;
-pub use census::Census;
+pub use census::{Census, EmissionSites, SiteSlots};
 pub use comparison::{ContextArrival, ContextId, ContextView, Variant as LegacyVariant};
 pub use events::LaterWrite;
 pub use report::{
@@ -266,6 +269,16 @@ impl<'p> Analysis<'p> {
 /// The legacy answer is observed along actual post-rewrite call edges. Clone
 /// identity comes from the writer that made the clone, never its printed name.
 impl Report {
+    pub(super) fn emission_sites(
+        &self,
+        program: &Program,
+        clones: &rustc_hash::FxHashMap<String, String>,
+        entries: &[super::own::EntryDecision],
+        slots: &[super::contents::slots::versioning::Lineage],
+    ) -> Result<EmissionSites, String> {
+        comparison::emission_sites(self, program, clones, entries, slots)
+    }
+
     pub(super) fn compare_legacy(
         &mut self,
         program: &Program,

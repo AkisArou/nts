@@ -2840,6 +2840,18 @@
       }
     },
     {
+      "source": "compiler/codegen/c/tests/runtime_allocations.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "conservative",
+            "path": "../../../../runtime/c/"
+          }
+        ]
+      }
+    },
+    {
       "source": "compiler/codegen/c/tests/runtime_checkpoint.rs",
       "declarations": {
         "imports": [],
@@ -14775,6 +14787,23 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/memory/allocation-census/tsconfig.json"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/allocation-census/.git"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/allocation-census/nts.config.ts"
+          },
+          {
+            "kind": "optional-file",
+            "path": "../../../tests/memory/allocation-census/pnpm-workspace.yaml"
+          },
           {
             "kind": "project-config",
             "role": "compiled-program",

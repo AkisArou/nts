@@ -159,19 +159,32 @@ Inside the counted heap, in order: counts removed by borrowing and moves
 (built); reuse of a dying unique value (strings built, arrays and objects
 next); cycle collection only for what can form cycles.
 
-### The static census
+### The memory census
 
 `nts regions <project> --census --rc --backend c` projects the existing stage-2
 report into a versioned JSON schema. It retains each SiteId and source origin,
 every context's home and obligations, multiplicity and retention frontier.
-Unknown byte bounds and failures remain explicit. No allocator or preparation
-pass reads the census. The [CLI contract](../reference/cli.md#inspecting)
+Unknown byte bounds and failures remain explicit. The report leaves placement
+and ownership decisions unchanged. The [CLI contract](../reference/cli.md#inspecting)
 defines its join key and summaries; the [records contract](../workflow.md#records)
 defines when observations are refreshed. Each program in the canonical memory
 group has a tool-written record under `results/memory-census/`; missing or
 changed-input observations land pending and are written by the full check.
 The static graph does not yet seal runtime footprints, so an unknown byte
 bound cannot establish the frame-limited retention bound of principle 7.
+
+With `--memory-census`, native emitters carry site IDs into the existing
+allocation calls. The paired runtime measures allocation events, requested
+byte volume, live peaks, bytes given back at region resets, and current and
+peak allocator reservations. A region block's first attributed site owns its
+capacity through reset and caching. While the block is active, other sites
+reserve their occupied slices. On reuse, the first attributed site in the
+new activation takes ownership. Blocks awaiting their first attributed site
+have a shared reservation total. Runtime-owned collector buffers and native
+frame slots without a site count as unattributed. The six stage-0 workloads
+record one `work(seed)` call on each backend and compare its answer with Node.
+The measurement joins each backend to the static graph emitted from the same
+preparation.
 
 ### The one memory analysis
 

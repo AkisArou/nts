@@ -1,7 +1,17 @@
 //! The public census route produces JSON and names unavailable host-GC facts.
 #![allow(clippy::unwrap_used)]
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+
+fn succeeded(output: Output) -> Output {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
 
 #[test]
 fn census_is_json_and_host_gc_is_not_an_empty_graph() {
@@ -37,4 +47,600 @@ fn census_is_json_and_host_gc_is_not_an_empty_graph() {
         String::from_utf8_lossy(&unavailable.stderr)
             .contains("memory census is unavailable for the host-GC provider")
     );
+}
+
+#[test]
+fn instrumented_native_sites_and_runtime_agree() {
+    let project =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory/allocation-census");
+    let scratch = crate::scratch::ScratchDir::in_target("allocation-census");
+    let root = &*scratch;
+    let driver = root.join("driver.c");
+    std::fs::write(
+        &driver,
+        r#"#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+extern double work(double);
+extern void nts_process_start(void);
+#ifdef TEST_CENSUS_REUSE
+extern void *nts_region_open(void);
+extern void nts_region_reset(void *);
+extern void *nts_alloc(size_t);
+extern uint64_t nts_census_site(uint64_t);
+#endif
+int main(int argc, char **argv) {
+    nts_process_start();
+    printf("%.0f\n", work(0));
+#ifdef TEST_CENSUS_REUSE
+    if (argc != 2) return 2;
+    void *region = nts_region_open();
+    uint64_t previous = nts_census_site(strtoull(argv[1], NULL, 10));
+    nts_alloc(40);
+    nts_census_site(previous);
+    nts_region_reset(region);
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let node = succeeded(
+        Command::new("node")
+            .current_dir(&project)
+            .args([
+                "--input-type=module",
+                "--eval",
+                "import {work, seed} from './src/main.ts'; console.log(work(seed))",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(node.stdout, b"29\n");
+    let native_slot = root.join("native-slot.ts");
+    std::fs::write(
+        &native_slot,
+        r#"
+import type { Uint32 } from "@nts/scalars";
+import { addrOf, local, pointerBits } from "c:memory";
+export function work(_seed: number): number {
+    const ptr = local<Uint32>(2);
+    return Number(pointerBits(addrOf(ptr[1])) - pointerBits(ptr));
+}
+"#,
+    )
+    .unwrap();
+    for (name, declarations) in [
+        (
+            "libc.d.ts",
+            include_str!("../../../runtime/native/libc.d.ts"),
+        ),
+        (
+            "scalars.d.ts",
+            include_str!("../../../runtime/native/scalars.d.ts"),
+        ),
+    ] {
+        std::fs::write(root.join(name), declarations).unwrap();
+    }
+    let slot_project = root.join("tsconfig.json");
+    std::fs::write(
+        &slot_project,
+        r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","moduleResolution":"bundler","strict":true,"types":[]},"files":["native-slot.ts","libc.d.ts"]}"#,
+    )
+    .unwrap();
+    for (backend, unit) in [("c", "program.c"), ("llvm", "program.ll")] {
+        check_backend(root, &driver, &project, &node.stdout, backend, unit);
+        check_native_frame(root, &driver, slot_project.as_std_path(), backend, unit);
+    }
+}
+
+fn check_native_frame(
+    root: &camino::Utf8Path,
+    driver: &camino::Utf8Path,
+    project: &Path,
+    backend: &str,
+    unit: &str,
+) {
+    let dir = root.join(format!("{backend}-native-slot"));
+    emit(project, &dir, backend, "work", true);
+    let stats = run_census_source(
+        &dir,
+        unit,
+        &std::fs::read_to_string(driver).unwrap(),
+        b"4\n",
+    );
+    let manifest = read_json(&dir.join("memory-census.json"));
+    assert_eq!(
+        manifest["census"]["sites"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
+    let row = &stats["unattributed"];
+    assert_eq!(row["allocations"], "1", "{backend}");
+    assert_eq!(row["allocated_bytes"], "8", "{backend}");
+    assert_eq!(row["peak_live_bytes"], "8", "{backend}");
+    assert_eq!(row["peak_reserved_bytes"], "8", "{backend}");
+    assert_eq!(row["live_bytes"], "0", "{backend}");
+    assert_eq!(row["reserved_bytes"], "0", "{backend}");
+    assert_eq!(stats["total"], *row, "{backend}");
+}
+
+#[test]
+fn default_sort_counts_backing_without_allocating_its_alias() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-sort");
+    let project = source_project(
+        &scratch,
+        include_str!("../../../tests/programs/an-array-sorted-by-the-default-order/src/main.ts"),
+    );
+    let answer = node_answer(&scratch, "surrogateBeforePrivateUse(0)");
+    assert_eq!(answer, b"1\n");
+    for (backend, unit) in [("c", "program.c"), ("llvm", "program.ll")] {
+        let dir = scratch.join(backend);
+        emit(
+            project.as_std_path(),
+            &dir,
+            backend,
+            "surrogateBeforePrivateUse",
+            true,
+        );
+        let stats = run_census_source(
+            &dir,
+            unit,
+            r#"#include <stdio.h>
+extern double surrogateBeforePrivateUse(double);
+int main(void) {
+    printf("%.0f\n", surrogateBeforePrivateUse(0));
+}
+"#,
+            &answer,
+        );
+        let manifest = read_json(&dir.join("memory-census.json"));
+        let sites = manifest["census"]["sites"].as_array().unwrap();
+        let counters = |storage: &str| {
+            let index = sites
+                .iter()
+                .position(|row| {
+                    row["id"]["function"] == "surrogateBeforePrivateUse"
+                        && row["id"]["storage"] == storage
+                })
+                .unwrap();
+            &stats["sites"][index]["counts"]
+        };
+        assert_eq!(counters("call_result")["allocations"], "0", "{backend}");
+        let backing = counters("call_storage");
+        for (key, meaning) in [
+            ("allocations", "1"),
+            ("allocated_bytes", "16"),
+            ("live_bytes", "0"),
+            ("peak_live_bytes", "16"),
+            ("reserved_bytes", "0"),
+            ("peak_reserved_bytes", "16"),
+        ] {
+            assert_eq!(backing[key], meaning, "{backend} {key}");
+        }
+        assert_eq!(stats["total"]["allocations"], "2", "{backend}");
+        assert_eq!(stats["total"]["allocated_bytes"], "96", "{backend}");
+        assert_eq!(stats["unattributed"]["allocated_bytes"], "0", "{backend}");
+    }
+}
+
+#[test]
+fn llvm_counts_both_promise_task_slots_over_the_frame_lifetime() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-task");
+    let project = source_project(
+        &scratch,
+        include_str!("../../../tests/memory/a-reaction-that-holds-its-own-promise/src/main.ts"),
+    );
+    let answer = node_answer(&scratch, "work(3)");
+    assert_eq!(answer, b"3\n");
+    let dir = scratch.join("llvm");
+    emit(project.as_std_path(), &dir, "llvm", "work", true);
+    let ir = std::fs::read_to_string(dir.join("program.ll")).unwrap();
+    let work = ir
+        .split_once("define double @work(")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert_eq!(work.matches("alloca %struct.NtsTask").count(), 2);
+    let frame = "call void @nts_census_frame(i32 0, i64 ptrtoint (ptr getelementptr (%struct.NtsTask, ptr null, i32 1) to i64)";
+    assert_eq!(work.matches(&format!("{frame}, i32 1)")).count(), 2);
+    assert_eq!(work.matches(&format!("{frame}, i32 0)")).count(), 2);
+    let stats = run_census_source(
+        &dir,
+        "program.ll",
+        r#"#include <stdio.h>
+#include "nts_runtime.h"
+extern void module__init(void);
+extern double work(double);
+int main(void) {
+    nts_process_start();
+    module__init();
+    printf("%.0f\n", work(3));
+    nts_checkpoint();
+}
+"#,
+        &answer,
+    );
+    // The checkpoint empties the ring but keeps its sixteen 24-byte slots.
+    assert_eq!(stats["unattributed"]["allocated_bytes"], "2160");
+    assert_eq!(stats["unattributed"]["live_bytes"], "1920");
+    assert_eq!(stats["unattributed"]["reserved_bytes"], "2208");
+}
+
+#[test]
+fn census_counts_replaced_and_retained_microtask_capacity() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-queue");
+    let project = source_project(&scratch, "export function work(n: number) { return n; }");
+    let dir = scratch.join("c");
+    emit(project.as_std_path(), &dir, "c", "work", true);
+    let stats = run_census_source(
+        &dir,
+        "program.c",
+        r#"#include <stdio.h>
+#include "nts_runtime.h"
+
+static unsigned processed;
+static void run(void *state) {
+    (void)state;
+    ++processed;
+}
+
+int main(void) {
+    nts_process_start();
+    for (unsigned i = 0; i < 17; ++i) {
+        nts_enqueue_microtask((NtsTask){run, NULL, NULL});
+    }
+    nts_checkpoint();
+    printf("%u\n", processed);
+    return nts_has_pending_work() ? 2 : 0;
+}
+"#,
+        b"17\n",
+    );
+    let queue = &stats["unattributed"];
+    assert_eq!(stats["total"], *queue);
+    assert_eq!(queue["allocations"], "2");
+    assert_eq!(queue["allocated_bytes"], "1152");
+    assert_eq!(queue["live_bytes"], "768");
+    assert_eq!(queue["peak_live_bytes"], "1152");
+    assert_eq!(queue["reserved_bytes"], "768");
+    assert_eq!(queue["peak_reserved_bytes"], "1152");
+}
+
+#[test]
+fn repeat_counts_unattributed_scratch_separately_from_its_results() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-repeat");
+    let project = source_project(
+        &scratch,
+        include_str!("../../../tests/programs/a-repeat-count-that-truncates-to-zero/src/main.ts"),
+    );
+    let answer = node_answer(&scratch, "ordinary(0)");
+    assert_eq!(answer, b"6\n");
+    for (backend, unit) in [("c", "program.c"), ("llvm", "program.ll")] {
+        let dir = scratch.join(backend);
+        emit(project.as_std_path(), &dir, backend, "ordinary", true);
+        let stats = run_census_source(
+            &dir,
+            unit,
+            r#"#include <stdio.h>
+extern double ordinary(double);
+int main(void) {
+    printf("%.0f\n", ordinary(0));
+}
+"#,
+            &answer,
+        );
+        assert_eq!(stats["total"]["allocations"], "3", "{backend}");
+        assert_eq!(stats["total"]["allocated_bytes"], "76", "{backend}");
+        let manifest = read_json(&dir.join("memory-census.json"));
+        let sites = manifest["census"]["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 1, "{backend}");
+        assert_eq!(sites[0]["id"]["storage"], "call_result", "{backend}");
+        let result = &stats["sites"][0]["counts"];
+        assert_eq!(result["allocations"], "2", "{backend}");
+        assert_eq!(result["allocated_bytes"], "64", "{backend}");
+        let scratch = &stats["unattributed"];
+        assert_eq!(scratch["allocations"], "1", "{backend}");
+        assert_eq!(scratch["allocated_bytes"], "12", "{backend}");
+        assert_eq!(scratch["peak_live_bytes"], "12", "{backend}");
+        assert_eq!(scratch["live_bytes"], "0", "{backend}");
+        assert_eq!(scratch["reserved_bytes"], "0", "{backend}");
+    }
+}
+
+#[test]
+fn uri_scratch_is_attributed_and_freed_on_success_and_error() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-uri");
+    let project = source_project(
+        &scratch,
+        concat!(
+            include_str!("../../../tests/programs/uri-encoding/src/main.ts"),
+            r"
+export function encMalformed(n: number): number {
+    try {
+        return encodeURIComponent(String.fromCharCode(0xd800 + n)).length;
+    } catch {
+        return -1;
+    }
+}
+"
+        ),
+    );
+    let answer = node_answer(
+        &scratch,
+        "encComp(0) + ' ' + p.decComp(9) + ' ' + p.decComp(11) + ' ' + p.encMalformed(0)",
+    );
+    assert_eq!(answer, b"3 1 -1 -1\n");
+    for (backend, unit) in [("c", "program.c"), ("llvm", "program.ll")] {
+        let dir = scratch.join(backend);
+        emit(
+            project.as_std_path(),
+            &dir,
+            backend,
+            "encComp,decComp,encMalformed",
+            true,
+        );
+        let stats = run_census_source(
+            &dir,
+            unit,
+            r#"#include <stdio.h>
+extern double encComp(double);
+extern double decComp(double);
+extern double encMalformed(double);
+int main(void) {
+    double encoded = encComp(0);
+    double decoded = decComp(9);
+    double bad_escape = decComp(11);
+    double bad_surrogate = encMalformed(0);
+    printf("%.0f %.0f %.0f %.0f\n", encoded, decoded, bad_escape, bad_surrogate);
+}
+"#,
+            &answer,
+        );
+        let manifest = read_json(&dir.join("memory-census.json"));
+        let sites = manifest["census"]["sites"].as_array().unwrap();
+        for (function, allocations, volume, peak) in [
+            ("encComp", "1", "74", "74"),
+            ("decComp", "2", "30", "20"),
+            ("encMalformed", "1", "26", "26"),
+        ] {
+            let index = sites
+                .iter()
+                .position(|site| {
+                    site["id"]["function"] == function && site["id"]["storage"] == "call_storage"
+                })
+                .unwrap();
+            let counters = &stats["sites"][index]["counts"];
+            for (counter, value) in [
+                ("allocations", allocations),
+                ("allocated_bytes", volume),
+                ("peak_live_bytes", peak),
+                ("peak_reserved_bytes", peak),
+                ("live_bytes", "0"),
+                ("reserved_bytes", "0"),
+                ("reset_bytes", "0"),
+            ] {
+                assert_eq!(counters[counter], value, "{backend} {function} {counter}");
+            }
+        }
+    }
+}
+
+fn source_project(dir: &camino::Utf8Path, source: &str) -> camino::Utf8PathBuf {
+    std::fs::write(dir.join("case.ts"), source).unwrap();
+    let config = dir.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","moduleResolution":"bundler","strict":true,"types":[]},"files":["case.ts"]}"#,
+    )
+    .unwrap();
+    config
+}
+
+fn node_answer(dir: &camino::Utf8Path, invocation: &str) -> Vec<u8> {
+    succeeded(
+        Command::new("node")
+            .current_dir(dir)
+            .args(["--input-type=module", "--eval"])
+            .arg(format!(
+                "import * as p from './case.ts'; console.log(p.{invocation})"
+            ))
+            .output()
+            .unwrap(),
+    )
+    .stdout
+}
+
+fn run_census_source(
+    dir: &camino::Utf8Path,
+    unit: &str,
+    driver: &str,
+    answer: &[u8],
+) -> serde_json::Value {
+    let input = dir.join("driver.c");
+    std::fs::write(&input, driver).unwrap();
+    let runtime = compile_runtime(dir, true);
+    let exe = dir.join("run");
+    succeeded(
+        Command::new("clang")
+            .args(["-O1", "-Wno-override-module"])
+            .args([&input, &dir.join(unit), &runtime])
+            .args(["-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap(),
+    );
+    let counters = dir.join("counters.json");
+    let output = succeeded(
+        Command::new(&exe)
+            .env("NTS_MEMORY_CENSUS_OUTPUT", &counters)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(output.stdout, answer);
+    read_json(&counters)
+}
+
+fn check_backend(
+    root: &camino::Utf8Path,
+    driver: &camino::Utf8Path,
+    project: &Path,
+    answer: &[u8],
+    backend: &str,
+    unit: &str,
+) {
+    let observed = root.join(format!("{backend}-instrumented"));
+    let ordinary = root.join(format!("{backend}-ordinary"));
+    emit(project, &observed, backend, "work", true);
+    emit(project, &ordinary, backend, "work", false);
+    let instrumented_runtime = compile_runtime(&observed, true);
+    let ordinary_runtime = compile_runtime(&ordinary, false);
+    let link = |program: &camino::Utf8Path, runtime: &camino::Utf8Path, name: &str| {
+        let executable = root.join(format!("{backend}-{name}"));
+        let mut command = Command::new("clang");
+        command.args(["-O1", "-Wno-override-module"]);
+        if name == "reuse" {
+            command.arg("-DTEST_CENSUS_REUSE");
+        }
+        let output = command
+            .args([driver, program, runtime])
+            .args(["-lm", "-o"])
+            .arg(&executable)
+            .output()
+            .unwrap();
+        (executable, output)
+    };
+    let program = observed.join(unit);
+    let control = ordinary.join(unit);
+    let (executable, output) = link(&program, &instrumented_runtime, "census");
+    succeeded(output);
+    let (reuse_exe, output) = link(&program, &instrumented_runtime, "reuse");
+    succeeded(output);
+    let (control_exe, output) = link(&control, &ordinary_runtime, "control");
+    succeeded(output);
+    for (program, runtime, missing) in [
+        (&program, &ordinary_runtime, "nts_census_site"),
+        (
+            &control,
+            &instrumented_runtime,
+            "nts_census_program_site_count",
+        ),
+    ] {
+        let (_, output) = link(program, runtime, "mixed");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(missing), "{backend}: {stderr}");
+    }
+
+    let counter_file = root.join(format!("{backend}-counters.json"));
+    let run = |program: &camino::Utf8Path, args: &[&str]| {
+        succeeded(
+            Command::new(program)
+                .args(args)
+                .env("NTS_MEMORY_CENSUS_OUTPUT", &counter_file)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(run(&control_exe, &[]).stdout, answer);
+    assert!(!counter_file.exists());
+    assert!(!ordinary.join("memory-census.json").exists());
+    assert!(
+        !std::fs::read_to_string(control)
+            .unwrap()
+            .contains("nts_census_")
+    );
+    assert_eq!(run(&executable, &[]).stdout, answer);
+
+    let manifest = read_json(&observed.join("memory-census.json"));
+    let sites = manifest["census"]["sites"].as_array().unwrap();
+    check_counters(sites, &read_json(&counter_file), false);
+    let next_site = sites
+        .iter()
+        .position(|site| site["id"]["function"] == "work")
+        .unwrap()
+        + 1;
+    assert_eq!(run(&reuse_exe, &[&next_site.to_string()]).stdout, answer);
+    check_counters(sites, &read_json(&counter_file), true);
+}
+
+fn emit(project: &Path, dir: &camino::Utf8Path, backend: &str, entry: &str, census: bool) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nts"));
+    command
+        .arg(format!("emit-{backend}"))
+        .arg(project)
+        .args([
+            "--no-acquire",
+            "--checkers",
+            "1",
+            "--main",
+            "--entry",
+            entry,
+            "--rc",
+            "--out",
+        ])
+        .arg(dir);
+    if census {
+        command.arg("--memory-census");
+    }
+    succeeded(command.output().unwrap());
+}
+
+fn compile_runtime(dir: &camino::Utf8Path, census: bool) -> camino::Utf8PathBuf {
+    let object = dir.join("runtime.o");
+    let mut command = Command::new("clang");
+    command.args(["-O1", "-DNTS_PROVIDER_RC", "-c"]);
+    if census {
+        command.arg("-DNTS_MEMORY_CENSUS");
+    }
+    succeeded(
+        command
+            .arg(dir.join("nts_runtime.c"))
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap(),
+    );
+    object
+}
+
+fn read_json(file: &camino::Utf8Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+fn check_counters(sites: &[serde_json::Value], stats: &serde_json::Value, reused: bool) {
+    assert_eq!(stats["region_resets"], if reused { "2" } else { "1" });
+    assert_eq!(
+        stats["total"]["allocations"],
+        if reused { "10" } else { "9" }
+    );
+    assert_eq!(stats["unattributed"]["allocations"], "1");
+    assert_eq!(stats["shared_region_reserved_bytes"], "0");
+    assert_eq!(stats["total"]["reserved_bytes"], "1048640");
+    let counts = stats["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 2);
+    assert_eq!(sites.len(), counts.len());
+    for (index, (site, measured)) in sites.iter().zip(counts).enumerate() {
+        assert_eq!(measured["ordinal"].as_u64(), u64::try_from(index + 1).ok());
+        assert_eq!(site["id"]["storage"], "object");
+        let row = &measured["counts"];
+        let (n, bytes, peak, reset, reserved) =
+            match (site["id"]["function"].as_str().unwrap(), reused) {
+                ("chain", false) => ("7", "280", "280", "280", "1048576"),
+                ("chain", true) => ("7", "280", "280", "280", "0"),
+                ("work", false) => ("1", "40", "40", "0", "64"),
+                ("work", true) => ("2", "80", "40", "40", "1048640"),
+                (function, _) => panic!("unexpected allocation producer {function}"),
+            };
+        assert_eq!(row["allocations"], n, "{site}");
+        assert_eq!(row["allocated_bytes"], bytes, "{site}");
+        assert_eq!(row["peak_live_bytes"], peak, "{site}");
+        assert_eq!(row["reset_bytes"], reset, "{site}");
+        assert_eq!(row["reserved_bytes"], reserved, "{site}");
+        assert_eq!(row["live_bytes"], "0", "{site}");
+    }
 }

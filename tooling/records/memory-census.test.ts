@@ -14,35 +14,36 @@ import {censusCompiler,censusInventory,censusInputScope,acceptedCensusRecords,me
 import {memoryCensusFamily} from './memory-census-record-family.ts';
 import {createRecorder} from './recorder-core.ts';
 import {projectInputOwner} from '../gate/project-inputs.ts';
+import {joinMeasuredCensus,validateMeasuredCensus} from '../bench/memory-census.ts';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const observation=()=>({preparation:'preparation: backend=c provider=ReferenceCounting',sources:[],uncompiled_functions:0,census:{schema:1,failure:null,sites:[],by_home:[],by_reason:[]}});
 function fixture(t:Parameters<typeof testScratch>[0]){
  const root=testScratch(t,'memory-census');
  const put=(name:string,text:string)=>{const file=join(root,name);mkdirSync(dirname(file),{recursive:true});writeFileSync(file,text);};
- put('docs/foundations/memory.md','## Rows\n### memory\n- `tree-teardown`\n- `cyclic-churn`\n');
+ put('docs/foundations/memory.md','## Rows\n### memory\n- `objects`\n- `event-state`\n');
  put('tsconfig.fixtures.json',JSON.stringify({compilerOptions:{target:'ESNext',module:'ESNext',moduleResolution:'bundler',noLib:true,types:[]}}));
- for(const name of ['tree-teardown','cyclic-churn'])put(`benchmarks/cases/${name}/case.ts`,'import {value} from "../../common/shared.ts"; import {external} from "../../../outside/value.ts"; export function run(){return value+external}');
+ for(const name of ['objects','event-state'])put(`benchmarks/cases/${name}/case.ts`,'import {value} from "../../common/shared.ts"; import {external} from "../../../outside/value.ts"; export function run(){return value+external}');
  put('benchmarks/common/shared.ts','export const value=1');put('compiler/core/src/hir/memory/census.rs','producer');put('outside/value.ts','export const external=1');put('tooling/records/memory-census.ts','recipe');
  const row=(name:string)=>{const measured=observation();return {version:CENSUS_RECORD_VERSION,program:name,identity:censusIdentities(root,[name]).get(name)!,compiler_commit:'c'.repeat(40),compiler_sha256:'a'.repeat(64),observation_sha256:hash(measured),observation:measured};};
  return {root,put,row};
 }
 test('missing observations are pending; source and producer changes re-request them; malformed and foreign stay red',t=>{
  const {root,put,row}=fixture(t),lines:string[]=[];
- assert.deepEqual(memoryPrograms(root),['cyclic-churn','tree-teardown']);
+ assert.deepEqual(memoryPrograms(root),['event-state','objects']);
  assert.deepEqual(checkMemoryCensuses(root,line=>lines.push(line)),memoryPrograms(root));assert.equal(lines.length,2);
- const measured=row('tree-teardown');const reordered={...measured,identity:{version:measured.identity.version,producer:measured.identity.producer,recipe:measured.identity.recipe,source:measured.identity.source}};assert.deepEqual(parseCensusRecord(reordered,'tree-teardown'),measured);put(censusRecord('tree-teardown'),JSON.stringify(measured));
- assert.deepEqual(checkMemoryCensuses(root,()=>{}),['cyclic-churn']);
- const accepted=new Map([['tree-teardown',hash(parseCensusRecord(measured,'tree-teardown'))]]);
+ const measured=row('objects');const reordered={...measured,identity:{version:measured.identity.version,producer:measured.identity.producer,recipe:measured.identity.recipe,source:measured.identity.source}};assert.deepEqual(parseCensusRecord(reordered,'objects'),measured);put(censusRecord('objects'),JSON.stringify(measured));
+ assert.deepEqual(checkMemoryCensuses(root,()=>{}),['event-state']);
+ const accepted=new Map([['objects',hash(parseCensusRecord(measured,'objects'))]]);
  put('benchmarks/common/shared.ts','export const value=2');assert.deepEqual(checkMemoryCensuses(root,()=>{},{accepted}),memoryPrograms(root));put('compiler/core/src/hir/memory/census.rs','new producer');assert.deepEqual(checkMemoryCensuses(root,()=>{},{accepted}),memoryPrograms(root));
- put(censusRecord('tree-teardown'),JSON.stringify({...measured,program:'cyclic-churn'}));assert.throws(()=>checkMemoryCensuses(root,()=>{}),/foreign/);
+ put(censusRecord('objects'),JSON.stringify({...measured,program:'event-state'}));assert.throws(()=>checkMemoryCensuses(root,()=>{}),/foreign/);
  const outside=join(root,CENSUS_STORE,'outside-group.json');writeFileSync(outside,JSON.stringify({...measured,program:'outside-group'}));
  assert.throws(()=>checkMemoryCensuses(root,()=>{},{accepted}),/foreign memory census record: outside-group\.json/,'a record for a program outside the memory group stays red');rmSync(outside);
- put(censusRecord('tree-teardown'),JSON.stringify({...measured,observation:observation(),observation_sha256:'b'.repeat(64)}));assert.throws(()=>checkMemoryCensuses(root,()=>{}),/forged/);
+ put(censusRecord('objects'),JSON.stringify({...measured,observation:observation(),observation_sha256:'b'.repeat(64)}));assert.throws(()=>checkMemoryCensuses(root,()=>{}),/forged/);
  const forged=observation();forged.census.by_home.push({kind:'heap',sites:1,contexts:1} as never);assert.throws(()=>validateCensus(forged),/forged/);
 });
 test('one record per requested case, deterministic whole-file delta and apply rejects changed inputs',async t=>{
  const {root,put,row}=fixture(t),recorder=createRecorder({memory:{family:memoryCensusFamily,steps:['records'],part:'core'}});
- const name='tree-teardown',file=censusRecord(name),body=JSON.stringify(row(name));
+ const name='objects',file=censusRecord(name),body=JSON.stringify(row(name));
  const pending=recorder.findPending(root,'memory');assert.equal(recorder.recorderRuns('memory',pending).length,2);
  assert.equal(recorder.auditRecord('memory',file,null,body,new Set([name]),root).length,1);
  assert.throws(()=>recorder.auditRecord('memory',file,null,body,new Set(),root),/not requested/);
@@ -63,9 +64,76 @@ test('context rows retain all homes, overlapping reasons and exact byte bounds; 
  const foreign=structuredClone(value);Object.assign(foreign.census,{future_field:1});assert.throws(()=>validateCensus(foreign),/foreign/);
 });
 
+test('runtime measurements join every site and reconcile physical bytes',()=>{
+ const id={function:'make',value:7,storage:'object'};
+ const manifest={census:{failure:null,sites:[{id}]}};
+ const zero={allocations:'0',allocated_bytes:'0',live_bytes:'0',peak_live_bytes:'0',reset_bytes:'0',reserved_bytes:'0',peak_reserved_bytes:'0'};
+ const region={...zero,allocations:'2',allocated_bytes:'80',peak_live_bytes:'80',reset_bytes:'80',peak_reserved_bytes:'96'};
+ const runtime={schema:1,total:{...region,reserved_bytes:'1048576',peak_reserved_bytes:'1048576'},
+  unattributed:zero,shared_region_reserved_bytes:'1048576',region_resets:'1',sites:[{ordinal:1,counts:region}]};
+ const report=joinMeasuredCensus(manifest,runtime,0,'403d000000000000');
+ assert.deepEqual(report.sites,[{id,counts:region}]);
+ assert.throws(()=>joinMeasuredCensus(manifest,{...runtime,sites:[{ordinal:2,counts:region}]},0,report.checksum),/make:%7:object: runtime ordinal/);
+ const invalid=structuredClone(report);
+ invalid.sites[0]!.counts.peak_live_bytes='10';
+ invalid.sites[0]!.counts.live_bytes='20';
+ assert.throws(()=>validateMeasuredCensus(invalid),/make:%7:object: peak live bytes below live bytes/);
+ invalid.sites[0]!.counts.peak_live_bytes='80';
+ assert.throws(()=>validateMeasuredCensus(invalid),/make:%7:object: reserved bytes below live bytes/);
+ assert.throws(()=>validateMeasuredCensus({...report,total:{...report.total,allocated_bytes:'81'}}),/allocated_bytes: sites plus unattributed/);
+ const lowPeak={...report.total,peak_live_bytes:'79'};
+ assert.throws(()=>validateMeasuredCensus({...report,total:lowPeak}),/make:%7:object: peak_live_bytes exceeds allocator peak/);
+ assert.throws(()=>validateMeasuredCensus({...report,total:lowPeak,unattributed:region,sites:[{id,counts:zero}]}),
+  /unattributed allocations: peak_live_bytes exceeds allocator peak/);
+ assert.throws(()=>validateMeasuredCensus({...report,sites:[{id,counts:{...region,peak_reserved_bytes:'1048577'}}]}),
+  /make:%7:object: peak_reserved_bytes exceeds allocator peak/);
+ assert.throws(()=>validateMeasuredCensus({...report,unattributed:{...zero,peak_reserved_bytes:'1048577'}}),
+  /unattributed allocations: peak_reserved_bytes exceeds allocator peak/);
+ const zeroEvents={...region,allocations:'0'};
+ const zeroEventTotal={...report.total,allocations:'0'};
+ assert.throws(()=>validateMeasuredCensus({...report,total:zeroEventTotal,sites:[{id,counts:zeroEvents}]}),
+  /make:%7:object: byte activity with zero allocations/);
+ assert.throws(()=>validateMeasuredCensus({...report,total:zeroEventTotal,unattributed:zeroEvents,sites:[{id,counts:zero}]}),
+  /unattributed allocations: byte activity with zero allocations/);
+ const sharedOnly={...report,total:{...zero,reserved_bytes:'1048576',peak_reserved_bytes:'1048576'},sites:[{id,counts:zero}]};
+ assert.deepEqual(validateMeasuredCensus(sharedOnly),sharedOnly);
+});
+
+test('a stage-0 row requests measurement until its published record includes both native lanes',t=>{
+ const {root,put,row}=fixture(t),name='tree-teardown';
+ put('docs/foundations/memory.md','## Rows\n### memory\n- `tree-teardown`\n');
+ put('benchmarks/cases/tree-teardown/case.ts','export function work(n: number) { return n; } export const seed = 0;');
+ const source={id:0,uri:`nts-workspace:///benchmarks/cases/${name}/case.ts`,digest:Array(16).fill(0)};
+ const staticReport={...observation(),sources:[source]};
+ const previous={...row(name),observation:staticReport,observation_sha256:hash(staticReport)};
+ put(censusRecord(name),JSON.stringify(previous));
+ assert.deepEqual(censusInventory(root,{accepted:new Map([[name,hash(previous)]])}),{pending:[name],refresh:[]});
+ const sequential={allocations:'2',allocated_bytes:'80',live_bytes:'0',peak_live_bytes:'40',reset_bytes:'0',reserved_bytes:'0',peak_reserved_bytes:'64'};
+ const runtime={schema:1,total:sequential,unattributed:sequential,shared_region_reserved_bytes:'0',region_resets:'0',sites:[]};
+ const checksum='0000000000000000';
+ const native={
+  c:joinMeasuredCensus(previous.observation,runtime,0,checksum),
+  llvm:joinMeasuredCensus({...previous.observation,preparation:'preparation: backend=llvm provider=ReferenceCounting'},runtime,0,checksum),
+ };
+ const measured={...previous,version:3,native,native_sha256:hash(native)};
+ put(censusRecord(name),JSON.stringify(measured));
+ assert.deepEqual(censusInventory(root),{pending:[],refresh:[name]});
+ const forgedPeak={...native,c:{...native.c,total:{...native.c.total,peak_live_bytes:'41'}}};
+ assert.throws(()=>parseCensusRecord({...measured,native:forgedPeak,native_sha256:hash(forgedPeak)},name),
+  /allocator peak_live_bytes exceeds the sum of site and unattributed live peaks/);
+ const foreign={
+  c:{...native.c,manifest:{...staticReport,sources:[{...source,uri:source.uri.replace(name,'array-copying-methods')}]}},
+  llvm:{...native.llvm,manifest:{...staticReport,preparation:'preparation: backend=llvm provider=ReferenceCounting',
+   sources:[{...source,uri:source.uri.replace(name,'array-copying-methods')}]}},
+ };
+ assert.throws(()=>parseCensusRecord({...measured,native:foreign,native_sha256:hash(foreign)},name),/foreign c census sources: tree-teardown/);
+ const wrongDigest={...native,llvm:{...foreign.llvm,manifest:{...foreign.llvm.manifest,sources:[{...source,digest:Array(16).fill(1)}]}}};
+ assert.throws(()=>parseCensusRecord({...measured,native:wrongDigest,native_sha256:hash(wrongDigest)},name),/foreign llvm census sources: tree-teardown/);
+});
+
 
 test('matching payload SHA cannot launder a foreign source or recipe identity into pending',t=>{
- const {root,put,row}=fixture(t),name='tree-teardown',measured=row(name);
+ const {root,put,row}=fixture(t),name='objects',measured=row(name);
  for(const key of ['source','recipe'] as const){
   const foreign={...measured,identity:{...measured.identity,[key]:'f'.repeat(64)}};
   assert.equal(foreign.observation_sha256,hash(foreign.observation));
@@ -83,15 +151,15 @@ test('the native records run requests current observations too',t=>{
 });
 
 test('accepted main rows keep complete JSON boundaries and source authority',t=>{
- const {row}=fixture(t),a=row('tree-teardown'),b=row('cyclic-churn');
+ const {row}=fixture(t),a=row('objects'),b=row('event-state');
  const accepted=acceptedCensusRecords(JSON.stringify(a,null,2)+'\n'+JSON.stringify(b)+'\n');
- assert.equal(accepted.get('tree-teardown'),hash(a));assert.equal(accepted.get('cyclic-churn'),hash(b));
+ assert.equal(accepted.get('objects'),hash(a));assert.equal(accepted.get('event-state'),hash(b));
  assert.throws(()=>acceptedCensusRecords(JSON.stringify(a).slice(0,-1)),/incomplete/);
 });
 
 
 test('static producer identity is separate from compiler provenance and unrelated runtime bytes',t=>{
- const {root,put}=fixture(t),identity=()=>censusIdentities(root,['tree-teardown']).get('tree-teardown')!;
+ const {root,put}=fixture(t),identity=()=>censusIdentities(root,['objects']).get('objects')!;
  const original=identity();
  put('compiler/core/src/hir/escape.rs','another compiler implementation');
  put('runtime/chromium/host/host.c','another runtime');
@@ -108,21 +176,21 @@ test('static producer identity is separate from compiler provenance and unrelate
 
 
 test('Program identity follows inherited configs, root membership and imported JSON outside namespaces',t=>{
- const {root,put}=fixture(t),identity=()=>censusIdentities(root,['tree-teardown']).get('tree-teardown')!;
+ const {root,put}=fixture(t),identity=()=>censusIdentities(root,['objects']).get('objects')!;
  put('config/base.json',JSON.stringify({compilerOptions:{target:'ESNext',module:'ESNext',moduleResolution:'bundler',resolveJsonModule:true,noLib:true,types:[]}}));
- put('benchmarks/cases/tree-teardown/tsconfig.json',JSON.stringify({extends:'../../../config/base.json',files:['case.ts']}));
- put('benchmarks/cases/tree-teardown/case.ts','import data from "../../../data/input.json"; export const run=()=>data.value;');put('data/input.json','{"value":1}');
+ put('benchmarks/cases/objects/tsconfig.json',JSON.stringify({extends:'../../../config/base.json',files:['case.ts']}));
+ put('benchmarks/cases/objects/case.ts','import data from "../../../data/input.json"; export const run=()=>data.value;');put('data/input.json','{"value":1}');
  const first=identity();put('data/input.json','{"value":2}');const json=identity();assert.notEqual(json.source,first.source);
- put('benchmarks/cases/tree-teardown/not-selected.ts','export const unused=1');assert.deepEqual(identity(),json,'explicit roots exclude neighboring sources');
+ put('benchmarks/cases/objects/not-selected.ts','export const unused=1');assert.deepEqual(identity(),json,'explicit roots exclude neighboring sources');
  put('config/base.json',JSON.stringify({compilerOptions:{target:'ES2022',module:'ESNext',moduleResolution:'bundler',resolveJsonModule:true,noLib:true,types:[]}}));assert.notEqual(identity().source,json.source);
- put('benchmarks/cases/tree-teardown/tsconfig.json',JSON.stringify({extends:'../../../config/base.json',include:['*.ts']}));const roots=identity();put('benchmarks/cases/tree-teardown/new-root.ts','export const selected=1');assert.notEqual(identity().source,roots.source);
+ put('benchmarks/cases/objects/tsconfig.json',JSON.stringify({extends:'../../../config/base.json',include:['*.ts']}));const roots=identity();put('benchmarks/cases/objects/new-root.ts','export const selected=1');assert.notEqual(identity().source,roots.source);
 });
 
 test('compiler commit and binary provenance select no landing observation',t=>{
- const {root,put,row}=fixture(t),name='tree-teardown',record=row(name);
+ const {root,put,row}=fixture(t),name='objects',record=row(name);
  put(censusRecord(name),JSON.stringify({...record,compiler_commit:'d'.repeat(40),compiler_sha256:'b'.repeat(64)}));
- assert.deepEqual(checkMemoryCensuses(root,()=>{}),['cyclic-churn']);
- assert.deepEqual(memoryCensusFamily.pending(root,{written:new Map()}).map(row=>row.name),['cyclic-churn']);
+ assert.deepEqual(checkMemoryCensuses(root,()=>{}),['event-state']);
+ assert.deepEqual(memoryCensusFamily.pending(root,{written:new Map()}).map(row=>row.name),['event-state']);
  assert.deepEqual(memoryCensusFamily.refresh!(root).map(row=>row.name),[name],'only the current row refreshes; the missing row remains pending');
 });
 
@@ -165,9 +233,9 @@ test('one transaction reads each real Program once and replays negative lookups 
  }finally{owner.close();}
  const negative=projectInputOwner(root),snapshot=censusInputScope(root,requests=>negative.read(requests));
  try{
-  put('benchmarks/cases/tree-teardown/case.ts','import {newlyPresent} from "../../../later/source.ts"; export const run=()=>newlyPresent;');
-  snapshot.read(['tree-teardown']);put('later/source.ts','export const newlyPresent=1');
-  assert.throws(()=>snapshot.read(['tree-teardown']),/changed|mismatch/);
+  put('benchmarks/cases/objects/case.ts','import {newlyPresent} from "../../../later/source.ts"; export const run=()=>newlyPresent;');
+  snapshot.read(['objects']);put('later/source.ts','export const newlyPresent=1');
+  assert.throws(()=>snapshot.read(['objects']),/changed|mismatch/);
  }finally{negative.close();}
 });
 
@@ -177,12 +245,12 @@ test('a transaction refuses captured native matches that disagree with the pinne
   const input=owner.read(requests);assert.ok(input.matches[0]?.files.length);
   return {...input,matches:input.matches.map((match,index)=>index?match:{...match,files:[]})};
  });
- try{assert.throws(()=>inputs.read(['tree-teardown']),/project discovery matched files changed/);}
+ try{assert.throws(()=>inputs.read(['objects']),/project discovery matched files changed/);}
  finally{owner.close();}
 });
 
 test('the recorder scopes hooks once and applies a native refresh when no row is pending',async t=>{
- const {root,put,row}=fixture(t),name='tree-teardown',before=JSON.stringify(row(name));
+ const {root,put,row}=fixture(t),name='objects',before=JSON.stringify(row(name));
  for(const program of memoryPrograms(root))put(censusRecord(program),program===name?before:JSON.stringify(row(program)));
  let scopes=0;const recorder=createRecorder({memory:{family:{...memoryCensusFamily,scope:root=>{scopes++;return memoryCensusFamily.scope!(root);}},steps:['records'],part:'core'}});
  const result=recorder.recordPending(root,['memory'],()=>0,()=>{});assert.equal(result,0);assert.equal(scopes,1);
@@ -193,9 +261,9 @@ test('the recorder scopes hooks once and applies a native refresh when no row is
 
 
 test('a per-case config appearing during a transaction invalidates the generated-project choice',t=>{
- const {root,put}=fixture(t),inputs=censusInputScope(root);inputs.read(['tree-teardown']);
- put('benchmarks/cases/tree-teardown/tsconfig.json',JSON.stringify({compilerOptions:{noLib:true,types:[]},files:['case.ts']}));
- assert.throws(()=>inputs.read(['tree-teardown']),/changed|mismatch/);
+ const {root,put}=fixture(t),inputs=censusInputScope(root);inputs.read(['objects']);
+ put('benchmarks/cases/objects/tsconfig.json',JSON.stringify({compilerOptions:{noLib:true,types:[]},files:['case.ts']}));
+ assert.throws(()=>inputs.read(['objects']),/changed|mismatch/);
 });
 
 
@@ -210,7 +278,7 @@ test('matching source, recipe and known compiler provenance requests no native r
  assert.deepEqual(checkMemoryCensuses(root,line=>lines.push(line),{compiler}),[]);assert.deepEqual(lines,[]);
  let runs=0;const recorder=createRecorder({memory:{family:memoryCensusFamily,steps:['records'],part:'core'}},()=>{runs++;return 0;},{environment:{NTS_BIN:join(root,binary)}});
  assert.equal(recorder.recordPending(root,['memory'],undefined,()=>{}),0);assert.equal(runs,0);
- const name='tree-teardown',original=measured.get(name)!;
+ const name='objects',original=measured.get(name)!;
  for(const changed of [{compiler_commit:'d'.repeat(40)},{compiler_sha256:'b'.repeat(64)}]){
   put(censusRecord(name),JSON.stringify({...original,...changed}));assert.deepEqual(censusInventory(root,{compiler}),{pending:[],refresh:[name]});
  }

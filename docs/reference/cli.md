@@ -395,8 +395,23 @@ Reason groups overlap: one context contributes once to every reason kind it
 has, including its primary reason. A source site with different contextual
 homes contributes to each home's group. The report supplies no additive byte
 total: shared retained graphs make a sum of per-site bounds misleading.
-Dynamic allocation counts, allocation volume, live peaks, reset retention and
-allocator reservation are separate instruments.
+For runtime counts, use `nts emit-c <project> --out <dir> --rc --memory-census`
+or the equivalent `emit-llvm` command. The emitter writes `memory-census.json`
+alongside the program. Compile the runtime with `-DNTS_PROVIDER_RC
+-DNTS_MEMORY_CENSUS` and run the program with `NTS_MEMORY_CENSUS_OUTPUT`
+set to a result file. The instrumented program and runtime require each
+other's symbols at link time.
+
+The runtime reports one-based ordinals into that manifest, including sites
+that allocated zero times. Byte and count fields are decimal strings.
+Allocation volume adds requested bytes and in-place growth. Live bytes
+follow allocator ownership through release or region reset. Frame slots
+count once per function activation. Reservation includes allocator block
+capacity and retained free-list blocks. Shared region capacity and
+allocations with no census site have named totals. The measurements cover
+the managed allocator, backing stores, generated native allocations and
+frame slots. Host allocations and the counters' own storage lie outside
+that accounting.
 
 ## Other
 

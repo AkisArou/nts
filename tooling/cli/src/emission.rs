@@ -233,10 +233,12 @@ impl Input {
     ) -> Result<(hir::Prepared, Metadata)> {
         let _prepare = case_costs::span("prepare");
         let options = self.metadata.options(emission, backend)?;
-        let prepared = self
-            .raw
-            .into_prepared(&options)
-            .map_err(|error| refused(&self.metadata.sources, &error, report))?;
+        let prepared = if emission.census {
+            self.raw.into_prepared_for_census(&options)
+        } else {
+            self.raw.into_prepared(&options)
+        }
+        .map_err(|error| refused(&self.metadata.sources, &error, report))?;
         if emission.product.is_some() {
             unprovided_stops_the_build(&prepared, &self.metadata.sources)?;
         }

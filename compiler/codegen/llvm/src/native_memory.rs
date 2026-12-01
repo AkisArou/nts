@@ -12,6 +12,7 @@ pub(super) fn operation(
     result: &HirType,
     out: &str,
     platform: Platform,
+    census: bool,
 ) -> Result<String, Diagnostic> {
     match *kind {
         OpKind::NativeLocal { count } => {
@@ -39,6 +40,14 @@ pub(super) fn operation(
             ));
         }
         OpKind::NativeFree { pointer } => {
+            if census {
+                return runtime_call::call(
+                    Site::function(func),
+                    platform,
+                    "nts_census_native_free",
+                    &[Operand::new("ptr", name(pointer))],
+                );
+            }
             return Ok(format!("call void @free(ptr {})", name(pointer)));
         }
         // `ptrtoint`, which also exposes the pointer's provenance. `ptrtoaddr`
@@ -204,7 +213,10 @@ pub(super) fn stack_storage(func: &Func, platform: Platform) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn helpers(program: &super::Program, platform: Platform) -> Result<String, Diagnostic> {
+pub(super) fn helpers(
+    program: &super::Emission<'_>,
+    platform: Platform,
+) -> Result<String, Diagnostic> {
     let allocate = program.native_funcs().any(|f| {
         f.values
             .iter()
@@ -242,10 +254,10 @@ pub(super) fn helpers(program: &super::Program, platform: Platform) -> Result<St
     if copies {
         text.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
     }
-    if free && !bound("free") {
+    if free && !bound("free") && program.census.is_none() {
         text.push_str("declare void @free(ptr)\n");
     }
-    if allocate && !bound("malloc") {
+    if allocate && !bound("malloc") && program.census.is_none() {
         text.push_str("declare ptr @malloc(i64)\n");
     }
     if allocate {
@@ -263,12 +275,22 @@ entry:
   br i1 %valid, label %allocate, label %invalid
 allocate:
   %count = fptoui double %bytes to i64
-  %p = call ptr @malloc(i64 %count)
+  %p = {allocate}
   ret ptr %p
 invalid:
   ret ptr null
 }}
 ",
+            allocate = if program.census.is_some() {
+                runtime_call::call(
+                    Site::synthetic(program, "__nts_native_malloc"),
+                    platform,
+                    "nts_census_native_alloc",
+                    &[Operand::new("i64", "%count")],
+                )?
+            } else {
+                "call ptr @malloc(i64 %count)".to_owned()
+            },
             truncated = runtime_call::call(
                 Site::synthetic(program, "__nts_native_malloc"),
                 platform,
