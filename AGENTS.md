@@ -211,6 +211,30 @@ full check holds it to (all.sh's `test262_cases`, `test262_builtins_cases`,
 against a pin). They take minutes, and they caught seventeen regressions that
 fixtures, examples and blockers did not.
 
+Before submitting a task change that owes any TypeScript record step, run
+`typescript-c`, `typescript-llvm` and `typescript-jvm` with their shared
+`typescript-oracles` prerequisite. From the clean pool tree at the submitted
+commit, use the compiler path from `node tooling/conformance/pin.ts <commit>`
+as `$pin`. Run the following in a named proof unit with the gate's host
+capabilities.
+
+```sh
+NTS_BIN="$pin" node tooling/gate/admit.ts --key typescript-records -- \
+  node tooling/gate/run.mjs typescript-oracles typescript-c typescript-llvm typescript-jvm
+```
+
+Use the `NTS_BIN` experiment only as worker proof. Submit the run directory
+and pin with the commit. Before accepting the change for queueing, the task
+reviewer checks that `summary.json` reports the submitted SHA in
+`identities.commit` and zero in `identities.dirty`. The pin's
+`provenance.json` must have the same `sha`, with `clean: true`, `applied: null`
+and `binary_sha256` equal to the run's `identities.nts.sha256`. All four steps
+must report PASS in `summary.json`, and each backend log must show zero
+`CHANGED` and zero `REGRESSED`. Fix the cause of an outcome mismatch or
+confirm and re-record the outcome under the records policy, then prove the
+resulting commit. The full check submits its automatic record updates through
+the [Records workflow](docs/workflow.md#records).
+
 **A tooling-only change proves with its focused tests and `node
 tooling/landing/check.ts <commit> --dry-run`**, without `inner.ts`. The
 dry run runs the change's owed tree checks (the source audits such as
@@ -392,7 +416,8 @@ An oracle test's supplied canonical environment is already sealed with
   project (`node tooling/conformance/refusal-diff.ts`, or wrap each project:
   `admit.ts --key hir-compare --case <project> -- <your per-project
   command>`; a whole-run call is refused),
-  `test262-records` for the five test262 records (through `admit.ts`), and
+  `test262-records` for the five test262 records and `typescript-records` as
+  the whole-job key for the TypeScript record proof (through `admit.ts`), and
   `perf-count` for instruction counts (through `with-lock.sh`). Put the
   issue and experiment in `--what` or the log name, never in these keys.
   A key binds whole-job sizing without `--workers`, or worker sizing with it;

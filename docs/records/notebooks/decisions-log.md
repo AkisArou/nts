@@ -5665,3 +5665,42 @@ object every class's own `toString` the implicit-call plan names.
 Preparation holds each cycle it finds to that answer, on every backend, and
 stops as a compiler defect where lowering had none. The cases each kind of
 call closes are `compiler/core/tests/stack_overflow_class.rs`.
+
+## TypeScript records are a worker proof (12-01)
+
+For #1286 the owner chose the worker proof on 2026-12-01. The task reviewer
+checks the four step verdicts against the submitted commit. Landing keeps
+its existing schedule.
+
+Over two weeks, ending Dec 1 at 17:15 UTC, all 69 compiler landings reached
+the three TypeScript record steps. Including runtime and TypeScript corpus
+paths gave 72 reaches in 73 landings. The landing archive had zero
+measurements of those steps. Of the 72, ten finished within 600 seconds
+without them and the median was 875 seconds. The full-check gate-costs
+history gave 1,516 CPU seconds for C, 1,177 for LLVM, 881 for the JVM and
+1,646 for their shared oracle. At eight workers per step those costs put
+the oracle-to-C path at about 395 seconds at full utilization. Across 74
+completed full-check measurements per step within the same two-week window,
+median wall and CPU seconds were 385 and 1,372 for C, 361 and 1,091 for
+LLVM, 329 and 833 for the JVM, and 205 and 1,381 for the shared oracle.
+
+The original #479 landing of `65ae32852f` took 821 seconds. Its parent
+`a7d552dd4a4f` passed the oracle and all three TypeScript checks with zero
+changed or regressed rows. The core at `d5db34b113` reported 22 C, 22 LLVM
+and 19 JVM regressed rows. The identity control pairs the archived #479
+checkout SHA with the parent's binary digest and a fixture parent pin.
+The reviewer rule rejects that pairing even though the checkout SHA matches.
+
+- `/home/akisarou/.cache/nts-scratch/1286/landing-cohort.json` retains
+  the two-week landing population, changed paths in scope and recorded
+  selection. SHA-256 `4395d90e52bf35b2a24d6d7ce5f1a7d32db70ba4b4cac39a6463d2881c13b4fb`.
+- `/home/akisarou/.cache/nts-scratch/1286/timing-cohort.json` retains
+  the exact time records for completed PASS and FAIL measurements,
+  source paths, and the gate-costs snapshot.
+  SHA-256 `c3996f4fb48aa958f57b753efa72973ac138e8ff7ec1c38882678b7119f91f6c`.
+- `/home/akisarou/.cache/nts-scratch/1286/review-controls.zip` retains
+  the archived backend logs, timing files, summary excerpts and stale-pin
+  control. SHA-256 `e4193dab06bdcf579f306709a80cb6a0f773759a7ef907df74d8a4afbdb76343`.
+- `/home/akisarou/.cache/nts-scratch/1286/collect-evidence.py` extracts
+  the archives and asserts the controls.
+  SHA-256 `7c441b861a1ad2322ad4a292c5ca20250d6f72a156e332b86389a606c62b389f`.

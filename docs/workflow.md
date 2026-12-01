@@ -105,8 +105,11 @@ follows; this page is the why and the whole picture.
   and others on `runtime/node`, Chromium, tooling or tests at the same time.
   The limit is the disk: the pool grows while it can host another tree, and
   each heavy job waits its turn for memory in the machine's one ledger.
-- **One message per task:** landed, or blocked and why. No progress reports,
-  no evidence packets. The landing check is the evidence.
+- **One completion message per task.** Report that the change landed or why
+  it is blocked. The landing check supplies the landing verdict.
+- **TypeScript record proof before submission.** For a task change that owes
+  any TypeScript record step, the worker supplies the admitted pin run
+  described in [AGENTS.md](../AGENTS.md) to the task reviewer.
 - **Which agents** (Codex or Claude sessions, started by hand or by
   signalbox) is decided separately; this page does not depend on it.
 - **The coordinator** keeps the issues: it makes and slices them with
@@ -678,9 +681,16 @@ stays on its branch, marked landed in the pool's status, and the pool's next
 upkeep resets it once neither holds. Red: the change goes back to its agent
 with the failing check's log.
 
-**No per-landing approval.** A green landing check lands. The exceptions are
-changes to the compiler's core, the gate and the landing tools: those wait for the
-coordinator to read the diff. The coordinator never reviews evidence.
+**No per-landing approval.** A green landing check lands. Before queueing,
+the coordinator reviews diffs that touch the compiler's core, the gate or
+the landing tools. The task reviewer verifies the worker's TypeScript record
+proof for any task submission that owes a TypeScript record step. The
+reviewer checks that the run was made from a clean checkout of the submitted
+commit and that the clean pin's provenance names that commit and matches the
+run's compiler digest. The reviewer requires PASS for `typescript-oracles`,
+`typescript-c`, `typescript-llvm` and `typescript-jvm`, and zero `CHANGED`
+and zero `REGRESSED` in each backend log. The full check submits its automatic
+record updates through the [Records workflow](#records).
 
 **Outside contributions land the same way.** Pull requests from other agents
 (test families, benchmark ports) pass the same landing check; their records
@@ -2693,6 +2703,13 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **TypeScript records are a worker proof.** When a task change owes any
+  TypeScript record step, the worker runs all three backends and their shared
+  oracle against the submitted commit's pin. The task reviewer verifies the
+  results before the change enters the queue. The full check submits automatic
+  record updates through the [Records workflow](#records).
+  [Decision record](records/notebooks/decisions-log.md#typescript-records-are-a-worker-proof-12-01)
 
 - **Cargo data is attributed to its readers.** A Rust include names its
   exact file. A non-Rust file in a tooling package owes Rust checks through
