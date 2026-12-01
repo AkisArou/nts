@@ -488,6 +488,41 @@ aborts on both, event-loop-timers counts no native column, jetstream-offline-
 assembler refuses on both, and the three `rss-clbg-binary-trees-*` rows are
 launch rows timed under the lock.
 
+## Fourth review: a raising interface accessor entry
+
+The review of `cdb811a555` found a recursion through an interface getter or
+setter ended the process where node throws to the caller's `catch`. The
+raising entry an interface's dispatch calls
+(`Face#get x@interface<N>@<owner>@raises`, `lower::access_family_functions`)
+calls its raising accessor and returns its result, but was built not raising,
+so the stack check placed in it found no raise route and took `Route::Exit`.
+A function's `raises` is preserved by its adapters; this entry now raises
+whenever its target does. Present since round 1.
+
+A throwaway audit (an instrument in `stack_checks::prepare`, never
+committed) listed every call to a raising callee that no `nts_raising` test
+follows in a body that does not raise, prepared for C, over the census's
+projects, every benchmark row and the probes, after the fix. It found no
+generated forwarder (interface adapters, parameter entries, uniform entries).
+Its one row is a direct call of a raising `toString` in a string
+concatenation inside jetstream-wsl's `makeEnum`, which preparation then
+refuses for another reason; it is outside the stack checks
+(`~/.cache/nts-scratch/885/round3/audit/rows.tsv`, `729bf8200e0226c4001cc20cce677b28fab9e4843c6925f7fde790db0bca5193`).
+
+### Checks at `2144fc023c`
+
+The compiler (`nts`
+`0156509bdeca4410fdcffff787027ca0080e22766f31ce0e452a5388bae923d6`), evidence in
+`~/.cache/nts-scratch/885/round3/round4/`:
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| `a-recursion-through-an-interface-accessor-is-caught-as-node-catches-it`, its `-llvm` twin and its `-control`, C and LLVM against node | Candidate: all three equal to node. Round 3 (`a6b63e7336`): the guard and its twin exit 1 with "nts: uncaught RangeError", the control agrees. Main: all three stop with status 134 | `fixtures/summary.tsv` (`5a40d6945560a04d2fa8083108c84d7d2016e5ef88177c0031089939dab67d87`) |
+| `inner.ts --no-agree` | fmt, clang-format, clippy, build, tests (696 s) all PASS | `inner/inner.log` (`1bc6847ec9641bb6f42282575513a52ce15d485dfd22f7eadf53a9132c16cf77`) |
+| test262 records | 7017, 895, 9, 55, 17; 0 regressed, changed or missing; reconciled | `t262/language.out` (`e429f1917d01db2ba094f8072a10a5d91c7f25dfbe85f9829282c397c5117349`), `builtins.out` (`7cd959158f9515676595c256bdb3054f2802a55a7cb64904cf98912aa68fa2c2`), `annexb.out` (`d9ed86268d97c8ead580529ba5add2bf8537eaa671178febc50831b6f79627b2`), `staging.out` (`c2b762fb1c7d49310507ebd63e273e5d963041e0cbcd1af3b768e75631cf1447`), `harness.out` (`3e5b6209510b208c4b2f9b69e3c97a926ba1c76882a66b419c9a183bf8253302`) |
+| The invariant census | 0 defects, 0 panics on C, LLVM and the JVM; the class laid out in 126 programs (the three new fixtures among them), 273 making their own, 1404 neither | `census/rows.tsv` (`bb19d7a5e2f24fb6b05175f00041583499a33dbdfc1ab47e389b6e6dc80f678e`) |
+| Emitted code against round 3 (`a6b63e7336`), every row (`emit-compare4.sh`) | 185 rows byte-identical in C and LLVM; jetstream-offline-assembler refuses on both for its own `Ctor_*` bases; jetstream-lebab-wtb skipped (#1163). No benchmark row has an interface accessor entry that raises, so round 3's counts stand | `emit/summary.tsv` (`037983ec4f08b25fcddc5c04340701ec3f9d93423e98162243a3dbe79087ce6f`) |
+
 ## Decisions
 
 | Decision | Chosen | Instead of | Why |
