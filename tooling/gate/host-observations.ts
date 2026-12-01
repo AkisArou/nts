@@ -152,7 +152,9 @@ export type HostObservationFixture = {
   allocated:{kind:'fixed';defaultBytes:number;paths?:Record<string,number>}|{kind:'live'};
   cpu:{kind:'fixed';default:CgroupCpu;cgroups?:Record<string,CgroupCpu>}|{kind:'live'};
   selfCpu:{kind:'fixed';value:OwnCpu}|{kind:'live'};
-  resident:{kind:'fixed';defaultBytes:number;processes?:Record<string,number>;cgroups?:Record<string,number>;members?:Record<string,number[]|CgroupPopulation>;files?:Record<string,Record<string,string>>}|{kind:'live'};
+  resident:{kind:'fixed';defaultBytes:number;processes?:Record<string,number>;cgroups?:Record<string,number>;members?:Record<string,number[]|CgroupPopulation>;files?:Record<string,Record<string,string>>;
+    /** A cgroup file's text for every cgroup `files` does not name: a fixture whose cgroups are made at run time (admit.ts's job slice). */
+    defaultFiles?:Record<string,string>}|{kind:'live'};
   scopePeak:{kind:'fixed';bytes:number;resettable:boolean}|{kind:'live'};
   width:{logical:number;available:number};
   load:[number,number,number];
@@ -610,7 +612,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       cgroupCharge:(path,inode)=>read().resident.kind==='live'?cgroups.charge(path,inode):charge('cgroups',path,inode),
       cgroupPopulation:(path,inode)=>{const resident=read().resident;return resident.kind==='live'?cgroups.population(path,inode):fixturePopulation(path,resident.members,inode);},
       cgroupMembers:(path,inode)=>{const resident=read().resident;return resident.kind==='live'?cgroups.members(path,inode):namedMembers(path,fixturePopulation(path,resident.members,inode));},
-      cgroupText:(path,file)=>{const resident=read().resident;if(resident.kind==='live'){cgroups.inode(path);return cgroups.text(path,file);}const value=resident.files?.[path]?.[file];if(value===undefined)throw new HostObservationError(`host observation cgroup ${path} ${file} is missing`);return value;},
+      cgroupText:(path,file)=>{const resident=read().resident;if(resident.kind==='live'){cgroups.inode(path);return cgroups.text(path,file);}const value=resident.files?.[path]?.[file]??resident.defaultFiles?.[file];if(value===undefined)throw new HostObservationError(`host observation cgroup ${path} ${file} is missing`);return value;},
       cgroupMemoryPeak:(path,inode)=>{const value=read().scopePeak;if(value.kind==='live')return cgroups.peak(path,inode);fixtureScope(path,inode);return number(value.bytes,'scopePeak.bytes');},
       cgroupChildren:path=>{
         checkedGroup(path);const resident=read().resident;
