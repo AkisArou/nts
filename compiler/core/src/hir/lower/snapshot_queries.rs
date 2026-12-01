@@ -692,15 +692,13 @@ impl<'a> FuncBuilder<'a> {
             .is_some_and(|parent| self.kind_of(parent) == Some(syntax::EXPRESSION_STATEMENT))
     }
 
-    /// The first object type declared with this name.
-    pub(super) fn type_named(&self, wanted: &str) -> Option<TypeId> {
-        // No filter on the type's *kind*. `Error` reaches the compiler as
-        // whatever `lib.d.ts` declares it as, which is not the object kind a
-        // class declaration produces -- and the name is what identifies these
-        // four everywhere else here.
+    /// The library's type named `wanted`, never a class of the program's that
+    /// shares the name ([`provided`]): a module's own `class Error` is not the
+    /// base a provided `RangeError` extends.
+    pub(super) fn provided_type_named(&self, wanted: &str) -> Option<TypeId> {
         (0..self.snapshot.types.len())
             .filter_map(|at| u32::try_from(at).ok().map(TypeId))
-            .find(|ty| self.name_of_type(*ty) == Some(wanted))
+            .find(|ty| provided(self.snapshot, *ty) == Some(wanted))
     }
 
     /// Whether any expression in the program has this type.

@@ -2939,7 +2939,7 @@ pub const CONSTRUCTOR_TOKENS: u32 = u32::MAX - 15;
 /// to be able to **construct** one for a check the language
 /// specifies — `"x".repeat(-1)` throws a `RangeError` whether or not the
 /// program has ever written the word. The checker only interns a type the
-/// source mentions, so `type_named("RangeError")` answers `None` for most
+/// source mentions, so `provided_type_named("RangeError")` answers `None` for most
 /// programs, and a class this compiler provides cannot depend on that.
 ///
 /// Below [`CONSTRUCTOR_TOKENS`] and above everything a snapshot uses, for the

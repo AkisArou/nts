@@ -268,7 +268,7 @@ impl FuncBuilder<'_> {
         // synthetic one where it did not.
         //
         // The checker only interns what the source mentions, so
-        // `type_named("RangeError")` is `None` for most programs -- and a class
+        // `provided_type_named("RangeError")` is `None` for most programs -- and a class
         // this compiler *provides* cannot depend on that. `tests/programs/strings`
         // has no `RangeError` in it and `"x".repeat(-1)` throws one all the
         // same.
@@ -300,7 +300,7 @@ impl FuncBuilder<'_> {
     /// for a class this compiler does not provide.
     pub(super) fn provided_class(&mut self, class: &str) -> Option<(TypeId, Layout)> {
         let found = self
-            .type_named(class)
+            .provided_type_named(class)
             .and_then(|ty| self.provided_layout(ty).map(|layout| (ty, layout)));
         found.or_else(|| {
             let ty = crate::hir::provided_error_type(crate::hir::builtin::error_index(class)?);
@@ -341,7 +341,7 @@ impl FuncBuilder<'_> {
         // exceptions` emitted `nts/gen/TypeError` extending `Object` and would
         // not verify.
         let base = (name != "Error")
-            .then(|| self.type_named("Error"))
+            .then(|| self.provided_type_named("Error"))
             .flatten();
         if let Some(base) = base
             && !self

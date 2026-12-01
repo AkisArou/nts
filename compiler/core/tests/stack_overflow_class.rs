@@ -8,7 +8,8 @@
 //! get the class in lowering and a check in preparation, with preparation for
 //! the JVM, which places none, holding lowering's answer too. The control
 //! calls through the same kinds of edges without coming back, and gets
-//! neither.
+//! neither. A module declaring its own `class Error` keeps the provided one
+//! as the base of the `RangeError` it gets, and its prepared program verifies.
 //!
 //! Uses the linked in-process TypeScript frontend with one checker.
 
@@ -83,6 +84,28 @@ const CYCLES: &[(&str, &str)] = &[
         "class Walk implements Iterator<number> { constructor(public n: number, public done = false) {} next(): IteratorResult<number> { if (this.done) return { done: true, value: 0 }; this.done = true; let s = 0; if (this.n > 0) { for (const x of new Seq(this.n - 1)) s += x; } return { done: false, value: s + 1 }; } }\n\
          class Seq implements Iterable<number> { constructor(public n: number) {} [Symbol.iterator](): Iterator<number> { return new Walk(this.n); } }\n\
          let s = 0; for (const x of new Seq(4)) s += x; console.log(s);",
+    ),
+    (
+        "an-overridden-method-through-its-raising-slot",
+        "abstract class Shape { abstract depth(n: number): number; }\n\
+         class A extends Shape { depth(n: number): number { if (n < 0) throw new Error(\"negative\"); if (n === 0) return 0; try { return pick(n).depth(n - 1) + 1; } catch (e) { return -1; } } }\n\
+         class B extends Shape { depth(n: number): number { if (n < 0) throw new Error(\"negative\"); if (n === 0) return 0; try { return pick(n).depth(n - 1) + 2; } catch (e) { return -2; } } }\n\
+         function pick(n: number): Shape { return n % 2 === 0 ? new A() : new B(); }\n\
+         console.log(pick(5).depth(5));",
+    ),
+    (
+        "a-callback-its-receiver-does-not-resolve",
+        "function apply(f: (n: number) => number, n: number): number { return f(n); }\n\
+         const down = (n: number): number => (n <= 0 ? 0 : apply(n % 2 ? down : up, n - 1) + 1);\n\
+         const up = (n: number): number => (n <= 0 ? 0 : apply(down, n - 1) + 2);\n\
+         console.log(down(10));",
+    ),
+    (
+        "a-module-with-its-own-error-class",
+        "export {};\n\
+         class Error { constructor(public where: number) {} }\n\
+         function down(n: number): number { return n <= 0 ? new Error(n).where : down(n - 1) + 1; }\n\
+         console.log(down(5));",
     ),
     (
         "an-overridden-method",
