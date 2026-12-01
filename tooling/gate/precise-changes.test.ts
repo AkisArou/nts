@@ -49,9 +49,11 @@ test("unknown classification fields, invalid JSON and modes retain existing obli
   assert.equal(preciseChange({ ...change("tooling/config/x.ts", "// old\nlet x;", "// new\nlet x;"), sameMode: false }), null);
 });
 
-test("Rust prose owes its own doctests but no compiler or backend runs", () => {
+test("Rust prose owes its doctests and the Cargo checks of its source digest readers", () => {
   const rules = owed([change("compiler/core/src/hir/escape.rs", "/// old\nfn f() {}", "/// new\nfn f() {}")]);
-  assert.deepEqual(gateSteps(rules), [...TREE_CHECKS, "jvm-members", "doctests"]);
+  // #1243 retains emitted watches, including the CLI and bench digests.
+  // Only the changed bytes are observed here, so no backend suites run.
+  assert.deepEqual(new Set(gateSteps(rules)), new Set([...TREE_CHECKS, "jvm-members", "doctests", "build", "clippy", "rustfmt", "tests"]));
   assert.deepEqual(rules.flatMap((r: {doctests?: string[]}) => r.doctests ?? []), ["nts-core"]);
   assert.ok(steps("compiler/core/src/hir/escape.rs", "fn f() { a(); }", "fn f() { b(); }").includes("memory"));
 });

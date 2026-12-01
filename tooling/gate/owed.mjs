@@ -105,7 +105,7 @@ import {collectFullGateCensus,FULL_GATE_RECORD,runFullGateCensus} from "./full-g
 import {emitInventory,inventoryPolicy} from "./landing-inventory-output.ts";
 import {improvedLine} from "../records/pending.ts";
 import {binariesRun,pathAttributes,rustTargetReach} from "./rust-target-reach.ts";
-import {cargoBuildInputs,cargoBuildProducers,cargoIncludeInputs,coversCompileInput} from './rust-compile-inputs.ts';
+import {cargoBuildInputScopes,cargoBuildProducers,cargoIncludeInputs,coversCompileInput} from './rust-compile-inputs.ts';
 import {checkTestLayout} from "./test-layout.ts";
 export {parseNameStatus} from "./change-paths.ts";
 /** `corpusProjects`: how the graph reads compiled-program corpus projects
@@ -1909,10 +1909,17 @@ function stepInputGraph(options) {
     const map = new InputMap(), byteReaders = new InputMap(), toolingReach = new InputMap(), toolingHarness = new InputMap();
     // `rustReach`: what each Rust runtime declaration's source reaches, so a
     // path owes the test targets that source runs in (rust-target-reach.ts).
-    const rustReach = new InputMap(), rustModules = new InputMap();
+    const rustReach = new InputMap(), rustByteReach = new InputMap(), rustModules = new InputMap();
     /** An entry's reach map: the tests step's entries are Rust sources, the
      * tooling step's are test files. @param {string} step */
     const entryReach = (step) => step === "tests" ? rustReach : toolingReach;
+    /** @param {string} path @param {string} step @param {string|undefined} entry */
+    const creditByteReader = (path, step, entry) => {
+      byteReaders.add(path, step);
+      if (entry === undefined) return;
+      entryReach(step).add(path, entry);
+      if (step === "tests") rustByteReach.add(path, entry);
+    };
     const declared = new Set();
     const membership = new Set();
     const directories = new Map();
@@ -2004,13 +2011,13 @@ function stepInputGraph(options) {
       // A declared data population includes future members. Private grants
       // suppress only their production population and never claim it here.
       if((row.kind==='data'||row.kind==='inspection'||row.kind==='conservative')&&!row.fixture){
-        map.add(row.directory,step);byteReaders.add(row.directory,step);if(entry!==undefined)entryReach(step).add(row.directory,entry);
+        map.add(row.directory,step);creditByteReader(row.directory,step,entry);
       }
       const declaration=directories.get(key)??{...row,reader,steps:new Set()};
       declaration.steps.add(step);credit(declaration,entry,step);directories.set(key,declaration);
     };
     const metadata=(/** @type {Pick<import('./module-closure.ts').InputSnapshot,'optionalFiles'|'memberships'|'observations'|'unavailableInputs'>&Partial<Pick<import('./module-closure.ts').InputSnapshot,'projectMatches'>>} */ snapshot,/** @type {string} */ step,/** @type {string|undefined} */ entry=undefined)=>{
-      const bytes=(/** @type {string} */ path)=>{map.add(path,step);byteReaders.add(path,step);if(entry!==undefined)entryReach(step).add(path,entry);};
+      const bytes=(/** @type {string} */ path)=>{map.add(path,step);creditByteReader(path,step,entry);};
       for(const row of snapshot.unavailableInputs??[]){
         const key=JSON.stringify(row),fact=unavailableInputs.get(key)??{...structuredClone(row),steps:new Set()};
         fact.steps.add(step);credit(fact,entry,step);unavailableInputs.set(key,fact);
@@ -2062,7 +2069,7 @@ function stepInputGraph(options) {
       while (entries.length) {
         const batch = [...new Set(entries.splice(0))].filter(input => !placed.has(input));
         if (!batch.length) break;
-        const snapshot=describe(batch, row => directory(row,step,entry),row=>{byteReaders.add(row.path,step);if(entry!==undefined)toolingReach.add(row.path,entry);});
+        const snapshot=describe(batch, row => directory(row,step,entry),row=>creditByteReader(row.path,step,entry));
         metadata(snapshot,step,entry);
         for(const input of snapshot.placingFiles)declared.add(input);
         for (const input of snapshot.files) {
@@ -2108,7 +2115,7 @@ function stepInputGraph(options) {
         }
         if(references.metadata)metadata(references.metadata,step,entry);
         for(const row of references.directories??[])directory(row,step,entry);
-        for(const row of references.bytes??[]){byteReaders.add(row.path,step);if(entry!==undefined)toolingReach.add(row.path,entry);}
+        for(const row of references.bytes??[])creditByteReader(row.path,step,entry);
         for(const data of references.data??[])reach(data);
         queue.push(...references.named, ...references.other);
       }
@@ -2174,7 +2181,7 @@ function stepInputGraph(options) {
         // the sources whose test targets read it.
         rust.withDescriptions(describeRust=>{
           for(const source of [...declarations.keys()].sort()){
-            const snapshot=describeRust([source],row=>directory(row,'tests',source),row=>{byteReaders.add(row.path,'tests');rustReach.add(row.path,source);});
+            const snapshot=describeRust([source],row=>directory(row,'tests',source),row=>creditByteReader(row.path,'tests',source));
             metadata(snapshot,'tests',source);
             for(const path of snapshot.placingFiles)declared.add(path);
             for(const path of snapshot.files){map.add(path,'tests');rustReach.add(path,source);}
@@ -2196,7 +2203,7 @@ function stepInputGraph(options) {
       for(const inputs of [map,byteReaders])for(const steps of inputs.values())if(steps.has(giver))steps.add(taker);
       for(const facts of [directories,optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs])for(const row of facts.values())if(row.steps.has(giver))row.steps.add(taker);
     }
-    return { reach: map, byteReaders, toolingReach, toolingHarness, rustReach, rustModules, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
+    return { reach: map, byteReaders, toolingReach, toolingHarness, rustReach, rustByteReach, rustModules, declared, directories, membership, optionalFiles,memberships,observations,projectMatches,projectedDependencies,unavailableInputs,
       observationIndex:observations.size?readerObservationIndex(selectorTree(),observations.values(),trackedFiles(),modules.membershipIndex()):undefined,
       projectedIndex:projectedDependencies.size?readerDependencyIndex(projectedDependencies.values(),row=>row.dependency,trackedFiles(),modules.membershipIndex()):undefined,
       membershipIndex:memberships.size?modules.membershipIndex():undefined,tracked:new Set(trackedFiles()) };
@@ -2305,17 +2312,26 @@ class InputMap extends Map {
 
 /** Package owners of Rust embeds and declared Cargo build watches.
  * An include owns its named file or its literal macro-parameter directory.
- * A Cargo watch owns its requested path, including Cargo's default watch. */
+ * A Cargo watch owns its requested path, including Cargo's default watch.
+ * The behavioral projection leaves source identity watches to Cargo.
+ * @returns {Map<string,Set<string>> & {behavioral?:InputMap}} */
 export function rustCompileInputs() {
   return once("rust-compile-inputs", () => {
-    const root=selectorTree(),map=new InputMap();
+    const root=selectorTree(),map=new InputMap(),behavioral=new InputMap();
     const metadata=cargoMetadata(root);
     const {builds,sources}=cargoCompileTargets(metadata,root);
-    for(const {source,directory} of builds)for(const input of cargoBuildInputs(root,source,directory))
-      map.add(input,directory);
-    for(const [directory,inputs] of cargoIncludeInputs(root,sources,builds))
-      for(const input of inputs)map.add(input,directory);
-    return map;
+    for(const {source,directory} of builds){
+      const inputs=cargoBuildInputScopes(root,source,directory);
+      for(const input of inputs.all)map.add(input,directory);
+      for(const input of inputs.behavioral)behavioral.add(input,directory);
+    }
+    for(const [directory,inputs] of cargoIncludeInputs(root,sources,builds)){
+      for(const input of inputs){
+        map.add(input,directory);
+        behavioral.add(input,directory);
+      }
+    }
+    return Object.assign(map,{behavioral});
   });
 }
 
@@ -2344,11 +2360,11 @@ export function rustCompilePaths(changes){
  * every source below adds to what a path owes and none replaces another:
  *
  *   - the hand-written rules a path matches;
- *   - the crate graph: a Rust source, manifest or actual compile input
+ *   - the crate graph: a Rust source, manifest or behavioral compile input
  *     owes the rules of that crate and of every crate that
  *     depends on it -- a crate's own rule adds to its dependents', never
  *     stands in for them -- and a crate in that closure with no rule owes the
- *     full gate;
+ *     full gate. Cargo's source identity readers also owe the Rust checks;
  *   - the corpora: a path inside a gated program's directory (by its path, so
  *     a deleted or renamed one counts) or named by its tsconfig owes the steps
  *     that compile that corpus;
@@ -2397,6 +2413,9 @@ function selectorTrust(options) {
  */
 export function selectorObservations(options) {
   const trust=selectorTrust(options);
+  // Every selection needs Cargo ownership, including a prose-only change.
+  // Validate that prerequisite before opening the TypeScript reader graph.
+  crates();
   const graph=stepInputGraph(trust);
   return {
     graph,
@@ -2414,7 +2433,7 @@ export function selectorObservations(options) {
 }
 
 /** @typedef {ReturnType<typeof selectorObservations>} LiveSelectorObservations */
-/** @typedef {Omit<LiveSelectorObservations,'graph'>&{graph:Pick<LiveSelectorObservations['graph'],'projectMatches'|'unavailableInputs'|'observationIndex'|'projectedIndex'|'membershipIndex'|'memberships'>&{reach:Map<string,Set<string>>,byteReaders:Map<string,Set<string>>,toolingReach:Pick<InputMap,'covering'>,toolingHarness:Pick<InputMap,'covering'>,rustReach:Pick<InputMap,'covering'>}}} SelectorObservations */
+/** @typedef {Omit<LiveSelectorObservations,'graph'>&{graph:Pick<LiveSelectorObservations['graph'],'projectMatches'|'unavailableInputs'|'observationIndex'|'projectedIndex'|'membershipIndex'|'memberships'>&{reach:Map<string,Set<string>>,byteReaders:Map<string,Set<string>>,toolingReach:Pick<InputMap,'covering'>,toolingHarness:Pick<InputMap,'covering'>,rustReach:Pick<InputMap,'covering'>,rustByteReach?:Pick<InputMap,'covering'>}}} SelectorObservations */
 
 /** @param {StepSelectorOptions} [options] @param {SelectorObservations} [observations] */
 export function owed(changes,options,observations=selectorObservations(options)) {
@@ -2447,16 +2466,20 @@ export function owed(changes,options,observations=selectorObservations(options))
    * source, its package manifest, a declared build or include input), and the
    * targets whose runtime declarations reach it. A path neither attributes
    * owes every target, under a rule that names it (`ALL_RUST_TARGETS`).
+   * A precise change reaches Cargo and runtime readers of the changed bytes.
    * @param {string} path @returns {string[]|"all"} */
-  const rustOf = (path) => {
+  const rustOf = (path, precise = false) => {
     const reach = observations.rustReach(), out = new Set();
     if (WORKSPACE_CARGO_INPUT.test(path) || reach.problem) return "all";
     const merge = (/** @type {Set<string>|"all"|null} */ targets) => { if (!targets || targets === "all") return false; for (const target of targets) out.add(target); return true; };
-    if (path.endsWith(".rs") && !merge(reach.ofSource(path))) return "all";
-    const own = observations.rustSourceCrate(path);
-    if (own && path === `${own}/Cargo.toml`) merge(reach.ofPackage(own));
+    if (!precise) {
+      if (path.endsWith(".rs") && !merge(reach.ofSource(path))) return "all";
+      const own = observations.rustSourceCrate(path);
+      if (own && path === `${own}/Cargo.toml`) merge(reach.ofPackage(own));
+    }
+    const runtimeReaders = precise ? metadataGraph.rustByteReach?.covering(path) ?? [] : metadataGraph.rustReach.covering(path);
+    if (!merge(sourceTargets(runtimeReaders))) return "all";
     for (const crate of covering(observations.rustCompileInputs(), path)) merge(reach.ofPackage(crate));
-    if (!merge(sourceTargets(metadataGraph.rustReach.covering(path)))) return "all";
     return out.size ? [...out].sort() : "all";
   };
   /** A structural fact's Rust test targets: those of the sources that read it. */
@@ -2508,6 +2531,41 @@ export function owed(changes,options,observations=selectorObservations(options))
   const full = [];
   const all = observations.crates();
 
+  /** Cargo readers owe compile checks. Only behavioral roots contribute
+   * production gate rules. A dev-dependency retains its tests and doctests.
+   * @param {string} path @param {boolean} added @param {Set<string>} roots
+   * @param {Set<string>|null} behavioralRoots */
+  const addCrateRules = (path, added, roots, behavioralRoots) => {
+    if (!roots.size) return 0;
+    const precise = behavioralRoots === null;
+    const compiledTargets = rustOf(path, precise);
+    let gave = 0;
+    for (const root of roots) {
+      const production = behavioralRoots?.has(root) ? new Set(observations.dependents(root)) : undefined;
+      for (const dir of observations.testDependents(root)) {
+        const crate = all.get(dir);
+        const via = dir === root ? path : `${path} (through ${crate.name})`;
+        const compiled = ['clippy', 'rustfmt',
+          ...(crate.runtimeTargets.some((/** @type {{unitTests:boolean}} */ target) => target.unitTests) ? ['tests'] : []),
+          ...(crate.doctests ? ['doctests'] : [])];
+        const row = add('a Rust compile input through Cargo', via, compiled, {precise, wide:false}, null, toolingOf(path), compiledTargets);
+        if (crate.doctests) row.doctests = [...new Set([...(row.doctests ?? []), crate.name])];
+        gave += compiled.length;
+        if (!production?.has(dir)) continue;
+        const rules = observations.rules(`${dir}/src/lib.rs`, false).filter(r => r.steps.length || r.full);
+        if (!rules.length) {
+          full.push(`${path} (${crate.name} has no rule in owed.mjs)`);
+          continue;
+        }
+        for (const rule of rules) {
+          add(dir === root && observations.rules(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path), rule.rustTargets === "reach" ? compiledTargets : "all");
+          gave += rule.steps.length + (rule.full ? 1 : 0);
+        }
+      }
+    }
+    return gave;
+  };
+
   // Structural reads precede prose and record precision: a new Markdown child
   // can change an enumeration even though editing its prose cannot.
   if(metadataGraph.projectMatches.size&&changes.some((/** @type {import('./reader-metadata.ts').MetadataChange} */ change)=>change.deleted)){
@@ -2533,7 +2591,9 @@ export function owed(changes,options,observations=selectorObservations(options))
     if (/(?:^|\/)Cargo\.toml$/.test(path)||coversCompileInput(observations.cargoWatchProducers(),path))
       add("a Cargo watch producer",path,["cargo-watch-parity"],{precise:true,wide:true});
     const ownCrate = observations.rustSourceCrate(path);
-    const compileReaders = covering(observations.rustCompileInputs(), path);
+    const compileInputs = observations.rustCompileInputs();
+    const compileReaders = covering(compileInputs, path);
+    const behavioralReaders = compileInputs.behavioral ? covering(compileInputs.behavioral, path) : compileReaders;
     if (path.startsWith("results/") && all) {
       const readers = new Set([...covering(metadataGraph.reach, path)]);
       for (const name of covering(observations.corpusInputs(), path)) for (const step of CORPORA.find(c => c.name === name).steps) readers.add(step);
@@ -2546,9 +2606,9 @@ export function owed(changes,options,observations=selectorObservations(options))
         continue;
       }
     }
-    // Compile readers see the bytes of an input even when prose, comments or
-    // classification are the only change. Their crate rules always apply.
-    let precise = compileReaders.size ? null : preciseChange(change);
+    // Behavioral compile readers can observe even a prose-only edit. The
+    // source digests read its bytes too, but only owe Cargo's checks.
+    let precise = behavioralReaders.size ? null : preciseChange(change);
     if (precise === "comments" && path.endsWith(".rs") && !ownCrate) precise = null;
     if (precise) {
       const records = ["test262-cases", "test262-builtins-cases", "test262-rest-cases", "test262-jvm", "test262-llvm", "typescript-c", "typescript-llvm", "typescript-jvm"];
@@ -2558,12 +2618,17 @@ export function owed(changes,options,observations=selectorObservations(options))
       // Declared byte reads survive token/prose precision. An ordinary module
       // import alone does not turn every comment into an execution change.
       steps.push(...covering(metadataGraph.byteReaders,path));
-      const row = add(precise, path, steps, { precise: true });
+      const byteTargets = steps.includes("tests") ? rustOf(path, true) : undefined;
+      const row = add(precise, path, steps, { precise: true }, null, undefined, byteTargets);
       if (precise === "comments" && path.endsWith(".rs") && all?.get(ownCrate)?.doctests) {
         const name = all?.get(ownCrate)?.name;
         if (!name) throw new Error(`no crate name for ${path}`);
         row.steps.push("doctests");
         row.doctests = [...new Set([...(row.doctests ?? []), name])];
+      }
+      if (compileReaders.size) {
+        add("a Cargo source identity input", path, ["build"], {precise:true});
+        addCrateRules(path, added, compileReaders, null);
       }
       if (precise === "classification meaning") ordinary = true;
       continue;
@@ -2596,36 +2661,9 @@ export function owed(changes,options,observations=selectorObservations(options))
     if (lintsPath(path)) add(TIMING_LINT, path, ["test-timing"], { wide: false });
 
     // The crate graph.
-    const roots = new Set();
-    if (ownCrate) roots.add(ownCrate);
-    for (const c of compileReaders) roots.add(c);
-    // The tests and doc tests of every crate that links the root by any Cargo
-    // kind, a dev-dependency included; the rules of the crates whose
-    // production code depends on it.
-    const compiledTargets = roots.size ? rustOf(path) : undefined;
-    for (const root of roots) {
-      const production = new Set(observations.dependents(root));
-      for (const dir of observations.testDependents(root)) {
-        const via = dir === root ? path : `${path} (through ${all.get(dir).name})`;
-        // Compilation is independent of a harness's runtime byte readers.
-        // Embedded source bytes and production dependencies retain the same
-        // Cargo unit/doctest routes as a direct Rust source change.
-        const crate=all.get(dir),compiled=['clippy','rustfmt',...(crate.runtimeTargets.some((/** @type {{unitTests:boolean}} */ target)=>target.unitTests)?['tests']:[]),...(crate.doctests?['doctests']:[])];
-        const compiledRow=add('a Rust compile input through Cargo',via,compiled,{wide:false},null,toolingOf(path),compiledTargets);
-        if(crate.doctests)compiledRow.doctests=[...new Set([...(compiledRow.doctests??[]),crate.name])];
-        gave+=compiled.length;
-        if (!production.has(dir)) continue;
-        const rules = observations.rules(`${dir}/src/lib.rs`, false).filter((r) => r.steps.length || r.full);
-        if (rules.length === 0) {
-          full.push(`${path} (${all.get(dir).name} has no rule in owed.mjs)`);
-          continue;
-        }
-        for (const rule of rules) {
-          add(dir === root && observations.rules(path, added).includes(rule) ? rule.name : `${rule.name}, through the crate graph`, via, rule.steps, { full: rule.full }, rule.interop?.(), toolingOf(path), rule.rustTargets === "reach" ? compiledTargets : "all");
-          gave += rule.steps.length + (rule.full ? 1 : 0);
-        }
-      }
-    }
+    const roots = new Set(ownCrate ? [ownCrate, ...compileReaders] : compileReaders);
+    const behavioralRoots = new Set(ownCrate ? [ownCrate, ...behavioralReaders] : behavioralReaders);
+    gave += addCrateRules(path, added, roots, behavioralRoots);
 
     // The corpora, by membership and by their tsconfigs.
     // The interop projects whose build reads this path, when any does: what

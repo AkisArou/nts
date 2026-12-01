@@ -776,14 +776,16 @@ test("a quoted runtime/* fixture alias does not make tooling read the Chromium r
   t.after(() => {for(const [path, steps] of previous)steps === undefined ? inputs.delete(path) : inputs.set(path, steps);});
   const actualReader = [...stepsFor("tooling/chromium/processes.ts")].sort();
   assert.ok(actualReader.includes("tooling"), "the real Chromium test helper remains a tooling input");
+  const assets = ["runtime/chromium/host/host.c", "runtime/chromium/adapter/dom_bridge.cc", "runtime/chromium/examples/todo/main.ts"];
+  const changes = assets.flatMap(path => [false, true].map(added => ({path, added})));
+  const ordinary = changes.map(change => ({change, steps: gateSteps(owed([change]))}));
   for(const path of paths)inputs.set(path, new Set([...(inputs.get(path) ?? []), "tooling"]));
-  for(const path of ["runtime/chromium/host/host.c", "runtime/chromium/adapter/dom_bridge.cc", "runtime/chromium/examples/todo/main.ts"])
-    for(const added of [false, true]) {
-      const rules = owed([{path,added}]);
-      // The runtime is a Rust input; the alias adds no tooling reach.
-      assert.deepEqual([...gateSteps(rules)].sort(), [...new Set([...everyChangeSteps(), ...policy.RUST_STEPS])].sort(), path);
-      assert.ok(rules.some(rule => rule.name === "the Chromium runtime"));
-    }
+  for(const {change, steps} of ordinary) {
+    const rules = owed([change]);
+    assert.deepEqual(gateSteps(rules), steps, change.path);
+    assert.ok(!steps.includes("tooling"), change.path);
+    assert.ok(rules.some(rule => rule.name === "the Chromium runtime"));
+  }
   assert.deepEqual([...stepsFor("tooling/chromium/processes.ts")].sort(), actualReader);
   superset(changeReach([{path:"runtime/chromium/dom/types/dom-idl.d.ts",added:false}]), ["blockers", "integrity", "interop"], "the actual DOM corpus readers");
 });
@@ -919,25 +921,46 @@ test("a Rust input owes clippy, rustfmt and the Rust tests; a file only tooling 
   // The differential crate executes its TypeScript modules: inside the crate,
   // they owe its tests. A module a Rust test's declaration imports owes the tests.
   assert.ok(gateSteps(owed([{path:"tooling/differential/oracle-filesystem.ts",added:false}])).includes("tests"));
-  const declared=gateSteps(owed([{path:"tooling/gate/active-command.ts",added:false}]));
-  assert.ok(declared.includes("tests")&&!declared.includes("clippy"),declared.join(" "));
   // Control: a module no Rust test reads.
   const leaf=gateSteps(owed([{path:"tooling/gate/ledger-history.ts",added:false}]));
   for(const step of policy.RUST_STEPS)assert.ok(!leaf.includes(step),step);
   assert.ok(!gateSteps(owed([{path:"docs/workflow.md",added:false}])).includes("clippy"));
 });
 
-test("the Rust tests are owed by target: a tooling-only change owes none, a crate its own and its dependents'",()=>{
-  const targets=(/** @type {string} */ path)=>policy.rustOwed(owed([{path,added:false}]));
+test("the pinned count build keeps active-command's declared Rust test targets without Rust lints",()=>{
+  const root=fileURLToPath(new URL('../..',import.meta.url)),trust=rustSelectorTrust(root);
+  assert.equal(readDependencyCatalog(trust.dependencyCatalog??null,root).state,"current");
+  const path="tooling/gate/active-command.ts",rules=owed([{path,added:false,sameMode:true}],trust);
+  const steps=gateSteps(rules),targets=policy.rustOwed(rules);
+  assert.ok(steps.includes("tests"));
+  assert.ok(!steps.includes("clippy")&&!steps.includes("rustfmt"),steps.join(" "));
+  assert.ok(Array.isArray(targets)&&targets.length<policy.rustTargets().all.length,String(targets));
+  assert.ok(targets.includes("compiler/frontend-ts/tests/integration.rs"));
+  assert.ok(targets.includes("compiler/codegen/jvm/tests/integration.rs"));
+});
+
+test("the Rust tests are owed by target through sources and declared Cargo readers",()=>{
+  const observations=selectorObservations(),reach=observations.rustReach();
+  const targets=(/** @type {string} */ path)=>policy.rustOwed(owed([{path,sameMode:true}],undefined,observations));
   assert.equal(targets("tooling/gate/ledger-history.ts"),null,"a tooling-only change owes no Rust test target");
-  const common=targets("compiler/codegen/common/src/lib.rs");
+  const commonPath="compiler/codegen/common/src/lib.rs", common=targets(commonPath);
   assert.ok(Array.isArray(common),"a crate change owes listed targets, not every one");
   for(const target of ["compiler/codegen/common/src/lib.rs","compiler/codegen/common/tests/integration.rs","compiler/codegen/c/tests/integration.rs","tooling/cli/tests/integration.rs"])
     assert.ok(common.includes(target),"compiler/codegen/common owes "+target);
-  for(const target of ["compiler/core/tests/integration_scalars.rs","compiler/frontend-ts/tests/integration.rs","tooling/publication/tests/integration.rs"])
+  const frontend="compiler/frontend-ts/tests/integration.rs";
+  assert.ok(common.includes(frontend),"frontend_stamp.rs stats conventional Cargo target files and a regular-file stat is content-sensitive");
+  assert.ok(observations.graph.rustByteReach.covering(commonPath).has("compiler/frontend-ts/tests/frontend_stamp.rs"));
+  for(const target of ["compiler/core/tests/integration_scalars.rs","tooling/publication/tests/integration.rs"])
     assert.ok(!common.includes(target),"compiler/codegen/common does not reach "+target);
-  // A harness case owes its own harness alone.
-  assert.deepEqual(targets("compiler/core/tests/memory_analysis.rs"),["compiler/core/tests/integration_memory.rs"]);
+  // The declared Cargo inventory also observes conventional target kinds.
+  // A change with unknown mode can alter the frontend's workspace discovery.
+  assert.ok(policy.owingByReach([{path:commonPath}],"tests",undefined,frontend)
+    .includes("runtimeKind read by compiler/frontend-ts/tests/frontend_stamp.rs"));
+  // #1243 keeps both declared compiler-root digest watches, including for a
+  // harness case. Only the case itself selects the memory harness directly.
+  const digests=[...reach.ofPackage("tooling/cli"),...reach.ofPackage("tooling/bench")];
+  assert.deepEqual(targets("compiler/core/tests/memory_analysis.rs"),
+    [...new Set(["compiler/core/tests/integration_memory.rs",...digests])].sort());
   // The workspace's manifest, lock and toolchain owe every target, by name.
   const lock=owed([{path:"Cargo.lock",added:false}]);
   assert.equal(policy.rustOwed(lock),"all");
@@ -1532,7 +1555,7 @@ test("a representation fact is checked wherever the program it describes can cha
 
 test("a compiler change runs the core and leaves the wide steps to the full run", () => {
   const got = stepsFor("compiler/core/src/hir/lower.rs");
-  for (const s of ["examples", "llvm", "jvm", "rc", "llvm-rc", "memory", "test262-cases", "outcomes", "blockers", "expect-ir", "benches", "c-compiles"]) {
+  for (const s of ["examples", "llvm", "jvm", "rc", "llvm-rc", "memory", "test262-cases", "test262-llvm", "test262-jvm", "outcomes", "blockers", "expect-ir", "benches", "c-compiles"]) {
     assert.ok(got.includes(s), `lowering should run ${s} per landing; runs ${got.join(" ")}`);
   }
   for (const s of WIDE) assert.ok(!got.includes(s), `lowering should leave ${s} to the full run`);
@@ -1639,18 +1662,26 @@ test("a new Cargo manifest outside the workspace's crates owes the full gate; a 
   const rule = "a new Cargo manifest outside the workspace's crates";
   const added = owed([{ path: "tooling/Cargo.toml", added: true }]);
   assert.ok(added.some(row => row.name === rule && row.full), "an added tooling/Cargo.toml");
-  assert.equal(changeOwes([{ path: "tooling/Cargo.toml", added: true }]).length, landing().length);
+  // #1243 also requires emitted-watch parity on every Cargo.toml change.
+  assert.deepEqual(new Set(gateSteps(added)), new Set([...landing(), "cargo-watch-parity"]));
   assert.ok(!owed([{ path: "tooling/Cargo.toml", added: false }]).some(row => row.name === rule), "only a new manifest changes the walk");
-  assert.ok(!owed([{ path: "compiler/core/Cargo.toml", added: false }]).some(row => row.name === rule), "a member crate's own manifest is the crate graph's");
+  const member = owed([{ path: "compiler/core/Cargo.toml", added: false }]);
+  assert.ok(!member.some(row => row.name === rule), "a member crate's own manifest is the crate graph's");
+  assert.ok(gateSteps(member).includes("cargo-watch-parity"));
 });
 
 test("the least-owing edit of a path keeps only its byte readers: a test's content read must survive it", () => {
-  // Reached by an edit through the crate graph or a step's module closure;
-  // a comment changes neither what compiles nor what runs.
-  for (const path of ["compiler/core/src/lib.rs", "tooling/gate/test-profile.ts"]) {
-    assert.ok(policy.owingByReach([{ path, added: false }], "tests").length > 0, path + " is reached by an edit");
-    assert.deepEqual(policy.owingByReach([{ path, sameMode: true, least: true }], "tests"), [], path + "'s bytes alone reach no test");
-  }
+  const unwatched = "tooling/gate/test-profile.ts";
+  assert.ok(policy.owingByReach([{ path: unwatched }], "tests").length > 0);
+  assert.deepEqual(policy.owingByReach([{ path: unwatched, sameMode: true, least: true }], "tests"), []);
+  // #1243 retains Cargo's actual watches. The CLI and bench digest readers
+  // see comment bytes, so their Rust targets still run.
+  const path = "compiler/core/src/lib.rs", edit = { path, sameMode: true, least: true };
+  const rules = owed([edit]);
+  assert.ok(policy.owingByReach([edit], "tests", undefined, "tooling/bench/tests/integration.rs").includes("a Rust compile input through Cargo"));
+  assert.ok(policy.owingByReach([edit], "tests", undefined, "compiler/frontend-ts/tests/integration.rs").includes("comments"));
+  assert.deepEqual(policy.owingByReach([edit], "tests", undefined, "compiler/core/tests/integration_scalars.rs"), []);
+  assert.ok(!gateSteps(rules).includes("rc"));
   // A fixture's comments are its assertions: no edit of it owes less.
   const fixture = "tests/programs/hello/src/main.ts";
   assert.deepEqual(policy.owingByReach([{ path: fixture, sameMode: true, least: true }], "tests"), policy.owingByReach([{ path: fixture, sameMode: true }], "tests"));
@@ -1946,14 +1977,17 @@ test("the N-API backend owes the addon steps", () => {
   owes("compiler/codegen/napi/src/lib.rs", ["addons", "profile", "divergence"]);
 });
 
-test("runtime/c is compiled into the C backend, so it owes at least what the C backend owes", () => {
+test("the C backend's actual runtime embed owes C validation without granting its neighbor the same reach", () => {
   const backend = stepsFor("compiler/codegen/c/src/lib.rs");
   assert.ok(backend.includes('jvm-members'),'the audit reads compiler source bytes');
   assert.ok(!reach('runtime/c/nts_runtime.c').includes('jvm-members'),'the audit does not read runtime/c');
   const semantic=backend.filter((/** @type {string} */ step)=>step!=='jvm-members');
   superset(reach("runtime/c/nts_runtime.c"), semantic, "runtime/c/nts_runtime.c");
-  // A new file there, which nothing includes yet, owes the same.
-  superset(reach("runtime/c/a-file-nobody-includes-yet.c"), semantic, "a new runtime/c file");
+  // #1243 grants exact include paths. The sibling keeps the standing runtime
+  // checks and the digest readers' Rust checks.
+  const sibling = owed([{path:"runtime/c/a-file-nobody-includes-yet.c",added:true}]);
+  superset(gateSteps(sibling), ["format", "examples", "rc", "llvm-rc", "clippy", "tests"], "a new runtime/c file");
+  assert.ok(!reachOf(sibling).includes("c-compiles"));
 });
 
 test("a crate owes its own rule and its production consumers' rules", () => {

@@ -470,7 +470,12 @@ function emittedRoots(binary:SourceBinary,read:Read):string[]{
   return [sourceRoots,...binarySourceRoots(binary,read(sourceRoots),read)];
 }
 
-type BuildRecipe={computed:number;paths:(read:Read)=>string[];recipeInputs?:readonly string[]};
+type BuildRecipe={
+  computed:number;
+  paths?:(read:Read)=>string[];
+  identityPaths?:(read:Read)=>string[];
+  recipeInputs?:readonly string[];
+};
 // Computed watches are expanded from the source populations their builders
 // already enumerate. Unknown computed directives fail before selection.
 const recipes:Readonly<Record<string,BuildRecipe>>={
@@ -492,8 +497,8 @@ const recipes:Readonly<Record<string,BuildRecipe>>={
     if(!directory||!inputs.length)throw Error('Rust build input: unresolved Unicode inputs in '+file);
     return inputs.map(input=>normalized(posix.join('compiler/unicode',directory),input,file));
   }},
-  'tooling/cli/build.rs':{computed:3,recipeInputs:[sourceRoots,oracleRecipe],paths:read=>[...generatorInputs(read),...emittedRoots('nts',read)]},
-  'tooling/bench/build.rs':{computed:2,recipeInputs:[sourceRoots,oracleRecipe],paths:read=>emittedRoots('nts-bench',read)},
+  'tooling/cli/build.rs':{computed:3,recipeInputs:[sourceRoots,oracleRecipe],paths:generatorInputs,identityPaths:read=>emittedRoots('nts',read)},
+  'tooling/bench/build.rs':{computed:2,recipeInputs:[sourceRoots,oracleRecipe],identityPaths:read=>emittedRoots('nts-bench',read)},
   'tooling/deps/build.rs':{computed:1,paths:depsInputs},
   'tooling/differential/build.rs':{computed:1,recipeInputs:[oracleRecipe],paths:oracleInputs},
 };
@@ -522,13 +527,21 @@ export function cargoBuildInventory(root:string,entry:string,crate:string,read:R
     throw Error('Rust build input: unresolved computed cargo:rerun-if-changed in '+entry+
       ' (found '+computed+', declared '+(recipe?.computed??0)+')');
   // Cargo's default package scan applies when the script emits no path watch.
-  const watches=new Set(recipe?[...literal,...recipe.paths(read)]:literal);
-  return {compiles:new Set([...sources.keys(),...inputs]),directories,watches,defaultWatch:watches.size===0};
+  const behavioralWatches=new Set([...literal,...(recipe?.paths?.(read)??[])]);
+  // emit_source_identity watches the bytes that contribute to version
+  // metadata. Other watches can affect the behavior of the built package.
+  const watches=new Set([...behavioralWatches,...(recipe?.identityPaths?.(read)??[])]);
+  return {compiles:new Set([...sources.keys(),...inputs]),directories,watches,behavioralWatches,defaultWatch:watches.size===0};
+}
+
+export function cargoBuildInputScopes(root:string,entry:string,crate:string,read?:Read){
+  const {compiles,directories,watches,behavioralWatches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
+  const common=[...compiles,...directories,...defaultWatch?[crate||'.']:[]];
+  return {all:[...new Set([...common,...watches])],behavioral:[...new Set([...common,...behavioralWatches])]};
 }
 
 export function cargoBuildInputs(root:string,entry:string,crate:string,read?:Read):string[]{
-  const {compiles,directories,watches,defaultWatch}=cargoBuildInventory(root,entry,crate,read);
-  return [...new Set([...compiles,...directories,...watches,...defaultWatch?[crate||'.']:[]])];
+  return cargoBuildInputScopes(root,entry,crate,read).all;
 }
 
 export function coversCompileInput(paths:ReadonlySet<string>,path:string):boolean{
