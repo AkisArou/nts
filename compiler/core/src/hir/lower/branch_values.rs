@@ -775,13 +775,18 @@ impl FuncBuilder<'_> {
                 let index = self.lower_expression(index)?;
                 self.element_of(id, receiver, index)
             }
-            Branch::ArrayElement { array, index, ty } => {
+            Branch::ArrayElement {
+                array,
+                index,
+                ty,
+                checked,
+            } => {
                 let origin = self.origin(id);
                 Ok(self.push(
                     OpKind::ArrayGet {
                         array,
                         index,
-                        checked: true,
+                        checked,
                     },
                     ty,
                     origin,
@@ -912,6 +917,7 @@ impl FuncBuilder<'_> {
         right: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         let first = self.lower_expression(left)?;
+        self.observe_indexed_absence(left, first);
         let Some(absent) = self.absence_of(left, first) else {
             // Nothing to test. A value with no room for an absence is never
             // absent, so the result is the left operand and the right one is

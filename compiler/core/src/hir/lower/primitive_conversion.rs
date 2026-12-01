@@ -433,16 +433,7 @@ impl FuncBuilder<'_> {
         else {
             return Ok(value);
         };
-        if self
-            .well_known_property_key(type_id, nts_semantic_schema::WellKnownSymbol::ToPrimitive)
-            .is_some()
-        {
-            return Err(self.unsupported(
-                operand,
-                "a conversion to a primitive of an object whose type declares \
-                 `Symbol.toPrimitive`",
-            ));
-        }
+        self.require_ordinary_primitive_conversion(operand, type_id)?;
         for member in ["valueOf", "toString"] {
             let Some((answers, returns)) =
                 self.conversion_member(site, operand, type_id, member)?
@@ -469,6 +460,24 @@ impl FuncBuilder<'_> {
             }
         }
         self.as_string(operand, value)
+    }
+
+    pub(super) fn require_ordinary_primitive_conversion(
+        &self,
+        operand: NodeId,
+        ty: TypeId,
+    ) -> Result<(), Diagnostic> {
+        if self
+            .well_known_property_key(ty, nts_semantic_schema::WellKnownSymbol::ToPrimitive)
+            .is_some()
+        {
+            return Err(self.unsupported(
+                operand,
+                "a conversion to a primitive of an object whose type declares \
+                 `Symbol.toPrimitive` (see #585)",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether [`Self::ordinary_to_primitive`] calls `member` on a `type_id`,

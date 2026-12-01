@@ -133,14 +133,13 @@ pub(super) enum Branch {
     /// absent path. A pattern's index is a position this compiler synthesised
     /// and there is no node to lower.
     ///
-    /// Still `checked`. Inside the arm the index cannot be out of range, so the
-    /// check costs a comparison that the optimiser can see through -- and if the
-    /// guard is ever wrong, the program aborts where it would otherwise read
-    /// past the end of the backing store.
+    /// The caller can omit the bounds check when its branch tests the full
+    /// index condition immediately before the read.
     ArrayElement {
         array: ValueId,
         index: ValueId,
         ty: HirType,
+        checked: bool,
     },
     /// A value the branch has established is neither `null` nor `undefined`.
     ///

@@ -10377,8 +10377,6 @@ tests/typescript/type-operators/typeof-function-and-class.ts	{"kind":"pass"}
 tests/typescript/type-operators/typeof-type-query.ts	{"kind":"pass"}
 tests/typescript/typed-array-contents-controls/buffers-empty-class-offset-recovery-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents-controls/buffers-fixed-interface-resize-history-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/typed-array-contents-controls/buffers-float64-generic-tracking-zeroes-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 2 is outside [0, 2)"}}
-tests/typescript/typed-array-contents-controls/buffers-tracking-interface-partial-elements-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 4 is outside [0, 4)"}}
 tests/typescript/typed-array-contents-controls/buffers-transfer-generic-fixed-view-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents-controls/buffers-transfer-interface-tracking-view-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents-controls/conversion-bigint64-union-writer-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -10478,8 +10476,6 @@ tests/typescript/typed-array-contents-controls/views-slice-generic-copy-control.
 tests/typescript/typed-array-contents-controls/views-subarray-interface-alias-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-contents/buffers-empty-class-offset-recovery.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents/buffers-fixed-interface-resize-history.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/typed-array-contents/buffers-float64-generic-tracking-zeroes.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 2 is outside [0, 2)"}}
-tests/typescript/typed-array-contents/buffers-tracking-interface-partial-elements.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 4 is outside [0, 4)"}}
 tests/typescript/typed-array-contents/buffers-transfer-generic-fixed-view.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents/buffers-transfer-interface-tracking-view.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
 tests/typescript/typed-array-contents/conversion-bigint64-union-writer.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}

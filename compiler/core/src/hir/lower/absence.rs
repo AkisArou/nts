@@ -869,8 +869,12 @@ impl FuncBuilder<'_> {
         // made `next() === undefined` skip the call to `next`, which node
         // makes -- a constant is what the *comparison* is, not what the
         // expression is.
-        if let Err(diagnostic) = self.lower_expression(value) {
-            return Some(Err(diagnostic));
+        match self.lower_expression(value) {
+            Ok(lowered) if Self::tests_undefined(operator, written) => {
+                self.observe_indexed_absence(value, lowered);
+            }
+            Ok(_) => {}
+            Err(diagnostic) => return Some(Err(diagnostic)),
         }
         let origin = self.origin(id);
         let negated = matches!(
@@ -1041,7 +1045,11 @@ impl FuncBuilder<'_> {
             return self.absence_the_type_decides(id, operator, value, written);
         }
         Some((|| {
-            let value = self.lower_expression(value)?;
+            let operand = self.lower_expression(value)?;
+            if Self::tests_undefined(operator, written) {
+                self.observe_indexed_absence(value, operand);
+            }
+            let value = operand;
             let origin = self.origin(id);
             let tag_value = self.push(
                 OpKind::TagOf { value },
@@ -1108,5 +1116,9 @@ impl FuncBuilder<'_> {
                 origin,
             ))
         })())
+    }
+
+    fn tests_undefined(operator: u16, written: u32) -> bool {
+        !strict_operator(operator) || written == crate::hir::tags::UNDEFINED
     }
 }

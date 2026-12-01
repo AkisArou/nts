@@ -379,6 +379,77 @@ fn answers_undefined_out_of_range(func: &Func, array: ValueId) -> bool {
     )
 }
 
+/// A checked store behind a capture can use dense storage only when the index
+/// has a current slot or is the current length. A larger index creates holes.
+pub(super) fn captured_store_may_make_holes(
+    func: &Func,
+    is_capture: impl Fn(ValueId) -> bool,
+) -> bool {
+    // No program-wide storage table here: `Default` lets every field write
+    // store every field, so two reads are the same array only when nothing
+    // writes that field at all.
+    let lengths = ProgramLengths::default();
+    let mut candidates = checked_accesses(func, true, &lengths.storage)
+        .into_iter()
+        .filter(|access| {
+            matches!(func.value(access.value).kind, OpKind::ArraySet { .. })
+                && is_capture(access.array)
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return false;
+    }
+    let whole = super::flow::Whole {
+        growable: true,
+        ..Default::default()
+    };
+    let analysis = super::flow::analyze_with(
+        func,
+        &super::flow::Context {
+            params: &[],
+            caps: &rustc_hash::FxHashMap::default(),
+            param_lengths: &[],
+            whole: &whole,
+            written: &super::flow::Written::default(),
+        },
+    );
+    let least = super::loops::least_lengths(func, &analysis);
+    let readers = super::ArrayReaders::new();
+    candidates.any(|access| {
+        !appends_at_current_length(func, &lengths.storage, &access)
+            && !provably_in_bounds(
+                func,
+                &analysis,
+                &lengths,
+                &least,
+                &readers,
+                access.at,
+                access.array,
+                access.index,
+                access.guards_hold,
+            )
+    })
+}
+
+fn appends_at_current_length(func: &Func, storage: &FieldStorage, access: &Access) -> bool {
+    if !matches!(func.value(access.index).kind, OpKind::Length(array)
+        if same_array(func, storage, array, access.array))
+    {
+        return false;
+    }
+    let block = &func.blocks[access.at.0 as usize];
+    let Some(index) = block.ops.iter().position(|op| *op == access.index) else {
+        return false;
+    };
+    block.ops[index + 1..]
+        .iter()
+        .take_while(|op| **op != access.value)
+        .all(|op| {
+            let kind = &func.value(*op).kind;
+            !may_move_a_length(kind) && !matches!(kind, OpKind::ArraySet { .. })
+        })
+}
+
 /// Prove a program's growing index stores in range, as though none of them
 /// grew, and unchecked them all if every one is; how many it unchecked.
 ///

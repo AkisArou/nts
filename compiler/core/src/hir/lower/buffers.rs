@@ -1,9 +1,17 @@
 //! Construct `ArrayBuffer` and `DataView` storage, and guard attachment, resizing, allocation, and byte-window operations.
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Terminator, UnOp,
-    ValueId, syntax,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, PropertyKey,
+    Terminator, UnOp, ValueId, syntax,
 };
+
+fn data_view_extent_property(name: &str) -> Option<&'static str> {
+    match name {
+        "byteLength" => Some("nts_dataview_byte_length"),
+        "byteOffset" => Some("nts_dataview_byte_offset"),
+        _ => None,
+    }
+}
 
 impl FuncBuilder<'_> {
     /// `new ArrayBuffer(n)` and `new ArrayBuffer(n, { maxByteLength: m })`.
@@ -310,7 +318,17 @@ impl FuncBuilder<'_> {
         Ok(view)
     }
 
-    /// The three a `DataView` has, all read from the runtime struct.
+    pub(super) fn data_view_property_can_raise(&self, id: NodeId) -> bool {
+        if self.kind_of(id) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+            return false;
+        }
+        matches!(self.access_key(id, ""), Some(PropertyKey::Name(name)) if data_view_extent_property(&name).is_some())
+            && self.children(id).first().is_some_and(|receiver| {
+                self.type_of(*receiver) == Some(HirType::Managed(ManagedType::DataView))
+            })
+    }
+
+    /// The three properties a `DataView` has.
     pub(super) fn data_view_property(
         &mut self,
         id: NodeId,
@@ -318,20 +336,22 @@ impl FuncBuilder<'_> {
         member_name: &str,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
-        let (helper, ty) = match member_name {
-            // A tracking view over a buffer that has shrunk reports what is
-            // left, which is why this is a call rather than a stored field.
-            "byteLength" => ("nts_dataview_byte_length", HirType::NUMBER),
-            "byteOffset" => ("nts_dataview_byte_offset", HirType::NUMBER),
-            "buffer" => ("nts_dataview_buffer", HirType::Managed(ManagedType::Buffer)),
-            other => {
-                return Err(self.unsupported(
-                    id,
-                    &format!("`DataView.{other}`, which this compiler does not provide"),
-                ));
-            }
-        };
-        Ok(self.call_runtime(helper, vec![value], ty, &origin))
+        if let Some(helper) = data_view_extent_property(member_name) {
+            self.guard_data_view_attached(id, value)?;
+            return Ok(self.call_runtime(helper, vec![value], HirType::NUMBER, &origin));
+        }
+        if member_name == "buffer" {
+            return Ok(self.call_runtime(
+                "nts_dataview_buffer",
+                vec![value],
+                HirType::Managed(ManagedType::Buffer),
+                &origin,
+            ));
+        }
+        Err(self.unsupported(
+            id,
+            &format!("`DataView.{member_name}`, which this compiler does not provide"),
+        ))
     }
 
     /// Every accessor, by name.
@@ -404,12 +424,6 @@ impl FuncBuilder<'_> {
         self.guard_buffer_length(id, at, "Offset is outside the bounds of the DataView")?;
         let at = self.call_runtime("nts_to_index", vec![at], HirType::NUMBER, &origin);
 
-        // The bounds check is here rather than in the runtime, for the reason
-        // every other precondition in this file is: the runtime cannot throw,
-        // and a `RangeError` is what the language says an access past the end
-        // is.
-        self.guard_view_access(id, receiver, at, width)?;
-
         // **No endianness argument for a one-byte access.** A single byte has
         // no byte order, `getInt8` takes no such parameter in the language, and
         // carrying one anyway would invite a reader to think it meant
@@ -421,6 +435,7 @@ impl FuncBuilder<'_> {
             let little =
                 self.endianness(id, arguments.get(if reading { 1 } else { 2 }), &origin)?;
             if reading {
+                self.guard_view_access(id, receiver, at, width)?;
                 return Ok(self.call_runtime(
                     &format!("nts_dataview_get_{helper}"),
                     vec![receiver, at, little],
@@ -438,6 +453,7 @@ impl FuncBuilder<'_> {
                     &format!("a `DataView.{name}` of something other than a bigint"),
                 ));
             }
+            self.guard_view_access(id, receiver, at, width)?;
             return Ok(self.call_runtime(
                 &format!("nts_dataview_set_{helper}"),
                 vec![receiver, at, value, little],
@@ -451,6 +467,7 @@ impl FuncBuilder<'_> {
             if wide {
                 args.push(self.endianness(id, arguments.get(1), &origin)?);
             }
+            self.guard_view_access(id, receiver, at, width)?;
             return Ok(self.call_runtime(&format!("nts_dataview_get_{helper}"), args, ty, &origin));
         }
 
@@ -463,6 +480,7 @@ impl FuncBuilder<'_> {
         if wide {
             args.push(self.endianness(id, arguments.get(2), &origin)?);
         }
+        self.guard_view_access(id, receiver, at, width)?;
         Ok(self.call_runtime(
             &format!("nts_dataview_set_{helper}"),
             args,
@@ -719,11 +737,22 @@ impl FuncBuilder<'_> {
         self.refuse_when(id, overruns, "RangeError", "Invalid DataView length")
     }
 
-    /// One access, checked against the view's length **as it is now**.
-    ///
-    /// A tracking view over a resizable buffer can shrink under an access that
-    /// was in range when the view was made, so the length is read here rather
-    /// than remembered. That is the same reason the runtime computes it.
+    fn guard_data_view_attached(&mut self, id: NodeId, view: ValueId) -> Result<(), Diagnostic> {
+        let origin = self.origin(id);
+        // The JVM's length helper requires an attached buffer. Select the
+        // catchable TypeError in HIR before any backend asks for the length.
+        let buffer = self.call_runtime(
+            "nts_dataview_buffer",
+            vec![view],
+            HirType::Managed(ManagedType::Buffer),
+            &origin,
+        );
+        let detached =
+            self.call_runtime("nts_buffer_detached", vec![buffer], HirType::Bool, &origin);
+        self.refuse_when(id, detached, "TypeError", "DataView buffer is detached")
+    }
+
+    /// One access, checked against the view's length as it is now.
     fn guard_view_access(
         &mut self,
         id: NodeId,
@@ -731,6 +760,7 @@ impl FuncBuilder<'_> {
         at: ValueId,
         width: f64,
     ) -> Result<(), Diagnostic> {
+        self.guard_data_view_attached(id, view)?;
         let origin = self.origin(id);
         let size = self.call_runtime(
             "nts_dataview_byte_length",

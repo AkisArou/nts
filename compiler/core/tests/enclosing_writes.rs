@@ -84,6 +84,61 @@ fn literal_member_captures_compile_at_their_normal_entries() {
 }
 
 #[test]
+fn an_indexed_read_after_a_captured_shrink_refuses_at_the_member() {
+    let fixture = "a-literal-member-invalidating-an-indexed-read";
+    let lowered = lowered("refusals", fixture);
+    let diagnostics: Vec<_> = lowered
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message.contains("#1296"))
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{:?}", lowered.diagnostics);
+    assert_eq!(diagnostics[0].code, "NTS1001");
+
+    let fixture = "a-captured-indexed-read-observes-absence-through-storage";
+    let projections = self::lowered("refusals", fixture);
+    let refused: Vec<_> = projections
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "NTS1001" && diagnostic.message.contains("#1296"))
+        .collect();
+    let source = std::fs::read_to_string(
+        Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/refusals")
+            .join(fixture)
+            .join("src/main.ts"),
+    )
+    .expect("the fixture's source");
+    // Both authored bodies reach the same read through a callable field,
+    // an interface signature, and the return from an ordinary helper.
+    for (export, member) in [
+        ("afterCallingStoredMethod", "effect(): number {"),
+        ("afterCallingStoredFunction", "(): number => {"),
+    ] {
+        let export_start = source.find(&format!("export function {export}")).unwrap();
+        let member_start = export_start + source[export_start..].find(member).unwrap();
+        assert!(
+            refused.iter().any(|diagnostic| {
+                usize::try_from(diagnostic.primary.span.start).unwrap() == member_start
+            }),
+            "{export}: the authored member must refuse: {:?}",
+            projections.diagnostics,
+        );
+    }
+    assert_eq!(refused.len(), 16, "{:?}", projections.diagnostics);
+
+    let control = self::lowered("programs", "a-literal-accessor-reads-current-bounds");
+    assert!(control.diagnostics.is_empty(), "{:?}", control.diagnostics);
+    assert!(control.program.funcs.iter().any(|func| {
+        func.name == "unrelatedIndexAfterGetter"
+            && func
+                .values
+                .iter()
+                .any(|value| matches!(value.kind, hir::OpKind::ArrayGet { checked: true, .. }))
+    }));
+}
+
+#[test]
 fn literal_member_captures_preserve_parameter_and_receiver_layouts() {
     let snapshot = snapshot(
         "programs",

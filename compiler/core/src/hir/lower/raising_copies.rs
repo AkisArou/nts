@@ -1,5 +1,6 @@
 //! Choose which bodies and dispatch slots get a raising copy and record the reason an eligible route is held.
 
+use super::interfaces::raising_members_filling;
 use super::raising_calls::ArgumentMembers;
 use super::raising_reachability::CalleeOrigin;
 use super::{
@@ -9,9 +10,9 @@ use super::{
     a_value_held_callee, calls_guarded_by_a_try, calls_in_the_body_of, close_over_callees,
     closure_bodies, closure_bodies_that_can_raise, declared_base_class, function_behind_const,
     functions_used_as_values, instance_type_of, interface_family_can_raise, interface_member_of,
-    is_generic_function, literal_methods, member_dispatch_key, members_filling, names_a_body,
-    raising_body_calls, retyped_symbols_of, syntax, the_constructor_declared_by, the_function_of,
-    the_inlined_chain, the_member_at_or_above,
+    is_generic_function, literal_methods, member_dispatch_key, names_a_body, raising_body_calls,
+    retyped_symbols_of, syntax, the_constructor_declared_by, the_function_of, the_inlined_chain,
+    the_member_at_or_above,
 };
 
 #[derive(Default)]
@@ -134,7 +135,7 @@ pub(super) fn raising_member_slots(
             }
         }
         while let Some((root, key)) = selection.pending_families.pop() {
-            let members = members_filling(snapshot, &probe, hierarchy, root, &key);
+            let members = raising_members_filling(snapshot, &probe, hierarchy, root, &key);
             // The family can carry only if every throwing filler is copyable.
             let withholders: Vec<_> = members
                 .iter()
@@ -240,7 +241,7 @@ fn request_call_families(
     {
         families.request(root, key.clone());
         // A structural copy can call through the class family of a filler.
-        for member in members_filling(snapshot, probe, hierarchy, root, &key) {
+        for member in raising_members_filling(snapshot, probe, hierarchy, root, &key) {
             if let Some(receiver) = probe
                 .enclosing_class(member)
                 .and_then(|class| instance_type_of(snapshot, class))
@@ -311,7 +312,7 @@ fn request_class_family(
     }
     if hierarchy.overridden(root, key) {
         if !families.requested_families.contains(&(root, key.clone()))
-            && members_filling(snapshot, probe, hierarchy, root, key)
+            && raising_members_filling(snapshot, probe, hierarchy, root, key)
                 .iter()
                 .any(|member| a_declaration_that_can_raise(hierarchy, &naming.throwing, *member))
         {
@@ -1673,7 +1674,21 @@ pub(super) fn fill_raising_member_slots(program: &mut Program) {
         .map(|func| (func.name.as_str(), func.abstract_declaration))
         .collect();
     let mut fill: Vec<(usize, usize, String)> = Vec::new();
-    let mut declare: Vec<String> = Vec::new();
+    // A contextual literal's own face layout has a concrete entry, even
+    // though calls use the separately declared interface ABI. Use its slot
+    // declaration for the call signature and its table entry for the body.
+    let mut declare: Vec<String> = raising
+        .iter()
+        .filter_map(|&(_, ordinary_slot)| {
+            let slot = u32::try_from(ordinary_slot).ok()?;
+            let ordinary = program
+                .member_origins
+                .contextual_dispatch_declarations
+                .get(&slot)?;
+            let name = format!("{ordinary}{RAISING_SUFFIX}");
+            (!made.contains_key(name.as_str())).then_some(name)
+        })
+        .collect();
     for (at, layout) in program.layouts.iter().enumerate() {
         for (slot, ordinary_slot) in &raising {
             let Some(Some(ordinary)) = layout.methods.get(*ordinary_slot) else {

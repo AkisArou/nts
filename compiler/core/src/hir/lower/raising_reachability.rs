@@ -304,6 +304,7 @@ fn an_operator_that_can_raise(probe: &FuncBuilder, at: NodeId) -> bool {
 fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     probe.initialization.can_raise_at(at)
         || probe.array_constructor_may_raise(at)
+        || probe.data_view_property_can_raise(at)
         || an_operator_that_can_raise(probe, at)
         || probe.iterators.close_can_raise(at)
         || an_immutable_store(probe, at)
@@ -1140,6 +1141,7 @@ pub(super) fn a_call_that_can_raise(
     call: NodeId,
 ) -> bool {
     if probe.array_constructor_may_raise(call)
+        || probe.data_view_property_can_raise(call)
         || !probe.implicit_iterator_callees(call).is_empty()
         || probe.iterators.close_can_raise(call)
     {
@@ -1428,6 +1430,7 @@ pub(super) fn calls_guarded_by_a_try(
                         | syntax::TAGGED_TEMPLATE_EXPRESSION
                 )
             ) || probe.reads_an_accessor(at)
+                || probe.data_view_property_can_raise(at)
                 || !probe.implicit_printer_callees(at).is_empty()
                 || !probe.implicit_iterator_callees(at).is_empty()
                 || probe.iterators.close_can_raise(at)

@@ -556,18 +556,7 @@ impl FuncBuilder<'_> {
         // before any promise exists.
         let asynchronous = self.begin_async(member, &return_type)?;
 
-        self.bind_literal_environment(member)?;
-        let mut declared = Vec::new();
-        for child in self.children(member) {
-            if self.kind_of(child) != Some(syntax::PARAMETER) {
-                continue;
-            }
-            let index = u32::try_from(params.len()).unwrap_or(0);
-            if self.declares_a_field(child) {
-                declared.push((child, index));
-            }
-            params.extend(self.lower_param_or_labels(child, index)?);
-        }
+        let declared = self.bind_method_parameters(member, &mut params)?;
 
         self.start_bound_body(member)?;
         // Stored once the class's own fields are made, not here: before
@@ -651,7 +640,30 @@ impl FuncBuilder<'_> {
         // A signature and nothing else. `body` is `None` exactly when the
         // method is `abstract`, which `method_body` is the only decider of.
         func.abstract_declaration = body.is_none();
+        if self.kind_of(class) == Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            self.validate_literal_indexed_stores(member, &func)?;
+        }
         Ok(func)
+    }
+
+    fn bind_method_parameters(
+        &mut self,
+        member: NodeId,
+        params: &mut Vec<Param>,
+    ) -> Result<Vec<(NodeId, u32)>, Diagnostic> {
+        self.bind_literal_environment(member)?;
+        let mut declared = Vec::new();
+        for child in self.children(member) {
+            if self.kind_of(child) != Some(syntax::PARAMETER) {
+                continue;
+            }
+            let index = u32::try_from(params.len()).unwrap_or(0);
+            if self.declares_a_field(child) {
+                declared.push((child, index));
+            }
+            params.extend(self.lower_param_or_labels(child, index)?);
+        }
+        Ok(declared)
     }
 
     /// An expression evaluated for its effects, its value discarded. Expecting

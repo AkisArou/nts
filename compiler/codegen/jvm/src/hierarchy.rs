@@ -506,6 +506,14 @@ fn resolve_member(
     } else {
         None
     };
+    let catalogue = catalogue.or_else(|| {
+        let slot = u32::try_from(slot).ok()?;
+        program
+            .member_origins
+            .contextual_dispatch_declarations
+            .get(&slot)
+            .map(|declared| member_name(declared))
+    });
     Ok(declaration().map(|authored| catalogue.unwrap_or(authored)))
 }
 

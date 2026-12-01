@@ -283,6 +283,9 @@ impl FuncBuilder<'_> {
         arrivals
             .module_statements
             .extend(self.arrivals.module_statements.drain());
+        arrivals
+            .indexed_absence
+            .extend(self.arrivals.indexed_absence.drain());
     }
 
     /// The records this builder keeps by its function's name, moved to `to`:
@@ -291,6 +294,9 @@ impl FuncBuilder<'_> {
     fn rename_arrivals(&mut self, from: &str, to: &str) {
         if let Some(sites) = self.arrivals.catch_calls.remove(from) {
             self.arrivals.catch_calls.insert(to.to_owned(), sites);
+        }
+        if let Some(values) = self.arrivals.indexed_absence.remove(from) {
+            self.arrivals.indexed_absence.insert(to.to_owned(), values);
         }
         for site in &mut self.arrivals.uniform_sites {
             if site.function == from {
@@ -312,6 +318,9 @@ impl FuncBuilder<'_> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Arrivals {
+    /// Values tested for undefined before representation-based folding.
+    indexed_absence: rustc_hash::FxHashMap<String, Vec<ValueId>>,
+    pending_indexed_absence: Vec<ValueId>,
     /// Placed direct calls owned by a source catch. See `catch_calls`.
     pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
     pub(super) module_statements: rustc_hash::FxHashMap<String, Vec<catch_calls::ModuleStatement>>,
@@ -1357,6 +1366,7 @@ pub fn lower_with(
         }
     }
     finish_dispatch_tables(snapshot, hierarchy, &mut lowered.program);
+    literal_environments::refuse_indexed_reads(snapshot, hierarchy, &closures, &mut lowered);
 
     publish_surface(
         &mut lowered,
@@ -2171,6 +2181,12 @@ impl<'a> FuncBuilder<'a> {
         exported: bool,
     ) -> Func {
         self.argument_sources.clear();
+        if !self.arrivals.pending_indexed_absence.is_empty() {
+            self.arrivals.indexed_absence.insert(
+                name.clone(),
+                std::mem::take(&mut self.arrivals.pending_indexed_absence),
+            );
+        }
         if !self.catch.sites.is_empty() {
             self.arrivals
                 .catch_calls

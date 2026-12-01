@@ -100,12 +100,10 @@ fn repeats(func: &Func) -> Result<FxHashSet<ValueId>, super::cfg::CfgError> {
 pub struct Escapes {
     /// Values whose reference outlives this frame.
     values: FxHashSet<ValueId>,
-    /// Values handed to a callee that reads their fields out and lets what it
-    /// read escape: what is *in* them leaves, and they themselves need not. Kept
-    /// so [`leaks_its_fields`] can publish a parameter this frame only forwards.
-    contents_leave: FxHashSet<ValueId>,
-    /// Parameter slots whose contents this function's result may be. See
-    /// [`returned_contents`].
+    /// Parameter slots whose contents leave this frame independently of whether
+    /// the caller retains this function's result.
+    leaking: FxHashSet<u32>,
+    /// Parameter slots whose contents this function's result may be.
     contents_returned: FxHashSet<u32>,
 }
 
@@ -167,109 +165,44 @@ pub(super) fn stores_into(func: &Func) -> Vec<(u32, u32)> {
     pairs
 }
 
-/// Parameter slots whose *contents* leave, because this body reads a field of one
-/// and lets what it read escape.
-///
-/// The third obligation a callee publishes, beside [`stores_into`] and
-/// [`returned_params`], and the one that was missing. `FieldSet`'s rule is "what
-/// goes in is reachable from wherever the container is -- and *no further*", so a
-/// container this function allocated and confines keeps its contents in the
-/// frame. That sentence is false for a container **passed to a function that
-/// copies its fields out**, and nothing said so:
-///
-/// ```ts
-/// let heard = "";
-/// const make = (title: string) => () => { heard += title };
-/// handlers.push(make("A"));            // handlers outlives the block
-/// ```
-///
-/// `make`'s closure is an allocation `build` confines, so the cell holding
-/// `heard` was confined with it -- on the **stack**, `NTS_IMMORTAL`. But
-/// `make`'s body reads the cell out of its own receiver and stores it in the
-/// closure it returns, which is pushed into a module-level array. The handlers
-/// then held a pointer into a dead frame: the React lane found it as a dangling
-/// reference the collector tripped over at exit, and the same program with the
-/// closures built *directly* heap-allocates the cell correctly, because there the
-/// store's container is the escaping closure itself.
-///
-/// So the escape happens in a function the caller cannot see, and this is what
-/// tells it. Note what is published: the slot whose **contents** escape, not the
-/// slot. Marking the parameter escaping would be sound and would send every
-/// receiver of a `return this.items` to the heap, which is the allocation this
-/// whole pass exists to avoid.
-///
-/// Recomputed each round of the program fixpoint, because it reads this
-/// function's own answer about what escapes -- the same reason
-/// `escaping_params` is.
-fn leaks_its_fields(func: &Func, escapes: &Escapes) -> FxHashSet<u32> {
-    // Everything an op takes as an operand, so a read that goes *only* to the
-    // return terminator can be told from one that is handed somewhere.
-    let mut handed_on: FxHashSet<ValueId> = FxHashSet::default();
-    for block in &func.blocks {
-        for value in &block.ops {
-            handed_on.extend(super::verify::operands(&func.values[value.0 as usize].kind));
-        }
-    }
+/// Follow caller identities back through aliases and any number of content
+/// reads. A projected value can escape without its outer parameter escaping.
+fn projected_parameters(
+    func: &Func,
+    mut pending: Vec<(ValueId, bool)>,
+    call_sources: &FxHashMap<ValueId, Vec<(ValueId, bool)>>,
+) -> FxHashSet<u32> {
+    let mut seen = FxHashSet::default();
     let mut slots = FxHashSet::default();
-    for block in &func.blocks {
-        for value in &block.ops {
-            let container = match &func.values[value.0 as usize].kind {
-                OpKind::FieldGet { object, .. } | OpKind::OpenFieldGet { object, .. } => *object,
-                OpKind::ArrayGet { array, .. } => *array,
-                OpKind::SharedFieldGet { value, .. } => *value,
-                _ => continue,
-            };
-            // **Returning a field read is not leaking it**, and that is
-            // `returned_params`' argument rather than a new one: handing the
-            // caller something reachable from what it is already holding does
-            // not make it outlive the caller's frame. `reader(o) { return o.f }`
-            // is the test that says so, and the first version of this failed it
-            // -- it marked slot 0 leaking, so every object anything stored into
-            // `a` went to the heap because something, somewhere, read a field of
-            // `a` and gave it back.
-            //
-            // So the read has to be handed to an *op*: stored into a container,
-            // passed to a call, erased. A read that only reaches the terminator
-            // is excluded.
-            //
-            // What that leaves, named rather than hidden: if the caller lets the
-            // *result* of such a call escape -- `globalThis.x = reader(a)` -- the
-            // contents do escape and nothing here says so. It is the same
-            // if-the-result-escapes edge `returned_params` publishes for a
-            // returned parameter, one level in, and it is a **pre-existing**
-            // hole rather than one this introduces: before this function, a
-            // field read's obligation was not published at all.
-            // A read whose own contents leave leaks this slot's too, one level
-            // further in: `f(p) { g(p.inner) }` with `g` keeping a field of what
-            // it is given. Publishing the slot over-approximates by a level --
-            // the caller escapes everything in `p` -- and that is the safe side.
-            if (escapes.escapes(*value) && handed_on.contains(value))
-                || escapes.contents_leave.contains(value)
+    while let Some((value, projected)) = pending.pop() {
+        for source in super::carried_values(func, value) {
+            if !seen.insert((source, projected)) {
+                continue;
+            }
+            let op = &func.values[source.0 as usize];
+            if let OpKind::Param(slot) = op.kind
+                && projected
             {
-                slots.extend(params_under(func, container));
+                slots.insert(slot);
+            }
+            if let Some(container) = read_container(&op.kind) {
+                pending.push((container, true));
+            }
+            for &(argument, reads_contents) in call_sources.get(&source).into_iter().flatten() {
+                pending.push((argument, projected || reads_contents));
             }
         }
-    }
-    // **Forwarding is not reading, and it leaks the same.** `forward(b) {
-    // keepInner(b) }` reads no field of `b`, so the rule above published
-    // nothing, and `forward`'s callers confined what they put in `b` -- while
-    // `keepInner` kept `b.inner` in a module-level array. The obligation this
-    // frame took on at the call is the caller's too when what it handed over
-    // was a parameter.
-    for value in &escapes.contents_leave {
-        slots.extend(params_under(func, *value));
     }
     slots
 }
 
-/// The parameter slots a value is, through the views that keep a reference's
-/// identity -- an erasure, an unerasure, a join. A field read of `unerase(p)`
-/// reads `p`'s fields, which is what every `erased_call` entry does.
-fn params_under(func: &Func, value: ValueId) -> impl Iterator<Item = u32> + '_ {
-    super::carried_values(func, value).filter_map(|at| match func.values[at.0 as usize].kind {
-        OpKind::Param(slot) => Some(slot),
+fn read_container(kind: &OpKind) -> Option<ValueId> {
+    match *kind {
+        OpKind::FieldGet { object, .. } | OpKind::OpenFieldGet { object, .. } => Some(object),
+        OpKind::ArrayGet { array, .. } => Some(array),
+        OpKind::SharedFieldGet { value, .. } => Some(value),
         _ => None,
-    })
+    }
 }
 
 /// Which parameter slots a function returns.
@@ -297,14 +230,14 @@ fn returned_params(func: &Func) -> FxHashSet<u32> {
 
 /// The same target authority as `analyze`, including virtual and closure
 /// calls. Tarjan numbers caller -> callee components bottom-up.
-struct CallGraph {
+pub(super) struct CallGraph {
     components: Vec<usize>,
     members: Vec<Vec<usize>>,
-    callers: Vec<Vec<usize>>,
+    pub(super) callers: Vec<Vec<usize>>,
 }
 
 impl CallGraph {
-    fn of(
+    pub(super) fn of(
         program: &Program,
         by_name: &FxHashMap<&str, usize>,
         in_slot: &FxHashMap<u32, Vec<usize>>,
@@ -333,6 +266,9 @@ impl CallGraph {
             for callee in callees {
                 callers[*callee].push(at);
             }
+        }
+        for incoming in &mut callers {
+            incoming.dedup();
         }
         Self {
             components,
@@ -371,7 +307,7 @@ fn analyze_program_with_budget(program: &Program, budget: usize) -> Vec<Escapes>
     let mut escaping_params: Vec<FxHashSet<u32>> =
         program.funcs.iter().map(|_| FxHashSet::default()).collect();
     // And every parameter starts with its contents held, for the same reason and
-    // in the same direction. See `leaks_its_fields`.
+    // in the same direction. The parameter projection walk publishes this.
     let mut leaking: Vec<FxHashSet<u32>> =
         program.funcs.iter().map(|_| FxHashSet::default()).collect();
     // And none starts by handing its parameters' contents back.
@@ -440,7 +376,7 @@ fn analyze_program_with_budget(program: &Program, budget: usize) -> Vec<Escapes>
                     changed |= escaping_params[index].insert(slot);
                 }
             }
-            for slot in leaks_its_fields(func, &results[index]) {
+            for &slot in &results[index].leaking {
                 changed |= leaking[index].insert(slot);
             }
             for slot in &results[index].contents_returned {
@@ -581,12 +517,13 @@ fn all_escaping(func: &Func) -> Escapes {
     let all: FxHashSet<_> = (0..func.values.len())
         .filter_map(|at| u32::try_from(at).ok().map(ValueId))
         .collect();
+    let slots: FxHashSet<_> = (0..func.params.len())
+        .filter_map(|slot| u32::try_from(slot).ok())
+        .collect();
     Escapes {
-        values: all.clone(),
-        contents_leave: all,
-        contents_returned: (0..func.params.len())
-            .filter_map(|slot| u32::try_from(slot).ok())
-            .collect(),
+        values: all,
+        leaking: slots.clone(),
+        contents_returned: slots,
     }
 }
 
@@ -606,7 +543,6 @@ fn analyze(func: &Func, of: &Summaries<'_>) -> Escapes {
     let mut carried: Vec<(ValueId, ValueId)> = Vec::new();
     // Containers handed to a function that reads their fields out and lets what
     // it read escape. What is *in* them escapes; they themselves need not.
-    // See `leaks_its_fields`.
     let mut contents_leave: FxHashSet<ValueId> = FxHashSet::default();
     // What a call's result may be the contents of: if the result escapes, what
     // is in the argument leaves. See `returned_contents`.
@@ -863,7 +799,7 @@ fn analyze(func: &Func, of: &Summaries<'_>) -> Escapes {
     loop {
         let before = (escapes.values.len(), contents_leave.len());
         for (container, read) in &read_from {
-            if escapes.escapes(*read) {
+            if escapes.escapes(*read) || contents_leave.contains(read) {
                 contents_leave.extend(
                     super::carried_values(func, *container).filter(|at| made_here(func, *at)),
                 );
@@ -897,8 +833,40 @@ fn analyze(func: &Func, of: &Summaries<'_>) -> Escapes {
             break;
         }
     }
-    escapes.contents_returned = returned_contents(func, &read_from, &contents_read_by, &aliased_by);
-    escapes.contents_leave = contents_leave;
+    let mut call_sources: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    for &(result, argument) in &aliased_by {
+        call_sources
+            .entry(result)
+            .or_default()
+            .push((argument, false));
+    }
+    for &(result, argument) in &contents_read_by {
+        call_sources
+            .entry(result)
+            .or_default()
+            .push((argument, true));
+    }
+    // A read retained by an operation leaks independently of the return.
+    // Forwarding a holder to a retaining callee leaks its contents as well.
+    let leaks = escapes
+        .values
+        .iter()
+        .filter(|value| handed_on.contains(value) && func.value(**value).ty.may_hold_a_reference())
+        .map(|&value| (value, false))
+        .chain(contents_leave.into_iter().map(|value| (value, true)))
+        .collect();
+    escapes.leaking = projected_parameters(func, leaks, &call_sources);
+    let returned = func
+        .blocks
+        .iter()
+        .filter_map(|block| match block.terminator {
+            Terminator::Return(Some(value)) if func.value(value).ty.may_hold_a_reference() => {
+                Some((value, false))
+            }
+            _ => None,
+        })
+        .collect();
+    escapes.contents_returned = projected_parameters(func, returned, &call_sources);
     escapes
 }
 
@@ -910,53 +878,6 @@ fn handed_to_an_op(func: &Func) -> FxHashSet<ValueId> {
         .flat_map(|block| &block.ops)
         .flat_map(|value| super::verify::operands(&func.values[value.0 as usize].kind))
         .collect()
-}
-
-/// The parameter slots whose contents this function's result may be: a read
-/// out of a parameter that is returned, a call's result that is such a read
-/// one call further in, and a call that hands back a read it was given.
-///
-/// The fourth obligation, beside [`stores_into`], [`returned_params`] and
-/// [`leaks_its_fields`]. Returning `o.f` is not leaking it -- the caller holds
-/// `o` -- but the caller's *result* is now what `o` held, and if the caller
-/// lets that escape, so do `o`'s contents. Recomputed each round, because the
-/// second and third cases read callees' answers.
-fn returned_contents(
-    func: &Func,
-    read_from: &[(ValueId, ValueId)],
-    contents_read_by: &[(ValueId, ValueId)],
-    aliased_by: &[(ValueId, ValueId)],
-) -> FxHashSet<u32> {
-    let returned: FxHashSet<ValueId> = func
-        .blocks
-        .iter()
-        .filter_map(|block| match block.terminator {
-            Terminator::Return(Some(value)) => Some(value),
-            _ => None,
-        })
-        .flat_map(|value| super::carried_values(func, value))
-        .collect();
-    let mut slots = FxHashSet::default();
-    for (container, read) in read_from {
-        if returned.contains(read) {
-            slots.extend(params_under(func, *container));
-        }
-    }
-    for (result, argument) in contents_read_by {
-        if returned.contains(result) {
-            slots.extend(params_under(func, *argument));
-        }
-    }
-    for (result, argument) in aliased_by {
-        if returned.contains(result) {
-            for (container, read) in read_from {
-                if read == argument {
-                    slots.extend(params_under(func, *container));
-                }
-            }
-        }
-    }
-    slots
 }
 
 /// Whether `value` is an allocation `func` made -- the only container a store
@@ -976,13 +897,7 @@ fn reads_from_containers(func: &Func) -> Vec<(ValueId, ValueId)> {
         .iter()
         .flat_map(|block| &block.ops)
         .filter_map(|value| {
-            let container = match &func.values[value.0 as usize].kind {
-                OpKind::FieldGet { object, .. } | OpKind::OpenFieldGet { object, .. } => *object,
-                OpKind::ArrayGet { array, .. } => *array,
-                OpKind::SharedFieldGet { value, .. } => *value,
-                _ => return None,
-            };
-            Some((container, *value))
+            read_container(&func.values[value.0 as usize].kind).map(|container| (container, *value))
         })
         .collect()
 }
@@ -1327,7 +1242,7 @@ pub(crate) fn kept_slots(callee: &Callee) -> Option<Vec<usize>> {
 /// cannot see, so an argument escapes if *any* of them lets it -- a union
 /// rather than a guess, because the table is complete. A body that is not in
 /// this program is the case with no answer.
-fn bodies_reached<'a>(
+pub(super) fn bodies_reached<'a>(
     callee: &Callee,
     by_name: &'a FxHashMap<&str, usize>,
     in_slot: &'a FxHashMap<u32, Vec<usize>>,

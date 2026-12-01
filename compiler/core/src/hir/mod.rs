@@ -589,6 +589,9 @@ pub struct MemberOrigins {
     pub values: std::collections::BTreeMap<TypeId, StaticValueSource>,
     pub symbols: std::collections::BTreeMap<TypeId, SymbolSource>,
     pub dispatch: std::collections::BTreeMap<u32, DispatchMember>,
+    /// Authored declarations for interface slots whose concrete face carries
+    /// a contextual literal body under a separate implementation name.
+    pub contextual_dispatch_declarations: std::collections::BTreeMap<u32, String>,
     pub templates: std::collections::BTreeMap<u32, Option<SourcePosition>>,
 }
 

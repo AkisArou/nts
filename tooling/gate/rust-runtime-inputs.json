@@ -7839,6 +7839,13 @@
       }
     },
     {
+      "source": "compiler/core/src/hir/lower/literal_environments/indexed_effects.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
       "source": "compiler/core/src/hir/lower/literal_methods.rs",
       "declarations": {
         "imports": [],
@@ -9693,6 +9700,21 @@
             "kind": "project-config",
             "role": "compiled-program",
             "path": "../../../tests/programs/a-dead-literal-member-capture-in-a-default/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/programs/a-literal-accessor-reads-current-bounds/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-literal-member-invalidating-an-indexed-read/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../tests/refusals/a-captured-indexed-read-observes-absence-through-storage/tsconfig.json"
           },
           {
             "kind": "project-config",

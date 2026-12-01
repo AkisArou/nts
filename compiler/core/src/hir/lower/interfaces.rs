@@ -1271,7 +1271,7 @@ pub(super) fn interface_family_can_raise(
                 Some(TableSupply::StoredLiteral | TableSupply::DirectLiteral)
             );
     };
-    let members = members_filling(snapshot, probe, hierarchy, root, key);
+    let members = raising_members_filling(snapshot, probe, hierarchy, root, key);
     if members
         .iter()
         .any(|member| super::a_declaration_that_can_raise(hierarchy, throwing, *member))
@@ -1321,6 +1321,31 @@ pub(super) fn members_filling(
         .and_then(|members| members.get(key))
         .cloned()
         .unwrap_or_default()
+}
+
+pub(super) fn raising_members_filling(
+    snapshot: &SemanticSnapshot,
+    probe: &FuncBuilder,
+    hierarchy: &Hierarchy,
+    root: TypeId,
+    key: &MemberKey,
+) -> Vec<NodeId> {
+    let mut members = members_filling(snapshot, probe, hierarchy, root, key);
+    // A literal allocated at the face itself fills the same dispatch family
+    // as its class suppliers. The face's signature is not that body.
+    if hierarchy.faces.contains(&root)
+        && matches!(
+            literal_methods::table_supply(probe, root, root, key),
+            Some(TableSupply::DirectLiteral)
+        )
+    {
+        members.extend(
+            hierarchy
+                .literal_methods
+                .method_declarations(probe, root, key),
+        );
+    }
+    members
 }
 
 /// Give a closure's layout the function type it is a value of as its base, and
@@ -1387,6 +1412,7 @@ pub(super) fn declare_interface_methods(
     builder: &mut FuncBuilder,
     program: &mut Program,
 ) {
+    separate_contextual_suppliers(layout_collector, hierarchy, builder, program);
     // The filled table proves who serves a slot. An inherited body can serve
     // a subclass's interface even when its own receiver does not implement it.
     let by_name: rustc_hash::FxHashMap<&str, usize> = program
@@ -1472,6 +1498,82 @@ pub(super) fn declare_interface_methods(
     layout_collector.collect(program, added);
     (*layout_collector, ()) = std::mem::take(layout_collector).with_program(program, |program| {
         record_unimplemented_interfaces(hierarchy, program);
+    });
+}
+
+/// A contextual literal can allocate the interface's own layout and give a
+/// body the interface's name. If that body ignores parameters from the
+/// public signature, its slot still needs the interface declaration and the
+/// ordinary argument adapter. Keep the public name and give the body its own.
+fn separate_contextual_suppliers(
+    layouts: &mut LayoutCollector,
+    hierarchy: &Hierarchy,
+    builder: &FuncBuilder<'_>,
+    program: &mut Program,
+) {
+    let bodies: rustc_hash::FxHashMap<_, _> = program
+        .funcs
+        .iter()
+        .filter(|func| !func.abstract_declaration)
+        .map(|func| (func.name.as_str(), func.params.len()))
+        .collect();
+    let mut renamed = rustc_hash::FxHashMap::default();
+    for ((root, member, raising), slot) in &hierarchy.slots {
+        if *raising || !hierarchy.faces.contains(root) || !hierarchy.literal_methods.contains(*root)
+        {
+            continue;
+        }
+        let Some(owner) = hierarchy.name.get(root) else {
+            continue;
+        };
+        let name = format!("{owner}#{}", member.emitted_name());
+        let Some(&arity) = bodies.get(name.as_str()) else {
+            continue;
+        };
+        let Some(contract) = property(builder.snapshot, *root, &member.key)
+            .and_then(|property| contract(builder, property))
+        else {
+            continue;
+        };
+        if arity == contract.params.len() + 1 {
+            continue;
+        }
+        program
+            .member_origins
+            .contextual_dispatch_declarations
+            .insert(*slot, name.clone());
+        renamed.insert(
+            format!("{name}{}", super::RAISING_SUFFIX),
+            format!("{name}@literal{}", super::RAISING_SUFFIX),
+        );
+        renamed.insert(name.clone(), format!("{name}@literal"));
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    let rename = |name: &mut String| {
+        if let Some(replacement) = renamed.get(name) {
+            name.clone_from(replacement);
+        }
+    };
+    (*layouts, ()) = std::mem::take(layouts).with_program(program, |program| {
+        for layout in &mut program.layouts {
+            for entry in layout.methods.iter_mut().flatten() {
+                rename(entry);
+            }
+        }
+        for func in &mut program.funcs {
+            rename(&mut func.name);
+            for op in &mut func.values {
+                if let super::OpKind::Call {
+                    callee: super::Callee::Direct(name),
+                    ..
+                } = &mut op.kind
+                {
+                    rename(name);
+                }
+            }
+        }
     });
 }
 

@@ -857,6 +857,7 @@ fn calls_under_constructing(
         // file shows, and `reads_an_accessor` answers for both by the member
         // symbol's declarations rather than by the syntax around it.
         _ if probe.reads_an_accessor(id)
+            || probe.data_view_property_can_raise(id)
             || !probe.implicit_printer_callees(id).is_empty()
             || !probe.implicit_iterator_callees(id).is_empty()
             || probe.iterators.close_can_raise(id) =>

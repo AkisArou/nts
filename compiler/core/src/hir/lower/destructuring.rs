@@ -659,6 +659,7 @@ impl FuncBuilder<'_> {
                     array: value,
                     index,
                     ty: HirType::Erased,
+                    checked: true,
                 },
             )?;
             // **No default means the read is the answer**, which is the whole of the
@@ -697,6 +698,7 @@ impl FuncBuilder<'_> {
                 array: value,
                 index,
                 ty: *element_ty,
+                checked: true,
             },
         )
         .map(Some)

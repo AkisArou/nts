@@ -1022,6 +1022,25 @@ impl FuncBuilder<'_> {
         value: ValueId,
     ) -> Result<(ValueId, HirType), Diagnostic> {
         let have = self.values[value.0 as usize].ty.clone();
+        if info.source == super::ClosureSource::LiteralEnvironment
+            && let HirType::Managed(ManagedType::Map(_, view)) = &have
+        {
+            let mut source = value;
+            while let Some(inner) = crate::hir::carried_source(&self.values[source.0 as usize].kind)
+            {
+                if let HirType::Managed(ManagedType::Map(_, stored)) =
+                    &self.values[inner.0 as usize].ty
+                    && stored != view
+                {
+                    return Err(self.unsupported(
+                        capture.at,
+                        "capturing a widened mutable Map view in an object literal member \
+                         without a shared proof of its value representation (see #1046, #1047, #1048)",
+                    ));
+                }
+                source = inner;
+            }
+        }
         if self.cell_of(capture.symbol).is_some() {
             return Ok((value, have));
         }

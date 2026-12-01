@@ -208,6 +208,9 @@ impl FuncBuilder<'_> {
         while let OpKind::Erase { value: inner, .. } = self.values[represented.0 as usize].kind {
             represented = inner;
         }
+        if let HirType::Managed(ManagedType::Object(ty)) = self.values[represented.0 as usize].ty {
+            self.require_ordinary_primitive_conversion(from, ty)?;
+        }
         let candidates =
             self.printers
                 .for_conversion(self, from, &self.values[represented.0 as usize].ty);

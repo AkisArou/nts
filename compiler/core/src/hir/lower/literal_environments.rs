@@ -5,10 +5,13 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    ClosureInfo, ClosureSource, Copy, Diagnostic, Field, FuncBuilder, Hierarchy, HirType, Layout,
-    LoweringSnapshot, ManagedType, NodeId, OpKind, PropertyKey, Shared, TypeId, TypeKind, ValueId,
-    class_symbol, member_layouts::literal_member_is_storage,
+    ClosureInfo, ClosureSource, Copy, Diagnostic, Field, Func, FuncBuilder, Hierarchy, HirType,
+    Layout, LoweringSnapshot, ManagedType, NodeId, OpKind, PropertyKey, Shared, TypeId, TypeKind,
+    ValueId, class_symbol, member_layouts::literal_member_is_storage, syntax,
 };
+
+mod indexed_effects;
+pub(super) use indexed_effects::refuse_indexed_reads;
 
 /// Capture bindings requested by normal body lowering. The lexical collector only
 /// supplies possible bindings and their types to that build. A nested literal
@@ -637,6 +640,33 @@ pub(super) fn internal_field(field: &Field) -> bool {
     matches!(&field.ty, HirType::Managed(ManagedType::Object(ty)) if crate::hir::is_member_environment(*ty))
 }
 
+fn is_captured_array(func: &Func, value: ValueId) -> bool {
+    if !matches!(
+        func.value(value).ty,
+        HirType::Managed(ManagedType::Array(_))
+    ) {
+        return false;
+    }
+    let mut pending = vec![value];
+    let mut seen = FxHashSet::default();
+    while let Some(value) = pending.pop() {
+        for source in crate::hir::carried_values(func, value) {
+            if !seen.insert(source) {
+                continue;
+            }
+            if let OpKind::FieldGet { object, .. } = func.value(source).kind {
+                if matches!(func.value(object).ty, HirType::Managed(ManagedType::Object(ty))
+                    if crate::hir::is_member_environment(ty))
+                {
+                    return true;
+                }
+                pending.push(object);
+            }
+        }
+    }
+    false
+}
+
 fn layout(ty: TypeId, fields: Vec<Field>) -> Layout {
     Layout {
         types: vec![ty],
@@ -652,6 +682,136 @@ fn layout(ty: TypeId, fields: Vec<Field>) -> Layout {
 }
 
 impl FuncBuilder<'_> {
+    pub(super) fn validate_literal_indexed_stores(
+        &self,
+        member: NodeId,
+        func: &Func,
+    ) -> Result<(), Diagnostic> {
+        if crate::hir::bounds::captured_store_may_make_holes(func, |value| {
+            is_captured_array(func, value)
+        }) {
+            return Err(self.unsupported(
+                member,
+                "an indexed write through a captured array that may leave holes (see #488)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record the value the operation actually examines, even if its machine
+    /// representation makes the test fold. A written present assertion ends
+    /// that obligation.
+    pub(super) fn observe_indexed_absence(&mut self, mut node: NodeId, value: ValueId) {
+        let kind = &self.values[value.0 as usize].kind;
+        if !(matches!(
+            kind,
+            OpKind::ArrayGet { checked: true, .. } | OpKind::BlockParam(_)
+        ) || crate::hir::carried_source(kind).is_some())
+        {
+            return;
+        }
+        loop {
+            match self.kind_of(node) {
+                Some(syntax::NON_NULL_EXPRESSION) => return,
+                Some(
+                    syntax::PARENTHESIZED_EXPRESSION
+                    | syntax::AS_EXPRESSION
+                    | syntax::TYPE_ASSERTION_EXPRESSION
+                    | syntax::SATISFIES_EXPRESSION,
+                ) => {
+                    let Some(inner) = self.children(node).first().copied() else {
+                        return;
+                    };
+                    node = inner;
+                }
+                _ => break,
+            }
+        }
+        self.arrivals.pending_indexed_absence.push(value);
+    }
+
+    fn indexed_read_destination_admits_absence(&self, mut value: NodeId) -> bool {
+        while let Some(parent) = self.syntactic_parent(value) {
+            match self.kind_of(parent) {
+                Some(
+                    syntax::PARENTHESIZED_EXPRESSION
+                    | syntax::AS_EXPRESSION
+                    | syntax::TYPE_ASSERTION_EXPRESSION
+                    | syntax::SATISFIES_EXPRESSION,
+                ) => value = parent,
+                Some(syntax::BINARY_EXPRESSION) => {
+                    let children = self.children(parent);
+                    let [left, operator, _] = children.as_slice() else {
+                        return false;
+                    };
+                    if self.kind_of(*operator) != Some(syntax::QUESTION_QUESTION_TOKEN) {
+                        return false;
+                    }
+                    if *left == value {
+                        return false;
+                    }
+                    value = parent;
+                }
+                Some(syntax::CONDITIONAL_EXPRESSION)
+                    if self.children(parent).first() != Some(&value) =>
+                {
+                    value = parent;
+                }
+                _ => {
+                    return self
+                        .checked_index_destination(parent)
+                        .is_some_and(|ty| self.admits_undefined(Some(ty)));
+                }
+            }
+        }
+        false
+    }
+
+    /// Only destinations of the read itself. For example, a method's return
+    /// says nothing about its receiver, and an erased slot may exclude
+    /// undefined in its written type.
+    fn checked_index_destination(&self, destination: NodeId) -> Option<TypeId> {
+        match self.kind_of(destination)? {
+            syntax::RETURN_STATEMENT => {
+                let owner = self.enclosing_callable(destination)?;
+                let checked = *self.snapshot.node_types.get(&owner)?;
+                if self.kind_of(owner) == Some(syntax::GET_ACCESSOR) {
+                    return Some(checked);
+                }
+                let TypeKind::Function(signature) =
+                    self.snapshot.types.get(checked.0 as usize)?.kind
+                else {
+                    return None;
+                };
+                Some(
+                    self.snapshot
+                        .signatures
+                        .get(signature.0 as usize)?
+                        .return_type,
+                )
+            }
+            syntax::PROPERTY_ASSIGNMENT => {
+                let literal = self.syntactic_parent(destination)?;
+                let outer = self
+                    .contextual_type(literal, 1)
+                    .or_else(|| self.type_of(literal))?;
+                let HirType::Managed(ManagedType::Object(ty)) = outer else {
+                    return None;
+                };
+                let key = self.property_key(*self.children(destination).first()?)?;
+                Some(super::interfaces::property(self.snapshot, ty, &key)?.ty)
+            }
+            syntax::VARIABLE_DECLARATION => self
+                .children(destination)
+                .into_iter()
+                .find(|&node| self.kind_of(node).is_some_and(syntax::is_type_node))
+                .and_then(|node| self.snapshot.node_types.get(&node))
+                .or_else(|| self.snapshot.node_types.get(&destination))
+                .copied(),
+            _ => None,
+        }
+    }
+
     fn literal_capture_info(&self, member: NodeId) -> Result<ClosureInfo, Diagnostic> {
         let index = self
             .capture_index(member, super::ClosureSource::has_authored_captures)
