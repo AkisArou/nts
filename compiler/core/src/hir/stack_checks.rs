@@ -52,14 +52,18 @@ const MESSAGE: &str = "Maximum call stack size exceeded";
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
 pub(super) fn prepare(program: &mut Program, backend: Backend) {
+    let holds = program.can_overflow == Some(false);
+    if backend == Backend::Jvm && !holds {
+        return;
+    }
+    let cycles = Cycles::of(program, Edges::Prepared);
     // On every backend, so the JVM's preparations hold lowering's answer too.
-    if program.can_overflow == Some(false) {
-        hold_to_lowering(program);
+    if holds {
+        hold_to_lowering(program, &cycles);
     }
     if backend == Backend::Jvm {
         return;
     }
-    let cycles = Cycles::of(program, Edges::Prepared);
     let terminal = program.entry_unwind == Some(super::EntryUnwind::Terminal);
     let plans: Vec<(usize, Vec<Site>)> = program
         .funcs
@@ -140,8 +144,7 @@ pub(super) fn can_overflow(program: &Program, printers: &[String]) -> bool {
 /// a check here would throw a class the program's printers, tests and
 /// identities never covered. A compiler defect, never a refusal of the
 /// program: the edges lowering reads must widen to whatever call names it.
-fn hold_to_lowering(program: &Program) {
-    let cycles = Cycles::of(program, Edges::Prepared);
+fn hold_to_lowering(program: &Program, cycles: &Cycles) {
     for (at, func) in program.funcs.iter().enumerate() {
         for (value, op) in func.values.iter().enumerate() {
             let closes = cycles
@@ -435,9 +438,11 @@ fn provided_type(program: &Program, name: &str) -> Option<TypeId> {
     })
 }
 
-/// The `RangeError` lowering lays out in every program
+/// The `RangeError` lowering lays out where [`can_overflow`] answers yes
 /// (`lower::provided_errors::lay_out_stack_overflow_error`), with what it
-/// decides of every class: how it prints, which tests it passes.
+/// decides of every class: how it prints, which tests it passes. Asked only
+/// where a check's throw is received, which [`hold_to_lowering`] has held to
+/// that answer.
 fn range_error(program: &Program) -> ErrorLayout {
     let ty = provided_type(program, ERROR).expect("lowering lays out the stack overflow's error");
     let layout = program.layout(ty).expect("the provided error's layout");
