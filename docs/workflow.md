@@ -2063,6 +2063,17 @@ the tooling strict checker owns the source's type checking.
     containment and revert, the citations on main and open branches, and the
     folder's own guards again. The open issues' texts are read once per sweep
     and shared with the run folders' guard.
+  - **Whole-folder removal** goes through the guarded sweep. For manual upkeep,
+    run `systemctl --user start nts-full-check-count.service`. Treat the
+    count's report as inventory.
+    Before touching an issue folder, the sweep writes a durable receipt in
+    `~/.cache/nts-full-check/issue-scratch-receipts/`, under the full check's
+    kept root. It names the path, the closed issue or pull request and its
+    close time, the final citation check, the reason and the process's UID
+    and PID. Failure to publish the receipt keeps the folder. After publication,
+    the sweep checks the folder's identity, settled contents and live use again
+    before touching it. It records the removal time after deletion completes.
+    A receipt without that time records an attempt with no confirmed removal.
   The hourly sweep owns full-check run retention. It keeps and names a run
   if an entry changed within the age window, a committed `docs/records/`
   entry or an open issue (including its comments) cites it, `runs/latest`
@@ -3823,9 +3834,13 @@ death; an absent timestamp remains explicit after forced termination.
   an open issue's branch or in an open issue's text. Missing observations
   keep it by name. The hourly sweep removes an uncited folder three days
   after a close by hand, or three days after `verified` first contained the
-  commit that closed it
+  commit that closed it, once the folder is settled and unused. The same
+  guarded sweep owns manual whole-folder removal. The count report is
+  inventory. Removal requires a durable receipt and fresh local guards
+  after publication. The sweep records completion after deletion
   ([log](records/notebooks/decisions-log.md#issue-scratch-retention-is-derived-11-15),
-  [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29)).
+  [sweep](records/notebooks/decisions-log.md#closed-issues-uncited-scratch-is-swept-11-29),
+  [receipts](records/notebooks/decisions-log.md#issue-scratch-removal-requires-a-durable-receipt-12-01)).
 
 - **Closed issues' scratch is pruned to its citations.** On the user's yes per
   issue, a closed issue's folder keeps exactly what committed records cite,

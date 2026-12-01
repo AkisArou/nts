@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,renameSync,writeFileSync,utimesSync} from 'node:fs';
+import {existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,renameSync,writeFileSync,utimesSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {test,type TestContext} from 'node:test';
+import {durableRecord} from '../gate/durable-record.ts';
 import {testScratch} from '../gate/test-scratch.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {count,countLines,readKeep,sweep,type CountInput,type Keep} from './count.ts';
@@ -59,9 +60,56 @@ test('a closed, settled, uncited issue folder is removed and no longer reported'
   const swept=sweep(counted.removable,f.cache);
   assert.equal(swept.filter(line=>/^swept .*: issue #9070[01]|^swept .*pull request #90702/.test(line)&&line.includes('uncited, settled and unused')).length,3,swept.join('\n'));
   for(const path of [issue,legacy,pull])assert.equal(existsSync(path),false,path);
-  const recounted=f.count();
+  const recounted=count(f.input,{...KEEP,'nts-full-check':readKeep()['nts-full-check']!});
   assert.equal(recounted.verdict,'PASS',text(recounted));
   assert.ok(!/nts-scratch\/9070[02]|nts-90701-scratch/.test(text(recounted)),text(recounted));
+});
+
+test('an open issue body keeps a closed folder cited through a nested file, while its uncited sibling leaves a receipt',t=>{
+  const f=fixture(t,[1051]);
+  const cited=f.folder('nts-scratch/832'),uncited=f.folder('nts-scratch/833');
+  const sub=join(cited,'sub'),proof=join(sub,'file.json');
+  mkdirSync(sub);writeFileSync(proof,'{"rows":60}');
+  for(const path of [proof,sub,cited])at(path,10);
+  for(const n of [832,833])f.facts.states.set(n,closed(5));
+  f.input.readOpenIssues=()=>readOpenIssueTexts(()=>JSON.stringify({data:{repository:{issues:{
+    nodes:[{number:1051,body:'The reviewer fixture (60 rows; ~/.cache/nts-scratch/832/sub/file.json) has 30 lexical controls.',
+      comments:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}],
+    pageInfo:{hasNextPage:false,endCursor:null},
+  }}}}));
+
+  const counted=f.count();
+  assert.ok(named(counted,'nts-scratch/832','mentioned by open issue #1051'),text(counted));
+  assert.deepEqual(counted.removable.map(row=>row.path),[uncited]);
+  const [line]=sweep(counted.removable,f.cache);
+  assert.equal(readFileSync(proof,'utf8'),'{"rows":60}');
+  assert.equal(existsSync(uncited),false);
+
+  const receipts=layout(f.cache).issueScratchReceipts,files=readdirSync(receipts);
+  assert.equal(files.length,1);
+  const file=join(receipts,files[0]!);
+  const {authorizedAt,removedAt,...receipt}=JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(receipt,{
+    version:1,path:uncited,issue:833,
+    state:{kind:'issue',open:false,closedAt:new Date(NOW-5*DAY).toISOString(),closer:null},
+    citations:'uncited',reason:'issue #833 closed 5.0 days ago; uncited, settled and unused',
+    actor:{uid:process.getuid?.(),pid:process.pid},
+  });
+  assert.ok(Date.parse(removedAt)>=Date.parse(authorizedAt),'the receipt was completed');
+  assert.ok(line?.includes(`receipt ${file}`),line??'missing sweep log');
+});
+
+test('an issue scratch folder stays intact if the sweep cannot write its removal receipt',t=>{
+  const f=fixture(t),path=f.folder('nts-scratch/834');
+  f.facts.states.set(834,closed(5));
+  const counted=f.count();
+  assert.deepEqual(counted.removable.map(row=>row.path),[path]);
+  const service=layout(f.cache);
+  mkdirSync(service.home);writeFileSync(service.issueScratchReceipts,'occupied');
+  const [line]=sweep(counted.removable,f.cache);
+  assert.match(line!,/^kept ~\/\.cache\/nts-scratch\/834: could not write removal receipt /);
+  assert.equal(readFileSync(join(path,'raw.json'),'utf8'),'{}');
+  assert.equal(readFileSync(service.issueScratchReceipts,'utf8'),'occupied');
 });
 
 test('every kept issue folder is named with its reason',t=>{
@@ -137,13 +185,17 @@ test('a citation keeps exactly the folder it names, by either form',t=>{
 });
 
 test('the sweep reads every guard again just before each removal',t=>{
-  const changes=['reopened','reopened by text','reclosed','unknown','main','branch','issue text','texts unreadable','nested write','in use','replaced',
+  const changes=['reopened','reopened by text','reclosed','unknown','main','branch','issue text','texts unreadable',
+    'nested write','nested write during receipt','in use','in use during receipt','replaced',
     'landed, not verified','verified unreadable'] as const;
   for(const change of changes){
-    const f=fixture(t),path=f.folder('nts-scratch/90750');
+    const f=fixture(t),path=f.folder('nts-scratch/90750'),raw=join(path,'raw.json');
     f.facts.states.set(90750,closed(9));
     const counted=f.count();
     assert.equal(counted.removable.length,1,change);
+    const rewrite=()=>{writeFileSync(raw,'{"fresh":true}');at(raw,0);};
+    const use=()=>f.facts.inUse.add(path);
+    let duringReceipt:(()=>void)|undefined;
     switch(change){
       case 'reopened': f.facts.states.set(90750,opened());break;
       case 'reopened by text': f.facts.texts=[{number:90750,text:'reopened'}];break;
@@ -151,17 +203,38 @@ test('the sweep reads every guard again just before each removal',t=>{
       case 'unknown': f.facts.fail.states='GitHub error: rate limited';break;
       case 'main': f.facts.main.set('nts-scratch/90750','cited on main by docs/records/new.md:1');break;
       case 'branch': f.facts.branches.set('nts-scratch/90750','cited by branch 91200-trial of open issue #91200 in docs/records/x.md:1');break;
-      case 'issue text': f.facts.texts=[{number:91200,text:'compares against ~/.cache/nts-scratch/90750/raw.json'}];break;
+      case 'issue text': f.facts.texts=[{number:91200,text:'compares against ~/.cache/nts-scratch/90750/sub/file.json'}];break;
       case 'texts unreadable': f.facts.fail.texts='open issue citations unavailable (gh offline)';break;
-      case 'nested write': at(join(path,'raw.json'),0);break;
-      case 'in use': f.facts.inUse.add(path);break;
+      case 'nested write': rewrite();break;
+      case 'nested write during receipt': duringReceipt=rewrite;break;
+      case 'in use': use();break;
+      case 'in use during receipt': duringReceipt=use;break;
       case 'replaced': renameSync(path,join(f.cache,'original'));f.folder('nts-scratch/90750');break;
       case 'landed, not verified': f.facts.states.set(90750,closed(9,'issue',LANDED));break;
       case 'verified unreadable': f.facts.states.set(90750,closed(9,'issue',LANDED));f.facts.verified.set(LANDED,{contained:true,since:NOW-9*DAY});f.facts.fail.verified='git rev-parse: verified is gone';break;
     }
-    const [line]=sweep(counted.removable,f.cache);
+    const root=lstatSync(path),changeDuringPublication=duringReceipt;
+    let receiptPath:string|undefined;
+    const [line]=sweep(counted.removable,f.cache,changeDuringPublication && ((file,record)=>{
+      durableRecord(file,record);
+      if(receiptPath===undefined){
+        receiptPath=file;
+        changeDuringPublication();
+      }
+    }));
     assert.match(line!,/^kept ~\/\.cache\/nts-scratch\/90750: /,change);
-    assert.ok(existsSync(join(path,'raw.json')),change);
+    assert.ok(existsSync(raw),change);
+    if(changeDuringPublication){
+      const current=lstatSync(path);
+      assert.deepEqual([current.dev,current.ino,current.mtimeMs],[root.dev,root.ino,root.mtimeMs],change);
+      assert.ok(receiptPath,change);
+      assert.equal(JSON.parse(readFileSync(receiptPath,'utf8')).removedAt,null,change);
+    }
+    if(change==='nested write during receipt'){
+      assert.match(line!,/an entry changed within 3 days/);
+      assert.equal(readFileSync(raw,'utf8'),'{"fresh":true}');
+    }
+    if(change==='in use during receipt')assert.match(line!,/process 42 owns cwd/);
   }
 });
 

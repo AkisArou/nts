@@ -1,11 +1,12 @@
 import {readKeep,declaredTargets,FULL_CHECK_RUN_NAME,type Keep,type DeclaredTarget} from './keep.ts';
-import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations} from './issue-scratch.ts';
+import {judgeIssueScratch,liveIssueScratch,type IssueFolder,type IssueScratchObservations,type IssueScratchRemoval} from './issue-scratch.ts';
 import {once,readOpenIssueTexts,type OpenIssueText} from './open-issues.ts';
 import {settled} from './settled.ts';
 import {liveRunRetention,newestRun,type RunCitations,type RunRetention} from './run-retention.ts';
 export {readKeep,declaredTargets,KEEP_FILE,type Keep,type DeclaredTarget} from './keep.ts';
 import {DISK_TRASH,ProfileMarkerError,targetLeftovers,targetProfiles,type TargetProfile} from '../gate/disk-reclamation.ts';
 import {DiskCapacity,type DiskFilesystem} from '../gate/disk-capacity.ts';
+import {durableRecord} from '../gate/durable-record.ts';
 import {ntsCacheName,readDiskCensus,type DiskCensus} from './disk-census.ts';
 import {buildGeneration} from '../gate/build-completion.ts';
 import {binaryPinDiagnostics,type PinOwnerObservation} from '../gate/binary-pins.ts';
@@ -45,6 +46,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //   - a pin is used when it is main's or verified's, or a records unit of the
 //     full check records with it now.
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -138,7 +140,7 @@ export type SweepShared = <T>(read: () => T) => T;
 export type PrepareSweep = (shared: SweepShared) => (path: string) => void;
 /** `prepareSweep` reads shared facts once per sweep and tests them for each path.
  * `recheck` reads live facts again just before removal. Either can refuse. */
-export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep; recheck?: () => string };
+export type Removable = { path: string; why: string; prepareSweep?: PrepareSweep; recheck?: () => string | IssueScratchRemoval };
 /** A slice the count found empty and bound to no active unit: the sweep stops it by name. */
 export type Stoppable = { unit: string; why: string };
 export type CountResult = { verdict: "PASS" | "FAIL" | "INSTRUMENT"; red: string[]; notes: string[]; notices?: string[]; removable: Removable[]; stoppable: Stoppable[] };
@@ -680,16 +682,41 @@ function allocatedBytes(path: string): number {
   return bytes;
 }
 
+/** Publish the authorization before touching the folder. A receipt with no
+ * removal time records an attempt whose completion is unknown. */
+function beginIssueScratchRemoval(cache: string, path: string, checked: IssueScratchRemoval, publishReceipt: typeof durableRecord): () => string {
+  const file = join(fullCheckLayout(cache).issueScratchReceipts, `${randomUUID()}.json`);
+  const { issue, state, citations, reason } = checked;
+  const record = {
+    version: 1,
+    path,
+    issue,
+    state: { ...state, closedAt: new Date(state.closedAt).toISOString() },
+    citations,
+    reason,
+    actor: { uid: process.getuid?.(), pid: process.pid },
+    authorizedAt: new Date().toISOString(),
+    removedAt: null,
+  };
+  try { publishReceipt(file, record); }
+  catch (error) { throw new Error(`could not write removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
+  return () => {
+    try { publishReceipt(file, { ...record, removedAt: new Date().toISOString() }); }
+    catch (error) { return `; could not complete removal receipt ${file}: ${error instanceof Error ? error.message : String(error)}`; }
+    return `; receipt ${file}`;
+  };
+}
+
 /**
  * Remove what the count found removable, one folder at a time: a path must
  * sit inside `cache` and be a real folder, not a link; its folders are made
  * writable first (a run can leave read-only captured inputs), by the walk the
  * gate's own temporary folders are removed with. A folder with a recheck
- * reads its facts again first, and its line names its size and those facts,
- * so the hourly log is the audit trail. Returns a line per folder, removed
- * or kept with the reason.
+ * reads its facts again first, and its line names its size and those facts.
+ * Issue scratch publishes a durable receipt, then checks the folder again.
+ * Returns a line per folder, removed or kept with the reason.
  */
-export function sweep(removable: readonly Removable[], cache: string): string[] {
+export function sweep(removable: readonly Removable[], cache: string, publishReceipt = durableRecord): string[] {
   const guards = new Map<PrepareSweep, (path: string) => void>();
   const reads = new Map<() => unknown, () => unknown>();
   const shared: SweepShared = <T>(read: () => T): T => {
@@ -709,12 +736,16 @@ export function sweep(removable: readonly Removable[], cache: string): string[] 
       const info = lstatSync(path);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("not a real folder");
       if(prepareSweep)guards.get(prepareSweep)!(path);
-      // Sized first, so the removal follows its facts' recheck at once.
+      // Size before validating and authorizing the removal.
       const size = recheck === undefined ? "" : ` (${(allocatedBytes(path) / 2 ** 20).toFixed(1)} MiB)`;
       const observed = recheck?.();
+      const issue = typeof observed === "object" ? observed : undefined;
+      const finish = issue ? beginIssueScratchRemoval(cache, path, issue, publishReceipt) : undefined;
+      issue?.assertFolder();
       makeRemovable(path);
       rmSync(path, { recursive: true });
-      return `swept ${shown}${size}: ${why}${observed === undefined ? "" : `; at removal: ${observed}`}`;
+      const reason = typeof observed === "string" ? observed : issue?.reason;
+      return `swept ${shown}${size}: ${why}${reason === undefined ? "" : `; at removal: ${reason}`}${finish?.() ?? ""}`;
     } catch (error) {
       return `kept ${shown}: ${error instanceof Error ? error.message : String(error)}`;
     }

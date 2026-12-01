@@ -101,6 +101,15 @@ function settledFor(path:string,now:number,dev:number,mtimeMs:number):void{
 }
 
 type Closed=Extract<IssueState,{open:false}>;
+/** Facts the sweep checked immediately before authorizing an issue folder's removal. */
+export type IssueScratchRemoval={
+  issue:number;
+  state:Closed;
+  citations:'uncited';
+  reason:string;
+  /** Revalidate the local guards after publishing the removal receipt. */
+  assertFolder():void;
+};
 /** When the three days of a closed issue start, and how to say it; or why it
  * is kept, as a note (unknown) or a notice (known and kept). */
 type Window={start:number;said:string}|{keep:'note'|'notice';why:string};
@@ -170,7 +179,7 @@ export function judgeIssueScratch(folders:readonly IssueFolder[],context:IssueSc
 
 /** Every guard, read again just before the removal: a change since the count
  * keeps the folder. The open issues' texts are this sweep's one snapshot. */
-function recheck(row:IssueFolder,identity:{dev:number;ino:number},context:IssueScratchContext,observe:IssueScratchObservations,texts:readonly OpenIssueText[]):string{
+function recheck(row:IssueFolder,identity:{dev:number;ino:number},context:IssueScratchContext,observe:IssueScratchObservations,texts:readonly OpenIssueText[]):IssueScratchRemoval{
   // The count's clock: time only moves on, so its ages are the cautious ones.
   const {now}=context;
   if(texts.some(issue=>issue.number===row.issue))throw Error(`issue #${row.issue} is open`);
@@ -182,11 +191,14 @@ function recheck(row:IssueFolder,identity:{dev:number;ino:number},context:IssueS
   const window=closedWindow(state,row.issue,now,observe);
   if('keep' in window)throw Error(window.why);
   if(now-window.start<=CLOSED_DAYS*DAY)throw Error(window.said);
-  const current=physicalFolder(row.path);
-  if(current.dev!==identity.dev||current.ino!==identity.ino)throw Error('folder changed since count');
-  settledFor(row.path,now,current.dev,current.mtimeMs);
-  observe.assertUnused(row.path);
-  return `${window.said}; uncited, settled and unused`;
+  const assertFolder=()=>{
+    const current=physicalFolder(row.path);
+    if(current.dev!==identity.dev||current.ino!==identity.ino)throw Error('folder changed since count');
+    settledFor(row.path,now,current.dev,current.mtimeMs);
+    observe.assertUnused(row.path);
+  };
+  assertFolder();
+  return {issue:row.issue,state,citations:'uncited',reason:`${window.said}; uncited, settled and unused`,assertFolder};
 }
 
 // ---------------------------------------------------------------------------

@@ -5577,3 +5577,12 @@ controller-exit snapshot with the runner alive.
   SHA-256 `8ae5ee792f59ce9a2a9c77330d93c7aa6041c8a360659fe7e447173b9f81543c`
 - `/home/akisarou/.cache/nts-scratch/1261/review-replay.log`
   SHA-256 `a541b7ca906a0d1099963b1ccc05d0ef60e35d1dcc5d47bfe0b4f915e28b2aed`
+
+## Issue scratch removal requires a durable receipt (12-01)
+
+#1280 extends [the issue scratch sweep decision](#closed-issues-uncited-scratch-is-swept-11-29).
+The coordinator approved routing manual whole-folder removal through the
+guarded sweep. Count output is inventory and can outlive its observations.
+The sweep publishes a durable receipt before touching the folder and keeps
+it if publication fails. It checks the folder's identity, settled contents
+and live use again after publication, then records completion after deletion.

@@ -36,6 +36,8 @@ export type Layout = {
   state: string;
   /** The hourly count's own result (service.ts --count). */
   count: string;
+  /** Durable receipts for the sweep's issue scratch removals. */
+  issueScratchReceipts: string;
   /** Latest daily holder sizes, published atomically for the hourly count. */
   diskCensus: string;
   /**
@@ -62,6 +64,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     runs: join(home, "runs"),
     state: join(home, "state-v2.json"),
     count: join(home, "count.json"),
+    issueScratchReceipts: join(home, "issue-scratch-receipts"),
     diskCensus: join(home, "disk-census.json"),
     counts: join(home, "counts"),
     lock: join(home, "service.lock"),
