@@ -263,7 +263,11 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   const unregister = () => {
     let peak = 0;
     try { peak = sampler?.stop() ?? 0; }
-    catch (error) { console.error(`full check run ${key}'s peak was not sampled: ${String(error)}`); }
+    catch (error) {
+      // Its last sample failed (a held run's slice is already stopped): what its thread saw stands.
+      peak = sampler?.current() ?? 0;
+      console.error(`full check run ${key}'s last sample failed, its peak is what its sampler saw: ${String(error)}`);
+    }
     sampler = undefined;
     if (registered) { registered = false; leaveStarted(line, id); }
     if (peak <= 0) return;

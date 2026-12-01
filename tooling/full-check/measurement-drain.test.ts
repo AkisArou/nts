@@ -147,9 +147,18 @@ test('a measured run is one started job of the machine line under its kind, meas
   const root=testScratch(t,'measurement-registered'),{slice: parent}=fixtureToolingSlice(t);
   const memory=ownMemory(join(root,'machine'),{resident:{kind:'live'}});
   const env=fixtureEnvironment(t,{...memory,NTS_TOOLING_SLICE:parent});
-  // The run itself reads the register while it runs, then holds 32 MiB long enough to be sampled.
-  const run=join(root,'run'),result=measureShell(run,env,
-    `cat "$NTS_MEMORY_LEDGER"/started/*.json; printf '\\n'; exec ${JSON.stringify(process.execPath)} -e 'const held=Buffer.alloc(32*2**20,1);setTimeout(()=>process.exit(held.length>0?0:1),1500)'`);
+  // The run prints the register while it runs, then holds 96 MiB until its
+  // sampler has published that it saw them beside its entry.
+  const hold=join(root,'hold.mjs');
+  writeFileSync(hold,generatedJavaScript(`import fs from 'node:fs';import path from 'node:path';
+const dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),[entry]=fs.readdirSync(dir).filter(name=>name.endsWith('.json'));
+process.stdout.write(fs.readFileSync(path.join(dir,entry),'utf8').trim()+'\\n');
+const held=Buffer.alloc(96*2**20,1),file=path.join(dir,entry.replace(/\\.json$/,'.peak'));
+const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;}catch{return false;}};
+const done=()=>{if(sampled()){watch.close();process.exitCode=0;}};
+const watch=fs.watch(dir,done);done();
+`));
+  const run=join(root,'run'),result=measureShell(run,env,`exec ${JSON.stringify(process.execPath)} ${JSON.stringify(hold)}`);
   assert.equal(result.status,0,result.stderr);
   const entries=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.equal(entries.length,1,result.stdout);
@@ -159,5 +168,5 @@ test('a measured run is one started job of the machine line under its kind, meas
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started,[],'the run left the register when it ended');
   const kept=readCostHistory(historyFile(memory)).jobs.get('full-check-drain');
   assert.equal(kept?.observations.length,1,result.stderr);
-  assert.ok(kept!.observations[0]!.peak>=32*2**20,JSON.stringify(kept));
+  assert.ok(kept!.observations[0]!.peak>=96*2**20,JSON.stringify(kept));
 });
