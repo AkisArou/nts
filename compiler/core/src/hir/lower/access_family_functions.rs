@@ -712,9 +712,14 @@ fn body(
             origin.clone(),
         );
     }
+    // An entry that calls a raising accessor returns its raise to the
+    // dispatch that chose it, so it raises as well: a function's `raises` is
+    // preserved by its adapters, and the stack checks route a throw by it.
+    let mut raises = false;
     let answer = if let Some(accessor) = user_accessor(supply, writes) {
         let target = accessor_name(context, family, accessor, writes, raising)?;
         let target = program.funcs.get(*context.by_name.get(&target)?)?;
+        raises = target.raises;
         let receiver = converted(
             &mut builder,
             ValueId(0),
@@ -767,7 +772,9 @@ fn body(
         ))
     };
     builder.terminate(Terminator::Return(answer));
-    Some(builder.finish(name.to_owned(), params, returns, origin, false))
+    let mut function = builder.finish(name.to_owned(), params, returns, origin, false);
+    function.raises = raises;
+    Some(function)
 }
 
 fn stored(
