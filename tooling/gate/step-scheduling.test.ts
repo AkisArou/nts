@@ -15,15 +15,14 @@ import {hostEnvironment} from './host-environment.ts';
 import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
 import {spawnTestUnit, testUserManager } from "./test-unit.ts";
-import { spawn } from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
-import {once} from "node:events";
-import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile,RESERVATION_PER_PEAK, caseMemoryKey, caseHistoryFile, caseReservation, elasticHeldBytes, readCaseHistory, writeCaseHistory, inheritedStepWork, KEPT_PEAKS, LEAST_RESERVATION_BYTES, machineShare, orderStepStarts, peakReservation, readCostHistory, readPreviousStepCpu, stepCpu,
-  snapshotCostHistory,unitReservation,phaseReservation, jobReservation, rustTestForecast, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
+  snapshotCostHistory, stepPeak, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {type OwnMemory} from "./test-memory.ts";
-import {OOM_SCORE,readLedger} from "./memory-ledger.ts";
+import {OOM_SCORE} from "./ranks.ts";
+import {lineView} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -43,7 +42,7 @@ test('Rust forecasts use the common stages and the selected binaries at the curr
   const file=join(testScratch(t,'rust-unit-costs'),COST_HISTORY_NAME);
   const [small,large,medium]=['core/a.rs','core/b.rs','core/c.rs'] as const;
   const targets=[small,large,medium];
-  const forecast=(selection:readonly string[],width=8)=>rustTestForecast(readCostHistory(file),selection,width,4*1024*MiB,512*MiB);
+  const forecast=(selection:readonly string[],width=8)=>rustTestForecast(readCostHistory(file),selection,width);
   const sample=(name:string,cpu:number,mib:number)=>({name,cpu,peak:mib*MiB});
   assert.equal(writeCostHistory(file,{rustTests:{units:[sample('workspace',100,200),sample('native',40,100),
     sample(small,20,150),sample(large,800,800),sample(medium,300,400)],width:{planned:3,achieved:2}}}),undefined);
@@ -51,19 +50,18 @@ test('Rust forecasts use the common stages and the selected binaries at the curr
   assert.equal(whole.cpu,1260);
   assert.equal(readCostHistory(file).rustTests?.widths.get(3),2,'the earlier achieved width remains in history');
   assert.equal(whole.width,3);
-  assert.equal(whole.bytes,1688*MiB);
-  assert.equal(forecast(targets,2).bytes,1500*MiB,'a smaller current grant admits only the top two replays');
+  assert.equal(whole.peak,1350*MiB,'the replays that run together, at their measured peaks');
+  assert.equal(forecast(targets,2).peak,1200*MiB,'a smaller current grant runs only the top two replays at once');
   assert.equal(narrow.cpu,160);
   assert.equal(narrow.width,1);
-  assert.equal(narrow.bytes,250*MiB,'the common workspace stage dominates this selection');
+  assert.equal(narrow.peak,200*MiB,'the common workspace stage dominates this selection');
   assert.equal(writeCostHistory(file,{rustTests:{units:[sample(small,5,50),sample('workspace',10,80),sample('native',12,30)],
     width:{planned:1,achieved:1}}}),undefined);
   assert.deepEqual(forecast(targets),whole,'one small replay does not replace the other targets or the whole forecast');
   assert.deepEqual(forecast([small]),narrow,'unselected large replays cannot size the single-target run');
   const partial=forecast([small,'core/new.rs']);
   assert.deepEqual(partial.missing,['core/new.rs']);
-  assert.equal(partial.basis,'share');
-  assert.equal(partial.bytes,(188+512)*MiB);
+  assert.equal(partial.peak,undefined,'a selection with an unmeasured unit has no measured peak');
 });
 
 test("completed CPU history survives small runs and corrupt or failed cache writes are harmless", t => {
@@ -88,7 +86,7 @@ test("completed CPU history survives small runs and corrupt or failed cache writ
   const blocked = join(own, "not-a-directory"); writeFileSync(blocked, "preserve");
   assert.equal(typeof writeCostHistory(join(blocked, "steps.json"), {}), "string");
   assert.equal(readFileSync(blocked, "utf8"), "preserve");
-  assert.equal(typeof writeCostHistory(join(own, "removed", "costs", "steps.json"), { jobs: [{key:"agree",peak:1,basis:"worker",width:1}] }), "string",
+  assert.equal(typeof writeCostHistory(join(own, "removed", "costs", "steps.json"), { jobs: [{key:"agree",peak:1}] }), "string",
     "a history whose directory's parent has gone is not made again: a test's removed scratch stays removed");
   writeFileSync(previous, JSON.stringify({ schema: 1, environment: { canonical: false }, steps: [
     { name: "typescript-c", verdict: "PASS", cpu: 1 },
@@ -96,22 +94,29 @@ test("completed CPU history survives small runs and corrupt or failed cache writ
   assert.equal(readPreviousStepCpu(previous).size, 0);
 });
 
-test("a key's last few peaks are kept, per unit, and one small run does not shrink its reservation", t => {
+test("a key's last few peaks are kept, per unit, and one small run does not lower its measured peak", t => {
   const file = join(testScratch(t, "step-scheduling-peaks"), "costs/steps.json");
   const MiB = 2 ** 20;
   const run = (peak: number) => assert.equal(writeCostHistory(file, { steps: [{ name: "format", verdict: "PASS", cpu_measure:STEP_CPU_MEASURE,cpu: 10, memory: { unit: "step", peak } }],
-    jobs: [{key:"agree",peak:peak/2,basis:"worker",width:1}] }), undefined);
+    jobs: [{key:"agree",peak:peak/2}] }), undefined);
   for (const peak of [800, 1000, 900, 950, 990, 100]) run(peak * MiB);
   const history = readCostHistory(file);
   assert.deepEqual(history.steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [1000, 900, 950, 990, 100].map(peak => peak * MiB) } },
     `the last ${KEPT_PEAKS} peaks, oldest first, beside the CPU seconds`);
-  assert.deepEqual(history.jobs.get("agree"), {basis:"worker",observations:[500,450,475,495,50].map(peak=>({peak:peak*MiB,width:1}))});
-  assert.equal(peakReservation(history.steps.get("format")!.memory!.peaks), 1250 * MiB, "1.25 times the largest: the small last run shrinks nothing");
-  assert.equal(peakReservation([MiB]), LEAST_RESERVATION_BYTES, "never less than the least reservation");
-  assert.equal(peakReservation([1000 * MiB + 1]), 1251 * MiB, "rounded up to a whole MiB");
+  assert.deepEqual(history.jobs.get("agree"), {basis:"job",observations:[500,450,475,495,50].map(peak=>({peak:peak*MiB,width:1}))});
+  assert.equal(stepPeak(history, "format", "step"), 1000 * MiB, "the largest: the small last run lowers nothing");
+  assert.equal(stepPeak(history, "format", "token"), undefined, "peaks of another unit say nothing");
+  assert.equal(jobPeak(history, "agree"), 500 * MiB);
+  assert.equal(jobPeak(history, "never-ran"), undefined);
+  assert.equal(measuredPeak([MiB, 3 * MiB, 2 * MiB]), 3 * MiB);
+  // A row an older sizing bound to worker samples keeps its basis; a whole peak joins it.
+  writeFileSync(file, JSON.stringify({ version: COST_HISTORY_VERSION, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: { census: { basis: "worker", observations: [{ peak: 800 * MiB, width: 4 }] } } }));
+  assert.equal(writeCostHistory(file, { jobs: [{ key: "census", peak: 900 * MiB }] }), undefined);
+  assert.deepEqual(readCostHistory(file).jobs.get("census"), { basis: "worker", observations: [{ peak: 800 * MiB, width: 4 }, { peak: 900 * MiB, width: 1 }] });
+  assert.equal(jobPeak(readCostHistory(file), "census"), 900 * MiB, "every sample is a whole peak, whatever width an older sizing recorded");
   // A step that changed unit (fixed, now elastic) starts its peaks again.
   assert.equal(writeCostHistory(file, { steps: [{ name: "format", memory: { unit: "token", peak: 64 * MiB } }] }), undefined);
-  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "token", peaks: [64 * MiB] } });
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { memory: { unit: "token", peaks: [64 * MiB] } });
   writeFileSync(file, JSON.stringify({ version: 3, steps: { format: { memory: { unit: "step", peaks: [] } } }, jobs: {} }));
   assert.equal(readCostHistory(file).steps.size, 0, "a key with no peaks is not a history");
 });
@@ -128,7 +133,7 @@ test("an old row's disk peaks load and never reach scheduling, and the next writ
   assert.deepEqual(history.steps.get("rust-inputs"), { cpu: 30, memory: { unit: "step", peaks: [800 * MiB] } }, "its other costs load; its disk peaks do not");
   assert.equal(history.steps.has("disk-only"), false, "a row with only disk peaks has nothing to schedule by");
   assert.deepEqual(history.steps.get("format"), { cpu: 10 }, "the rest of the history stays");
-  assert.equal(unitReservation(history, { step: "rust-inputs" }, "step", GiB).bytes, peakReservation([800 * MiB]), "memory is sized as before");
+  assert.equal(stepPeak(history, "rust-inputs", "step"), 800 * MiB, "its memory peak is read as before");
   assert.equal(writeCostHistory(file, { steps: [{ name: "format", verdict: "PASS", cpu: 11 }] }), undefined);
   const written = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(written.version, COST_HISTORY_VERSION);
@@ -144,56 +149,17 @@ test("current history imports v5's rows and jobs while it is absent, and never a
   const imported = readCostHistory(file, line => assert.fail(line));
   assert.deepEqual(imported.steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB] } });
   assert.deepEqual(imported.jobs.get("agree"), { basis: "worker", observations: [{ peak: MiB, width: 2 }] }, "v5 jobs keep their basis and width");
-  assert.equal(writeCostHistory(file, { steps: [{ name: "format", phases: [{ name: "only", peak: MiB }] }] }), undefined);
+  assert.equal(writeCostHistory(file, { steps: [{ name: "format", memory: { unit: "step", peak: 2 * MiB } }] }), undefined);
   writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: {} }));
-  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB] }, phases: { only: [MiB] } }, "published, the current history is read alone");
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB, 2 * MiB] } }, "published, the current history is read alone");
+  // An older runner's phase peaks are read past, and the next write drops them.
+  const current = JSON.parse(readFileSync(file, "utf8"));
+  current.steps.format.phases = { only: [MiB] };
+  writeFileSync(file, JSON.stringify(current));
+  assert.deepEqual(readCostHistory(file).steps.get("format"), { cpu: 10, memory: { unit: "step", peaks: [MiB, 2 * MiB] } });
   writeFileSync(join(dir, "steps-v5.json"), JSON.stringify({ version: 5, cpu_measure: STEP_CPU_MEASURE, steps: { format: { disk: { unit: "step", peaks: [MiB] } } }, jobs: {} }));
   rmSync(file);
   assert.equal(readCostHistory(file, () => {}).steps.size, 0, "a v5 row never had disk peaks: one that does is no history");
-});
-
-test("phase sizing keeps the whole-step fallback and does not change its predecessor", t => {
-  const dir = join(testScratch(t, "step-phase-history"), "costs"), MiB = 2 ** 20;
-  const oldFile = join(dir, "steps-v6.json"), file = join(dir, COST_HISTORY_NAME);
-  mkdirSync(dir);
-  const step = "rust-inputs";
-  const old = JSON.stringify({version:6, cpu_measure:STEP_CPU_MEASURE, jobs:{}, steps:{
-    [step]: {memory:{unit:"step",peaks:[800 * MiB]},disk:{unit:"step",peaks:[MiB]}},
-  }});
-  writeFileSync(oldFile, old);
-  const whole = (name: string) => unitReservation(readCostHistory(name), {step}, "step", GiBForPhase);
-  const GiBForPhase = 1024 * MiB;
-  const forecast = (phase: string) => phaseReservation(readCostHistory(file), step, phase, whole(file));
-  assert.deepEqual(forecast("coverage"), {bytes:1000 * MiB,basis:"measured"});
-  for (const peak of [480, 500, 510, 470, 490, 520]) {
-    assert.equal(writeCostHistory(file, {steps:[{name:step,phases:[{name:"traced-tests",peak:peak * MiB}]}]}), undefined);
-  }
-  assert.equal(forecast("traced-tests").bytes, 650 * MiB);
-  assert.equal(forecast("coverage").bytes, 1000 * MiB, "an absent phase still uses the whole-step forecast");
-  assert.equal(writeCostHistory(file, {steps:[{name:step,phases:[{name:"coverage",peak:200 * MiB}]}]}), undefined);
-  assert.equal(forecast("coverage").bytes, 250 * MiB);
-  assert.deepEqual(readCostHistory(file).steps.get(step)?.phases?.["traced-tests"], [500,510,470,490,520].map(peak=>peak * MiB));
-  assert.equal(readFileSync(oldFile, "utf8"), old);
-  assert.equal(whole(oldFile).bytes, 1000 * MiB, "a reader of the previous namespace still sizes the whole step");
-});
-
-test("an unmeasured step reserves the largest of its kind, and with nothing measured, its share of the machine", () => {
-  const GiB = 2 ** 30, MiB = 2 ** 20;
-  const history = { steps: new Map([
-    ["tests", { cpu: 1, memory: { unit: "step" as const, peaks: [4 * GiB] } }],
-    ["format", { memory: { unit: "step" as const, peaks: [64 * MiB] } }],
-    ["integrity", { memory: { unit: "token" as const, peaks: [400 * MiB] } }],
-  ]), jobs: new Map([["agree", {basis:"worker" as const,observations:[{peak:800*MiB,width:1}]}]]) };
-  assert.deepEqual(unitReservation(history, { step: "tests" }, "step", 1), { bytes: 5 * GiB, basis: "measured" });
-  assert.deepEqual(unitReservation(history, { step: "format" }, "step", 1), { bytes: LEAST_RESERVATION_BYTES, basis: "measured" });
-  assert.deepEqual(unitReservation(history, { step: "clippy" }, "step", 1), { bytes: 5 * GiB, basis: "largest" }, "the largest fixed step's");
-  assert.deepEqual(unitReservation(history, { step: "examples" }, "token", 1), { bytes: 500 * MiB, basis: "largest" }, "the largest token's");
-  assert.deepEqual(unitReservation(history, { step: "integrity" }, "step", 7), { bytes: 5 * GiB, basis: "largest" },
-    "peaks measured per token say nothing of the step as a whole");
-  assert.deepEqual(jobReservation(history,"record-oracles","worker"), { bytes: 0, basis: "live" }, "an unrelated job is no forecast");
-  const empty = { steps: new Map(), jobs: new Map() };
-  assert.deepEqual(unitReservation(empty, { step: "tests" }, "step", machineShare(32 * GiB, 8, 24)), { bytes: Math.floor(32 * GiB / 3), basis: "share" });
-  assert.equal(machineShare(32 * GiB, 48, 24), 32 * GiB, "never more than the machine");
 });
 
 test("a split step's measured work is shared among its successors, never copied to each", () => {
@@ -283,33 +249,25 @@ fi
 const GiB = 2 ** 30, MiB = 2 ** 20;
 type MemoryRow = {
   slots: number; min?: number; elastic?: boolean; after?: string[]; bound: number;
-  /** GiB the step reserves (one token's, for an elastic step), as its history in the test's own target says; none, and it has no history. */
-  reserve?: number;
+  /** GiB the step was measured to hold (one token's, for an elastic step), as its history in the test's own target says; none, and it has no history. */
+  peak?: number;
 };
 type MemoryStep = { name: string; verdict: string; reason?: string; started_at: string; wall: number; memory_peak_bytes: number | null; log: string;
   instrument?: { kind: string };
-  memory: { peak_bytes: number | null; reserved_bytes: number; over: boolean; basis: string;
-    grant_bytes: number; grown_bytes: number; bound_bytes: number; killed: number | null } };
-/** The peak a history holds for a step to reserve `bytes`, a whole MiB of at least 128: 1.25 times it, rounded up to a MiB. */
-const peakFor = (bytes: number) => Math.floor(bytes / 1.25);
+  memory: { peak_bytes: number | null; measured_peak_bytes: number | null; bound_bytes: number; killed: number | null } };
 
 // Exits once its argument exists, the directory holds a live --entry, or
-// --growth-record sees the ledger's durable observation of a growth wait.
+// --line-wait sees a waiter whose start the line holds.
 const UNTIL = `import { existsSync, mkdirSync, readFileSync, readdirSync, watch } from "node:fs";
 import { dirname } from "node:path";
 import { waitFor } from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
 const [path, kind] = process.argv.slice(2), dir = kind ? path : dirname(path);
 mkdirSync(dir, { recursive: true });
 const ready = () => {
-  if (kind === "--entry") return readdirSync(dir).some(name => name.endsWith(".json"));
-  if (kind !== "--growth-record") return existsSync(path);
-  return readdirSync(dir).some(name => name.endsWith(".jsonl") &&
-    readFileSync(dir + "/" + name, "utf8").split("\\n").slice(0, -1).some(line => {
-      const row = JSON.parse(line);
-      return row.kind === "wait" && row.request.grows !== null && !row.request.fits;
-    }));
+  if (kind === "--entry" || kind === "--line-wait") return readdirSync(dir).some(name => name.endsWith(".json") && !name.startsWith(".tmp-"));
+  return existsSync(path);
 };
-if (kind === "--growth-record") await waitFor("an unfittable growth wait record", ready, { timeoutMs: 15_000 });
+if (kind === "--line-wait") await waitFor("a start waiting in the line", ready, { timeoutMs: 15_000 });
 else await new Promise(resolve => {
   const check = () => { if (ready()) { watcher.close(); resolve(); } };
   const watcher = watch(dir, check);
@@ -328,7 +286,7 @@ type MemoryFixture = {
   liveResident?:boolean;
   /** Values the launcher's code owns beyond the fixture's. */
   owned?: Record<string, string>;
-  /** The run's place in the ledger's queue, as its launcher's code gives it. */
+  /** The run's place in the line, as its launcher's code gives it. */
   priority?: "landing" | "agent" | "full-check";
   /** A controlled initial unit score; otherwise preserve the test's score. */
   oomScore?: number;
@@ -336,13 +294,8 @@ type MemoryFixture = {
   before?: (own: string, memory: OwnMemory) => void;
   /** A private runner acknowledges this actual charge through the fixture's FIFO. */
   acknowledgeCharge?: number;
-  acknowledgeYield?: boolean;
-  /** Pause only the staged runner between giving back and publishing growth. */
-  handoffBarrier?:'before'|'after';
-  /** Observe excessive positive growth only in the private staged runner. */
-  excessGrowth?:'before'|'after';
   /** Fail only the staged terminal owner, after the actual cleanup request. */
-  lateCleanup?:'broker'|'ledger'|'diagnostics';
+  lateCleanup?:'broker'|'diagnostics';
   reportOrder?:'before'|'after';
 };
 
@@ -350,10 +303,10 @@ type MemoryFixture = {
  * A real runner over `steps` in a scratch repository: the real step table with
  * `rows` in place of those steps' own, every step running `payload`, on a
  * 32 GiB machine with `availableKiB` of it available, read from a file the
- * test writes, a memory ledger of the run's own, and a history of its own in
- * which each row's step reserves what the row says.
+ * test writes, a line of the run's own, and a history of its own in which
+ * each row's step was measured to hold what the row says.
  */
-function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, oomScore = Number(readFileSync("/proc/self/oom_score_adj", "utf8")), before, acknowledgeCharge, acknowledgeYield,handoffBarrier,excessGrowth,lateCleanup,reportOrder }: MemoryFixture) {
+function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, oomScore = Number(readFileSync("/proc/self/oom_score_adj", "utf8")), before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
   const own = newTestScratch("step-scheduling-memory");
   const inherited = toolingSlice(), unit = `nts-test-step-memory-${randomUUID()}`, slice = inherited ?? newToolingSlice(true);
   t.after(() => {
@@ -373,61 +326,14 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
         const report="registerCommandCloser('gate run report '+RUN_DIR,{",resources="registerCommandCloser('gate run resources '+RUN_DIR,{",end='mkdirSync(RUN_DIR, { recursive: true });';
         assert.ok(source.includes(report)&&source.includes(resources)&&source.includes(end),'cleanup control follows the actual registered owners');
         if(lateCleanup==='broker')source=source.replace(report,"const realBrokerClose=tok.close;tok.close=()=>{realBrokerClose();throw Error('late broker cleanup control');};\n"+report);
-        else if(lateCleanup==='diagnostics'){
+        else{
           const diagnostics='try{diagnostics?.close();}';assert.ok(source.includes(diagnostics));
           source=source.replace(diagnostics,"try{diagnostics?.close();throw Error('late diagnostics cleanup control');}");
-        }else{
-          const ledger='try{await reservation?.closed;}';assert.ok(source.includes(ledger));
-          source=source.replace(ledger,"try{await reservation?.closed;throw Error('late ledger cleanup control');}");
         }
         if(reportOrder==='before'){
           const first=source.indexOf(report),second=source.indexOf(resources),last=source.indexOf(end,second);
           source=source.slice(0,first)+source.slice(second,last)+source.slice(first,second)+source.slice(last);
         }
-      }
-      if(excessGrowth){
-        const condition='(bytes < growth.bytes || yielding && !growth.draining) && !growth.withdrawn';
-        const end='    return;\n  }\n  if (bytes <= 0 || yielding && !draining) return;';
-        const entry='async function reserveMemory() {';
-        assert.ok(source.includes(condition)&&source.includes(end)&&source.includes(entry),'the growth replay follows the current ticket owner');
-        if(excessGrowth==='before')source=source.replace(condition,'(target <= reserved() || yielding && !growth.draining) && !growth.withdrawn');
-        // The full ticket is attainable, but a different admitted job has a
-        // promise in front of it. The smaller replacement still fits now.
-        source=source.replace(entry,entry+`
-  const competing = await reserve({bytes:3*GiB,what:"fixture competing reservation",priority:PRIORITY},{env});
-  registerCommandCloser("fixture competing reservation",{close:async()=>{competing.release();await competing.closed;}});
-`);
-        source=source.replace(end,`    if(u.bytes===0 && bytes>0 && growth.bytes>bytes){
-      process.stdout.write('control: growth observed '+JSON.stringify({reserved:reserved(),wanted:memoryWanted,queued:growth.bytes,useful:bytes,withdrawn:growth.withdrawn})+'\\n');
-      if(!growth.withdrawn)stop('control: stale queued growth exceeds current demand');
-    }
-`+end);
-      }
-      if(handoffBarrier){
-        const entry='function adjustMemory() {',shrink='reservation.shrink(back).catch',growth='  const target = yielding ? drainTarget';
-        const protectedBack='Math.floor((reserved() - keep) / BLOCK) * BLOCK';
-        assert.ok(source.includes(entry)&&source.includes(shrink)&&source.includes(growth)&&source.includes(protectedBack),'handoff control follows the real retention and growth');
-        // The before arm mutates this private closure copy, never the tree's
-        // runner. Commit the fix before running the retained negative control.
-        if(handoffBarrier==='before')source=source.replace(protectedBack,'Math.floor((reserved() - u.bytes - withholdBytes - 2 * BLOCK) / BLOCK) * BLOCK');
-        source=source.replace(entry,'let handoffEntered=false,handoffAdjusting=false;\nasync function adjustMemory() {\n  if(handoffAdjusting)return;\n  handoffAdjusting=true;\n  try {')
-          .replace(shrink,'await '+shrink)
-          .replace('\n}\n\nfunction schedule()', '\n  } finally {handoffAdjusting=false;}\n}\n\nfunction schedule()')
-          .replace(growth,`  if(!handoffEntered && memoryWanted === 8 * 2**30 && used().bytes === 0) {
-    handoffEntered=true;
-    const {watch}=await import('node:fs');
-    await new Promise(resolve=>{
-      const done=()=>{if(existsSync(${JSON.stringify(join(own,'neighbour-decided'))})){watcher.close();resolve();}};
-      const watcher=watch(${JSON.stringify(own)},done);
-      writeFileSync(${JSON.stringify(join(own,'handoff-ready'))},'ready');done();
-    });
-  }
-`+growth);
-      }
-      if (acknowledgeYield) {
-        const observation = "memoryRecord.outranked++;";
-        assert.ok(source.includes(observation), "the barrier follows the real priority observation");
-        source = source.replace(observation, observation + ` writeFileSync(${JSON.stringify(join(own,"yield-observed"))}, "observed");`);
       }
       if (acknowledgeCharge !== undefined) {
         const observation = "r.peakCharge = Math.max(r.peakCharge ?? 0, r.charge);";
@@ -439,7 +345,7 @@ function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times,
     }
     else if (name === "tooling/gate/step-table.mjs") {
       writeFileSync(destination, `import { STEPS as REAL, stepTableProblem } from ${JSON.stringify(pathToFileURL(original).href)};
-const rows = ${JSON.stringify(Object.fromEntries(Object.entries(rows).map(([name, { reserve: _, ...row }]) => [name, row])))};
+const rows = ${JSON.stringify(Object.fromEntries(Object.entries(rows).map(([name, { peak: _, ...row }]) => [name, row])))};
 export const STEPS = REAL.map(row => Object.hasOwn(rows, row.name) ? { name: row.name, ...rows[row.name] } : row);
 export { stepTableProblem };
 `);
@@ -463,8 +369,8 @@ fi
   const memory = gateFixtureMemory(join(own, "memory"),root, { availableKiB, totalKiB,resident:liveResident?{kind:"live"}:{kind:"fixed",defaultBytes:2**20} });
   const history = schedulingHistoryFile(memory);
   mkdirSync(memory.NTS_GATE_COSTS_DIR);
-  writeFileSync(history, JSON.stringify({ version: 3, jobs: {}, steps: Object.fromEntries(Object.entries(rows).flatMap(([name, row]) => row.reserve === undefined ? []
-    : [[name, { memory: { unit: row.elastic ? "token" : "step", peaks: [peakFor(row.reserve * GiB)] } }]])) }) + "\n");
+  writeFileSync(history, JSON.stringify({ version: 3, jobs: {}, steps: Object.fromEntries(Object.entries(rows).flatMap(([name, row]) => row.peak === undefined ? []
+    : [[name, { memory: { unit: row.elastic ? "token" : "step", peaks: [Math.floor(row.peak * GiB)] } }]])) }) + "\n");
   before?.(own, memory);
   const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: {
     NTS_GATE_STEPS: steps, NTS_GATE_SLOTS: "10", ...memory, NTS_TOOLING_SLICE: slice, CARGO_TARGET_DIR: target, ...(priority ? { NTS_MEMORY_PRIORITY: priority } : {}), ...owned,
@@ -479,15 +385,14 @@ fi
   assert.ok(existsSync(join(run, "summary.json")), result.stdout + result.stderr);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as {
     verdict: string; steps: MemoryStep[];scope_cleanup:{state:string;reason?:string};
-    memory: { priority: string; peak_bytes: number; growths: number; withdrawn: number; shrinks: number; outranked: number; waited_s: number; unmeasured: string[]; over: string[];
-      steps_grown: number; steps_killed: number };
+    memory: { priority: string; peak_bytes: number; waited_s: number; starts_waited: number; unmeasured: string[]; steps_killed: number };
   };
   const step = (name: string) => summary.steps.find(row => row.name === name)!;
-  return { own,result, summary, step, output: result.stdout + result.stderr, history,ledger:memory.NTS_MEMORY_LEDGER, canonical: (summary as { environment?: { canonical?: boolean } }).environment?.canonical === true };
+  return { own,result, summary, step, output: result.stdout + result.stderr, history,line:memory.NTS_MEMORY_LEDGER, canonical: (summary as { environment?: { canonical?: boolean } }).environment?.canonical === true };
 }
 
-test('an observed run uses ordinary measured ledger sizing and leaves ordinary history byte-identical',t=>{
-  const fixture:MemoryFixture={steps:'format',rows:{format:{slots:1,reserve:1.5,bound:60}},times:'format\t1\t1\t1\n',payload:':',availableKiB:16*2**20};
+test('an observed run uses the ordinary measured peak and leaves ordinary history byte-identical',t=>{
+  const fixture:MemoryFixture={steps:'format',rows:{format:{slots:1,peak:1.5,bound:60}},times:'format\t1\t1\t1\n',payload:':',availableKiB:16*2**20};
   const ordinary=memoryRun(t,fixture);
   let source='',snapshot='',before:Buffer|undefined;
   const traced=memoryRun(t,{...fixture,before:(own,memory)=>{
@@ -497,19 +402,15 @@ test('an observed run uses ordinary measured ledger sizing and leaves ordinary h
     memory.NTS_GATE_COSTS_DIR=dirname(snapshot);
   }});
   for(const actual of [ordinary,traced]){assert.equal(actual.result.status,0,actual.output);assert.equal(actual.summary.verdict,'green');}
-  const sizing=(value:ReturnType<typeof memoryRun>)=>({bytes:value.step('format').memory.reserved_bytes,basis:value.step('format').memory.basis});
-  assert.deepEqual(sizing(traced),sizing(ordinary));assert.equal(sizing(traced).basis,'measured');
+  const measured=(value:ReturnType<typeof memoryRun>)=>({peak:value.step('format').memory.measured_peak_bytes,bound:value.step('format').memory.bound_bytes});
+  assert.deepEqual(measured(traced),measured(ordinary));assert.equal(measured(traced).peak,Math.floor(1.5*GiB));
   assert.deepEqual(readFileSync(source),before,'the traced runner writes only its copied history');
   assert.equal(writeCostHistory(snapshot,{steps:[{name:'format',memory:{unit:'step',peak:8*GiB}}]}),undefined);
-  assert.deepEqual(readFileSync(source),before,'even observer-inflated samples cannot change ordinary sizing');
+  assert.deepEqual(readFileSync(source),before,'even observer-inflated samples cannot change the ordinary history');
 });
 
-// The terminal drain closes one owner at a time, the last registered first,
-// so the report order is fixed by registration, never by elapsed time. The
-// step's bound is only a hang guard: its own verdict is asserted first, so the
-// verdicts below are about cleanup and report order alone.
-for(const lateCleanup of ['broker','ledger','diagnostics'] as const)test(`a late ${lateCleanup} cleanup failure is in the published summary before the tree lock ends`,t=>{
-  const fixture:MemoryFixture={steps:'clippy',rows:{clippy:{slots:1,reserve:1,bound:60}},times:'clippy\t1\t1\t1\n',payload:':',availableKiB:24*2**20,lateCleanup};
+for(const lateCleanup of ['broker','diagnostics'] as const)test(`a late ${lateCleanup} cleanup failure is in the published summary before the tree lock ends`,t=>{
+  const fixture:MemoryFixture={steps:'clippy',rows:{clippy:{slots:1,peak:1,bound:60}},times:'clippy\t1\t1\t1\n',payload:':',availableKiB:24*2**20,lateCleanup};
   const before=memoryRun(t,{...fixture,reportOrder:'before'});
   assert.equal(before.result.status,2,before.output);assert.equal(before.step('clippy').verdict,'PASS',before.output);
   assert.equal(before.summary.verdict,'green','publishing before cleanup hides its failure');
@@ -518,21 +419,22 @@ for(const lateCleanup of ['broker','ledger','diagnostics'] as const)test(`a late
   assert.equal(after.result.status,2,after.output);assert.equal(after.step('clippy').verdict,'PASS',after.output);
   assert.equal(after.summary.verdict,'red');
   assert.equal(after.summary.scope_cleanup.state,'error');assert.match(after.summary.scope_cleanup.reason!,new RegExp('late '+lateCleanup+' cleanup control'));
-  assert.deepEqual(lineView(after.ledger),{waiting:[],started:[]},'the error does not bypass physical ledger cleanup');
+  assert.deepEqual(lineView(after.line),{waiting:[],started:[]},'the error does not bypass leaving the line and the register');
 });
 
-test("steps whose memory together is more than the run can reserve run one after the other", t => {
-  // 6.5 GiB available, 2 of them kept for the system: the run reserves 3 for
-  // format and cannot grow by records' 3 more beside it.
-  const { result, summary, step, output } = memoryRun(t, {
-    steps: "format records", availableKiB: 6.5 * 2 ** 20,
-    rows: { format: { slots: 1, reserve: 3, bound: 60 }, records: { slots: 1, reserve: 3, bound: 60 } },
+test("a step whose start the run's own growth still to come holds waits in the line until it ends", t => {
+  // 8.5 GiB available and the 4 GiB start floor: format, measured at 4 GiB,
+  // starts with nothing to come beside it; then its 4 GiB still to come leaves
+  // 4.5 - 4 of room, below the floor, so records waits in the line until
+  // format has ended and its growth with it.
+  const { result, summary, step, output, line } = memoryRun(t, {
+    steps: "format records", availableKiB: 8.5 * 2 ** 20,
+    rows: { format: { slots: 1, peak: 4, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
-  # Keep format's memory until the ledger records the unattainable request.
-  # The ticket itself can disappear before the child reads the directory.
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/ledger/history" --growth-record ;;
+  # Keep format running until records waits in the run's line.
+  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line/waiters" --line-wait ;;
 esac
 ` });
   assert.equal(result.status, 0, output);
@@ -540,224 +442,17 @@ esac
   const format = step("format"), records = step("records");
   assert.ok(Date.parse(records.started_at) >= Date.parse(format.started_at) + format.wall * 1000 - 1,
     `records started at ${records.started_at}, before format ended: ${format.started_at} + ${format.wall} s`);
-  assert.match(output, /memory: gate run .* waits to grow by 3\.0 GiB to 6\.0 GiB \(agent\)/);
-  assert.deepEqual([summary.memory.priority, summary.memory.peak_bytes, summary.memory.growths, summary.memory.withdrawn], ["agent", 3 * GiB, 1, 1],
-    "one block, grown by 2 for format; the growth for records withdrawn once format's memory came back");
-  for (const row of [format, records]) assert.ok(row.memory_peak_bytes === null || row.memory_peak_bytes > 0, `${row.name}'s measured peak`);
+  assert.match(output, /memory: records of gate run .* waits \(agent\): .* still to come for 1 started job, most for gate run .* below the 4\.0 GiB start floor/);
+  assert.equal(summary.memory.starts_waited, 1);
+  assert.deepEqual(lineView(line), { waiting: [], started: [] }, "the run left the line and the register");
 });
 
-for(const arm of ['before','after']as const)test(`excess queued growth is replaced after running work drains (${arm})`,t=>{
-  const {result,summary,output}=memoryRun(t,{
-    steps:'format records',availableKiB:24*2**20,excessGrowth:arm,
-    rows:{format:{slots:1,reserve:10,bound:60},records:{slots:1,reserve:11,bound:60}},
-    times:'format\t100\t200\t1\nrecords\t100\t100\t1\n',
-    payload:`case $1 in
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/ledger/waiting" --entry ;;
-  records) : > "$2/records-ran" ;;
-esac\n`,
-  });
-  const observed=/^control: growth observed (\{[^\n]+\})$/m.exec(output);
-  assert.ok(observed,'the runner reports its growth observation through its owned stdout:\n'+output);
-  const seen=JSON.parse(observed[1]!) as {reserved:number;wanted:number;queued:number;useful:number;withdrawn:boolean};
-  assert.deepEqual(seen,{reserved:10*GiB,wanted:11*GiB,queued:11*GiB,useful:GiB,withdrawn:arm==='after'});
-  if(arm==='before'){
-    assert.notEqual(result.status,0,output);assert.match(output,/control: stale queued growth exceeds current demand/);
-  }else{
-    assert.equal(result.status,0,output);assert.equal(summary.verdict,'green');
-    assert.equal(summary.memory.peak_bytes,11*GiB);assert.equal(summary.memory.withdrawn,1);
-  }
-});
-
-test("a fixed step waiting for memory is not starved by an elastic step's tokens", t => {
-  // integrity's sixteen workers ask for a token again the moment a case ends,
-  // and the reservation holds four of their 1 GiB shares at most: with each
-  // case a node start, a dozen wait at any time, so a token that comes back
-  // is taken again at once. format becomes ready once integrity runs, and
-  // fits only when three of those shares are back at the same time.
-  // integrity's cases go on until format has run.
-  const { result, summary, output } = memoryRun(t, {
-    steps: "integrity records format", availableKiB: 6.5 * 2 ** 20,
-    rows: {
-      integrity: { elastic: true, slots: 16, min: 1, reserve: 1, bound: 60 },
-      records: { slots: 1, reserve: 0.125, bound: 60 },
-      format: { slots: 1, reserve: 3, after: ["records"], bound: 60 },
-    },
-    times: "integrity\t100\t800\t8\nformat\t100\t50\t1\nrecords\t100\t1\t1\n",
-    before: (_own,memory) => {
-      assert.equal(writeCaseHistory(caseHistoryFile('integrity',memory),[
-        {key:caseMemoryKey({step:'integrity',backend:'',path:'@step'}),peak:peakFor(GiB)},
-      ]),undefined);
-    },
-    payload: `
-own=$2 gate=$(dirname "$0")
-case $1 in
-  integrity)
-    work() {
-      until [ -e "$own/format-ran" ]; do
-        bash "$gate/token.sh" --step -- node -e 'require("node:fs").writeFileSync(process.argv[1] + "/case-ran", "")' "$own" || exit 1
-      done
-    }
-    pids=
-    for worker in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do work & pids="$pids $!"; done
-    for pid in $pids; do wait "$pid" || exit 1; done ;;
-  records) exec node "$gate/until.mjs" "$own/case-ran" ;;
-  format) : > "$own/format-ran" ;;
-esac
-` });
-  assert.equal(result.status, 0, output);
-  assert.equal(summary.verdict, "green");
-  assert.ok(summary.memory.peak_bytes < 7 * GiB, `format's 3 GiB came from tokens returned, not beside four of them: ${summary.memory.peak_bytes}`);
-});
-
-// A later neighbour waits for the admitted run's next step to finish, then
-// receives its memory. Readiness files establish the order without deadlines.
-const NEIGHBOUR = `import { existsSync, watch, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const [ledger, observations, own, module] = process.argv.slice(1);
-const { reserve } = await import(module);
-const until = (dir, ready) => new Promise(resolve => { const watcher = watch(dir, () => { if (ready()) { watcher.close(); resolve(); } }); if (ready()) { watcher.close(); resolve(); } });
-await until(own, () => existsSync(join(own, "ask")));
-let last,reported=false;
-const publish=()=>{if(last && !reported && existsSync(join(own,'handoff-ready'))){reported=true;writeFileSync(join(own,'neighbour-decided'),String(last.admitted));}};
-const asked = reserve({ bytes: 6 * 2 ** 30, what: "neighbour" }, { env: { NTS_HOST_OBSERVATIONS: observations, NTS_MEMORY_LEDGER: ledger }, everyMs: 50,
-  observe: decision=>{last=decision;publish();} });
-asked.catch(()=>writeFileSync(join(own,'neighbour-decided'),'instrument failed'));
-await until(own,()=>existsSync(join(own,'handoff-ready')));
-// A cached admission still owns its memory. A cached refusal must instead
-// wait for a fresh decision made after the runner reached the handoff.
-if(last?.admitted)publish();
-const held=await asked;
-if (!existsSync(join(own, "records-ran"))) throw new Error("later neighbour ran before the admitted run's next step");
-held.release();
-`;
-
-for(const arm of ['before','after'] as const)test(`an admitted run grows before a later neighbour at the forced handoff (${arm})`, async t => {
-  // 10 GiB available, 2 kept for the system. The run holds 3 for format,
-  // which blocks the later neighbour's 6. Records then needs 8: growth keeps
-  // the run's admission place and takes exactly what is available. The
-  // neighbour receives its 6 once the admitted work releases its promise.
-  let neighbour: ReturnType<typeof spawn> | undefined;
-  let neighbourClosed:Promise<unknown[]>|undefined,neighbourOutput='';
-  t.after(() => { if (neighbour && neighbour.exitCode === null && neighbour.signalCode === null) neighbour.kill("SIGKILL"); });
-  const { result, summary, output } = memoryRun(t, {
-    steps: "format records", availableKiB: 10 * 2 ** 20,handoffBarrier:arm,
-    rows: { format: { slots: 1, reserve: 3, bound: 60 }, records: { slots: 1, reserve: 8, after: ["format"], bound: 60 } },
-    times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
-    payload: `
-case $1 in
-  format) : > "$2/ask"; exec node "$(dirname "$0")/until.mjs" "$2/memory/ledger/waiting" --entry ;;
-  records) : > "$2/records-ran" ;;
-esac
-`,
-    before: (own, memory) => {
-      const env: NodeJS.ProcessEnv = { ...fixtureEnvironment(t) };
-      delete env.NTS_MEMORY_RESERVATION;
-      neighbour = spawn(process.execPath, ["--input-type=module", "-e", NEIGHBOUR, memory.NTS_MEMORY_LEDGER, memory.NTS_HOST_OBSERVATIONS, own,
-        pathToFileURL(fileURLToPath(new URL("./memory-ledger.ts", import.meta.url))).href], { env, stdio: ['ignore','pipe','pipe'] });
-      neighbour.stdout!.on('data',part=>neighbourOutput+=String(part));neighbour.stderr!.on('data',part=>neighbourOutput+=String(part));
-      neighbourClosed=once(neighbour,'close');
-    },
-  });
-  assert.equal(result.status, 0, output);
-  assert.equal(summary.verdict, "green");
-  assert.equal(summary.memory.peak_bytes,8*GiB);
-  assert.deepEqual(await neighbourClosed,[arm==='before'?1:0,null],neighbourOutput);
-  if(arm==='before')assert.match(neighbourOutput,/later neighbour ran before the admitted run's next step/,'the retained before control fails for the handoff ordering');
-  else assert.doesNotMatch(neighbourOutput,/later neighbour ran before/);
-  t.diagnostic(JSON.stringify({arm,neighbour:arm==='before'?'admitted inside the unprotected handoff':'blocked until records completed'}));
-});
-
-// The landing check in the run's ledger: once the run's reservation has grown
-// to 4 GiB, another landing job reserves 3.5 beside it, and the landing check
-// asks for 2 at landing priority; once the run has given memory back, the
-// other job ends. It says how its request went, and gives the memory back.
-const LANDING = `import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const [ledger, observations, own, module] = process.argv.slice(1);
-const { reserve } = await import(module);
-const until = (dir, ready) => new Promise(resolve => { const watcher = watch(dir, () => { if (ready()) { watcher.close(); resolve(); } }); if (ready()) { watcher.close(); resolve(); } });
-const admitted = join(ledger, "admitted");
-mkdirSync(admitted, { recursive: true });
-const run = test => () => readdirSync(admitted).some(name => {
-  try { const entry = JSON.parse(readFileSync(join(admitted, name), "utf8")); return entry.what.startsWith("gate run ") && test(entry.bytes); } catch { return false; }
-});
-const options = { env: { NTS_HOST_OBSERVATIONS: observations, NTS_MEMORY_LEDGER: ledger }, everyMs: 50 };
-await until(admitted, run(bytes => bytes >= 4 * 2 ** 30));
-const other = await reserve({ bytes: 3.5 * 2 ** 30, what: "another landing job", priority: "landing" }, options);
-const lines = [];
-const asked = reserve({ bytes: 2 * 2 ** 30, what: "landing", priority: "landing" }, { ...options, report: line => lines.push(line) });
-await until(own, () => existsSync(join(own,"yield-observed")));
-await until(admitted, run(bytes => bytes < 4 * 2 ** 30));
-other.release();
-const held = await asked;
-writeFileSync(join(own, "landing-admitted"), lines.join("\\n") + "\\n");
-held.release();
-`;
-
-test("an outranked run starts no new steps and its started cohort drains after the higher admission", async t => {
-  // A full-check run whose eight integrity workers take a 1 GiB token the
-  // moment one comes back fills its reservation: 4 GiB, all the reading's
-  // 6.5 allow beside the 2 kept for the system. Another landing job's 3.5 are
-  // admitted beside them all the same, since the run promises a request that
-  // outranks it only what it uses and a margin (memory-ledger.ts); the
-  // landing check's 2 do not fit beside that job, and wait. Outranked, the
-  // run starts no new step and returns unused memory; its finite started
-  // cohort may finish cases. Each worker proves its final case starts after
-  // the landing admission, without requiring a later cached resume message.
-  let landing: ReturnType<typeof spawn> | undefined, fixture = "";
-  t.after(() => { if (landing && landing.exitCode === null && landing.signalCode === null) landing.kill("SIGKILL"); });
-  const { result, summary, output } = memoryRun(t, {
-    steps: "integrity", availableKiB: 6.5 * 2 ** 20, priority: "full-check", acknowledgeYield: true,
-    rows: { integrity: { elastic: true, slots: 8, min: 1, reserve: 1, bound: 60 } },
-    times: "integrity\t100\t800\t8\n",
-    payload: `
-own=$2 gate=$(dirname "$0")
-case $1 in
-  integrity)
-    work() {
-      until [ -e "$own/landing-admitted" ]; do
-        bash "$gate/token.sh" --step -- node -e 0 || exit 1
-      done
-      bash "$gate/token.sh" --step -- node -e 'const fs=require("node:fs"),path=require("node:path"),[own,worker]=process.argv.slice(1);if(!fs.existsSync(path.join(own,"landing-admitted")))throw Error("final case preceded landing admission");fs.writeFileSync(path.join(own,"final-"+worker),"after landing");' "$own" "$1"
-    }
-    pids=
-    for worker in 1 2 3 4 5 6 7 8; do work "$worker" & pids="$pids $!"; done
-    for pid in $pids; do wait "$pid" || exit 1; done ;;
-esac
-`,
-    before: (own, memory) => {
-      fixture = own;
-      assert.equal(writeCaseHistory(caseHistoryFile('integrity',memory),[
-        {key:caseMemoryKey({step:'integrity',backend:'',path:'@step'}),peak:peakFor(GiB)},
-      ]),undefined);
-      const env: NodeJS.ProcessEnv = { ...fixtureEnvironment(t) };
-      delete env.NTS_MEMORY_RESERVATION;
-      landing = spawn(process.execPath, ["--input-type=module", "-e", LANDING, memory.NTS_MEMORY_LEDGER, memory.NTS_HOST_OBSERVATIONS, own,
-        pathToFileURL(fileURLToPath(new URL("./memory-ledger.ts", import.meta.url))).href], { env, stdio: "inherit" });
-    },
-  });
-  assert.equal(result.status, 0, output);
-  assert.equal(summary.verdict, "green");
-  assert.deepEqual(await once(landing!, "exit"), [0, null], "the landing check had its memory and gave it back");
-  // The wait the ledger reports to the landing check: the run's look at the
-  // queue, once a second, and its give-back.
-  const told = readFileSync(join(fixture, "landing-admitted"), "utf8");
-  assert.match(told, /^memory: landing waits for 2\.0 GiB \(landing\): /m);
-  assert.match(told, /^memory: landing admitted with 2\.0 GiB after \d+ s$/m);
-  assert.match(output, /memory: a request of higher priority than the run's waits in the ledger: the run starts no new steps and gives back what it does not use/);
-  for(let worker=1;worker<=8;worker++)assert.equal(readFileSync(join(fixture,'final-'+worker),'utf8'),'after landing','every final child observes the actual higher admission');
-  assert.ok(summary.memory.outranked >= 1 && summary.memory.shrinks >= 1, JSON.stringify(summary.memory));
-  assert.equal(summary.memory.priority, "full-check");
-});
-
-test("a step's charged peak sizes its next run, and a step that held more than it reserved is over", t => {
-  // format reserves 128 MiB and holds 300: a child it started holds them as
-  // its main process ends, and the run samples what still runs then. records,
-  // never measured here, reserves the largest of its kind, and copies the
-  // run's ledger entry while the run holds it.
+test("a step's charged peak is measured for its next run, and a step never measured is named", t => {
+  // format holds 300 MiB: a child it started holds them as its main process
+  // ends, and the run samples what still runs then. records was never measured here.
   const { result, summary, step, output, history, canonical } = memoryRun(t, {
     liveResident:true, steps: "format records", availableKiB: 16 * 2 ** 20,
-    rows: { format: { slots: 1, reserve: 0.125, bound: 120 }, records: { slots: 1, after: ["format"], bound: 120 } },
+    rows: { format: { slots: 1, peak: 0.1, bound: 120 }, records: { slots: 1, after: ["format"], bound: 120 } },
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 own=$2
@@ -765,40 +460,34 @@ case $1 in
   format)
     python3 -c 'import signal, sys; held = bytes([1]) * (300 * 2 ** 20); open(sys.argv[1], "w").close(); signal.pause()' "$own/held" &
     exec node "$(dirname "$0")/until.mjs" "$own/held" ;;
-  records) cat "$NTS_MEMORY_LEDGER/admitted/$NTS_MEMORY_RESERVATION.json" > "$own/entry.json" ;;
+  records) echo "job $NTS_MACHINE_JOB" ;;
 esac
 ` });
   assert.equal(result.status, 0, output);
-  assert.equal(summary.verdict, "green", "a step over its reservation is told, never failed");
+  assert.equal(summary.verdict, "green", "a step past its measured peak is measured again, never failed");
   const format = step("format"), records = step("records");
-  assert.ok(format.memory.peak_bytes! >= 300 * MiB, `format's peak, on the ledger's basis: ${format.memory.peak_bytes}`);
-  assert.deepEqual([format.memory.reserved_bytes, format.memory.over, format.memory.basis], [128 * MiB, true, "measured"]);
-  assert.deepEqual([records.memory.reserved_bytes, records.memory.over, records.memory.basis], [128 * MiB, false, "largest"]);
-  assert.match(output, /memory(?:\x1b\[0m)?: format held \d+\.\d MiB, past its 128\.0 MiB reservation/);
-  assert.match(output, /OVER +format +held/);
-  assert.deepEqual([summary.memory.over, summary.memory.unmeasured], [["format"], ["records"]]);
-  const entry = JSON.parse(readFileSync(join(dirname(history), "../../entry.json"), "utf8")) as { what: string; unmeasured?: string[] };
-  assert.match(entry.what, /^gate run /);
-  assert.deepEqual(entry.unmeasured, ["records"], "the run's entry names the steps it sized without a measurement");
+  assert.ok(format.memory.peak_bytes! >= 300 * MiB, `format's peak, on the history's basis: ${format.memory.peak_bytes}`);
+  assert.deepEqual([format.memory.measured_peak_bytes, records.memory.measured_peak_bytes], [Math.floor(0.1 * GiB), null]);
+  assert.equal(records.memory.bound_bytes, unmeasuredLimit(32 * GiB - 2 * GiB) - unmeasuredLimit(32 * GiB - 2 * GiB) % 4096, "never measured: the widest step's share bounds it");
+  assert.deepEqual(summary.memory.unmeasured, ["records"]);
+  assert.match(readFileSync(records.log, "utf8"), /^job [0-9a-f-]{36}$/m, "a step's tools run inside the run's started job");
   if (!canonical) return;
-  // The next run in this target reserves by what this one held.
+  // The next run in this target is measured by what this one held.
   const kept = readCostHistory(history).steps.get("format")!.memory!;
   assert.equal(kept.peaks.length, 2);
   assert.equal(kept.peaks[1], format.memory.peak_bytes);
-  assert.ok(peakReservation(kept.peaks) >= 375 * MiB, `${peakReservation(kept.peaks)}`);
+  assert.ok(measuredPeak(kept.peaks) >= 300 * MiB);
   assert.equal(readCostHistory(history).steps.get("records")!.memory!.unit, "step", "records is measured now");
 });
 
-test("a narrow census step with no history passes a case that needs more than its share but fits one worker's own cap", t => {
-  // A 3 GiB machine, 2 of them kept for the system, and ten slots: one
-  // slot's share of the 1 GiB the ledger can give is 102 MiB, and with
-  // nothing measured format reserves that, so twice its reservation is 205.
-  // Its one case, run alone as a serial census case, holds 750 MiB, which
-  // fits a worker's own 1 GiB cap: the census aggregate is never below that
-  // cap, so the case passes here as in a tree whose history knew it.
+test("a narrow census step with no history passes a case that fits one worker's own cap", t => {
+  // A 3 GiB machine and ten slots: format was never measured here, so its
+  // runaway bound is the widest step's share. Its one case, run alone as a
+  // serial census case, holds 750 MiB, which fits a worker's own 1 GiB cap:
+  // the census aggregate is never below that cap, so the case passes here as
+  // in a tree whose history knew it.
   const { result, summary, step, output } = memoryRun(t, {
     liveResident:true, steps: "format", availableKiB: 3 * 2 ** 20, totalKiB: 3 * 2 ** 20,
-    acknowledgeCharge: 700 * MiB,
     rows: { format: { slots: 1, bound: 300 } },
     owned: { NTS_CENSUS_MEMORY_CAP_KB: String(2 ** 20) },
     times: "format\t100\t20\t1\n",
@@ -808,41 +497,37 @@ case $1 in
 esac
 `,
     before: own => {
-      const fifo = join(own, "charge-observed");
-      assert.equal(spawnTest("mkfifo", [fifo], { encoding: "utf8" }).status, 0);
       writeFileSync(join(own, "repo/tooling/gate/census-case.ts"), `import { compileSync, serialRun } from ${JSON.stringify(new URL("../census/worker-memory.ts", import.meta.url).href)};
 const cap = Number(process.env.NTS_CENSUS_MEMORY_CAP_KB);
 await serialRun({ memoryCapKb: cap });
-const held = compileSync({ memoryCapKb: cap }, "python3", ["-c", "import sys; held = bytes([1]) * (750 * 2 ** 20); open(sys.argv[1]).read(); print(len(held))", ${JSON.stringify(fifo)}], { encoding: "utf8" });
+const held = compileSync({ memoryCapKb: cap }, "python3", ["-c", "held = bytes([1]) * (750 * 2 ** 20); print(len(held))"], { encoding: "utf8" });
 if (held.status !== 0 || held.memoryKilled) throw new Error("the case did not run to its end: " + held.stderr);
 `);
     },
   });
   assert.equal(result.status, 0, output);
   assert.equal(summary.verdict, "green", JSON.stringify(step("format")));
-  const format = step("format");
-  assert.equal(format.memory.basis, "share");
-  assert.equal(format.memory.reserved_bytes, Math.floor(GiB / 10));
-  assert.equal(format.memory.over, true, "it held more than its share, and its next run reserves by it");
+  assert.equal(step("format").memory.measured_peak_bytes, null);
 });
 
-test("an unmeasured step reserves at most the widest step's share, half of what the ledger can give", t => {
-  // 32 GiB, 30 of them the ledger can give, and ten slots: an unmeasured
-  // eight-slot step's share would be 24 GiB; it reserves 15.
+test("an unmeasured step is bounded at the widest step's share, half of what the machine could give the run; a measured one at twice its peak", t => {
+  // 32 GiB, 30 of them the run could ever have: an unmeasured step's runaway
+  // bound is 15; format, measured at 3 GiB, is bounded at 6.
   const { result, summary, step, output } = memoryRun(t, {
-    steps: "format", availableKiB: 20 * 2 ** 20,
-    rows: { format: { slots: 8, min: 1, bound: 60 } },
-    times: "format\t100\t20\t1\n",
+    steps: "format records", availableKiB: 20 * 2 ** 20,
+    rows: { format: { slots: 8, min: 1, peak: 3, bound: 60 }, records: { slots: 1, bound: 60 } },
+    times: "format\t100\t20\t1\nrecords\t100\t20\t1\n",
     payload: ":\n",
   });
   assert.equal(result.status, 0, output);
   assert.equal(summary.verdict, "green");
-  assert.deepEqual([step("format").memory.reserved_bytes, step("format").memory.basis], [15 * GiB, "share"]);
+  assert.equal(step("format").memory.bound_bytes, 6 * GiB);
+  assert.equal(step("records").memory.bound_bytes, 15 * GiB);
 });
 
-// A step's slice bounds only a runaway, and its grant grows while it runs, for
-// the ledger's accounting (run.mjs, "Memory"). Each fake step below fills real
-// memory, so each test's sizes are small; the kernel enforces every bound.
+// A step's slice bounds only a runaway (run.mjs, "Memory"). Each fake step
+// below fills real memory, so each test's sizes are small; the kernel
+// enforces every bound.
 const fill = (gibibytes: number, chunks: number) => `exec node -e 'const held = []; for (let i = 0; i < ${chunks}; i++) held.push(Buffer.alloc(Math.round(${gibibytes} * 2 ** 30 / ${chunks}), 1)); console.log(held.length)'`;
 
 for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${priority} run carries its OOM score into its production step scope`, t => {
@@ -850,7 +535,7 @@ for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${pr
   // each real runner must apply its own priority before launching its scope.
   const { result, summary, step, output } = memoryRun(t, {
     steps: "format", priority, oomScore: OOM_SCORE.landing, availableKiB: 16 * 2 ** 20,
-    rows: { format: { slots: 1, reserve: 0.25, bound: 120 } },
+    rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
     times: "format\t100\t20\t1\n",
     payload: 'echo "oom_score_adj $(cat /proc/self/oom_score_adj)"\n',
   });
@@ -860,17 +545,15 @@ for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${pr
   assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(step("format").log, "utf8"))?.[1]), OOM_SCORE[priority]);
 });
 
-test("a step that fills past its grant, under its runaway bound, is never throttled and passes, its grant grown for the ledger", t => {
-  // format reserves 256 MiB, as its history says, and fills 1 GiB at once:
-  // under the 1.25 GiB runaway bound of its grant nothing holds it, and the
-  // run grows its grant from the reservation's slack, then by a growth of
-  // the reservation. Its processes carry the run's agent OOM score, or the
-  // higher one this test inherited: a score is only ever raised, so inside
-  // the full check's unit (500) the run keeps 500.
+test("a step that fills past its measured peak, under its runaway bound, is never throttled and passes", t => {
+  // format was measured at 256 MiB and fills 1 GiB at once: under its runaway
+  // bound (twice its peak, at least a block) nothing holds it. Its processes
+  // carry the run's agent OOM score, or the higher one this test inherited: a
+  // score is only ever raised, so inside the full check's unit (500) the run keeps 500.
   const inherited = Number(readFileSync("/proc/self/oom_score_adj", "utf8"));
-  const { result, summary, step, output } = memoryRun(t, {
+  const { result, step, output } = memoryRun(t, {
     liveResident:true, acknowledgeCharge:GiB, steps: "format", availableKiB: 16 * 2 ** 20,
-    rows: { format: { slots: 1, reserve: 0.25, bound: 120 } },
+    rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
     times: "format\t100\t20\t1\n",
     before:own=>{assert.equal(spawnTest("mkfifo",[join(own,"charge-observed")],{encoding:"utf8"}).status,0);},
     payload: `\ncase $1 in\n  format) echo "oom_score_adj $(cat /proc/self/oom_score_adj)"; exec node -e 'const fs=require("node:fs"),held=Buffer.alloc(2**30,1);fs.readFileSync(process.argv[1]);console.log(held.length)' "$2/charge-observed" ;;\nesac\n`,
@@ -878,11 +561,8 @@ test("a step that fills past its grant, under its runaway bound, is never thrott
   assert.equal(result.status, 0, output);
   const format = step("format");
   assert.equal(format.verdict, "PASS", JSON.stringify(format));
-  assert.ok(format.memory.grown_bytes > 0 && format.memory.grant_bytes > format.memory.reserved_bytes, JSON.stringify(format.memory));
-  assert.ok(format.memory.bound_bytes >= 1.25 * GiB, JSON.stringify(format.memory));
+  assert.ok(format.memory.peak_bytes! >= GiB && format.memory.bound_bytes > format.memory.peak_bytes!, JSON.stringify(format.memory));
   assert.equal(format.memory.killed, 0);
-  assert.equal(summary.memory.steps_grown, 1);
-  assert.match(output, /-- format: memory grown by .* to .* \(charge /);
   assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(format.log, "utf8"))?.[1]), Math.max(inherited, OOM_SCORE.agent));
 });
 
@@ -892,7 +572,7 @@ test("a step past its runaway bound is killed there and held as memory pressure,
   // kernel kills it at its bound.
   const { result, summary, step, output } = memoryRun(t, {
     liveResident:true, steps: "format", availableKiB: 3 * 2 ** 20, totalKiB: 3 * 2 ** 20,
-    rows: { format: { slots: 1, reserve: 0.25, bound: 120 } },
+    rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
     times: "format\t100\t20\t1\n",
     payload: `\ncase $1 in\n  format) ${fill(2, 1)} ;;\nesac\n`,
   });
@@ -901,109 +581,10 @@ test("a step past its runaway bound is killed there and held as memory pressure,
   assert.equal(format.verdict, "INSTRUMENT", JSON.stringify(format));
   assert.equal(format.instrument?.kind, "memory-pressure");
   assert.match(format.reason ?? "", /^memory: the kernel killed \d+ process\(es\) of the step at its runaway bound of 1\.0 GiB/);
-  assert.ok(format.memory.killed > 0, JSON.stringify(format.memory));
+  assert.ok(format.memory.killed! > 0, JSON.stringify(format.memory));
   assert.equal(summary.memory.steps_killed, 1);
   assert.notEqual(summary.verdict, "green");
 });
-test("an elastic step's held tokens are its unit's alone exactly as before sizes, and each sized one counts at its size", () => {
-  for (const unit of [1, 268435456, 2537553920]) for (let tokens = 0; tokens <= 6; tokens++) {
-    assert.ok(Object.is(elasticHeldBytes(tokens, undefined, unit), tokens * unit), `${tokens} of ${unit}`);
-    assert.ok(Object.is(elasticHeldBytes(tokens, { count: 0, bytes: 0 }, unit), tokens * unit));
-  }
-  assert.equal(elasticHeldBytes(3, { count: 2, bytes: 300 * MiB }, GiB), GiB + 300 * MiB);
-});
-
-test("a case's peaks are kept, by its key, and it reserves as a unit does; a case never measured reserves nothing of its own", t => {
-  const own = testScratch(t, "case-history"), env = { NTS_GATE_COSTS_DIR: join(own, "costs") };
-  mkdirSync(env.NTS_GATE_COSTS_DIR);
-  const file = caseHistoryFile("program-oracles", env);
-  const key=(path:string)=>caseMemoryKey({step:'program-oracles',backend:'node',path});
-  assert.equal(file, join(own, "costs", "cases-v2", "program-oracles.json"));
-  assert.equal(readCaseHistory(file).size, 0);
-  for (let run = 1; run <= KEPT_PEAKS + 1; run++)
-    assert.equal(writeCaseHistory(file, [{ key: key("benchmarks/cases/heavy"), peak: run * GiB }, { key: key("tests/programs/light"), peak: 140 * MiB }]), undefined);
-  const history = readCaseHistory(file);
-  assert.deepEqual(history.get(key("benchmarks/cases/heavy")), Array.from({ length: KEPT_PEAKS }, (_, i) => (i + 2) * GiB), "the last few, oldest first");
-  assert.equal(caseReservation(history,key("benchmarks/cases/heavy")), peakReservation([(KEPT_PEAKS + 1) * GiB]));
-  assert.equal(caseReservation(history,key("tests/programs/light")), peakReservation([140 * MiB]));
-  assert.equal(caseReservation(history,key("tests/programs/new")), undefined);
-  assert.equal(JSON.parse(readFileSync(file,'utf8')).version,2);
-  writeFileSync(file, '{"version":1,"cases":{"x":[-1]}}');
-  assert.equal(readCaseHistory(file).size, 0, "a corrupt history is an empty one");
-});
-
-test('version-one oracle subject history migrates to composite keys and retains converging measured peaks',t=>{
-  const root=testScratch(t,'case-history-migration'),file=join(root,'program-oracles.json'),subject='tests/programs/example';
-  const key=caseMemoryKey({step:'program-oracles',backend:'node',path:subject});
-  writeFileSync(file,JSON.stringify({version:1,cases:{[subject]:[600*MiB],[key]:[300*MiB]}}));
-  const history=readCaseHistory(file);
-  assert.equal(history.has(subject),false);assert.deepEqual(history.get(key),[300*MiB,600*MiB]);
-  assert.equal(caseReservation(history,key),peakReservation([600*MiB]));
-  assert.equal(writeCaseHistory(file,[{key,peak:400*MiB}]),undefined);
-  const recorded=JSON.parse(readFileSync(file,'utf8'));
-  assert.equal(recorded.version,2);assert.deepEqual(Object.keys(recorded.cases),[key]);
-  assert.deepEqual(readCaseHistory(file).get(key),[300*MiB,600*MiB,400*MiB]);
-  assert.equal(caseReservation(readCaseHistory(file),key),peakReservation([600*MiB]));
-});
-
-test('an older writer cannot overwrite the version-two case history namespace',t=>{
-  const root=testScratch(t,'case-history-old-writer'),env={NTS_GATE_COSTS_DIR:root};
-  const file=caseHistoryFile('program-oracles',env),legacy=join(root,'cases','program-oracles.json');
-  const subject='tests/programs/example',key=caseMemoryKey({step:'program-oracles',backend:'node',path:subject});
-  mkdirSync(dirname(legacy));
-  const old=JSON.stringify({version:1,cases:{[subject]:[600*MiB]}})+'\n';writeFileSync(legacy,old);
-  assert.deepEqual(readCaseHistory(file).get(key),[600*MiB]);
-  assert.equal(writeCaseHistory(file,[{key,peak:400*MiB}]),undefined);
-  assert.equal(readFileSync(legacy,'utf8'),old,'the migration leaves the old candidate its own file');
-  writeFileSync(legacy,JSON.stringify({version:1,cases:{[subject]:[100*MiB]}}));
-  assert.deepEqual(readCaseHistory(file).get(key),[600*MiB,400*MiB]);
-  writeFileSync(file,'invalid');
-  assert.equal(readCaseHistory(file).size,0,'a present v2 file never falls back to stale v1');
-});
-
-test("a sized token is answered once its step's slice can hold it: its runaway bound follows its held tokens' sizes", t => {
-  // integrity's unit is 256 MiB; its worker asks for a 1 GiB token and then a
-  // 512 MiB one, and reads its slice's MemoryMax as each is answered.
-  const tokens = new URL("./tokens.mjs", import.meta.url).href;
-  let fixture = "";
-  const { result, step, output } = memoryRun(t, {
-    steps: "integrity", availableKiB: 16 * 2 ** 20,
-    rows: { integrity: { elastic: true, slots: 2, min: 1, reserve: 0.25, bound: 60 } },
-    times: "integrity\t100\t20\t2\n",
-    before: (own,memory) => {
-      fixture = own;
-      assert.equal(writeCaseHistory(caseHistoryFile('integrity',memory),[
-        {key:caseMemoryKey({step:'integrity',backend:'',path:'tests/fixture/first'}),peak:peakFor(GiB)},
-        {key:caseMemoryKey({step:'integrity',backend:'',path:'tests/fixture/second'}),peak:peakFor(GiB/2)},
-      ]),undefined);
-    },
-    payload: `
-case $1 in
-  integrity) exec node --input-type=module -e '
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-const { acquireToken } = await import(process.argv[1]);
-const slice = join("/sys/fs/cgroup", dirname(readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/, "")));
-const high = () => Number(readFileSync(join(slice, "memory.max"), "utf8"));
-const first = await acquireToken({project:"tests/fixture/first"}), atFirst = high();
-const second = await acquireToken({project:"tests/fixture/second"}), atSecond = high();
-writeFileSync(process.argv[2] + "/highs.json", JSON.stringify([atFirst, atSecond]));
-first(); second();
-' ${JSON.stringify(tokens)} "$2" ;;
-esac
-`,
-  });
-  assert.equal(result.status, 0, output);
-  assert.equal(step("integrity").verdict, "PASS", output);
-  const [atFirst, atSecond] = JSON.parse(readFileSync(join(fixture, "highs.json"), "utf8")) as [number, number];
-  // The runaway bound of a grant: the grant and a block or a quarter of it,
-  // or twice what it was measured to hold, whichever is more.
-  const bound = (grant: number) => Math.max(grant + Math.max(GiB, grant / 4), 2 * grant / RESERVATION_PER_PEAK);
-  assert.equal(atFirst, bound(GiB), `its 1 GiB token's bound at its answer, not its 256 MiB unit's: ${atFirst}`);
-  assert.equal(atSecond, bound(1.5 * GiB), `both its tokens' sizes: ${atSecond}`);
-});
-
-
 test('the CPU instrument migration keeps memory peaks but resets legacy CPU and summary seeds',t=>{
   const root=testScratch(t,'cpu-epoch'),file=join(root,'steps.json'),summary=join(root,'summary.json');
   const memory={unit:'step',peaks:[1000]};
@@ -1023,7 +604,7 @@ test('the CPU instrument migration keeps memory peaks but resets legacy CPU and 
 test('the runner never classifies an accounting switch as a CPU regression',t=>{
   for(const measure of [GNU_CPU_MEASURE,STEP_CPU_MEASURE]){
     const {result,summary,output}=memoryRun(t,{steps:'format',availableKiB:16*2**20,
-      rows:{format:{slots:1,reserve:1,bound:60}},times:`format\t100\t1\t1\t${measure}\n`,payload:'exit 0',owned:{NTS_GATE_TIME_STRICT:'1'},
+      rows:{format:{slots:1,peak:1,bound:60}},times:`format\t100\t1\t1\t${measure}\n`,payload:'exit 0',owned:{NTS_GATE_TIME_STRICT:'1'},
       before:(_own,memory)=>{const packet=JSON.parse(readFileSync(memory.NTS_HOST_OBSERVATIONS,'utf8'));packet.cpu={kind:'fixed',default:{usageUsec:100_000_000,userUsec:90_000_000,systemUsec:10_000_000}};writeFileSync(memory.NTS_HOST_OBSERVATIONS,JSON.stringify(packet));}});
     assert.equal(result.status,measure===STEP_CPU_MEASURE?1:0,output);
     assert.equal(summary.verdict,measure===STEP_CPU_MEASURE?'red':'green');
