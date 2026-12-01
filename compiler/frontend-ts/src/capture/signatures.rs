@@ -58,13 +58,9 @@ impl<'p> Capture<'p, '_> {
         Ok(id)
     }
 
-    fn ambient_callee_reference(&self, call: NodeId) -> Option<&nts_semantic_schema::AmbientValue> {
-        if self.snapshot.ambient_values.is_empty() {
-            return None;
-        }
-        let mut callee = *self.snapshot.nodes[call.0 as usize].children.first()?;
+    fn through_value_wrappers(&self, mut expression: NodeId) -> Option<NodeId> {
         while matches!(
-            self.snapshot.nodes[callee.0 as usize].kind,
+            self.snapshot.nodes[expression.0 as usize].kind,
             NodeKind::Syntax(
                 syntax::PARENTHESIZED_EXPRESSION
                     | syntax::AS_EXPRESSION
@@ -73,14 +69,30 @@ impl<'p> Capture<'p, '_> {
                     | syntax::SATISFIES_EXPRESSION
             )
         ) {
-            let outer = &self.snapshot.nodes[callee.0 as usize];
-            callee = *if outer.kind == NodeKind::Syntax(syntax::TYPE_ASSERTION_EXPRESSION) {
+            let outer = &self.snapshot.nodes[expression.0 as usize];
+            expression = *if outer.kind == NodeKind::Syntax(syntax::TYPE_ASSERTION_EXPRESSION) {
                 outer.children.last()?
             } else {
                 outer.children.first()?
             };
         }
-        self.snapshot.ambient_values.get(&callee)
+        Some(expression)
+    }
+
+    fn ambient_member_receiver(&self, access: NodeId) -> Option<NodeId> {
+        let mut expression = access;
+        while let NodeKind::Syntax(
+            syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION,
+        ) = self.snapshot.nodes[expression.0 as usize].kind
+        {
+            expression = self.through_value_wrappers(
+                *self.snapshot.nodes[expression.0 as usize]
+                    .children
+                    .first()?,
+            )?;
+        }
+        (expression != access && self.snapshot.ambient_values.contains_key(&expression))
+            .then_some(expression)
     }
 
     /// The checked signature still describes arguments and results. Its
@@ -110,6 +122,61 @@ impl<'p> Capture<'p, '_> {
             }
         }
         None
+    }
+
+    fn ambient_static_callee(
+        &self,
+        member: nts_semantic_schema::SymbolId,
+        original: Option<native::Node<'p>>,
+    ) -> Option<native::Node<'p>> {
+        let declarations = &self.snapshot.symbols[member.0 as usize].declarations;
+        if original
+            .and_then(|node| self.nodes.get(&node))
+            .is_some_and(|node| declarations.contains(node))
+        {
+            return original;
+        }
+        declarations.iter().copied().find_map(|id| {
+            (self.snapshot.nodes[id.0 as usize].kind
+                == NodeKind::Syntax(syntax::METHOD_DECLARATION))
+            .then(|| self.native_nodes[id.0 as usize])
+            .flatten()
+        })
+    }
+
+    fn runtime_callee(
+        &mut self,
+        call: NodeId,
+        original: Option<native::Node<'p>>,
+        construct: bool,
+    ) -> Option<native::Node<'p>> {
+        if self.snapshot.ambient_values.is_empty() {
+            return original;
+        }
+        let Some(callee) = self.snapshot.nodes[call.0 as usize]
+            .children
+            .first()
+            .and_then(|&node| self.through_value_wrappers(node))
+        else {
+            return original;
+        };
+        if let Some(member) = self.snapshot.ambient_static_members.get(&callee) {
+            return member
+                .filter(|_| !construct)
+                .and_then(|member| self.ambient_static_callee(member, original));
+        }
+        if !construct && let Some(value) = self.snapshot.ambient_values.get(&callee) {
+            return self.ambient_function_callee(value);
+        }
+        // A computed element can resolve a call signature without having a
+        // literal member key. That signature cannot certify static dispatch.
+        if self.ambient_member_receiver(callee).is_some()
+            && original.is_some_and(|node| node.attributes().modifiers.static_)
+        {
+            self.snapshot.ambient_static_members.insert(callee, None);
+            return None;
+        }
+        original
     }
 
     pub(super) fn capture_calls_and_constants(&mut self) -> Result<(), SnapshotError> {
@@ -142,21 +209,14 @@ impl<'p> Capture<'p, '_> {
                 )
             ) && let Some(signature) = node.resolved_signature()
             {
-                let target = match self.ambient_callee_reference(id) {
-                    Some(value) if kind != NodeKind::Syntax(syntax::NEW_EXPRESSION) => {
-                        self.ambient_function_callee(value)
-                    }
-                    _ => signature.declaration(),
-                };
+                let construct = kind == NodeKind::Syntax(syntax::NEW_EXPRESSION);
+                let target = self.runtime_callee(id, signature.declaration(), construct);
                 let callee = target.and_then(|node| self.nodes.get(&node).copied());
                 let declaration = target
                     .map(|node| self.declaration_site(node))
                     .transpose()?
                     .flatten();
-                let signature = self.intern_signature(
-                    signature,
-                    kind == NodeKind::Syntax(syntax::NEW_EXPRESSION),
-                )?;
+                let signature = self.intern_signature(signature, construct)?;
                 self.snapshot.call_targets.insert(
                     id,
                     CallTarget {

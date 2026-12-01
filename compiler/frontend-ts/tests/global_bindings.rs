@@ -143,6 +143,59 @@ fn merged_ambient_declarations_keep_every_site_and_only_their_real_meaning() {
     );
 }
 
+#[test]
+fn commonjs_namespace_imports_keep_their_lexical_binding() {
+    use nts_semantic_schema::AmbientAccess;
+
+    let project = Project::new(
+        "commonjs-ambient-import",
+        r#"
+import * as supplier from "./supplier.js";
+import { value as NaN } from "./supplier.js";
+type Supplier = typeof supplier;
+namespace Subject {
+    declare const supplier: Supplier;
+    declare const NaN: number;
+    export function read(): number { return supplier.value; }
+    export function builtin(): boolean { return Number.isNaN(NaN); }
+}
+export function control(): number { return supplier.value + NaN; }
+export function readSource(): number { return Subject.read(); }
+export function readGlobal(): boolean { return Subject.builtin(); }
+"#,
+    );
+    project.write("package.json", r#"{"type":"commonjs"}"#);
+    project.write("supplier.ts", "export const value = 71;");
+    project.write("tsconfig.json", r#"{"compilerOptions":{"strict":true,"target":"esnext","module":"nodenext","moduleResolution":"nodenext","types":[],"noEmit":true},"include":["*.ts"]}"#);
+
+    let snapshot = project.capture();
+    assert_eq!(snapshot.ambient_values.len(), 2);
+    for (node, value) in &snapshot.ambient_values {
+        let AmbientAccess::Read(supplier) = value.access else {
+            panic!("expected an emitting supplier: {value:?}");
+        };
+        assert_eq!(snapshot.nodes[node.0 as usize].symbol, Some(supplier));
+        let supplier = &snapshot.symbols[supplier.0 as usize];
+        match supplier.name {
+            PropertyKey::Name(ref name) if name == "supplier" => {
+                let module = supplier
+                    .aliased
+                    .expect("the emitted import is a module alias");
+                assert!(
+                    snapshot.symbols[module.0 as usize]
+                        .flags
+                        .contains(SymbolFlags::MODULE)
+                );
+            }
+            PropertyKey::Name(ref name) if name == "NaN" => {
+                assert!(scope(supplier).0);
+                assert!(supplier.aliased.is_none());
+            }
+            ref name => panic!("unexpected supplier {name:?}"),
+        }
+    }
+}
+
 const WHOLE: &str = "export function whole(n: number): boolean { return Number.isInteger(n); }\n";
 
 /// `Number.isInteger` reaches `NumberConstructor`, whose checked constructor

@@ -1113,11 +1113,14 @@ impl<'s> File<'s> {
         ))
     }
     pub(crate) fn keeps_es_import_bindings(self) -> bool {
-        let format = self
-            .project
-            .program
-            .get_emit_module_format_of_file(self.native_source());
+        let format = self.emit_module_format();
         format.is_non_node_esm() || format == tsrs_core::ModuleKind::PRESERVE
+    }
+
+    fn emit_module_format(self) -> tsrs_core::ModuleKind {
+        self.project
+            .program
+            .get_emit_module_format_of_file(self.native_source())
     }
 
     pub(crate) fn preserves_const_enums(self) -> bool {
@@ -1142,9 +1145,17 @@ impl<'s> File<'s> {
             {
                 return false;
             }
-        } else if !self.keeps_es_import_bindings() {
-            // CommonJS and other lowered module formats can rewrite ordinary
-            // import references to a generated module receiver.
+        } else if !(self.keeps_es_import_bindings()
+            || declaration.kind() == Kind::NamespaceImport
+                && matches!(
+                    self.emit_module_format(),
+                    tsrs_core::ModuleKind::COMMON_JS
+                        | tsrs_core::ModuleKind::AMD
+                        | tsrs_core::ModuleKind::UMD
+                ))
+        {
+            // The CommonJS transform keeps a local for a namespace import.
+            // Default and named imports refer to the generated module receiver.
             return false;
         }
         let source = self.native_source();

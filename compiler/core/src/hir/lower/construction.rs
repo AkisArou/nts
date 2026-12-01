@@ -93,10 +93,27 @@ impl FuncBuilder<'_> {
             return Ok(());
         }
         let mut root = self.through_assertions(at);
-        while let Some((object, _)) = self.member_access(root) {
-            root = self.through_assertions(object);
+        let mut unresolved_member = None;
+        while matches!(
+            self.kind_of(root),
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+        ) {
+            if self.snapshot.ambient_static_members.get(&root) == Some(&None) {
+                unresolved_member = Some(root);
+            }
+            let Some(&receiver) = self.children(root).first() else {
+                break;
+            };
+            root = self.through_assertions(receiver);
         }
-        self.check_ambient_value(root)
+        self.check_ambient_value(root)?;
+        if let Some(member) = unresolved_member {
+            return Err(self.unsupported(
+                member,
+                "a static member of an erased ambient without a supported runtime target",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn check_ambient_value(&self, at: NodeId) -> Result<(), Diagnostic> {

@@ -343,6 +343,14 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn names_a_property(&self, id: NodeId) -> bool {
+        if self
+            .snapshot
+            .ambient_static_members
+            .get(&id)
+            .is_some_and(Option::is_some)
+        {
+            return true;
+        }
         match self.kind_of(id) {
             // A module's member is not one: there is no receiver, so a call
             // through it is a plain call and an access is a plain name. Saying

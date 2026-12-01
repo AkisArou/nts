@@ -199,6 +199,11 @@ pub struct SemanticSnapshot {
     pub nodes: Vec<NodeRecord>,
     /// The exceptional value references whose checker binding is erased.
     pub ambient_values: std::collections::BTreeMap<NodeId, AmbientValue>,
+    /// Static accesses through erased ambient receivers. A resolved access
+    /// names the runtime member in both the access and member node. An absent
+    /// member means the type selected a static but the receiver supplies no
+    /// authenticated static identity.
+    pub ambient_static_members: std::collections::BTreeMap<NodeId, Option<SymbolId>>,
     /// Index signatures of a type — `[key: string]: T`.
     ///
     /// The single fact that decides representation: a type with an index
@@ -1657,6 +1662,32 @@ impl SemanticSnapshot {
                 )));
             }
         }
+        for (&access, &member) in &self.ambient_static_members {
+            self.check_node(access.0)?;
+            let node = &self.nodes[access.0 as usize];
+            if let Some(member) = member {
+                check(member.0, "ambient static member", self.symbols.len())?;
+            }
+            if !matches!(
+                node.kind,
+                NodeKind::Syntax(
+                    crate::syntax::PROPERTY_ACCESS_EXPRESSION
+                        | crate::syntax::ELEMENT_ACCESS_EXPRESSION
+                )
+            ) || member.is_some_and(|symbol| {
+                node.symbol != Some(symbol)
+                    || node
+                        .children
+                        .last()
+                        .and_then(|key| self.nodes.get(key.0 as usize))
+                        .and_then(|key| key.symbol)
+                        != Some(symbol)
+            }) {
+                return Err(SnapshotError::Project(
+                    "invalid ambient static access".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1940,6 +1971,7 @@ impl SemanticSnapshot {
             signatures,
             nodes,
             ambient_values,
+            ambient_static_members,
             index_signatures,
             base_types,
             type_arguments,
@@ -1965,6 +1997,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, signatures)?;
         encode(&mut bytes, nodes)?;
         encode(&mut bytes, ambient_values)?;
+        encode(&mut bytes, ambient_static_members)?;
         encode(&mut bytes, diagnostics)?;
         encode(&mut bytes, &by_key(index_signatures))?;
         encode(&mut bytes, &by_key(base_types))?;

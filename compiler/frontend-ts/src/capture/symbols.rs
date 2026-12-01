@@ -133,6 +133,7 @@ impl<'p> Capture<'p, '_> {
     pub(super) fn resolve_symbols(&mut self) -> Result<(), SnapshotError> {
         // The vector is arena/visitor order. The identity map is never iterated
         // to choose which symbol gets the next serialized ID.
+        let mut static_members = Vec::new();
         for index in 0..self.native_nodes.len() {
             if !self.queries[index].symbols {
                 continue;
@@ -148,6 +149,7 @@ impl<'p> Capture<'p, '_> {
                 };
                 let declaration = self.intern_symbol(ambient)?;
                 self.snapshot.nodes[index].symbol = Some(declaration);
+                let mut runtime = None;
                 let access = match reference {
                     AmbientReference::Read => match node.ambient_supplier(ambient) {
                         None => AmbientAccess::Unbound,
@@ -161,6 +163,7 @@ impl<'p> Capture<'p, '_> {
                                 }
                             } else {
                                 self.snapshot.nodes[index].symbol = Some(supplier_id);
+                                runtime = Some(supplier.symbol);
                                 AmbientAccess::Read(supplier_id)
                             }
                         }
@@ -174,7 +177,34 @@ impl<'p> Capture<'p, '_> {
                         access,
                     },
                 );
+                let mut receiver = node;
+                while let Some((access, key)) = receiver.enclosing_member_access() {
+                    if let Some(checked) = key.checked_static_member() {
+                        let member = runtime.and_then(|symbol| {
+                            symbol.runtime_static_member(checked, access.is_value_write_target())
+                        });
+                        static_members.push((access, key, member));
+                    }
+                    receiver = access;
+                    runtime = None;
+                }
             }
+        }
+        // All ordinary symbols have been captured. A projected member now
+        // supplies the same identity to reachability and every lowering path.
+        for (access, key, member) in static_members {
+            let (Some(&access), Some(&key)) = (self.nodes.get(&access), self.nodes.get(&key))
+            else {
+                continue;
+            };
+            let member = member
+                .map(|symbol| self.intern_symbol(symbol))
+                .transpose()?;
+            if let Some(member) = member {
+                self.snapshot.nodes[access.0 as usize].symbol = Some(member);
+                self.snapshot.nodes[key.0 as usize].symbol = Some(member);
+            }
+            self.snapshot.ambient_static_members.insert(access, member);
         }
         for index in 0..self.files.len() {
             let (file, root) = self.files[index];

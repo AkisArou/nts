@@ -233,6 +233,7 @@ impl FuncBuilder<'_> {
         } else {
             at
         };
+        let at = self.through_assertions(at);
         if let Some(symbol) = self.node(at).symbol {
             let symbol = self.denoted_symbol(symbol);
             if self

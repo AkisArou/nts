@@ -276,8 +276,17 @@ impl<'p> Node<'p> {
         if !erased {
             return None;
         }
-        let mut target = self.native;
-        while let Some(wrapper) = target.parent()
+        Some(if self.is_value_write_target() {
+            AmbientReference::Write
+        } else {
+            AmbientReference::Read
+        })
+    }
+
+    fn outer_value_expression(self) -> P<tsrs_ast::Node> {
+        use tsrs_ast::Kind;
+        let mut expression = self.native;
+        while let Some(wrapper) = expression.parent()
             && matches!(
                 wrapper.kind(),
                 Kind::ParenthesizedExpression
@@ -286,15 +295,16 @@ impl<'p> Node<'p> {
                     | Kind::SatisfiesExpression
                     | Kind::NonNullExpression
             )
-            && wrapper.expression() == Some(target)
+            && wrapper.expression() == Some(expression)
         {
-            target = wrapper;
+            expression = wrapper;
         }
-        Some(if tsrs_ast::is_assignment_target(target) {
-            AmbientReference::Write
-        } else {
-            AmbientReference::Read
-        })
+        expression
+    }
+
+    #[must_use]
+    pub fn is_value_write_target(self) -> bool {
+        tsrs_ast::is_assignment_target(self.outer_value_expression())
     }
 
     #[must_use]
@@ -310,6 +320,42 @@ impl<'p> Node<'p> {
         let symbol = file
             .with_checker(|checker| checker.get_shorthand_assignment_value_symbol(Some(parent)))?;
         Some(Symbol::new(symbol, file))
+    }
+
+    /// The member access that uses this expression as its receiver.
+    #[must_use]
+    pub fn enclosing_member_access(self) -> Option<(Self, Self)> {
+        use tsrs_ast::Kind;
+
+        let receiver = self.outer_value_expression();
+        let parent = receiver.parent()?;
+        let key = match parent.kind() {
+            Kind::PropertyAccessExpression => parent.name()?,
+            Kind::ElementAccessExpression => {
+                parent.as_element_access_expression().argument_expression
+            }
+            _ => return None,
+        };
+        if parent.expression() != Some(receiver) {
+            return None;
+        }
+        let file = self.source_file();
+        Some((Self::new(parent, file), Self::new(key, file)))
+    }
+
+    #[must_use]
+    pub fn checked_static_member(self) -> Option<Symbol<'p>> {
+        use tsrs_ast::Kind;
+
+        if self.native.parent()?.kind() == Kind::ElementAccessExpression
+            && !matches!(
+                self.native.kind(),
+                Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral | Kind::NumericLiteral
+            )
+        {
+            return None;
+        }
+        self.symbol().filter(|symbol| symbol.is_static_member())
     }
 
     /// The bound local tables are per declaration occurrence, including the
@@ -430,6 +476,41 @@ impl<'p> File<'p> {
 }
 
 impl<'p> Symbol<'p> {
+    fn is_static_member(self) -> bool {
+        self.declarations().any(|declaration| {
+            declaration
+                .native
+                .modifier_flags()
+                .intersects(tsrs_ast::ModifierFlags::Static)
+        })
+    }
+
+    /// The type of a variable can name another class's static side. Only
+    /// a class binding itself identifies the static storage behind its type.
+    #[must_use]
+    pub fn runtime_static_member(self, checked: Self, write: bool) -> Option<Self> {
+        use tsrs_ast::Kind;
+
+        let class = self.alias_target().unwrap_or(self);
+        if !class.declarations().any(|declaration| {
+            declaration.native.kind() == Kind::ClassDeclaration
+                && (declaration.value_declaration() == Some(true)
+                    || declaration.source_file().is_default_library())
+        }) {
+            return None;
+        }
+        let property = class.file.with_checker(|checker| {
+            let ty = checker.get_type_of_symbol_exported(class.native);
+            checker.get_property_of_type_exported(ty, checked.native.name())
+        })?;
+        // A write to inherited static data can create a property on the
+        // receiver. The ancestor's storage is not the destination.
+        if write && property.parent() != Some(class.native) {
+            return None;
+        }
+        Some(Self::new(property, class.file)).filter(|symbol| symbol.is_static_member())
+    }
+
     /// A separate source-file ambient value can name a real global at runtime.
     /// Nested containers may have an enclosing lexical runtime supplier instead.
     /// The checker supplies the global identity and exact checked type equality.

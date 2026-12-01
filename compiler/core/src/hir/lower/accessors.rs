@@ -40,9 +40,12 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .find(|at| self.kind_of(*at) == Some(syntax::GET_ACCESSOR))?;
-        let owner = self
-            .qualified_class_name(object)
-            .or_else(|| self.declaring_class_name(declaration))?;
+        let owner = if self.snapshot.ambient_static_members.contains_key(&id) {
+            self.declaring_class_name(declaration)?
+        } else {
+            self.qualified_class_name(object)
+                .or_else(|| self.declaring_class_name(declaration))?
+        };
         let name = MemberKey::get(self.property_key(member)?).emitted_name();
         let Some(ty) = self.type_of(id) else {
             return Some(Err(self.unrepresentable(id, "a static accessor")));
