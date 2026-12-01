@@ -746,11 +746,14 @@
         "tooling/gate/canonical-environment.test.ts",
         "tooling/gate/canonical-environment.ts",
         "tooling/gate/captured-path.ts",
+        "tooling/gate/cargo-artifact-fixture.ts",
+        "tooling/gate/cargo-artifact-receipts.ts",
         "tooling/gate/cargo-audit.ts",
         "tooling/gate/cargo-input-population.ts",
         "tooling/gate/cargo-inputs.test.ts",
         "tooling/gate/cargo-inputs.ts",
         "tooling/gate/cargo-runtime-linkage.test.ts",
+        "tooling/gate/cargo-watch-parity.test.ts",
         "tooling/gate/cargo-watch-parity.ts",
         "tooling/gate/cargo.test.ts",
         "tooling/gate/cargo.ts",
@@ -971,6 +974,7 @@
         "tooling/gate/registry-inputs-fixture.ts",
         "tooling/gate/registry-inputs.test.ts",
         "tooling/gate/reject-live-test-effects.ts",
+        "tooling/gate/repository-input-path.ts",
         "tooling/gate/reservation.test.ts",
         "tooling/gate/reservation.ts",
         "tooling/gate/rule-metadata.test.ts",
@@ -1495,7 +1499,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:df1460899833727cfb2c09b02bb8799f7965646102700e8188ac1b90c2b6dd30"
+      "source": "sha256:eed064c139df8f0a119f2e19373a8d9ccbaa059329e42cc6879bcef0af74b091"
     }
   }
 }
