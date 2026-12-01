@@ -70,7 +70,7 @@
 // (the landing headroom's input), a landing run's `landing-pressure` at its
 // start and end, and each `oom-retry` (admit.ts). It is evidence and the
 // landing's peaks; a failed write is said once and changes no decision.
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -332,11 +332,17 @@ export type StartedJob = {
   /** The growth its holder publishes (a gate run's, from its running steps), in place of peak less charge. */
   toCome: number | null;
   since: string;
-  /** The most it has held so far, as its own sampler publishes it (admit.ts): evidence for `admit.ts --status`, never a decision's input. */
+  /**
+   * The most it has held so far, as its sampler publishes it beside the entry
+   * (`writeSampledPeak`), merged in when read: evidence for `admit.ts
+   * --status`, never a decision's input, and never written in the entry.
+   */
   sampledPeak?: number;
 };
 
 const startedFile = (id: string) => `${id}.json`;
+/** Beside a started entry, the most its sampler has seen: written by the sampler's thread, which its holder may be blocked behind. */
+const sampledFile = (id: string) => `${id}.peak`;
 
 function validStarted(value: unknown): value is StartedJob {
   const job = value as StartedJob;
@@ -353,11 +359,13 @@ function validStarted(value: unknown): value is StartedJob {
 /** The started jobs in `dir` whose owners still run; a departed owner's entry is removed. */
 export function readStarted(dir: string, isAlive: (owner: ProcessIdentity) => boolean = alive): StartedJob[] {
   const jobs: StartedJob[] = [];
-  for (const { path, value } of readEntries(dir, STARTED_DIR)) {
+  for (const { value } of readEntries(dir, STARTED_DIR)) {
     if (!validStarted(value)) continue;
-    if (isAlive(value.owner)) jobs.push(value);
-    else rmSync(path, { force: true });
+    if (!isAlive(value.owner)) { leaveStarted(dir, value.id); continue; }
+    const sampled = readSampledPeak(dir, value.id);
+    jobs.push(sampled === undefined ? value : { ...value, sampledPeak: sampled });
   }
+  sweepSampledPeaks(dir);
   return jobs.sort((a, b) => a.since.localeCompare(b.since) || a.id.localeCompare(b.id));
 }
 
@@ -374,6 +382,34 @@ export function writeStarted(dir: string, job: StartedJob): void {
 /** Removes started job `id` from `dir`'s register. */
 export function leaveStarted(dir: string, id: string): void {
   rmSync(join(dir, STARTED_DIR, startedFile(id)), { force: true });
+  rmSync(join(dir, STARTED_DIR, sampledFile(id)), { force: true });
+}
+
+/**
+ * Says beside started job `id`'s entry the most it has held so far. Only its
+ * sampler writes it; a write that lands after the job left (the sampler is
+ * stopped as the job ends) leaves a file no entry names, which readers skip.
+ */
+export function writeSampledPeak(dir: string, id: string, bytes: number): void {
+  writeWhole(join(dir, STARTED_DIR), sampledFile(id), bytes);
+}
+
+/** Removes what a sampler wrote after its job left: a sidecar whose entry is gone now. */
+function sweepSampledPeaks(dir: string): void {
+  const folder = join(dir, STARTED_DIR);
+  let names: string[];
+  try { names = readdirSync(folder); } catch { return; }
+  for (const name of names) {
+    if (!name.endsWith(".peak") || name.startsWith(".tmp-")) continue;
+    if (!existsSync(join(folder, startedFile(name.slice(0, -".peak".length))))) rmSync(join(folder, name), { force: true });
+  }
+}
+
+function readSampledPeak(dir: string, id: string): number | undefined {
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(dir, STARTED_DIR, sampledFile(id)), "utf8"));
+    return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : undefined;
+  } catch { return undefined; }
 }
 
 /**

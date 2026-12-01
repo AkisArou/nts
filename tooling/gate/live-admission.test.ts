@@ -7,14 +7,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup,
-  countedGrowth, writeStarted, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
+  countedGrowth, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
@@ -641,3 +641,19 @@ test("a gate run's published figure is what the line counts for it, and a new fi
   assert.equal(l.growth().find(job => job.what === "gate run with a new step")!.bytes, 3 * GiB);
 });
 
+
+test("a sampler's most-so-far beside a started entry is read with it, goes with it, and a late one after the job left is swept", t => {
+  const dir = testScratch(t, "live-admission-sampled");
+  const entry: StartedJob = { version: STARTED_VERSION, id: "job", rank: "agent", what: "a job", key: "fixture-job", owner: me, measure: { tree: process.pid },
+    peakBytes: null, toCome: null, since: new Date().toISOString() };
+  writeStarted(dir, entry);
+  assert.equal(readStarted(dir)[0]!.sampledPeak, undefined, "nothing sampled yet");
+  writeSampledPeak(dir, "job", 192 * 2 ** 20);
+  assert.equal(readStarted(dir)[0]!.sampledPeak, 192 * 2 ** 20, "read with its entry");
+  assert.equal(JSON.parse(readFileSync(join(dir, STARTED_DIR, "job.json"), "utf8")).sampledPeak, undefined, "never written in the entry, which only its holder writes");
+  leaveStarted(dir, "job");
+  assert.equal(existsSync(join(dir, STARTED_DIR, "job.peak")), false, "it goes with its entry");
+  writeSampledPeak(dir, "job", 256 * 2 ** 20);
+  assert.deepEqual(readStarted(dir), [], "a sampler's write after its job left names no job");
+  assert.equal(existsSync(join(dir, STARTED_DIR, "job.peak")), false, "and is swept");
+});

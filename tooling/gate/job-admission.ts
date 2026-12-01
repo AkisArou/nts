@@ -20,7 +20,6 @@ import { admitLive, JOB_ENV, jobCharge, leaveStarted, lineDir, processIdentity, 
 import { historyFile, jobPeak, KEY, readCostHistory, writeCostHistory } from "./step-scheduling.ts";
 import { priorityOf, rankForOom, type Priority } from "./ranks.ts";
 import { newWorkerTerminal, workerDrainClock, workerLifecycle } from "./worker-lifecycle.ts";
-import { WATCH_MS } from "./memory-watch.ts";
 import { registerCommandCloser } from "../differential/command-entry/main.ts";
 
 /** A job admitted outside any step: its key in the scheduling history, and what it is, in words. */
@@ -38,43 +37,32 @@ export type JobAdmission = {
 };
 
 const SAMPLER = new URL("./memory-watch.ts", import.meta.url);
-/** How much more a started job must have held before its register entry says so again. */
-const PUBLISH_STEP = 64 * 2 ** 20;
 
 /**
  * Samples `measure` on a thread of this process (memory-watch.ts): a job that
- * blocks in a child process is sampled all the same. Given its started entry
- * (`publish`), it says in that entry the most it has held so far as that
- * grows (`sampledPeak`, for `admit.ts --status`). `stop` ends it and returns
- * the most it saw; nothing is published after it.
+ * blocks in a child process is sampled all the same. Given its started job
+ * (`publish`), the thread says beside its entry the most it has held so far
+ * as that grows (memory-watch.ts). `stop` ends it and returns the most it saw.
  */
 export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.ProcessEnv, report: (line: string) => void,
-  publish?: { dir: string; entry: StartedJob }): { current(): number; stop(): number; closed: Promise<void> } {
+  publish?: { dir: string; id: string }): { current(): number; stop(): number; closed: Promise<void> } {
   const cell = new BigInt64Array(new SharedArrayBuffer(8));
   const terminal = newWorkerTerminal();
   let lifecycle: ReturnType<typeof workerLifecycle> | undefined, fixtureFailure: Error | undefined;
   try {
     // The file-backed sampler owns its flags. Eval modes and parent preloads
     // describe the caller, and cannot be applied to this Worker entry.
-    const worker = new Worker(SAMPLER, { execArgv: [], workerData: { measure, peak: cell.buffer, terminal: terminal.buffer, observations: hostObservationEnvironment(env) } });
+    const worker = new Worker(SAMPLER, { execArgv: [], workerData: { measure, peak: cell.buffer, terminal: terminal.buffer, observations: hostObservationEnvironment(env), ...(publish ? { publish } : {}) } });
     lifecycle = workerLifecycle(worker, `memory: ${key} sampler`, report, workerDrainClock(env), terminal);
     worker.postMessage({ kind: "start" });
     // A sampler that fails leaves the job less measured, never stopped.
     worker.on("error", error => { if (error instanceof Error && error.name === "HostObservationError") fixtureFailure = error; });
   } catch (error) { if (error instanceof HostObservationError) throw error; report(`memory: ${key} sampler did not start: ${String(error)}`); }
-  let published = 0;
-  const publishing = publish && setInterval(() => {
-    const peak = Number(Atomics.load(cell, 0));
-    if (peak < published + PUBLISH_STEP) return;
-    try { writeStarted(publish.dir, { ...publish.entry, sampledPeak: peak }); published = peak; } catch { /* the next sample tries again */ }
-  }, WATCH_MS);
-  publishing?.unref();
   return {
     closed: lifecycle?.closed ?? Promise.resolve(),
     /** The most the sampler has seen so far. */
     current: () => Number(Atomics.load(cell, 0)),
     stop() {
-      if (publishing) clearInterval(publishing);
       try {
         if (fixtureFailure) throw fixtureFailure;
         // Its own last sample: a job shorter than the sampler's interval is measured by it.
@@ -126,7 +114,7 @@ export async function admitJob(request: JobRequest,
   await admitLive({ rank, what: request.what, dir, host, key: request.key, id, report, commit: () => writeStarted(dir, entry),
     ...(options.signal ? { signal: options.signal } : {}), ...(options.joint ? { joint: options.joint } : {}) });
   let sampler: ReturnType<typeof samplePeak>;
-  try { sampler = samplePeak(measure, request.key, env, report, { dir, entry }); }
+  try { sampler = samplePeak(measure, request.key, env, report, { dir, id }); }
   catch (error) { leaveStarted(dir, id); throw error; }
   const before = env[JOB_ENV];
   env[JOB_ENV] = id;

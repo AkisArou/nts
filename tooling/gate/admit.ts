@@ -303,7 +303,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       }
       arrived = start.arrived;
       // Sampled while it runs, the most it has held so far published in its entry for --status.
-      sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, entry });
+      sampler = samplePeak({ cgroup: group }, options.key, env, say, { dir, id });
       // Events that cannot be read name no kill: the command still runs, and is not run again.
       let before: MemoryEvents | null = null;
       try { before = cgroupEvents(host, group); }
