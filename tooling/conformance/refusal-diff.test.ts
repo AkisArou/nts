@@ -61,7 +61,8 @@ const print=()=>{
   else process.stdout.write(before?'gained\\tnot yet\\n':'lost\\ta new reason\\n');
 };
 // Each project's first listing holds its memory until its job's sampler has said it saw it.
-if(before&&cmd==='hir'){
+// Outside any job (the comparison run in the test's own process) there is no sampler to wait on.
+if(before&&cmd==='hir'&&id!==null){
   const held=Buffer.alloc(96*2**20,1),dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),file=path.join(dir,id+'.peak');
   const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;}catch{return false;}};
   const done=()=>{if(!sampled())return;watch.close();print();};
