@@ -1717,10 +1717,10 @@ async function reserveMemory() {
   const own = { ...env };
   delete own[RESERVATION_ENV];
   const asked = Date.now();
-  // Its measure is the steps' slice and this runner's own process tree outside
-  // it: the runner holds its broker, samplers and reports where no step's
-  // cgroup counts them.
-  reservation = await reserve({ bytes: BLOCK, what: `gate run ${RUN_DIR}`, priority: PRIORITY, owner: { cgroup: scopes.group, tree: true }, unmeasured: unmeasured(), replaces,
+  // Only the steps' slice can release its charge while the runner yields.
+  // MemAvailable already reflects the runner outside that slice. A head that
+  // needs that base charge lets the runner finish its remaining steps.
+  reservation = await reserve({ bytes: BLOCK, what: `gate run ${RUN_DIR}`, priority: PRIORITY, owner: { cgroup: scopes.group }, unmeasured: unmeasured(), replaces,
     toCome: Math.floor(BLOCK / RESERVATION_PER_PEAK),
     drawsOn: LAUNCHER_RESERVATION },
     { env: own, signal: startupAbort.signal, observe: observeGrowth, report: (line) => process.stdout.write(`  ${line}\n`) });

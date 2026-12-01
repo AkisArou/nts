@@ -5552,3 +5552,28 @@ existing ratio allowance and the backend's own timing allowance to be crossed.
 The record displays comparator-driven and combined ratio losses on their own.
 The retained backend leads go to counts and paired timings.
 [Measurement and replay](../nightly-own-best-1268.md)
+
+## Gate reservations measure the steps slice (12-01)
+
+#1261 revises [the gate runner's attribution](#a-memory-wait-names-its-holders-11-17).
+The production replay left the landing waiting after the controller exited.
+The gate kept yielding because the ledger counted the runner's process as
+releasable, and the full check held it at its 20-second stall bound. The
+coordinator approved measuring the steps' slice alone. MemAvailable reflects the runner's
+base charge, and the holders census shows it with its enclosing cgroup's
+unledgered memory. A head that needs the base charge lets the gate finish its
+remaining steps and exit. A head that fits when the steps drain still makes
+the gate yield.
+
+The replay with a controlled measurement clock reached the same stall bound.
+The fixed arm held the successor open until the ledger sampled the
+controller-exit snapshot with the runner alive.
+
+- `/home/akisarou/.cache/nts-scratch/1261/baseline-confirm.log`
+  SHA-256 `1ccfbc8ad6487ff1ee7ab0f0c5f504882fbffae68fcda71c35e72cc2dff7198e`
+- `/home/akisarou/.cache/nts-scratch/1261/final-replay.log`
+  SHA-256 `f925d5a3654acb920156cb51c497ef9ec55e12073254948fabc9440de4c4bafb`
+- `/home/akisarou/.cache/nts-scratch/1261/review-baseline.log`
+  SHA-256 `8ae5ee792f59ce9a2a9c77330d93c7aa6041c8a360659fe7e447173b9f81543c`
+- `/home/akisarou/.cache/nts-scratch/1261/review-replay.log`
+  SHA-256 `a541b7ca906a0d1099963b1ccc05d0ef60e35d1dcc5d47bfe0b4f915e28b2aed`

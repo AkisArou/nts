@@ -649,11 +649,9 @@ export type OwnerSpec = {
    */
   cgroup?: string;
   /**
-   * With `cgroup`: the owner's process tree counts too, each of its
-   * processes outside that cgroup by what it maps -- a gate run's runner,
-   * which starts its steps in the run's slice but runs outside it. A tree
-   * process inside the cgroup is already in its charge and is not counted
-   * again. Without `cgroup` the measure is always the tree.
+   * With `cgroup`: also count the owner's processes outside that cgroup by
+   * what they map. The owner's processes inside it already contribute to its
+   * charge. Without `cgroup` the measure is always the tree.
    */
   tree?: boolean;
 };

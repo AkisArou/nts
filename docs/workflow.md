@@ -2604,8 +2604,8 @@ the tooling strict checker owns the source's type checking.
   shows the same table. Charges and the one-level listing come through
   `HostObservations` (`cgroupCharge`, `cgroupChildren`). A missing observation
   is printed by name in place of the census, and the wait goes on. A gate
-  run's measure is its steps' slice and its runner's process tree outside it
-  (`OwnerSpec.tree`), so the runner is no longer outside the ledger.
+  reservation measures the steps' slice. The runner's process charge appears
+  as unledgered memory in its enclosing cgroup.
 - **Live admission decides; the machine's ledger only records** (the trial
   of #1144). Where this bullet and the ledger's above disagree, this one
   holds while the trial runs.
@@ -3916,13 +3916,13 @@ death; an absent timestamp remains explicit after forced termination.
   reports each complete image disposition before a fixture checks whether the
   image still exists.
 
-- **A gate run's measure includes its runner.** `OwnerSpec` takes `tree: true`
-  beside `cgroup`: the measure is the cgroup's charge plus each process of the
-  owner's tree outside it, counted by what it maps. A tree process inside the
-  cgroup is in its charge already and is not counted again. `run.mjs` reserves
-  with its steps' slice and its own tree, because its runner (broker, samplers,
-  reports) runs in its launcher's unit, where no reservation counted it
-  ([log](records/notebooks/decisions-log.md#a-memory-wait-names-its-holders-11-17)).
+- **A gate reservation measures its steps' slice.** The runner's base charge
+  is already reflected in MemAvailable. A higher-rank head that needs the
+  runner's base charge waits without making the runner yield. The runner
+  finishes its remaining bounded steps and frees its base charge on exit.
+  When the steps' charge can make room for the head, the runner yields and
+  drains its started cohort
+  ([log](records/notebooks/decisions-log.md#gate-reservations-measure-the-steps-slice-12-01)).
 
 - **Memory census records are observations.** Their versioned program-input
   and static recipe identity requests fresh rows after a recipe or source change;

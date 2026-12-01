@@ -1912,6 +1912,6 @@ process.exit(0);
   // Owner outside its measured cgroup: the cgroup's charge, and the owner once beside it.
   assert.equal(result.outside.filter(part => part.group === result.scope).length, 1, "the allocation inside the measured scope is not counted again");
   assert.ok(result.outside.find(part => part.group === result.scope)!.bytes >= 64 * 2 ** 20, JSON.stringify(result.outside));
-  assert.ok(result.outside.some(part => part.group === result.own && part.bytes > 0), "the owner outside its measured cgroup is counted: a gate run's runner");
+  assert.ok(result.outside.some(part => part.group === result.own && part.bytes > 0), "the opted-in tree counts its owner outside the measured cgroup");
   t.diagnostic(JSON.stringify(result));
 });
