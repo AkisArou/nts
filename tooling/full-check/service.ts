@@ -732,27 +732,58 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       };
       if (result.flaky.length) fx.log(`also red at ${short(red.commit)} once, green when measured again: ${result.flaky.join(", ")}`);
       if (result.dropped) {
-        task(fx, state, `- Selection missed a reach: the owed rules say ${result.dropped.map(short).join(", ")} reaches none of ${result.failed.join(", ")}, and the full check's ${part} culprit search proved it turned them red (${red.run}). Declare the reader that reaches them.`);
+        reportSelectionMiss(fx, state, finding, red.run);
       }
-      prepareRevert(fx, state, finding);
+      const deferred = prepareRevert(fx, state, finding);
+      if (deferred) {
+        fx.log(`culprit search held: ${deferred}`);
+        return `held: ${deferred}`;
+      }
       return `culprit ${short(result.commit)}`;
     }
   }
 }
 
-/** Save the finding and exact revert with the search result before publishing either. */
-function prepareRevert(fx: Effects, state: State, finding: Finding): void {
+/** An open selector task keeps its first receipt and identity across later proofs. */
+function reportSelectionMiss(fx: Effects, state: State, { culprit, part, steps }: Finding, run: string): void {
+  const intro = "- Selection missed a reach: the owed rules say ";
+  const affected = " reaches none of ";
+  const proof = `, and the full check's ${part} culprit search proved it turned them red (`;
+  const sortedSteps = [...steps].sort().join(", ");
+  const line = `${intro}${culprit}${affected}${sortedSteps}${proof}${run}). Declare the reader that reaches them.`;
+  const open = state.tasks.some(t => {
+    if (t.answer || !t.line.startsWith(intro)) return false;
+    const [sha, rest] = t.line.slice(intro.length).split(affected, 2);
+    if (!rest) return false;
+    const end = rest.indexOf(proof);
+    if (end < 0 || rest.slice(0, end).split(", ").sort().join(", ") !== sortedSteps) return false;
+    // Older task lines abbreviated the culprit.
+    return sha === culprit || (sha === short(culprit) && fx.git.commit(sha) === culprit);
+  });
+  if (open) fx.log(`already told: ${line}`);
+  else task(fx, state, line);
+}
+
+/** Save the finding and exact revert, or defer a conflict observed at an older pin. */
+function prepareRevert(fx: Effects, state: State, finding: Finding): string | undefined {
   if (state.culprits.some(c => c.commit === finding.culprit)) {
     fx.log(`${short(finding.culprit)} was already found; its revert is on the way`);
-    return;
+    return undefined;
   }
-  const main = finding.main.through, made = makeRevert(fx.git, main, finding);
+  const base = finding.main.through, made = makeRevert(fx.git, base, finding);
   const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
+  if (why !== undefined) {
+    const main = fx.git.commit("refs/heads/main");
+    if (main !== base) {
+      return `conflict at pinned ${short(base)} (${why}). ${main ? `Main is now ${short(main)}` : "Current main is unavailable"}`;
+    }
+  }
   state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
-    found_at: fx.now().toISOString(), revert, ...(why === undefined ? {} : { reason: why, found_on: main }),
+    found_at: fx.now().toISOString(), revert, ...(why === undefined ? {} : { reason: why, found_on: base }),
     ...(finding.failures ? { failures: finding.failures } : {}) });
   state.culpritAction = { culprit: finding.culprit, ...(revert ? { queue: { kind: "submit", revert } } : {}),
     notice: culpritNotice(fx, finding.culprit, issueComment(finding, revert, why), taskLine(finding, revert, why)) };
+  return undefined;
 }
 
 function culpritNotice(fx: Effects, culprit: string, comment: string, task: string): NonNullable<State["culpritAction"]>["notice"] {

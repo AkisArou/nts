@@ -26,9 +26,10 @@
 //
 // Observations guard the verdict, because a revert of a good commit costs more
 // than a red that waits for the next run:
-//   - newest main is measured as-is: a fixed-forward green reverts nothing,
-//     and only steps still red enter the historical search. Its observations
-//     are retained per step within this search, never across searches;
+//   - pin main before the first probe and measure it as-is. A red result
+//     selects the historical range and holds it through proof. A green
+//     result ends the history and can check one newer tip for a fix forward;
+//     observations are retained per step within the search;
 //   - the tip is measured again, on its line: green means the red is
 //     explained (their reverts are on the way) or did not repeat (flaky), and
 //     nothing is reverted;
@@ -58,7 +59,7 @@ type ProbeRequest = Parameters<Measure>;
 type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 
 export type SearchInput = {
-  /** The two main observations chosen before asynchronous probes, for replay after handoff. */
+  /** The main tip pinned at search entry and the optional green follow-up, for replay after handoff. */
   start?: string;
   decision?: string;
   /** The last commit the part was green at. */
@@ -121,7 +122,7 @@ type HistoryResult =
 export type SearchResult = (HistoryResult & { main?: MainProbe; range?: { tip: string; candidates: number }; note?: string })
   | { kind: "fixed-forward"; commit: string; through: string; probes: Probe[]; main: MainProbe };
 
-/** A search replays its starting observation and consults live main for its decision. */
+/** A search pins main at entry and can observe it again after a green start. */
 export type Main = {
   commit(): string;
   rememberDecision?(tip: string): void;
@@ -298,19 +299,6 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     return p;
   };
   const held = (reason: string): SearchResult => ({ kind: "held", reason, probes });
-  let range = input;
-  const extend = (tip: string): string | undefined => {
-    if (tip === range.candidates.at(-1)) return;
-    try {
-      const next = main.range(input.good, tip);
-      if (next.candidates.at(-1) !== tip || next.candidates.length <= range.candidates.length ||
-          !range.candidates.every((commit, index) => next.candidates[index] === commit)) {
-        return `newest main ${tip.slice(0, 12)} does not extend the first-parent candidate range`;
-      }
-      range = { ...range, ...next };
-    } catch (error) { return `could not extend the first-parent candidate range: ${String(error)}`; }
-    return undefined;
-  };
   const compare = (before: string[], failures: Record<string, string[]> | undefined, after: Probe): { kind: "missing" | "changed"; reason: string } | undefined => {
     const changed: string[] = [], missing: string[] = [];
     for (const step of [...new Set(after.failed)].sort()) {
@@ -324,73 +312,48 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     if (missing.length) return { kind: "missing", reason: `no failure identity for ${missing.join(", ")}: range not extended` };
     return undefined;
   };
-  let note: string | undefined;
-  let originalRangeOnly = false;
-  const newest = input.start ?? main.commit();
-  const current = yield* measure(newest, [], input.steps, true);
+  const originalTip = input.candidates.at(-1)!;
+  const start = input.start ?? main.commit();
+  const current = yield* measure(start, [], input.steps, true);
   probes.push(current); remember(current, true);
-  if (current.verdict === "skip") return held(`newest main ${newest.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
-  const green = (p: Probe, through: string): SearchResult => p.base === input.candidates.at(-1)
-    ? { kind: "flaky", probes, main: { commit: p.base, through, run: p.run } }
-    : { kind: "fixed-forward", commit: p.base, through, probes, main: { commit: p.base, through, run: p.run } };
-  let result: HistoryResult;
-  if (current.verdict === "green") result = { kind: "flaky", probes: [] };
-  else {
-    const steps = input.steps.filter(step => current.failed.includes(step));
-    if (!steps.length) return held(`newest main ${newest.slice(0, 12)} was red without naming a failed step`);
-    const initialChange = newest === input.candidates.at(-1) ? undefined : compare(input.steps, input.failures, current);
-    if (!initialChange) {
-      const error = extend(newest);
-      if (error) return held(error);
-    } else {
-      originalRangeOnly = true;
-      if (initialChange.kind === "missing") note = initialChange.reason;
+  if (current.verdict === "skip") return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
+  const evidence = (p: Probe): MainProbe => ({ commit: p.base, through: p.base, run: p.run });
+  if (current.verdict === "green") {
+    let green = current;
+    const latest = input.decision ?? main.commit();
+    if (latest !== start) {
+      // The pinned red is gone. Check one newly landed tip for a fix forward;
+      // a fresh red or a further landing belongs to the next core cycle.
+      main.rememberDecision?.(latest);
+      const followUp = yield* measure(latest, [], input.steps, true);
+      probes.push(followUp);
+      if (followUp.verdict === "green") green = followUp;
     }
-    // A different or unknown initial identity cannot move the historical tip.
-    // Confirm that original tip freshly: a flake must stay a flake.
-    result = yield* searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
-    if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
-    if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
+    return green.base === originalTip ? { kind: "flaky", probes, main: evidence(green) }
+      : { kind: "fixed-forward", commit: green.base, through: green.base, probes, main: evidence(green) };
   }
-  let deciding = current;
-  let through = input.decision ?? main.commit();
-  if (through !== newest) {
-    let affected: boolean;
-    try { affected = input.decision !== undefined || main.reaches(newest, through, input.steps); }
-    catch (error) { return held(`could not establish owed reach after main probe ${newest.slice(0, 12)}: ${String(error)}`); }
-    if (affected) {
-      // One newest-tip measurement per historical decision. If affected main
-      // moves during it, hold with all observations retained for the next cycle.
-      main.rememberDecision?.(through);
-      deciding = yield* measure(through, [], input.steps, true);
-      probes.push(deciding); remember(deciding, true);
-      if (deciding.verdict === "skip") return held(`newest main ${through.slice(0, 12)} could not be measured: ${deciding.reason ?? "no verdict"}`);
-      if (deciding.verdict === "red") {
-        const before = [...current.failed].sort(), after = [...deciding.failed].sort();
-        if (!after.length) return held(`newest main ${deciding.base.slice(0, 12)} was red without naming a failed step`);
-        if (current.verdict !== "red") return held("newest main added a failed step");
-        const change = compare(before, current.failures, deciding);
-        if (change) return held(change.kind === "missing" ? `failure identity unavailable: ${change.reason}` : change.reason);
-        const previousReverts = JSON.stringify([...range.reverted].sort());
-        const error = originalRangeOnly ? undefined : extend(deciding.base);
-        if (error) return held(error);
-        const changedCompositions = previousReverts !== JSON.stringify([...range.reverted].sort());
-        if (changedCompositions || after.length < before.length) {
-          if (!changedCompositions && result.kind === "culprit" && result.failed.some(step => after.includes(step))) {
-            result = { ...result, failed: result.failed.filter(step => after.includes(step)) };
-          } else result = yield* searchHistory({ ...range, steps: after }, historical, deciding, reach);
-        }
+
+  const steps = input.steps.filter(step => current.failed.includes(step));
+  if (!steps.length) return held(`newest main ${start.slice(0, 12)} was red without naming a failed step`);
+  const initialChange = start === originalTip ? undefined : compare(input.steps, input.failures, current);
+  let range = input;
+  if (start !== originalTip && !initialChange) {
+    try {
+      const next = main.range(input.good, start);
+      if (next.candidates.at(-1) !== start || next.candidates.length <= input.candidates.length ||
+          !input.candidates.every((commit, index) => next.candidates[index] === commit)) {
+        return held(`newest main ${start.slice(0, 12)} does not extend the first-parent candidate range`);
       }
-      through = main.commit();
-      if (through !== deciding.base) {
-        try {
-          if (main.reaches(deciding.base, through, input.steps)) return held("main changed during decision probe; identity at current tip unmeasured");
-        } catch (error) { return held(`main changed during decision probe; identity at current tip unmeasured: ${String(error)}`); }
-      }
-    }
+      range = { ...input, ...next };
+    } catch (error) { return held(`could not extend the first-parent candidate range: ${String(error)}`); }
   }
-  if (deciding.verdict === "green") return green(deciding, through);
-  return { ...result, probes, main: { commit: deciding.base, through, run: deciding.run },
+  // A different or unknown initial identity cannot move the historical tip.
+  // Confirm that original tip freshly: a flake must stay a flake.
+  const result = yield* searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
+  if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
+  if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
+  const note = initialChange?.kind === "missing" ? initialChange.reason : undefined;
+  return { ...result, probes, main: evidence(current),
     range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}) };
 }
 

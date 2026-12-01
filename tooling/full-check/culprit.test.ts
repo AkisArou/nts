@@ -188,161 +188,66 @@ test("a partial fix searches only the steps still red on newest main", () => {
   assert.ok(result.probes.slice(1).every(p => p.steps.join() === "clippy"));
 });
 
-test("unrelated main changes carry the probe while affected changes require another", () => {
-  for (const affected of [false, true]) {
-    const m = model(8, { 2: ["tests"] }), latest = "f".repeat(40);
-    let tip = m.candidates.at(-1)!;
-    const reaches: string[][] = [];
+test("a landing during every probe preserves the pinned range and the full proof", () => {
+  const run = (moving: boolean) => {
+    const steps = ["tests", "clippy"];
+    const m = model(32, { 2: steps, 9: steps });
+    const input = { ...m.input(steps, [2]), candidates: m.candidates.slice(0, 16) };
+    const pinned = input.candidates.at(-1)!;
+    const requests: Parameters<Measure>[] = [];
+    let tip = pinned, moves = 0;
+    const result = search(input, (base, reverts, requested, fresh) => {
+      requests.push([base, [...reverts], [...requested], fresh]);
+      const probe = m.measure(base, reverts, requested, fresh);
+      if (moving) {
+        assert.ok(moves < 16, "enough scheduled landings for every probe");
+        tip = m.candidates[16 + moves++]!;
+      }
+      return probe;
+    }, { commit: () => tip, reaches: () => true, range: (_good, end) => ({
+      candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
+    }) });
+    assert.equal(result.kind, "culprit", result.kind === "held" ? result.reason : "the pinned search proves a culprit");
+    assert.equal(result.commit, m.candidates[9]);
+    assert.deepEqual(result.failed, steps);
+    assert.deepEqual(result.range, { tip: pinned, candidates: 16 });
+    assert.equal(result.main?.through, pinned);
+    assert.equal(moves, moving ? requests.length : 0);
+    assert.ok(requests.some(([, reverts]) => reverts.includes(m.candidates[2]!)), "the search probes a clean line");
+    return requests;
+  };
+  assert.deepEqual(run(true), run(false), "movement cannot add or change a probe request");
+});
+
+for (const verdict of ["green", "red", "skip"] as const) {
+  test(`a green pinned tip checks a moving main once even when the follow-up is ${verdict}`, () => {
+    const m = model(8, {}), pinned = m.candidates.at(-1)!, latest = "fix-forward", later = "later";
+    let tip = pinned;
+    const requests: string[] = [], remembered: string[] = [];
     const result = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-      if (base === latest) return { base, reverts, steps, verdict: "green", failed: [], run: "late-fix" };
-      const p = m.measure(base, reverts, steps, fresh);
-      if (base === m.candidates[2] && fresh) tip = latest;
-      return p;
-    }, { commit: () => tip, reaches: (base, next, steps) => { reaches.push([base, next, ...steps]); return affected; } });
-    assert.equal(result.kind, affected ? "fixed-forward" : "culprit");
-    assert.ok(reaches.length);
-    assert.equal(result.probes.filter(p => p.base === latest).length, affected ? 1 : 0);
-    assert.equal(result.main?.through, latest);
-  }
-});
-
-test("unknown reach holds closed after completing the historical decision", () => {
-  const m = model(4, { 1: ["tests"] });
-  let tip = m.candidates.at(-1)!;
-  const result = search(m.input(["tests"]), (...args) => {
-    const p = m.measure(...args); tip = "latest"; return p;
-  }, { commit: () => tip, reaches: () => { throw Error("selector unavailable"); } });
-  assert.equal(result.kind, "held");
-  assert.match(result.kind === "held" ? result.reason : "", /could not establish owed reach.*selector unavailable/);
-  assert.ok(m.calls.some(call => call.base === 1 && call.fresh));
-});
-
-
-test("a changed-input main probe reuses the complete immutable history for the same steps", () => {
-  const m = model(8, { 2: ["tests"] }), latest = "f".repeat(40);
-  let tip = m.candidates.at(-1)!, historyAtChange = -1, mainProbes = 0;
-  const result = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-    if (base === latest) {
-      mainProbes++;
-      return { base, reverts, steps, verdict: "red", failed: steps, failures: { tests: ["tests: case-a"] }, run: "main-again" };
-    }
-    const p = m.measure(base, reverts, steps, fresh);
-    if (base === m.candidates[1] && fresh) { tip = latest; historyAtChange = m.calls.length; }
-    return p;
-  }, { commit: () => tip, reaches: () => true });
-  assert.equal(result.kind === "culprit" && result.commit, m.candidates[2]);
-  assert.equal(mainProbes, 1);
-  assert.ok(historyAtChange > 0);
-  assert.equal(m.calls.length, historyAtChange, "the second pass makes no history probes");
-});
-
-test("a partial fix during bisection searches the remaining unchanged failure", () => {
-  const m = model(8, { 2: ["A"], 5: ["B"] }), latest = "f".repeat(40);
-  let tip = m.candidates.at(-1)!, changedAt = -1;
-  const requests: { base: string; steps: string[] }[] = [];
-  const result = search(m.input(["A","B"]), (base, reverts, steps, fresh) => {
-    requests.push({ base, steps });
-    if (base === latest) return { base, reverts, steps, verdict: "red", failed: ["B"], failures: { B: ["B: case-a"] }, run: "fix-A" };
-    const p = m.measure(base, reverts, steps, fresh);
-    if (base === m.candidates[1] && fresh) { tip = latest; changedAt = requests.length; }
-    return p;
-  }, { commit: () => tip, reaches: () => true });
-  assert.equal(result.kind === "culprit" && result.commit, m.candidates[5]);
-  assert.deepEqual(result.kind === "culprit" && result.failed, ["B"]);
-  assert.ok(changedAt > 0);
-  assert.ok(requests.slice(changedAt).filter(p => p.base !== latest).every(p => p.steps.join() === "B"));
-  assert.equal(requests.filter(p => p.base === m.input([]).good).length, 0, "no control: each proof measures its culprit's own parent");
-});
-
-
-test("three main moves during history extend the range without discarding observations", () => {
-  const m = model(32, { 9: ["tests"] });
-  const initial = m.input(["tests"]); initial.candidates = m.candidates.slice(0, 16);
-  let tip = initial.candidates.at(-1)!, moves = 0;
-  const requests: string[] = [], ranges: string[] = [];
-  const result = search(initial, (base, reverts, steps, fresh) => {
-    requests.push(base);
-    const p = m.measure(base, reverts, steps, fresh);
-    if (base !== initial.candidates.at(-1) && moves < 3) tip = m.candidates[16 + moves++]!;
-    return p;
-  }, { commit: () => tip, reaches: () => true, range: (_good, tip) => {
-    ranges.push(tip); return { candidates: m.candidates.slice(0, m.candidates.indexOf(tip) + 1), reverted: new Map() };
-  } });
-  assert.equal(moves, 3);
-  assert.equal(result.kind === "culprit" && result.commit, m.candidates[9]);
-  assert.deepEqual(ranges, [m.candidates[18]]);
-  assert.equal(requests.filter(base => base === initial.good).length, 0, "no control: the proof measures the culprit's parent");
-  assert.equal(requests.filter(base => base === m.candidates[9]).length, 2, "one ordinary observation and one fresh confirmation");
-  assert.equal(requests.filter(base => base === m.candidates[8]).length, 2, "one ordinary observation and one fresh parent, surviving all moves");
-  assert.equal(requests.at(-1), m.candidates[18], "only the newest decision tip is probed");
-  assert.ok(requests.length <= Math.ceil(Math.log2(16)) + 4);
-  assert.equal(result.main?.through, tip);
-});
-
-test("decision tips require the same complete per-step failure identity", () => {
-  for (const identity of [["tests: case-a"], ["tests: case-b"], undefined]) {
-    const m = model(8, { 2: ["tests"] }), latest = "latest";
-    let tip = m.candidates.at(-1)!;
-    const result = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-      if (base === latest) return { base, reverts, steps, verdict: "red", failed: steps, failures: identity ? { tests: identity } : {}, run: "decision" };
-      const p = m.measure(base, reverts, steps, fresh);
-      if (base === m.candidates[2] && fresh) tip = latest;
-      return p;
-    }, { commit: () => tip, reaches: () => true });
-    assert.equal(result.kind, identity?.[0] === "tests: case-a" ? "culprit" : "held");
-    if (result.kind === "held") assert.match(result.reason, identity ? /changed the failure identity/ : /identity unavailable/);
-  }
-});
-
-test("decision probe movement is finite and carries only proven unaffected inputs", () => {
-  for (const movement of ["none", "unrelated", "affected", "unknown"] as const) {
-    const m = model(16, { 4: ["tests"] });
-    let tip = m.candidates.at(-1)!, probes = 0;
-    const result = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-      probes++;
-      const p = base.startsWith("main-")
-        ? { base, reverts, steps, verdict: "red" as const, failed: steps, failures: { tests: ["tests: case-a"] }, run: "decision" }
-        : m.measure(base, reverts, steps, fresh);
-      // Even an adversary moving main after EVERY probe cannot restart history.
-      if (movement !== "none") tip = `main-${probes}`;
-      return p;
-    }, { commit: () => tip, reaches: (base) => {
-      if (!base.startsWith("main-")) return true;
-      if (movement === "unknown") throw Error("unknown reach");
-      return movement === "affected";
-    } });
-    assert.equal(result.kind, movement === "affected" || movement === "unknown" ? "held" : "culprit");
-    if (result.kind === "held") assert.match(result.reason, /main changed during decision probe; identity at current tip unmeasured/);
-    assert.ok(probes <= Math.ceil(Math.log2(16)) + 4, `${movement}: ${probes}`);
-    assert.equal(result.probes.length, probes, "all original measurement receipts survive");
-  }
-});
-
-test("a non-extension of first-parent history holds instead of naming an old culprit", () => {
-  const m = model(8, { 2: ["tests"] });
-  const result = search(m.input(["tests"]), m.measure, {
-    commit: () => m.candidates.at(-1)!, reaches: () => true,
-    range: () => { throw Error("must not refresh an unchanged range"); },
+      requests.push(base);
+      assert.equal(fresh, true);
+      assert.deepEqual(reverts, []);
+      if (base === pinned) { tip = latest; return m.measure(base, reverts, steps, fresh); }
+      assert.equal(base, latest);
+      tip = later;
+      return { base, reverts, steps, verdict, failed: verdict === "red" ? steps : [], run: "follow-up" };
+    }, { commit: () => tip, reaches: () => true, rememberDecision: sha => remembered.push(sha) });
+    assert.deepEqual(requests, [pinned, latest]);
+    assert.deepEqual(remembered, [latest]);
+    assert.equal(result.kind, verdict === "green" ? "fixed-forward" : "flaky");
+    assert.equal(result.main?.through, verdict === "green" ? latest : pinned);
   });
-  assert.equal(result.kind, "culprit");
-  let tip = m.candidates.at(-1)!;
-  const held = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-    const p = base === "rewrite" ? { base, reverts, steps, verdict: "red" as const, failed: steps, failures: { tests: ["tests: case-a"] }, run: "rewrite" } : m.measure(base, reverts, steps, fresh);
-    tip = "rewrite"; return p;
-  }, { commit: () => tip, reaches: () => true, range: () => ({ candidates: ["rewrite"], reverted: new Map() }) });
-  assert.equal(held.kind, "held");
-  assert.match(held.kind === "held" ? held.reason : "", /does not extend the first-parent/);
-});
+}
 
-
-test("a newly failed step at the decision tip holds", () => {
-  const m = model(8, { 2: ["A"] }); let tip = m.candidates.at(-1)!;
-  const result = search(m.input(["A", "B"]), (base, reverts, steps, fresh) => {
-    if (base === "latest") return { base, reverts, steps, verdict: "red", failed: steps, failures: { A: ["A: case-a"], B: ["B: case-a"] }, run: "decision" };
-    const p = m.measure(base, reverts, steps, fresh); tip = "latest"; return p;
-  }, { commit: () => tip, reaches: () => true });
+test("a non-extension at search entry holds instead of naming an old culprit", () => {
+  const m = model(8, { 2: ["tests"] }), rewrite = "rewrite";
+  const result = search(m.input(["tests"]), (base, reverts, steps, fresh) =>
+    base === rewrite ? { base, reverts, steps, verdict: "red", failed: steps, failures: { tests: ["tests: case-a"] }, run: rewrite }
+      : m.measure(base, reverts, steps, fresh),
+  { commit: () => rewrite, reaches: () => true, range: () => ({ candidates: [rewrite], reverted: new Map() }) });
   assert.equal(result.kind, "held");
-  assert.match(result.kind === "held" ? result.reason : "", /added a failed step/);
+  assert.match(result.reason, /does not extend the first-parent/);
 });
 
 test("an initial newer main extends only the original run's matching identities", () => {
@@ -390,7 +295,7 @@ test("missing original identity keeps an old-range finding and a named note when
 });
 
 for (const start of [7, 15]) {
-  test(`an affected decision tip without identity holds when main starts at c${start}`, () => {
+  test(`a later tip with missing identity cannot invalidate the pinned search starting at c${start}`, () => {
     const m = model(20, {2: ["tests"]}), input = m.input(["tests"]);
     input.candidates = m.candidates.slice(0, 8); delete input.failures;
     let tip = m.candidates[start]!;
@@ -399,10 +304,12 @@ for (const start of [7, 15]) {
       if (p.base === m.candidates[2] && args[3]) tip = m.candidates[19]!;
       return p;
     }, {commit: () => tip, reaches: () => true, range: () => { throw Error("no identity means no extension"); }});
-    assert.equal(result.kind, "held");
-    assert.equal(result.reason, "failure identity unavailable: no failure identity for tests: range not extended");
-    assert.ok(m.calls.some(p => p.base === 2 && p.fresh), "finish and confirm the historical bisection");
-    assert.ok(m.calls.some(p => p.base === 19 && p.fresh), "freshly measure the affected decision tip");
+    assert.equal(result.kind, "culprit");
+    assert.equal(result.commit, m.candidates[2]);
+    assert.deepEqual(result.range, {tip: m.candidates[7], candidates: 8});
+    assert.equal(result.main?.through, m.candidates[start]);
+    assert.equal(result.note, start === 7 ? undefined : "no failure identity for tests: range not extended");
+    assert.ok(!m.calls.some(p => p.base === 19), "the later tip belongs to the next cycle");
   });
 }
 
@@ -423,25 +330,27 @@ test("an initial narrowed failed-step set extends when its remaining identity is
 
 
 
-test("a newly landed revert refreshes historical compositions before retaining a culprit", () => {
-  const m = model(10, { 2: ["tests"], 6: ["tests"] }), input = m.input(["tests"]);
-  input.candidates = m.candidates.slice(0, 8);
-  let tip = input.candidates.at(-1)!, extendedAt = -1;
-  const result = search(input, (base, reverts, steps, fresh) => {
+test("a revert landing during proof only changes the next search's clean line", () => {
+  const m = model(10, { 2: ["tests"], 6: ["tests"] });
+  const input = { ...m.input(["tests"]), candidates: m.candidates.slice(0, 8) };
+  let tip = input.candidates.at(-1)!;
+  const measure: Measure = (base, reverts, steps, fresh) => {
     const index = m.candidates.indexOf(base);
     const p = m.measure(base, index >= 8 ? [...reverts, m.candidates[2]!] : reverts, steps, fresh);
-    if (base === m.candidates[2] && fresh && tip === input.candidates.at(-1)) tip = m.candidates[9]!;
+    if (base === m.candidates[2] && fresh) tip = m.candidates[9]!;
     return p;
-  }, { commit: () => tip, reaches: () => true, range: () => {
-    extendedAt = m.calls.length;
-    return { candidates: m.candidates, reverted: new Map([[m.candidates[2]!, m.candidates[8]!]]) };
-  } });
-  assert.equal(result.kind === "culprit" && result.commit, m.candidates[6]);
-  assert.ok(extendedAt > 0);
-  assert.ok(m.calls.slice(extendedAt).filter(call => call.base >= 2 && call.base < 8).every(call => call.reverts.includes(2)),
-    "newly known culprit removal changes the composition key, so old red observations cannot be reused");
+  };
+  const main = { commit: () => tip, reaches: () => true, range: () => ({
+    candidates: m.candidates, reverted: new Map([[m.candidates[2]!, m.candidates[8]!]]),
+  }) };
+  const first = search(input, measure, main);
+  assert.equal(first.kind === "culprit" && first.commit, m.candidates[2]);
+  const between = m.calls.length;
+  assert.ok(m.calls.every(call => call.base < 8 && call.reverts.length === 0));
+  const next = search(m.input(["tests"], [], [[2, 8]]), measure, main);
+  assert.equal(next.kind === "culprit" && next.commit, m.candidates[6]);
+  assert.ok(m.calls.slice(between).some(call => call.base >= 2 && call.base < 8 && call.reverts.includes(2)));
 });
-
 
 test("initial range extension uses identities carried by the real C census filter", t => {
   const step = "test262-cases", raw = censusReport(["test/split/separator-undef.js: pass -> no-verdict (crash)"]);
@@ -467,7 +376,7 @@ for (const [step, path] of [
   ["rustfmt", "compiler/core/src/lib.rs"],
   ["reformat", "tooling/gate/owed.mjs"],
 ] as const) {
-  test(`${step} attributes the first red and compares its frame when main moves`, () => {
+  test(`${step} attributes the first red and compares its frame at the initial pin`, () => {
     const frame = failureIdentityFrame(step, [["path", path]]);
     assertFramedSearch(step, `first diagnostic\n${frame}`, `different noise and run path\n${frame}`,
       failureIdentityFrame(step, [["path", "other/file"]]), frame.slice(0, -1), [["path", path]]);
@@ -527,10 +436,10 @@ test("a new floor breach holds the search even when the earlier wrong answer per
       failures: readFailureIdentities("fixture", steps, () => log)};
   };
   const original = measure(first, [], [step], false);
-  const input = {...m.input([step]), start: first, candidates: m.candidates.slice(0, 3), failures: original.failures};
+  const input = {...m.input([step]), start: breach, candidates: m.candidates.slice(0, 3), failures: original.failures, targets: original.failures};
   const result = search(input, measure, {commit: () => breach, reaches: () => true});
   assert.equal(result.kind, "held");
-  assert.equal(result.reason, "failure identity unavailable: no failure identity for llvm: range not extended");
+  assert.match(result.reason, /could not be measured: no failure identity for llvm/);
   assert.deepEqual(result.probes.find(probe => probe.base === breach)?.failures, {});
   const reverted = measure(breach, [first], [step], true);
   assert.equal(reverted.verdict, "red");
@@ -670,7 +579,7 @@ exit "$PROFILE_EMITTER_STATUS"
   return {accepted, row, run};
 }
 
-test("a profile red keeps its introduced pairs as accepted pairs churn along a moving range", t => {
+test("a profile red keeps its introduced pairs as accepted pairs churn before the search pin", t => {
   const f = profileFixture(t), step = "profile", steps = [step];
   const existing = f.row(5, "standing refusal"), introduced = f.row(6, "new refusal");
   const key = (site: number, cause: string) => JSON.stringify([`runtime/node/fixture/src.ts:${site}:1`, cause]);
@@ -712,27 +621,30 @@ test("a profile red keeps its introduced pairs as accepted pairs churn along a m
     input.candidates = m.candidates.slice(0, 8);
     input.failures = identity(mode === "missing" ? withoutDetail(initial) : initial);
     if (mode === "complete") input.targets = aim(steps, input.failures, [{commit: "standing", steps, failures: {profile: [standing]}}]).targets;
-    let tip = m.candidates[7]!;
     const result = search(input, (...args) => {
       const p = m.measure(...args);
       const index = m.candidates.indexOf(p.base);
-      if (index === 2 && args[3]) tip = m.candidates[9]!;
       if (p.failed.length || (mode === "complete" && index >= 0)) {
         const log = index < 2 ? before : index < 7 ? historical : index === 7 ? initial : mode === "changed" ? changed : newest;
         return {...p, verdict: "red", failed: steps,
           failures: identity(mode === "missing" ? withoutDetail(log) : log)};
       }
       return p;
-    }, {commit: () => tip, reaches: () => true, range: (_good, end) => ({
+    }, {commit: () => m.candidates[9]!, reaches: () => true, range: (_good, end) => ({
       candidates: m.candidates.slice(0, m.candidates.indexOf(end) + 1), reverted: new Map(),
     })});
     if (mode === "complete") {
       assert.equal(result.kind === "culprit" && result.commit, m.candidates[2]);
       assert.deepEqual(result.kind === "culprit" && result.failures, {profile: [target]});
       assert.deepEqual("range" in result && result.range, {tip: m.candidates[9], candidates: 10});
+    } else if (mode === "missing") {
+      assert.equal(result.kind, "culprit");
+      assert.equal(result.commit, m.candidates[2]);
+      assert.deepEqual(result.range, {tip: m.candidates[7], candidates: 8});
+      assert.match(result.note ?? "", /no failure identity for profile/);
     } else {
       assert.equal(result.kind, "held");
-      assert.match(result.reason, mode === "missing" ? /failure identity unavailable: no failure identity for profile/ : /newest main changed the failure identity for profile/);
+      assert.match(result.reason, /newest main changed the failure identity for profile/);
     }
   }
 });
@@ -748,25 +660,6 @@ test("a known initial identity change cannot be masked by another step's missing
       else p.failures = {};
       return p;
     }, {commit: () => m.candidates[15]!, reaches: () => true, range: () => { throw Error("must not extend"); }});
-    assert.equal(result.kind, "held");
-    assert.match(result.kind === "held" ? result.reason : "", /identity for B: old .*case-a.*current .*case-y/);
-    reasons.push(result.reason);
-  }
-  assert.equal(reasons[0], reasons[1], "step order does not change the verdict or explanation");
-});
-
-test("a known decision identity change cannot be masked by the original-range missing-detail fallback", () => {
-  const reasons: string[] = [];
-  for (const steps of [["A", "B"], ["B", "A"]]) {
-    const m = model(20, {2: ["A"], 5: ["B"]}), input = m.input(steps);
-    input.candidates = m.candidates.slice(0, 8); input.failures = {B: ["B: case-a"]};
-    let tip = m.candidates[15]!;
-    const result = search(input, (...args) => {
-      const p = m.measure(...args);
-      p.failures = p.failed.includes("B") ? {B: [p.base === m.candidates[19] ? "B: case-y" : "B: case-a"]} : {};
-      if (p.base === m.candidates[2] && args[3]) tip = m.candidates[19]!;
-      return p;
-    }, {commit: () => tip, reaches: () => true, range: () => { throw Error("must keep the original range"); }});
     assert.equal(result.kind, "held");
     assert.match(result.kind === "held" ? result.reason : "", /identity for B: old .*case-a.*current .*case-y/);
     reasons.push(result.reason);

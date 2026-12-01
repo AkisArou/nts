@@ -1077,29 +1077,35 @@ test("a fix landed during the red run is recorded before any search or issue reo
   assert.equal(verified(repo), fixed, "the next core verifies newest main");
 });
 
-test("a partial fix during bisection reverts and reopens only the remaining culprit", async t => {
+test("a fix forward landing during bisection is measured by the next core cycle", async t => {
   const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
-  repo.commit({ "src.txt": "base" }, "good");
+  const good = repo.commit({ "src.txt": "base" }, "good");
   await cycle(fx);
-  const first = repo.commit({ "RED/tests": "" }, "breaks tests\n\nFixes #101");
-  const bad = repo.commit({ "RED/typescript-c": "" }, "breaks compiler\n\nFixes #102");
+  const bad = repo.commit({ "RED/tests": "" }, "breaks tests\n\nFixes #101");
+  const pinned = repo.commit({ "unrelated.txt": "before search" }, "pinned tip");
   let fixed = "";
   const run = gate.run.bind(gate);
   gate.run = (commit, steps, label, ...rest) => {
     const result = run(commit, steps, label, ...rest);
-    if (commit === first && label === "core-probe" && !fixed) fixed = repo.commit({ "RED/tests": null }, "fix tests forward");
-    return { ...result, failures: Object.fromEntries(Object.entries(result.steps).filter(([, verdict]) => verdict === "FAIL").map(([step]) => [step, [step + ": same case"]])) };
+    if (commit === bad && label === "core-probe" && !fixed) fixed = repo.commit({ "RED/tests": null }, "fix tests forward");
+    return result;
   };
-  await cycle(fx);
+
+  assert.equal(await cycle(fx), "core");
   const state = readState(repo.layout.state), culprit = state.culprits[0]!;
-  assert.deepEqual(state.culprits.map(c => [c.commit,c.steps]), [[bad,["typescript-c"]]]);
-  assert.deepEqual(fx.told.map(told => told.n), [102]);
+  assert.ok(fixed);
+  assert.equal(state.core.last_run?.search?.result, `culprit ${bad.slice(0, 12)}`);
+  assert.equal(repo.git.run(["rev-parse", culprit.revert! + "^"]), pinned);
   assert.equal(fx.submitted.length, 1);
-  assert.equal(repo.git.run(["rev-parse", culprit.revert! + "^"]), fixed);
-  assertMessage(repo.git, culprit.revert!, /Newest main remained red/, /valid through/, /typescript-c/);
-  const refreshed = gate.measured.findIndex(m => m.label === "core-probe" && m.commit === fixed);
-  assert.ok(refreshed > 0);
-  assert.ok(gate.measured.slice(refreshed + 1).every(m => m.steps.join() === "typescript-c"));
+  assert.ok(!gate.measured.some(m => m.commit === fixed), "the search ends at the pinned tip");
+  assert.equal(verified(repo), good);
+
+  const before = gate.measured.length;
+  assert.equal(await cycle(fx), "core");
+  assert.deepEqual(gate.measured.slice(before).map(m => [m.label, m.commit]), [["core", fixed]]);
+  assert.equal(verified(repo), fixed);
+  assert.deepEqual(readState(repo.layout.state).culprits, []);
+  assert.deepEqual(fx.withdrawn, [culprit.revert]);
 });
 
 test("probe carry uses both endpoint rules and wide reach; unknown or non-forward reach cannot narrow", t => {
@@ -1258,20 +1264,119 @@ test("a red with no green run to search from is a task, not a revert", async t =
   assert.ok(fx.lines.some(line => line.includes("TASK") && line.includes("no green run to search from")));
 });
 
-test("a revert that does not apply to main asks for a fix forward", async t => {
-  const repo = repository(t);
-  const gate = fakeGate(repo);
-  const fx = harness(repo, gate);
-  repo.commit({ "src.txt": "base\n" }, "good");
+for (const moving of [false, true]) {
+  test(moving ? "a conflict at an older pin leaves the revert for the next core tip"
+    : "a revert that conflicts on still main reopens the issue for a fix forward", async t => {
+    const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
+    repo.commit({ "src.txt": "base\n" }, "good");
+    await cycle(fx);
+    const culprit = repo.commit({ "RED/tests": "", "src.txt": "one\n" }, "culprit\n\nFixes #101");
+    const pinned = repo.commit({ "src.txt": "two\n" }, "builds on it");
+    let latest = "";
+    if (moving) {
+      const run = gate.run.bind(gate);
+      gate.run = (commit, steps, label, ...rest) => {
+        const result = run(commit, steps, label, ...rest);
+        if (commit === pinned && label === "core-probe" && !latest) {
+          latest = repo.commit({ "src.txt": "one\n" }, "restore src without fixing the tests");
+        }
+        return result;
+      };
+    }
+
+    assert.equal(await cycle(fx), "core");
+    const state = readState(repo.layout.state);
+    assert.equal(fx.submitted.length, 0);
+    if (!moving) {
+      assert.deepEqual(state.culprits.map(c => [c.commit, c.revert, c.found_on]), [[culprit, null, pinned]]);
+      assert.deepEqual(fx.told.map(notice => notice.n), [101]);
+      assert.match(fx.told[0]!.comment, /revert does not apply on main .*fix it forward/);
+      return;
+    }
+    assert.ok(latest);
+    const toldBeforeRetry = [...fx.told];
+    assert.ok(!gate.measured.some(m => m.commit === latest), "the first search stayed at its pin");
+
+    assert.equal(await cycle(fx), "core");
+    const retried = readState(repo.layout.state);
+    assert.equal(retried.core.last_run?.commit, latest);
+    assert.equal(retried.core.last_run?.search?.result, `culprit ${culprit.slice(0, 12)}`);
+    assert.match(state.core.last_run?.search?.result ?? "", /^held: conflict at pinned /);
+    assert.deepEqual(state.culprits, []);
+    assert.deepEqual(state.tasks, []);
+    assert.deepEqual(toldBeforeRetry, []);
+    assert.deepEqual(retried.culprits.map(c => c.commit), [culprit]);
+    assert.deepEqual(fx.told.map(notice => notice.n), [101]);
+    assert.equal(fx.submitted.length, 1);
+    const revert = fx.submitted[0]!.commit;
+    assert.equal(repo.git.run(["rev-parse", `${revert}^`]), latest);
+    assert.equal(repo.git.output(["show", `${revert}:src.txt`]), "base\n");
+    assert.equal(repo.git.run(["ls-tree", "-r", "--name-only", revert, "--", "RED/"]), "");
+  });
+}
+
+test("a proved reach miss keeps one task across a deferred revert, replay, and a new red receipt", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  let culprit = "";
+  const fx = harness(repo, gate, { reachEach: (_good, _tip, commits) =>
+    commits.map(commit => ({ catalogue: ["tests"], reached: commit === culprit ? [] : ["tests"] })),
+  });
+  const good = repo.commit({ "src.txt": "base\n" }, "good");
   await cycle(fx);
-  const culprit = repo.commit({ "RED/tests": "", "src.txt": "changed by the culprit\n" }, "culprit");
-  repo.commit({ "src.txt": "changed again on top\n" }, "builds on it");
-  await cycle(fx);
-  const state = readState(repo.layout.state);
-  assert.deepEqual(state.culprits.map(c => [c.commit, c.revert]), [[culprit, null]]);
+  culprit = repo.commit({ "RED/tests": "", "src.txt": "one\n" }, "undeclared reader\n\nFixes #101");
+  const pinned = repo.commit({ "src.txt": "two\n" }, "builds on it");
+  let latest = "";
+  const run = gate.run.bind(gate);
+  gate.run = (commit, steps, label, ...rest) => {
+    const result = run(commit, steps, label, ...rest);
+    if (commit === pinned && label === "core-probe" && !latest) {
+      latest = repo.commit({ "src.txt": "one\n" }, "restore src without fixing the tests");
+    }
+    return result;
+  };
+
+  assert.equal(await cycle(fx), "core");
+  const held = readState(repo.layout.state), red = held.core.last_run!;
+  assert.ok(latest);
+  assert.equal(red.commit, pinned);
+  assert.match(red.search?.result ?? "", /^held: conflict at pinned /);
+  assert.deepEqual(held.culprits, []);
+  assert.equal(verified(repo), good);
+  assert.equal(held.tasks.length, 1);
+  const selection = held.tasks[0]!;
+  assert.ok(selection.line.includes(`${culprit} reaches none of tests`));
+  assert.ok(selection.line.includes(`(${red.run})`));
+
+  // Replay the same pinned search and red receipt while its task is still open.
+  held.searching = { part: "core", commit: pinned, run: red.run, start: pinned, probes: {} };
+  writeState(repo.layout.state, held);
+  assert.equal(await cycle(fx), "core");
+  const retried = readState(repo.layout.state);
+  assert.equal(retried.core.last_run?.search?.result, red.search?.result);
+  assert.deepEqual(retried.tasks, [selection]);
+  assert.equal(fx.told.length, 0);
   assert.equal(fx.submitted.length, 0);
-  assert.ok(fx.lines.some(line => line.includes("TASK") && line.includes("does not apply on main") && line.includes("fix it forward")), fx.lines.join("\n"));
-  assert.equal(state.culprits[0]!.found_on, repo.git.commit("refs/heads/main"), "the fix forward is looked for after main as it stood");
+
+  assert.equal(await cycle(fx), "core");
+  const next = readState(repo.layout.state), nextRed = next.core.last_run!;
+  assert.equal(nextRed.commit, latest);
+  assert.equal(nextRed.verdict, "red");
+  assert.notEqual(nextRed.run, red.run);
+  assert.equal(nextRed.search?.result, `culprit ${culprit.slice(0, 12)}`);
+  assert.deepEqual(next.tasks, [selection]);
+  assert.ok(fx.lines.some(line => line.startsWith("already told: - Selection missed a reach") && line.includes(`(${nextRed.run})`)));
+  assert.deepEqual(next.culprits.map(c => c.commit), [culprit]);
+  assert.deepEqual(fx.told.map(notice => notice.n), [101]);
+  assert.equal(fx.submitted.length, 1);
+  const revert = fx.submitted[0]!.commit;
+  assert.equal(repo.git.run(["rev-parse", `${revert}^`]), latest);
+
+  repo.git.run(["cherry-pick", revert]);
+  assert.equal(await cycle(fx), "core");
+  assert.equal(verified(repo), repo.git.commit("refs/heads/main"));
+  const finished = readState(repo.layout.state);
+  assert.equal(finished.core.last_run?.verdict, "green");
+  assert.deepEqual(finished.tasks, [selection]);
 });
 
 test("a fixed-forward culprit is on no line, and a red in another step is still searched", async t => {
@@ -2930,7 +3035,7 @@ for (const interrupt of ["initial", "historical"]) test(`a red core's culprit se
   assert.equal(state.core.last_run?.search?.result, `culprit ${red.slice(0, 12)}`);
   assert.equal(state.searching, undefined);
   assert.equal(reachCalls, 1);
-  assert.ok(next.lines.some(line => line.includes(`valid through ${moved!.slice(0, 12)}; probe`)));
+  assert.ok(next.lines.some(line => line.includes(`valid through ${red.slice(0, 12)}; probe`)));
   assert.equal(gate.measured.filter(row => row.label === "core-probe" && row.commit === red).length, 1);
   assert.equal(state.core.last_green?.commit, good);
 });
@@ -3382,50 +3487,45 @@ test('controller cycle and error naps drain on a named unit stop',async t=>{
   }
 });
 
-test("a decision-probe hold keeps persisted observations for the next cycle", async t => {
-  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tests"], wide: [] }), fx = harness(repo, gate);
-  let clock = new Date(2026, 10, 6, 12, 0); fx.now = () => clock;
-  repo.commit({ "src.txt": "base" }, "good"); await cycle(fx);
-  const candidates: string[] = [];
-  const details = ["  against results/fixture.tsv:", "         1  REGRESSED",
-    "              test/split/separator-undef.js: pass -> no-verdict (crash)",
-    "         0  CHANGED", "         0  MISSING",
-    "  NOT RECONCILED: the recorded outcomes changed; see above, then re-record with --record if intended"].join("\n");
-  for (let index = 0; index < 8; index++) candidates.push(repo.commit({
-    ...(index === 2 ? { "RED/tests": "", "LOG/tests": details } : { "src.txt": String(index) }),
-  }, index === 2 ? "breaks tests\n\nFixes #101" : `candidate ${index}`));
-  const run = gate.run.bind(gate); let moves = 0, decisionTip = "";
-  gate.run = (commit, steps, label, ...rest) => {
-    const m = run(commit, steps, label, ...rest);
-    writeFileSync(join(m.run, "summary.json"), JSON.stringify({ identities: { commit }, environment: { canonical: true },
-      steps: Object.entries(m.steps).map(([name, verdict]) => ({ name, verdict, reason: m.reasons[name] })) }));
-    const observed = { ...m, ...readSummary(m.run, commit, steps) };
-    if (label === "core-probe" && moves < 4 && (commit !== candidates.at(-1) || moves > 0)) {
-      if (moves < 3 || commit === decisionTip) {
-        moves++; decisionTip = repo.commit({ "src.txt": `move ${moves}` }, `move ${moves}`);
+test("a landing during every probe preserves the still history's requests and submits in the same cycle", async t => {
+  const runHistory = async (moving: boolean) => {
+    const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tests"], wide: [] }), fx = harness(repo, gate);
+    const good = repo.commit({ "src.txt": "base" }, "good");
+    await cycle(fx);
+    const details = censusReport(["test/split/separator-undef.js: pass -> no-verdict (crash)"]);
+    const candidates: string[] = [];
+    for (let index = 0; index < 8; index++) candidates.push(repo.commit(
+      index === 2 ? { "RED/tests": "", "LOG/tests": details } : { "src.txt": String(index) },
+      index === 2 ? "breaks tests\n\nFixes #101" : `candidate ${index}`));
+    const pinned = candidates.at(-1)!;
+    const run = gate.run.bind(gate);
+    const requests: { index: number; steps: string[]; reuseLanding: boolean }[] = [];
+    const landed: string[] = [];
+    gate.run = (commit, steps, label, lastGreen, options) => {
+      const observed = run(commit, steps, label, lastGreen, options);
+      if (label === "core-probe") {
+        requests.push({ index: candidates.indexOf(commit), steps: [...steps], reuseLanding: options?.reuseLanding === true });
+        if (moving) {
+          const change = `landing during probe ${requests.length}`;
+          landed.push(repo.commit({ "src.txt": change }, change));
+        }
       }
-    }
-    return observed;
-  };
-  await cycle(fx);
-  const held = readState(repo.layout.state);
-  assert.equal(moves, 4);
-  assert.match(held.core.last_run?.search?.result ?? "", /main changed during decision probe; identity at current tip unmeasured/);
-  assert.equal(fx.submitted.length, 0);
-  const observations = held.probes.filter(p => p.verdict !== "skip");
-  assert.ok(observations.length > 3, "the held search durably retains its measured history");
-  const before = gate.measured.length;
-  clock = new Date(clock.getTime() + 31 * 60_000);
-  await cycle(fx);
-  const state = readState(repo.layout.state);
-  assert.equal(state.culprits[0]?.commit, candidates[2]);
-  assert.equal(fx.submitted.length, 1);
-  assert.equal(gate.measured.slice(before).filter(p => p.label === "core-probe" && p.commit === candidates[2]).length, 1,
-    "the ordinary red observation is reused; only its fresh confirmation executes");
-  assert.ok(observations.some(old => state.probes.some(p => p.key === old.key && p.step === old.step && p.run === old.run)),
-    "observations retain their original run provenance across the held attempt");
-});
+      return observed;
+    };
 
+    assert.equal(await cycle(fx), "core");
+    const state = readState(repo.layout.state);
+    assert.equal(state.core.last_run?.search?.result, `culprit ${candidates[2]!.slice(0, 12)}`);
+    assert.deepEqual(state.culprits.map(finding => finding.commit), [candidates[2]]);
+    assert.equal(fx.submitted.length, 1);
+    assert.equal(repo.git.run(["rev-parse", `${fx.submitted[0]!.commit}^`]), pinned);
+    assert.equal(verified(repo), good);
+    assert.equal(landed.length, moving ? requests.length : 0);
+    assert.equal(repo.git.commit("main"), landed.at(-1) ?? pinned);
+    return requests;
+  };
+  assert.deepEqual(await runHistory(true), await runHistory(false));
+});
 
 test("initial range findings keep the actual searched tip, count, run and missing-identity explanation together", async t => {
   for (const identified of [true, false]) {

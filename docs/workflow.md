@@ -881,9 +881,11 @@ main SHA starts a fresh trial. The supervisor can itself take newer verified
 supervisor code after joining the child. A verified revision without the
 supervisor entry leaves the installed supervisor in place. A controller
 handoff leaves the independent units running. An interrupted culprit search
-resumes from the main revision and probes it saved, and still checks whether
-newer landings affect its final decision. Stop the active measurement
-with `systemctl --user stop nts-full-check-gate`.
+resumes with its saved main revision, range observations and probes. A red
+starting probe supplies evidence through the proof at that pin. After a green
+starting probe, the search can measure one newer tip, which it saves before
+launching the probe so the next controller resumes the same follow-up. Stop
+the active measurement with `systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.
@@ -916,47 +918,38 @@ What follows from a run:
 - **Green core:** the commit is marked `verified` (a branch of that name,
   pushed). Recordings, benchmarks and anything that needs a known-good
   compiler use `verified`, not the tip of `main`.
-- **Red:** first, the failed steps are measured freshly on newest main as
-  it is, with no pending culprits taken out. Green records the deciding
-  commit and probe as fixed forward; nothing is reverted or reopened, and
-  the next core checks newest main. A partial fix leaves only the still-red
-  steps for the search. The red tip and the last green commit are measured
-  again, so a flaky or machine red reverts nothing. The culprit search finds
-  the commit that broke the remaining steps among those since the last green
-  run. Before any automatic or hand-revert decision, its main probe must
-  still cover the current inputs: both endpoint owed rules over subsequent
-  changes, including wide reach, decide this. Unrelated commits keep the
-  probe valid. Historical observations are keyed by base commit, sorted revert
-  composition and step, with their original run provenance. A main move never
-  discards these observations; ordinary historical probes can reuse them in the
-  next cycle, while fresh confirmations still execute.
-  The first newest-main probe extends the original red run's range only when
-  its remaining failed steps keep the identities read from that red run's log.
-  A partial fix may narrow that set; a newly failed step never extends it.
-  Otherwise the original red commit is confirmed freshly. A flake stays flaky;
-  a known identity change holds, naming the old and current identities. Missing
-  original detail keeps the original range's search, with a named explanation
-  in the search log and Finding. An extended Finding uses its actual tip,
-  candidate count and that tip's measured run together.
-  The search finishes its historical bisection before checking main again.
-  When changed inputs reach the failed steps, it measures the newest decision
-  tip once. The range extends through that tip only if no new step fails and
-  every remaining step's canonical failure identity equals the previous tip's.
-  A partial fix narrows the search to those remaining steps. Identity is
-  the sorted complete REGRESSED, CHANGED and MISSING verdict-detail rows from
-  census comparison sections, including case names and verdict changes. Progress,
-  timing and run paths outside those rows are not identity. Truncated or missing
-  detail proves nothing; two missing identities never compare equal. A known
-  identity change on any step takes precedence over missing detail on another.
-  A green decision tip records a fix forward and reverts nothing; a changed
-  failure, unavailable identity, unknown reach or a non-extending first-parent
-  history holds by name. If main moves during the decision probe, unrelated
-  inputs carry the observation through the new tip; affected or unknown reach
-  holds with the current tip's identity unmeasured. Thus one attempt is finite
-  even when main moves after every probe. A revert names only a commit in the
-  original or extended first-parent range, with identity proven through current
-  main. A false green defers a defect to the next core, a cheaper error than
-  reverting a change already fixed forward.
+- **Red.** The culprit search captures the tip of `main` at entry and
+  measures the failed steps there with pending culprits left in. A green
+  result ends the historical search. If main advanced during that probe,
+  the search measures the latest tip once. A green at a commit newer than
+  the original red records a fix forward with the measured commit and probe.
+  Any red or unmeasured follow-up and any further landings belong to the next
+  core cycle.
+
+  The search bisects the first-parent range from the last green commit
+  (`verified` for the core) to the starting tip. The initial probe extends
+  the original red run's range only if the new tip extends that history and
+  every still-red step has the same known failure identity. A partial fix
+  narrows the search to the remaining red steps. A known identity change
+  holds by name if the original red repeats. Missing identity detail keeps
+  the original range and is named in the search log and finding. The finding
+  names the actual searched tip, its candidate count and its measured run.
+  A known identity change on any step takes precedence over missing detail
+  on another. Census identity includes the sorted complete REGRESSED,
+  CHANGED and MISSING verdict-detail rows with their case names and verdict
+  changes. Progress, timing and run paths are outside that identity.
+
+  The selected range, its revert composition and the starting tip's
+  failure evidence stay pinned through reach filtering, bisection and proof.
+  The culprit must measure red and its first parent green on their respective
+  clean lines. Historical observations retain their original run provenance
+  and are keyed by base commit, sorted revert composition and step. Ordinary
+  probes can reuse those observations in a later cycle. Fresh confirmations
+  still execute. A red search ends at its pinned tip. The next core cycle
+  takes up later landings, including any fix forward.
+  A revert that conflicts while the pin is current leaves the culprit standing
+  for a fix forward. A conflict at an older pin holds the search and leaves
+  the newer tip for the next cycle to measure.
   The full check reverts a still-red culprit (the
   revert passes the landing check like any change), and re-landing it with a
   fix is a task again: the issue the commit names is reopened, with a comment

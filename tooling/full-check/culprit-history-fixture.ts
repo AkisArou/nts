@@ -141,12 +141,13 @@ export function assertFramedSearch(step: string, red: string, same: string, chan
     }));
     const history = new History(commits);
     history.advanceTo("c7");
+    const candidates = history.firstParents(GOOD, "c7");
+    history.advanceTo("c9");
     const result = search({
-      good: GOOD, candidates: history.firstParents(GOOD, "c7"), steps: [step], failures: original,
+      good: GOOD, candidates, steps: [step], failures: original,
       pending: [], reverted: new Map(),
-    }, (base, out, steps, fresh) => {
+    }, (base, out, steps) => {
       const p = history.measure(base, out, steps);
-      if (base === "c2" && fresh && history.tip() === "c7") history.advanceTo("c9");
       return p.failed.length ? {...p, failures: read(base === "c9" ? log : red)} : p;
     }, {
       commit: () => history.tip(),
@@ -154,14 +155,15 @@ export function assertFramedSearch(step: string, red: string, same: string, chan
       reach: (_good, commits) => commits.map(() => null),
       range: (good, tip) => ({candidates: history.firstParents(good, tip), reverted: new Map()}),
     });
-    if (mode === "same") {
+    if (mode !== "changed") {
       assert.equal(result.kind, "culprit");
       assert.equal(result.commit, "c2");
       assert.deepEqual(result.failures, original);
-      assert.deepEqual(result.range, {tip: "c9", candidates: 10});
+      assert.deepEqual(result.range, mode === "same" ? {tip: "c9", candidates: 10} : {tip: "c7", candidates: 8});
+      if (mode === "incomplete") assert.match(result.note ?? "", /no failure identity/);
     } else {
       assert.equal(result.kind, "held");
-      assert.match(result.reason, mode === "changed" ? /newest main changed the failure identity/ : /no failure identity/);
+      assert.match(result.reason, /newest main changed the failure identity/);
     }
   }
 }
