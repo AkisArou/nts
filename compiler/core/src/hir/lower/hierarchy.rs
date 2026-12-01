@@ -92,8 +92,6 @@ pub(super) struct Hierarchy {
     /// literal's lowering. Inference needs the complete receiver set, including
     /// named owners whose structural table rows are not built yet.
     pub(super) literal_methods: std::sync::Arc<literal_methods::Supplies>,
-    /// Hidden fields holding the captures of table members supplied by literals.
-    pub(super) literal_environments: super::literal_environments::Environments,
     /// A complete, shared contract for reads and writes through a field face.
     pub(super) access_families: std::sync::Arc<access_families::Families>,
     /// Frozen source-member and supplier inventory. An early read or repeated
@@ -1262,12 +1260,12 @@ pub(super) fn collect_hierarchy(
     // After both, because it edits `declares`: a member that becomes storage
     // must not also be numbered a slot. Before the slot loop for the same
     // reason.
-    let environments = collect_stored_members(snapshot, &mut probe, closures, &mut hierarchy);
+    collect_stored_members(snapshot, &mut probe, closures, &mut hierarchy);
     std::sync::Arc::make_mut(&mut hierarchy.literal_methods)
         .collect_writes(&probe, &hierarchy.faces);
     infer_implements(snapshot, &probe, &mut hierarchy);
+
     hierarchy.finish_families(snapshot, &mut probe);
-    super::literal_environments::collect(&probe, &mut hierarchy, environments);
 
     number_slots(&mut hierarchy);
     std::sync::Arc::clone(&hierarchy.access_families).number_slots(&mut hierarchy);

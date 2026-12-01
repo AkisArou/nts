@@ -291,8 +291,8 @@ impl FuncBuilder<'_> {
             let key = (**key).clone();
             return self.lower_table_literal(id, ty.clone(), &key);
         }
-        let (member_owner, erase_afterwards) = self.literal_object_type(id, ty)?;
-        let type_id = self.as_its_own_record(id, member_owner)?;
+        let (type_id, erase_afterwards) = self.literal_object_type(id, ty)?;
+        let type_id = self.as_its_own_record(id, type_id)?;
         let ty = HirType::Managed(ManagedType::Object(type_id));
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
@@ -360,7 +360,6 @@ impl FuncBuilder<'_> {
                     .and_then(|name| self.property_key(*name))
                     .and_then(|name| layout.index_of_key(&name).map(|field| (name, field)));
                 let Some((name, field)) = occupies else {
-                    self.initialize_literal_environment(member_owner, property, object, &layout)?;
                     continue;
                 };
                 // **A method written for a slot is the closure that fills it.**
@@ -489,9 +488,6 @@ impl FuncBuilder<'_> {
         let from = self.layout_of(source, from_type)?;
         let mut copied: Vec<u32> = Vec::new();
         for (at, field) in from.fields.iter().enumerate() {
-            if super::literal_environments::internal_field(field) {
-                continue;
-            }
             let Some(target) = into.index_of_key(&field.name) else {
                 continue;
             };
@@ -529,9 +525,6 @@ impl FuncBuilder<'_> {
         // for the code that writes it. Anything the field walk already copied is
         // skipped, so a plain field is never read twice.
         for (target, want) in into.fields.iter().enumerate() {
-            if super::literal_environments::internal_field(want) {
-                continue;
-            }
             let Ok(target) = u32::try_from(target) else {
                 continue;
             };

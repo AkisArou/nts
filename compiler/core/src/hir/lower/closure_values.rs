@@ -21,7 +21,7 @@ pub(super) const THIS_CAPTURE: u32 = u32::MAX;
 pub(super) fn cell_type(index: usize) -> TypeId {
     let id = crate::hir::SYNTHETIC_CELLS + u32::try_from(index).unwrap_or(0);
     debug_assert!(
-        id < crate::hir::SYNTHETIC_MEMBER_ENVIRONMENTS,
+        id < crate::hir::SYNTHETIC_OBJC_STATES,
         "more captured-by-reference variables than the synthetic id space holds"
     );
     TypeId(id)
@@ -32,19 +32,6 @@ fn cell_name(index: usize) -> String {
 }
 
 impl FuncBuilder<'_> {
-    pub(super) fn request_capture(&self, symbol: u32) {
-        if let Some(requests) = &self.capture_requests {
-            requests.record(symbol);
-        }
-    }
-
-    /// Lookup for an evaluated binding read or store. The maps of bindings
-    /// used to plan joins and snapshots do not evaluate the bindings.
-    pub(super) fn lookup_binding(&self, symbol: u32) -> Option<ValueId> {
-        self.request_capture(symbol);
-        self.bindings.get(&symbol).copied()
-    }
-
     /// The type a closure's body reads a capture as -- before any cell it
     /// sits in.
     ///
@@ -93,27 +80,11 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<Vec<Field>, Diagnostic> {
         let mut fields = Vec::new();
-        for capture in &info.captures {
-            let held = self
-                .why_the_closure_cannot_be_captured(capture.symbol)
-                .map_or_else(
-                    || self.captured_as(info, capture),
-                    |reason| Err(self.unsupported(capture.at, reason)),
-                );
-            let held = match held {
-                Ok(ty) => ty,
-                // A failed prospective binding is not itself a body read.
-                // If lowering uses the name, its ordinary lookup refuses it.
-                Err(_)
-                    if self
-                        .capture_requests
-                        .as_ref()
-                        .is_some_and(|requests| requests.body == info.node) =>
-                {
-                    continue;
-                }
-                Err(diagnostic) => return Err(diagnostic),
-            };
+        for (at, capture) in info.captures.iter().enumerate() {
+            if let Some(reason) = self.why_the_closure_cannot_be_captured(capture.symbol) {
+                return Err(self.unsupported(capture.at, reason));
+            }
+            let held = self.captured_as(info, capture)?;
             // By reference, the field holds the *cell* rather than the value,
             // and the binding below is the cell -- so every read and write of
             // the name in this body goes through it, exactly as it does in the
@@ -125,7 +96,7 @@ impl FuncBuilder<'_> {
                 }
                 None => held,
             };
-            let field = u32::try_from(fields.len()).unwrap_or(0);
+            let field = u32::try_from(at).unwrap_or(0);
             let value = self.push(
                 OpKind::FieldGet {
                     object: receiver,
@@ -414,7 +385,6 @@ impl FuncBuilder<'_> {
         at: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         if let Some(cell) = self.class_cells.get(&symbol).copied() {
-            self.request_capture(symbol);
             return Ok(cell);
         }
         let index = self.cell_of(symbol).ok_or_else(|| {
@@ -757,9 +727,18 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_arrow(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        // The variant for this copy where there is one, else the closure as
+        // written. See `ClosureInfo::within`.
         let index = self
-            .capture_index(id, |source| {
-                source != super::ClosureSource::LiteralEnvironment
+            .closures
+            .iter()
+            .position(|closure| {
+                closure.node == id && closure.within.as_deref() == Some(self.suffix.as_str())
+            })
+            .or_else(|| {
+                self.closures
+                    .iter()
+                    .position(|closure| closure.node == id && closure.within.is_none())
             })
             .ok_or_else(|| self.unsupported(id, "an arrow function the collector did not see"))?;
         let info = self.closures[index].clone();
@@ -772,50 +751,7 @@ impl FuncBuilder<'_> {
         let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
         let origin = self.origin(id);
         let object = self.push(OpKind::ObjectNew { frame: false }, ty, origin.clone());
-        let fields = self.store_captures(object, &info, &origin)?;
-        // The body's builder produces the same field types and order.
-        self.layouts.push(self.closure_layout(index, fields));
-        Ok(object)
-    }
 
-    /// Prefer the variant for this copy, then the body as written.
-    pub(super) fn capture_index(
-        &self,
-        id: NodeId,
-        accepts: impl Fn(super::ClosureSource) -> bool,
-    ) -> Option<usize> {
-        let candidates = || {
-            self.closures
-                .iter()
-                .enumerate()
-                .filter(|(_, closure)| closure.node == id && accepts(closure.source))
-        };
-        candidates()
-            .find(|(_, closure)| closure.within.as_deref() == Some(self.suffix.as_str()))
-            .or_else(|| candidates().find(|(_, closure)| closure.within.is_none()))
-            .map(|(index, _)| index)
-    }
-
-    pub(super) fn store_captures(
-        &mut self,
-        object: ValueId,
-        info: &ClosureInfo,
-        origin: &Origin,
-    ) -> Result<Vec<Field>, Diagnostic> {
-        if self.hierarchy.literal_environments.authored_cycle(info) {
-            return Err(self.capture_plan_cycle(info.node));
-        }
-        let settled = self
-            .capture_resolver
-            .and_then(|resolver| resolver.authored_inputs(info))
-            .map(|symbols| {
-                let mut info = info.clone();
-                info.captures
-                    .retain(|capture| symbols.contains(&capture.symbol));
-                info
-            });
-        let info = settled.as_ref().unwrap_or(info);
-        self.check_caller_filled_captures(info)?;
         let mut fields = Vec::new();
         for (at, capture) in info.captures.iter().enumerate() {
             // The value the enclosing scope holds. It is in `bindings` because
@@ -835,7 +771,6 @@ impl FuncBuilder<'_> {
             // body's side has to read the field at the same type, and re-derive
             // the settle from it.
             if capture.settles.is_some() {
-                self.request_capture(capture.symbol);
                 let settler = self.settlers.get(&capture.symbol).cloned().ok_or_else(|| {
                     // The collector saw a `new Promise` executor parameter and
                     // this builder is not lowering that executor -- which means
@@ -848,7 +783,7 @@ impl FuncBuilder<'_> {
                 })?;
                 let value = settler.result.promise;
                 let field_ty = self.values[value.0 as usize].ty.clone();
-                self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);
+                self.field_set(object, u32::try_from(at).unwrap_or(0), value, &origin);
                 fields.push(Field {
                     name: (capture.name.clone()).into(),
                     ty: field_ty,
@@ -859,7 +794,6 @@ impl FuncBuilder<'_> {
                 continue;
             }
             if capture.symbol == THIS_CAPTURE {
-                self.request_capture(THIS_CAPTURE);
                 let value = self
                     .this
                     .ok_or_else(|| self.unsupported(capture.at, "`this` outside a method"))?;
@@ -889,7 +823,7 @@ impl FuncBuilder<'_> {
                     .type_of(capture.at)
                     .unwrap_or_else(|| self.values[value.0 as usize].ty.clone());
                 let value = self.coerce(value, &field_ty, capture.at)?;
-                self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);
+                self.field_set(object, u32::try_from(at).unwrap_or(0), value, &origin);
                 // The layout this side builds has to have the same fields in
                 // the same order as the one the body builds, or every index
                 // after this one is off by a field.
@@ -908,7 +842,7 @@ impl FuncBuilder<'_> {
                 if !self.bindings.contains_key(&capture.symbol) {
                     self.open_cell_early(capture.symbol, capture.at);
                 }
-                self.lookup_binding(capture.symbol).ok_or_else(|| {
+                *self.bindings.get(&capture.symbol).ok_or_else(|| {
                     // Every name that is reached *by* name -- a function, a class,
                     // an import, a type, anything at module scope -- is excluded
                     // from captures before this. So a miss here is a local that has
@@ -975,8 +909,8 @@ impl FuncBuilder<'_> {
                     )
                 })?
             };
-            let (value, field_ty) = self.stored_capture(info, capture, value)?;
-            self.field_set(object, u32::try_from(at).unwrap_or(0), value, origin);
+            let (value, field_ty) = self.stored_capture(&info, capture, value)?;
+            self.field_set(object, u32::try_from(at).unwrap_or(0), value, &origin);
             fields.push(Field {
                 name: (capture.name.clone()).into(),
                 ty: field_ty,
@@ -985,7 +919,12 @@ impl FuncBuilder<'_> {
                 written: None,
             });
         }
-        Ok(fields)
+        // The same layout the body's side builds. Both are pushed, and
+        // `collect_layouts` merges them -- which is also the check that the two
+        // sides agree, because a disagreement would be two layouts for one type
+        // rather than one.
+        self.layouts.push(self.closure_layout(index, fields));
+        Ok(object)
     }
 
     /// `new C(a, b)` — allocate, then run the constructor over it.

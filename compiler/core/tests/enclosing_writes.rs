@@ -1,19 +1,22 @@
 //! Where an assignment to a name writes, when the builder lowering it holds no
 //! binding for the name.
 //!
-//! A literal's accessor binds its captures and writes through the enclosing
-//! function's cells. An unbound write in a local class still refuses at its
-//! target. A first write to the body's own local still creates its binding,
-//! including in an inline promise executor.
+//! An object literal's setter and a local class's method are lowered by
+//! builders of their own, with no binding for a local of the function around
+//! them. A write to one took a fresh binding of the member's own, which nothing
+//! reads, so the store vanished and the caller answered the old value. It now
+//! refuses where a read of the same name does, with the read's reason. A first
+//! write to the body's own local (`var z; z = n`, or before a hoisted `var`)
+//! still takes the fresh binding, which is right for it, inside an inline
+//! promise executor too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use camino::Utf8Path;
 use nts_core::hir::{self, lower::Lowered};
 use nts_frontend_ts::Frontend;
-use nts_semantic_schema::SemanticSnapshot;
 
-fn snapshot(corpus: &str, fixture: &str) -> SemanticSnapshot {
+fn lowered(corpus: &str, fixture: &str) -> Lowered {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests")
         .join(corpus)
@@ -26,304 +29,46 @@ fn snapshot(corpus: &str, fixture: &str) -> SemanticSnapshot {
         .snapshot(&tsconfig)
         .expect("snapshot should succeed");
     assert!(!snapshot.has_errors(), "fixture must typecheck");
-    snapshot
-}
-
-fn lowered(corpus: &str, fixture: &str) -> Lowered {
-    hir::lower::lower(&snapshot(corpus, fixture))
+    hir::lower::lower(&snapshot)
 }
 
 #[test]
-fn a_class_member_writing_an_enclosing_local_refuses_at_the_target() {
-    let fixture = "a-local-class-method-writing-an-enclosing-local";
-    let lowered = lowered("refusals", fixture);
-    let source = std::fs::read_to_string(
-        Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/refusals")
-            .join(fixture)
-            .join("src/main.ts"),
-    )
-    .expect("the fixture's source");
-    let target =
-        u32::try_from(source.find("value = next").expect("the write")).expect("a small source");
-    let refused: Vec<_> = lowered
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| {
-            diagnostic.code == "NTS1001"
-                && diagnostic
-                    .message
-                    .contains("`value`, a name from an enclosing scope")
-        })
-        .collect();
-    assert_eq!(
-        refused.len(),
-        1,
-        "{fixture}: the write refuses once, by name: {:?}",
-        lowered.diagnostics
-    );
-    assert_eq!(
-        refused[0].primary.span.start, target,
-        "{fixture}: at the assignment's target"
-    );
-}
-
-#[test]
-fn literal_member_captures_compile_at_their_normal_entries() {
-    let lowered = lowered("programs", "a-literal-setter-writing-an-enclosing-local");
-    assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
-    for name in [
-        "afterSetter",
-        "sharedWithReader",
-        "afterReturning",
-        "writeBeforeThrow",
-        "forwardRead",
-    ] {
-        assert!(lowered.program.funcs.iter().any(|func| func.name == name));
-    }
-}
-
-#[test]
-fn literal_member_captures_preserve_parameter_and_receiver_layouts() {
-    let snapshot = snapshot(
-        "programs",
-        "a-literal-member-capture-keeps-its-receiver-layout",
-    );
-    let prepared = hir::prepare(
-        &snapshot,
-        hir::backend::Backend::C,
-        hir::EntryUnwind::Terminal,
-    )
-    .expect("valid capture and receiver stores after the parameter entry is prepared");
-    for name in [
-        "defaultCell",
-        "defaultControl",
-        "concreteSupply",
-        "genericSupply",
-        "conditionalData",
-        "loopData",
-        "sharedDefaultData",
-        "suppliedDefaultData",
-    ] {
-        assert!(
-            prepared.program.funcs.iter().any(|func| func.name == name),
-            "{name} lowered: {:?}",
-            prepared.diagnostics
-        );
-    }
-    assert!(
-        prepared.diagnostics.is_empty(),
-        "{:?}",
-        prepared.diagnostics
-    );
-}
-
-#[test]
-fn refused_literal_members_leave_other_fields_available() {
-    for (fixture, reason, entries) in [
-        (
-            "a-capturing-getter-on-a-conditional-literal",
-            "`n`, a name from an enclosing scope",
-            &["conditionalData"][..],
-        ),
-        (
-            "a-literal-getter-capturing-a-per-iteration-binding",
-            "`i`, a name from an enclosing scope",
-            &["loopData"],
-        ),
-        (
-            "a-shared-default-with-a-dormant-capturing-getter",
-            "`n`, captured above its own declaration",
-            &["sharedDefaultData", "suppliedDefaultData"],
-        ),
-        (
-            "a-shared-literal-member-without-an-outer-environment",
-            "`n`, a name from an enclosing scope",
-            &["run", "control"],
-        ),
-    ] {
-        let snapshot = snapshot("refusals", fixture);
-        let prepared = hir::prepare(
-            &snapshot,
-            hir::backend::Backend::C,
-            hir::EntryUnwind::Terminal,
-        )
-        .expect("valid allocation and data reads despite the member refusal");
-        let [diagnostic] = prepared.diagnostics.as_slice() else {
-            panic!(
-                "{fixture}: expected one refusal, got {:?}",
-                prepared.diagnostics
-            );
-        };
-        assert_eq!(diagnostic.code, "NTS1001", "{fixture}: {diagnostic:?}");
-        assert!(
-            diagnostic.message.contains(reason),
-            "{fixture}: {diagnostic:?}"
-        );
-        for name in entries {
-            assert!(
-                prepared.program.funcs.iter().any(|func| func.name == *name),
-                "{fixture}: {name} lowered"
-            );
-        }
-    }
-}
-
-#[test]
-fn folded_branches_do_not_reserve_member_environments() {
-    let subject = lowered("programs", "a-dead-literal-member-capture-in-a-default");
-    assert!(subject.diagnostics.is_empty(), "{:?}", subject.diagnostics);
-    for name in [
-        "dead",
-        "control",
-        "constantDead",
-        "nestedArrow",
-        "live",
-        "conditionThrows",
-    ] {
-        assert!(subject.program.funcs.iter().any(|func| func.name == name));
-    }
-    assert_eq!(
-        subject
-            .program
-            .layouts
-            .iter()
-            .filter(|layout| layout.name.starts_with("MemberEnvironment"))
-            .count(),
-        1,
-        "only the live control reserves a capture environment"
-    );
-}
-
-#[test]
-fn nested_literal_members_use_only_the_environments_their_builds_store() {
-    for (corpus, fixture, environments) in [
-        (
-            "programs",
-            "a-skipped-nullish-fallback-in-a-literal-default",
-            0,
-        ),
-        (
-            "refusals",
-            "a-shared-literal-member-without-an-outer-environment",
-            0,
-        ),
-        (
-            "programs",
-            "a-literal-member-building-a-capturing-literal",
-            2,
-        ),
-    ] {
-        let subject = lowered(corpus, fixture);
-        assert!(
-            subject.program.funcs.iter().any(|func| func.name == "run"),
-            "{fixture}: {:?}",
-            subject.diagnostics
-        );
-        assert_eq!(
-            subject
-                .program
-                .layouts
-                .iter()
-                .filter(|layout| layout.name.starts_with("MemberEnvironment"))
-                .count(),
-            environments,
-            "{fixture}"
-        );
-    }
-}
-
-#[test]
-fn discarded_reads_and_caller_filled_defaults_keep_their_bindings() {
-    for (fixture, environments) in [
-        ("a-literal-method-with-a-discarded-capture", 0),
-        ("a-literal-getter-with-a-discarded-capture", 1),
-        ("a-getter-building-another-getter-through-a-default", 1),
-    ] {
-        let subject = lowered("programs", fixture);
-        assert!(
-            subject.diagnostics.is_empty(),
-            "{fixture}: {:?}",
-            subject.diagnostics
-        );
-        assert!(subject.program.funcs.iter().any(|func| func.name == "run"));
-        assert_eq!(
-            subject
-                .program
-                .layouts
-                .iter()
-                .filter(|layout| layout.name.starts_with("MemberEnvironment"))
-                .count(),
-            environments,
-            "{fixture}"
-        );
-    }
-}
-
-#[test]
-fn self_allocation_with_no_capture_needs_no_environment() {
+fn a_member_writing_an_enclosing_local_refuses_as_its_read_does() {
     for fixture in [
-        "a-self-allocating-default-with-a-dead-capture",
-        "a-self-allocating-default-with-a-dead-constant",
+        "a-literal-setter-writing-an-enclosing-local",
+        "a-local-class-method-writing-an-enclosing-local",
     ] {
-        let subject = lowered("programs", fixture);
-        assert!(
-            subject.diagnostics.is_empty(),
-            "{fixture}: {:?}",
-            subject.diagnostics
+        let lowered = lowered("refusals", fixture);
+        let source = std::fs::read_to_string(
+            Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/refusals")
+                .join(fixture)
+                .join("src/main.ts"),
+        )
+        .expect("the fixture's source");
+        let target =
+            u32::try_from(source.find("value = next").expect("the write")).expect("a small source");
+        let refused: Vec<_> = lowered
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == "NTS1001"
+                    && diagnostic
+                        .message
+                        .contains("`value`, a name from an enclosing scope")
+            })
+            .collect();
+        assert_eq!(
+            refused.len(),
+            1,
+            "{fixture}: the write refuses once, by name: {:?}",
+            lowered.diagnostics
         );
-        assert!(subject.program.funcs.iter().any(|func| func.name == "run"));
-        assert!(
-            subject
-                .program
-                .layouts
-                .iter()
-                .all(|layout| !layout.name.starts_with("MemberEnvironment")),
-            "{fixture}"
+        assert_eq!(
+            refused[0].primary.span.start, target,
+            "{fixture}: at the assignment's target"
         );
     }
-}
-
-#[test]
-fn asking_for_an_active_capture_plan_refuses_the_cycle() {
-    let subject = lowered("refusals", "a-cycle-between-literal-member-capture-plans");
-    assert!(
-        subject.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == "NTS1001"
-                && diagnostic
-                    .message
-                    .contains("a cycle between literal member capture plans")
-        }),
-        "{:?}",
-        subject.diagnostics
-    );
-    assert!(
-        subject
-            .program
-            .funcs
-            .iter()
-            .any(|func| func.name == "control")
-    );
-}
-
-#[test]
-fn a_shared_interface_stays_available_to_the_class_supplier() {
-    let lowered = lowered("refusals", "a-capturing-literal-at-a-shared-interface");
-    assert!(lowered.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "NTS1001"
-            && diagnostic
-                .message
-                .contains("`n`, a name from an enclosing scope")
-    }));
-    assert!(
-        lowered
-            .program
-            .funcs
-            .iter()
-            .any(|func| func.name == "throughPlain"),
-        "the class still supplies Reader: {:?}",
-        lowered.diagnostics
-    );
 }
 
 #[test]

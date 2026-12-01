@@ -4323,16 +4323,14 @@ impl<'p> Builder<'p> {
             else {
                 continue;
             };
-            if !super::super::is_closure_type(*environment_ty)
-                && !super::super::is_member_environment(*environment_ty)
-            {
+            if !super::super::is_closure_type(*environment_ty) {
                 continue;
             }
             let HirType::Managed(ManagedType::Object(binding_ty)) = &function.value(*binding).ty
             else {
                 continue;
             };
-            if !(super::super::SYNTHETIC_CELLS..super::super::SYNTHETIC_MEMBER_ENVIRONMENTS)
+            if !(super::super::SYNTHETIC_CELLS..super::super::SYNTHETIC_OBJC_STATES)
                 .contains(&binding_ty.0)
             {
                 continue;

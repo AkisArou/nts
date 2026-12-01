@@ -172,22 +172,6 @@ pub fn closure_erased_method(ty: TypeId) -> String {
     erased_call_name(closure_index(ty))
 }
 
-/// The copy context used by both the body and its capture-input build.
-pub(super) fn closure_copy(info: &ClosureInfo, raises: bool) -> Copy {
-    let within = info.within_copy.as_ref();
-    Copy {
-        suffix: info.within.clone().unwrap_or_default(),
-        substitution: within
-            .map(|copy| copy.substitution.clone())
-            .unwrap_or_default(),
-        instance: within.and_then(|copy| copy.instance),
-        sources: within.map(|copy| copy.sources.clone()).unwrap_or_default(),
-        declaration: within.and_then(ClassCopy::function),
-        raises,
-        ..Copy::default()
-    }
-}
-
 /// Lower every closure a function body asked for, and every closure those
 /// ask for in turn, each once.
 ///
@@ -214,7 +198,30 @@ pub(super) fn lower_wanted_closures(
     let mut done: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     while let Some(index) = wanted.iter().copied().find(|at| !done.contains(at)) {
         done.insert(index);
-        let copy_for = |raises| closure_copy(&closures[index], raises);
+        let within = closures[index].within_copy.as_ref();
+        // **One description of the copy a closure's builder gets**, because the
+        // raising variant below needs the same one with a single flag flipped and a
+        // second spelling of it would drift: the substitution, the instance, the
+        // sources and the declaration all have reasons stated here, and a copy that
+        // had four of the five would read a capture at the wrong type.
+        let copy_for = |raises: bool| Copy {
+            suffix: closures[index].within.clone().unwrap_or_default(),
+            // **Under the enclosing copy's substitution, where the closure is one of
+            // a generic's.** Without it the body reads a capture at the
+            // declaration's type while the copy stored the instantiation's, which
+            // reaches C as an assignment between two structs.
+            substitution: within
+                .map(|copy| copy.substitution.clone())
+                .unwrap_or_default(),
+            instance: within.and_then(|copy| copy.instance),
+            sources: within.map(|copy| copy.sources.clone()).unwrap_or_default(),
+            // And the calls this closure makes name what the enclosing copy's do,
+            // which for a generic function is keyed by the declaration and this
+            // suffix together.
+            declaration: within.and_then(ClassCopy::function),
+            raises,
+            ..Copy::default()
+        };
         let aliases = || closure_aliases(snapshot, closures, index);
         let mut builder = shared.builder(snapshot, foreign, copy_for(false));
         builder.retyped_symbols = aliases();
@@ -692,11 +699,7 @@ impl FuncBuilder<'_> {
         })
     }
 
-    pub(super) fn lower_closure(
-        &mut self,
-        index: usize,
-        info: &ClosureInfo,
-    ) -> Result<Func, Diagnostic> {
+    fn lower_closure(&mut self, index: usize, info: &ClosureInfo) -> Result<Func, Diagnostic> {
         if let Some(reason) = info.refusal {
             return Err(self.unsupported(info.node, reason));
         }
@@ -985,10 +988,7 @@ impl FuncBuilder<'_> {
             ClosureSource::Reaction => Some(self.lower_reaction(index, info)),
             ClosureSource::Bound => Some(self.lower_bound_function(index, info)),
             ClosureSource::ModuleJob { module } => Some(self.lower_module_job(index, module)),
-            ClosureSource::Authored
-            | ClosureSource::Function
-            | ClosureSource::Method
-            | ClosureSource::LiteralEnvironment => None,
+            ClosureSource::Authored | ClosureSource::Function | ClosureSource::Method => None,
         }
     }
 }

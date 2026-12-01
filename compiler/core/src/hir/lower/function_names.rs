@@ -57,10 +57,9 @@ pub(super) enum Written {
 pub(super) fn written(probe: &FuncBuilder, closure: &ClosureInfo) -> Written {
     match closure.source {
         ClosureSource::Bound => Written::Bound,
-        ClosureSource::Authored
-        | ClosureSource::LiteralEnvironment
-        | ClosureSource::Function
-        | ClosureSource::Method => declared(probe, closure.node),
+        ClosureSource::Authored | ClosureSource::Function | ClosureSource::Method => {
+            declared(probe, closure.node)
+        }
         // Built-ins, which have no name: a promise's resolving functions, and
         // the jobs and reactions no program can read.
         ClosureSource::Job { .. }

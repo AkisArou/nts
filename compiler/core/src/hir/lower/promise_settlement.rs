@@ -850,7 +850,6 @@ impl FuncBuilder<'_> {
             return Ok(None);
         };
 
-        self.request_capture(symbol.0);
         let arguments = self.arguments_of(id);
         let value = match arguments.as_slice() {
             [] => None,

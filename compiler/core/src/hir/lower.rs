@@ -766,17 +766,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn planned(
-        snapshot: &LoweringSnapshot<'_>,
-        foreign: &super::runtime::ForeignTable,
-        sources: &[ClosureInfo],
-        plan: ProgramPlan,
-    ) -> Self {
-        let module =
-            collect_module_scope(snapshot, foreign, sources, &plan.hierarchy, &plan.naming);
-        Self::whole_program(snapshot, module, plan)
-    }
-
     /// What every function's lowering needs and none of them computes: the
     /// module scope, the class hierarchy, the closures, the qualified names,
     /// and which generic functions were instantiated at what.
@@ -809,9 +798,6 @@ impl Shared {
         let overload_results = overload_results::associate(snapshot, &mut generics);
         let class_copies = class_copies(snapshot, &generics);
         closures.extend(class_closure_variants(&probe, &closures, &class_copies));
-        hierarchy
-            .literal_environments
-            .settle_authored(&mut closures);
         let class_instances = std::rc::Rc::new(
             super::generics::instantiations(snapshot)
                 .into_values()
@@ -1080,28 +1066,20 @@ pub fn lower_with(
     // closure's layout is decided here. `collect_closures` reads only the
     // snapshot, so the order is free.
     let readers = initialization::PrivateReaders::new(&FuncBuilder::probe(snapshot));
-    let mut closures = collect_closures(snapshot, &readers);
+    let closures = collect_closures(snapshot, &readers);
     // The hierarchy and the naming before the module scope, because the module scope's
     // probe lays out classes and a layout built without the hierarchy is a different
     // layout. See `hierarchy_and_naming` for why the two are built together.
     let plan = hierarchy_and_naming(snapshot, foreign, &closures, &readers);
-    let mut shared = Shared::planned(snapshot, foreign, &closures, plan);
-    let uses = literal_environments::discover(snapshot, foreign, &shared);
-    if uses.refine(&mut closures) {
-        // The probe's field ordinals, cell IDs, and parameter entries were
-        // provisional. Rebuild them together from the inputs it actually read.
-        let mut plan = hierarchy_and_naming(snapshot, foreign, &closures, &readers);
-        plan.hierarchy.literal_environments.settle(uses);
-        shared = Shared::planned(snapshot, foreign, &closures, plan);
-    }
-    let module = &shared.module;
+    let module = collect_module_scope(snapshot, foreign, &closures, &plan.hierarchy, &plan.naming);
     lowered.diagnostics.extend(module.refusals.iter().cloned());
     lowered.program.globals.clone_from(&module.globals);
-    shared.hierarchy.publish_uniform_slots(&mut lowered.program);
+    plan.hierarchy.publish_uniform_slots(&mut lowered.program);
     layout_collector.collect(&mut lowered.program, module.layouts.clone());
     let mut wanted: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
 
     let generic = generic_classes(snapshot);
+    let mut shared = Shared::whole_program(snapshot, module, plan);
     let refused = mark_refused_initializers(snapshot, &mut shared, &mut lowered);
     let hierarchy = &shared.hierarchy;
     #[cfg(test)]
@@ -1470,10 +1448,6 @@ struct PartialBlock {
 
 struct FuncBuilder<'a> {
     snapshot: &'a LoweringSnapshot<'a>,
-    /// Binding requests made by the body while its capture plan is built.
-    capture_requests: Option<literal_environments::Requests>,
-    /// Resolves the other plans this body allocates while it is built.
-    capture_resolver: Option<&'a literal_environments::Resolver<'a>>,
     /// Bound foreign members, keyed by `(source, span end)` of the declaration.
     /// Empty for a probe builder; see [`FuncBuilder::probe`].
     foreign: &'a super::runtime::ForeignTable,
@@ -1748,7 +1722,6 @@ struct FuncBuilder<'a> {
     /// A receiver whose assertion presence check belongs to the access.
     access_receiver: Option<access::Pending>,
     parameter_entry: Option<NodeId>,
-    caller_filled_defaults: Vec<parameter_entries::CallerFilledDefault>,
     parameter_types: std::collections::BTreeMap<u32, parameter_entries::PublicInput>,
     parameter_cut: Option<parameter_entries::Cut>,
     /// Body function bindings which parameter expressions separate from the
@@ -1920,8 +1893,6 @@ impl<'a> FuncBuilder<'a> {
         let context = snapshot.probe_context();
         Self {
             snapshot,
-            capture_requests: None,
-            capture_resolver: None,
             foreign,
             raises: false,
             raising: &context.naming.raising,
@@ -2012,7 +1983,6 @@ impl<'a> FuncBuilder<'a> {
             chain_present: rustc_hash::FxHashMap::default(),
             access_receiver: None,
             parameter_entry: None,
-            caller_filled_defaults: Vec::new(),
             parameter_types: std::collections::BTreeMap::new(),
             parameter_cut: None,
             parameter_body_functions: std::collections::BTreeMap::new(),
@@ -2492,7 +2462,6 @@ mod iterator_close;
 mod json;
 mod json_parse;
 mod layout_collection;
-mod literal_environments;
 mod literal_methods;
 mod literals;
 mod local_bindings;

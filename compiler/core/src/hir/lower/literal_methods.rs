@@ -42,14 +42,6 @@ impl Supplies {
         self.owners.contains_key(&owner)
     }
 
-    pub(super) fn allocation(&self, literal: NodeId) -> Option<TypeId> {
-        self.allocations.get(&literal).copied()
-    }
-
-    pub(super) fn has_multiple_allocations(&self, owner: TypeId) -> bool {
-        self.owners.get(&owner).is_some_and(|sites| sites.len() > 1)
-    }
-
     /// Absence at every allocation remains absence only when no supply or
     /// property effect can introduce the member. A value-supply list used to
     /// fit callable contracts is not a complete proof that no writer exists.

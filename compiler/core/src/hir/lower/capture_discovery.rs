@@ -23,9 +23,7 @@ use super::{
 pub(super) fn widest_closure(snapshot: &SemanticSnapshot, closures: &[ClosureInfo]) -> usize {
     closures
         .iter()
-        .filter(|closure| {
-            closure.source != ClosureSource::LiteralEnvironment && closure.refusal.is_none()
-        })
+        .filter(|closure| closure.refusal.is_none())
         .filter_map(|closure| {
             let ty = *snapshot.node_types.get(&closure.node)?;
             Some(signature_key(snapshot, ty)?.0.len())
@@ -121,8 +119,6 @@ impl Clone for ClosureInfo {
 pub(super) enum ClosureSource {
     /// An arrow or a function expression, lowered from its own body.
     Authored,
-    /// Captures read by a literal's table member, with the original receiver ABI.
-    LiteralEnvironment,
     /// A *named function* used as a value.
     ///
     /// `nextTick(finish, stream)` passes `finish` where JavaScript's answer is
@@ -175,11 +171,6 @@ pub(super) enum ClosureSource {
 }
 
 impl ClosureSource {
-    /// The records describe the authored body's lexical bindings.
-    pub(super) const fn has_authored_captures(self) -> bool {
-        matches!(self, Self::Authored | Self::LiteralEnvironment)
-    }
-
     /// Whether `call` forwards to a declaration rather than running a body.
     pub(super) const fn wraps(self) -> bool {
         matches!(self, Self::Function | Self::Method)
@@ -614,30 +605,7 @@ fn assigned_anywhere(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Vec<u3
     assigned
 }
 
-/// Where a callable can refer to an enclosing binding. A computed member
-/// name belongs to construction, before any member body can run.
-fn lexical_region(probe: &FuncBuilder<'_>, id: NodeId) -> Vec<NodeId> {
-    let mut subtree = Vec::new();
-    if matches!(
-        probe.kind_of(id),
-        Some(syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR | syntax::SET_ACCESSOR)
-    ) {
-        for child in probe.children(id) {
-            if matches!(
-                probe.kind_of(child),
-                Some(syntax::PARAMETER | syntax::BLOCK)
-            ) {
-                probe.subtree(child, &mut subtree);
-            }
-        }
-    } else {
-        probe.subtree(id, &mut subtree);
-    }
-    subtree
-}
-
-/// The lexical inputs available to a closure candidate. A table member's
-/// actual inputs are settled during body lowering.
+/// What one closure candidate captures from around it.
 ///
 /// **Asked twice, which is why it is a function.** Once by [`nested_closures`],
 /// to find out which nested `function` declarations capture anything at all, and
@@ -655,7 +623,8 @@ fn captures_of(
 ) -> ClosureInfo {
     let mut info = ClosureInfo::as_written(id);
 
-    let subtree = lexical_region(probe, id);
+    let mut subtree = Vec::new();
+    probe.subtree(id, &mut subtree);
 
     // `this` first, so its field index is stable and a layout dump reads
     // the way the program does.
@@ -867,7 +836,6 @@ pub(super) fn collect_closures(
     let nested = nested_closures(&probe, snapshot, &settlers, &assigned, readers);
 
     let mut closures = Vec::new();
-    let mut literal_environments = Vec::new();
     for (index, node) in snapshot.nodes.iter().enumerate() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
         // An arrow, and a `function` expression that does not bind its own
@@ -882,38 +850,28 @@ pub(super) fn collect_closures(
         // `this` has no such binding to be wrong about, so it is the same
         // closure.
         //
-        // Literal methods can supply a callable field. A member that keeps
-        // its table entry binds captures from the object receiving the call.
-        let source = match node.kind {
-            NodeKind::Syntax(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION) => {
-                ClosureSource::Authored
+        // And an object literal's **method**, under the same rule. Written as
+        // `{ read() { return base + 1 } }` it is a table method with no
+        // environment, and `base` was refused as a name from an enclosing
+        // scope -- 35 sites in `runtime/`, one idiom: a literal standing in
+        // for an interface, reading the locals of the function that built it.
+        // Collected here so its captures are known; whether it *becomes* a
+        // closure is the type's decision, made by `collect_stored_members`
+        // from every literal of the type, and a method it leaves as a table
+        // entry is never asked for. One that mentions `this` binds its own,
+        // the way a `function` does, and stays a table method with a receiver.
+        let is_closure = match node.kind {
+            NodeKind::Syntax(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION) => true,
+            NodeKind::Syntax(syntax::FUNCTION_DECLARATION) => probe.is_nested_closure(id),
+            NodeKind::Syntax(syntax::METHOD_DECLARATION) => {
+                probe.is_a_literal_method(id) && !probe.binds_this(id)
             }
-            NodeKind::Syntax(syntax::FUNCTION_DECLARATION) if probe.is_nested_closure(id) => {
-                ClosureSource::Authored
-            }
-            NodeKind::Syntax(syntax::METHOD_DECLARATION)
-                if probe.is_a_literal_method(id) && !probe.binds_this(id) =>
-            {
-                ClosureSource::Authored
-            }
-            NodeKind::Syntax(
-                syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR | syntax::SET_ACCESSOR,
-            ) if probe.syntactic_parent(id).is_some_and(|parent| {
-                probe.kind_of(parent) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
-            }) =>
-            {
-                ClosureSource::LiteralEnvironment
-            }
-            _ => continue,
+            _ => false,
         };
-        let mut info = captures_of(&probe, snapshot, id, &settlers, &assigned, &nested, readers);
-        if source == ClosureSource::LiteralEnvironment {
-            if !info.captures.is_empty() || info.refusal.is_some() {
-                info.source = ClosureSource::LiteralEnvironment;
-                literal_environments.push(info);
-            }
+        if !is_closure {
             continue;
         }
+        let mut info = captures_of(&probe, snapshot, id, &settlers, &assigned, &nested, readers);
         info.reads_this = matches!(
             node.kind,
             NodeKind::Syntax(syntax::FUNCTION_EXPRESSION | syntax::FUNCTION_DECLARATION)
@@ -922,7 +880,6 @@ pub(super) fn collect_closures(
     }
 
     collect_function_values(snapshot, &probe, &mut closures);
-    closures.extend(literal_environments);
     closures
 }
 

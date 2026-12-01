@@ -2712,23 +2712,15 @@ pub const SYNTHETIC_TYPE_FLOOR: u32 = u32::MAX - (1 << 20);
 /// merely arranged.
 pub const SYNTHETIC_CELLS: u32 = SYNTHETIC_TYPE_FLOOR;
 
-/// Managed environments for members whose receiver carries their captures.
-pub const SYNTHETIC_MEMBER_ENVIRONMENTS: u32 = SYNTHETIC_CELLS + (1 << 16);
-
-/// Whether this layout carries a member body's lexical captures.
-#[must_use]
-pub fn is_member_environment(ty: TypeId) -> bool {
-    (SYNTHETIC_MEMBER_ENVIRONMENTS..SYNTHETIC_OBJC_STATES).contains(&ty.0)
-}
-
 /// The box a promise holds a counted `GObject` in, from the *top* of the
 /// cells' band: a cell in every respect the partition exists for -- one field,
 /// the compiler's own, never named by a program, `typeof` `"object"` -- whose
 /// field is a handle the box releases when it dies. Its own id rather than a
 /// cell index because nothing numbers it: the settle that makes one and the
 /// `await` that reads one are in different passes and share no counter.
-/// The indexed ranges for cells, member environments and Objective-C state
-/// end below the fixed ids.
+/// Nothing reads the band by range -- `cell_type` is its one other reader, by
+/// index from the bottom -- so this meets a variable's cell only past 262,143
+/// of them.
 ///
 /// Why a box at all: a promise's own slot for a C handle holds no reference,
 /// and a counted one released after the settle would leave every reader a

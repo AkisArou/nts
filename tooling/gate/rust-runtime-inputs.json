@@ -9659,82 +9659,11 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
-            "path": "../../../tests/programs/a-dead-literal-member-capture-in-a-default/tsconfig.json"
+            "path": "../../../tests/refusals/a-literal-setter-writing-an-enclosing-local/tsconfig.json"
           },
           {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-literal-member-building-a-capturing-literal/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-shared-literal-member-without-an-outer-environment/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-skipped-nullish-fallback-in-a-literal-default/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-literal-method-with-a-discarded-capture/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-literal-getter-with-a-discarded-capture/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-getter-building-another-getter-through-a-default/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-cycle-between-literal-member-capture-plans/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-self-allocating-default-with-a-dead-capture/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-self-allocating-default-with-a-dead-constant/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-literal-member-capture-keeps-its-receiver-layout/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-capturing-getter-on-a-conditional-literal/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-literal-getter-capturing-a-per-iteration-binding/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-shared-default-with-a-dormant-capturing-getter/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/refusals/a-capturing-literal-at-a-shared-interface/tsconfig.json"
-          },
-          {
-            "kind": "project-config",
-            "role": "compiled-program",
-            "path": "../../../tests/programs/a-literal-setter-writing-an-enclosing-local/tsconfig.json"
+            "kind": "file",
+            "path": "../../../tests/refusals/a-literal-setter-writing-an-enclosing-local/src/main.ts"
           },
           {
             "kind": "project-config",

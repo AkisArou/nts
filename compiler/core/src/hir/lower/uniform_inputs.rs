@@ -272,24 +272,22 @@ impl FuncBuilder<'_> {
                 self.this = Some(self.receive_this(info.node, this)?);
             }
         }
-        let default_owner = if binds_defaults {
-            self.uniform_owner(info)
-        } else {
-            None
-        };
         for (position, parameter) in body.params[leading..].iter().enumerate() {
             let raw = ValueId(
                 u32::try_from(position + super::super::UNIFORM_ARGUMENTS).unwrap_or(u32::MAX),
             );
             let input = &plan.inputs[position];
+            if binds_defaults
+                && let Some(initializer) = input.initializer
+                && let Some(owner) = self.uniform_owner(info)
+            {
+                // Unsupported capturing defaults must keep the same named
+                // refusal when ownership moves from the caller to this entry.
+                self.check_caller_filled_default(initializer, owner)?;
+            }
             let source = input.source;
             let at = source.unwrap_or(info.node);
-            let lower = |this: &mut Self| this.uniform_value(raw, input, parameter, at, &body.name);
-            let value = if let Some((initializer, owner)) = input.initializer.zip(default_owner) {
-                self.with_caller_filled_default(initializer, owner, lower)?
-            } else {
-                lower(self)?
-            };
+            let value = self.uniform_value(raw, input, parameter, at, &body.name)?;
             args.push(value);
             if binds_defaults
                 && parameter.shape != ParamShape::Rest
@@ -398,7 +396,7 @@ impl FuncBuilder<'_> {
             if let Some(source) = plan.inputs[position].source
                 && self.kind_of(source) == Some(syntax::IDENTIFIER)
                 && let Some(symbol) = self.node(source).symbol
-                && let Some(bound) = self.lookup_binding(symbol.0)
+                && let Some(bound) = self.bindings.get(&symbol.0).copied()
             {
                 args[plan.leading + position] =
                     self.read_cell(symbol.0, bound, source)?.unwrap_or(bound);

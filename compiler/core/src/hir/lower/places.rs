@@ -798,7 +798,6 @@ impl FuncBuilder<'_> {
         target: NodeId,
         symbol: nts_semantic_schema::SymbolId,
     ) -> Result<Place, Diagnostic> {
-        self.request_capture(symbol.0);
         if let Some(declaration) = self.initialization.uninitialized_local(target, symbol.0) {
             return Ok(Place::UninitializedBinding {
                 at: target,
@@ -892,11 +891,11 @@ impl FuncBuilder<'_> {
         // one of this builder's own: right for the first write to a local of
         // this body (`var z; z = n`, or before its hoisted `var`), and a store
         // nobody reads for a local of an enclosing function, which that
-        // function goes on reading. A local class's method assigning one
-        // is lowered by a builder with no
+        // function goes on reading. An object literal's setter or a local
+        // class's method assigning one is lowered by a builder with no
         // enclosing bindings, so `value = next` vanished there and the caller
         // read its old value, where a read of the same name refused
-        // (`refusals/a-local-class-method-writing-an-enclosing-local`). A capture
+        // (`refusals/a-literal-setter-writing-an-enclosing-local`). A capture
         // binds the name here, cell or copy, and an inline executor is the
         // enclosing body's own (a hoisted `var` first written in one takes the
         // fresh binding, `programs/a-literal-method-writing-an-enclosing-local-is-a-closure`),
@@ -1086,8 +1085,9 @@ impl FuncBuilder<'_> {
                 self.narrowed(id, read)?
             }
             Place::Binding { symbol, .. } => {
-                let bound = self
-                    .lookup_binding(symbol)
+                let bound = *self
+                    .bindings
+                    .get(&symbol)
                     .ok_or_else(|| self.unsupported(id, "reading a name before it is bound"))?;
                 self.read_cell(symbol, bound, id)?.unwrap_or(bound)
             }
@@ -1268,7 +1268,10 @@ impl FuncBuilder<'_> {
         // ran throws `ReferenceError`, which comes first. Only then the stop.
         if let Place::Unwritable { at, symbol, why } = *place {
             self.check_initialized(at, symbol)?;
-            if let Some(cell) = self.cell_of(symbol).and(self.lookup_binding(symbol)) {
+            if let Some(cell) = self
+                .cell_of(symbol)
+                .and(self.bindings.get(&symbol).copied())
+            {
                 self.check_lexical_cell_ready(at, symbol, cell)?;
             }
             if !self.bindings.contains_key(&symbol)
@@ -1302,7 +1305,10 @@ impl FuncBuilder<'_> {
         }
         if let Place::Binding { at, symbol, .. } = *place {
             self.check_initialized(at, symbol)?;
-            if let Some(cell) = self.cell_of(symbol).and(self.lookup_binding(symbol)) {
+            if let Some(cell) = self
+                .cell_of(symbol)
+                .and(self.bindings.get(&symbol).copied())
+            {
                 self.check_lexical_cell_ready(at, symbol, cell)?;
             }
         }
@@ -1420,7 +1426,10 @@ impl FuncBuilder<'_> {
                 }
                 // A cell is storage, so the write is a store rather than a new
                 // binding: the closure holding the same cell has to see it.
-                match self.cell_of(symbol).and(self.lookup_binding(symbol)) {
+                match self
+                    .cell_of(symbol)
+                    .and(self.bindings.get(&symbol).copied())
+                {
                     Some(cell) => {
                         self.field_set(cell, 0, value, &origin);
                         // A var's flag means assigned, not that its declaration

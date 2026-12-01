@@ -91,7 +91,7 @@ impl FuncBuilder<'_> {
             return None;
         }
         let spelling = self.typeof_from_the_checkers_type(operand)?;
-        let cell = self.lookup_binding(symbol)?;
+        let cell = *self.bindings.get(&symbol)?;
         let origin = self.origin(at);
         let ready = self.push(
             OpKind::FieldGet {

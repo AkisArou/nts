@@ -26,8 +26,19 @@ pub(super) fn lower_object_literal_members(
     if members_of(snapshot, foreign, literal).is_empty() {
         return;
     }
+    let as_written = || LiteralCopy {
+        instance: form,
+        ordinary: Copy::default(),
+        raising: member_copy(
+            snapshot,
+            Some(form),
+            &Substitution::default(),
+            &crate::hir::generics::Sources::default(),
+            false,
+        ),
+    };
     let Some(per_copy) = per_copy_literals(snapshot, shared, &owner, literal, form) else {
-        let at = LiteralCopy::as_written(snapshot, form);
+        let at = as_written();
         lower_literal_members_at(
             layout_collector,
             snapshot,
@@ -43,7 +54,7 @@ pub(super) fn lower_object_literal_members(
     // A copy that could not instantiate the record builds the literal at the
     // form, as every copy did before, and calls the form's members.
     if per_copy.form_still_built {
-        let at = LiteralCopy::as_written(snapshot, form);
+        let at = as_written();
         lower_literal_members_at(
             layout_collector,
             snapshot,
@@ -96,8 +107,8 @@ pub(super) fn lower_object_literal_members(
 /// and the copy descriptions their ordinary and raising bodies are built in.
 pub(super) struct LiteralCopy {
     pub(super) instance: TypeId,
-    pub(super) ordinary: Copy,
-    pub(super) raising: Copy,
+    ordinary: Copy,
+    raising: Copy,
 }
 
 /// The copies of an enclosing generic that build a literal at records of their
@@ -110,41 +121,6 @@ pub(super) struct PerCopy {
     pub(super) form_still_built: bool,
     /// Records two copies build under different bindings.
     pub(super) conflicting: Vec<TypeId>,
-}
-
-impl LiteralCopy {
-    fn as_written(snapshot: &LoweringSnapshot<'_>, form: TypeId) -> Self {
-        Self {
-            instance: form,
-            ordinary: Copy::default(),
-            raising: member_copy(
-                snapshot,
-                Some(form),
-                &Substitution::default(),
-                &crate::hir::generics::Sources::default(),
-                false,
-            ),
-        }
-    }
-}
-
-pub(super) fn literal_capture_copies(
-    snapshot: &LoweringSnapshot<'_>,
-    shared: &Shared,
-    probe: &FuncBuilder<'_>,
-    literal: NodeId,
-    form: TypeId,
-) -> Vec<LiteralCopy> {
-    let written = || LiteralCopy::as_written(snapshot, form);
-    match per_copy_literals(snapshot, shared, probe, literal, form) {
-        None => vec![written()],
-        Some(copies) => copies
-            .form_still_built
-            .then(written)
-            .into_iter()
-            .chain(copies.copies)
-            .collect(),
-    }
 }
 
 /// **A literal's members are lowered once per copy of the generic around it**,
@@ -556,7 +532,6 @@ impl FuncBuilder<'_> {
         // before any promise exists.
         let asynchronous = self.begin_async(member, &return_type)?;
 
-        self.bind_literal_environment(member)?;
         let mut declared = Vec::new();
         for child in self.children(member) {
             if self.kind_of(child) != Some(syntax::PARAMETER) {
