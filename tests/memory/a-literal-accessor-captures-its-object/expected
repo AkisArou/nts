@@ -1,0 +1,7 @@
+ideal 4
+allocated 3
+candidates 1
+because publishing the literal forces its object, getter environment and lexical
+because cell onto the heap. The cell retains the literal to complete the cycle.
+because Publication retains the literal, then the local and the published
+because reference each release it. One candidate reaches the cycle collector.

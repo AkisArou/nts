@@ -1,9 +1,9 @@
 //! Determine member storage, field order, and inherited slots.
 
 use super::{
-    ClosureInfo, Diagnostic, Field, FuncBuilder, Hierarchy, HirType, Layout, LoweringSnapshot,
-    ManagedType, MemberKey, MemberKind, Naming, NodeId, NodeKind, OpKind, Place, PropertyKey,
-    SemanticSnapshot, TypeId, TypeKind, ValueId, absent_of_result, access_families,
+    ClosureInfo, ClosureSource, Diagnostic, Field, FuncBuilder, Hierarchy, HirType, Layout,
+    LoweringSnapshot, ManagedType, MemberKey, MemberKind, Naming, NodeId, NodeKind, OpKind, Place,
+    PropertyKey, SemanticSnapshot, TypeId, TypeKind, ValueId, absent_of_result, access_families,
     access_family_functions, cell_type, class_symbol, interfaces, is_an_instantiation,
     is_anonymous_shape, literal_field_names, literal_methods, may_merge, named, syntax,
     wire_naming,
@@ -23,6 +23,20 @@ struct Supply {
     binds_this: bool,
 }
 
+pub(super) fn literal_member_is_storage(
+    snapshot: &SemanticSnapshot,
+    hierarchy: &Hierarchy,
+    owner: TypeId,
+    name: &PropertyKey,
+) -> bool {
+    hierarchy.stores(owner, name)
+        || matches!(
+            snapshot.types.get(owner.0 as usize).map(|record| &record.kind),
+            Some(TypeKind::Object { properties }) if properties.iter().any(|property|
+                property.name == *name && property.kind.is_stored())
+        )
+}
+
 /// Which of a type's methods an object literal supplies with an environment,
 /// and so must be laid out as storage. See `Hierarchy::stored`.
 ///
@@ -40,10 +54,8 @@ struct Supply {
 ///     interface. An instantiation has no table -- the hierarchy registers the
 ///     declaration's id -- and a slot needs neither a table nor a name.
 ///
-/// **Not where a literal of the type reads `this`.** Such a method binds its
-/// own, a closure cannot be it, and one representation serves the type; that
-/// literal keeps the table and a capturing literal beside it keeps its
-/// refusal.
+/// A literal of the type reading `this` keeps the member on the table.
+/// Table members read their captures from the receiver's private environment.
 ///
 /// **Only for a type that stands alone.** A class implementing it, an
 /// interface extending it, or a base it extends all mean a value of the type
@@ -57,13 +69,15 @@ pub(super) fn collect_stored_members(
     probe: &mut FuncBuilder,
     closures: &[ClosureInfo],
     hierarchy: &mut Hierarchy,
-) {
+) -> Vec<(TypeId, NodeId, PropertyKey)> {
     let mut supplied: rustc_hash::FxHashMap<(TypeId, PropertyKey), Supply> =
         rustc_hash::FxHashMap::default();
     let collected: rustc_hash::FxHashMap<NodeId, &ClosureInfo> = closures
         .iter()
+        .filter(|closure| closure.source.has_authored_captures())
         .map(|closure| (closure.node, closure))
         .collect();
+    let mut environments = Vec::new();
     for (index, node) in snapshot.nodes.iter().enumerate() {
         if node.kind != NodeKind::Syntax(syntax::OBJECT_LITERAL_EXPRESSION) {
             continue;
@@ -88,11 +102,20 @@ pub(super) fn collect_stored_members(
         // name.
         let instantiated = is_an_instantiation(snapshot, probe, ty);
         for member in probe.children(literal) {
+            if collected
+                .get(&member)
+                .is_some_and(|closure| closure.refusal.is_none() && !closure.captures.is_empty())
+                && let Some(key) = super::member_dispatch_key(probe, member)
+            {
+                environments.push((ty, member, key.key));
+            }
             let (with_environment, binds_this) = match probe.kind_of(member) {
                 Some(syntax::METHOD_DECLARATION) => match collected.get(&member) {
-                    Some(closure) => (instantiated || !closure.captures.is_empty(), false),
+                    Some(closure) if closure.source == ClosureSource::Authored => {
+                        (instantiated || !closure.captures.is_empty(), false)
+                    }
                     // Not collected: it reads `this`, or is a generator.
-                    None => (false, true),
+                    _ => (false, true),
                 },
                 Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
                     (true, false)
@@ -114,9 +137,7 @@ pub(super) fn collect_stored_members(
             supply.binds_this |= binds_this;
         }
     }
-    // A literal reading `this` keeps the whole type on the table, and the
-    // capturing literal beside it keeps the refusal it has today -- one
-    // representation per type, and that one has a body a closure cannot hold.
+    // A literal reading `this` keeps the member on the table for the type.
     let mut forced: Vec<(TypeId, PropertyKey)> = supplied
         .into_iter()
         .filter(|(_, supply)| {
@@ -154,6 +175,7 @@ pub(super) fn collect_stored_members(
             hierarchy.stored.entry(ty).or_default().push(name.clone());
         }
     }
+    environments
 }
 
 /// Whether `ty` declares `member` as a method of its own: a signature written

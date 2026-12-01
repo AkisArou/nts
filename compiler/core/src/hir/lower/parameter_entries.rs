@@ -11,8 +11,8 @@ use nts_semantic_schema::{DeclarationModifiers, NodeId, VariableKind, syntax};
 use rustc_hash::FxHashSet;
 
 use super::{
-    Arrivals, Block, BlockId, Branch, Callee, ClosureInfo, ClosureSource, Facts, Func, FuncBuilder,
-    HirType, LoweringSnapshot, Op, OpKind, Param, ParamShape, Program, Terminator, ValueId,
+    Arrivals, Block, BlockId, Branch, Callee, ClosureInfo, Facts, Func, FuncBuilder, HirType,
+    LoweringSnapshot, Op, OpKind, Param, ParamShape, Program, Terminator, ValueId,
 };
 
 #[derive(Debug, Clone)]
@@ -40,6 +40,12 @@ pub(super) struct ClosureInputs {
     pub(super) forwarded: Vec<ValueId>,
     pub(super) early_return: Option<(Option<crate::hir::GeneratorFrame>, HirType)>,
     pub(super) authored_entry: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct CallerFilledDefault {
+    initializer: NodeId,
+    callable: NodeId,
 }
 
 impl FuncBuilder<'_> {
@@ -149,35 +155,53 @@ impl FuncBuilder<'_> {
         self.owns_parameter_defaults(callable).then_some(callable)
     }
 
-    /// Caller-filled defaults cannot manufacture the callee's parameter cell.
-    /// Reuse the authored capture records, restricted to this initializer;
-    /// another supplied default on the same callable needs no refusal.
-    pub(super) fn check_caller_filled_default(
-        &self,
+    /// Keep the caller-filled parameter scopes whose initializers this builder
+    /// is evaluating. Lowering a nested call can enter another such scope.
+    pub(super) fn with_caller_filled_default(
+        &mut self,
         initializer: NodeId,
         callable: NodeId,
-    ) -> Result<(), Diagnostic> {
+        lower: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
         let callable = self.implementation_of(callable);
         if !self.closures.needs_parameter_entry(callable) {
-            return Ok(());
+            return lower(self);
         }
-        let captures_parameter = self.closures.iter().any(|closure| {
-            matches!(closure.source, ClosureSource::Authored)
-                && (closure.node == initializer || self.is_within(closure.node, initializer))
-                && closure.captures.iter().any(|capture| {
-                    self.snapshot
-                        .symbols
-                        .get(capture.symbol as usize)
-                        .is_some_and(|symbol| {
-                            symbol.declarations.iter().any(|declaration| {
-                                parameter_declaration(self, *declaration)
-                                    .and_then(|parameter| self.syntactic_parent(parameter))
-                                    == Some(callable)
-                            })
-                        })
-                })
+        self.caller_filled_defaults.push(CallerFilledDefault {
+            initializer,
+            callable,
         });
-        if captures_parameter {
+        let value = lower(self);
+        self.caller_filled_defaults.pop();
+        value
+    }
+
+    /// Caller-filled defaults cannot manufacture the callee's parameter cell.
+    /// Ask when the environment is built. A literal member's body can contain
+    /// allocations of its own which never execute during literal construction.
+    pub(super) fn check_caller_filled_captures(
+        &self,
+        closure: &ClosureInfo,
+    ) -> Result<(), Diagnostic> {
+        let captures_parameter = self.caller_filled_defaults.iter().rev().find(|default| {
+            closure.captures.iter().any(|capture| {
+                self.snapshot
+                    .symbols
+                    .get(capture.symbol as usize)
+                    .is_some_and(|symbol| {
+                        symbol.declarations.iter().any(|declaration| {
+                            parameter_declaration(self, *declaration)
+                                .and_then(|parameter| self.syntactic_parent(parameter))
+                                == Some(default.callable)
+                        })
+                    })
+            })
+        });
+        if let Some(&CallerFilledDefault {
+            initializer,
+            callable,
+        }) = captures_parameter
+        {
             // A constructor has no name of its own: it is its class's, as the
             // compiled function is (`Subject#constructor`).
             let name = self
@@ -886,7 +910,7 @@ pub(super) fn affected(
     let probe = FuncBuilder::probe(snapshot);
     let mut found = FxHashSet::default();
     for closure in closures {
-        if !matches!(closure.source, ClosureSource::Authored) {
+        if !closure.source.has_authored_captures() {
             continue;
         }
         for capture in &closure.captures {

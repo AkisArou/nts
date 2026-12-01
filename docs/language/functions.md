@@ -37,6 +37,11 @@ one-slot cell that the function and every closure over it share. Names reached
 by name are never captured: functions, classes, imports and anything declared
 at module scope.
 
+An object literal's getter, setter or method shares these bindings with the
+function that made the object. A table member reads its captures from a
+private environment on the literal's layout. Its call still supplies the
+receiver for `this`.
+
 A closure over a `for (let i = ...)` loop's variable sees that iteration's
 value, as JavaScript's per-iteration binding gives. Refused, each by its own
 message:
@@ -48,7 +53,7 @@ message:
 | a closure that reads a binding declared below it, before the binding has a value: a recursive arrow (`const down = () => ... down()`) inside a function | ``NTS1001 `down`, captured above its own declaration, where it has no value yet`` |
 | a closure captured through a variable that is later reassigned | the closure's layout must be fixed where it is made |
 | a class declared inside a function that reads the function's locals | ``NTS1001 `n`, a name from an enclosing scope`` |
-| a method of an object literal that captures a local, where the literal is built at an interface a class also implements | the same message; elsewhere such a method compiles |
+| a member of an object literal that captures a local, where the literal's type also receives another object with a different layout | the shared layout serves every supplier and cannot hold private storage owned by one of them |
 
 A recursive arrow at module scope, and a recursive nested function
 declaration, compile: the name is bound before the body can run.

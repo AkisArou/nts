@@ -643,7 +643,7 @@ impl FuncBuilder<'_> {
         // `NaN` would shadow them, and is caught before this by the binding
         // lookup below coming first.
         if let Some(symbol) = self.node(id).symbol
-            && let Some(value) = self.bindings.get(&symbol.0).copied()
+            && let Some(value) = self.lookup_binding(symbol.0)
         {
             // A name something captured *and* writes to is bound to its cell,
             // so reading it is a load rather than the binding itself.
@@ -787,7 +787,7 @@ impl FuncBuilder<'_> {
         symbol: nts_semantic_schema::SymbolId,
     ) -> Result<ValueId, Diagnostic> {
         self.check_value_identity(id)?;
-        if let Some(value) = self.bindings.get(&symbol.0).copied() {
+        if let Some(value) = self.lookup_binding(symbol.0) {
             let value = self.read_cell(symbol.0, value, id)?.unwrap_or(value);
             return self.narrowed(id, value);
         }
