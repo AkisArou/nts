@@ -312,8 +312,12 @@ impl Program {
         // admits the cast, applied to the layouts: a slot of `T` can hold any
         // layout that holds `T`'s fields first, in order (`lower::same_slot`).
         //
-        // A callable's implementations come from the base and explicit cast
-        // relations. The prefix scan applies to record views, including `{}`.
+        // A callable is typed by its signature instead: an arrow with an
+        // extra optional parameter is stored into a `() => number` slot with
+        // no cast and no base relation, and an `as` between comparable
+        // function types leaves none either. So a callable slot can hold every
+        // callable, and no record, which cannot supply the call entry. The
+        // prefix scan applies to record views, including `{}`.
         let signatures: Vec<usize> = (0..self.layouts.len())
             .filter(|&at| {
                 self.layouts.iter().any(|layout| {
@@ -324,25 +328,32 @@ impl Program {
                 })
             })
             .collect();
+        let callable: Vec<bool> = self
+            .layouts
+            .iter()
+            .enumerate()
+            .map(|(at, layout)| {
+                layout
+                    .types
+                    .iter()
+                    .any(|ty| self.signature_faces.contains_key(ty))
+                    || layout.types.iter().copied().any(is_closure_type)
+                    || signatures.contains(&at)
+            })
+            .collect();
         for (target, wanted) in self.layouts.iter().enumerate() {
-            if wanted
-                .types
-                .iter()
-                .any(|ty| self.signature_faces.contains_key(ty))
-                || wanted.types.iter().copied().any(is_closure_type)
-                || signatures.contains(&target)
-            {
-                continue;
-            }
             for (source, held) in self.layouts.iter().enumerate() {
-                if source != target
-                    && wanted.fields.len() <= held.fields.len()
-                    && wanted
-                        .fields
-                        .iter()
-                        .zip(&held.fields)
-                        .all(|(want, have)| lower::same_slot(want, have))
-                {
+                let holds = if callable[target] {
+                    callable[source]
+                } else {
+                    wanted.fields.len() <= held.fields.len()
+                        && wanted
+                            .fields
+                            .iter()
+                            .zip(&held.fields)
+                            .all(|(want, have)| lower::same_slot(want, have))
+                };
+                if source != target && holds {
                     pairs.push((target, source));
                 }
             }
@@ -630,6 +641,48 @@ fn a_callable_property_can_hold_its_owner() {
     let answer = equivalent(&program);
     assert_eq!(answer.cyclic, [false, true, true]);
     assert!(answer.array(&object(1)));
+}
+
+#[test]
+fn a_callable_slot_holds_an_assignable_closure_of_another_signature() {
+    // `read: () => number` holds `(scale = 1) => this.value * scale`, stored
+    // with no cast and with no base relation (the closure's own signature is
+    // not the field's), which leaked every owner while a callable slot was
+    // answered only by its base and cast edges.
+    let mut signature = layout(1, Vec::new());
+    signature.name = "Fn__1".into();
+    let capturing = layout(SYNTHETIC_CLOSURES, vec![field("captured", object(2))]);
+    let program = |held: Layout| Program {
+        layouts: vec![
+            signature.clone(),
+            layout(2, vec![field("read", object(1))]),
+            held,
+        ],
+        signature_faces: [(
+            TypeId(1),
+            SignatureFace {
+                params: Vec::new(),
+                returns: Some(HirType::NUMBER),
+            },
+        )]
+        .into(),
+        ..Program::default()
+    };
+    assert_eq!(
+        equivalent(&program(capturing.clone())).cyclic,
+        [false, true, true]
+    );
+    // One-change control: the closure of exactly the field's signature, which
+    // is related to it by its base, closes the same cycle.
+    let mut based = capturing;
+    based.base = Some(TypeId(1));
+    assert_eq!(equivalent(&program(based)).cyclic, [false, true, true]);
+    // A record of the same fields cannot supply the call entry, so the empty
+    // signature's slot still does not hold it.
+    assert_eq!(
+        equivalent(&program(layout(3, vec![field("captured", object(2))]))).cyclic,
+        [false; 3]
+    );
 }
 
 fn assert_linear(self_reference: bool) {

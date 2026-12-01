@@ -1,0 +1,4 @@
+ideal 30
+allocated 10
+candidates 10
+because Five owners each hold an arrow that captures them, so each owner and closure pair is a cycle. The arrow's own signature adds an optional parameter, so neither a cast nor a base relation ties it to the field's `() => number`: the callable slot must still reach it. Each owner is buffered on its last release and collected with its closure. Counting is the control's: the signatures differ only in the optional parameter.

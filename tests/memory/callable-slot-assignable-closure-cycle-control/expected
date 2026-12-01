@@ -1,0 +1,4 @@
+ideal 30
+allocated 10
+candidates 10
+because The arrow's signature is exactly the field's, so its base relates it to the slot. Five owner and closure cycles are buffered and collected, as in callable-slot-assignable-closure-cycle.

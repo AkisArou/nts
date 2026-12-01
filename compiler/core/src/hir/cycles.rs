@@ -1,8 +1,9 @@
 //! Cycle analysis without expanding every structural-prefix pair.
 //!
 //! Layout nodes follow reference fields. Slot nodes follow what their type can
-//! hold (bases, explicit casts, structural prefixes and what an `Unerase` can
-//! produce) and then the held layout. Keeping these two steps separate
+//! hold (bases, explicit casts, structural prefixes for records, every
+//! callable for a callable, and what an `Unerase` can produce) and then the
+//! held layout. Keeping these two steps separate
 //! matters: an empty layout cannot start a cycle, but an empty typed view can
 //! hold an object that can.
 //!
@@ -529,16 +530,28 @@ impl<'a> Graph<'a> {
             .filter(|layout| layout.types.iter().copied().any(is_closure_type))
             .filter_map(|layout| layout.base)
             .collect();
+        // Callables are typed by signature as records are by prefix, and an
+        // assignable store leaves no operation behind for either: an arrow
+        // `(scale = 1) => this.v` stored into a `() => number` field has
+        // neither a cast nor a base relation, since a closure's base is only
+        // a signature exactly its own. An `as` between comparable function
+        // types and the uniform erased entry let any closure reach any
+        // callable slot, so every callable slot reaches every callable
+        // through one shared node, which keeps the edges linear.
+        let mut callables = None;
         for (target, layout) in program.layouts.iter().enumerate() {
-            // A callable slot gets its implementations from base and cast
-            // edges. A record can have the same fields, including none, and
-            // still cannot supply the call entry. The plain record view keeps
-            // its prefix edges, so `{}` can still hold a closure.
+            // A record can have the same fields, including none, and still
+            // cannot supply the call entry, so a callable slot gets no prefix
+            // edges. The plain record view keeps them, so `{}` can still hold
+            // a closure.
             if layout.types.iter().any(|&ty| {
                 is_closure_type(ty)
                     || program.signature_faces.contains_key(&ty)
                     || signatures.contains(&ty)
             }) {
+                let shared = *callables.get_or_insert_with(|| self.node());
+                self.edges[count + target].push(shared);
+                self.edges[shared].push(count + target);
                 continue;
             }
             // This includes a reflexive relationship. The old search already
