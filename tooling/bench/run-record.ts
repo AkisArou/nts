@@ -587,6 +587,9 @@ export type OwnBest = {
   run: string;
 };
 type PriorRow = { run: RunRecord; row: Row };
+const OWN_BEST_FLOOR = 1.05;
+const timed = (row: Row): boolean => row.kind === undefined || row.kind === LAUNCH_KIND;
+
 function priorRows(run: RunRecord, row: Row, runs: RunRecord[]): PriorRow[] {
   if (!row.eligibleForBest || !row.workloadIdentity || !run.harness.contract || !run.machine.identity) return [];
   return runs.flatMap((prior) => {
@@ -602,11 +605,17 @@ function verifiedMeasure(row: Row, column: string): { value: number; spread: num
   const cell = row.cells[column], measured = cell && cell.verified ? measure(row, cell) : null;
   return measured && measured.spread !== null && ranked(row, column) ? { value: measured.value, spread: measured.spread } : null;
 }
-function bestRatio(backend: Backend, comparator: Comparator, rows: PriorRow[], current?: Row): OwnBest | null {
+function sameComparatorBuild(current: Build | null, prior: Build | null): boolean {
+  return current?.sha256 != null && current.version != null && prior != null &&
+    current.sha256 === prior.sha256 && current.version === prior.version && current.commit === prior.commit;
+}
+
+function bestRatio(currentRun: RunRecord, current: Row, backend: Backend, comparator: Comparator, rows: PriorRow[]): OwnBest | null {
   const found: OwnBest[] = [];
   for (const { run, row } of rows) {
-    if (current?.kind === EXECUTABLE_SIZE_KIND && [backend, comparator].some(c => sizeRecipeIdentity(current.cells[c]!) !== sizeRecipeIdentity(row.cells[c]!))) continue;
-    if (current?.sizeView === "stripped" && [backend, comparator].some(c => stripIdentity(current.cells[c]!) !== stripIdentity(row.cells[c]!))) continue;
+    if (timed(current) && !sameComparatorBuild(currentRun.comparators[comparator], run.comparators[comparator])) continue;
+    if (current.kind === EXECUTABLE_SIZE_KIND && [backend, comparator].some(c => sizeRecipeIdentity(current.cells[c]!) !== sizeRecipeIdentity(row.cells[c]!))) continue;
+    if (current.sizeView === "stripped" && [backend, comparator].some(c => stripIdentity(current.cells[c]!) !== stripIdentity(row.cells[c]!))) continue;
     const mine = verifiedMeasure(row, backend), other = verifiedMeasure(row, comparator);
     if (!mine || !other) continue;
     const value = mine.value / other.value;
@@ -628,7 +637,7 @@ export function ownBest(
   comparator: Comparator,
   runs: RunRecord[],
 ): OwnBest | null {
-  return bestRatio(backend, comparator, priorRows(run, row, runs), row);
+  return bestRatio(run, row, backend, comparator, priorRows(run, row, runs));
 }
 export type OwnBestComparison = {
   currentRatio: number;
@@ -637,6 +646,7 @@ export type OwnBestComparison = {
   spreads: { currentBackend: number; currentComparator: number; priorBackend: number; priorComparator: number };
   spreadProduct: number;
   tolerance: number;
+  timingChange?: { backendFactor: number; comparatorFactor: number; backendTolerance: number };
   slowerThanBest: boolean;
 };
 function compareBest(row: Row, backend: Backend, comparator: Comparator, best: OwnBest | null): OwnBestComparison | null {
@@ -648,9 +658,21 @@ function compareBest(row: Row, backend: Backend, comparator: Comparator, best: O
     priorBackend: best.backendSpread, priorComparator: best.comparatorSpread,
   };
   const spreadProduct = Object.values(spreads).reduce((product, value) => product * value, 1);
-  const tolerance = Math.max(1.05, spreadProduct);
+  const tolerance = Math.max(OWN_BEST_FLOOR, spreadProduct);
   check(Number.isFinite(relativeRatio) && Number.isFinite(spreadProduct), "own-best ratio comparison is not finite");
-  return { currentRatio, best, relativeRatio, spreads, spreadProduct, tolerance, slowerThanBest: relativeRatio > tolerance };
+  const ratioLoss = relativeRatio > tolerance;
+  if (!timed(row)) return { currentRatio, best, relativeRatio, spreads, spreadProduct, tolerance, slowerThanBest: ratioLoss };
+  const timingChange = {
+    backendFactor: mine.value / best.backendValue,
+    comparatorFactor: other.value / best.comparatorValue,
+    backendTolerance: Math.max(OWN_BEST_FLOOR, mine.spread * best.backendSpread),
+  };
+  check(Number.isFinite(timingChange.backendFactor) && Number.isFinite(timingChange.comparatorFactor),
+    "own-best timing change is not finite");
+  return {
+    currentRatio, best, relativeRatio, spreads, spreadProduct, tolerance, timingChange,
+    slowerThanBest: ratioLoss && timingChange.backendFactor > timingChange.backendTolerance,
+  };
 }
 /** One backend on one row, with independent prior ratio history for each comparator. */
 export type BackendResult = {
@@ -715,7 +737,7 @@ export function results(runs: RunRecord[], current?: RunRecord): Results | null 
       const backends = Object.fromEntries(
         BACKENDS.map((backend) => {
           const best = Object.fromEntries(COMPARATORS.map((comparator) => [
-            comparator, compareBest(row, backend, comparator, bestRatio(backend, comparator, history, row)),
+            comparator, compareBest(row, backend, comparator, bestRatio(run, row, backend, comparator, history)),
           ])) as BackendResult["ownBest"];
           const established = Object.values(best).filter((comparison): comparison is OwnBestComparison => comparison !== null);
           return [
@@ -822,7 +844,9 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
   const heading = run.purpose === "sitting"
     ? `# Benchmark sitting\n\nScratch evidence; cannot be published. Sitting: [${run.id}](${run.id}.json)`
     : `# Benchmark results\n\nNewest complete run: [${run.id}](runs/${run.id}.json)`;
-  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in the run JSON. All ratios are within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\nOwn-best comparisons use each backend/comparator's best prior within-run ratio on the same machine, workload/input and harness contract. Only verified OK pairs are comparable. The change is current ratio / prior ratio; its allowance is max(1.05, the product of the four cell spreads). Noise factors below are current backend, current comparator, prior backend, prior comparator, in that order. Absolute times are information only. Missing comparisons are not established. Historical runs with unknown completion times sort by the date recorded in their filename.\n`;
+  const header = `${heading}. Compiler ${run.compiler.commit}; source ${run.sourceCommit}. Harness ${run.harness.identity}; contract ${run.harness.contract ?? "unknown (historical)"}. Verdict policy v${POLICY.version}, [The bar](../../${POLICY.authority}).\n\n${counts.join("\n")}\n\n${coverageHeader(model.coverage)}\n\nConditions: ${JSON.stringify(run.machine.conditions)}. Per-row conditions and sibling samples are retained in the run JSON. Standing ratios compare cells within this run. Each backend is held separately to the bar: node and Bun JIT require 0.80×; Bun AOT/ScriptC ties use max(1.05, the two cells' observed spread). A refusal is not a timing.\n\n` +
+    "Own-best comparisons use each backend/comparator's best prior within-run ratio on the same machine, workload/input and harness contract. Timed comparisons also require the same comparator build. Only verified OK pairs are comparable. The change is current ratio / prior ratio. Its allowance is max(1.05, the product of the four cell spreads), ordered current backend, current comparator, prior backend, prior comparator.\n\n" +
+    "For timed pairs, backend time and comparator time each show current / prior. A ratio loss is marked SLOWER only if the backend time factor also exceeds its own allowance, max(1.05, the product of its two spreads). A ratio loss alone stays visible. Every established comparator must support SLOWER for the backend to be flagged. A timed flag warrants a paired timing check. Missing comparisons are unestablished. Historical runs with unknown completion times sort by the date recorded in their filename.\n";
   const tableFor = (rows: RowResult[]): string => {
   const native = ["nts C", "nts LLVM"] as const;
   const columns = [
@@ -849,9 +873,13 @@ export function renderFull(runs: RunRecord[], groups: readonly BenchmarkGroup[] 
     const own = BACKENDS.map((b) => {
       const comparisons=COMPARATORS.flatMap(comparator=>{
         const comparison=backends[b].ownBest[comparator];if(!comparison)return [];
-        const {best,currentRatio,relativeRatio,spreads,spreadProduct,tolerance,slowerThanBest}=comparison;
+        const {best,currentRatio,relativeRatio,spreads,spreadProduct,tolerance,timingChange,slowerThanBest}=comparison;
         const quotient=(value:number)=>value.toPrecision(6)+'×';
-        return [`${comparator}: ${quotient(currentRatio)}; best ${quotient(best.ratio)}; change ${quotient(relativeRatio)}; allowance ${quotient(tolerance)}; noise ${Object.values(spreads).map(value=>value.toPrecision(6)).join(' · ')} = ${quotient(spreadProduct)}; ${best.compiler}; [${best.run}](runs/${best.run}.json)`+(slowerThanBest?' **SLOWER THAN BEST**':'')];
+        const timing = timingChange
+          ? `; backend time ${quotient(timingChange.backendFactor)} (allowance ${quotient(timingChange.backendTolerance)}); comparator time ${quotient(timingChange.comparatorFactor)}`
+          : '';
+        const flag = slowerThanBest ? ' **SLOWER THAN BEST**' : relativeRatio > tolerance ? ' **RATIO LOSS**' : '';
+        return [`${comparator}: ${quotient(currentRatio)}; best ${quotient(best.ratio)}; change ${quotient(relativeRatio)}; allowance ${quotient(tolerance)}; noise ${Object.values(spreads).map(value=>value.toPrecision(6)).join(' · ')} = ${quotient(spreadProduct)}${timing}; ${best.compiler}; [${best.run}](runs/${best.run}.json)${flag}`];
       });
       return comparisons.length?comparisons.join('<br>')+(backends[b].slowerThanBest?'<br>'+OWN_BEST_REGRESSION:''):'not established';
     });

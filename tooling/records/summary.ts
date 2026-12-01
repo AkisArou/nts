@@ -12,7 +12,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // parsers their writers and checks use, and measures nothing. A record that
 // does not parse is an error, never a partial summary.
 //
-// # The contracts: benchmarks version 4, conformance version 1
+// # The contracts: benchmarks version 5, conformance version 1
 //
 // Every summary is an object with, as the landing and full checks' status
 // (`--json`) has,
@@ -61,6 +61,7 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 //                     comparatorValue, backendSpread, comparatorSpread, compiler, run },
 //                   relativeRatio, spreads: { currentBackend, currentComparator,
 //                     priorBackend, priorComparator }, spreadProduct, tolerance,
+//                   timingChange: { backendFactor, comparatorFactor, backendTolerance } (timed rows only),
 //                   slowerThanBest } | null },
 //                 slowerThanBest } },
 //               llvmVersusC: { ratio, tolerance, trailing } | null }
@@ -97,9 +98,12 @@ import {gitArguments} from "../gate/git-arguments/main.ts";
 // ratio to its best compatible prior ratio on this machine, workload and
 // harness contract. relativeRatio is currentRatio / best.ratio. Its tolerance
 // is max(1.05, spreadProduct), the product of the four named cell spreads.
-// Missing comparisons are null. The backend's slowerThanBest requires at least
-// one established comparison and every such comparator beyond its allowance.
-// Individual comparator flags remain visible. Absolute times are information only.
+// Timed comparisons require a matching comparator build. The timing factors
+// each divide current by prior time. A timed pair is slowerThanBest if its
+// ratio exceeds tolerance and its backendFactor exceeds backendTolerance
+// (max(1.05, the product of its two backend spreads)). Missing comparisons
+// are null. The backend's slowerThanBest requires at least one established
+// comparison and every such pair to be slowerThanBest.
 // llvmVersusC is LLVM's time over C's beside the
 // larger of their spreads, and `trailing` the backend slower beyond it (c,
 // llvm, or null for neither); null unless both ran.
@@ -183,7 +187,7 @@ import {NO_RUN} from './recorder-core.ts';
 
 export const KINDS = ["benchmarks", "conformance"] as const;
 export type Kind = typeof KINDS[number];
-export const VERSIONS = { benchmarks: 4, conformance: 1 } as const satisfies Record<Kind, number>;
+export const VERSIONS = { benchmarks: 5, conformance: 1 } as const satisfies Record<Kind, number>;
 
 /** Each backend by the name `--backend` and results/ give it, and its column in a benchmark run. */
 const COLUMN = { c: "nts C", llvm: "nts LLVM", jvm: "nts JVM" } as const satisfies Record<string, BackendColumn>;

@@ -7,15 +7,18 @@ under `results/benchmarks/runs/`. Each native backend faces every comparator
 independently. The rendered `full.md` uses the newest complete run; partial runs
 remain records of their own. Each backend/comparator pair compares its within-run
 ratio with its best prior ratio on the same machine, source/input inventory and
-timing contract. A regression exceeds max(1.05, the product of the current and
-prior backend and comparator spreads). The report retains all four factors,
-their product, the comparator, compiler and run. Invalid, unverified or missing
-pairs remain unestablished. A backend regresses only when every established
-comparator regresses, with at least one established pair. Individual comparator
-flags remain visible as observations. Absolute times are information only.
+harness contract. Timed pairs also require matching comparator digests, versions
+and commits. A ratio loss exceeds max(1.05, the product of the current and
+prior backend and comparator spreads). A timed loss is marked SLOWER only if
+the current backend time divided by its prior time also exceeds max(1.05, the
+product of those two backend spreads). The report retains ratio losses, both
+timing factors, the four spreads, their product, the comparator, compiler and
+run. Invalid, unverified or missing pairs remain unestablished. A backend
+regresses only when at least one pair is established and all established pairs
+support SLOWER. A timed verdict warrants a paired timing check.
 `node tooling/records/summary.ts benchmarks` prints the same model as JSON, with
 each backend's ratios to the C++ and Java references beside it; the benchmark
-summary contract is version 4 and its definition is
+summary contract is version 5 and its definition is
 that file's header.
 
 The standing engine columns are node, Bun JIT, Bun AOT and ScriptC. `comparators.json`

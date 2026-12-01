@@ -33,7 +33,7 @@ function launchRun(cells: Record<string, Cell>, id = "launch", at = "2026-11-19T
     schemaVersion: 1, id: `2026-11-19-${pin}-${id}`, startedAt: at, finishedAt: at, complete: true, inventory: ["startup-hello"],
     columns: [...COLUMNS], sourceCommit: pin, compiler: { commit: pin, sha256: digest },
     harness: { identity: digest, contract: "opaque-bit-input-v1", files: [] }, machine: { identity: "host-core-4", conditions: null },
-    comparators: Object.fromEntries(COMPARATORS.map((c) => [c, null])) as RunRecord["comparators"],
+    comparators: Object.fromEntries(COMPARATORS.map(c => [c, { version: "fixture", commit: null, sha256: digest, command: [c] }])),
     verdictPolicy: POLICY, provenance: null, rows: [row],
   });
 }
@@ -125,11 +125,14 @@ test("committed runs still decode, preserving explicit row kinds and their legac
 test("a launch row's own best never comes from a throughput row of the same name and workload", () => {
   const throughput = launchRun({ "nts C": { ...cellOf(1), details: null }, node: { ...cellOf(1_000_000), details: null } }, "throughput", "2026-11-18T00:00:00.000Z", null);
   const earlierLaunch = launchRun({ "nts C": cellOf(400), node: cellOf(40_000) }, "earlier", "2026-11-18T12:00:00.000Z");
+  const differentPin = launchRun({ "nts C": cellOf(1), node: cellOf(1_000_000) }, "different-pin", "2026-11-18T12:00:00.000Z");
+  differentPin.comparators.node!.sha256 = other;
   const current = launchRun({ "nts C": cellOf(500), node: cellOf(40_000) }, "current", "2026-11-19T00:00:00.000Z");
-  const best = ownBest(current, current.rows[0]!, "nts C", "node", [throughput, earlierLaunch, current]);
+  const best = ownBest(current, current.rows[0]!, "nts C", "node", [throughput, earlierLaunch, differentPin, current]);
   assert.ok(best);
   assert.equal(best.run, earlierLaunch.id);
   assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [throughput, current]), null);
+  assert.equal(ownBest(current, current.rows[0]!, "nts C", "node", [differentPin, current]), null);
 });
 
 test("cold-startup details compare only under one named protocol; legacy details have none", () => {

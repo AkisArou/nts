@@ -92,7 +92,7 @@ test("full.md retains standing values and shows ratio history with its allowance
 
 test("the benchmark summary is the newest complete run, from the model full.md renders", t => {
   const root = benchmarkTree(t), summary = benchmarkSummary(root);
-  assert.deepEqual([summary.version, summary.kind, summary.read], [4, "benchmarks", { root, commit: null }]);
+  assert.deepEqual([summary.version, summary.kind, summary.read], [5, "benchmarks", { root, commit: null }]);
   assert.ok(Number.isFinite(Date.parse(summary.at)) && summary.at === new Date(summary.at).toISOString(), summary.at);
   const newest = "2026-11-02-aaaaaaaaaaaa-newest";
   assert.deepEqual(summary.run, {
@@ -123,7 +123,8 @@ test("the benchmark summary is the newest complete run, from the model full.md r
   assert.deepEqual(fast.backends.c.ownBest.node, {
     currentRatio:0.8,best:{backend:'nts C',comparator:'node',ratio:0.4,backendValue:40,comparatorValue:100,
       backendSpread:1,comparatorSpread:1,compiler:older,run:'2026-11-01-cccccccccccc-earlier'},
-    relativeRatio:2,spreads:{currentBackend:1,currentComparator:1,priorBackend:1,priorComparator:1},spreadProduct:1,tolerance:1.05,slowerThanBest:true,
+    relativeRatio:2,spreads:{currentBackend:1,currentComparator:1,priorBackend:1,priorComparator:1},spreadProduct:1,tolerance:1.05,
+    timingChange:{backendFactor:2,comparatorFactor:1,backendTolerance:1.05},slowerThanBest:true,
   });
   assert.equal(fast.backends.c.slowerThanBest, true);
   assert.deepEqual([fast.backends.llvm.ownBest.node?.best.run, fast.backends.llvm.slowerThanBest], ["2026-11-01-cccccccccccc-earlier", false]);
@@ -136,10 +137,13 @@ test("the benchmark summary is the newest complete run, from the model full.md r
   assert.deepEqual(gaps.backends.llvm.references, { "C++": 50 / 45, Java: null });
   assert.deepEqual(gaps.backends.c.references, { "C++": null, Java: null });
   assert.deepEqual([gaps.backends.c.ownBest.node, gaps.backends.c.slowerThanBest], [null, false]);
-  // Node and Bun ratios remain independent; a node ratio inside its allowance cannot clear a Bun regression.
+  // Bun's faster timing keeps the ratio loss visible while JVM time stays within its allowance.
   assert.deepEqual([gaps.backends.llvm.ownBest.node?.best.ratio, gaps.backends.llvm.slowerThanBest], [0.47, true]);
   assert.equal(gaps.backends.jvm.ownBest.node?.slowerThanBest,false);
-  assert.equal(gaps.backends.jvm.ownBest['Bun JIT']?.slowerThanBest,true);
+  const bun=gaps.backends.jvm.ownBest['Bun JIT']!;
+  assert.ok(bun.relativeRatio > bun.tolerance);
+  assert.ok(bun.timingChange!.backendFactor < bun.timingChange!.backendTolerance);
+  assert.equal(bun.slowerThanBest,false);
   assert.equal(gaps.backends.jvm.slowerThanBest,false);
   assert.equal(gaps.llvmVersusC, null);
 
@@ -174,7 +178,7 @@ test("size summary v4 retains both byte values, the separate dynamic closure and
   sizeRow.cells["Bun AOT"] = measured(2000, 1000);
   publishRun(root, sealRun(base), false);
   const summary = benchmarkSummary(root), size = summary.rows[0]!.executableSize;
-  assert.equal(summary.version, 4);
+  assert.equal(summary.version, 5);
   assert.ok(size);
   assert.deepEqual(size.cells["nts C"], { shippedBytes: 4000, strippedBytes: 3000, sharedLibraryBytes: 0 });
   assert.equal(size.cells.node, null);
@@ -221,7 +225,7 @@ test("numbers are numbers: no time, ratio or count is text", t => {
     const all = leaves(summary);
     const texts = all.filter(([, value]) => typeof value === "string" && /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$|\d\s*(?:ns|µs|ms)\b|×/.test(value));
     assert.deepEqual(texts, [], `${summary.kind}: numbers rendered as text`);
-    assert.equal(summary.version, summary.kind==='benchmarks'?4:1);
+    assert.equal(summary.version, summary.kind==='benchmarks'?5:1);
     const measures = all.filter(([at]) => /\.(nanoseconds|spread|ratio|tolerance|references\.(C\+\+|Java))$/.test(at));
     const counts = all.filter(([at]) => /\.counts\.[^.]+\.[^.]+\.[^.]+$|\.outcomes\.[^.]+$|\.(cases|pending)$/.test(at));
     assert.ok(measures.length + counts.length > 20, `${summary.kind}: the walk found its numbers`);

@@ -1246,6 +1246,12 @@ locked session on CPU 4 and keep the wall-time floor below.
   most, and then a task. One night's run is in flight at a time: a night
   measures once the last run has landed or been given up.
 
+Timed own-best history requires matching comparator digests, versions and
+commits. A timed pair is SLOWER when the ratio loss crosses its allowance and
+the backend's time increase crosses its own allowance. Other ratio losses
+remain visible. An across-comparators timing verdict calls for counts and
+paired timings at the relevant revisions.
+
 ### Rust test builds
 
 `tooling/gate/test-profile.ts` constructs and executes every Cargo test build.
@@ -3772,12 +3778,12 @@ death; an absent timestamp remains explicit after forced termination.
   rendered from the newest complete run. Each backend/comparator's within-run
   ratio is compared with its best compatible prior ratio, using the same
   machine, workload/input and harness contract. A change beyond max(1.05, the
-  product of the four current/prior cell spreads) is a regression. The report
-  shows the comparator, all four factors, their product and the prior run;
-  absolute times are information only. Missing or unverified pairs remain
-  unestablished. A backend regression requires at least one established pair
-  and a regression against every established comparator; individual comparator
-  flags remain observations. The nightly reader consumes the backend verdict.
+  product of the four current/prior cell spreads) is a ratio loss. The report
+  shows the comparator, all four spreads, their product and the prior run.
+  Individual timing factors are shown for timed pairs. Missing or unverified
+  pairs remain unestablished. A backend regression requires at least one
+  established pair and support from every established comparator.
+  The nightly reader consumes the backend verdict.
   Workload identity uses an explicit validated semantic encoding: omitted
   default fields and explicit default values have the same identity, and a
   new field requires an identity decision before the producer can publish it.
@@ -3785,7 +3791,7 @@ death; an absent timestamp remains explicit after forced termination.
   owner-approved correction to a published record must name
   its exact original and replacement Git blobs in the migrations ledger;
   every other byte change remains forbidden.
-  The benchmark JSON summary uses this same model, in version 2.
+  The benchmark JSON summary uses this same model.
 - **The full check's later additions** (10-28): a sanitized,
   reference-counted differential run over the corpus; the compile-time guard
   extended to code generation and link time. Not built yet. Native
@@ -3840,9 +3846,15 @@ death; an absent timestamp remains explicit after forced termination.
   spreads compound into its allowance, with a 1.05 floor. Markdown and the
   versioned benchmark JSON summary expose the same comparator, factors and
   provenance. At least one established pair and agreement across every
-  established comparator decide the backend and nightly row verdict;
-  absolute times do not decide a regression
+  established comparator decide the backend and nightly row verdict
   ([log](records/notebooks/decisions-log.md#own-best-benchmarks-compare-ratios-11-15)).
+
+- **Timed own-best verdicts require backend timing evidence.** The comparator
+  digest, version and commit must match. A timed pair supports SLOWER when
+  the ratio exceeds the four-spread allowance and its backend time factor
+  exceeds max(1.05, the product of the two backend spreads). The report
+  retains both timing factors and other ratio losses
+  ([log](records/notebooks/decisions-log.md#timed-own-best-verdicts-require-backend-timing-evidence-12-01)).
 
 - **Benchmark build CPU has an explicit basis.** External stages reuse the
   waited-child owner beneath case-bound; nts's sequential compiler phases

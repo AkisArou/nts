@@ -360,13 +360,56 @@ test('ratio uncertainty compounds all four named spreads from the two runs',()=>
   assert.ok(renderFull([old,sealRun(current)]).includes('noise 1.01000 · 1.02000 · 1.03000 · 1.04000'));
 });
 
-test('one comparator speeding up is visible but is not a backend regression',()=>{
+test('faster comparators produce ratio losses while the backend time stays inside its allowance',()=>{
   const old=fixture('node-old'),current=fixture('node-current','2026-10-29T13:00:00.000Z');
-  present(present(current.rows[0]).cells.node).nanoseconds=50;
-  const backend=present(results([old,sealRun(current)])!.rows[0]).backends['nts C'];
-  assert.equal(backend.ownBest.node?.slowerThanBest,true);
-  assert.equal(backend.ownBest['Bun JIT']?.slowerThanBest,false);
+  const row=present(current.rows[0]);
+  for(const comparator of COMPARATORS) present(row.cells[comparator]).nanoseconds=50;
+  present(row.cells['nts C']).nanoseconds=88;
+  present(row.cells['nts C']).spread=1.11;
+  const history=[old,sealRun(current)];
+  const backend=present(results(history)!.rows[0]).backends['nts C'];
+  for(const comparator of COMPARATORS) {
+    const pair=backend.ownBest[comparator]!;
+    assert.ok(pair.relativeRatio > pair.tolerance);
+    assert.deepEqual(pair.timingChange,{backendFactor:1.1,comparatorFactor:0.5,backendTolerance:1.11});
+    assert.equal(pair.slowerThanBest,false);
+  }
   assert.equal(backend.slowerThanBest,false);
+  const page=renderFull(history);
+  assert.match(page,/backend time 1\.10000× .*comparator time 0\.500000×; .*\*\*RATIO LOSS\*\*/);
+  assert.doesNotMatch(page,/\*\*SLOWER THAN BEST/);
+});
+
+test('a comparator-only ratio loss cannot corroborate another pair’s backend slowdown',()=>{
+  const stable=fixture('stable-nts'), fast=fixture('fast-nts','2026-10-29T12:30:00.000Z');
+  const current=fixture('mixed','2026-10-29T13:00:00.000Z');
+  present(stable.rows[0]).cells.node=ok(250);
+  present(fast.rows[0]).cells['nts C']=ok(60);
+  const backend=present(results([stable,fast,sealRun(current)])!.rows[0]).backends['nts C'];
+  const node=backend.ownBest.node!;
+  assert.ok(node.relativeRatio > node.tolerance);
+  assert.equal(node.timingChange?.backendFactor,1);
+  assert.equal(node.slowerThanBest,false);
+  assert.equal(backend.ownBest['Bun JIT']?.slowerThanBest,true);
+  assert.equal(backend.slowerThanBest,false);
+});
+
+test('timed own best requires digest, version and commit from the same comparator build',()=>{
+  const current=fixture('current-pin','2026-10-29T13:00:00.000Z');
+  const matching=fixture('match');
+  matching.comparators.node!.command=['/different/install/bin/node'];
+  const mismatches=[
+    {sha256:'c'.repeat(64)},{version:'different'},{commit:'d'.repeat(40)},{sha256:null},{version:null},
+  ].map((change,index)=>{
+    const prior=fixture('mismatched-pin-'+index);
+    prior.comparators.node={...prior.comparators.node!,...change};
+    present(prior.rows[0]).cells.node=ok(500);
+    return prior;
+  });
+  const row=present(current.rows[0]);
+  assert.equal(ownBest(current,row,'nts C','node',mismatches),null);
+  assert.equal(ownBest(current,row,'nts C','node',[...mismatches,matching])?.run,matching.id);
+  assert.equal(present(results([...mismatches,matching,current])!.rows[0]).backends['nts C'].ownBest.node?.best.run,matching.id);
 });
 
 test('a comparator without history does not vote against an established regression',()=>{

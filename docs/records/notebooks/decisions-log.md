@@ -5543,3 +5543,12 @@ An endpoint holds the landing by revision after five minutes of silence
 without CPU-counter movement or a busy thread. Interruption drains the
 groups before source cleanup. Ordinary nonzero exits retain their refusal
 classification.
+
+## Timed own-best verdicts require backend timing evidence (12-01)
+
+#1268 decomposed the nightly report's 15 flagged rows. The coordinator approved
+matching the comparator build for timed history and requiring both the
+existing ratio allowance and the backend's own timing allowance to be crossed.
+The record displays comparator-driven and combined ratio losses on their own.
+The retained backend leads go to counts and paired timings.
+[Measurement and replay](../nightly-own-best-1268.md)
