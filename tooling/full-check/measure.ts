@@ -13,7 +13,7 @@ import { textOnlyDiskFull } from "../differential/command-entry/instrument.ts";
 import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
-import { MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, readMeasurementProgress, runLedger, type RunBounds } from "./measure-command.ts";
+import { MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, readMeasurementProgress, runKey, runLedger, type RunBounds } from "./measure-command.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {hostTool, nodeToolchain} from "../gate/toolchain.ts";
@@ -543,7 +543,8 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     const types = committedInventory(source, commit, INVENTORY_PATHS["tooling-types"]);
     return { ...policy, baseline: { ...policy.baseline, "tooling-types": types } };
   };
-  const launch = (commit: string, run: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countSeed = false, inventory?: InventoryPolicy) => {
+  /** `label` names the run's kind: its peak is kept under that kind's key (measure-command.ts's runKey). */
+  const launch = (commit: string, run: string, label: string, steps: readonly string[], bounds?: RunBounds, probeContract = false, rank: Priority = FULL_CHECK_RANK, tooling?: readonly string[], countBase?: string, countSeed = false, inventory?: InventoryPolicy) => {
     mkdirSync(run, { recursive: true });
     const selected = nodeToolchain(pin(controller, commit), options.env ?? process.env, options.nodeInstallations);
     // Hold pinned.sh's existing tree lock through setup, candidate import and
@@ -662,7 +663,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
           ...countEnvironment, ...inventoryEnvironment }, standalone: true,
         command: ['sh', pinned, '--environment-ready', ...(countSeed ? ['--count-seed'] : []), commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
-        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed] });
+        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label)] });
       });
     } finally {
       // After the run, still under the gate-tree lock its builds ran in:
@@ -682,7 +683,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       const file = join(controller, "tooling/gate/times.tsv");
       const bounds = fullCheckBound(lastGreen, steps, existsSync(file) ? readFileSync(file, "utf8") : "", host().machineWidth());
       const countSeed = label === "count-seed" && steps.length === 1 && steps[0] === NATIVE_COUNTS && countBase === "seed";
-      result = launch(commit, run, steps, bounds, false, rank, tooling, countBase, countSeed, inventory);
+      result = launch(commit, run, label, steps, bounds, false, rank, tooling, countBase, countSeed, inventory);
     }
     catch(error) {
       const reason=String(error);log(reason);
@@ -722,7 +723,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
     // (NTS_GATE_SETUP_ONLY: checked out, inputs linked, nothing built).
     steps(commit) {
       const setup = join(layout.runs, `setup-${commit.slice(0, 12)}-${stamp()}`);
-      const ready = launch(commit, setup, []);
+      const ready = launch(commit, setup, "setup", []);
       if (ready.status !== 0) throw new Error(`pinned.sh could not set ${commit.slice(0, 12)} up (exit ${ready.status}); see ${setup}`);
       const selected=nodeToolchain(pin(layout.tree),options.env??process.env,options.nodeInstallations);
       const result=withCargoConfigurationSync([layout.tree,join(setup,'tmp')],selected.env,()=>{
@@ -759,7 +760,7 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
       if (!reuse?.reuseLanding) return measureAt(steps, lastGreen);
       let contract: VerdictContract, tree: string;
       try {
-        const probe = launch(commit, evidenceRun, [], undefined, true);
+        const probe = launch(commit, evidenceRun, "evidence", [], undefined, true);
         if (probe.error || probe.signal || probe.status !== 0) throw Error(`candidate contract probe failed; see ${evidenceRun}`);
         const value: unknown = JSON.parse(readFileSync(join(evidenceRun, "verdict-contract.json"), "utf8"));
         if (!validContract(value)) throw Error("candidate contract probe wrote an invalid identity");

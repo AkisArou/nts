@@ -61,7 +61,7 @@ import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveS
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
 import { rankedScopeArgs, requireOwnUnit, startBoundSlice } from "./scopes/bound-slice.ts";
-import { ancestorOoms, killCause, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
+import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause, type MemoryEvents } from "./scopes/step-scope.ts";
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
 import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
@@ -269,7 +269,11 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
     try { peak = Math.max(peak, sampler?.stop() ?? 0); } catch (error) { say(`admit: ${options.key}'s peak was not sampled: ${String(error)}`); }
     sampler = undefined;
   };
+  // Both the closer (on a signal) and the run's own end call it: the job leaves once, and its peak is recorded once.
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     stopSampler();
     leaveStarted(dir, id);
     joint?.close();
@@ -332,11 +336,18 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
             + (signalled ? "it was being stopped, so it is not run again" : "not retried again"));
           return statusOf(result);
         }
+        // What the first run left in its slice would run beside the second: the retry waits for it to empty.
+        try { await waitForEmptyCgroup(() => populated(group)); }
+        catch (error) {
+          say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure), but its slice did not empty (${String(error)}); not run again`);
+          return statusOf(result);
+        }
         say(`admit: ${options.what} was killed by the machine's OOM killer with no memory limit reached (infrastructure); it waits its turn and runs once more`);
         stopSampler();
         leaveStarted(dir, id);
         continue;
       }
+      if (cause !== null) say(`admit: ${options.what} was killed by the OOM killer at a memory limit (${cause}); a limit's kill is the command's own, so it is not run again`);
       return statusOf(result);
     }
   } finally {

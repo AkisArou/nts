@@ -2559,9 +2559,11 @@ the tooling strict checker owns the source's type checking.
     running steps (`partsToCome`): each step's measured peak less its charge,
     or a quarter of its charge for a step never measured. The starting job's
     own size is never charged. A job started inside another
-    (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, a
-    landing's build) starts at once and registers nothing; the job it runs in
-    counts it.
+    (`NTS_MACHINE_JOB`: a gate step's tools, an `admit.ts` command, what a
+    landing's build starts) starts at once and registers nothing; the job it
+    runs in counts it. A landing's build is a started job of its own
+    (`landing-build`, `tooling/landing/run.ts`), released before the
+    landing's gate run starts, and that run registers as a job of its own.
   - A job's peak is sampled on a thread of its own process every second
     (`memory-watch.ts`), on its cgroup or its owner's process tree, and is
     added to its key's history when it ends. `admit.ts` publishes the most
@@ -2598,10 +2600,13 @@ the tooling strict checker owns the source's type checking.
     does a kill at its own limit. `admit.ts --status` shows the last day's
     retries.
   - The full check's controller admits each measured run in the line at its
-    rank before the run's slice exists (`measure-command.ts`), and registers
-    nothing. The run's own steps wait in a line in its run folder, which the
-    machine's line does not read, so their growth is not counted (#1201). A
-    commit from before this line is admitted by today's code.
+    rank before the run's slice exists (`measure-command.ts`), and its start
+    registers the run as one started job under its kind's key
+    (`full-check-<label>`: `full-check-core`, `full-check-wide`,
+    `full-check-core-probe`, ...), measured as its slice once that exists.
+    The run's peak joins that key's history when it ends. The run's own steps
+    wait in a line in its run folder, which only its own steps read. A commit
+    from before this line is admitted and registered by today's code.
 - **CPUs 4 and 5 stay reserved for measurement;** heavy work runs at low
   priority; a process is stopped by its systemd unit, never by a PID found
   in `ps`.

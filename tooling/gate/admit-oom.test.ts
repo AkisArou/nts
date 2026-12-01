@@ -112,5 +112,37 @@ test("a kill at the job's own memory limit is its own failure: never run again, 
   assert.equal(ran.result.status, 137, ran.output);
   assert.equal(ran.runs, 1);
   assert.deepEqual(ran.retries, []);
+  assert.match(ran.output, /killed by the OOM killer at a memory limit \(own\)/);
   assert.doesNotMatch(ran.output, /runs once more/);
+});
+
+// The kernel control: no injected events. A command that outgrows its own
+// --memory-max is killed by the kernel in admit.ts's real layout (the limit on
+// the job's slice, the command in a scope inside it), and the slice's own
+// memory.events and memory.events.local, read live, name the kill its own.
+test("a real command killed at its own --memory-max is its own failure: never run again, and no retry recorded", t => {
+  const root = testScratch(t, "admit-oom-kernel");
+  const memory = ownMemory(join(root, "memory"), { resident: { kind: "live" } });
+  const env = withoutHanded(fixtureEnvironment(t, memory)), unit = `nts-1147-admit-kernel-${randomUUID().slice(0, 8)}`;
+  const runs = join(root, "runs"), script = join(root, "grow.mjs");
+  // Each run says so, then touches 512 MiB in 16 MiB blocks it keeps.
+  writeFileSync(script, generatedJavaScript(`import {appendFileSync} from 'node:fs';
+appendFileSync(${JSON.stringify(runs)},'run\\n');
+const kept=[];for(let i=0;i<32;i++)kept.push(Buffer.alloc(16*2**20,1));
+process.stdout.write('grew past its limit: '+kept.length+'\\n');
+`));
+  t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); });
+  const result = spawnTestUnit([...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
+    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=120s",
+    ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
+    process.execPath, ADMIT, "--key", "oom-probe", "--what", "a real OOM probe", "--memory-max", "128M", "--", process.execPath, script], { env });
+  const output = result.stdout + result.stderr;
+  const log = join(memory.NTS_MEMORY_LEDGER, LOG_DIR);
+  const records = existsSync(log) ? readdirSync(log).flatMap(day => readFileSync(join(log, day), "utf8").trim().split("\n").map(line => JSON.parse(line))) : [];
+  assert.equal(result.status, 137, output);
+  assert.doesNotMatch(output, /grew past its limit/, "the kernel stopped it before it held what it asked for");
+  assert.equal(readFileSync(runs, "utf8").trim().split("\n").length, 1, "run once");
+  assert.deepEqual(records.filter(row => row.kind === "oom-retry"), [], "its own limit's kill is not the machine's");
+  assert.match(output, /killed by the OOM killer at a memory limit \(own\); a limit's kill is the command's own/, "the slice's live events name the kill its own");
+  assert.doesNotMatch(output, /runs once more|infrastructure/);
 });

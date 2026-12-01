@@ -38,7 +38,12 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // **The controller admits the run** (live-admission.ts) before its slice
 // exists: it waits in the machine's line at the run's rank, so a candidate
 // whose own code predates live admission is admitted by this code, whatever
-// its own does. The candidate's own line is its run folder's (`runLedger`,
+// its own does. Its start registers the run in the machine's line as one
+// started job under its kind's key (`full-check-<label>`), so the starts after
+// it count its growth still to come: the key's measured peak less what the
+// run holds, measured as the controller's process tree until the run's slice
+// exists and as that slice after. The run's peak joins the key's history when
+// it ends (job-admission.ts). The candidate's own line is its run folder's (`runLedger`,
 // set by measure.ts as an owned value, which no candidate's canonical
 // environment counts as an experiment): stale files of the machine's line can
 // never hold it, its steps count only its own growth, and its waits there are
@@ -60,7 +65,9 @@ import { durableBytes } from "../gate/durable-record.ts";
 import { candidateExitReceipt } from "../landing/candidate-environment.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { admitLive, alive, LINE_DIR, LINE_ENV, lineWait, processIdentity, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
+import { admitLive, alive, leaveStarted, LINE_DIR, LINE_ENV, lineWait, processIdentity, writeStarted, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
+import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
+import { KEY } from "../gate/step-scheduling.ts";
 import { placeForOom, PRIORITIES, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
@@ -229,9 +236,16 @@ export async function scopeStatus(child:{
 export const measurementFailure=(stage:string,error:unknown):string=>
   `full check measurement ${stage === "running" ? "scope" : `setup, ${stage}`}: ${String(error)}`;
 
-async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, command: string[]): Promise<number> {
-  if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !command.length) {
-    throw new Error("a full-check measurement needs a run, its own slice, positive bounds and a rank");
+/** The key a measured run's peak is kept under in the scheduling history: one per run kind (its label). */
+export const runKey = (label: string): string => {
+  const key = `full-check-${label}`;
+  if (!KEY.test(key)) throw new Error(`a full-check run's label is lower-case words joined by hyphens, not ${JSON.stringify(label)}`);
+  return key;
+};
+
+async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, key: string, command: string[]): Promise<number> {
+  if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !KEY.test(key) || !command.length) {
+    throw new Error("a full-check measurement needs a run, its own slice, positive bounds, a rank and a key");
   }
   const unit = `nts-full-check-measure-${randomUUID()}`;
   const env = process.env, host = hostObservations(env);
@@ -242,6 +256,20 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   }
   const line = ownedLine ?? LINE_DIR, own = ownedLine ?? runLedger(run);
   const writer = processIdentity(process.pid)!;
+  // The run as the machine's line counts it once started.
+  const what = `full check run ${run}`, id = randomUUID();
+  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, keyPeak(key, env));
+  let registered = false, sampler: ReturnType<typeof samplePeak> | undefined;
+  const unregister = () => {
+    let peak = 0;
+    try { peak = sampler?.stop() ?? 0; }
+    catch (error) { console.error(`full check run ${key}'s peak was not sampled: ${String(error)}`); }
+    sampler = undefined;
+    if (registered) { registered = false; leaveStarted(line, id); }
+    if (peak <= 0) return;
+    const warning = recordJobPeak(key, peak, env);
+    if (warning) console.error(`memory: ${key}'s peak is not in its history: ${warning}`);
+  };
   const publish = (file: string, reason: string): boolean => {
     try { durableBytes(join(run, file), reason + "\n"); return true; }
     catch (error) { console.error(`full check measurement receipt ${file}:`, error); return false; }
@@ -370,13 +398,17 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     // The run starts when the machine's line lets it, before anything of it exists.
     stage = "waiting in the memory line";
     // Its start counts what the line's started jobs are still expected to
-    // take; its own growth is in its run folder's line, which the machine's
-    // line does not read (#1201).
-    await admitLive({ rank, what: `full check run ${run}`, dir: line, host, self: writer, alive, signal: cancelled.signal, report: message => console.error(message) });
+    // take, and registers the run, under the line's lock, as one of them.
+    await admitLive({ rank, what, dir: line, host, key, id, self: writer, alive, signal: cancelled.signal, report: message => console.error(message),
+      commit: () => { writeStarted(line, entry); registered = true; } });
     // The measurement competes for CPU at its rank, and the scope's processes,
     // this one's children, are killed in that rank's turn (ranks.ts).
     stage = `starting its slice ${slice}`;
     group = startBoundSlice(slice,owner,{rank});acquired=true;
+    // From now on the run is its slice: its entry names it, and its sampler measures it.
+    stage = "measuring its slice";
+    writeStarted(line, { ...entry, measure: { cgroup: group } });
+    sampler = samplePeak({ cgroup: group }, key, env, message => console.error(message), { dir: line, id });
     stage = "placing its OOM score";
     placeForOom(rank, line => console.error(line));
     stage = `starting the run's scope ${unit}`;
@@ -427,6 +459,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     }
   } finally {
     try {
+      // Sampled before its slice is stopped: the slice's charge is the run's.
+      unregister();
       stop();
     } finally {
       closed.resolve();
@@ -439,8 +473,8 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
 }
 
 runAsCommand(import.meta.url,async()=>{
-  const [, , stall, lifecycle, cpu, run, slice, rank, ...command] = process.argv;
+  const [, , stall, lifecycle, cpu, run, slice, rank, key, ...command] = process.argv;
   const optional = (value: string | undefined) => value === "none" ? null : Number(value);
-  try { process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) }, run!, slice!, rank as Priority, command); }
+  try { process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) }, run!, slice!, rank as Priority, key!, command); }
   catch (error) { console.error(error); process.exitCode = 1; }
 });

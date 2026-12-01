@@ -352,7 +352,7 @@ runAsCommand(import.meta.url, async () => {
       const slice = newToolingSlice(false, p.env, options.rank);
       const invoked = spawnSync(process.execPath, [
         fileURLToPath(new URL(${JSON.stringify(new URL("./measure-command.ts", import.meta.url).href)})),
-        "60", "none", "none", run, slice, options.rank, process.execPath, script, "payload", packet,
+        "60", "none", "none", run, slice, options.rank, "full-check-" + label, process.execPath, script, "payload", packet,
       ], { env: { ...p.env, ...p.memory }, stdio: "inherit" });
       if (invoked.status === 0) durableRecord(join(run, "summary.json"), {
         identities: { commit }, environment: { canonical: true }, steps: [{ name: "tests", verdict: "PASS" }],

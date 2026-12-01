@@ -55,8 +55,8 @@
 // owner's process tree), its measured peak and, for a gate run, the growth it
 // publishes. A reader drops an entry whose owner has gone, so a crashed job
 // never holds anyone. A job started inside another (JOB_ENV in its
-// environment: a gate step's tools, a landing's build) starts at once and
-// registers nothing: the job it runs in counts it.
+// environment: a gate step's tools, what a landing's build job starts)
+// starts at once and registers nothing: the job it runs in counts it.
 //
 // **One start at a time.** The decision that starts a job is made again under
 // the flock on `<line>/lock`, and its registration (or a gate run's new

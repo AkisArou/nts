@@ -6,8 +6,8 @@
 // how its next run's growth is known. Nothing is reserved or held for it.
 //
 // A job started inside another (JOB_ENV in its environment: a gate step's
-// tools, an admit.ts command, a landing's build) starts at once and registers
-// nothing: the job it runs in counts its memory.
+// tools, an admit.ts command, what a landing's build job starts) starts at
+// once and registers nothing: the job it runs in counts its memory.
 //
 // It is measured as its owner's process tree: the anonymous and shared
 // memory its processes map, workers in scopes of their own included, since a

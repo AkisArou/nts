@@ -19,6 +19,8 @@ import {scratchRepo} from '../landing/scratch-repo.ts';
 import {candidateEnvironmentFixture} from './run-environment-fixture.ts';
 import {layout} from './state.ts';
 import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,readMeasurementProgress} from './measure-command.ts';
+import {lineView} from '../gate/live-admission.ts';
+import {historyFile,readCostHistory} from '../gate/step-scheduling.ts';
 
 for(const target of ['controller','scope'] as const)test(`a named ${target} stop interrupts an active synchronous pinned measurement`,async t=>{
   const repo=scratchRepo(t,'full-check-active-stop'),paths=layout(repo.dir),installations=join(repo.dir,'installed');
@@ -114,7 +116,7 @@ function measureShell(run:string,env:NodeJS.ProcessEnv,script:string){
   const setenv=Object.entries(env).flatMap(([name,value])=>value===undefined?[]:[`--setenv=${name}=${value}`]);
   return spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,'agent'),
     '--property=RuntimeMaxSec=90','--property=LimitCORE=0',...setenv,
-    '--',process.execPath,command,'60','none','none',run,slice,'agent','sh','-c',script],{env});
+    '--',process.execPath,command,'60','none','none',run,slice,'agent','full-check-drain','sh','-c',script],{env});
 }
 
 test('ordinary shell exits 130 and 143 finish the scope without an interruption receipt',t=>{
@@ -139,4 +141,23 @@ test('a measurement fixture missing its machine line fails before starting the s
   assert.equal(result.status,1,result.stderr);
   assert.match(result.stderr,/fixture line capability missing: NTS_MEMORY_LEDGER/);
   assert.equal(result.stdout,'');
+});
+
+test('a measured run is one started job of the machine line under its kind, measured as its slice, and its peak joins the kind',t=>{
+  const root=testScratch(t,'measurement-registered'),{slice: parent}=fixtureToolingSlice(t);
+  const memory=ownMemory(join(root,'machine'),{resident:{kind:'live'}});
+  const env=fixtureEnvironment(t,{...memory,NTS_TOOLING_SLICE:parent});
+  // The run itself reads the register while it runs, then holds 32 MiB long enough to be sampled.
+  const run=join(root,'run'),result=measureShell(run,env,
+    `cat "$NTS_MEMORY_LEDGER"/started/*.json; printf '\\n'; exec ${JSON.stringify(process.execPath)} -e 'const held=Buffer.alloc(32*2**20,1);setTimeout(()=>process.exit(held.length>0?0:1),1500)'`);
+  assert.equal(result.status,0,result.stderr);
+  const entries=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  assert.equal(entries.length,1,result.stdout);
+  const [entry]=entries;
+  assert.deepEqual([entry.key,entry.rank,entry.what],['full-check-drain','agent',`full check run ${run}`]);
+  assert.match(entry.measure.cgroup,/\/nts-[^/]+\.slice$/,'measured as its slice once the slice exists');
+  assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started,[],'the run left the register when it ended');
+  const kept=readCostHistory(historyFile(memory)).jobs.get('full-check-drain');
+  assert.equal(kept?.observations.length,1,result.stderr);
+  assert.ok(kept!.observations[0]!.peak>=32*2**20,JSON.stringify(kept));
 });
