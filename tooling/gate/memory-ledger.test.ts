@@ -1866,8 +1866,24 @@ test("a census the wait cannot read names its missing observation, and the wait 
 });
 
 test("kernel wiring: a run's measure counts its owner tree outside its cgroup once, and a real scope's charge and listing are read live", async t => {
-  const root = testScratch(t, "holders-kernel"), env = { ...fixtureEnvironment(t), ...ownMemory(root, { resident: { kind: "live" }, pressure: { kind: "live" } }) };
-  const script = join(root, "measure.ts"), unit = `nts-test-holders-${randomUUID()}.service`, scope = `nts-test-holders-alloc-${randomUUID()}.scope`;
+  const root = testScratch(t, "holders-kernel");
+  const env = fixtureEnvironment(t, ownMemory(root, { resident: { kind: "live" }, pressure: { kind: "live" }, clock: { kind: "live" } }));
+  const allocation = join(root, "allocation.ts"), script = join(root, "measure.ts");
+  const unit = `nts-test-holders-${randomUUID()}.service`, scope = `nts-test-holders-alloc-${randomUUID()}.scope`;
+  writeFileSync(allocation, generatedJavaScript(`
+import {hostObservations} from ${JSON.stringify(new URL("./host-observations.ts", import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
+const host = hostObservations(), group = host.ownCgroup();
+const buffer = Buffer.alloc(64 * 2 ** 20);
+// Write every page before checking that the kernel accounts for the allocation.
+buffer.fill(1);
+process.stdin.on('data', () => { buffer[0]++; });
+// The tree sample reads per-process charge. The scope also needs its own charge.
+await waitFor('the allocation to become resident', () =>
+  host.processCharge(process.pid) >= 32 * 2 ** 20 && Number(host.cgroupText(group, 'memory.current')) >= buffer.length,
+  {timeoutMs: 60_000});
+process.stdout.write('RESIDENT\\n');
+`));
   writeFileSync(script, generatedJavaScript(`
 import {reserve,readLedger,entryParts} from ${JSON.stringify(LEDGER)};
 import {hostObservations} from ${JSON.stringify(new URL("./host-observations.ts", import.meta.url).href)};
@@ -1877,13 +1893,18 @@ import {waitFor} from ${JSON.stringify(new URL("./test-wait.ts",import.meta.url)
 const host=hostObservations(),own=host.ownCgroup(),parent=userManager(own).manager+'/app.slice';
 // An allocation in a transient scope of its own, bound to this unit, inside this
 // process's tree. It lives while its stdin stays open.
+const started = host.now();
 const {child:alloc,ended,stopped}=startTestUnit(['--scope','--quiet','--collect','--unit=${scope}','-p','BindsTo=${unit}','-p','RuntimeMaxSec=120s',
-  process.execPath,'-e','const b=Buffer.alloc(64*2**20,1);console.log("ready");process.stdin.on("data",()=>{b[0]++;})'],{stdin:'pipe'});
-let ready=false;alloc.stdout.once('data',()=>{ready=true;});
-await waitFor('the allocation scope to start',()=>ready,{stopped});
+  process.execPath,${JSON.stringify(allocation)}],{stdin:'pipe'});
+let output = '', residencyMs;
+alloc.stdout.on('data', text => {
+  output += text;
+  if (residencyMs === undefined && /(?:^|\\n)RESIDENT\\n/.test(output)) residencyMs = host.now() - started;
+});
+await waitFor('the residency marker (child never became resident)', () => residencyMs !== undefined, {stopped, timeoutMs: 90_000});
 // The live listing finds the scope by its unit name: the observation under test.
 const scope=host.cgroupChildren(parent).find(group=>group.endsWith('/${scope}'));
-const out={own,scope:scope??null,listed:scope!==undefined,charge:scope===undefined?0:host.cgroupCharge(scope)};
+const out={own,scope:scope??null,listed:scope!==undefined,charge:scope===undefined?0:host.cgroupCharge(scope),residencyMs};
 for(const [name,cgroup] of [['inside',own],['outside',scope]]){
   const held=await reserve({bytes:2**30,what:'tree '+name,owner:{cgroup,tree:true}});
   out[name]=entryParts(readLedger().admitted.find(entry=>entry.id===held.id));
@@ -1902,7 +1923,7 @@ process.exit(0);
   const terminal=await ended,output=terminal.stdout+terminal.stderr;
   assert.deepEqual([terminal.status,terminal.signal],[0,null],output);
   const result = JSON.parse(/^RESULT (.*)$/m.exec(output)?.[1] ?? "null") as
-    { own: string; scope: string; listed: boolean; charge: number; inside: { group: string | null; bytes: number }[]; outside: { group: string | null; bytes: number }[] };
+    { own: string; scope: string; listed: boolean; charge: number; residencyMs: number; inside: { group: string | null; bytes: number }[]; outside: { group: string | null; bytes: number }[] };
   assert.ok(result, output);
   assert.equal(result.listed, true, "the live listing names the real scope beneath its parent");
   assert.ok(result.charge >= 64 * 2 ** 20, `the scope's live charge holds its 64 MiB: ${result.charge}`);
