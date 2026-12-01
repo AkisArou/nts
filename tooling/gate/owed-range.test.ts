@@ -229,10 +229,16 @@ catch(error){process.stderr.write(String(error)+'\\n');process.exitCode=selectio
     }
     writeFileSync(release,'release');
   }else{
+    const unavailable=`cpu controller unavailable for ${unit}`;
+    const quota=testUserManager('systemctl',['set-property','--runtime',unit,'CPUQuota=0.1%'],{env});
+    assert.equal(quota.status,0,`${unavailable}: ${quota.stderr.trim()}`);
     const group=control('show',unit,'--property=ControlGroup','--value'),cgroup=new CgroupObservations();
     const throttles=()=>Number(/^nr_throttled (\d+)$/m.exec(cgroup.text(group,'cpu.stat'))?.[1]);
-    const before=throttles();assert.ok(Number.isFinite(before));
-    control('set-property','--runtime',unit,'CPUQuota=0.1%');
+    let before=Number.NaN;
+    await waitFor(unavailable,()=>{
+      before=throttles();
+      return Number.isFinite(before);
+    },{...wait,timeoutMs:30_000});
     await waitFor('the kernel throttles the selector unit',()=>throttles()>before,wait);
     writeFileSync(release,'release');
     await waitFor('candidate reaches the quota reset barrier',()=>existsSync(finished),wait);
