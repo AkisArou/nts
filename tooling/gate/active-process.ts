@@ -5,7 +5,7 @@ import {StringDecoder} from "node:string_decoder";
 import {CommandLiveness,validateCommandPolicy,type CommandPolicy} from "./command-liveness.ts";
 import {hostObservations} from "./host-observations.ts";
 import {publishHung,publishRunaway,publishToolingFailure,ToolingInstrumentError} from "./step-result.ts";
-import {ownedProcessGroup} from './process-group.ts';
+import {ownedProcessGroup,waitForObservedGroupEmpty} from './process-group.ts';
 import {processStat,readProcessStat,readProcessStats,readTaskStats,unreadableIsAbsent,type ProcessStat} from '../differential/process-stat/main.ts';
 
 export {COMMAND_IDLE_GUARD_MS,COMMAND_CPU_BUDGET_SECONDS,COMMAND_STARTUP_BOUND_MS} from "./command-liveness.ts";
@@ -133,7 +133,7 @@ export type ActiveResult={stdoutRaw?:Buffer;stderrRaw?:Buffer;status:number|null
 // bound independently to every process in a build session (a driver can wait
 // while its linker spends CPU). Past it the command is stopped and `timeout` says
 // so; nothing is published, because a timeout is the case's outcome, not a hold.
-export type ActiveOptions={cwd:string;env:NodeJS.ProcessEnv;idleMs?:number;pollMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;maxBuffer?:number;captureBytes?:boolean;observations?:CommandObservations;boundedEntry?:BoundedEntry;
+export type ActiveOptions={cwd:string;env:NodeJS.ProcessEnv;input?:string;signal?:AbortSignal;idleMs?:number;pollMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;budgetOwner?:CommandPolicy['budgetOwner'];maxBuffer?:number;maxCombinedBuffer?:number;captureBytes?:boolean;observations?:CommandObservations;boundedEntry?:BoundedEntry;
   onActivity?:(event:{cpu:number;elapsedMs:number;pid:number})=>void};
 
 /** Own one process group while retaining the caller's cgroup and resource caps.
@@ -142,11 +142,13 @@ export type ActiveOptions={cwd:string;env:NodeJS.ProcessEnv;idleMs?:number;pollM
  */
 export function activeCommand(command:string,args:readonly string[],options:ActiveOptions):Promise<ActiveResult>{
   return new Promise((resolve,reject)=>{
+    options.signal?.throwIfAborted();
     const stepStartup=options.boundedEntry?.stepStartup;
     const policy:CommandPolicy={...options,startupMs:options.boundedEntry?.startupMs,
       startupOwner:stepStartup===undefined?undefined:'enclosing-step'};
     validateCommandPolicy(policy);
     if(options.maxBuffer!==undefined&&(!Number.isSafeInteger(options.maxBuffer)||options.maxBuffer<1))throw new Error("command capture budget must be a positive integer");
+    if(options.maxCombinedBuffer!==undefined&&(!Number.isSafeInteger(options.maxCombinedBuffer)||options.maxCombinedBuffer<1))throw new Error("combined command capture budget must be a positive integer");
     let observations:CommandObservations,liveness:CommandLiveness;
     try{
       validateBoundedEntry(options.boundedEntry);
@@ -154,11 +156,15 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
       if(!observations||typeof observations.now!=='function'||typeof observations.watch!=='function'||typeof observations.initialCpu!=='function'||typeof observations.entryReady!=='function')throw Error('command observation capability is incomplete');
       liveness=new CommandLiveness(command,policy,observations.now(),observations.frequency);
     }catch(error){const failure=new ToolingInstrumentError("tooling-setup",`cannot observe command CPU time: ${String(error)}`);publishToolingFailure(failure,options.env);reject(failure);return;}
-    const child=spawn(command,args,{cwd:options.cwd,env:options.env,detached:true,stdio:["ignore","pipe","pipe"]});
+    const child=spawn(command,args,{cwd:options.cwd,env:options.env,detached:true,stdio:[options.input===undefined?"ignore":"pipe","pipe","pipe"]});
+    const stdoutPipe=child.stdout!,stderrPipe=child.stderr!;
     let out="",stdout="",stderr="",started:number|undefined,error:Error|undefined,hung:string|undefined,runaway:string|undefined,timeout:string|undefined,instrument:ToolingInstrumentError|undefined;
     let cancelActivity=()=>{},sampledAtBound:ActiveResult['sampledAtBound'],group:ReturnType<typeof ownedProcessGroup>;
     const stop=()=>{
       group?.signal('SIGKILL');
+    };
+    const closePipes=()=>{
+      child.stdin?.destroy();stdoutPipe.destroy();stderrPipe.destroy();
     };
     const broken=(cause:unknown)=>{
       if(instrument)return;
@@ -166,7 +172,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
       publishToolingFailure(instrument,options.env);
       cancelActivity();
       try{stop();}catch(error){instrument=new ToolingInstrumentError("tooling-cleanup",`${instrument.message}; ${String(error)}`);publishToolingFailure(instrument,options.env);}
-      child.stdout.destroy();child.stderr.destroy();
+      closePipes();
     };
     const raw:{out:Buffer[];err:Buffer[]}|undefined=options.captureBytes?{out:[],err:[]}:undefined;
     let stdoutBytes=0,stderrBytes=0;
@@ -176,6 +182,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
         const now=observations.now();liveness.output(now);
         const retained=standard?(stdoutBytes+=part.length):(stderrBytes+=part.length);
         if(options.maxBuffer!==undefined&&retained>options.maxBuffer)throw new Error(`command ${standard?"stdout":"stderr"} exceeded its ${options.maxBuffer} byte capture budget`);
+        if(options.maxCombinedBuffer!==undefined&&stdoutBytes+stderrBytes>options.maxCombinedBuffer)throw new Error(`command output exceeded its ${options.maxCombinedBuffer} byte capture budget`);
         if(raw)(standard?raw.out:raw.err).push(Buffer.from(part));
         const text=(standard?stdoutDecoder:stderrDecoder).write(part);
         if(standard)stdout+=text;else stderr+=text;
@@ -183,8 +190,12 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
         if(part.length)options.onActivity?.({cpu:liveness.cpu,elapsedMs:liveness.elapsed(now),pid:child.pid!});
       }catch(error){broken(error);}
     };
-    child.stdout.on("data",part=>output(part,true));
-    child.stderr.on("data",part=>output(part,false));
+    stdoutPipe.on("data",part=>output(part,true));
+    stderrPipe.on("data",part=>output(part,false));
+    // A child can exit before reading the question. Keep its actual exit.
+    child.stdin?.on("error",caught=>{
+      if(!['EPIPE','ECONNRESET','ERR_STREAM_DESTROYED'].includes((caught as NodeJS.ErrnoException).code??''))broken(caught);
+    });
     child.on("error",caught=>{error=caught;});
     const finishGroup=()=>{
       try{stop();}catch(cause){
@@ -192,12 +203,22 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
         publishToolingFailure(instrument,options.env);
       }
     };
+    const abort=()=>{
+      cancelActivity();finishGroup();closePipes();
+    };
     // Inherited pipes can keep close pending after the leader exits. Finish
     // its owned group on exit, then retain close for draining captured output.
     child.on("exit",finishGroup);
     child.on("close",(status,signal)=>{
+      options.signal?.removeEventListener('abort',abort);
       cancelActivity();
       finishGroup();
+      // The cancellation owner can release resources used by the command
+      // only after its whole group has drained, including redirected pipes.
+      if(options.signal&&group)void waitForObservedGroupEmpty(group.observation).then(()=>complete(status,signal)).catch(reject);
+      else complete(status,signal);
+    });
+    const complete=(status:number|null,signal:NodeJS.Signals|null)=>{
       const stdoutTail=stdoutDecoder.end(),stderrTail=stderrDecoder.end();
       stdout+=stdoutTail;stderr+=stderrTail;out+=stdoutTail+stderrTail;
       let elapsedMs=0;
@@ -208,7 +229,7 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
       if(instrument)reject(instrument);
       else resolve({status,signal,out,stdout,stderr,error,hung,runaway,timeout,elapsedMs,...(sampledAtBound?{sampledAtBound}:{}),
         ...(raw?{stdoutRaw:Buffer.concat(raw.out),stderrRaw:Buffer.concat(raw.err)}:{})});
-    });
+    };
     if(!child.pid)return; // spawn's error/close events retain their ordinary meaning.
     try{
       // Capture birth identity synchronously, before the event loop can reap a
@@ -234,11 +255,14 @@ export function activeCommand(command:string,args:readonly string[],options:Acti
             }
             else if(decision.kind==='runaway'){runaway=decision.reason;publishRunaway(runaway,options.env);}
             else{hung=decision.reason;publishHung(hung,options.env);}
-            cancelActivity();stop();child.stdout.destroy();child.stderr.destroy();return;
+            cancelActivity();stop();closePipes();return;
           }
           if(previous!==liveness.cpu)options.onActivity?.({cpu:liveness.cpu,elapsedMs:liveness.elapsed(now),pid:child.pid!});
         }catch(error){broken(error);}
       }});
+      options.signal?.addEventListener('abort',abort,{once:true});
+      if(options.signal?.aborted){abort();return;}
+      child.stdin?.end(options.input);
     }catch(error){broken(error);}
   });
 }

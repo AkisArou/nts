@@ -5,8 +5,9 @@ import {readProcessStat} from "../differential/process-stat/main.ts";
 // The caller's working files and the other endpoint cannot narrow that view.
 import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
-import {infrastructureProbe,INFRASTRUCTURE_PROBE_BOUND_MS,type InfrastructureProbe,type ProbeRequest} from './infrastructure-probe.ts';
-import {spawn} from "node:child_process";
+import {infrastructureProbe,type InfrastructureProbe,type ProbeRequest,type ProbeResult} from './infrastructure-probe.ts';
+import {spawnSync} from "node:child_process";
+import {activeCommand} from "./active-process.ts";
 import {corpusProjectsFor,type CorpusProjects} from './corpus-region.ts';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -51,8 +52,12 @@ export function selectorQuestion(command:string,args:readonly string[],options:O
   let result;
   try{result=probe({...options,command,args,exits:'classify'});}
   catch(error){throw new SelectionInfrastructureError(`INSTRUMENT ${options.purpose}: ${String(error)}`,{cause:error});}
-  if(result.status!==0)throw Object.assign(new Error(`${options.purpose} exited ${result.status}: ${(result.stderr??'').trim()}`),{status:result.status});
-  return result.stdout;
+  return selectorOutput(options.purpose,result);
+}
+
+function selectorOutput(purpose:string,{status,stdout,stderr}:ProbeResult):string{
+  if(status!==0)throw Object.assign(new Error(`${purpose} exited ${status}: ${(stderr??'').trim()}`),{status});
+  return stdout;
 }
 
 function git(repo: string, ...args: string[]): string {
@@ -350,8 +355,7 @@ const ENDPOINT_OUTPUT_LIMIT=64<<20;
  * `request` holds (the changes, or a batch of them), with that endpoint's
  * trust; returns each endpoint's answer text. Both trees are prepared
  * first (the tip's trust names the base's catalog and tree); then one
- * fan-out process runs both endpoints at once, each under its own bound, so
- * the range waits for the slower endpoint rather than their sum.
+ * fan-out process watches each endpoint's progress independently.
  */
 function askEndpoints(repo:string,revisions:readonly [string,string],sources:{shared:string;prepare:(index:number)=>string},request:Record<string,unknown>,paths:readonly string[],installation:NodeJS.ProcessEnv):string[]{
   const acceptedRustRecord=infrastructure('selector accepted record identity',()=>acceptedRustSelectorIdentity(repo));
@@ -374,10 +378,8 @@ function askEndpoints(repo:string,revisions:readonly [string,string],sources:{sh
     questions.push({tree,revision,input:JSON.stringify({version:1,...request,...trust})});
   }
   const env=process.env;
-  const text=withCargoConfigurationSync([...questions.map(question=>question.tree),...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
-    selectorQuestion(process.execPath,[SELF,"--endpoints"],{purpose:"selector endpoints",cwd:questions[0]!.tree,env,input:JSON.stringify(questions),stdio:["pipe","pipe","pipe"],
-      maxBuffer:questions.length*2*ENDPOINT_OUTPUT_LIMIT,bound:{milliseconds:INFRASTRUCTURE_PROBE_BOUND_MS+60_000,label:'selector endpoints'}}));
-  const answers=readEndpointAnswers(text,questions.length);
+  const answers=withCargoConfigurationSync([...questions.map(question=>question.tree),...(env.NTS_TEST_SCRATCH_ROOT?[env.NTS_TEST_SCRATCH_ROOT]:[])],env,()=>
+    readEndpointAnswers(questions,env));
   // In endpoint order: the base's failure is reported before the tip's.
   return answers.map((answer,index)=>{
     const revision=questions[index]!.revision;
@@ -389,36 +391,51 @@ function askEndpoints(repo:string,revisions:readonly [string,string],sources:{sh
   });
 }
 
-function readEndpointAnswers(text:string,count:number):EndpointAnswer[]{
-  const answers:unknown=JSON.parse(text);
-  const valid=(answer:unknown):answer is EndpointAnswer=>!!answer&&typeof answer==='object'
-    &&'status'in answer&&(answer.status===null||Number.isInteger(answer.status))&&'signal'in answer&&(answer.signal===null||typeof answer.signal==='string')
-    &&'stdout'in answer&&typeof answer.stdout==='string'&&'stderr'in answer&&typeof answer.stderr==='string'&&(!('error'in answer)||typeof answer.error==='string');
-  if(!Array.isArray(answers)||answers.length!==count||!answers.every(valid))throw new SelectionInfrastructureError('INSTRUMENT selector endpoints: invalid fan-out answer');
-  return answers;
+function readEndpointAnswers(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEnv):EndpointAnswer[]{
+  // The trusted fan-out writes its terminal reply after both owned commands
+  // close. Its endpoint supervisors decide when either command is wedged.
+  const purpose="selector endpoints";
+  const result=infrastructure(purpose,()=>{
+    const result=spawnSync(process.execPath,[SELF,"--endpoints"],{
+      cwd:questions[0]!.tree,env,input:JSON.stringify(questions),encoding:"utf8",stdio:["pipe","pipe","pipe"],
+      maxBuffer:questions.length*2*ENDPOINT_OUTPUT_LIMIT,
+    });
+    if(result.error)throw result.error;
+    if(result.signal)throw new Error(`fan-out stopped by ${result.signal}`);
+    if(result.status===null)throw new Error('fan-out ended without an exit status');
+    return result;
+  });
+  const reply=selectorOutput(purpose,result);
+  return infrastructure(purpose,()=>{
+    const answers:unknown=JSON.parse(reply);
+    const valid=(answer:unknown):answer is EndpointAnswer=>!!answer&&typeof answer==='object'
+      &&'status'in answer&&(answer.status===null||Number.isInteger(answer.status))&&'signal'in answer&&(answer.signal===null||typeof answer.signal==='string')
+      &&'stdout'in answer&&typeof answer.stdout==='string'&&'stderr'in answer&&typeof answer.stderr==='string'&&(!('error'in answer)||typeof answer.error==='string');
+    if(!Array.isArray(answers)||answers.length!==questions.length||!answers.every(valid))throw new Error('invalid fan-out answer');
+    return answers;
+  });
 }
 
-/** The fan-out: each endpoint in its own process, all at once, each killed
- * at the wedged-tool bound; it reports what each did and judges nothing. */
-async function fanOut(questions:readonly EndpointQuestion[]):Promise<EndpointAnswer[]>{
-  return Promise.all(questions.map(question=>new Promise<EndpointAnswer>(settle=>{
-    const out:Buffer[]=[],err:Buffer[]=[];let size=0,error:string|undefined,timer:NodeJS.Timeout|undefined;
-    // The fan-out runs in the environment its caller gave it; each endpoint inherits it.
-    const child=spawn(process.execPath,[SELF,"--endpoint",question.tree,question.revision],{cwd:question.tree,stdio:["pipe","pipe","pipe"]});
-    const collect=(chunks:Buffer[])=>(chunk:Buffer)=>{
-      size+=chunk.length;chunks.push(chunk);
-      if(size>ENDPOINT_OUTPUT_LIMIT&&!error){error=`output exceeded ${ENDPOINT_OUTPUT_LIMIT} bytes`;child.kill("SIGKILL");}
-    };
-    child.stdout.on("data",collect(out));child.stderr.on("data",collect(err));
-    child.stdin.on("error",()=>{}); // A child that exits before reading reports through its status.
-    child.on("error",failure=>{error??=failure.message;});
-    timer=setTimeout(()=>{error??=`did not answer within the ${INFRASTRUCTURE_PROBE_BOUND_MS} ms wedged-probe bound`;child.kill("SIGKILL");},INFRASTRUCTURE_PROBE_BOUND_MS);
-    child.on("close",(status,signal)=>{
-      clearTimeout(timer);
-      settle({status,signal,stdout:Buffer.concat(out).toString("utf8"),stderr:Buffer.concat(err).toString("utf8"),...(error?{error}:{})});
-    });
-    child.stdin.end(question.input);
-  })));
+/** The fan-out reports one terminal result per owned endpoint process group. */
+async function fanOut(questions:readonly EndpointQuestion[],env:NodeJS.ProcessEnv):Promise<EndpointAnswer[]>{
+  const cancellation=new AbortController();
+  let answers:Promise<EndpointAnswer[]>|undefined;
+  const unregister=registerCommandCloser('selector endpoint groups',{
+    cancel:()=>cancellation.abort(),
+    close:async()=>{await answers;},
+  });
+  answers=Promise.all(questions.map(async ({tree,revision,input})=>{
+    try {
+      const {status,signal,stdout,stderr,error,hung}=await activeCommand(process.execPath,[SELF,"--endpoint",tree,revision],{
+        cwd:tree,env,input,signal:cancellation.signal,budgetOwner:'none',maxCombinedBuffer:ENDPOINT_OUTPUT_LIMIT,
+      });
+      return {status,signal,stdout,stderr,error:hung??error?.message};
+    } catch (error) {
+      return {status:null,signal:null,stdout:"",stderr:"",error:String(error)};
+    }
+  }));
+  try{return await answers;}
+  finally{unregister();}
 }
 
 /**
@@ -559,7 +576,7 @@ runAsCommand(import.meta.url,async()=>{
       const questions:unknown=JSON.parse(readFileSync(0,"utf8"));
       if(!Array.isArray(questions)||!questions.length||questions.some(question=>!question||typeof question!=="object"||typeof question.tree!=="string"||!isAbsolute(question.tree)
         ||typeof question.revision!=="string"||!/^[a-f0-9]{40,64}$/.test(question.revision)||typeof question.input!=="string"))throw new Error("invalid owed endpoints invocation");
-      process.stdout.write(JSON.stringify(await fanOut(questions as EndpointQuestion[])));
+      process.stdout.write(JSON.stringify(await fanOut(questions as EndpointQuestion[],process.env)));
       return;
     }
     if (operation !== "--endpoint" || !tree || !revision || rest.length) throw new Error("invalid owed endpoint invocation");

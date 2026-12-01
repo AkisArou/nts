@@ -5531,3 +5531,15 @@ still entering. A step-bound hold names the command, scope and current
 phase of each pending worker. The 60-second observation emits a diagnostic
 while the integrity step runs. A standalone bounded launch retains its own
 wedged-launcher guard.
+
+## Selector preflight measures endpoint inactivity (12-01)
+
+#1058 revises [the selector preflight bound](#selector-preflight-is-bounded-11-14).
+A loaded selector on #1040 hit the 300-second deadline while its TypeScript
+children were working. Git and historical rule self-tests keep the generic
+infrastructure probe. The synchronous range selector waits for a bounded
+reply from a fan-out that observes each endpoint's process group separately.
+An endpoint holds the landing by revision after five minutes of silence
+without CPU-counter movement or a busy thread. Interruption drains the
+groups before source cleanup. Ordinary nonzero exits retain their refusal
+classification.

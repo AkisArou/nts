@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {CommandLiveness,COMMAND_STARTUP_BOUND_MS,type CommandSample} from './command-liveness.ts';
+import {CommandLiveness,COMMAND_IDLE_GUARD_MS,COMMAND_STARTUP_BOUND_MS,type CommandSample} from './command-liveness.ts';
 const reading=(now:number,values:Partial<Omit<CommandSample,'now'>>={}):CommandSample=>({now,cpu:0,own:0,busy:false,processOwn:{pid:51,cpu:0},...values});
 
 test('silence expires at its supplied monotonic boundary',()=>{
@@ -37,7 +37,19 @@ test('an enclosing step owns the collector budget without a hidden default CPU c
   assert.equal(subject.sample(reading(300_001,{cpu:9_000_000,own:9_000_000,processOwn:{pid:51,cpu:9_000_000}})),undefined);
   assert.equal(subject.sample(reading(600_001,{cpu:9_000_000,own:9_000_000,processOwn:{pid:51,cpu:9_000_000}}))?.kind,'hung');
   assert.equal(new CommandLiveness('ordinary command',{},0,100).sample(reading(1,{cpu:180_000}))?.kind,'runaway');
-  assert.throws(()=>new CommandLiveness('ambiguous budget',{budgetOwner:'enclosing-step',cpuBudgetSeconds:1},0,100),/delegated command budget/);
+  assert.throws(()=>new CommandLiveness('ambiguous budget',{budgetOwner:'enclosing-step',cpuBudgetSeconds:1},0,100),/command-owned budget/);
+});
+
+test('a selector probe survives both former wall bounds and holds only after its own inactivity',()=>{
+  const idle=COMMAND_IDLE_GUARD_MS;
+  const subject=new CommandLiveness('selector revision',{budgetOwner:'none'},0,100);
+  subject.baseline(2);
+  assert.equal(subject.sample(reading(300_000,{cpu:2,busy:true})),undefined,'runnable even without CPU progress');
+  assert.equal(subject.sample(reading(360_000,{cpu:8})),undefined,'CPU progress even between runnable samples');
+  subject.output(600_000);
+  assert.equal(subject.sample(reading(600_000+idle-1,{cpu:8})),undefined);
+  assert.match(subject.sample(reading(600_000+idle,{cpu:8}))?.reason??'',/hung.*selector revision/);
+  assert.equal(new CommandLiveness('selector revision',{budgetOwner:'none'},0,100).sample(reading(1,{cpu:180_000})),undefined);
 });
 
 test('own CPU, per-process CPU, group budget and inactivity preserve their precedence and wording',()=>{

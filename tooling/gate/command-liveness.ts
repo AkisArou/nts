@@ -5,7 +5,7 @@ export const COMMAND_CPU_BUDGET_SECONDS=30*60;
 // Outside a gate step this guards a wedged launcher. Inside a step it is the
 // threshold for a startup diagnostic. The step owns the stop.
 export const COMMAND_STARTUP_BOUND_MS=60_000;
-export type CommandPolicy={idleMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;startupMs?:number;startupOwner?:'enclosing-step';budgetOwner?:'enclosing-step'};
+export type CommandPolicy={idleMs?:number;cpuBudgetSeconds?:number;ownCpuSeconds?:number;eachProcessCpuSeconds?:number;startupMs?:number;startupOwner?:'enclosing-step';budgetOwner?:'enclosing-step'|'none'};
 export type CommandSample={now:number;cpu:number;own:number;busy:boolean;processOwn:{pid:number;cpu:number};entered?:boolean};
 export type CommandDecision={kind:'hung'|'runaway'|'timeout'|'startup'|'startup-delay';reason:string};
 const positive=(value:number,name:string)=>{if(!Number.isFinite(value)||value<=0)throw Error(name+' must be positive');return value;};
@@ -22,8 +22,9 @@ export function stepStartupDelay(began:number,startupMs:number):(now:number)=>st
 }
 
 export function validateCommandPolicy(policy:CommandPolicy):void{
-  if(policy.budgetOwner!==undefined&&(policy.budgetOwner!=='enclosing-step'||policy.cpuBudgetSeconds!==undefined||policy.ownCpuSeconds!==undefined||policy.eachProcessCpuSeconds!==undefined))
-    throw Error('delegated command budget must be owned only by its enclosing step');
+  if(policy.budgetOwner!==undefined&&((policy.budgetOwner!=='enclosing-step'&&policy.budgetOwner!=='none')||
+      policy.cpuBudgetSeconds!==undefined||policy.ownCpuSeconds!==undefined||policy.eachProcessCpuSeconds!==undefined))
+    throw Error('command CPU bounds require a command-owned budget');
   positive(policy.idleMs??COMMAND_IDLE_GUARD_MS,'command idle guard');
   positive(policy.cpuBudgetSeconds??COMMAND_CPU_BUDGET_SECONDS,'command CPU budget');
   if(policy.ownCpuSeconds!==undefined)positive(policy.ownCpuSeconds,'command own CPU bound');
@@ -55,9 +56,9 @@ export class CommandLiveness {
     this.command=command;this.began=observation(began,'clock');this.last=began;this.clock=began;
     this.frequency=positive(frequency,'command observation CPU clock frequency');
     this.idle=policy.idleMs??COMMAND_IDLE_GUARD_MS;
-    // The tooling collector observes file inactivity; its enclosing step owns
-    // the stated/derived execution bound. Ordinary commands retain their budget.
-    this.budget=policy.budgetOwner==='enclosing-step'?undefined:policy.cpuBudgetSeconds??COMMAND_CPU_BUDGET_SECONDS;
+    // Tooling files delegate their CPU budget to a step. Selector endpoints
+    // run before any step and have only an inactivity guard.
+    this.budget=policy.budgetOwner===undefined?(policy.cpuBudgetSeconds??COMMAND_CPU_BUDGET_SECONDS):undefined;
     this.ownBound=policy.ownCpuSeconds;this.processBound=policy.eachProcessCpuSeconds;
   }
   elapsed(now:number):number{

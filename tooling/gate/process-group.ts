@@ -1,6 +1,7 @@
 // Only a directly spawned detached child grants a process-group signal owner.
 import type {ChildProcess} from 'node:child_process';
 import {readFileSync,readdirSync} from 'node:fs';
+import {setTimeout as pause} from 'node:timers/promises';
 import {liveProcessStat,readProcessStat,readProcessStats,type StatReader} from '../differential/process-stat/main.ts';
 
 export type ProcessGroupIdentity={group:number;session:number;started:number;live?:boolean};
@@ -16,15 +17,26 @@ const liveGroupObservations:ProcessGroupObservations={boot:bootIdentity,pids:()=
  * A different boot proves every process from the recorded boot is gone.
  * This never reconstructs a signaller from disk or from the process scan. */
 export function assertObservedGroupEmpty(value:unknown,observations:ProcessGroupObservations=liveGroupObservations):void{
+  const member=observedGroupMember(value,observations);
+  if(member!==undefined)throw Error(`owned command group ${(value as ProcessGroupBirth).pid} has not drained: live member ${member}`);
+}
+
+function observedGroupMember(value:unknown,observations:ProcessGroupObservations):number|undefined{
   const birth=value as ProcessGroupBirth;
   if(!birth||typeof birth!=='object'||Array.isArray(birth)||Object.keys(birth).sort().join(',')!=='boot,pid,started,version'
     ||birth.version!==1||!Number.isSafeInteger(birth.pid)||birth.pid<=1||!Number.isSafeInteger(birth.started)||birth.started<=0
     ||typeof birth.boot!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(birth.boot))throw Error('invalid persisted command group birth');
-  if(birth.boot!==observations.boot())return;
+  if(birth.boot!==observations.boot())return undefined;
   for(const [name,process] of readProcessStats(observations.pids(),observations.stat)){
     if(process.live&&process.group===birth.pid&&process.session===birth.pid&&process.started>=birth.started)
-      throw Error(`owned command group ${birth.pid} has not drained: live member ${name}`);
+      return name;
   }
+  return undefined;
+}
+
+/** Join the group after its owner has stopped it and reaped its leader. */
+export async function waitForObservedGroupEmpty(birth:ProcessGroupBirth):Promise<void>{
+  while(observedGroupMember(birth,liveGroupObservations)!==undefined)await pause(100);
 }
 
 export function assertProcessGroupIdentity(pid:number,birth:ProcessGroupIdentity,current:ProcessGroupIdentity|undefined):void{

@@ -4,17 +4,25 @@ import {assignTestValues,fixtureEnvironment} from "./test-environment.ts";
 import {oracleWorkspaceEnvironment,privateDependencyCache} from "../differential/oracle-workspace-fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { readProcessStat } from "../differential/process-stat/main.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createServer, type Socket } from "node:net";
 import { selectEach, selectRange, selectionInfrastructure, selectorQuestion, unionViews, type RuleView } from "./owed-range.ts";
 import {committedChanges,contentChanges} from "./change-paths.ts";
 import {infrastructureProbes,INFRASTRUCTURE_PROBE_BOUND_MS,type ProbeResult} from './infrastructure-probe.ts';
 import {ToolingInstrumentError} from './step-result.ts';
 import {waitFor} from "./test-wait.ts";
+import {startTestUnit,testUserManager} from "./test-unit.ts";
+import {CgroupObservations} from "./host-observations.ts";
+import {COMMAND_IDLE_GUARD_MS} from "./command-liveness.ts";
+import {ownMemory} from "./test-memory.ts";
+import {toolingSliceArgs} from "./tooling-slice.ts";
+import {ownedProcessGroup} from "./process-group.ts";
 import {smallSelectorRepository as fixtureRepository} from "./selector-repository-fixture.ts";
 
 test('selector questions retain the infrastructure owner bound and classify ordinary exits separately',()=>{
@@ -31,13 +39,208 @@ test('selector questions retain the infrastructure owner bound and classify ordi
     assert.equal(selectionInfrastructure(error),false);assert.equal((error as {status:number}).status,1);return true;
   });
 });
-test('a wedged endpoint is named infrastructure and never a completed selector answer',()=>{
-  const timedOut=Object.assign(new Error('supplied wedged endpoint'),{code:'ETIMEDOUT'});
+test('a wedged historical probe is named infrastructure and never a completed selector answer',()=>{
+  const timedOut=Object.assign(new Error('supplied wedged self-test'),{code:'ETIMEDOUT'});
   const probe=infrastructureProbes(()=>({pid:1,status:null,signal:'SIGKILL',stdout:'',stderr:'',output:['','',''],error:timedOut} as ProbeResult));
-  assert.throws(()=>selectorQuestion(process.execPath,['--endpoint','/owned/tree','revision'],{purpose:'selector endpoint revision',env:{}},probe),error=>{
-    assert.equal(selectionInfrastructure(error),true);assert.match(String(error),/INSTRUMENT selector endpoint revision/);
+  assert.throws(()=>selectorQuestion(process.execPath,['owed.mjs','--self-test'],{purpose:'historical selector self-test',env:{}},probe),error=>{
+    assert.equal(selectionInfrastructure(error),true);assert.match(String(error),/INSTRUMENT historical selector self-test/);
     assert.match(String(error),/300000 ms wedged-probe bound/);return true;
   });
+});
+
+const livenessControls={
+  busy:'selection survives both former deadlines with a busy candidate',
+  interrupted:'Ctrl-C drains both endpoint groups before the selector releases their sources',
+  throttled:'selection observes its throttled candidate in a private unit',
+  stopped:'selection observes its stopped candidate in a private unit',
+  fanoutExit:'selection refuses an ordinary fan-out exit',
+} as const;
+for(const mode of ['busy','interrupted','throttled','stopped','fanoutExit'] as const)test(livenessControls[mode],async t=>{
+  const root=mkdtempSync(join(tmpdir(),'owed-liveness-')),repo=join(root,'repo');
+  const ready=join(root,'ready'),baseReady=join(root,'base-ready'),release=join(root,'release');
+  const finished=join(root,'finished'),quotaReset=join(root,'quota-reset');
+  const clock=join(root,'clock'),ticked=join(root,'ticked'),preload=join(root,'preload.mjs'),atRemoval=join(root,'at-removal');
+  const selector=new URL('./owed-range.ts',import.meta.url),unit=`nts-test-selector-${randomUUID()}.scope`;
+  const record=JSON.stringify(new URL('./durable-record.ts',import.meta.url).href);
+  writeFileSync(clock,'0');
+  const suppliedClock=mode==='busy'||mode==='stopped';
+  const env=fixtureEnvironment(t,ownMemory(join(root,'observations'),suppliedClock?{clock:{kind:'file',file:clock}}:{}));
+  if(mode==='busy'){
+    // A native synchronous spawn timer cannot read the supplied clock.
+    // Assert that the parent gives the fan-out no native timeout, then drive
+    // both liveness sampling and any JavaScript wall timer in the real fan-out.
+    writeFileSync(preload,`
+import {mock} from 'node:test';
+import {readFileSync,watch,writeFileSync} from 'node:fs';
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+import {fileURLToPath} from 'node:url';
+const selector=fileURLToPath(${JSON.stringify(selector.href)});
+if(process.argv[1]===selector&&process.argv[2]==='--endpoints'){
+  mock.timers.enable({apis:['setTimeout','setInterval']});
+  let previous=0;
+  watch(${JSON.stringify(root)},(_event,name)=>{
+    if(name!=='clock')return;
+    const now=Number(readFileSync(${JSON.stringify(clock)},'utf8'));
+    if(now<=previous)return;
+    mock.timers.tick(now-previous);
+    previous=now;
+    writeFileSync(${JSON.stringify(ticked)},String(now));
+  }).unref();
+}else{
+  const spawn=childProcess.spawnSync;
+  childProcess.spawnSync=(file,args,options)=>{
+    if(file===process.execPath&&args?.[0]===selector&&args[1]==='--endpoints'&&options?.timeout>0)
+      throw Error('selector fan-out has a native wall deadline');
+    return spawn(file,args,options);
+  };
+  syncBuiltinESMExports();
+}
+`);
+  }else if(mode==='fanoutExit'){
+    writeFileSync(preload,`
+import {fileURLToPath} from 'node:url';
+if(process.argv[1]===fileURLToPath(${JSON.stringify(selector.href)})&&process.argv[2]==='--endpoints'){
+  process.stderr.write('supplied fan-out failure\\n');
+  process.exitCode=1;
+}
+`);
+  }else if(mode==='interrupted'){
+    writeFileSync(preload,`
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {dirname} from 'node:path';
+import {readProcessStat} from ${JSON.stringify(new URL('../differential/process-stat/main.ts',import.meta.url).href)};
+import {durableRecord} from ${record};
+const paths=${JSON.stringify([baseReady,ready])};
+const remove=fs.rmSync;
+fs.rmSync=(path,options)=>{
+  if(paths.every(file=>fs.existsSync(file))){
+    const workers=paths.map(file=>JSON.parse(fs.readFileSync(file,'utf8')));
+    if(path===dirname(workers[0].tree)){
+      const live=workers.flatMap(({pid,helper})=>[pid,helper]).filter(pid=>readProcessStat(pid)?.live);
+      durableRecord(${JSON.stringify(atRemoval)},live);
+    }
+  }
+  return remove(path,options);
+};
+syncBuiltinESMExports();
+`);
+  }
+  if(mode==='busy'||mode==='interrupted'||mode==='fanoutExit'){
+    assignTestValues(env,{NODE_OPTIONS:'--import='+pathToFileURL(preload).href});
+  }
+  const control=(...args:string[])=>{
+    const result=testUserManager('systemctl',args,{env});assert.equal(result.status,0,result.stderr);return result.stdout.trim();
+  };
+  t.after(()=>{
+    try { testUserManager('systemctl',['stop',unit],{env}); }
+    finally { rmSync(root,{recursive:true,force:true}); }
+  });
+  const putClock=(now:number)=>{
+    writeFileSync(clock+'.next',String(now));renameSync(clock+'.next',clock);
+  };
+  const git=(...args:string[])=>execFileSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  const policy=join(repo,'tooling/gate/owed.mjs');
+  mkdirSync(dirname(policy),{recursive:true});
+  const rules=`
+export const selfTest=()=>null;
+export const owed=()=>[{name:'control',paths:[],steps:['tooling'],arms:[]}];
+export const gateSteps=rules=>rules.flatMap(rule=>rule.steps);
+export const allSteps=()=>['tooling'];
+`;
+  const worker=(file:string)=>`
+import {existsSync,writeFileSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {durableRecord} from ${record};
+const helper=${mode==='interrupted'?`spawn(process.execPath,['-e',${JSON.stringify("for (;;) {}")}],{stdio:'ignore'})`:'undefined'};
+durableRecord(${JSON.stringify(file)},{pid:process.pid,fanout:process.ppid,helper:helper?.pid,tree:process.cwd()});
+${mode==='stopped'?"process.kill(process.pid,'SIGSTOP');":`while(!existsSync(${JSON.stringify(release)})){}`}
+${mode==='throttled'?`writeFileSync(${JSON.stringify(finished)},'finished');
+while(!existsSync(${JSON.stringify(quotaReset)})){}`:''}
+`;
+  writeFileSync(policy,rules+(mode==='interrupted'?worker(baseReady):''));
+  git('init','-qb','main');git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
+  writeFileSync(policy,rules+worker(ready));
+  git('add','.');git('commit','-qm','candidate');const tip=git('rev-parse','HEAD');
+  const script=`
+import {selectRange,selectionInfrastructure} from ${JSON.stringify(selector.href)};
+try{process.stdout.write(JSON.stringify(selectRange(process.cwd(),process.argv[1]).checks.steps));}
+catch(error){process.stderr.write(String(error)+'\\n');process.exitCode=selectionInfrastructure(error)?75:1;}
+`;
+  const {child,ended,stopped}=startTestUnit(['--scope','--collect','--quiet',`--unit=${unit}`,...toolingSliceArgs(env,'agent'),'-p','RuntimeMaxSec=90s',
+    '--','taskset','-c','0-3,6-31',process.execPath,'--input-type=module','-e',script,`${base}..${tip}`],{env,cwd:repo,detached:mode==='interrupted'});
+  const foreground=mode==='interrupted'?ownedProcessGroup(child):undefined;
+  const wait={stopped};
+  const receipt=(file:string)=>JSON.parse(readFileSync(file,'utf8')) as {pid:number;fanout:number;helper?:number;tree:string};
+  await waitFor('candidate endpoint reports its PID',()=>existsSync(ready),wait);
+  const tipWorker=receipt(ready);
+  if(mode==='fanoutExit'){
+    writeFileSync(release,'release');
+    const result=await ended;
+    assert.equal(result.status,1,result.stderr);
+    assert.match(result.stderr,/selector endpoints exited 1: supplied fan-out failure/);
+    assert.equal(result.stdout,'');
+    return;
+  }
+  if(mode==='interrupted'){
+    await waitFor('base endpoint reports its PID',()=>existsSync(baseReady),wait);
+    const workers=[receipt(baseReady),tipWorker];
+    assert.ok(foreground);
+    for(const worker of workers){
+      const stat=readProcessStat(worker.pid),helper=readProcessStat(worker.helper!);
+      assert.ok(stat?.live&&helper?.live,'both workers and their pipe-free children are live');
+      assert.equal(stat.group,worker.pid,'the endpoint is detached from the foreground');
+      assert.equal(helper.group,worker.pid);
+      assert.equal(readProcessStat(worker.fanout)?.group,foreground.pid,'Ctrl-C reaches the fan-out through the foreground group');
+      assert.ok(existsSync(worker.tree));
+    }
+    assert.equal(git('for-each-ref','--format=%(refname)','refs/nts-selector/').split('\n').length,2);
+    foreground.signal('SIGINT');
+    const result=await ended;
+    assert.equal(result.status,130,result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(atRemoval,'utf8')),[],'both groups had drained when source removal began');
+    for(const worker of workers){
+      assert.ok(!readProcessStat(worker.pid)?.live&&!readProcessStat(worker.helper!)?.live,'endpoint and child drained before the caller returned');
+      assert.ok(!existsSync(worker.tree),'selector tree released');
+    }
+    assert.equal(git('for-each-ref','--format=%(refname)','refs/nts-selector/'),'','selector pins released');
+    return;
+  }
+  if(mode==='stopped'){
+    await waitFor('candidate endpoint enters SIGSTOP',()=>readProcessStat(tipWorker.pid)?.state==='T',wait);
+    // A first sample can still collect CPU spent before SIGSTOP.
+    let now=0;
+    await waitFor('selection reports the stopped endpoint',()=>{
+      if(stopped())return true;
+      putClock(now+=COMMAND_IDLE_GUARD_MS);
+      return false;
+    },{timeoutMs:30_000});
+    const result=await ended;
+    assert.equal(result.status,75,result.stderr);
+    assert.match(result.stderr,new RegExp(`selector endpoint ${tip}.*hung.*no output, process-group CPU activity or busy thread`));
+    assert.ok(!readProcessStat(tipWorker.pid)?.live,'the named endpoint has been drained');
+    return;
+  }
+  if(mode==='busy'){
+    for(const now of [300_000,360_000]){
+      putClock(now);
+      await waitFor(`fan-out samples the supplied clock at ${now} ms`,()=>existsSync(ticked)&&readFileSync(ticked,'utf8')===String(now),wait);
+    }
+    writeFileSync(release,'release');
+  }else{
+    const group=control('show',unit,'--property=ControlGroup','--value'),cgroup=new CgroupObservations();
+    const throttles=()=>Number(/^nr_throttled (\d+)$/m.exec(cgroup.text(group,'cpu.stat'))?.[1]);
+    const before=throttles();assert.ok(Number.isFinite(before));
+    control('set-property','--runtime',unit,'CPUQuota=0.1%');
+    await waitFor('the kernel throttles the selector unit',()=>throttles()>before,wait);
+    writeFileSync(release,'release');
+    await waitFor('candidate reaches the quota reset barrier',()=>existsSync(finished),wait);
+    control('set-property','--runtime',unit,'CPUQuota=');
+    writeFileSync(quotaReset,'reset');
+  }
+  const result=await ended;
+  assert.equal(result.status,0,result.stderr);assert.deepEqual(JSON.parse(result.stdout),['tooling']);
 });
 test('content precision may fall back on an ordinary missing answer but never on a failed observation',()=>{
   const change={path:'input.ts',added:false,deleted:false};
