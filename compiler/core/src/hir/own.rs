@@ -8,13 +8,13 @@
 //! wrong.
 //!
 //! There were four predicates. `borrows_safely` asked of a load whether it
-//! needed a retain; `crossing_borrows` asked of a value whether it was borrowed
+//! needed a retain; `slot_ownership` asked of a value whether it was borrowed
 //! everywhere it was live; `survives_the_function` asked of a container whether
 //! it outlived the frame; and [`super::escape`] asked the same of an
 //! allocation. Each was locally right. Each was consulted at a different site.
 //!
 //! Three of them are gone. What is left of the first two are private steps of
-//! [`analyze`] -- `crossing_borrows` for the whole-function answer and
+//! [`analyze`] -- `slot_ownership` for the whole-function answer and
 //! `borrows_safely` for the block-local one -- and nothing outside this module
 //! can consult either. The third was two lines wrapping `anchored` and
 //! `slot_survives`, and is inlined. The fourth, `escape`, is a separate pass
@@ -653,7 +653,7 @@ fn handing_over(
 
 /// What `analyze` has settled before it says what each value holds.
 struct Decided<'a> {
-    /// Borrowed for their whole life. See [`crossing_borrows`].
+    /// Borrowed for their whole life. See [`slot_ownership`].
     crossing: &'a rustc_hash::FxHashSet<ValueId>,
     /// Slots holding nothing that needs a count. See [`inert_slots`].
     inert: &'a rustc_hash::FxHashSet<(ValueId, u32)>,
@@ -865,8 +865,11 @@ pub fn analyze(
     for (handle, through) in held_to_the_end(func) {
         live.hold_through(func, handle, |block| through.contains(&block));
     }
-    let crossing = crossing_borrows(func, layouts, summaries, &held, &initializing, &owns, live);
-    for anchor in anchors(func, &crossing, &held) {
+    let SlotOwnership {
+        borrows,
+        take_pairs,
+    } = slot_ownership(func, layouts, summaries, &held, &initializing, &owns, live);
+    for anchor in anchors(func, &borrows, &held) {
         live.hold_to_every_exit(func, anchor);
     }
 
@@ -874,7 +877,8 @@ pub fn analyze(
     let hands_over = handing_over(func, summaries);
     let inert = inert_slots(func, layouts, &summaries.harmless);
     let absent = nulls(func);
-    let (takes, settled) = taking(func, layouts, &crossing, &summaries.harmless);
+    let takes = take_pairs.values().copied().collect();
+    let settled = take_pairs.into_keys().collect();
     let mut of = vec![Ownership::Unowned; func.values.len()];
 
     classify(
@@ -883,7 +887,7 @@ pub fn analyze(
         summaries,
         live,
         &Decided {
-            crossing: &crossing,
+            crossing: &borrows,
             inert: &inert,
             takes: &takes,
         },
@@ -900,6 +904,18 @@ pub fn analyze(
         if counted(func, layouts, *value) {
             of[value.0 as usize] = Ownership::Produced;
         }
+    }
+    if eliding() {
+        prefer_rename_moves(
+            &Transfers {
+                func,
+                layouts,
+                live,
+            },
+            &hands_over,
+            !summaries.returns_from_the_stack(&func.name),
+            &mut of,
+        );
     }
 
     Map {
@@ -1031,6 +1047,7 @@ fn field_name<'a>(
 struct Standing<'a> {
     settled: &'a rustc_hash::FxHashSet<ValueId>,
     owned: &'a rustc_hash::FxHashSet<ValueId>,
+    settled_globals: &'a rustc_hash::FxHashSet<u32>,
     /// Which block defines each value.
     defined_in: &'a [Option<usize>],
     /// Which blocks each block can reach, itself included when it is in a loop.
@@ -1309,14 +1326,18 @@ fn anchored(func: &Func, standing: &Standing<'_>, container: ValueId) -> bool {
 /// borrow. `made` is stored into `tail.next` before it is carried round the
 /// loop, so by the time the edge takes it the list already holds it, and the
 /// retain that edge was doing was for a reference the list had.
-fn housed_safely(func: &Func, layouts: &[Layout], standing: &Standing<'_>, value: ValueId) -> bool {
-    let Some(stores) = standing.exposure.housed.get(&value) else {
-        return false;
-    };
+fn housed_anchor(
+    func: &Func,
+    layouts: &[Layout],
+    standing: &Standing<'_>,
+    value: ValueId,
+) -> Option<ValueId> {
+    let stores = standing.exposure.housed.get(&value)?;
     let resting = standing.exposure.resting_on(standing.settled, value);
-    stores.iter().any(|&(store, container, field)| {
-        anchored(func, standing, container)
-            && slot_survives(func, layouts, standing, container, field, store, &resting)
+    stores.iter().find_map(|&(store, container, field)| {
+        (anchored(func, standing, container)
+            && slot_survives(func, layouts, standing, container, field, store, &resting))
+        .then_some(container)
     })
 }
 
@@ -1342,7 +1363,7 @@ fn housed_safely(func: &Func, layouts: &[Layout], standing: &Standing<'_>, value
 /// The window is also kept to the blocks reachable from `from` (its own block
 /// included), which is what it was before. For a load that changes nothing --
 /// whatever rests on it is defined after it -- but for a value an initializing
-/// store houses ([`housed_safely`]) it keeps the window to after the store.
+/// store houses ([`housed_anchor`]) it keeps the window to after the store.
 fn slot_survives(
     func: &Func,
     layouts: &[Layout],
@@ -1386,7 +1407,7 @@ struct Watched<'a> {
 
 /// Where each value is live, and what can end a borrow at each operation.
 ///
-/// Built once per function and read by every borrow [`crossing_borrows`]
+/// Built once per function and read by every borrow [`slot_ownership`]
 /// weighs, on every pass of its fixpoint: one walk over the ops and over
 /// liveness's sets, rather than one walk over the function per borrow. What a
 /// borrow costs after that is a lookup per block its window covers.
@@ -2295,9 +2316,9 @@ fn anchors(
 ///
 /// What keeps the optimism sound is the seed, not the loop. Only function
 /// parameters, loads and block parameters are ever candidates. An allocation
-/// and a call result are owned and are never in the set, so a block parameter
-/// that receives one loses on the first pass and takes its whole circle with
-/// it. A load survives only while its container is anchored and the slot goes
+/// and an owned call result are never in the set. A parameter that receives
+/// one needs a separate lifetime anchor or an ownership transfer at its edge.
+/// A load survives only while its container is anchored and the slot goes
 /// on holding what it holds, which is a claim about stores and calls and is not
 /// circular at all.
 /// Call results that are stack-rooted handles handed back with no count: a
@@ -2341,8 +2362,14 @@ fn stack_rooted(func: &Func, value: ValueId) -> bool {
         .is_some_and(super::native::Family::stack_rooted)
 }
 
-#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
-fn crossing_borrows(
+#[derive(Default)]
+struct SlotOwnership {
+    borrows: rustc_hash::FxHashSet<ValueId>,
+    /// The stores that hand their previous reference to a load.
+    take_pairs: rustc_hash::FxHashMap<ValueId, ValueId>,
+}
+
+fn slot_ownership(
     func: &Func,
     layouts: &[Layout],
     summaries: &Summaries,
@@ -2350,25 +2377,118 @@ fn crossing_borrows(
     initializing: &rustc_hash::FxHashSet<ValueId>,
     owns: &rustc_hash::FxHashSet<ValueId>,
     live: &liveness::Liveness,
-) -> rustc_hash::FxHashSet<ValueId> {
-    let mut crossing = rustc_hash::FxHashSet::default();
+) -> SlotOwnership {
     if !eliding() {
-        return crossing;
+        return SlotOwnership::default();
     }
+    let (mut crossing, has_loads, has_block_params) = borrow_seeds(func, layouts, summaries, owns);
+    // Nothing the fixpoint below would weigh: every candidate is a parameter
+    // or a stack-rooted result, and stands as it is.
+    if !has_loads && !has_block_params {
+        return SlotOwnership {
+            borrows: crossing,
+            ..SlotOwnership::default()
+        };
+    }
+    // Loads and block parameters in **one** fixpoint, not two, and running
+    // down rather than up. In a loop they depend on each other circularly:
+    // `at` is a block parameter carrying `head` and `at.next`, the load is good
+    // only if `at` is, and `at` is good only if every argument arriving at it
+    // is -- that load included. Asked from below the circle has no entrance;
+    // asked from above it survives unless something outside it objects.
+    let incoming = super::loops::predecessors(func);
+    let (defined_in, reaches) = control_flow(func);
+    let exposure = Exposure::of(func, layouts, summaries, live, initializing);
+    let settle = |crossing: &mut rustc_hash::FxHashSet<ValueId>| {
+        loop {
+            let current = Standing {
+                settled: crossing,
+                owned,
+                settled_globals: &summaries.settled_globals,
+                defined_in: &defined_in,
+                reaches: &reaches,
+                exposure: &exposure,
+            };
+            let doomed = unproved_borrows(func, layouts, &current, &incoming, |_, _| {});
+            if doomed.is_empty() {
+                break;
+            }
+            for value in doomed {
+                crossing.remove(&value);
+            }
+        }
+    };
+    // The full borrow proof comes first. Choosing a take as soon as its
+    // overwrite is found can make that load's descendants buy references of
+    // their own, even though all their reads precede the overwrite.
+    settle(&mut crossing);
+    let mut take_pairs = if has_loads {
+        taking(func, layouts, &summaries.harmless)
+    } else {
+        rustc_hash::FxHashMap::default()
+    };
+    let takeable: rustc_hash::FxHashSet<_> = take_pairs.values().copied().collect();
+    let edge_moves = last_use_edge_moves(func, layouts, summaries, live, &incoming, &crossing);
+    // Choosing an edge move can remove a borrow that kept a different load
+    // from taking its slot, and choosing a take can remove the last borrower
+    // that held an edge argument. Only remove from the proven set. Decide
+    // together, then revalidate before inspecting any surviving proof.
+    loop {
+        let moving = edge_moves.keys().any(|param| crossing.contains(param));
+        let taking = takeable.iter().any(|value| crossing.contains(value));
+        if !moving && !taking {
+            break;
+        }
+        let current = Standing {
+            settled: &crossing,
+            owned,
+            settled_globals: &summaries.settled_globals,
+            defined_in: &defined_in,
+            reaches: &reaches,
+            exposure: &exposure,
+        };
+        let edge_held = if moving {
+            edge_anchors(func, layouts, &current, &incoming, &edge_moves)
+        } else {
+            rustc_hash::FxHashSet::default()
+        };
+        let take_held = if taking {
+            borrow_anchors(func, layouts, &current, &incoming, &takeable)
+        } else {
+            rustc_hash::FxHashSet::default()
+        };
+        let before = crossing.len();
+        crossing.retain(|value| {
+            (!takeable.contains(value) || take_held.contains(value))
+                && edge_moves
+                    .get(value)
+                    .is_none_or(|arg| edge_held.contains(arg))
+        });
+        if crossing.len() == before {
+            break;
+        }
+        settle(&mut crossing);
+    }
+    take_pairs.retain(|_, load| !crossing.contains(load));
+    SlotOwnership {
+        borrows: crossing,
+        take_pairs,
+    }
+}
+
+fn borrow_seeds(
+    func: &Func,
+    layouts: &[Layout],
+    summaries: &Summaries,
+    owns: &rustc_hash::FxHashSet<ValueId>,
+) -> (rustc_hash::FxHashSet<ValueId>, bool, bool) {
+    let mut crossing = rustc_hash::FxHashSet::default();
     // The seed is the soundness argument. A function parameter is borrowed by
     // this module's own convention -- never retained on entry, never released
     // on exit, because the caller holds it for the length of the call. A load
     // and a block parameter are *candidates*: they may turn out to be borrows,
     // and the loop below decides. Nothing else is ever in the set, which is
     // what stops an allocation or a call result from being assumed away.
-    //
-    // Nor a load that can *take* the slot's reference ([`taking`]): the store
-    // that overwrites the slot pairs with it, so the reference moves out of
-    // the slot for nothing and the store gives nothing back. A borrow there
-    // would leave the store to read the slot again and release what it
-    // held: as many counting operations, and a load more. Once a borrow's
-    // window ended at its last read rather than the function's end, the
-    // borrow began to win that choice, which is backwards.
     for (index, op) in func.values.iter().enumerate() {
         let value = ValueId(u32::try_from(index).unwrap_or(u32::MAX));
         if (matches!(op.kind, OpKind::Param(_)) || is_load(&op.kind))
@@ -2381,137 +2501,414 @@ fn crossing_borrows(
             crossing.insert(value);
         }
     }
-    if crossing
-        .iter()
-        .any(|value| is_load(&func.values[value.0 as usize].kind))
-    {
-        let (would_take, _) = taking(
-            func,
-            layouts,
-            &rustc_hash::FxHashSet::default(),
-            &summaries.harmless,
-        );
-        crossing.retain(|value| !would_take.contains(value));
-    }
-    let mut weighed = crossing
+    let has_loads = crossing
         .iter()
         .any(|value| is_load(&func.values[value.0 as usize].kind));
-    for block in &func.blocks {
-        for param in &block.params {
-            if counted(func, layouts, *param) {
-                crossing.insert(*param);
-                weighed = true;
+    let before_params = crossing.len();
+    crossing.extend(
+        func.blocks
+            .iter()
+            .flat_map(|block| block.params.iter().copied())
+            .filter(|param| counted(func, layouts, *param)),
+    );
+    let has_block_params = crossing.len() != before_params;
+    crossing.extend(stack_borrowed_results(func, summaries));
+    (crossing, has_loads, has_block_params)
+}
+
+/// One arrival can hand over its local reference when that name dies on the
+/// edge. Whether the producer can also anchor a borrow has no bearing on the
+/// ownership it already holds. The parameter can spend that reference just
+/// as the source could, unless another use of the source still needs it.
+fn last_use_edge_moves(
+    func: &Func,
+    layouts: &[Layout],
+    summaries: &Summaries,
+    live: &liveness::Liveness,
+    incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+    crossing: &rustc_hash::FxHashSet<ValueId>,
+) -> rustc_hash::FxHashMap<ValueId, ValueId> {
+    let transfers = Transfers {
+        func,
+        layouts,
+        live,
+    };
+    let mut moves = rustc_hash::FxHashMap::default();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let [(source, args)] = incoming[index].as_slice() else {
+            continue;
+        };
+        let target = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+        if *source == target || !block.params.iter().any(|param| crossing.contains(param)) {
+            continue;
+        }
+        let mut once = rustc_hash::FxHashSet::default();
+        let mut repeated = rustc_hash::FxHashSet::default();
+        for &arg in args {
+            if !once.insert(arg) {
+                repeated.insert(arg);
+            }
+        }
+        for (&param, &arg) in block.params.iter().zip(args) {
+            let demanded = crossing.contains(&param) && !repeated.contains(&arg);
+            if transfers.can_move(
+                arg,
+                arrives_owned(&func.value(arg).kind, summaries),
+                demanded,
+                AfterUse::Edge {
+                    from: *source,
+                    to: target,
+                },
+            ) {
+                moves.insert(param, arg);
             }
         }
     }
-    crossing.extend(stack_borrowed_results(func, summaries));
-    // Nothing the fixpoint below would weigh: every candidate is a parameter
-    // or a stack-rooted result, and stands as it is.
-    if !weighed {
-        return crossing;
-    }
-    // Loads and block parameters in **one** fixpoint, not two, and running
-    // down rather than up. In a loop they depend on each other circularly:
-    // `at` is a block parameter carrying `head` and `at.next`, the load is good
-    // only if `at` is, and `at` is good only if every argument arriving at it
-    // is -- that load included. Asked from below the circle has no entrance;
-    // asked from above it survives unless something outside it objects.
-    let incoming = super::loops::predecessors(func);
-    let (defined_in, reaches) = control_flow(func);
-    let exposure = Exposure::of(func, layouts, summaries, live, initializing);
-    loop {
-        let mut shrank = false;
-        let mut doomed: Vec<ValueId> = Vec::new();
-        let standing = Standing {
-            settled: &crossing,
-            owned,
-            defined_in: &defined_in,
-            reaches: &reaches,
-            exposure: &exposure,
-        };
-        for &value in &crossing {
-            let kind = &func.values[value.0 as usize].kind;
-            // A stack-rooted handle needs no anchor: the stack is one.
-            if !is_load(kind) || stack_rooted(func, value) {
-                continue;
+    if !moves.is_empty() {
+        for block in &func.blocks {
+            for id in &block.ops {
+                if let OpKind::Await {
+                    rejects_to: Some(ref rejection),
+                    ..
+                } = func.value(*id).kind
+                {
+                    for param in &func.blocks[rejection.handler.0 as usize].params {
+                        moves.remove(param);
+                    }
+                }
             }
-            let (container, field) = match kind {
-                OpKind::FieldGet { object, field, .. } => (*object, Some(*field)),
-                OpKind::ArrayGet { array, .. } => (*array, None),
-                // A settled global is: nothing can write it while a load of it
-                // is held (`settled_globals`), so the load needs no anchor.
-                OpKind::GlobalGet(global) if summaries.settled_globals.contains(global) => {
-                    continue;
-                }
-                // Any other global is a slot with nothing to anchor to -- no
-                // container whose life it shares -- so it is never borrowed for
-                // a whole function. Block by block it still is, where
-                // `borrows_safely` can see that nothing in between writes it,
-                // and that is how `global-array` reaches zero.
-                _ => {
-                    doomed.push(value);
-                    continue;
-                }
-            };
-            if !anchored(func, &standing, container)
-                || !slot_survives(
-                    func,
-                    layouts,
-                    &standing,
-                    container,
-                    field,
-                    value,
-                    &exposure.resting_on(&crossing, value),
+        }
+    }
+    moves
+}
+
+struct Transfers<'a> {
+    func: &'a Func,
+    layouts: &'a [Layout],
+    live: &'a liveness::Liveness,
+}
+
+#[derive(Clone, Copy)]
+enum AfterUse<'a> {
+    Edge {
+        from: BlockId,
+        to: BlockId,
+    },
+    Op {
+        block: BlockId,
+        position: usize,
+        reads: &'a LastReads,
+    },
+}
+
+impl Transfers<'_> {
+    /// An owning continuation can take the local's reference when that name
+    /// has no use left there. The continuation is an edge or the code after
+    /// a representation change. A frame keeps the duty to give up its fields.
+    fn can_move(
+        &self,
+        source: ValueId,
+        held: bool,
+        demanded: bool,
+        afterwards: AfterUse<'_>,
+    ) -> bool {
+        if !held || !demanded {
+            return false;
+        }
+        let dead = match afterwards {
+            AfterUse::Edge { from, to } => {
+                self.live.available(from).contains(&source)
+                    && !self.live.live_in(to).contains(&source)
+            }
+            AfterUse::Op {
+                block,
+                position,
+                reads,
+            } => self.live.dies_in(block, source) && !reads.read_after(position, source),
+        };
+        let op = self.func.value(source);
+        dead && op.ty.counting().is_none()
+            && !matches!(op.kind, OpKind::ObjectNew { frame: true })
+            && counted(self.func, self.layouts, source)
+    }
+}
+
+fn renamed_from(kind: &OpKind) -> Option<ValueId> {
+    match kind {
+        OpKind::Erase { value, .. } | OpKind::Unerase { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+/// The ordinary borrow proof has already run. Its copies and the operations
+/// that take ownership tell us which representation names need a reference.
+/// A chain can carry the original reference through those names rather than
+/// buy the last one anew. Counting's repackaging move already implements the
+/// handoff when the source dies.
+fn prefer_rename_moves(
+    transfers: &Transfers<'_>,
+    hands_over: &rustc_hash::FxHashMap<ValueId, Vec<ValueId>>,
+    returns_owned: bool,
+    of: &mut [Ownership],
+) {
+    let func = transfers.func;
+    for (index, block) in func.blocks.iter().enumerate() {
+        if !block
+            .ops
+            .iter()
+            .any(|id| of[id.0 as usize] == Ownership::Borrowed && repackages(&func.value(*id).kind))
+        {
+            continue;
+        }
+        let (demanded, first_store) = rename_demand(func, block, hands_over, returns_owned, of);
+        if demanded.is_empty() {
+            continue;
+        }
+        let reads = LastReads::of(func, &block.ops, &block.terminator);
+        let block_id = BlockId(u32::try_from(index).unwrap_or(u32::MAX));
+        for (position, &id) in block.ops.iter().enumerate() {
+            if of[id.0 as usize] == Ownership::Borrowed
+                && let Some(source) = renamed_from(&func.value(id).kind)
+                // A store may already have handed this reference to its slot
+                // while leaving later reads alive. The slot now holds it.
+                && first_store.get(&source).is_none_or(|&store| store > position)
+                && transfers.can_move(
+                    source,
+                    matches!(of[source.0 as usize], Ownership::Produced | Ownership::Copied | Ownership::Taken),
+                    demanded.contains(&id),
+                    AfterUse::Op { block: block_id, position, reads: &reads },
                 )
             {
-                doomed.push(value);
+                of[id.0 as usize] = Ownership::Copied;
             }
         }
-        for (at, block) in func.blocks.iter().enumerate() {
-            let arriving = &incoming[at];
-            if arriving.is_empty() {
+    }
+}
+
+fn rename_demand(
+    func: &Func,
+    block: &super::Block,
+    hands_over: &rustc_hash::FxHashMap<ValueId, Vec<ValueId>>,
+    returns_owned: bool,
+    of: &[Ownership],
+) -> (
+    rustc_hash::FxHashSet<ValueId>,
+    rustc_hash::FxHashMap<ValueId, usize>,
+) {
+    let mut demanded = rustc_hash::FxHashSet::default();
+    let mut first_store = rustc_hash::FxHashMap::default();
+    let mut read_once = rustc_hash::FxHashSet::default();
+    let mut read_again = rustc_hash::FxHashSet::default();
+    let mut read = |value| {
+        if repackages(&func.value(value).kind) && !read_once.insert(value) {
+            read_again.insert(value);
+        }
+    };
+    for (position, &id) in block.ops.iter().enumerate() {
+        let kind = &func.value(id).kind;
+        if of[id.0 as usize] == Ownership::Copied && repackages(kind) {
+            demanded.insert(id);
+        }
+        if let OpKind::FieldSet { value, .. }
+        | OpKind::ArraySet { value, .. }
+        | OpKind::GlobalSet { value, .. } = kind
+        {
+            demanded.insert(*value);
+            first_store.entry(*value).or_insert(position);
+        }
+        demanded.extend(hands_over.get(&id).into_iter().flatten().copied());
+        super::verify::reads(kind).each(&mut read);
+    }
+    for value in super::operands_of_terminator(&block.terminator) {
+        read(value);
+    }
+    let mut edge = |target: BlockId, args: &[ValueId]| {
+        for (&arg, &param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+            if of[param.0 as usize] == Ownership::Produced {
+                demanded.insert(arg);
+            }
+        }
+    };
+    match &block.terminator {
+        super::Terminator::Jump { target, args } => edge(*target, args),
+        super::Terminator::Branch {
+            then_target,
+            then_args,
+            else_target,
+            else_args,
+            ..
+        } => {
+            edge(*then_target, then_args);
+            edge(*else_target, else_args);
+        }
+        super::Terminator::Return(Some(value)) if returns_owned => {
+            demanded.insert(*value);
+        }
+        _ => {}
+    }
+    // Visit each rename after its users. A second reader of an intermediate
+    // name keeps the borrow and the consumers keep their original counts.
+    for &id in block.ops.iter().rev() {
+        if demanded.contains(&id)
+            && let Some(source) = renamed_from(&func.value(id).kind)
+            && !read_again.contains(&source)
+        {
+            demanded.insert(source);
+        }
+    }
+    (demanded, first_store)
+}
+
+/// Ignore the arrival itself when asking what still holds its source. Both
+/// direct and transitive borrows must keep their witness. A root used by both
+/// mutually exclusive transfer edges needs no extra reference.
+fn edge_anchors(
+    func: &Func,
+    layouts: &[Layout],
+    standing: &Standing<'_>,
+    incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+    moves: &rustc_hash::FxHashMap<ValueId, ValueId>,
+) -> rustc_hash::FxHashSet<ValueId> {
+    let mut kept = rustc_hash::FxHashSet::default();
+    let unproved = unproved_borrows(func, layouts, standing, incoming, |borrow, anchor| {
+        if moves.get(&borrow) != Some(&anchor) {
+            kept.insert(anchor);
+        }
+    });
+    debug_assert_eq!(unproved, []);
+    kept
+}
+
+/// Keep every borrow with no take of its own and every anchor it depends on.
+/// The walk closes over dependencies between competing takes, so a chain of
+/// takes reachable only from one another can all take in the same decision.
+/// Removing the other borrows only shortens exposure windows. Each kept
+/// borrow still has every anchor used to prove it, and examining all loads
+/// during pairing means rejecting a pair cannot expose an earlier load.
+fn borrow_anchors(
+    func: &Func,
+    layouts: &[Layout],
+    standing: &Standing<'_>,
+    incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+    takeable: &rustc_hash::FxHashSet<ValueId>,
+) -> rustc_hash::FxHashSet<ValueId> {
+    let mut needed = Vec::new();
+    let mut dependencies: rustc_hash::FxHashMap<ValueId, Vec<ValueId>> =
+        rustc_hash::FxHashMap::default();
+    let unproved = unproved_borrows(func, layouts, standing, incoming, |borrow, anchor| {
+        if takeable.contains(&anchor) && standing.settled.contains(&anchor) {
+            if takeable.contains(&borrow) {
+                dependencies.entry(borrow).or_default().push(anchor);
+            } else {
+                needed.push(anchor);
+            }
+        }
+    });
+    debug_assert_eq!(unproved, []);
+    let mut kept = rustc_hash::FxHashSet::default();
+    while let Some(anchor) = needed.pop() {
+        if kept.insert(anchor) {
+            needed.extend(dependencies.remove(&anchor).into_iter().flatten());
+        }
+    }
+    kept
+}
+
+fn unproved_borrows(
+    func: &Func,
+    layouts: &[Layout],
+    standing: &Standing<'_>,
+    incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+    mut depends_on: impl FnMut(ValueId, ValueId),
+) -> Vec<ValueId> {
+    let crossing = standing.settled;
+    let exposure = standing.exposure;
+    let mut doomed = Vec::new();
+    for &value in crossing {
+        let kind = &func.values[value.0 as usize].kind;
+        // A stack-rooted handle needs no anchor: the stack is one.
+        if !is_load(kind) || stack_rooted(func, value) {
+            continue;
+        }
+        let (container, field) = match kind {
+            OpKind::FieldGet { object, field, .. } => (*object, Some(*field)),
+            OpKind::ArrayGet { array, .. } => (*array, None),
+            // A settled global is: nothing can write it while a load of it
+            // is held (`settled_globals`), so the load needs no anchor.
+            OpKind::GlobalGet(global) if standing.settled_globals.contains(global) => {
                 continue;
             }
-            for (slot, param) in block.params.iter().enumerate() {
-                // An argument that is an owned anchor is as good as a
-                // borrow: the frame is holding it and this pass keeps it held.
-                // Without that, a walk over a list the function built loses its
-                // cursor on the entry edge -- the head is an allocation, not a
-                // borrow, and every step after it is counted.
-                //
-                // And one that has been *put inside* something anchored is as
-                // good again. That is the link a list has just been extended
-                // with: stored into `tail.next` before it is carried round, so
-                // the list is already holding it by the time the edge takes it,
-                // and the retain the edge was doing was for a reference the
-                // list had.
-                if crossing.contains(param)
+            // Any other global is a slot with nothing to anchor to -- no
+            // container whose life it shares -- so it is never borrowed for
+            // a whole function. Block by block it still is, where
+            // `borrows_safely` can see that nothing in between writes it,
+            // and that is how `global-array` reaches zero.
+            _ => {
+                doomed.push(value);
+                continue;
+            }
+        };
+        if !anchored(func, standing, container)
+            || !slot_survives(
+                func,
+                layouts,
+                standing,
+                container,
+                field,
+                value,
+                &exposure.resting_on(crossing, value),
+            )
+        {
+            doomed.push(value);
+        } else {
+            depends_on(value, container);
+        }
+    }
+    for (at, block) in func.blocks.iter().enumerate() {
+        let arriving = &incoming[at];
+        if arriving.is_empty() {
+            continue;
+        }
+        for (slot, param) in block.params.iter().enumerate() {
+            // An argument that is an owned anchor is as good as a
+            // borrow: the frame is holding it and this pass keeps it held.
+            // Without that, a walk over a list the function built loses its
+            // cursor on the entry edge -- the head is an allocation, not a
+            // borrow, and every step after it is counted.
+            //
+            // And one that has been *put inside* something anchored is as
+            // good again. That is the link a list has just been extended
+            // with: stored into `tail.next` before it is carried round, so
+            // the list is already holding it by the time the edge takes it,
+            // and the retain the edge was doing was for a reference the
+            // list had.
+            if crossing.contains(param)
                     && !arriving.iter().all(|(_, args)| {
                         args.get(slot).is_some_and(|arg| {
-                            crossing.contains(arg)
-                                || owned.contains(arg)
+                            let anchor = if crossing.contains(arg)
+                                || standing.owned.contains(arg)
                                 // A null carries no count, so it is no reason
                                 // for a stack-rooted parameter to keep one:
                                 // `d === null ? null : query(d)`.
                                 || (stack_rooted(func, *param)
                                     && matches!(func.values[arg.0 as usize].kind, OpKind::ConstNull))
-                                || housed_safely(func, layouts, &standing, *arg)
+                            {
+                                Some(*arg)
+                            } else {
+                                housed_anchor(func, layouts, standing, *arg)
+                            };
+                            anchor.is_some_and(|anchor| {
+                                depends_on(*param, anchor);
+                                true
+                            })
                         })
                     })
                 {
                     doomed.push(*param);
                 }
-            }
-        }
-        for value in doomed {
-            if crossing.remove(&value) {
-                shrank = true;
-            }
-        }
-        if !shrank {
-            return crossing;
         }
     }
+    doomed
 }
 
 /// What a block-local borrow decision needs about the rest of the function.
@@ -2645,74 +3042,48 @@ fn arriving_on(func: &Func, block: usize, slot: usize) -> Option<Vec<ValueId>> {
 fn counted_from(
     func: &Func,
     layouts: &[Layout],
-    value: ValueId,
+    mut value: ValueId,
     seen: &mut rustc_hash::FxHashSet<ValueId>,
 ) -> bool {
-    let op = &func.values[value.0 as usize];
-    if !op.ty.is_counted() {
-        return false;
-    }
-    match op.kind {
-        // A parameter of a block is whatever the edges into it carry, so it
-        // costs what they cost. A `T | null` that is either a null or an object
-        // in this frame is neither of them counted, and the release emitted for
-        // it was a call per iteration to look at an immortal word and return.
-        //
-        // `early-return` is the case: a factory merged into its caller hands
-        // back the object on one path and a null on the other, and the two meet
-        // in the parameter the call became.
-        //
-        // A parameter reached only by itself contributes nothing and says so by
-        // being already seen -- the answer is "not counted *because of this
-        // edge*", and any other edge is still free to say otherwise.
-        OpKind::BlockParam(slot) => {
-            if !seen.insert(value) {
+    loop {
+        let op = func.value(value);
+        if !op.ty.is_counted() {
+            return false;
+        }
+        // Erase and Unerase both carry the original pointer. A name of a
+        // frame object never performs its field walk. The frame itself owns
+        // that teardown, and liveness follows every name through the reads
+        // that keep its fields alive.
+        if let Some(inner) = renamed_from(&op.kind) {
+            if matches!(func.value(inner).kind, OpKind::ObjectNew { frame: true }) {
                 return false;
             }
-            let Some(block) = func
-                .blocks
-                .iter()
-                .position(|block| block.params.get(slot as usize) == Some(&value))
-            else {
-                return true;
-            };
-            let Some(arriving) = arriving_on(func, block, slot as usize) else {
-                return true;
-            };
-            arriving
-                .into_iter()
-                .any(|argument| counted_from(func, layouts, argument, seen))
+            value = inner;
+            continue;
         }
-        // Erasing takes no reference of its own: an erased value is exactly
-        // what it wraps, seen through a tag. So it costs what the wrapped value
-        // costs, and asking that directly is sharper than the `true` this fell
-        // through to -- `throw new Error(m)` caught in the same function erases
-        // an object that lives in the frame, and the wrapper was retained on
-        // the edge into the handler and released on both ways out of it.
-        OpKind::Erase { value: inner, .. } => {
-            // ...and a frame object is the case that argument was written for
-            // and did not reach. It is counted -- see `counted_here` -- only so
-            // that its own death emits the walk over its reference fields, and
-            // an `Error` always has two, so the intended elision applied to
-            // exactly nothing. The *name* emits no walk: `rc::release_value`
-            // takes that branch on `ObjectNew { frame: true }` and this is an
-            // `Erase`, so counting it is a retain and a release that each read
-            // an immortal header and return.
-            //
-            // The duty stays with the object, which is where the walk is. What
-            // makes that safe is the other half of this repair: liveness keeps
-            // a frame object alive for as long as anything still names it, so
-            // the walk is no longer emitted before the handler has read the
-            // fields.
-            if matches!(
-                func.values[inner.0 as usize].kind,
-                OpKind::ObjectNew { frame: true }
-            ) {
-                return false;
-            }
-            counted_from(func, layouts, inner, seen)
+        // A block parameter costs what its arriving arguments cost. Passing
+        // a null or a frame object through a parameter adds no reference.
+        // Revisiting a parameter contributes nothing; a different arrival
+        // can still establish that the parameter holds a counted value.
+        let OpKind::BlockParam(slot) = op.kind else {
+            return counted_here(func, layouts, value);
+        };
+        if !seen.insert(value) {
+            return false;
         }
-        _ => counted_here(func, layouts, value),
+        let Some(block) = func
+            .blocks
+            .iter()
+            .position(|block| block.params.get(slot as usize) == Some(&value))
+        else {
+            return true;
+        };
+        let Some(arriving) = arriving_on(func, block, slot as usize) else {
+            return true;
+        };
+        return arriving
+            .into_iter()
+            .any(|argument| counted_from(func, layouts, argument, seen));
     }
 }
 
@@ -2806,7 +3177,7 @@ fn arrives_owned(kind: &OpKind, summaries: &Summaries) -> bool {
             ..
         } => target.returns_owned,
         // A block parameter's reference is its edges' question, and
-        // `crossing_borrows` answers it.
+        // `slot_ownership` answers it.
         OpKind::BlockParam(_) => false,
         other => produces_owned(other),
     }
@@ -3060,19 +3431,16 @@ fn element(func: &Func, array: ValueId, index: ValueId) -> Slot {
 /// A store overwriting a slot a load came out of: the reference moves.
 fn pair(
     held: &mut rustc_hash::FxHashMap<Slot, ValueId>,
-    takes: &mut rustc_hash::FxHashSet<ValueId>,
-    settled: &mut rustc_hash::FxHashSet<ValueId>,
+    pairs: &mut rustc_hash::FxHashMap<ValueId, ValueId>,
     slot: Slot,
     store: ValueId,
     stored: ValueId,
 ) {
-    if let Some(&taken) = held.get(&slot)
+    if let Some(taken) = held.remove(&slot)
         && taken != stored
     {
-        takes.insert(taken);
-        settled.insert(store);
+        pairs.insert(store, taken);
     }
-    held.remove(&slot);
 }
 
 /// A slot a load can be taken out of, and a store aimed at.
@@ -3141,7 +3509,7 @@ fn arriving_at(
                     elsewhere.iter().all(|to| {
                         // A block that ends the program is not somewhere a
                         // value has to be accounted for: nothing after it is
-                        // observed. The same reason `crossing_borrows` treats
+                        // observed. The same reason `slot_ownership` treats
                         // an operation in an unreachable block as unobserved.
                         //
                         // It is the terminator that says so, not the call. A
@@ -3183,7 +3551,7 @@ fn arriving_at(
         .collect()
 }
 
-/// Loads that take the slot's reference rather than copying it.
+/// Store and load pairs eligible to take the slot's reference.
 ///
 /// A load out of a slot that is overwritten before anything else can reach the
 /// slot does not need to duplicate a count. The reference *moves* out of the
@@ -3203,21 +3571,15 @@ fn arriving_at(
 /// arise -- and two containers that are the same object under different values
 /// simply fail to pair up, which costs precision and never correctness.
 ///
-/// Returns the loads that take, and the stores that must give nothing back.
+/// Pair a store with the most recent eligible load of that slot. Keeping that
+/// load as a borrow leaves the slot responsible for the reference at the store.
+/// An earlier load cannot take through that later read.
 fn taking(
     func: &Func,
     layouts: &[Layout],
-    crossing: &rustc_hash::FxHashSet<ValueId>,
     harmless: &rustc_hash::FxHashSet<String>,
-) -> (
-    rustc_hash::FxHashSet<ValueId>,
-    rustc_hash::FxHashSet<ValueId>,
-) {
-    let mut takes = rustc_hash::FxHashSet::default();
-    let mut settled = rustc_hash::FxHashSet::default();
-    if !eliding() {
-        return (takes, settled);
-    }
+) -> rustc_hash::FxHashMap<ValueId, ValueId> {
+    let mut pairs = rustc_hash::FxHashMap::default();
     let incoming = super::loops::predecessors(func);
     let known_absent = absent_on_entry(func);
     let mut leaving: Vec<rustc_hash::FxHashMap<Slot, ValueId>> =
@@ -3245,19 +3607,14 @@ fn taking(
         // branch. See `arriving_at`.
         let mut held = arriving_at(func, at, &incoming, &rank, &leaving, &known_absent);
         for &value in &block.ops {
-            // A borrow may not also take. `crossing` says nothing releases this
-            // value and no edge retains for it; taking would make it owned, and
-            // three rules disagreeing about one value is how a reference gets
-            // consumed twice.
-            let takeable = counted(func, layouts, value) && !crossing.contains(&value);
             match &func.values[value.0 as usize].kind {
                 OpKind::FieldGet { object, field, .. } => {
-                    if takeable {
+                    if counted(func, layouts, value) {
                         held.insert(Slot::Field(*object, *field), value);
                     }
                 }
                 OpKind::ArrayGet { array, index, .. } => {
-                    if takeable {
+                    if counted(func, layouts, value) {
                         held.insert(element(func, *array, *index), value);
                     }
                 }
@@ -3269,8 +3626,7 @@ fn taking(
                 } => {
                     pair(
                         &mut held,
-                        &mut takes,
-                        &mut settled,
+                        &mut pairs,
                         Slot::Field(*object, *field),
                         value,
                         *stored,
@@ -3283,7 +3639,7 @@ fn taking(
                     ..
                 } => {
                     let slot = element(func, *array, *index);
-                    pair(&mut held, &mut takes, &mut settled, slot, value, *stored);
+                    pair(&mut held, &mut pairs, slot, value, *stored);
                     // Every element read so far gives up, whatever array it came
                     // from. Two arrays are told apart here by the *value* naming
                     // them, and two loads of `this.slots` are two values naming one
@@ -3325,7 +3681,7 @@ fn taking(
         }
         leaving[at] = held;
     }
-    (takes, settled)
+    pairs
 }
 
 /// Parameter slots a function takes ownership of.
@@ -3997,7 +4353,7 @@ fn hands_back_a_parameter(program: &Program, layouts: &[Layout]) -> rustc_hash::
 /// reference is one nothing else can end early: a parameter, which the caller
 /// holds for the call; a foreign call's result that this function reads,
 /// which it owns and gives back only where liveness says it dies; or a
-/// borrow that crosses its whole life ([`crossing_borrows`]) -- a load whose
+/// borrow that crosses its whole life ([`slot_ownership`]) -- a load whose
 /// slot survives everything reachable after it, not only its own uses, and a
 /// block parameter whose anchors liveness stretches over the view as it does
 /// over the borrow. A chain of views goes back to its handle. Anything else --
@@ -4071,7 +4427,7 @@ fn repackages_a_crossing_borrow(
 }
 
 pub(super) fn repackages(kind: &OpKind) -> bool {
-    matches!(kind, OpKind::Erase { .. } | OpKind::Unerase { .. })
+    renamed_from(kind).is_some()
 }
 
 pub(super) fn is_load(kind: &OpKind) -> bool {
@@ -4368,6 +4724,291 @@ pub(super) fn reference_fields(func: &Func, layouts: &[Layout], value: ValueId) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sole_arrival_moves_a_dead_local_into_a_store() {
+        let (mut program, crossing) = edge_store(EdgeStore::LastUse);
+        assert!(!crossing);
+        let counts = crate::hir::rc::insert(&mut program).expect("counted store");
+        assert_eq!((counts.retains, counts.releases), (0, 1));
+    }
+
+    #[test]
+    fn a_sole_arrival_borrows_a_local_read_after_the_edge() {
+        let (mut program, crossing) = edge_store(EdgeStore::ReadAfter);
+        assert!(crossing);
+        let counts = crate::hir::rc::insert(&mut program).expect("counted store");
+        assert_eq!((counts.retains, counts.releases), (1, 2));
+    }
+
+    #[test]
+    fn a_sole_arrival_borrows_a_caller_argument() {
+        let (mut program, crossing) = edge_store(EdgeStore::Caller);
+        assert!(crossing);
+        let counts = crate::hir::rc::insert(&mut program).expect("counted store");
+        assert_eq!((counts.retains, counts.releases), (1, 1));
+    }
+
+    #[test]
+    fn a_sole_arrival_borrows_a_local_needed_on_the_next_iteration() {
+        let (mut program, crossing) = edge_store(EdgeStore::Loop);
+        assert!(crossing);
+        let counts = crate::hir::rc::insert(&mut program).expect("counted store");
+        assert_eq!((counts.retains, counts.releases), (1, 2));
+    }
+
+    #[derive(Clone, Copy)]
+    enum EdgeStore {
+        LastUse,
+        ReadAfter,
+        Caller,
+        Loop,
+    }
+
+    fn edge_store(kind: EdgeStore) -> (super::Program, bool) {
+        let program = edge_store_program(kind);
+        let borrow = ownership_at(&program, super::ValueId(4)) == super::Ownership::Borrowed;
+        (program, borrow)
+    }
+
+    fn ownership_at(program: &super::Program, value: super::ValueId) -> super::Ownership {
+        let func = &program.funcs[0];
+        let summaries = super::summarize(program, &program.layouts);
+        let mut live = super::liveness::analyze(func).expect("liveness");
+        super::analyze(func, &program.layouts, &summaries, &mut live).of(value)
+    }
+
+    #[test]
+    fn an_owning_use_moves_through_single_reader_renames() {
+        use crate::hir::{Absent, HirType, Op, OpKind, Terminator, ValueId};
+
+        for (read_original, read_intermediate) in [(false, false), (true, false), (false, true)] {
+            let mut program = edge_store_program(EdgeStore::LastUse);
+            let func = &mut program.funcs[0];
+            let original = ValueId(2);
+            let erased = ValueId(4);
+            let store = ValueId(5);
+            let read = ValueId(6);
+            let unpacked = ValueId(7);
+            let tag = ValueId(8);
+            let string = func.value(original).ty.clone();
+            let word = func.value(read).ty.clone();
+            func.values[erased.0 as usize].kind = OpKind::Erase {
+                value: original,
+                absent: Absent::Impossible,
+                slots: Absent::Impossible,
+            };
+            func.values[erased.0 as usize].ty = HirType::Erased;
+            func.values.extend([
+                Op {
+                    kind: OpKind::unerase(erased),
+                    ty: string,
+                    origin: func.origin.clone(),
+                },
+                Op {
+                    kind: OpKind::TagOf { value: erased },
+                    ty: word,
+                    origin: func.origin.clone(),
+                },
+            ]);
+            let OpKind::ArraySet { value, .. } = &mut func.values[store.0 as usize].kind else {
+                panic!("array store");
+            };
+            *value = unpacked;
+            func.blocks.truncate(1);
+            let entry = &mut func.blocks[0];
+            entry.ops.push(erased);
+            if read_intermediate {
+                entry.ops.push(tag);
+            }
+            entry.ops.extend([unpacked, store]);
+            if read_original {
+                entry.ops.push(read);
+            }
+            entry.terminator = Terminator::Return(read_original.then_some(read));
+            if read_original {
+                func.return_type = func.value(read).ty.clone();
+            }
+            let control = read_original || read_intermediate;
+            let expected = if control {
+                super::Ownership::Borrowed
+            } else {
+                super::Ownership::Copied
+            };
+            assert_eq!(ownership_at(&program, erased), expected);
+            let counts = crate::hir::rc::insert(&mut program).expect("counted renames");
+            assert_eq!(
+                (counts.retains, counts.releases),
+                if control { (1, 2) } else { (0, 1) }
+            );
+        }
+    }
+
+    fn edge_store_program(kind: EdgeStore) -> super::Program {
+        use crate::hir::{Absent, Callee, HirType, ManagedType, Op, OpKind, Param, ParamShape};
+        use crate::hir::{ValueId, facts};
+
+        let mut func = super::liveness::tests::joining();
+        let origin = func.origin.clone();
+        let string = HirType::Managed(ManagedType::String);
+        let array = HirType::Managed(ManagedType::Array(Box::new(string.clone())));
+        let caller = matches!(kind, EdgeStore::Caller);
+        let looped = matches!(kind, EdgeStore::Loop);
+        let read_after = matches!(kind, EdgeStore::ReadAfter);
+        let source = if caller {
+            string.clone()
+        } else {
+            HirType::NUMBER
+        };
+        let parameter = |name: &str, ty| Param {
+            name: name.to_owned(),
+            ty,
+            origin: origin.clone(),
+            shape: ParamShape::Ordinary,
+            known: facts::Facts::TOP,
+            written: None,
+        };
+        let op = |kind, ty| Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        };
+        let unsigned = HirType::Int {
+            signed: false,
+            bits: 32,
+        };
+        let destination = ValueId(0);
+        let input = ValueId(1);
+        let local = ValueId(2);
+        let index = ValueId(3);
+        let arrival = ValueId(4);
+        let store = ValueId(5);
+        let read = ValueId(6);
+        let condition = ValueId(7);
+        let arg = if caller { input } else { local };
+        func.params = vec![
+            parameter("destination", array.clone()),
+            parameter("input", source.clone()),
+        ];
+        if looped {
+            func.params.push(parameter("again", HirType::Bool));
+        }
+        func.return_type = if read_after {
+            unsigned.clone()
+        } else {
+            HirType::Void
+        };
+        func.result_absent = Absent::Impossible;
+        func.values = vec![
+            op(OpKind::Param(0), array),
+            op(OpKind::Param(1), source),
+            op(
+                OpKind::Call {
+                    callee: Callee::External("nts_number_to_string".to_owned()),
+                    args: vec![input],
+                    frame: None,
+                },
+                string.clone(),
+            ),
+            op(OpKind::ConstInt(0), unsigned.clone()),
+            op(OpKind::BlockParam(0), string),
+            op(
+                OpKind::ArraySet {
+                    array: destination,
+                    index,
+                    value: arrival,
+                    checked: false,
+                },
+                HirType::Void,
+            ),
+            op(OpKind::Length(arg), unsigned),
+        ];
+        let mut entry = vec![destination, input, index];
+        if !caller {
+            entry.push(local);
+        }
+        if looped {
+            func.values.push(op(OpKind::Param(2), HirType::Bool));
+            entry.push(condition);
+        }
+        func.blocks = edge_store_blocks(kind, entry, arg, arrival, store, read, condition);
+        super::Program {
+            funcs: vec![func],
+            ..super::Program::default()
+        }
+    }
+
+    fn edge_store_blocks(
+        kind: EdgeStore,
+        entry: Vec<crate::hir::ValueId>,
+        arg: crate::hir::ValueId,
+        arrival: crate::hir::ValueId,
+        store: crate::hir::ValueId,
+        read: crate::hir::ValueId,
+        condition: crate::hir::ValueId,
+    ) -> Vec<crate::hir::Block> {
+        use crate::hir::{Block, BlockId, Terminator};
+
+        let looped = matches!(kind, EdgeStore::Loop);
+        let read_after = matches!(kind, EdgeStore::ReadAfter);
+        let after = Block {
+            params: vec![arrival],
+            ops: if read_after {
+                vec![store, read]
+            } else {
+                vec![store]
+            },
+            terminator: if looped {
+                Terminator::Jump {
+                    target: BlockId(1),
+                    args: vec![],
+                }
+            } else {
+                Terminator::Return(read_after.then_some(read))
+            },
+        };
+        if looped {
+            vec![
+                Block {
+                    params: vec![],
+                    ops: entry,
+                    terminator: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![],
+                    },
+                },
+                Block {
+                    params: vec![],
+                    ops: vec![],
+                    terminator: Terminator::Branch {
+                        cond: condition,
+                        then_target: BlockId(2),
+                        then_args: vec![arg],
+                        else_target: BlockId(3),
+                        else_args: vec![],
+                    },
+                },
+                after,
+                Block {
+                    params: vec![],
+                    ops: vec![],
+                    terminator: Terminator::Return(None),
+                },
+            ]
+        } else {
+            vec![
+                Block {
+                    params: vec![],
+                    ops: entry,
+                    terminator: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![arg],
+                    },
+                },
+                after,
+            ]
+        }
+    }
+
     fn stopped_summary_program() -> super::Program {
         use crate::hir::{Absent, Field, Param, ParamShape, refused};
         use nts_diagnostics::{Location, SourceId, Span};

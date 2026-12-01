@@ -1,0 +1,13 @@
+ideal 56
+allocated 10
+because The frame loop retains its three cells on each of four back edges
+because and at the exit. The latch used to retain the same three cells
+because before forwarding them to the back edge, which cost 12 more operations.
+because
+because The escaping loop retains three captures in each of four readers and
+because releases its three own cell references. The caller retains and releases
+because each reader for its call, then releases the two arrays. Destroying
+because the readers array releases its four readers, which release 12 captures.
+because This is 31 retains and 25 releases in all.
+because
+because Three heap cells, four readers and three array allocations make ten.

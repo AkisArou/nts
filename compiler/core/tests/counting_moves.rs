@@ -12,7 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use camino::Utf8Path;
-use nts_core::hir::{self, OpKind};
+use nts_core::hir::{self, OpKind, backend::Backend};
 use nts_frontend_ts::Frontend;
 
 fn counted(case: &str) -> hir::Prepared {
@@ -21,6 +21,10 @@ fn counted(case: &str) -> hir::Prepared {
 
 /// [`counted`] for a case in another corpus under `tests/`.
 fn counted_at(corpus: &str, case: &str) -> hir::Prepared {
+    counted_for(corpus, case, Backend::C)
+}
+
+fn counted_for(corpus: &str, case: &str, backend: Backend) -> hir::Prepared {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests")
         .join(corpus)
@@ -36,13 +40,33 @@ fn counted_at(corpus: &str, case: &str) -> hir::Prepared {
         &snapshot,
         &hir::Options {
             provider: hir::Memory::ReferenceCounting,
-            ..hir::Options::new(
-                nts_core::hir::backend::Backend::C,
-                nts_core::hir::EntryUnwind::Terminal,
-            )
+            ..hir::Options::new(backend, hir::EntryUnwind::Terminal)
         },
     )
     .expect("prepared HIR should verify")
+}
+
+#[test]
+fn a_rename_preserves_the_reference_its_consumer_needs() {
+    for backend in [Backend::C, Backend::Llvm] {
+        for (case, name, expected) in [
+            ("a-dynamic-import", "module5#evaluate", 1),
+            (
+                "a-generic-call-materializes-its-callers-composite-types",
+                "reduce<str,erased,erased>#Closure1",
+                2,
+            ),
+        ] {
+            let prepared = counted_for("programs", case, backend);
+            assert_eq!(counting_in(&prepared, name), expected, "{backend:?} {name}");
+        }
+        let frame = counted_for(
+            "programs",
+            "a-node26-bigint-negative-exponent-message",
+            backend,
+        );
+        assert_eq!(counting_in(&frame, "powerMessage"), 7, "{backend:?}");
+    }
 }
 
 /// The retains and releases left in the function named `name`, none if it is
@@ -147,12 +171,11 @@ fn a_handed_back_receiver_is_a_move() {
 fn a_borrow_ends_at_its_last_read() {
     let prepared = counted("a-borrow-ends-at-its-last-read");
     // `old.next!.value + old.next!.back!.value`, then `ring[slot] = fresh`.
-    // The 4 left: the overwrite giving back what the slot held (1), and on
-    // each of the three throwing paths the `fresh` it was handed (3).
-    // Each error moves into `nts_uncaught`, which owns the thrown value.
-    // The 9 removed from the reads were the copies and releases
-    // of the four reads, and the copy of `old` given back on the first
-    // throwing path.
+    // The overwrite gives back what the slot held, and each of the three
+    // throwing paths gives back the `fresh` it was handed. The earlier array
+    // load still anchors the borrowed chain even though it could pair with
+    // the final store. Choosing the take first raises the count to 11.
+    // Reusing the checked field read to remove the redundant guard is #998.
     assert_eq!(counting_in(&prepared, "replaceAfterBranches"), 4);
     // The store pairs with the load of `old.next`, which takes the slot's
     // reference rather than borrowing it: a take is a load fewer than a
@@ -161,6 +184,17 @@ fn a_borrow_ends_at_its_last_read() {
     assert_eq!(counting_in(&prepared, "replaceInLoop"), 2);
     // `at`, carried by the loop's parameter, is read before the store.
     assert_eq!(counting_in(&prepared, "carriedPastNoStore"), 2);
+}
+
+#[test]
+fn a_loop_latch_forwards_captured_cells() {
+    let prepared = counted("a-loop-latch-forwards-captured-cells");
+    // The loop back edge and the exit account for three frame cells each.
+    // The intervening latch used to retain all three cells again.
+    assert_eq!(counting_in(&prepared, "frameCells"), 6);
+    // Each stored closure keeps three captures. The function releases the
+    // three heap cells it owns once it finishes reading them.
+    assert_eq!(counting_in(&prepared, "escapedCells"), 6);
 }
 
 /// Each `after` function beside its control, the same function with the

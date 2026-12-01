@@ -443,7 +443,7 @@ fn straight_line_merging_preserves_effect_order_and_handles_long_chains() {
 }
 
 #[test]
-fn straight_line_merging_preserves_branches_loop_headers_and_parameters() {
+fn straight_line_merging_preserves_branches_and_loop_headers() {
     let jump = |target| Terminator::Jump {
         target: BlockId(target),
         args: Vec::new(),
@@ -472,13 +472,141 @@ fn straight_line_merging_preserves_branches_loop_headers_and_parameters() {
         assert_eq!(super::merge_straight_lines(&mut func), 0);
         assert_eq!(func.blocks.len(), 4);
     }
-    let mut func = alternating(16, true);
+}
+
+#[test]
+fn straight_line_merging_preserves_parameters_with_multiple_arrivals() {
+    let mut func = alternating(1, true);
+    let initial = func.blocks[0].ops[0];
+    let other = value(&mut func, OpKind::ConstFloat(2.0));
+    let condition = value(&mut func, OpKind::ConstBool(true));
+    func.values[condition.0 as usize].ty = HirType::Bool;
+    func.blocks[0].ops.extend([other, condition]);
+    func.blocks[0].terminator = Terminator::Branch {
+        cond: condition,
+        then_target: BlockId(1),
+        then_args: vec![initial],
+        else_target: BlockId(1),
+        else_args: vec![other],
+    };
     assert_eq!(super::merge_straight_lines(&mut func), 0);
-    assert_eq!(
-        func.blocks.len(),
-        17,
-        "parameterised edges are not concatenated"
-    );
+    assert_eq!(func.blocks[1].params.len(), 1);
+    assert!(matches!(
+        &func.blocks[0].terminator,
+        Terminator::Branch { then_args, else_args, .. }
+            if then_args == &[initial] && else_args == &[other]
+    ));
+}
+
+#[test]
+fn straight_line_merging_leaves_malformed_parameter_edges_for_verification() {
+    let mut arity = alternating(1, true);
+    let Terminator::Jump { args, .. } = &mut arity.blocks[0].terminator else {
+        panic!("entry edge")
+    };
+    args.push(args[0]);
+    assert_eq!(super::merge_straight_lines(&mut arity), 0);
+
+    let mut typed = alternating(1, true);
+    let parameter = typed.blocks[1].params[0];
+    typed.values[parameter.0 as usize].ty = HirType::Bool;
+    assert_eq!(super::merge_straight_lines(&mut typed), 0);
+}
+
+#[test]
+fn straight_line_merging_preserves_simultaneous_parameter_permutations() {
+    for order in [[1, 0, 2], [1, 2, 0]] {
+        let mut func = function();
+        let initial = [1.0, 2.0, 3.0].map(|n| value(&mut func, OpKind::ConstFloat(n)));
+        let first = [0, 1, 2].map(|slot| value(&mut func, OpKind::BlockParam(slot)));
+        let second = [0, 1, 2].map(|slot| value(&mut func, OpKind::BlockParam(slot)));
+        let forwarded = value(&mut func, OpKind::BlockParam(0));
+        let observed = value(
+            &mut func,
+            OpKind::Call {
+                callee: crate::hir::Callee::External("observe".to_owned()),
+                args: vec![second[0], first[0], second[2]],
+                frame: None,
+            },
+        );
+        func.return_type = HirType::NUMBER;
+        func.blocks = vec![
+            Block {
+                params: Vec::new(),
+                ops: initial.to_vec(),
+                terminator: Terminator::Jump {
+                    target: BlockId(1),
+                    args: initial.to_vec(),
+                },
+            },
+            Block {
+                params: first.to_vec(),
+                ops: Vec::new(),
+                terminator: Terminator::Jump {
+                    target: BlockId(2),
+                    args: order.map(|position| first[position]).to_vec(),
+                },
+            },
+            Block {
+                params: second.to_vec(),
+                ops: vec![observed],
+                terminator: Terminator::Jump {
+                    target: BlockId(3),
+                    args: vec![second[1]],
+                },
+            },
+            Block {
+                params: vec![forwarded],
+                ops: Vec::new(),
+                terminator: Terminator::Return(Some(forwarded)),
+            },
+        ];
+        assert_eq!(super::merge_straight_lines(&mut func), 3);
+        assert_eq!(func.blocks.len(), 1);
+        let expected = [initial[order[0]], initial[0], initial[order[2]]];
+        assert!(
+            matches!(&func.value(observed).kind, OpKind::Call { args, .. } if args == &expected)
+        );
+        assert!(matches!(
+            func.blocks[0].terminator,
+            Terminator::Return(Some(result)) if result == initial[order[1]]
+        ));
+    }
+}
+
+#[test]
+fn straight_line_merging_resolves_a_long_parameter_chain() {
+    let mut func = function();
+    let first = value(&mut func, OpKind::ConstFloat(7.0));
+    let mut carried = first;
+    for at in 0..32_000 {
+        let (params, ops) = if at == 0 {
+            (Vec::new(), vec![carried])
+        } else {
+            (vec![carried], Vec::new())
+        };
+        func.blocks.push(Block {
+            params,
+            ops,
+            terminator: Terminator::Jump {
+                target: BlockId(at + 1),
+                args: vec![carried],
+            },
+        });
+        carried = value(&mut func, OpKind::BlockParam(0));
+    }
+    func.return_type = HirType::NUMBER;
+    func.blocks.push(Block {
+        params: vec![carried],
+        ops: Vec::new(),
+        terminator: Terminator::Return(Some(carried)),
+    });
+    assert_eq!(super::merge_straight_lines(&mut func), 32_000);
+    assert_eq!(func.blocks.len(), 1);
+    assert!(matches!(
+        func.blocks[0].terminator,
+        Terminator::Return(Some(result)) if result == first
+    ));
 }
 
 #[test]

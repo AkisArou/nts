@@ -1,4 +1,4 @@
-ideal 17
+ideal 15
 allocated 7
 candidates 1
 because The control for `an-acyclic-array-beside-an-erased-cycle`, with one
@@ -11,8 +11,9 @@ because
 because Allocations, seven, as in the case: the parked `{ w }`, two arrays, their
 because first elements, `first`'s grown storage and the `Holder`.
 because
-because The thirteen operations of the case, and four more for the family read
-because the `Knot` makes necessary: `first[0].w` now dispatches on the
+because The eleven operations of the case, including the transfer through
+because erase to `parked`, and four more for the family read the `Knot` makes
+because necessary: `first[0].w` now dispatches on the
 because receiver's layout, so the element is retained across that call and
 because released after it, and the erased view the dispatch tests is retained
 because and released around the test.

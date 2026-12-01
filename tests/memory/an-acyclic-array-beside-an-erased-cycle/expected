@@ -1,4 +1,4 @@
-ideal 13
+ideal 11
 allocated 7
 candidates 0
 because `Weighted[]`, released above zero, is not offered to the collector:
@@ -12,12 +12,12 @@ because Allocations, seven: the `{ w }` parked in the global, the two arrays and
 because their first elements, the storage `first` grows into on its push, and
 because the `Holder`. The `Knot` is made only on a path that never runs.
 because
-because Retains, three: the global taking the parked `{ w }`, `first` taking it
-because as an element, and the `Holder` taking `first` while its local still
-because holds it.
+because Retains, two: `first` taking the parked `{ w }` as an element, and
+because the `Holder` taking `first` while its local still holds it. The fresh
+because `{ w }` transfers its reference to `parked` through the erase.
 because
-because Releases, ten: the local `{ w }` once the global holds it; the global
-because `kept`'s previous value, which nothing proves null; `first`, replaced in
+because Releases, nine: the global `kept`'s previous value, which nothing
+because proves null; `first`, replaced in
 because the `Holder` -- the release this case is about; `first` again at its
 because last read, which frees it and its two elements; the `Holder` as `kept`
 because is cleared, its `items` (`second`) as it frees, and `second`'s element;
