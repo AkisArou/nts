@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {historyFile,writeCostHistory} from "./step-scheduling.ts";
-import { lineView } from "./live-admission.ts";
+import { lineView, WAITERS_DIR } from "./live-admission.ts";
 import { admitJob } from "./job-admission.ts";
 import { waitFor } from "./test-wait.ts";
 import { newTestScratch } from "./test-scratch.ts";
@@ -92,25 +92,51 @@ test("a fixture, including an empty marker, must name its lock before any admiss
 
 test("a session waits in the line without holding the lock: another measurement takes the lock meanwhile, and the session takes it once it starts", async t => {
   // 2.5 GiB available: below the line's 4 GiB start floor.
-  const f = fixture(t, 2.5 * GiB_KIB), first = join(f.root, "first-ran"), second = join(f.root, "second-ran");
-  const waiting = join(f.memory.NTS_MEMORY_LEDGER, "waiters");
-  const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-waiting", "sh", "-c", `: > ${JSON.stringify(first)}`]);
-  const {child:session,ended:closed,stopped}=startTestUnit(args.slice(1),{env:fixtureEnvironment(t)});
-  t.after(async () => { if (session.exitCode === null && session.signalCode === null) { testUserManager("systemctl", ["stop", args.find(arg => arg.startsWith("--unit="))!.slice(7)], { env:fixtureEnvironment(t) }); await closed; } });
-  await waitFor("the session to wait in the line", () => existsSync(waiting) && readdirSync(waiting).some(name => name.endsWith(".json") && !name.startsWith(".tmp-")), { stopped });
-  assert.match(lineView(f.memory.NTS_MEMORY_LEDGER).waiting[0]?.what ?? "", /^measurement perf-waiting: sh -c /);
+  const f = fixture(t, 2.5 * GiB_KIB), order = join(f.root, "order");
+  const ledger = f.memory.NTS_MEMORY_LEDGER;
+  const line = () => lineView(ledger);
+  const tickets = measurementQueue(f.lock, ledger);
+  const ticketFiles = () => readdirSync(tickets).filter(name => name.endsWith(".json"));
+  const args = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-waiting",
+    "sh", "-c", 'echo agent >> "$1"', "sh", order]);
+  const session = startTestUnit(args.slice(1), { env: fixtureEnvironment(t) });
+  let agentStderr = "";
+  session.child.stderr.on("data", (chunk: string) => { agentStderr += chunk; });
+  // The start diagnostic only appears after the agent has reported a wait.
+  await waitFor("the agent measurement to report its memory wait", () =>
+    /memory: measurement perf-waiting: .* waits \(agent\):/.test(agentStderr), { stopped: session.stopped });
+  const [agentWaiter] = line().waiting;
+  assert.ok(agentWaiter, "the agent has a waiter in the memory line");
+  assert.match(agentWaiter.what, /^measurement perf-waiting: sh -c /);
   assert.equal(existsSync(f.lock), false, "the session holds no lock while it waits");
-  // Another measurement, at the landing check's rank, goes ahead of the
-  // session in the line; at 2.5 GiB it too waits, so the machine frees first
-  // for it alone: it takes the lock and gives it back.
+  const [agentTicket] = ticketFiles();
+  assert.ok(agentTicket, "the agent has a CPU ticket");
+
+  // Keep memory below the floor until the landing has joined and the agent has
+  // yielded its memory waiter to wait behind the landing's CPU ticket.
+  const landingArgs = f.unitArgs(["sh", WITH_LOCK, "--wait", "--no-quiet-wait", "--key", "perf-landing",
+    "sh", "-c", 'echo landing >> "$1"', "sh", order], { NTS_MEMORY_PRIORITY: "landing" });
+  const landing = startTestUnit(landingArgs.slice(1), { env: fixtureEnvironment(t) });
+  const waiters = join(ledger, WAITERS_DIR);
+  await waitFor("the landing measurement to be the sole memory waiter and the agent to yield to its CPU ticket", () => {
+    if (!agentStderr.includes("with-lock: queued for CPUs 4-5 (agent), outside the machine's line")) return false;
+    const { waiting } = line();
+    const [head] = waiting;
+    return waiting.length === 1 && head?.rank === "landing" && head.what.startsWith("measurement perf-landing: ") &&
+      !readdirSync(waiters).some(name => name.endsWith(`-${agentWaiter.id}.json`));
+  }, { stopped: () => session.stopped() ?? landing.stopped() });
+  const queued = ticketFiles();
+  assert.ok(queued.length === 2 && queued.includes(agentTicket), "both CPU tickets are still queued");
   ownMemory(join(f.root, "memory"), { availableKiB: 20 * GiB_KIB, totalKiB: 32 * GiB_KIB });
-  const other = f.withLock(["--no-quiet-wait", "--key", "perf-landing", "sh", "-c", `: > ${JSON.stringify(second)}`], { NTS_MEMORY_PRIORITY: "landing" });
-  assert.equal(other.status, 0, other.stderr);
-  assert.equal(existsSync(second), true, "the landing's measurement ran");
-  const result=await closed;assert.equal(result.status,0,result.stderr);
-  assert.match(result.stderr, /memory: measurement perf-waiting: .* starts after \d+ s \(agent\)/);
-  assert.deepEqual([existsSync(first), existsSync(f.lock)], [true, false]);
-  assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER), { waiting: [], started: [] });
+
+  const landingResult = await landing.ended;
+  assert.equal(landingResult.status, 0, landingResult.stderr);
+  const sessionResult = await session.ended;
+  assert.equal(sessionResult.status, 0, sessionResult.stderr);
+  assert.match(sessionResult.stderr, /memory: measurement perf-waiting: .* starts after \d+ s \(agent\)/);
+  assert.equal(readFileSync(order, "utf8"), "landing\nagent\n");
+  assert.equal(existsSync(f.lock), false, "both measurements released the lock");
+  assert.deepEqual(line(), { waiting: [], started: [] });
 });
 
 // A benchmark's cases, as host-columns.ts and the layout tools admit: each
