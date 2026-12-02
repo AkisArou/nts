@@ -36,6 +36,7 @@ enum Work {
     LayoutEdge,
     Layout,
     Field,
+    Callable,
 }
 
 trait Observer {
@@ -46,14 +47,6 @@ impl Observer for () {
     fn visit(&mut self, _: Work) {}
 }
 
-pub(super) fn functions(
-    program: &Program,
-    roots: &[&str],
-    selection: Roots<'_>,
-) -> FxHashSet<TypeId> {
-    observed(program, roots, selection, &mut ())
-}
-
 /// Entries reached through the selected surface's callable types. Publication
 /// and pruning share this walk, including its exclusion of refused entries.
 pub(super) fn entries<'p>(
@@ -62,7 +55,7 @@ pub(super) fn entries<'p>(
     selection: Roots<'_>,
     by_name: &FxHashMap<&str, usize>,
 ) -> Vec<&'p str> {
-    let surface = functions(program, roots, selection);
+    let surface = observed(program, roots, selection, by_name, &mut ());
     super::closure_entries_from_outside(program, &surface, by_name)
 }
 
@@ -70,6 +63,7 @@ fn observed(
     program: &Program,
     roots: &[&str],
     selection: Roots<'_>,
+    by_name: &FxHashMap<&str, usize>,
     observer: &mut impl Observer,
 ) -> FxHashSet<TypeId> {
     let mut pending = Vec::new();
@@ -94,7 +88,7 @@ fn observed(
             pending.push(&global.ty);
         }
     }
-    walk(program, pending, observer)
+    walk(program, pending, by_name, observer)
 }
 
 fn value_names<'p>(
@@ -136,6 +130,7 @@ fn value_names<'p>(
 fn walk<'p>(
     program: &'p Program,
     mut pending: Vec<&'p HirType>,
+    by_name: &FxHashMap<&str, usize>,
     observer: &mut impl Observer,
 ) -> FxHashSet<TypeId> {
     // A type may inhabit several layouts, and a layout may represent several
@@ -156,8 +151,30 @@ fn walk<'p>(
         match ty {
             HirType::Managed(ManagedType::Array(element)) => pending.push(element),
             HirType::Managed(ManagedType::Object(id)) if types.insert(*id) => {
-                if program.signature_faces.contains_key(id) || has_a_closure_body(*id) {
+                if let Some(face) = program.signature_faces.get(id) {
+                    observer.visit(Work::Callable);
                     found.insert(*id);
+                    pending.extend(face.returns.iter());
+                    continue;
+                }
+                if has_a_closure_body(*id) {
+                    observer.visit(Work::Callable);
+                    found.insert(*id);
+                    // A boundary may name a concrete closure before it names
+                    // any signature. Its typed entry carries the result type.
+                    if let Some(slot) = program.closure_slot {
+                        for index in layouts.get(id).into_iter().flatten() {
+                            let layout = &program.layouts[*index];
+                            if let Some(function) = layout
+                                .methods
+                                .get(slot as usize)
+                                .and_then(Option::as_deref)
+                                .and_then(|name| by_name.get(name))
+                            {
+                                pending.push(&program.funcs[*function].return_type);
+                            }
+                        }
+                    }
                     continue;
                 }
                 for index in layouts.get(id).into_iter().flatten() {

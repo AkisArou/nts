@@ -280,6 +280,26 @@ fn arrays_from_published_closures_can_be_passed_back_by_java() {
     );
 }
 
+#[test]
+fn arrays_from_callables_in_closure_results_can_be_passed_back_by_java() {
+    let config = Utf8PathBuf::from_path_buf(
+        repository().join("tests/interop/java-published-closure-array/tsconfig.nested.json"),
+    )
+    .unwrap();
+    let dir = crate::scratch::ScratchDir::in_target("returned-nested-closure-array");
+    run_surface_driver(
+        &config,
+        &dir,
+        "nts.rt.NtsValue missing = nts.rt.NtsValue.UNDEFINED_VALUE;
+         Closure0 inner = (Closure0) Program.read(true).¢nts$call(missing, missing).ref;
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) (Object) inner.call(\"test\"), 20));
+         Holder holder = (Holder) Program.readHolder(true).¢nts$call(missing, missing).ref;
+         Closure4 field = (Closure4) holder.¢nts$field$n$3a$read$payload;
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) (Object) field.call(0), 20));",
+        b"3\n4\n",
+    );
+}
+
 fn run_surface_driver(config: &Utf8Path, dir: &Utf8Path, host: &str, expected: &[u8]) {
     let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
         eprintln!("SKIP java_surface/array_roundtrip: no JDK");

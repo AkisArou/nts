@@ -1,9 +1,9 @@
 use super::*;
-use crate::hir::{Field, Global, Layout, SYNTHETIC_CLOSURES};
+use crate::hir::{Field, Global, Layout, SYNTHETIC_CLOSURES, SignatureFace};
 use nts_semantic_schema::Origin;
 
 #[derive(Default, Debug)]
-struct Counts([usize; 10]);
+struct Counts([usize; 11]);
 
 impl Observer for Counts {
     fn visit(&mut self, work: Work) {
@@ -81,9 +81,15 @@ fn exported_shared_nested_and_cyclic_records_have_linear_actual_work() {
     for n in [16, 64, 256] {
         let program = cyclic_records(n);
         let mut counts = Counts::default();
-        let found = observed(&program, &[], Roots::EntrySurface, &mut counts);
+        let found = observed(
+            &program,
+            &[],
+            Roots::EntrySurface,
+            &FxHashMap::default(),
+            &mut counts,
+        );
         assert_eq!(found.len(), n as usize);
-        let expected = [0, 0, 3, 3, 1, 2, 7, 2, 1, 3].map(|factor| factor * n as usize);
+        let expected = [0, 0, 3, 3, 1, 2, 7, 2, 1, 3, 1].map(|factor| factor * n as usize);
         assert_eq!(counts.0, expected, "{n}: {counts:?}");
         println!(
             "surface_records n={n} visits={:?} total={}",
@@ -105,7 +111,13 @@ fn every_matching_layout_contributes_even_when_aliases_share_a_layout() {
     publish(&mut program, 1);
     publish(&mut program, 2);
     let mut counts = Counts::default();
-    let found = observed(&program, &[], Roots::EntrySurface, &mut counts);
+    let found = observed(
+        &program,
+        &[],
+        Roots::EntrySurface,
+        &FxHashMap::default(),
+        &mut counts,
+    );
     assert_eq!(
         found,
         FxHashSet::from_iter([TypeId(SYNTHETIC_CLOSURES), TypeId(SYNTHETIC_CLOSURES + 1)])
@@ -113,4 +125,35 @@ fn every_matching_layout_contributes_even_when_aliases_share_a_layout() {
     assert_eq!(counts.0[Work::LayoutEdge as usize], 3);
     assert_eq!(counts.0[Work::Layout as usize], 2);
     assert_eq!(counts.0[Work::Field as usize], 2);
+}
+
+#[test]
+fn recursive_callable_results_visit_each_signature_once() {
+    let mut program = Program::default();
+    // F = () => F, Left = () => Right, Right = () => Left.
+    for (id, result) in [(1, 1), (2, 3), (3, 2)] {
+        program.signature_faces.insert(
+            TypeId(id),
+            SignatureFace {
+                params: Vec::new(),
+                returns: Some(object(result)),
+            },
+        );
+    }
+    publish(&mut program, 1);
+    publish(&mut program, 2);
+    let mut counts = Counts::default();
+    let found = observed(
+        &program,
+        &[],
+        Roots::EntrySurface,
+        &FxHashMap::default(),
+        &mut counts,
+    );
+    assert_eq!(
+        found,
+        FxHashSet::from_iter([TypeId(1), TypeId(2), TypeId(3)])
+    );
+    assert_eq!(counts.0[Work::Callable as usize], found.len());
+    assert_eq!(counts.0[Work::Type as usize], 2 + found.len());
 }

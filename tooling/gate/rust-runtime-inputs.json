@@ -4238,6 +4238,16 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../../tests/interop/java-published-closure-array/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../tests/interop/java-published-closure-array/tsconfig.nested.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../../tests/interop/ts-from-java/tsconfig.json"
           }
         ]
@@ -8537,6 +8547,24 @@
       "declarations": {
         "imports": [],
         "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/memory/build/runtime_effect_tests.rs",
+      "declarations": {
+        "imports": [],
+        "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../../../tests/interop/java-published-closure-array/tsconfig.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../../../tests/interop/java-published-closure-array/tsconfig.nested.json"
+          }
+        ]
       }
     },
     {

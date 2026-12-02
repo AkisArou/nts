@@ -335,8 +335,14 @@ fn only_a_host_visible_return_with_an_outside_resize_grows_the_array() {
 
 #[test]
 fn array_layout_seeds_the_published_jvm_entries() {
+    assert_published_jvm_entries("tsconfig.json", 3);
+    assert_published_jvm_entries("tsconfig.nested.json", 8);
+}
+
+fn assert_published_jvm_entries(config: &str, closures: usize) {
     let config = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/interop/java-published-closure-array/tsconfig.json");
+        .join("../../tests/interop/java-published-closure-array")
+        .join(config);
     let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&config)
@@ -366,7 +372,7 @@ fn array_layout_seeds_the_published_jvm_entries() {
                 .any(crate::hir::has_a_closure_body)
         })
         .collect();
-    assert_eq!(concrete.len(), 3, "direct, field and argument closures");
+    assert_eq!(concrete.len(), closures, "{config}");
     for layout in concrete {
         for slot in [program.closure_slot, program.erased_call_slot] {
             let name = slot
