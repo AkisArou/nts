@@ -211,12 +211,17 @@ full check holds it to (all.sh's `test262_cases`, `test262_builtins_cases`,
 against a pin). They take minutes, and they caught seventeen regressions that
 fixtures, examples and blockers did not.
 
-Before submitting a task change that owes any TypeScript record step, run
-`typescript-c`, `typescript-llvm` and `typescript-jvm` with their shared
-`typescript-oracles` prerequisite. From the clean pool tree at the submitted
-commit, use the compiler path from `node tooling/conformance/pin.ts <commit>`
-as `$pin`. Run the following in a named proof unit with the gate's host
-capabilities.
+A change owes the pre-submission TypeScript record proof exactly when it
+touches `compiler/`, `runtime/`, `tests/typescript/` or a Cargo file, regardless
+of the landing selection.
+For tooling-only and docs-only changes, TypeScript record steps listed under
+`deferred to the full check` by `check.ts --dry-run` run after landing.
+
+For the proof, run `typescript-c`, `typescript-llvm` and `typescript-jvm`
+with their shared `typescript-oracles` prerequisite. From the clean pool tree
+at the submitted commit, use the compiler path from
+`node tooling/conformance/pin.ts <commit>` as `$pin`. Run the following in a
+named proof unit with the gate's host capabilities.
 
 ```sh
 NTS_BIN="$pin" node tooling/gate/admit.ts --key typescript-records -- \
