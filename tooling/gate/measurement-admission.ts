@@ -1,11 +1,11 @@
-// CPU tickets carry queue position, never a memory promise. All ticket changes
+// CPU tickets carry queue position, never a memory promise. Ticket publication
 // and the nonblocking CPU acquisition run under the machine line's flock
-// (live-admission.ts). The directory mutex stays compatible with measurements
-// on older commits.
+// (live-admission.ts). A departing waiter can withdraw its own ticket. The
+// directory mutex stays compatible with measurements on older commits.
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { lineDir, processIdentity, type JointAdmission, type ProcessIdentity } from "./live-admission.ts";
+import { assertLineLocked, lineDir, processIdentity, type JointAdmission, type ProcessIdentity } from "./live-admission.ts";
 import { PRIORITIES, type Priority } from "./ranks.ts";
 import { coreTicks, QuietWindow } from "./measurement.ts";
 
@@ -25,7 +25,7 @@ export const measurementQueue = (lock: string, line = lineDir()): string =>
 
 export function measurementAdmission(options: { lock: string; priority: Priority; wait: boolean; quiet: boolean; report(line: string): void }):
   JointAdmission & { close(): void } {
-  const { lock, priority, report } = options, directory = measurementQueue(lock);
+  const { lock, priority, report } = options, line = lineDir(), directory = measurementQueue(lock, line);
   const owner = processIdentity(process.pid);
   if (!owner) throw new Error("this process has no identity in /proc");
   const id = randomUUID(), file = join(directory, `${id}.json`);
@@ -53,6 +53,7 @@ export function measurementAdmission(options: { lock: string; priority: Priority
   };
   return {
     ready() {
+      assertLineLocked(line);
       mkdirSync(directory, { recursive: true });
       const tickets: Ticket[] = [];
       for (const name of readdirSync(directory).filter(name => name.endsWith(".json"))) {
@@ -87,6 +88,7 @@ export function measurementAdmission(options: { lock: string; priority: Priority
       return false;
     },
     acquire() {
+      assertLineLocked(line);
       // Held across an OOM retry (admit.ts): the measurement keeps its CPUs.
       if (held) return true;
       mkdirSync(dirname(lock), { recursive: true });

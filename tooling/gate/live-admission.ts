@@ -451,10 +451,24 @@ export function startedGrowth(dir: string, host: Pick<HostObservations, "cgroupC
   });
 }
 
+const heldLineLocks = new Map<string, FileLock>();
+
+/** Joint resources may publish readiness state only while this process holds the line. */
+export function assertLineLocked(dir: string): void {
+  if (!heldLineLocks.has(dir)) throw new Error(`this process does not hold the machine's line in ${dir}`);
+}
+
 /** The flock every start decision's commit holds (see "One start at a time"); null when it is busy. */
 export function lockLine(dir: string): FileLock | null {
   mkdirSync(dir, { recursive: true });
-  return lockFileSync(join(dir, "lock"), `the machine's line in ${dir}`, fileLockDeadline());
+  const lock = lockFileSync(join(dir, "lock"), `the machine's line in ${dir}`, fileLockDeadline());
+  if (lock === null) return null;
+  heldLineLocks.set(dir, lock);
+  return { release() {
+    if (heldLineLocks.get(dir) !== lock) return;
+    heldLineLocks.delete(dir);
+    lock.release();
+  } };
 }
 
 // ---------------------------------------------------------------------------
@@ -630,9 +644,9 @@ export function liveObservation(host: HostObservations, dir: string, growth: () 
 
 /**
  * A second resource a start takes with it under the line's lock: the
- * measurement CPUs (measurement-admission.ts). `ready` says whether its turn
- * has come, asked outside the line; `acquire` takes it in the start's commit,
- * and false sends the start back to wait for it, in its place.
+ * measurement CPUs (measurement-admission.ts). `ready` samples whether its
+ * turn has come. The same lock protects that sample and `acquire`, which takes
+ * it in the start's commit. Both calls return without waiting for the resource.
  */
 export type JointAdmission = { ready(): boolean; acquire(): boolean };
 
@@ -676,7 +690,7 @@ export type LiveStart = { id: string; arrived: number; waitedMs: number; decisio
  * the job waits for it rather than starting blind.
  */
 export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStart> {
-  const { rank, what, dir, host } = options;
+  const { rank, what, dir, host, joint } = options;
   const report = options.report ?? console.error;
   const self = options.self ?? processIdentity(process.pid);
   if (self === null) throw new Error("this process has no identity in /proc");
@@ -684,6 +698,7 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   const waiter: Waiter = { id: options.id ?? randomUUID(), rank, arrived: options.arrived ?? host.wallNow(), pid: self.pid, boot: self.boot, start: self.start, what };
   const observe = options.observe ?? (() => liveObservation(host, dir));
   const wait = options.wait ?? (() => pause(options.everyMs ?? ADMISSION_POLL_MS, undefined, { signal: options.signal }));
+  const retryLock = options.wait ?? (() => pause(LOCK_RETRY_MS, undefined, { signal: options.signal }));
   const from = host.now();
   let file: string | undefined, reportedAt: number | undefined, heldBy: string | undefined;
   const say = (holds: string, reason: string) => {
@@ -705,36 +720,51 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
       return `admission cannot read the machine: ${error.message}`;
     }
   };
+  const reportWait = (attempt: ReturnType<typeof decide>) => {
+    if (typeof attempt === "string") say("unread", attempt);
+    else if (!attempt.decision.start) {
+      const { head, roomBytes, reason } = attempt.decision;
+      say(head !== null ? "ahead" : roomBytes < START_FLOOR_BYTES ? "room" : "pressure", reason!);
+    }
+  };
   try {
     for (;;) {
       options.signal?.throwIfAborted();
-      // A joint resource is waited for outside the line, so its wait holds nobody behind it.
-      if (options.joint && !jointReady(dir, options.joint)) {
-        if (file !== undefined) { leaveLine(file); file = undefined; }
-        await wait();
-        continue;
-      }
-      file ??= enterLine(dir, waiter);
-      const first = decide();
-      if (typeof first === "string") { say("unread", first); await wait(); continue; }
-      if (!first.decision.start) {
-        say(first.decision.head !== null ? "ahead" : first.decision.roomBytes < START_FLOOR_BYTES ? "room" : "pressure", first.decision.reason!);
-        await wait();
-        continue;
+      if (!joint) {
+        file ??= enterLine(dir, waiter);
+        const first = decide();
+        if (typeof first === "string" || !first.decision.start) {
+          reportWait(first);
+          await wait();
+          continue;
+        }
       }
       const lock = lockLine(dir);
-      if (lock === null) { await pause(LOCK_RETRY_MS, undefined, { signal: options.signal }); continue; }
+      if (lock === null) { await retryLock(); continue; }
+      let attempt: ReturnType<typeof decide> | undefined;
       let started: { decision: StartDecision; observation: AdmissionObservation } | undefined;
       try {
-        const again = decide();
-        if (typeof again !== "string" && again.decision.start && (!options.joint || options.joint.acquire())) {
-          options.commit?.();
-          started = again;
-          leaveLine(file);
-          file = undefined;
+        // A joint waiter leaves only after observing that its resource is
+        // unavailable. No other ticket can take the turn between this check
+        // and acquisition.
+        if (joint?.ready() === false) {
+          if (file !== undefined) { leaveLine(file); file = undefined; }
+        } else {
+          file ??= enterLine(dir, waiter);
+          attempt = decide();
+          if (typeof attempt !== "string" && attempt.decision.start && (!joint || joint.acquire())) {
+            options.commit?.();
+            started = attempt;
+            leaveLine(file);
+            file = undefined;
+          }
         }
       } finally { lock.release(); }
-      if (started === undefined) { await wait(); continue; }
+      if (started === undefined) {
+        if (joint && attempt !== undefined) reportWait(attempt);
+        await wait();
+        continue;
+      }
       const waitedMs = host.now() - from, { decision, observation } = started;
       if (reportedAt !== undefined) report(`memory: ${what} starts after ${Math.round(waitedMs / 1000)} s (${rank}): ${gib(decision.roomBytes)} of room`);
       appendLog(dir, { kind: "start", id: waiter.id, rank, what, ...(options.key ? { key: options.key } : {}),
@@ -750,13 +780,6 @@ export async function admitLive(options: LiveAdmissionOptions): Promise<LiveStar
   } finally {
     if (file !== undefined) leaveLine(file);
   }
-}
-
-/** Whether `joint`'s turn has come, asked under the line's lock, as its acquisition is. */
-function jointReady(dir: string, joint: JointAdmission): boolean {
-  const lock = lockLine(dir);
-  if (lock === null) return false;
-  try { return joint.ready(); } finally { lock.release(); }
 }
 
 /**

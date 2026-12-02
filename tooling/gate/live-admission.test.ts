@@ -24,6 +24,8 @@ import { observedRun } from "../landing/run-observations-fixture.ts";
 import { FAIL_FAST_STOP } from "./fail-fast.ts";
 import { killCause } from "./scopes/step-scope.ts";
 import { hostObservations, parseUnreclaimed } from "./host-observations.ts";
+import { MeasurementBusy, measurementAdmission, measurementQueue } from "./measurement-admission.ts";
+import { assignTestValues } from "./test-environment.ts";
 import { ownMemory } from "./test-memory.ts";
 import { testScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
@@ -689,6 +691,134 @@ test("a measurement waits for its CPUs outside the line, keeping its place, and 
   const held = await measured;
   t.after(() => held.release());
   assert.equal(logRecords(l.dir).filter(row => row.kind === "start" && row.what === "a measurement").length, 1, "one start, recorded once registered");
+});
+
+function measurementLine(t: TestContext) {
+  const root = testScratch(t, "live-admission-measurement");
+  const { dir, host } = line(join(root, "memory"), new Map());
+  const lock = join(root, "cpu-lock"), previous = process.env[LINE_ENV];
+  assignTestValues(process.env, { [LINE_ENV]: dir });
+  t.after(() => assignTestValues(process.env, { [LINE_ENV]: previous }));
+  const measurement = (priority: Waiter["rank"], wait = true) => {
+    const joint = measurementAdmission({ lock, priority, wait, quiet: false, report: () => {} });
+    t.after(() => joint.close());
+    return joint;
+  };
+  return { dir, host, lock, measurement };
+}
+
+test("a landing measurement retains priority while the agent holds the line lock", async t => {
+  const { dir, host, measurement } = measurementLine(t);
+  const agent = measurement("agent"), landing = measurement("landing");
+  const order: string[] = [];
+  const observation = machine({ availableBytes: 30 * GiB });
+  let room = machine({ availableBytes: GiB });
+  // Stage an agent that saw itself first before the landing published its ticket.
+  const optimistic = lockLine(dir)!;
+  try { assert.equal(agent.ready(), true); } finally { optimistic.release(); }
+
+  const memoryWait = Promise.withResolvers<void>(), lockWait = Promise.withResolvers<void>();
+  const sawBusy = Promise.withResolvers<void>(), agentWait = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  let waits = 0, agentWaited = false;
+  let agentStart: ReturnType<typeof admitLive> | undefined;
+  const landingStart = admitLive({ rank: "landing", what: "landing", dir, host, joint: landing, signal: abort.signal,
+    observe: () => room, report: () => {}, commit: () => order.push("landing"), wait: () => {
+      switch (++waits) {
+        case 1: return memoryWait.promise;
+        case 2: sawBusy.resolve(); return lockWait.promise;
+        default: assert.fail("the landing should start after the line lock is released");
+      }
+    } });
+  try {
+    assert.deepEqual(readLine(dir, alive).map(entry => entry.what), ["landing"]);
+    const agentWaiter = waiter("agent", "agent", 0);
+    const commit = lockLine(dir)!;
+    try {
+      room = observation;
+      memoryWait.resolve();
+      await Promise.race([sawBusy.promise, landingStart.then(() => assert.fail("the landing must encounter the held line lock"))]);
+
+      // Reproduce the pending start from an agent that already passed its
+      // optimistic CPU check. Main withdraws the landing before this read.
+      if (decideStart(agentWaiter, readLine(dir, alive), observation).start) {
+        assert.equal(agent.acquire(), true);
+        order.push("agent");
+        agent.close();
+      }
+    } finally { commit.release(); }
+
+    if (order.length === 0) {
+      // The landing is still parked after publishing its ticket. Drive the
+      // real agent transaction and observe its CPU check before waking it.
+      const readiness: boolean[] = [];
+      agentStart = admitLive({ rank: "agent", what: "agent", dir, host, signal: abort.signal,
+        joint: { ready: () => { const ready = agent.ready(); readiness.push(ready); return ready; },
+          acquire: () => { assert.equal(order[0], "landing"); return agent.acquire(); } },
+        observe: () => observation, report: () => {}, commit: () => order.push("agent"), wait: () => {
+          assert.equal(agentWaited, false, "the agent waits once for the landing");
+          agentWaited = true;
+          return agentWait.promise;
+        } });
+      assert.deepEqual(readiness, [false], "the locked CPU check sees the newly published landing ticket");
+      assert.deepEqual(readLine(dir, alive).map(entry => entry.what), ["landing"], "only the ready landing is in the line");
+    }
+
+    lockWait.resolve();
+    await landingStart;
+    landing.close();
+    agentWait.resolve();
+    await agentStart;
+    assert.deepEqual(order, ["landing", "agent"], "mutex acquisition order");
+  } finally {
+    abort.abort();
+    memoryWait.resolve();
+    lockWait.resolve();
+    agentWait.resolve();
+    await Promise.allSettled([landingStart, agentStart]);
+  }
+});
+
+test("a measurement can publish its ticket only while holding its line lock", t => {
+  const { dir, lock, measurement } = measurementLine(t);
+  const joint = measurement("agent");
+  const tickets = measurementQueue(lock, dir);
+  assert.throws(() => joint.ready(), /does not hold the machine's line/);
+  assert.equal(existsSync(tickets), false);
+  const held = lockLine(dir)!;
+  try { assert.equal(joint.ready(), true); } finally { held.release(); }
+  assert.equal(readdirSync(tickets).length, 1);
+  assert.throws(() => joint.acquire(), /does not hold the machine's line/);
+  assert.equal(existsSync(lock), false);
+});
+
+test("a no-wait CPU refusal releases the line lock and withdraws a memory waiter", async t => {
+  const { dir, host, lock, measurement } = measurementLine(t);
+  const joint = measurement("agent", false), holder = measurement("landing");
+  const waiting = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  const start = admitLive({ rank: "agent", what: "agent", dir, host, joint, signal: abort.signal,
+    observe: () => machine({ availableBytes: GiB }), report: () => {}, wait: () => waiting.promise });
+  try {
+    assert.deepEqual(readLine(dir, alive).map(entry => entry.what), ["agent"]);
+    const held = lockLine(dir)!;
+    try {
+      assert.equal(holder.ready(), true);
+      assert.equal(holder.acquire(), true);
+    } finally { held.release(); }
+    const refused = assert.rejects(start, MeasurementBusy);
+    waiting.resolve();
+    await refused;
+    assert.deepEqual(readLine(dir, alive), []);
+    const released = lockLine(dir);
+    assert.ok(released, "readiness threw without leaking the line lock");
+    released.release();
+    assert.equal(readFileSync(join(lock, "pid"), "utf8").trim(), String(process.pid), "the actual holder keeps its mutex");
+  } finally {
+    abort.abort();
+    waiting.resolve();
+    await start.catch(() => {});
+  }
 });
 
 test("a gate run's published figure is what the line counts for it, and a new figure replaces it", async t => {
