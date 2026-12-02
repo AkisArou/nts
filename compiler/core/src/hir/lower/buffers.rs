@@ -53,13 +53,14 @@ impl FuncBuilder<'_> {
         // options object has no representation and is not one -- it is
         // syntax the constructor reads one property out of. An options bag
         // that is not written here is refused rather than guessed at.
-        let Some(max_node) = self.literal_option(*options, "maxByteLength") else {
+        let Some((key, max_node)) = self.literal_option(*options, "maxByteLength") else {
             return Err(self.unsupported(
                 id,
                 "a `new ArrayBuffer` whose second argument is not an object literal \
                  writing `maxByteLength`",
             ));
         };
+        self.evaluate_property_name(key, &PropertyKey::Name("maxByteLength".to_owned()))?;
         let max = self.lower_expression(max_node)?;
         let max = self.coerce(max, &HirType::NUMBER, id)?;
         // The maximum has its own sentence. Node checks the length first and
@@ -142,7 +143,7 @@ impl FuncBuilder<'_> {
     ///
     /// For an options bag, which is syntax rather than a value: `{ maxByteLength: 16 }`
     /// has no layout and never becomes an object.
-    fn literal_option(&self, options: NodeId, name: &str) -> Option<NodeId> {
+    fn literal_option(&self, options: NodeId, name: &str) -> Option<(NodeId, NodeId)> {
         if self.kind_of(options) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
             return None;
         }
@@ -151,7 +152,9 @@ impl FuncBuilder<'_> {
                 return None;
             }
             match self.children(member).as_slice() {
-                [key, value] if self.literal_name(*key).as_deref() == Some(name) => Some(*value),
+                [key, value] if self.literal_name(*key).as_deref() == Some(name) => {
+                    Some((*key, *value))
+                }
                 _ => None,
             }
         })

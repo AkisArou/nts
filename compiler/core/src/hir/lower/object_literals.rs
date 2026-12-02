@@ -254,6 +254,25 @@ impl FuncBuilder<'_> {
             .map(|ty| self.copied_literal(id, ty))
     }
 
+    fn object_literal_member_key(
+        &mut self,
+        member: NodeId,
+    ) -> Result<Option<super::PropertyKey>, Diagnostic> {
+        if let Some(name) = self.name_node(member)
+            && self.kind_of(name) == Some(syntax::COMPUTED_PROPERTY_NAME)
+        {
+            let key = self
+                .property_key(name)
+                .ok_or_else(|| self.unsupported(name, "an object member with a computed name"))?;
+            self.evaluate_property_name(name, &key)?;
+            return Ok(Some(key));
+        }
+        Ok(self
+            .children(member)
+            .first()
+            .and_then(|&name| self.property_key(name)))
+    }
+
     pub(super) fn lower_object_literal(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if let Some(unbuilt) = self.unbuilt_literal(id) {
             return unbuilt;
@@ -355,9 +374,7 @@ impl FuncBuilder<'_> {
                 // straight back to `continue`, so the first version of this
                 // guard did nothing at all and every control still passed.
                 let occupies = self
-                    .children(property)
-                    .first()
-                    .and_then(|name| self.property_key(*name))
+                    .object_literal_member_key(property)?
                     .and_then(|name| layout.index_of_key(&name).map(|field| (name, field)));
                 let Some((name, field)) = occupies else {
                     self.initialize_literal_environment(member_owner, property, object, &layout)?;

@@ -435,6 +435,7 @@ impl FuncBuilder<'_> {
                 .delegated_accessor(object, member, false)
                 .map(|(_, getter)| getter);
             let receiver = self.lower_expression(object)?;
+            self.evaluate_selected_member_key(target)?;
             return Ok(Some(Place::NativeAccessor {
                 receiver,
                 ty: bound,
@@ -448,6 +449,7 @@ impl FuncBuilder<'_> {
                 self.delegated_typed_setter(object, member, value)
         {
             let receiver = self.lower_expression(object)?;
+            self.evaluate_selected_member_key(target)?;
             return Ok(Some(Place::NativeAccessor {
                 receiver,
                 ty: bound,
@@ -458,6 +460,7 @@ impl FuncBuilder<'_> {
         }
         if let Some((bound, name)) = self.delegated_named(object, member) {
             let receiver = self.lower_expression(object)?;
+            self.evaluate_selected_member_key(target)?;
             let key = self.push(
                 OpKind::ConstString(name.into()),
                 HirType::Managed(ManagedType::String),
@@ -493,8 +496,8 @@ impl FuncBuilder<'_> {
         if let Some(place) = self.static_accessor_place(*object_node, *member) {
             return Ok(place);
         }
-        if let Some(place) = self.super_setter_place(*object_node, *member) {
-            return Ok(place);
+        if let Some(place) = self.super_setter_place(target, *object_node) {
+            return place;
         }
         if let Some(place) = self.delegated_place(target, *object_node, *member)? {
             return Ok(place);
@@ -503,15 +506,10 @@ impl FuncBuilder<'_> {
             return self.native_accessor_place(target, *object_node, *member);
         }
         let (object, guard) = access::receiver(self, *object_node)?;
-        let key = self
-            .indexed_member_name(target, *member)
-            .or_else(|| self.literal_name(*member))
+        let name = self
+            .called_member_name(*member)
             .ok_or_else(|| self.unsupported(target, "a computed property name"))?;
-        let key = if guard.is_some() {
-            access::named_key(self, target, *member, key)?
-        } else {
-            access::Key::Name(key)
-        };
+        let key = access::named_key(self, target, *member, name, guard.is_some())?;
         let place = self.property_place_on(target, object, *member)?;
         Ok(access::protect(place, guard, key))
     }
@@ -531,7 +529,7 @@ impl FuncBuilder<'_> {
         if let Some(place) = self.array_length_place(object, member) {
             return Ok(place);
         }
-        if let Some(name) = self.literal_name(member)
+        if let Some(name) = self.called_member_name(member)
             && let Some(place) = self.program_objc_instance_place(target, object, &name)?
         {
             return Ok(place);

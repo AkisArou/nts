@@ -137,14 +137,14 @@ impl FuncBuilder<'_> {
         member: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
         if let Some((bound, method)) = self.delegated_accessor(object, member, false) {
-            return Some(
-                self.lower_expression(object).and_then(|receiver| {
-                    self.lower_accessor_on(id, receiver, bound, &method, None)
-                }),
-            );
+            return Some(self.lower_expression(object).and_then(|receiver| {
+                self.evaluate_selected_member_key(id)?;
+                self.lower_accessor_on(id, receiver, bound, &method, None)
+            }));
         }
         if let Some((bound, name)) = self.delegated_named(object, member) {
             return Some(self.lower_expression(object).and_then(|receiver| {
+                self.evaluate_selected_member_key(id)?;
                 let key = self.push(
                     OpKind::ConstString(name.into()),
                     HirType::Managed(ManagedType::String),
@@ -177,7 +177,7 @@ impl FuncBuilder<'_> {
         write: bool,
     ) -> Option<(TypeId, String)> {
         let bound = self.delegated_type(*self.snapshot.node_types.get(&object)?)?;
-        let name = self.literal_name(member)?;
+        let name = self.called_member_name(member)?;
         let property = crate::hir::native::schema::property(self.snapshot, bound, &name)?;
         let native = self.node(property.declaration?).native.as_deref()?;
         let method = if write {
@@ -199,7 +199,7 @@ impl FuncBuilder<'_> {
         member: NodeId,
     ) -> Option<(TypeId, String)> {
         let bound = self.delegated_type(*self.snapshot.node_types.get(&object)?)?;
-        let name = self.literal_name(member)?;
+        let name = self.called_member_name(member)?;
         if crate::hir::native::schema::property(self.snapshot, bound, &name).is_some() {
             return None;
         }
@@ -222,7 +222,7 @@ impl FuncBuilder<'_> {
         value: NodeId,
     ) -> Option<(TypeId, String, bool)> {
         let bound = self.delegated_type(*self.snapshot.node_types.get(&object)?)?;
-        let name = self.literal_name(member)?;
+        let name = self.called_member_name(member)?;
         let assigned = *self.snapshot.node_types.get(&value)?;
         if crate::hir::native::pointer(self.snapshot, assigned).is_some() {
             let prefix = format!("_set_{name}_");
@@ -1009,14 +1009,13 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         object: NodeId,
-        member: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let (receiver, callee) =
-            self.super_accessor(&MemberKey::get(self.property_key(member)?))?;
+        let (receiver, callee) = self.super_accessor(&MemberKey::get(self.access_key(id, "")?))?;
         Some((|| {
+            self.evaluate_selected_member_key(id)?;
             let ty = self
                 .type_of(id)
                 .ok_or_else(|| self.unrepresentable(id, "a `super` getter"))?;
@@ -1140,33 +1139,40 @@ impl FuncBuilder<'_> {
         self.type_of(parameter)
     }
 
-    pub(super) fn super_setter_place(&mut self, object: NodeId, member: NodeId) -> Option<Place> {
+    pub(super) fn super_setter_place(
+        &mut self,
+        target: NodeId,
+        object: NodeId,
+    ) -> Option<Result<Place, Diagnostic>> {
         if self.kind_of(object) != Some(syntax::SUPER_KEYWORD) {
             return None;
         }
-        let (receiver, callee) =
-            self.super_accessor(&MemberKey::set(self.property_key(member)?))?;
+        let key = self.access_key(target, "")?;
+        let (receiver, callee) = self.super_accessor(&MemberKey::set(key.clone()))?;
         let getter = self
-            .super_accessor(&MemberKey::get(self.property_key(member)?))
+            .super_accessor(&MemberKey::get(key.clone()))
             .map(|(_, callee)| callee);
         let wants = match self.values[receiver.0 as usize].ty {
             HirType::Managed(ManagedType::Object(ty)) => self
-                .declared_type_of(ty, &self.property_key(member)?)
+                .declared_type_of(ty, &key)
                 .and_then(|declared| self.represent(declared)),
             _ => None,
         };
-        Some(Place::Setter {
-            object: Some(receiver),
-            callee,
-            getter,
-            wants,
-            // `super.x = v` reaches the base's implementation by name, and
-            // `super_accessor` built that name -- so the access node is only what the
-            // raise is tested at. A raising copy is not named here: a `super` accessor
-            // is the one shape where the implementation is chosen by the *base*, and
-            // `call_within` refuses a `try` over it for want of a copy to name.
-            at: self.node(member).parent.unwrap_or(member),
-        })
+        Some(
+            self.evaluate_selected_member_key(target)
+                .map(|()| Place::Setter {
+                    object: Some(receiver),
+                    callee,
+                    getter,
+                    wants,
+                    // `super.x = v` reaches the base's implementation by name, and
+                    // `super_accessor` built that name -- so the access node is only what the
+                    // raise is tested at. A raising copy is not named here: a `super` accessor
+                    // is the one shape where the implementation is chosen by the *base*, and
+                    // `call_within` refuses a `try` over it for want of a copy to name.
+                    at: target,
+                }),
+        )
     }
 
     /// `super.x` as an accessor: the receiver, and the base's implementation.

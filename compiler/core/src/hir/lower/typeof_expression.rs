@@ -218,6 +218,7 @@ impl FuncBuilder<'_> {
         // Evaluate the receiver, without constructing an identity-changing
         // wrapper for a read whose only observable answer is its kind.
         self.lower_expression(receiver)?;
+        self.evaluate_selected_member_key(self.through_parentheses(operand))?;
         Ok(Some(self.push(
             OpKind::ConstString("function".into()),
             HirType::Managed(ManagedType::String),

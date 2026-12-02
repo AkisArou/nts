@@ -227,7 +227,7 @@ impl FuncBuilder<'_> {
         let at = self.through_assertions(at);
         if self.ambient_member_kind(at).is_some()
             || self.ambient_key_namespace_export(at).is_some()
-            || self.ambient_key_class_receiver(at).is_some()
+            || self.bracket_class_receiver(at).is_some()
         {
             let chain: Vec<_> = self.value_receiver_chain(at).collect();
             let receiver = chain.last().copied().unwrap_or(at);
@@ -235,9 +235,7 @@ impl FuncBuilder<'_> {
                 self.read_constructor_binding(receiver, &reference)?;
             }
             for access in chain.into_iter().rev() {
-                if let Some(key) = self.computed_member_key(access) {
-                    self.lower_expression(key)?;
-                }
+                self.evaluate_selected_member_key(access)?;
             }
             return Ok(());
         }
@@ -488,6 +486,13 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_static_fields(&mut self, class: NodeId) -> Result<(), Diagnostic> {
         self.lower_ambient_heritage(class)?;
         if let Some(member) = self.member_named_at_run_time(class) {
+            if let Some(key) = self
+                .name_node(member)
+                .and_then(|name| self.children(name).first().copied())
+                && self.ambient_in_operand(key).is_some()
+            {
+                self.lower_expression(key)?;
+            }
             return Err(self.unsupported(member, "a member whose name the program computes"));
         }
         // **A static member named `prototype` throws before any of them runs**:

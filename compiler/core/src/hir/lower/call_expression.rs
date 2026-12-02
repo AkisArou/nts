@@ -258,7 +258,19 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_call(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         if let Some(callee) = self.children(id).first().copied() {
             self.check_value_identity(callee)?;
-            self.check_class_binding(callee)?;
+            // A namespace export may hold a closure. Its value read already
+            // evaluates the qualification, so only a direct call does it here.
+            if !self.computed_namespace_callee(callee) {
+                self.check_class_binding(callee)?;
+            }
+            if self.ambient_in_member_key(callee)
+                && self
+                    .children(callee)
+                    .first()
+                    .is_some_and(|&receiver| self.builtin_global_reference(receiver).is_some())
+            {
+                self.evaluate_selected_member_key(callee)?;
+            }
         }
         // `import(...)`: a call whose callee is the keyword, which nothing below
         // can name -- it read as "a computed callee", which is what 624 of the
@@ -319,20 +331,28 @@ impl FuncBuilder<'_> {
         if self.kind_of(callee_node) == Some(syntax::SUPER_KEYWORD) {
             return self.lower_super(id, "constructor", &arguments);
         }
-        if self.kind_of(callee_node) == Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+        if matches!(
+            self.kind_of(callee_node),
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+        ) {
             let parts = self.children(callee_node);
             if let [target, member] = parts.as_slice()
                 && self.kind_of(*target) == Some(syntax::SUPER_KEYWORD)
             {
-                let name = self.literal_name(*member).ok_or_else(|| {
-                    self.unsupported(*member, "a method whose name the program computes")
+                let key = self.required_access_key(callee_node, "")?;
+                let name = key.public_name().ok_or_else(|| {
+                    self.unsupported(*member, "a `super` method with a non-string key")
                 })?;
-                return self.lower_super(id, &name, &arguments);
+                self.evaluate_selected_member_key(callee_node)?;
+                return self.lower_super(id, name, &arguments);
             }
         }
 
         // The calls that are not calls, in one place.
-        if let Some(special) = self.lower_special_call(id, callee_node, &arguments) {
+        let computed_namespace = self.computed_namespace_callee(callee_node);
+        if !computed_namespace
+            && let Some(special) = self.lower_special_call(id, callee_node, &arguments)
+        {
             return special;
         }
 
@@ -351,20 +371,21 @@ impl FuncBuilder<'_> {
             && let Some(class_name) = self.declaring_class_name(callee)
         {
             let access = self.through_assertions(callee_node);
-            if self.ambient_in_member_key(access)
+            if self.computed_member_key(access).is_some()
                 && self.ambient_member_kind(access).is_none()
-                && self.ambient_key_class_receiver(access).is_none()
+                && self.bracket_class_receiver(access).is_none()
             {
                 return Err(self.unsupported(
                     access,
-                    "a static call through an erased ambient key without a named class receiver",
+                    "a static call with a computed key and no named class receiver",
                 ));
             }
             return self.lower_static_call(id, &class_name, callee, &arguments);
         }
 
         // `PropertySet.create()` — a runtime class's default constructor.
-        if let Some(activated) = self.activation_call(id, target, &arguments) {
+        if !computed_namespace && let Some(activated) = self.activation_call(id, target, &arguments)
+        {
             return activated;
         }
 
@@ -376,6 +397,9 @@ impl FuncBuilder<'_> {
             .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
             && let Some(function) = self.called_method(id)?
         {
+            if computed_namespace {
+                self.check_class_binding(callee_node)?;
+            }
             return self.lower_called_method(id, None, function, &arguments);
         }
 
@@ -425,6 +449,9 @@ impl FuncBuilder<'_> {
                 && !self.names_a_declared_function(callee_node))
         {
             return self.lower_closure_call(id, callee_node, &arguments);
+        }
+        if computed_namespace {
+            self.check_class_binding(callee_node)?;
         }
 
         let name = self.emitted_callee_name(declaration, callee_node)?;

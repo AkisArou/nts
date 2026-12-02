@@ -41,7 +41,6 @@ pub(super) struct AmbientConstructorOperand {
     at: NodeId,
     pub(super) reference: ReferencedValue,
     receiver: Option<Box<Self>>,
-    key: Option<NodeId>,
 }
 
 impl AmbientConstructorOperand {
@@ -169,13 +168,17 @@ impl FuncBuilder<'_> {
         if !self.ambient_in_member_key(access) {
             return None;
         }
+        self.bracket_class_receiver(access)
+    }
+
+    pub(super) fn bracket_class_receiver(&self, access: NodeId) -> Option<NodeId> {
+        self.computed_member_key(access)?;
         let receiver = *self.children(access).first()?;
-        if self.kind_of(receiver) != Some(syntax::IDENTIFIER) {
-            return None;
-        }
-        let symbol = self.denoted_symbol(self.node(receiver).symbol?);
-        let declaration = self.referenced_declaration(symbol)?;
-        (self.kind_of(declaration) == Some(syntax::CLASS_DECLARATION)).then_some(declaration)
+        let reference = self.referenced_value(receiver)?;
+        let declaration = self.referenced_declaration(reference.symbol)?;
+        self.kind_of(declaration)
+            .is_some_and(declares_a_class)
+            .then_some(declaration)
     }
 
     fn checked_member_symbol(&self, access: NodeId) -> Option<SymbolId> {
@@ -194,9 +197,7 @@ impl FuncBuilder<'_> {
                 .flatten();
         }
         let (receiver, _) = self.member_access_key(access)?;
-        if self.kind_of(receiver) == Some(syntax::IDENTIFIER)
-            && (self.names_a_namespace(receiver) || self.denotes_a_module(receiver))
-        {
+        if self.names_a_namespace(receiver) || self.denotes_a_module(receiver) {
             return self
                 .node(access)
                 .symbol
@@ -209,6 +210,15 @@ impl FuncBuilder<'_> {
         self.ambient_in_member_key(access)
             .then(|| self.namespace_export_symbol(access))
             .flatten()
+    }
+
+    pub(super) fn computed_namespace_callee(&self, access: NodeId) -> bool {
+        let access = self.through_assertions(access);
+        (self.ambient_member_kind(access) == Some(AmbientMemberKind::Namespace)
+            || self.ambient_key_namespace_export(access).is_some())
+            && self
+                .value_receiver_chain(access)
+                .any(|link| self.computed_member_key(link).is_some())
     }
 
     pub(super) fn computed_member_key(&self, access: NodeId) -> Option<NodeId> {
@@ -821,7 +831,7 @@ impl FuncBuilder<'_> {
 
     /// Find a recorded read anywhere in an operand, including callee, key,
     /// arguments and branches. A new syntax kind cannot hide a child read.
-    fn ambient_in_operand(&self, operand: NodeId) -> Option<NodeId> {
+    pub(super) fn ambient_in_operand(&self, operand: NodeId) -> Option<NodeId> {
         if self.snapshot.ambient_values.is_empty() {
             return None;
         }
@@ -868,7 +878,7 @@ impl FuncBuilder<'_> {
         if self.node(at).flags & syntax::NODE_FLAGS_OPTIONAL_CHAIN != 0 {
             return Err(unsupported("an optional chain"));
         }
-        let (reference, receiver, key) = match self.kind_of(at) {
+        let (reference, receiver) = match self.kind_of(at) {
             Some(
                 syntax::PARENTHESIZED_EXPRESSION
                 | syntax::NON_NULL_EXPRESSION
@@ -884,7 +894,7 @@ impl FuncBuilder<'_> {
             }
             Some(syntax::IDENTIFIER) => {
                 self.check_ambient_value(at)?;
-                (self.referenced_value(at), None, None)
+                (self.referenced_value(at), None)
             }
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
                 let children = self.children(at);
@@ -897,12 +907,7 @@ impl FuncBuilder<'_> {
                         "a member without an authenticated namespace export",
                     ));
                 };
-                let key = self.computed_member_key(at);
-                (
-                    self.reference_from_symbol(symbol),
-                    Some(Box::new(receiver)),
-                    key,
-                )
+                (self.reference_from_symbol(symbol), Some(Box::new(receiver)))
             }
             Some(syntax::THIS_KEYWORD) => return Err(unsupported("a `this` receiver")),
             Some(syntax::SUPER_KEYWORD) => return Err(unsupported("a `super` receiver")),
@@ -926,7 +931,6 @@ impl FuncBuilder<'_> {
             at,
             reference,
             receiver,
-            key,
         })
     }
 
@@ -937,9 +941,7 @@ impl FuncBuilder<'_> {
         if let Some(receiver) = &operand.receiver {
             self.read_ambient_constructor_operand(receiver)?;
         }
-        if let Some(key) = operand.key {
-            self.lower_expression(key)?;
-        }
+        self.evaluate_selected_member_key(operand.at)?;
         self.read_constructor_binding(operand.at, &operand.reference)
     }
 

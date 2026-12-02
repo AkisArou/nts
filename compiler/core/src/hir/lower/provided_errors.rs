@@ -2,8 +2,8 @@
 
 use super::{
     Absent, BinOp, Branch, Diagnostic, FuncBuilder, HirType, Layout, LayoutCollector, ManagedType,
-    NodeId, OpKind, Origin, Program, SemanticSnapshot, Terminator, TypeId, ValueId, provided,
-    syntax, type_bases,
+    NodeId, OpKind, Origin, Program, PropertyKey, SemanticSnapshot, Terminator, TypeId, ValueId,
+    provided, syntax, type_bases,
 };
 
 /// The runtime-provided errors by checker identity and by synthesized one, each
@@ -431,7 +431,10 @@ impl FuncBuilder<'_> {
     /// value -- an identifier, which lowers as the expression it is. The
     /// single-child guard is [`Self::literal_name`]'s reason one construct over:
     /// `{ a = 1 }` is three children and a destructuring *pattern*, not a literal.
-    fn option_initializers(&self, argument: NodeId) -> Option<Vec<(Option<String>, NodeId)>> {
+    fn option_initializers(
+        &self,
+        argument: NodeId,
+    ) -> Option<Vec<(NodeId, Option<PropertyKey>, NodeId)>> {
         if self.kind_of(argument) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
             return None;
         }
@@ -441,18 +444,11 @@ impl FuncBuilder<'_> {
             match self.kind_of(property) {
                 Some(syntax::PROPERTY_ASSIGNMENT) if parts.len() >= 2 => {
                     let name = parts.first().copied()?;
-                    found.push((self.literal_name(name), parts.last().copied()?));
+                    found.push((name, self.property_key(name), parts.last().copied()?));
                 }
                 Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) if parts.len() == 1 => {
                     let at = parts.first().copied()?;
-                    found.push((
-                        self.node(at)
-                            .text
-                            .as_ref()
-                            .and_then(|text| text.as_utf8())
-                            .map(str::to_owned),
-                        at,
-                    ));
+                    found.push((at, self.property_key(at), at));
                 }
                 _ => return None,
             }
@@ -653,8 +649,13 @@ impl FuncBuilder<'_> {
             // Each initializer runs, in order; the last `cause` is the one
             // installed, as a literal with a repeated key keeps the last.
             let mut cause = None;
-            for (key, value) in initializers {
-                if key.as_deref() == Some(crate::hir::builtin::CAUSE_FIELD) {
+            for (name, key, value) in initializers {
+                if let Some(key) = &key {
+                    self.evaluate_property_name(name, key)?;
+                }
+                if key.as_ref().and_then(PropertyKey::public_name)
+                    == Some(crate::hir::builtin::CAUSE_FIELD)
+                {
                     let lowered = self.lower_expecting(value, &HirType::Erased)?;
                     // Lowered as an erased value already, so this is the identity.
                     cause = Some(self.erased(lowered, Absent::Impossible, &origin));

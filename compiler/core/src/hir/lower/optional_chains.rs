@@ -1,8 +1,8 @@
 //! Preserve evaluation and short-circuiting across optional member, element, and call chains.
 
 use super::{
-    BlockId, Branch, Diagnostic, FuncBuilder, HirType, NodeId, OpKind, Terminator, TypeId,
-    TypeKind, ValueId, absence_of_member, callable_fields, readable_back, syntax,
+    BlockId, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator,
+    TypeId, TypeKind, ValueId, absence_of_member, callable_fields, readable_back, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -392,8 +392,7 @@ impl FuncBuilder<'_> {
         index: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         if let Some(&receiver) = self.chain_present.get(&id) {
-            let index = self.lower_expression(index)?;
-            return self.element_of(id, receiver, index);
+            return self.element_on_present(id, receiver, index);
         }
         if self.pending_chain(object) {
             return self.lower_chain(id);
@@ -403,8 +402,7 @@ impl FuncBuilder<'_> {
             // A receiver with no room for an absence is never absent, so this
             // is an ordinary read. TypeScript permits the shape and reports it
             // as unnecessary.
-            let index = self.lower_expression(index)?;
-            return self.element_of(id, receiver, index);
+            return self.element_on_present(id, receiver, index);
         };
         let present = self.present_of(object, receiver);
         self.lower_branching_value(
@@ -413,6 +411,24 @@ impl FuncBuilder<'_> {
             Branch::Absent,
             Branch::Element(receiver, index, present),
         )
+    }
+
+    pub(super) fn element_on_present(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        index: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        if matches!(
+            self.values[receiver.0 as usize].ty,
+            HirType::Managed(ManagedType::Object(_))
+        ) && let Some(name) = self.indexed_member_name(id, index)
+        {
+            super::access::named_key(self, id, index, name.clone(), false)?;
+            return self.member_of(id, receiver, &name);
+        }
+        let index = self.lower_expression(index)?;
+        self.element_of(id, receiver, index)
     }
 
     /// `f?.(x)`.
@@ -514,6 +530,15 @@ impl FuncBuilder<'_> {
         let Some(&callee_node) = self.children(id).first() else {
             return Err(self.unsupported(id, "an optional call with no callee"));
         };
+        // In `o?.[key]?.()`, the receiver passed as `this` belongs to the
+        // present arm of the access. Keep the call in that arm so the receiver
+        // is available and the absent arm skips both the key and the call.
+        if self.kind_of(callee_node) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            let links = self.chain_links(callee_node);
+            if !links.is_empty() {
+                return self.chain_step(id, &links);
+            }
+        }
         if let Some(result) = self.optional_method_call(id, callee_node)? {
             return Ok(result);
         }

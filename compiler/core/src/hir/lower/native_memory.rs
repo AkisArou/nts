@@ -1485,9 +1485,6 @@ impl FuncBuilder<'_> {
         let name = self
             .native_member_key(id, member)
             .ok_or_else(|| self.unsupported(id, "a computed native field name"))?;
-        if self.kind_of(id) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
-            self.lower_expression(member)?;
-        }
         self.native_field_place(id, pointer, &name)
     }
 
@@ -1620,7 +1617,7 @@ impl FuncBuilder<'_> {
             // key whose call was dropped is a side effect silently deleted, and
             // the layout is identical either way, so nothing else would notice.
             if kind == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
-                self.lower_expression(member)?;
+                self.lower_selected_public_key(member, &name)?;
             }
             self.native_field_address(id, pointer, &name)?
         };

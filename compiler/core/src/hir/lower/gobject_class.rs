@@ -1293,6 +1293,7 @@ impl FuncBuilder<'_> {
         let signal = self.constant_member_name(*name_node).ok_or_else(|| {
             self.unsupported(*name_node, "`emit` of a signal whose name is not a literal")
         })?;
+        self.lower_selected_public_key(*name_node, &signal)?;
         // The receiver's type as the method call has it: the declared `this`,
         // or the class the receiver is an instance of.
         let this_ty = with_this

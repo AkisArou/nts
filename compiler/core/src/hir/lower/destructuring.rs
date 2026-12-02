@@ -46,6 +46,14 @@ pub(super) enum Enumerated {
 }
 
 impl FuncBuilder<'_> {
+    fn lower_pattern_key(&mut self, property: NodeId) -> Result<super::PropertyKey, Diagnostic> {
+        let key = self
+            .property_key(property)
+            .ok_or_else(|| self.unsupported(property, "a computed property name"))?;
+        self.evaluate_property_name(property, &key)?;
+        Ok(key)
+    }
+
     /// Assign through a pattern written as a literal.
     ///
     /// The mirror of [`Self::bind_pattern`], and a separate function because
@@ -134,9 +142,8 @@ impl FuncBuilder<'_> {
             return Ok(absent);
         }
         Ok(if object {
-            if let Some(key) = self.property_key(property)
-                && let Some(read) = self.erased_cast_field_read(element, value, &key)?
-            {
+            let key = self.lower_pattern_key(property)?;
+            if let Some(read) = self.erased_cast_field_read(element, value, &key)? {
                 return Ok(read);
             }
             let HirType::Managed(ManagedType::Object(type_id)) =
@@ -145,9 +152,6 @@ impl FuncBuilder<'_> {
                 return Err(self.unsupported(element, "destructuring something with no fields"));
             };
             let layout = self.layout_of(element, type_id)?;
-            let key = self
-                .property_key(property)
-                .ok_or_else(|| self.unsupported(element, "a computed property name"))?;
             let name = key.to_string();
             if let Some(read) = self.interface_field_read(element, value, type_id, &key)? {
                 return Ok(read);
@@ -714,9 +718,8 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(element);
         let read = if object {
-            if let Some(key) = self.property_key(property)
-                && let Some(read) = self.erased_cast_field_read(element, value, &key)?
-            {
+            let key = self.lower_pattern_key(property)?;
+            if let Some(read) = self.erased_cast_field_read(element, value, &key)? {
                 return Ok(read);
             }
             // **`length` off an array, in an object pattern.**
@@ -729,7 +732,7 @@ impl FuncBuilder<'_> {
             // array can also name numeric keys (`{ 0: x }`), which is a
             // different read and stays refused rather than guessed at.
             if let HirType::Managed(ManagedType::Array(_)) = self.values[value.0 as usize].ty
-                && self.literal_name(property).as_deref() == Some("length")
+                && key.public_name() == Some("length")
             {
                 return Ok(self.push(OpKind::Length(value), HirType::NUMBER, origin));
             }
@@ -739,9 +742,6 @@ impl FuncBuilder<'_> {
                 return Err(self.unsupported(element, "destructuring something with no fields"));
             };
             let layout = self.layout_of(element, type_id)?;
-            let key = self
-                .property_key(property)
-                .ok_or_else(|| self.unsupported(element, "a computed property name"))?;
             let name = key.to_string();
             if let Some(read) = self.interface_field_read(element, value, type_id, &key)? {
                 return Ok(read);

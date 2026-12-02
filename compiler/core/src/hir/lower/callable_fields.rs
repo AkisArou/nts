@@ -226,6 +226,7 @@ impl FuncBuilder<'_> {
                         projection.object,
                         projection.member,
                         &arguments,
+                        None,
                     );
                     self.callee_signature = outer;
                     result

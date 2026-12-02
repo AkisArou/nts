@@ -46,11 +46,21 @@ pub(super) fn named_key(
     access: NodeId,
     member: NodeId,
     name: String,
+    describe_symbol: bool,
 ) -> Result<Key, Diagnostic> {
-    if builder.kind_of(access) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
-        && builder.type_of(member) == Some(HirType::Managed(ManagedType::Symbol))
-    {
-        return Ok(Key::Index(builder.lower_expression(member)?, member));
+    if builder.kind_of(access) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+        let value = if builder.type_of(member) == Some(HirType::Managed(ManagedType::Symbol)) {
+            if describe_symbol || builder.ambient_in_member_key(access) {
+                Some(builder.lower_expression(member)?)
+            } else {
+                None
+            }
+        } else {
+            builder.lower_selected_public_key(member, &name)?
+        };
+        if let Some(value) = value {
+            return Ok(Key::Index(value, member));
+        }
     }
     Ok(Key::Name(name))
 }
@@ -438,7 +448,7 @@ impl FuncBuilder<'_> {
         // of one is exactly this substitution, and a plain `enum` differs only
         // in also emitting a reverse-mapping object, which nothing in a
         // compiled program can reach without `Colour[n]`.
-        if let Some(folded) = self.folded_enum_member(id) {
+        if let Some(folded) = self.folded_enum_member(id)? {
             return Ok(folded);
         }
         let children = self.children(id);
@@ -484,7 +494,7 @@ impl FuncBuilder<'_> {
         // rebuilt here, so which class a `super` resolves to is decided in one
         // place: that function already walks to the base, handles a receiver
         // that is a view, and names the owner from the hierarchy.
-        if let Some(read) = self.super_getter_read(id, *object, *member) {
+        if let Some(read) = self.super_getter_read(id, *object) {
             return read;
         }
         // **A binding's property on a handle** -- `label.label` -- which is
@@ -502,14 +512,14 @@ impl FuncBuilder<'_> {
         // a real closure over the promise and this says so, rather than falling
         // through to a message about a layout with no `resolve` field in it.
         if self.names_a_promise_capability(*object) {
-            match self
-                .node(*member)
-                .text
-                .as_ref()
-                .and_then(|text| text.as_utf8())
-            {
-                Some("promise") => return self.lower_expression(*object),
+            match self.called_member_name(*member).as_deref() {
+                Some("promise") => {
+                    let promise = self.lower_expression(*object)?;
+                    self.evaluate_selected_member_key(id)?;
+                    return Ok(promise);
+                }
                 Some(name @ ("resolve" | "reject")) => {
+                    self.evaluate_selected_member_key(id)?;
                     return Err(self.unsupported(
                         id,
                         &format!(
@@ -619,8 +629,7 @@ impl FuncBuilder<'_> {
         // failing test files in `stream`, 59 of them stopping at
         // `Readable is not a constructor`.
         let member_name = self
-            .indexed_member_name(id, *member)
-            .or_else(|| self.literal_name(*member))
+            .called_member_name(*member)
             .ok_or_else(|| self.unsupported(id, "a computed property name"))?;
 
         // The constants `Math` and `Number` hold, taken before the object is
@@ -632,13 +641,16 @@ impl FuncBuilder<'_> {
             for binding in global.bindings {
                 self.check_initialized(*object, binding)?;
             }
+            if self.kind_of(id) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+                self.lower_selected_public_key(*member, &member_name)?;
+            }
             let origin = self.origin(id);
             return Ok(self.push(OpKind::ConstFloat(constant), HirType::NUMBER, origin));
         }
 
         let (value, guard) = access::receiver(self, *object)?;
+        let key = access::named_key(self, id, *member, member_name.clone(), guard.is_some())?;
         if let Some(guard) = guard {
-            let key = access::named_key(self, id, *member, member_name.clone())?;
             access::require(self, id, &guard, &key, false)?;
         }
         self.member_of(id, value, &member_name)

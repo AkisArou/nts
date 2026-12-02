@@ -49,7 +49,7 @@ impl FuncBuilder<'_> {
         {
             let (receiver_node, member) = (*receiver_node, *member);
             if let Some(&receiver) = self.chain_present.get(&callee_node) {
-                return self.lower_method_on(id, receiver, receiver_node, member, arguments);
+                return self.lower_method_on(id, receiver, receiver_node, member, arguments, None);
             }
             if self.pending_chain(receiver_node) {
                 return self.lower_chain(id);
@@ -73,18 +73,11 @@ impl FuncBuilder<'_> {
         // A static operation of a class a binding implements, before the class
         // is read as a value: lib.dom's `URL` has no value here to read.
         if let Some(function) = self.delegated_static(receiver_node, member) {
+            self.evaluate_selected_member_key(callee_node)?;
             return self.lower_delegated_call(id, function, arguments);
         }
         let (receiver, guard) = access::receiver(self, receiver_node)?;
-        if let Some(guard) = guard {
-            let key = self
-                .indexed_member_name(callee_node, member)
-                .or_else(|| self.literal_name(member))
-                .ok_or_else(|| self.unsupported(callee_node, "a computed property name"))?;
-            let key = access::named_key(self, callee_node, member, key)?;
-            access::require(self, callee_node, &guard, &key, false)?;
-        }
-        self.lower_method_on(id, receiver, receiver_node, member, arguments)
+        self.lower_method_on(id, receiver, receiver_node, member, arguments, guard)
     }
 
     /// `a?.b(...)` -- the receiver's absence short-circuits the whole call.
@@ -106,7 +99,7 @@ impl FuncBuilder<'_> {
             // A receiver with no room for an absence is never absent, so this is
             // an ordinary method call. TypeScript permits the shape and reports
             // it as unnecessary.
-            return self.lower_method_on(id, receiver, receiver_node, member, arguments);
+            return self.lower_method_on(id, receiver, receiver_node, member, arguments, None);
         };
         let present = self.present_of(receiver_node, receiver);
         self.lower_branching_value(
@@ -214,7 +207,19 @@ impl FuncBuilder<'_> {
         receiver_node: NodeId,
         member: NodeId,
         arguments: &[NodeId],
+        guard: Option<access::Guard>,
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(callee) = self.node(member).parent
+            && (guard.is_some() || self.kind_of(callee) == Some(syntax::ELEMENT_ACCESS_EXPRESSION))
+        {
+            let name = self
+                .called_member_name(member)
+                .ok_or_else(|| self.unsupported(callee, "a computed property name"))?;
+            let key = access::named_key(self, callee, member, name, guard.is_some())?;
+            if let Some(guard) = guard {
+                access::require(self, callee, &guard, &key, false)?;
+            }
+        }
         // A method a binding declares on a C handle -- a boxed record's box
         // among them: the C function itself, or one of the program's own
         // functions that `@ntsCall` names.

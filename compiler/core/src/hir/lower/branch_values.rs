@@ -761,7 +761,7 @@ impl FuncBuilder<'_> {
                     None => receiver,
                 };
                 let arguments = self.arguments_of(id);
-                self.lower_method_on(id, receiver, receiver_node, member, &arguments)
+                self.lower_method_on(id, receiver, receiver_node, member, &arguments, None)
             }
             Branch::Element(receiver, index, present) => {
                 // Here and not before the branch, for the reason above.
@@ -772,8 +772,7 @@ impl FuncBuilder<'_> {
                     }
                     None => receiver,
                 };
-                let index = self.lower_expression(index)?;
-                self.element_of(id, receiver, index)
+                self.element_on_present(id, receiver, index)
             }
             Branch::ArrayElement {
                 array,

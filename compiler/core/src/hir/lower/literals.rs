@@ -324,10 +324,13 @@ impl FuncBuilder<'_> {
     /// identical `Literal(String("s"))` type it gives the literal `"s"` -- so
     /// this is `lower_string` reading its text from the same place, and the two
     /// share an interned constant rather than each getting one.
-    pub(super) fn folded_enum_member(&mut self, id: NodeId) -> Option<ValueId> {
-        let member = self.enum_member(id)?;
+    pub(super) fn folded_enum_member(&mut self, id: NodeId) -> Result<Option<ValueId>, Diagnostic> {
+        let Some(member) = self.enum_member(id) else {
+            return Ok(None);
+        };
+        self.evaluate_selected_member_key(id)?;
         let origin = self.origin(id);
-        Some(match member {
+        Ok(Some(match member {
             EnumMember::Number(value) => {
                 self.push(OpKind::ConstFloat(value), HirType::NUMBER, origin)
             }
@@ -336,7 +339,7 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::String),
                 origin,
             ),
-        })
+        }))
     }
 
     pub(super) fn enum_reverse_member(
@@ -368,11 +371,15 @@ impl FuncBuilder<'_> {
         // plain `1` written at the access has no entry, and `Colour[1]`
         // reported itself as a computed index.
         let Some(wanted) = self.constant_value(index, &rustc_hash::FxHashMap::default()) else {
+            if self.ambient_in_member_key(id) {
+                self.lower_expression(index)?;
+            }
             return Err(self.unsupported(
                 id,
                 "an enum's reverse mapping at a computed index, which is `undefined` for a value no member has",
             ));
         };
+        self.lower_selected_public_key(index, &crate::number::to_js_string(wanted))?;
         let declarations = record.declarations.clone();
         for declaration in declarations {
             // TypeScript's own numbering: a member with an initializer takes it,

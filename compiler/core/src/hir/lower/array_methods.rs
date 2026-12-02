@@ -171,7 +171,7 @@ impl FuncBuilder<'_> {
         // A member named by a **string** is a forward lookup, and the checker has
         // already folded it -- so it is asked before the reverse mapping, whose
         // index is a value rather than a name.
-        if let Some(folded) = self.folded_enum_member(id) {
+        if let Some(folded) = self.folded_enum_member(id)? {
             return Ok(folded);
         }
         if let Some(name) = self.enum_reverse_member(id)? {
@@ -179,6 +179,9 @@ impl FuncBuilder<'_> {
         }
         if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
             || self.ambient_key_namespace_export(id).is_some()
+            || self.children(id).first().is_some_and(|&receiver| {
+                self.ambient_in_member_key(id) && self.builtin_global_reference(receiver).is_some()
+            })
             || self.names_a_property(id)
         {
             return self.lower_property_access(id);
@@ -465,6 +468,9 @@ impl FuncBuilder<'_> {
             ) | HirType::NativePointer(_)
         ) && !self.erased_but_proven_an_array(id, array_value)
         {
+            if self.ambient_in_member_key(id) {
+                self.lower_expression(*index)?;
+            }
             return Err(self.not_an_array(id));
         }
         let index_value = if property_keys::string_record(self, array_value) {

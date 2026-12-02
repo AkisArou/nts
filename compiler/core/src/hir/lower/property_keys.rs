@@ -406,7 +406,7 @@ impl FuncBuilder<'_> {
         let (object, member) = (*parts.first()?, *parts.last()?);
         let key = match self.kind_of(access)? {
             syntax::PROPERTY_ACCESS_EXPRESSION => self.property_key(member)?,
-            syntax::ELEMENT_ACCESS_EXPRESSION => self.expression_key(member)?,
+            syntax::ELEMENT_ACCESS_EXPRESSION => self.checked_expression_key(member)?,
             _ => return None,
         };
         Some((object, key))
@@ -590,6 +590,144 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// An emitted literal, possibly reached through immutable bindings. The
+    /// checked singleton used for layout selection says nothing about whether
+    /// evaluating its expression can run code or read an erased declaration.
+    fn proven_member_name(&self, mut at: NodeId) -> Option<String> {
+        let mut visited = rustc_hash::FxHashSet::default();
+        loop {
+            at = self.through_assertions(at);
+            match self.kind_of(at)? {
+                syntax::STRING_LITERAL | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                    return self
+                        .literal_name(at)
+                        .or_else(|| self.constant_member_name(at));
+                }
+                syntax::NUMERIC_LITERAL => return self.numeric_member_name(at),
+                syntax::IDENTIFIER => {}
+                _ => return None,
+            }
+            if self.snapshot.ambient_values.contains_key(&at) {
+                return None;
+            }
+            let symbol = self.denoted_symbol(self.node(at).symbol?);
+            if !visited.insert(symbol)
+                || self.module.unsupported.contains_key(&symbol.0)
+                || self.initialization.guards(at, symbol.0)
+                || self.initialization.guards_capture(at, symbol.0)
+                || self
+                    .initialization
+                    .uninitialized_local(at, symbol.0)
+                    .is_some()
+            {
+                return None;
+            }
+            let [declaration] = self
+                .snapshot
+                .symbols
+                .get(symbol.0 as usize)?
+                .declarations
+                .as_slice()
+            else {
+                return None;
+            };
+            if self.kind_of(*declaration)? != syntax::VARIABLE_DECLARATION
+                || self.declaration_kind(*declaration) != nts_semantic_schema::VariableKind::Const
+            {
+                return None;
+            }
+            let name = self.name_node(*declaration)?;
+            at = super::declaration_initializer(&self.children(*declaration), name, |node| {
+                self.kind_of(node)
+            })?;
+        }
+    }
+
+    /// Evaluate a key before using a statically selected slot. A literal proof
+    /// can remove the read. Otherwise keep its effects and guard the slot with
+    /// the actual key, so an unchecked assertion cannot select another member.
+    pub(super) fn lower_selected_public_key(
+        &mut self,
+        key: NodeId,
+        name: &str,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        if self.proven_member_name(key).as_deref() == Some(name) {
+            return Ok(None);
+        }
+        let value = self.lower_expression(key)?;
+        if !matches!(
+            self.values[value.0 as usize].ty,
+            HirType::Managed(ManagedType::String) | HirType::Float { .. } | HirType::Int { .. }
+        ) {
+            return Err(self.unsupported(
+                key,
+                "a selected property key without a string or number value",
+            ));
+        }
+        let actual = self.as_string(key, value)?;
+        let origin = self.origin(key);
+        let expected = self.push(
+            OpKind::ConstString(name.to_owned().into()),
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        );
+        let mismatch = self.push(
+            OpKind::Binary {
+                op: BinOp::Ne,
+                lhs: actual,
+                rhs: expected,
+            },
+            HirType::Bool,
+            origin,
+        );
+        self.stop_when(
+            key,
+            mismatch,
+            &format!("a computed key that differs from the selected property `{name}`"),
+        );
+        Ok(Some(value))
+    }
+
+    /// Evaluate the bracket on a direct reference whose receiver is already read.
+    pub(super) fn evaluate_selected_member_key(
+        &mut self,
+        access: NodeId,
+    ) -> Result<(), Diagnostic> {
+        if let Some(key) = self.computed_member_key(access) {
+            if let Some(PropertyKey::Name(name)) = self.checked_expression_key(key) {
+                self.lower_selected_public_key(key, &name)?;
+            } else {
+                self.lower_expression(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluate_property_name(
+        &mut self,
+        syntax: NodeId,
+        property: &PropertyKey,
+    ) -> Result<(), Diagnostic> {
+        if self.kind_of(syntax) == Some(syntax::COMPUTED_PROPERTY_NAME)
+            && let Some(&key) = self.children(syntax).first()
+        {
+            if let PropertyKey::Name(name) = property {
+                self.lower_selected_public_key(key, name)?;
+            } else if self.ambient_in_operand(key).is_some() {
+                self.lower_expression(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn elidable_property_name(&self, name: NodeId, selected: &str) -> bool {
+        self.kind_of(name) != Some(syntax::COMPUTED_PROPERTY_NAME)
+            || self
+                .children(name)
+                .first()
+                .is_some_and(|&key| self.proven_member_name(key).as_deref() == Some(selected))
+    }
+
     /// Which child of a declaration is spelling its name.
     ///
     /// A declaration's children are its name, its parameters, its return
@@ -641,12 +779,14 @@ impl FuncBuilder<'_> {
                     .and_then(|text| text.as_utf8())
                     .map(str::to_owned)?,
             )),
-            syntax::COMPUTED_PROPERTY_NAME => self.expression_key(*self.children(node).first()?),
+            syntax::COMPUTED_PROPERTY_NAME => {
+                self.checked_expression_key(*self.children(node).first()?)
+            }
             _ => self.literal_name(node).map(PropertyKey::Name),
         }
     }
 
-    fn expression_key(&self, expression: NodeId) -> Option<PropertyKey> {
+    pub(super) fn checked_expression_key(&self, expression: NodeId) -> Option<PropertyKey> {
         if let Some(ty) = self.snapshot.node_types.get(&expression)
             && matches!(
                 self.snapshot.types.get(ty.0 as usize)?.kind,
@@ -672,7 +812,7 @@ impl FuncBuilder<'_> {
             Some(syntax::ELEMENT_ACCESS_EXPRESSION) => self
                 .children(at)
                 .last()
-                .and_then(|index| self.expression_key(*index)),
+                .and_then(|index| self.checked_expression_key(*index)),
             _ => Some(PropertyKey::Name(public_fallback.to_owned())),
         }
     }
@@ -733,27 +873,24 @@ impl FuncBuilder<'_> {
     /// Through the node's parent because a call path holds the *call*, and the
     /// access whose index this is sits between them.
     pub(super) fn called_member_name(&self, member: NodeId) -> Option<String> {
-        self.node(member)
-            .parent
-            .and_then(|access| self.indexed_member_name(access, member))
-            .or_else(|| self.literal_name(member))
+        if let Some(access) = self.node(member).parent
+            && self.kind_of(access) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+        {
+            return self.indexed_member_name(access, member);
+        }
+        self.literal_name(member)
     }
 
     pub(super) fn indexed_member_name(&self, id: NodeId, index: NodeId) -> Option<String> {
         if self.kind_of(id) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
             return None;
         }
-        let ty = self.snapshot.node_types.get(&index)?;
-        let record = self.snapshot.types.get(ty.0 as usize)?;
-        match &record.kind {
-            TypeKind::Literal(LiteralValue::String(text)) => text.as_utf8().map(str::to_owned),
-            TypeKind::Literal(LiteralValue::Number(value)) => Some(format!("{value}")),
-            #[expect(
-                clippy::match_same_arms,
-                reason = "keep audited semantic type variants explicit"
-            )]
-            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
-            _ => None,
+        match self.checked_expression_key(index)? {
+            PropertyKey::Name(name) => Some(name),
+            // The description is for dispatch diagnostics. The layout uses
+            // the semantic symbol identity in `access_key`.
+            PropertyKey::Symbol(_) => self.literal_name(index),
+            PropertyKey::Private(_) => None,
         }
     }
 
@@ -774,7 +911,13 @@ impl FuncBuilder<'_> {
         let Some(record) = self.snapshot.types.get(ty.0 as usize) else {
             return false;
         };
-        matches!(&record.kind, TypeKind::Literal(_) | TypeKind::UniqueSymbol)
+        match &record.kind {
+            TypeKind::UniqueSymbol => self.ambient_in_operand(index).is_none(),
+            TypeKind::Literal(_) => self
+                .proven_member_name(index)
+                .is_some_and(|name| self.constant_member_name(index).as_deref() == Some(&name)),
+            _ => false,
+        }
     }
 
     /// A private name used as an `in` key, which is a key this compiler can see
@@ -907,9 +1050,10 @@ impl FuncBuilder<'_> {
         match self.kind_of(id) {
             Some(syntax::PROPERTY_ASSIGNMENT) => {
                 let children = self.children(id);
-                let [_, initializer] = children.as_slice() else {
+                let [name, initializer] = children.as_slice() else {
                     return Err(self.unsupported(id, "a property of unexpected shape"));
                 };
+                self.evaluate_property_name(*name, &text)?;
                 let value = match want {
                     Some(want) => self.lower_expecting(*initializer, want)?,
                     None => self.lower_expression(*initializer)?,

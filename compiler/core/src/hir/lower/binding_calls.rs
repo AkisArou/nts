@@ -511,7 +511,7 @@ impl FuncBuilder<'_> {
                     })
                     .flatten()
             })?;
-        let member = self.literal_name(member)?;
+        let member = self.called_member_name(member)?;
         let function = nts_semantic_schema::binding::declared_in(
             self.snapshot,
             module,
@@ -889,7 +889,11 @@ impl FuncBuilder<'_> {
             let [name, value] = self.children(property)[..] else {
                 return None;
             };
-            members.push((self.literal_name(name)?, value));
+            let selected = self.literal_name(name)?;
+            if !self.elidable_property_name(name, &selected) {
+                return None;
+            }
+            members.push((selected, value));
         }
         let at = |name: &str| tail.iter().position(|parameter| parameter.name == name);
         let positions = members

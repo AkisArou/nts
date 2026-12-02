@@ -411,8 +411,7 @@ impl FuncBuilder<'_> {
                             || self
                                 .read_type(*object)
                                 .is_some_and(|ty| self.hierarchy.cast_faces.contains(&ty)))
-                        && self.names_one_member(*index)
-                        && self.literal_name(*index).is_some()
+                        && self.checked_expression_key(*index).is_some()
                 }
                 _ => false,
             },
@@ -447,11 +446,12 @@ impl FuncBuilder<'_> {
                 property_keys::Action::Has,
             ));
         }
-        let Some(wanted) = self.literal_name(key) else {
+        let Some(wanted) = self.constant_member_name(key) else {
             // A computed key is a question about a *value*, and a layout cannot
             // answer it. Named rather than guessed.
             return Err(self.unsupported(key, "`Object.hasOwn` with a key the program computes"));
         };
+        self.lower_selected_public_key(key, &wanted)?;
         // An **optional** property is answered from the header, exactly as `"k"
         // in o` is. `own_names` refuses on one -- rightly, while a layout was
         // the only thing to ask -- so this asks the value first and falls
@@ -1027,13 +1027,7 @@ impl FuncBuilder<'_> {
         // `#private` member can answer it. `#m in o` is the ergonomic brand
         // check; `"#m" in o` asks for a string-keyed property of that name, and
         // a `#private` member is not one. See [`Self::declares`].
-        let brand = self.private_name_key(lhs).is_some();
-        let Some(key) = self.private_name_key(lhs).or_else(|| self.literal_key(lhs)) else {
-            return Err(self.unsupported(
-                lhs,
-                "an `in` whose key is not a literal the compiler can see",
-            ));
-        };
+        let (key, brand) = self.membership_key(lhs)?;
         let Some(ty) = self.snapshot.node_types.get(&rhs).copied() else {
             return Err(self.unsupported(rhs, "an `in` on a value with no type"));
         };
@@ -1184,6 +1178,20 @@ impl FuncBuilder<'_> {
             return self.in_by_presence(id, rhs, &members, &optional, &key);
         }
         self.in_over_the_arms(id, rhs, &members, declaring, &origin)
+    }
+
+    fn membership_key(&mut self, node: NodeId) -> Result<(String, bool), Diagnostic> {
+        if let Some(key) = self.private_name_key(node) {
+            return Ok((key, true));
+        }
+        let key = self.literal_key(node).ok_or_else(|| {
+            self.unsupported(
+                node,
+                "an `in` whose key is not a literal the compiler can see",
+            )
+        })?;
+        self.lower_selected_public_key(node, &key)?;
+        Ok((key, false))
     }
 
     /// `in` on a receiver with an interface arm, or `None` where every arm is
@@ -1566,6 +1574,7 @@ impl FuncBuilder<'_> {
                 "`hasOwnProperty` whose key is not a literal the compiler can see",
             ));
         };
+        self.lower_selected_public_key(*argument, &key)?;
         let ty = crate::hir::generics::concrete(self.snapshot, type_id);
         let properties = match self.snapshot.types.get(ty.0 as usize).map(|it| &it.kind) {
             Some(TypeKind::Object { properties }) => properties.clone(),
