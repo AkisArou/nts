@@ -771,7 +771,7 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
     Signature {
         name: "nts_census_frame",
         returns: "void",
-        params: &["i32", "i64", "i32"],
+        params: &["ptr", "i32", "i64", "i32"],
         attributes: &[],
     },
     Signature {

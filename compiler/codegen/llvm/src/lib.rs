@@ -43,6 +43,7 @@
 mod aggregate;
 mod com;
 mod entry_parameters;
+mod frames;
 mod gobject;
 /// Product support declarations checked by the runtime-call constructor.
 pub use gobject::SUPPORT_SIGNATURES as GOBJECT_SUPPORT_SIGNATURES;
@@ -2281,7 +2282,6 @@ fn suspension(
                 None => vec![task],
             };
             [
-                format!("{out}.task = alloca %struct.NtsTask, align 8"),
                 format!(
                     "store ptr {}, ptr {out}.task{}",
                     program.source_function(resume),
@@ -4034,40 +4034,6 @@ fn frame_units(func: &Func, value: ValueId) -> Option<u32> {
 /// rounds as the caller likes: it ran off the end of the stack and died of
 /// signal 11, and it took a change that placed *more* objects in frames to
 /// reach it.
-fn frame_storage(program: &Program, func: &Func) -> Vec<String> {
-    func.values
-        .iter()
-        .enumerate()
-        .filter_map(|(at, op)| {
-            let out = name(ValueId(u32::try_from(at).unwrap_or(0)));
-            match op.kind {
-                OpKind::Call {
-                    frame: Some(units), ..
-                } => Some(one_frame(&out, units)),
-                // A block's frame slot: see `OpKind::NativeBlock`.
-                OpKind::NativeBlock { .. } => {
-                    Some(format!("{out}.block = alloca %nts.block, align 8"))
-                }
-                // A reaction's task, which `nts_callback_task` fills and
-                // `nts_promise_subscribe` copies out of before it returns -- so one
-                // slot per site is enough, and a `.then` in a loop does not take
-                // another 24 bytes of stack every iteration.
-                OpKind::PromiseSubscribe { .. } => {
-                    Some(format!("{out}.task = alloca %struct.NtsTask, align 8"))
-                }
-                OpKind::ObjectNew { frame: true } => {
-                    let placed = object_placement(program, &op.ty)?;
-                    Some(format!(
-                        "{out}.frame = alloca i8, i64 {}, align {}",
-                        placed.size, placed.align
-                    ))
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 /// Where an object type's fields sit, for the two places that need it.
 fn object_placement(program: &Program, ty: &HirType) -> Option<nts_core::hir::layout::Placement> {
     let HirType::Managed(nts_core::hir::ManagedType::Object(id)) = ty else {
@@ -4078,14 +4044,6 @@ fn object_placement(program: &Program, ty: &HirType) -> Option<nts_core::hir::la
         .iter()
         .find(|layout| layout.types.contains(id))?;
     nts_core::hir::layout::place(&layout.fields)
-}
-
-fn one_frame(out: &str, units: u32) -> String {
-    let bytes = string_frame_bytes(units);
-    format!(
-        "{out}.frame = alloca i8, i64 {bytes}, align {}",
-        nts_core::hir::layout::POINTER
-    )
 }
 
 fn string_frame_bytes(units: u32) -> u64 {
@@ -4502,16 +4460,21 @@ fn function(
         }
     }
     prologue.extend(optional::scratch(func, platform)?);
-    prologue.extend(frame_storage(program, func));
+    let mut frames = frames::prologue(program, func);
+    for slot in &frames {
+        slot.declare(func, platform, &mut prologue)?;
+    }
     prologue.extend(native::stack_arguments(func, platform));
-    prologue.extend(native_memory::stack_storage(func, platform));
+    for slot in frames::native_storage(program, func, platform) {
+        slot.declare(func, platform, &mut prologue)?;
+        frames.push(slot);
+    }
     prologue.extend(indirect::scratch(platform));
     if program.census.is_some() {
         prologue.push(format!(
             "%census.scope = {}",
             census_scope(func, platform, "0")?
         ));
-        prologue.extend(census_frames(program, func, platform, true)?);
     }
     let public = program.source_symbols.is_public(&func.name);
     if !uses_optional_abi {
@@ -4547,9 +4510,10 @@ fn function(
     // Rendering first is what makes the answer available: a successor may be
     // emitted before its predecessor (any back edge), so the exit label cannot
     // be discovered while writing in order.
-    let mut rendered: Vec<Vec<String>> = Vec::with_capacity(func.blocks.len());
+    let mut rendered = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
         let mut lines = Vec::new();
+        let mut suspension_slots = Vec::new();
         for value in &block.ops {
             let line = operation(program, cycles, func, *value, platform, templates, pool)?;
             if !line.is_empty() {
@@ -4559,13 +4523,27 @@ fn function(
                 if sites != 0 {
                     lines.push(census_scope(func, platform, &sites.to_string())?);
                 }
+                if matches!(func.value(*value).kind, OpKind::Suspend { .. }) {
+                    let slot = frames::Slot::task(*value, program.census.is_some());
+                    slot.declare(func, platform, &mut lines)?;
+                    suspension_slots.push(slot);
+                }
                 lines.push(line);
                 if sites != 0 {
                     lines.push(census_scope(func, platform, "0")?);
                 }
             }
         }
-        rendered.push(lines);
+        if program.census.is_some()
+            && !suspension_slots.is_empty()
+            && !matches!(block.terminator, Terminator::Return(_))
+        {
+            return Err(refuse(
+                func,
+                "a suspension task must leave its frame at a return",
+            ));
+        }
+        rendered.push((lines, suspension_slots));
     }
     let exits: Vec<String> = func
         .blocks
@@ -4574,6 +4552,7 @@ fn function(
         .map(|(index, _)| {
             let id = BlockId(u32::try_from(index).unwrap_or(0));
             rendered[index]
+                .0
                 .iter()
                 .flat_map(|line| line.split('\n'))
                 .filter_map(|line| {
@@ -4610,12 +4589,15 @@ fn function(
             }
             let _ = writeln!(out, "  {} = phi {ty} {}", name(*param), incoming.join(", "));
         }
-        for line in &rendered[index] {
+        let (lines, suspension_slots) = &rendered[index];
+        for line in lines {
             let _ = writeln!(out, "  {line}");
         }
         if program.census.is_some() && matches!(block.terminator, Terminator::Return(_)) {
-            for line in census_frames(program, func, platform, false)? {
-                let _ = writeln!(out, "  {line}");
+            for slot in suspension_slots.iter().chain(&frames) {
+                if let Some(line) = slot.release(func, platform)? {
+                    let _ = writeln!(out, "  {line}");
+                }
             }
             let _ = writeln!(out, "  {}", census_scope(func, platform, "%census.scope")?);
         }
@@ -4643,63 +4625,6 @@ fn census_scope(func: &Func, platform: Platform, value: &str) -> Result<String, 
         "nts_census_site",
         &[Operand::new("i64", value)],
     )
-}
-
-fn census_frames(
-    program: &Emission<'_>,
-    func: &Func,
-    platform: Platform,
-    entering: bool,
-) -> Result<Vec<String>, Diagnostic> {
-    let Some(census) = program.census else {
-        return Ok(Vec::new());
-    };
-    func.blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .filter_map(|&value| {
-            let op = func.value(value);
-            let (site, bytes) = match op.kind {
-                OpKind::Call {
-                    frame: Some(units), ..
-                } => (
-                    census.operation(func, value).result,
-                    string_frame_bytes(units).to_string(),
-                ),
-                OpKind::ObjectNew { frame: true } => (
-                    census.operation(func, value).result,
-                    object_placement(program, &op.ty)?.size.to_string(),
-                ),
-                OpKind::NativeLocal { count } => {
-                    let HirType::NativePointer(element) = &op.ty else {
-                        return None;
-                    };
-                    let shape = nts_core::hir::layout::native_shape(element, platform.abi)?;
-                    (0, (u64::from(shape.size) * u64::from(count)).to_string())
-                }
-                OpKind::NativeBlock { .. } => (
-                    0,
-                    "ptrtoint (ptr getelementptr (%nts.block, ptr null, i32 1) to i64)".to_owned(),
-                ),
-                OpKind::PromiseSubscribe { .. } => (
-                    0,
-                    "ptrtoint (ptr getelementptr (%struct.NtsTask, ptr null, i32 1) to i64)"
-                        .to_owned(),
-                ),
-                _ => return None,
-            };
-            Some(runtime_call::call(
-                Site::function(func),
-                platform,
-                "nts_census_frame",
-                &[
-                    Operand::new("i32", site.to_string()),
-                    Operand::new("i64", bytes),
-                    Operand::new("i32", u32::from(entering).to_string()),
-                ],
-            ))
-        })
-        .collect()
 }
 
 /// The entry C calls an exported function through where C passes one of its

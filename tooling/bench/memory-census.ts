@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { activeCommand, COMPILE_CPU_BOUND_SECONDS } from "../gate/active-command.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
+import { assertCensusFrameSlots } from "./census-frames.ts";
 
 export const MEMORY_CENSUS_BENCHMARKS = [
   "array-copying-methods", "cyclic-churn", "immutable-update",
@@ -12,6 +13,7 @@ export const MEMORY_CENSUS_BENCHMARKS = [
 const nodeHarness = fileInput(new URL("../../benchmarks/common/bench.mjs", import.meta.url));
 export const CENSUS_DRIVER_INPUTS = [
   fileInput(new URL("./memory-census.ts", import.meta.url)),
+  fileInput(new URL("./census-frames.ts", import.meta.url)),
   nodeHarness,
 ];
 const COUNTERS = [
@@ -189,6 +191,8 @@ export async function observeBenchmarkMemory(
     const manifest: unknown = JSON.parse(readFileSync(join(directory, "memory-census.json"), "utf8"));
     const driver = join(directory, "census-driver.c");
     const source = readFileSync(join(directory, "program.c"), "utf8");
+    const program = join(directory, backend === "c" ? "program.c" : "program.ll");
+    assertCensusFrameSlots(backend === "c" ? source : readFileSync(program, "utf8"), backend);
     const initialize = source.includes("void module__init(void)") ? "module__init();" : "";
     writeFileSync(driver, `#include <stdint.h>
 #include <stdio.h>
@@ -208,7 +212,6 @@ int main(int argc, char **argv) {
   return 0;
 }
 `);
-    const program = join(directory, backend === "c" ? "program.c" : "program.ll");
     const runtime = ["nts_runtime.c", "nts_unicode.c", "nts_json.c"]
       .map(file => join(directory, file)).filter(existsSync);
     const executable = join(directory, "census");

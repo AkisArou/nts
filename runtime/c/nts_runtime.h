@@ -1587,7 +1587,8 @@ NTS_ALLOCATES void *nts_alloc(size_t bytes);
 /* Instrumented emission only. The runtime supplies the definitions only
  * under NTS_MEMORY_CENSUS and requires the emission's site-count symbol. */
 uint64_t nts_census_site(uint64_t sites);
-void nts_census_frame(uint32_t site, size_t bytes, uint32_t entering);
+void nts_census_frame(const void *slot, uint32_t site, size_t bytes,
+                      uint32_t entering);
 void *nts_census_native_alloc(size_t bytes);
 void nts_census_native_free(void *block);
 size_t nts_live_bytes(void);

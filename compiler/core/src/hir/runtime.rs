@@ -624,6 +624,7 @@ static SIGNATURES: &[Declared] = &[
     (
         "nts_census_frame",
         Some(&[
+            None,
             Some(HirType::Int {
                 bits: 32,
                 signed: false,

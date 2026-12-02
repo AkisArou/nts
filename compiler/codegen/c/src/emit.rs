@@ -5658,7 +5658,11 @@ fn emit_body(
         .iter()
         .flat_map(|block| block.ops.iter().copied())
         .collect();
+    let census = context.program.census;
+    let mut frames = FrameSlots::default();
     for (index, op) in func.values.iter().enumerate() {
+        let value = ValueId(u32::try_from(index).unwrap_or(0));
+        let name = value_name(value);
         // A parameter is already declared by the signature, a value nothing
         // reads was dropped by dead-code elimination, and an operation that
         // produces nothing has nothing to hold — `void v4;` is not a variable.
@@ -5679,19 +5683,31 @@ fn emit_body(
         if let OpKind::Call {
             frame: Some(units), ..
         } = op.kind
-            && held.contains(&ValueId(u32::try_from(index).unwrap_or(u32::MAX)))
+            && held.contains(&value)
         {
-            writer.line(
+            frames.declare(
+                writer,
                 &op.origin,
-                format!(
-                    "NTS_FRAME_STRING({units}) {}_frame;",
-                    value_name(ValueId(u32::try_from(index).unwrap_or(0)))
-                ),
+                format!("{name}_frame"),
+                format!("NTS_FRAME_STRING({units}) {name}_frame;"),
+                census.map(|sites| sites.operation(func, value).result),
+            );
+        }
+        if census.is_some()
+            && held.contains(&value)
+            && matches!(op.kind, OpKind::PromiseSubscribe { .. })
+        {
+            frames.declare(
+                writer,
+                &op.origin,
+                format!("{name}_task"),
+                format!("NtsTask {name}_task;"),
+                Some(0),
             );
         }
         if matches!(op.kind, OpKind::Param(_))
             || matches!(op.ty, HirType::Void)
-            || !declared.contains(&ValueId(u32::try_from(index).unwrap_or(0)))
+            || !declared.contains(&value)
         {
             continue;
         }
@@ -5699,13 +5715,12 @@ fn emit_body(
         if let OpKind::NativeLocal { count } = op.kind
             && let HirType::NativePointer(element) = &op.ty
         {
-            writer.line(
+            frames.declare(
+                writer,
                 &op.origin,
-                format!(
-                    "{} {}_storage[{count}];",
-                    element.c_type(),
-                    value_name(ValueId(u32::try_from(index).unwrap_or(0)))
-                ),
+                format!("{name}_storage"),
+                format!("{} {name}_storage[{count}];", element.c_type()),
+                census.map(|_| 0),
             );
         }
         // An object that does not escape lives here rather than on the heap, so
@@ -5716,41 +5731,33 @@ fn emit_body(
         // A block's frame slot, beside the frame objects: see
         // `OpKind::NativeBlock`.
         if let OpKind::NativeBlock { .. } = op.kind {
-            writer.line(
+            frames.declare(
+                writer,
                 &op.origin,
-                format!(
-                    "struct __nts_block {}_block;",
-                    value_name(ValueId(u32::try_from(index).unwrap_or(0)))
-                ),
+                format!("{name}_block"),
+                format!("struct __nts_block {name}_block;"),
+                census.map(|_| 0),
             );
         }
         if let OpKind::ObjectNew { frame: true } = op.kind {
             let layout = layout_of(context.program, &op.ty, &op.origin)?;
-            writer.line(
+            frames.declare(
+                writer,
                 &op.origin,
-                format!(
-                    "{} {}_frame;",
-                    object_type_name(layout),
-                    value_name(ValueId(u32::try_from(index).unwrap_or(0)))
-                ),
+                format!("{name}_frame"),
+                format!("{} {name}_frame;", object_type_name(layout)),
+                census.map(|sites| sites.operation(func, value).result),
             );
         }
-        writer.line(
-            &op.origin,
-            format!(
-                "{ty} {};",
-                value_name(ValueId(u32::try_from(index).unwrap_or(0)))
-            ),
-        );
+        writer.line(&op.origin, format!("{ty} {name};"));
     }
 
     declare_scratches(writer, func, context)?;
-    if let Some(census) = context.program.census {
+    if census.is_some() {
         writer.line(
             &func.origin,
             "uint64_t __nts_census_scope = nts_census_site(UINT64_C(0));",
         );
-        census_frame_lines(writer, func, census, true);
     }
     writer.dedent();
 
@@ -5777,6 +5784,7 @@ fn emit_body(
             next,
             targeted.contains(block),
             context,
+            &frames,
         )?;
     }
     Ok(())
@@ -5789,6 +5797,7 @@ fn emit_block(
     next: Option<BlockId>,
     labelled: bool,
     context: &Context<'_>,
+    frames: &FrameSlots<'_>,
 ) -> Result<(), Diagnostic> {
     let record = &func.blocks[block.0 as usize];
     let origin = func
@@ -5801,30 +5810,48 @@ fn emit_block(
     }
     writer.indent();
 
-    for value in &record.ops {
+    let mut suspension_slots = FrameSlots::default();
+    for &value in &record.ops {
+        let op = func.value(value);
         let sites = context
             .program
             .census
-            .map_or(0, |census| census.operation(func, *value).packed());
+            .map_or(0, |census| census.operation(func, value).packed());
         if sites != 0 {
             writer.line(
-                &func.value(*value).origin,
+                &op.origin,
                 format!("(void)nts_census_site(UINT64_C({sites}));"),
             );
         }
-        emit_op(writer, func, *value, context)?;
-        if sites != 0 {
-            writer.line(
-                &func.value(*value).origin,
-                "(void)nts_census_site(UINT64_C(0));",
+        if context.program.census.is_some()
+            && let OpKind::Suspend { frame, resume, .. } = &op.kind
+        {
+            let slot = format!("{}_task", value_name(value));
+            let resume = context.program.function(resume);
+            let frame = value_name(*frame);
+            suspension_slots.declare(
+                writer,
+                &op.origin,
+                slot.clone(),
+                format!("NtsTask {slot} = {{ &{resume}, 0, {frame} }};"),
+                Some(0),
             );
         }
+        emit_op(writer, func, value, context)?;
+        if sites != 0 {
+            writer.line(&op.origin, "(void)nts_census_site(UINT64_C(0));");
+        }
     }
-    if let Some(census) = context.program.census
-        && matches!(record.terminator, Terminator::Return(_))
-    {
-        census_frame_lines(writer, func, census, false);
+    if context.program.census.is_some() && matches!(record.terminator, Terminator::Return(_)) {
+        suspension_slots.release(writer);
+        frames.release(writer);
         writer.line(&origin, "(void)nts_census_site(__nts_census_scope);");
+    } else if !suspension_slots.0.is_empty() {
+        return Err(Diagnostic::error(
+            "NTS2007",
+            "a suspension task must leave its frame at a return",
+            origin.location,
+        ));
     }
     emit_terminator(writer, func, block, next, &origin, context);
 
@@ -5832,27 +5859,46 @@ fn emit_block(
     Ok(())
 }
 
-fn census_frame_lines(
-    writer: &mut CodeWriter,
-    func: &Func,
-    census: &nts_core::hir::memory::EmissionSites,
-    entering: bool,
-) {
-    for &value in func.blocks.iter().flat_map(|block| &block.ops) {
-        let op = func.value(value);
-        let (site, member) = match op.kind {
-            OpKind::ObjectNew { frame: true } | OpKind::Call { frame: Some(_), .. } => {
-                (census.operation(func, value).result, "frame")
-            }
-            OpKind::NativeLocal { .. } => (0, "storage"),
-            OpKind::NativeBlock { .. } => (0, "block"),
-            _ => continue,
-        };
-        let name = value_name(value);
+#[derive(Default)]
+struct FrameSlots<'a>(Vec<FrameSlot<'a>>);
+
+struct FrameSlot<'a> {
+    name: String,
+    origin: &'a Origin,
+    site: u32,
+}
+
+impl<'a> FrameSlots<'a> {
+    fn declare(
+        &mut self,
+        writer: &mut CodeWriter,
+        origin: &'a Origin,
+        name: String,
+        declaration: String,
+        site: Option<u32>,
+    ) {
+        writer.line(origin, declaration);
+        if let Some(site) = site {
+            let slot = FrameSlot { name, origin, site };
+            slot.hook(writer, true);
+            self.0.push(slot);
+        }
+    }
+
+    fn release(&self, writer: &mut CodeWriter) {
+        for slot in &self.0 {
+            slot.hook(writer, false);
+        }
+    }
+}
+
+impl FrameSlot<'_> {
+    fn hook(&self, writer: &mut CodeWriter, entering: bool) {
+        let Self { name, origin, site } = self;
         writer.line(
-            &op.origin,
+            origin,
             format!(
-                "nts_census_frame({site}, sizeof {name}_{member}, {});",
+                "nts_census_frame(&{name}, {site}, sizeof {name}, {});",
                 u32::from(entering)
             ),
         );
@@ -6434,33 +6480,37 @@ fn start_frame_object(
 /// `Await` never reaches here: the pass rewrites every one away, so arriving
 /// with one means an `async` function was transformed by nobody, and there is
 /// no C for "stop here and come back later".
-fn suspension(op: &nts_core::hir::Op, program: &Emission<'_>) -> Result<String, Diagnostic> {
+fn suspension(
+    op: &nts_core::hir::Op,
+    name: &str,
+    program: &Emission<'_>,
+) -> Result<String, Diagnostic> {
     match &op.kind {
         // `drop` is null: the frame is released by the resumption that runs it,
         // and a task the queue discards instead is one the runtime never had --
         // `nts_promise_subscribe` is the only path in, and it either keeps the
         // task or hands it to the microtask queue.
         OpKind::Suspend {
-            promise: Some(promise),
+            promise,
             frame,
             resume,
-        } => Ok(format!(
-            "nts_promise_subscribe({}, (NtsTask){{ &{}, 0, {} }});",
-            value_name(*promise),
-            program.function(resume),
-            value_name(*frame)
-        )),
-        // An `await` of a value already in hand: the one job a subscription
-        // to a fulfilled promise would have queued, queued directly.
-        OpKind::Suspend {
-            promise: None,
-            frame,
-            resume,
-        } => Ok(format!(
-            "nts_enqueue_microtask((NtsTask){{ &{}, 0, {} }});",
-            program.function(resume),
-            value_name(*frame)
-        )),
+        } => {
+            let task = if program.census.is_some() {
+                format!("{name}_task")
+            } else {
+                format!(
+                    "(NtsTask){{ &{}, 0, {} }}",
+                    program.function(resume),
+                    value_name(*frame)
+                )
+            };
+            Ok(if let Some(promise) = promise {
+                format!("nts_promise_subscribe({}, {task});", value_name(*promise))
+            } else {
+                // An already available value resumes directly on the queue.
+                format!("nts_enqueue_microtask({task});")
+            })
+        }
         _ => Err(Diagnostic::error(
             "NTS2007",
             "an `await` reached code generation",
@@ -6567,7 +6617,7 @@ fn memory_op(
             value: stored,
         } => field_store(func, op, *object, *field, *stored, context)?,
         OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => {
-            suspension(op, context.program)?
+            suspension(op, &name, context.program)?
         }
         OpKind::ArrayNew { length, fill } => {
             // Two entry points rather than a flag argument, so the branch is
@@ -6734,11 +6784,8 @@ fn emit_op(
             erased_conversion(func, op, &name, &op.kind, context)?
         }
         OpKind::TagOf { value: at } => format!("{name} = nts_value_tag({});", value_name(*at)),
-        // **The two calls nested, because `NtsTask` is a struct by value and this
-        // IR models none.** The same shape `suspension` writes for an `await`,
-        // which builds its task as a compound literal in the same argument
-        // position -- so the nesting is the established form here rather than a
-        // new one.
+        // The helper fills one `NtsTask`. Census emission names its slot so
+        // that the declaration and its lifetime can be checked.
         //
         // `repeating` is **false**, and `nts_callback_task`'s own documentation
         // says why it is the part not to get wrong: a task the host runs again
@@ -6750,21 +6797,32 @@ fn emit_op(
             promise,
             reaction,
             slot,
-        } => format!(
-            "nts_promise_subscribe({}, nts_callback_task((NtsHeader *){}, {}, false));",
-            value_name(*promise),
-            value_name(*reaction),
-            context
+        } => {
+            let column = context
                 .program
                 .dispatch_abi
                 .callbacks
                 .column(*slot)
-                .ok_or_else(|| Diagnostic::error(
-                    "NTS2006",
-                    "a reaction has no compatible C ABI column",
-                    op.origin.location
-                ))?
-        ),
+                .ok_or_else(|| {
+                    Diagnostic::error(
+                        "NTS2006",
+                        "a reaction has no compatible C ABI column",
+                        op.origin.location,
+                    )
+                })?;
+            let task = format!(
+                "nts_callback_task((NtsHeader *){}, {column}, false)",
+                value_name(*reaction)
+            );
+            let task = if context.program.census.is_some() {
+                let slot = format!("{name}_task");
+                writer.line(&op.origin, format!("{slot} = {task};"));
+                slot
+            } else {
+                task
+            };
+            format!("nts_promise_subscribe({}, {task});", value_name(*promise))
+        }
         OpKind::InstanceOf {
             value: at, classes, ..
         } => instance_of(&name, *at, classes, context),

@@ -190,29 +190,6 @@ pub(super) fn operation(
     })
 }
 
-pub(super) fn stack_storage(func: &Func, platform: Platform) -> Vec<String> {
-    func.blocks
-        .iter()
-        .flat_map(|b| &b.ops)
-        .filter_map(|at| {
-            let op = func.value(*at);
-            let OpKind::NativeLocal { count } = op.kind else {
-                return None;
-            };
-            let HirType::NativePointer(element) = &op.ty else {
-                return None;
-            };
-            let shape = nts_core::hir::layout::native_shape(element, platform.abi)?;
-            Some(format!(
-                "{} = alloca [{} x i8], align {}",
-                name(*at),
-                shape.size * count,
-                shape.align
-            ))
-        })
-        .collect()
-}
-
 pub(super) fn helpers(
     program: &super::Emission<'_>,
     platform: Platform,

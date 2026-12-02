@@ -227,7 +227,7 @@ int main(void) {
 }
 
 #[test]
-fn llvm_counts_both_promise_task_slots_over_the_frame_lifetime() {
+fn counts_both_promise_task_slots_over_the_frame_lifetime() {
     let scratch = crate::scratch::ScratchDir::in_target("census-task");
     let project = source_project(
         &scratch,
@@ -235,24 +235,30 @@ fn llvm_counts_both_promise_task_slots_over_the_frame_lifetime() {
     );
     let answer = node_answer(&scratch, "work(3)");
     assert_eq!(answer, b"3\n");
-    let dir = scratch.join("llvm");
-    emit(project.as_std_path(), &dir, "llvm", "work", true);
-    let ir = std::fs::read_to_string(dir.join("program.ll")).unwrap();
-    let work = ir
-        .split_once("define double @work(")
-        .unwrap()
-        .1
-        .split_once("\n}\n")
-        .unwrap()
-        .0;
-    assert_eq!(work.matches("alloca %struct.NtsTask").count(), 2);
-    let frame = "call void @nts_census_frame(i32 0, i64 ptrtoint (ptr getelementptr (%struct.NtsTask, ptr null, i32 1) to i64)";
-    assert_eq!(work.matches(&format!("{frame}, i32 1)")).count(), 2);
-    assert_eq!(work.matches(&format!("{frame}, i32 0)")).count(), 2);
-    let stats = run_census_source(
-        &dir,
-        "program.ll",
-        r#"#include <stdio.h>
+    for (backend, unit, start, task) in [
+        ("c", "program.c", "double work(", "NtsTask __nts_v"),
+        (
+            "llvm",
+            "program.ll",
+            "define double @work(",
+            "alloca %struct.NtsTask",
+        ),
+    ] {
+        let dir = scratch.join(backend);
+        emit(project.as_std_path(), &dir, backend, "work", true);
+        let source = std::fs::read_to_string(dir.join(unit)).unwrap();
+        let work = source
+            .lines()
+            .skip_while(|line| !line.starts_with(start) || !line.ends_with(" {"))
+            .take_while(|line| *line != "}")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(work.matches(task).count(), 2, "{backend}");
+        assert_eq!(work.matches("nts_census_frame(").count(), 4, "{backend}");
+        let stats = run_census_source(
+            &dir,
+            unit,
+            r#"#include <stdio.h>
 #include "nts_runtime.h"
 extern void module__init(void);
 extern double work(double);
@@ -263,12 +269,55 @@ int main(void) {
     nts_checkpoint();
 }
 "#,
-        &answer,
+            &answer,
+        );
+        // Two reaction slots and two suspensions make up 96 ephemeral bytes.
+        // The checkpoint empties the ring and keeps its capacity.
+        assert_eq!(
+            stats["unattributed"]["allocated_bytes"], "2208",
+            "{backend}"
+        );
+        assert_eq!(stats["unattributed"]["live_bytes"], "1920", "{backend}");
+        assert_eq!(stats["unattributed"]["reserved_bytes"], "2208", "{backend}");
+    }
+}
+
+#[test]
+fn counts_each_materialized_suspension_task_until_return() {
+    let scratch = crate::scratch::ScratchDir::in_target("census-suspend");
+    let project = source_project(
+        &scratch,
+        include_str!("../../../tests/programs/async/src/main.ts"),
     );
-    // The checkpoint empties the ring but keeps its sixteen 24-byte slots.
-    assert_eq!(stats["unattributed"]["allocated_bytes"], "2160");
-    assert_eq!(stats["unattributed"]["live_bytes"], "1920");
-    assert_eq!(stats["unattributed"]["reserved_bytes"], "2208");
+    let answer = node_answer(&scratch, "looped(5)");
+    assert_eq!(answer, b"11\n");
+    for (backend, unit) in [("c", "program.c"), ("llvm", "program.ll")] {
+        let dir = scratch.join(backend);
+        emit(project.as_std_path(), &dir, backend, "looped", true);
+        let stats = run_census_source(
+            &dir,
+            unit,
+            r#"#include <assert.h>
+#include <stdio.h>
+#include "program.h"
+int main(void) {
+    nts_process_start();
+    NtsPromise *answer = looped(5);
+    nts_checkpoint();
+    assert(nts_promise_state(answer) == NTS_PROMISE_FULFILLED);
+    printf("%.0f\n", nts_value_number(nts_promise_value(answer)));
+    nts_release((NtsHeader *)answer);
+    return 0;
+}
+"#,
+            &answer,
+        );
+        let row = &stats["unattributed"];
+        assert_eq!(row["allocations"], "6", "{backend}");
+        assert_eq!(row["allocated_bytes"], "1480", "{backend}");
+        assert_eq!(row["live_bytes"], "1408", "{backend}");
+        assert_eq!(row["reserved_bytes"], "1408", "{backend}");
+    }
 }
 
 #[test]
@@ -447,7 +496,7 @@ fn node_answer(dir: &camino::Utf8Path, invocation: &str) -> Vec<u8> {
             .current_dir(dir)
             .args(["--input-type=module", "--eval"])
             .arg(format!(
-                "import * as p from './case.ts'; console.log(p.{invocation})"
+                "import * as p from './case.ts'; console.log(await p.{invocation})"
             ))
             .output()
             .unwrap(),
@@ -588,6 +637,22 @@ fn emit(project: &Path, dir: &camino::Utf8Path, backend: &str, entry: &str, cens
         command.arg("--memory-census");
     }
     succeeded(command.output().unwrap());
+    if census {
+        let audit = include_str!("../../bench/census-frames.ts");
+        let extension = if backend == "llvm" { "ll" } else { "c" };
+        succeeded(
+            Command::new("node")
+                .args(["--input-type=module-typescript", "--eval"])
+                .arg(format!(
+                    "{audit}\nimport {{readFileSync}} from 'node:fs';\n\
+                     assertCensusFrameSlots(readFileSync(process.argv[1], 'utf8'), process.argv[2]);"
+                ))
+                .arg(dir.join(format!("program.{extension}")))
+                .arg(backend)
+                .output()
+                .unwrap(),
+        );
+    }
 }
 
 fn compile_runtime(dir: &camino::Utf8Path, census: bool) -> camino::Utf8PathBuf {

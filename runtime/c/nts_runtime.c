@@ -890,7 +890,10 @@ static void census_release(uint32_t site, size_t live, size_t reserved,
   }
 }
 
-void nts_census_frame(uint32_t site, size_t bytes, uint32_t entering) {
+void nts_census_frame(const void *slot, uint32_t site, size_t bytes,
+                      uint32_t entering) {
+  // The emitter's slot address identifies the pair in generated code.
+  (void)slot;
   if (entering) {
     census_record(site, bytes, bytes, false);
   } else {
