@@ -198,6 +198,8 @@
         "tooling/bench/build-details.ts",
         "tooling/bench/build-records.test.ts",
         "tooling/bench/build-records.ts",
+        "tooling/bench/census-frames.test.ts",
+        "tooling/bench/census-frames.ts",
         "tooling/bench/comparator-pins.test.ts",
         "tooling/bench/comparator-pins.ts",
         "tooling/bench/compile-outcome.ts",
@@ -242,6 +244,7 @@
         "tooling/bench/layouts-sitting.ts",
         "tooling/bench/layouts.test.ts",
         "tooling/bench/layouts.ts",
+        "tooling/bench/memory-census.ts",
         "tooling/bench/native-counts.test.ts",
         "tooling/bench/native-counts.ts",
         "tooling/bench/outcomes.test.ts",
@@ -1506,7 +1509,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:1547cb2062048d2b4bc331320b8dcaaa03279d87cca840c03d2a2d6619d68e2f"
+      "source": "sha256:abb8eb349fa27da67778d2e472e23d9ad789b333f4b01d7666a9e39d2139bb77"
     }
   }
 }
