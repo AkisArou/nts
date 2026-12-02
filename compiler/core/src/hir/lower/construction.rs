@@ -1,6 +1,6 @@
 //! Constructor selection starts with the referenced value, never its result type.
 
-use nts_semantic_schema::{Library, SymbolId, TypeId};
+use nts_semantic_schema::{AmbientMemberKind, Library, SymbolId, TypeId};
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId, class_symbol,
@@ -33,6 +33,21 @@ pub(super) struct CheckedGlobalReference {
 pub(super) struct ReferencedValue {
     pub(super) symbol: SymbolId,
     pub(super) bindings: Vec<u32>,
+}
+
+/// A constructor read that can be represented by its identity and the effects
+/// of evaluating its bindings and any namespace qualification.
+pub(super) struct AmbientConstructorOperand {
+    at: NodeId,
+    pub(super) reference: ReferencedValue,
+    receiver: Option<Box<Self>>,
+    key: Option<NodeId>,
+}
+
+impl AmbientConstructorOperand {
+    pub(super) fn is_direct(&self) -> bool {
+        self.receiver.is_none() && self.reference.bindings.is_empty()
+    }
 }
 
 /// Global identity is separate from the ordered bindings that authorize an
@@ -104,7 +119,6 @@ impl FuncBuilder<'_> {
         }
         self.check_ambient_value(root)?;
         if let Some((member, kind)) = unresolved {
-            use nts_semantic_schema::AmbientMemberKind;
             let reason = match kind {
                 AmbientMemberKind::Static => {
                     "a static member of an erased ambient without a supported runtime target"
@@ -205,9 +219,12 @@ impl FuncBuilder<'_> {
 
     pub(super) fn reference_start(&self, at: NodeId) -> Option<SymbolId> {
         let at = self.through_assertions(at);
-        (self.kind_of(at) == Some(syntax::IDENTIFIER))
-            .then(|| self.node(at).symbol)
-            .flatten()
+        match self.kind_of(at) {
+            Some(syntax::IDENTIFIER) => self.node(at).symbol,
+            // A symbol on a more complex expression proves neither the value
+            // that expression returns nor that it has no effects to evaluate.
+            _ => None,
+        }
     }
 
     /// One existing const-alias step: checked import identity first, then the
@@ -229,7 +246,10 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn referenced_value(&self, at: NodeId) -> Option<ReferencedValue> {
-        let mut symbol = self.reference_start(at)?;
+        self.reference_from_symbol(self.reference_start(at)?)
+    }
+
+    fn reference_from_symbol(&self, mut symbol: SymbolId) -> Option<ReferencedValue> {
         let mut bindings = Vec::new();
         for _ in 0..self.snapshot.symbols.len() {
             match self.reference_step(symbol)? {
@@ -724,39 +744,184 @@ impl FuncBuilder<'_> {
         true
     }
 
-    pub(super) fn ambient_heritage_operand(&self, class: NodeId) -> Option<NodeId> {
+    /// Find a recorded read anywhere in an operand, including callee, key,
+    /// arguments and branches. A new syntax kind cannot hide a child read.
+    fn ambient_in_operand(&self, operand: NodeId) -> Option<NodeId> {
         if self.snapshot.ambient_values.is_empty() {
             return None;
         }
+        let mut pending = vec![operand];
+        while let Some(node) = pending.pop() {
+            if self.snapshot.ambient_values.contains_key(&node) {
+                return Some(node);
+            }
+            pending.extend(self.node(node).children.iter().rev().copied());
+        }
+        None
+    }
+
+    pub(super) fn ambient_heritage_operand(&self, class: NodeId) -> Option<NodeId> {
         let operand = self.extends_operand(class)?;
-        self.value_receiver_chain(operand)
-            .any(|node| self.snapshot.ambient_values.contains_key(&node))
-            .then_some(operand)
+        self.ambient_in_operand(operand).map(|_| operand)
+    }
+
+    pub(super) fn ambient_constructor_operand(
+        &self,
+        at: NodeId,
+        position: &str,
+    ) -> Result<Option<AmbientConstructorOperand>, Diagnostic> {
+        let Some(ambient) = self.ambient_in_operand(at) else {
+            return Ok(None);
+        };
+        let operand = self
+            .constructor_operand_reference(at, position)
+            .or_else(|error| {
+                // Keep the named supplier diagnostic even when we cannot lower
+                // the enclosing expression (for example an incompatible callee).
+                self.check_ambient_value(ambient)?;
+                Err(error)
+            })?;
+        Ok(Some(operand))
+    }
+
+    fn constructor_operand_reference(
+        &self,
+        at: NodeId,
+        position: &str,
+    ) -> Result<AmbientConstructorOperand, Diagnostic> {
+        let unsupported = |shape| self.unsupported(at, &format!("{shape} in {position}"));
+        if self.node(at).flags & syntax::NODE_FLAGS_OPTIONAL_CHAIN != 0 {
+            return Err(unsupported("an optional chain"));
+        }
+        let (reference, receiver, key) = match self.kind_of(at) {
+            Some(
+                syntax::PARENTHESIZED_EXPRESSION
+                | syntax::NON_NULL_EXPRESSION
+                | syntax::SATISFIES_EXPRESSION,
+            ) => {
+                let inner = self
+                    .node(at)
+                    .children
+                    .first()
+                    .copied()
+                    .ok_or_else(|| unsupported("a wrapper without an expression"))?;
+                return self.constructor_operand_reference(inner, position);
+            }
+            Some(syntax::IDENTIFIER) => {
+                self.check_ambient_value(at)?;
+                (self.referenced_value(at), None, None)
+            }
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
+                let children = self.children(at);
+                let [object, member] = children.as_slice() else {
+                    return Err(unsupported("a member without a receiver and key"));
+                };
+                let receiver = self.constructor_operand_reference(*object, position)?;
+                let Some(symbol) = self
+                    .snapshot
+                    .ambient_members
+                    .get(&at)
+                    .filter(|member| member.kind == AmbientMemberKind::Namespace)
+                    .and_then(|member| member.target)
+                else {
+                    return Err(unsupported(
+                        "a member without an authenticated namespace export",
+                    ));
+                };
+                let key = (self.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION))
+                    .then_some(*member);
+                (
+                    self.reference_from_symbol(symbol),
+                    Some(Box::new(receiver)),
+                    key,
+                )
+            }
+            Some(syntax::THIS_KEYWORD) => return Err(unsupported("a `this` receiver")),
+            Some(syntax::SUPER_KEYWORD) => return Err(unsupported("a `super` receiver")),
+            Some(syntax::BINARY_EXPRESSION)
+                if self
+                    .children(at)
+                    .get(1)
+                    .is_some_and(|op| self.kind_of(*op) == Some(syntax::COMMA_TOKEN)) =>
+            {
+                return Err(unsupported("a comma expression"));
+            }
+            // No other expression can supply this proof. In particular a
+            // call, conditional or cast may have a class type without
+            // evaluating to the constructor that type names.
+            Some(kind) => return Err(unsupported(&super::spell(kind, "an expression"))),
+            None => return Err(unsupported("a node without an expression kind")),
+        };
+        let reference =
+            reference.ok_or_else(|| unsupported("an unresolved constructor binding"))?;
+        Ok(AmbientConstructorOperand {
+            at,
+            reference,
+            receiver,
+            key,
+        })
+    }
+
+    pub(super) fn read_ambient_constructor_operand(
+        &mut self,
+        operand: &AmbientConstructorOperand,
+    ) -> Result<(), Diagnostic> {
+        if let Some(receiver) = &operand.receiver {
+            self.read_ambient_constructor_operand(receiver)?;
+        }
+        if let Some(key) = operand.key
+            && !matches!(
+                self.kind_of(key),
+                Some(
+                    syntax::STRING_LITERAL
+                        | syntax::NUMERIC_LITERAL
+                        | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
+                )
+            )
+        {
+            self.lower_expression(key)?;
+        }
+        self.read_constructor_binding(operand.at, &operand.reference)
+    }
+
+    pub(super) fn source_constructor_class(&self, reference: &ReferencedValue) -> Option<u32> {
+        let declaration = self.referenced_declaration(reference.symbol)?;
+        if !self.kind_of(declaration).is_some_and(declares_a_class) {
+            return None;
+        }
+        let ty = instance_type_of(self.snapshot, declaration)?;
+        class_symbol(self.snapshot, ty)
     }
 
     /// Definition reads the heritage before any static element can run.
     /// A checked type alone cannot authorize an erased constructor operand.
     pub(super) fn lower_ambient_heritage(&mut self, class: NodeId) -> Result<(), Diagnostic> {
-        let Some(operand) = self.ambient_heritage_operand(class) else {
+        let Some(at) = self.extends_operand(class) else {
             return Ok(());
         };
-        self.check_ambient_value_root(operand)?;
-        let reference = self
-            .referenced_value(operand)
-            .filter(|reference| {
-                self.checked_global_identity(reference.symbol).is_some()
-                    || self
-                        .referenced_declaration(reference.symbol)
-                        .is_some_and(|at| self.kind_of(at).is_some_and(declares_a_class))
-            })
-            .filter(|_| self.bases_are_what_they_reference(class))
-            .ok_or_else(|| {
-                self.unsupported(
-                    operand,
-                    "an erased ambient heritage operand without the checked runtime base",
-                )
-            })?;
-        self.read_constructor_binding(self.through_assertions(operand), &reference)
+        let Some(operand) =
+            self.ambient_constructor_operand(at, "erased ambient class heritage")?
+        else {
+            return Ok(());
+        };
+        let matches_base = instance_type_of(self.snapshot, class)
+            .and_then(|ty| self.snapshot.base_types.get(&ty)?.first().copied())
+            .is_some_and(|base| {
+                if let Some(global) = self.checked_global_identity(operand.reference.symbol) {
+                    super::provided(self.snapshot, base) == Some(global.name.as_str())
+                        || self.constructs(&global.with_bindings(Vec::new()), base)
+                } else {
+                    self.source_constructor_class(&operand.reference)
+                        .is_some_and(|symbol| Some(symbol) == class_symbol(self.snapshot, base))
+                }
+            });
+        if !matches_base {
+            return Err(self.unsupported(
+                at,
+                "an erased ambient heritage operand without the checked runtime base",
+            ));
+        }
+        self.read_ambient_constructor_operand(&operand)
     }
 
     /// Whether `callee` references the class whose constructor `constructor`

@@ -1,5 +1,7 @@
 //! Lower instanceof and descriptor/class tests, then expand and prune their class sets after layout collection.
 
+use nts_semantic_schema::SymbolId;
+
 use super::{
     BinOp, Builtin, Callee, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, Native,
     NodeId, OpKind, Origin, Program, Terminator, TypeId, TypeKind, UnOp, ValueId, construction,
@@ -590,36 +592,44 @@ impl FuncBuilder<'_> {
         )))
     }
 
+    fn instanceof_constructor_symbol(
+        &self,
+        rhs: NodeId,
+        ambient: Option<&construction::AmbientConstructorOperand>,
+    ) -> Result<(SymbolId, bool), Diagnostic> {
+        if let Some(operand) = ambient {
+            if let Some(class) = self.source_constructor_class(&operand.reference)
+                && self.an_implemented_class(class)
+            {
+                // Native, boxed and builtin routes each own their own evaluation
+                // order. A namespace qualification must reach the nominal read.
+                return Ok((SymbolId(class), true));
+            }
+            if operand.is_direct() && self.instanceof_global(rhs).is_some() {
+                return Ok((operand.reference.symbol, false));
+            }
+            return Err(self.unsupported(
+                rhs,
+                "an erased ambient `instanceof` operand without a supported runtime class",
+            ));
+        }
+        let Some(symbol) = self.node(rhs).symbol else {
+            return Err(self.unsupported(rhs, "an `instanceof` whose right side is not a class"));
+        };
+        // The checker files the class's type under the declaration's symbol.
+        Ok((self.denoted_symbol(symbol), false))
+    }
+
     pub(super) fn lower_instanceof(
         &mut self,
         id: NodeId,
         lhs: NodeId,
         rhs: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        self.check_ambient_value_root(rhs)?;
-        let Some(symbol) = self.node(rhs).symbol else {
-            return Err(self.unsupported(rhs, "an `instanceof` whose right side is not a class"));
-        };
-        // Through the import alias, because a reference to an imported name
-        // resolves to a symbol declared at the *import site* and the class's
-        // type is filed under the declaration's. `chunk instanceof Buffer` in
-        // `net`, where `Buffer` is `buffer`'s class, searched the type table for
-        // the alias's symbol, found nothing, and reported it as a class this
-        // compiler does not have -- of a class it had laid out.
-        let symbol = self.denoted_symbol(symbol);
-        if let Some(sent) = self.lower_objc_instanceof(id, lhs, rhs, symbol)? {
-            return Ok(sent);
-        }
-        if let Some(asked) = self.lower_gobject_instanceof(id, lhs, symbol)? {
-            return Ok(asked);
-        }
-        if let Some(asked) = self.lower_bound_instanceof(id, lhs, symbol)? {
-            return Ok(asked);
-        }
-        if let Some(asked) = self.lower_com_instanceof(id, lhs, symbol)? {
-            return Ok(asked);
-        }
-        if let Some(asked) = self.lower_boxed_instanceof(id, lhs, symbol)? {
+        let ambient =
+            self.ambient_constructor_operand(rhs, "an erased ambient `instanceof` operand")?;
+        let (symbol, nominal_only) = self.instanceof_constructor_symbol(rhs, ambient.as_ref())?;
+        if !nominal_only && let Some(asked) = self.lower_foreign_instanceof(id, lhs, rhs, symbol)? {
             return Ok(asked);
         }
         // The class's *instance* type. The right operand names the constructor,
@@ -688,10 +698,10 @@ impl FuncBuilder<'_> {
         // search cannot succeed and the message it produces -- "something this
         // compiler has no class for" -- is true and useless: it describes the
         // representation rather than the question.
-        if let Some(answer) = self.instanceof_native(id, lhs, rhs)? {
+        if !nominal_only && let Some(answer) = self.instanceof_native(id, lhs, rhs)? {
             return Ok(answer);
         }
-        if let Some(answer) = self.instanceof_builtin(id, lhs, rhs)? {
+        if !nominal_only && let Some(answer) = self.instanceof_builtin(id, lhs, rhs)? {
             return Ok(answer);
         }
         let Some(class) = class else {
@@ -713,7 +723,9 @@ impl FuncBuilder<'_> {
 
         let value = self.lower_expression(lhs)?;
         // The layout answers the test, but the RHS is still an evaluated read.
-        if let Some(reference) = self.referenced_value(rhs) {
+        if let Some(operand) = &ambient {
+            self.read_ambient_constructor_operand(operand)?;
+        } else if let Some(reference) = self.referenced_value(rhs) {
             self.read_constructor_binding(self.through_assertions(rhs), &reference)?;
         }
         let origin = self.origin(id);
@@ -746,6 +758,28 @@ impl FuncBuilder<'_> {
             HirType::Bool,
             origin,
         ))
+    }
+
+    fn lower_foreign_instanceof(
+        &mut self,
+        id: NodeId,
+        lhs: NodeId,
+        rhs: NodeId,
+        symbol: SymbolId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        if let Some(sent) = self.lower_objc_instanceof(id, lhs, rhs, symbol)? {
+            return Ok(Some(sent));
+        }
+        if let Some(asked) = self.lower_gobject_instanceof(id, lhs, symbol)? {
+            return Ok(Some(asked));
+        }
+        if let Some(asked) = self.lower_bound_instanceof(id, lhs, symbol)? {
+            return Ok(Some(asked));
+        }
+        if let Some(asked) = self.lower_com_instanceof(id, lhs, symbol)? {
+            return Ok(Some(asked));
+        }
+        self.lower_boxed_instanceof(id, lhs, symbol)
     }
 
     /// `e instanceof Array` and `e instanceof Object`.
