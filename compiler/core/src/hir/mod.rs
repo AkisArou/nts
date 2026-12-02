@@ -3374,6 +3374,16 @@ pub struct GuardedDispatch {
     pub slots: std::collections::BTreeSet<u32>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SuppliedCall {
+    /// The positional slot with the same exception contract.
+    pub original_slot: u32,
+    /// Whether the arguments include a spread or a packed positional array.
+    pub spread: bool,
+    /// The inline positions preceding an array and its erased position reader.
+    pub array_reader: Option<(usize, String)>,
+}
+
 /// A lowered program.
 #[derive(Debug, Clone, Default)]
 pub struct Program {
@@ -3406,6 +3416,14 @@ pub struct Program {
     /// the class. Its parameters are laid out by [`UNIFORM_THIS`] and
     /// [`UNIFORM_ARGUMENTS`].
     pub erased_call_slot: Option<u32>,
+    /// Uniform dispatch alternatives that carry the supplied argument count
+    /// in their positional arity, with separate typed operands for spreads.
+    pub supplied_call_slots: std::collections::BTreeMap<u32, SuppliedCall>,
+    /// The closure classes whose uniform entry observes how many arguments
+    /// were supplied: an array-rest body, or a bound wrapper that can forward
+    /// to one. A call through [`Program::supplied_call_slots`] to one of these
+    /// keeps its supplied entry even once its receiver is known.
+    pub supplied_count_observers: std::collections::BTreeSet<TypeId>,
     /// A closure's written `#call` that wraps a body taking the call's `this`,
     /// to that body. A `function` expression that reads its own `this` is
     /// lowered as a body taking it after the closure, as [`UNIFORM_THIS`] lays
@@ -3963,6 +3981,23 @@ impl Program {
                     .get(&func.name)
                     .is_some_and(|from| from == name)
         })
+    }
+
+    /// Member name shared by the declarations and implementations of a
+    /// uniform entry taking the supplied argument sequence.
+    #[must_use]
+    pub fn supplied_call_member(&self, slot: u32) -> Option<String> {
+        self.supplied_call_slots
+            .contains_key(&slot)
+            .then(|| format!("erased_call_supplied_{slot}"))
+    }
+
+    /// The uniform dispatch entries, including the supplied-argument ABIs.
+    pub fn uniform_call_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        [self.erased_call_slot, self.raising_call_slot]
+            .into_iter()
+            .flatten()
+            .chain(self.supplied_call_slots.keys().copied())
     }
 
     /// Bodies actually dropped by lowering or preparation. Diagnostic explanation
@@ -5513,6 +5548,9 @@ fn written_arguments(
     }
     let mut direct: Vec<ValueId> = args.iter().take(leading).copied().collect();
     for (raw, parameter) in written.iter().zip(&params[leading..]) {
+        if parameter.shape == ParamShape::Rest {
+            return None;
+        }
         let source = &func.values[raw.0 as usize];
         let (value, absent, erased) = match source.kind {
             OpKind::Erase { value, absent, .. } => (value, absent, true),
@@ -5569,6 +5607,12 @@ fn reference_arguments(
 ) -> Option<ReferenceArguments> {
     let leading = if takes_this { UNIFORM_ARGUMENTS } else { 1 };
     let written = args.get(UNIFORM_ARGUMENTS..)?;
+    if params[leading..]
+        .iter()
+        .any(|parameter| parameter.shape == ParamShape::Rest)
+    {
+        return None;
+    }
     let input = |raw: ValueId| match func.values[raw.0 as usize].kind {
         OpKind::Erase { value, .. } => value,
         _ => raw,
@@ -9447,6 +9491,9 @@ fn narrow_erasure(program: &mut Program) -> usize {
 /// still contains the dispatch the clone exists to avoid.
 fn reshape_calls(program: &mut Program, roots: reachable::Roots<'_>) -> (usize, usize, usize) {
     let cloned = monomorphize::monomorphize(program);
+    if cloned > 0 && !program.supplied_call_slots.is_empty() {
+        fields::devirtualize_supplied(program);
+    }
     let copied = inline::inline(program);
     (cloned, copied, reachable::prune(program, roots))
 }

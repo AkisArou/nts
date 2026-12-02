@@ -1,9 +1,9 @@
 //! Call a closure at its selected entry and implement Function.call/apply argument and receiver semantics.
 
 use super::{
-    ArrayFill, Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
-    TypeId, UniformArguments, UniformSite, ValueId, absent_of_result, closure_names,
-    receiving_call_name, signature_key, syntax,
+    Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeId,
+    UniformArguments, UniformSite, ValueId, absent_of_result, closure_names, receiving_call_name,
+    signature_key, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -235,7 +235,8 @@ impl FuncBuilder<'_> {
         list: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         let shapes = self.parameter_shapes(id);
-        let Some(at) = shapes.iter().position(|(_, rest)| *rest) else {
+        let rest = shapes.iter().position(|(_, rest)| *rest);
+        if rest.is_none() || self.tuple_argument_positions(list).is_some() {
             // **The positional case, which the fixture predicted would close
             // with the other one.** `f.apply(r, [a, b])` where the callee takes
             // `(a, b)` needs the *arity of the list*, which is the same thing a
@@ -247,8 +248,9 @@ impl FuncBuilder<'_> {
             // longer a rest by the time `parameter_shapes` is asked, so
             // `fn.apply(thisArg, args)` with `fn: (...args: [number]) => T`
             // arrives here now. Both readings want the same code.
-            return self.apply_positionally(id, member, function, this, list, shapes.len());
-        };
+            return self.apply_positionally(id, member, function, this, list, (shapes.len(), rest));
+        }
+        let at = rest.expect("checked for a positional apply");
         if at != 0 {
             return Err(self.unsupported(
                 id,
@@ -262,22 +264,23 @@ impl FuncBuilder<'_> {
                 _ => self.tuple_union_as_array(ty),
             })
             .ok_or_else(|| self.unsupported(id, "an `apply` whose rest has no representation"))?;
-        let HirType::Managed(ManagedType::Array(element)) = ty.clone() else {
+        let HirType::Managed(ManagedType::Array(element)) = &ty else {
             return Err(self.unsupported(id, "an `apply` whose rest is not an array"));
         };
         let callee = self.closure_callee(id, member, function)?;
-        let origin = self.origin(id);
-        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let empty = self.push(
-            OpKind::ArrayNew {
-                length: zero,
-                fill: ArrayFill::Holes,
+        let spread = self.lower_expression(list)?;
+        if self.values[spread.0 as usize].ty != ty {
+            return Err(self.unsupported(list, "an `apply` whose list does not match the rest"));
+        }
+        self.argument_sources.insert(
+            id,
+            UniformArguments {
+                spread: Some((spread, self.spread_absence(list, element))),
+                rest_signature: true,
+                ..UniformArguments::default()
             },
-            ty.clone(),
-            origin,
         );
-        let gathered = self.concat_onto(id, &element, &ty, empty, &[list])?;
-        self.finish_closure_call(id, function, Some(this), callee, vec![function, gathered])
+        self.finish_closure_call(id, function, Some(this), callee, vec![function])
     }
 
     /// `f.apply(receiver, list)` onto a callee that takes its arguments
@@ -300,7 +303,7 @@ impl FuncBuilder<'_> {
         function: ValueId,
         this: ValueId,
         list: NodeId,
-        wanted: usize,
+        (wanted, rest): (usize, Option<usize>),
     ) -> Result<ValueId, Diagnostic> {
         let spread = self
             .children(list)
@@ -313,12 +316,7 @@ impl FuncBuilder<'_> {
         } else {
             Vec::new()
         };
-        let positions = self
-            .snapshot
-            .node_types
-            .get(&list)
-            .copied()
-            .and_then(|ty| self.fixed_arity_positions(ty));
+        let positions = self.tuple_argument_positions(list);
 
         // The count has to match the parameter list exactly. TypeScript checks
         // this, so a mismatch here means the arity was read from the wrong
@@ -337,14 +335,17 @@ impl FuncBuilder<'_> {
                 }
             }
         };
-        if found != wanted {
+        if rest.is_none() && found != wanted {
             return Err(self.unsupported(id, "an `apply` whose list is not the callee's arity"));
         }
 
         let callee = self.closure_callee(id, member, function)?;
         let mut args = vec![function];
-        let mut sources = Vec::new();
-        if literal {
+        let mut supplied = UniformArguments {
+            rest_signature: rest.is_some(),
+            ..UniformArguments::default()
+        };
+        if literal && rest.is_none() {
             for (at, element) in elements.iter().enumerate() {
                 let value = match self.parameter_representation(id, at) {
                     Some(want) => self.lower_expecting(*element, &want)?,
@@ -357,29 +358,81 @@ impl FuncBuilder<'_> {
                     *element,
                     self.read_type(*element),
                 )?);
-                sources.push((*element, self.read_type(*element)));
+                supplied.sources.push((*element, self.read_type(*element)));
             }
         } else {
             let positions = positions.unwrap_or_default();
             let array = self.lower_expression(list)?;
-            for (at, position) in positions.iter().enumerate() {
-                let want = self
-                    .represent(*position)
-                    .ok_or_else(|| self.unrepresentable(list, "an `apply` list position"))?;
-                let value = self.read_a_position(array, at, &want, list)?;
-                args.push(self.coerce_to_parameter(id, at, value, list, Some(*position))?);
-                sources.push((list, Some(*position)));
-            }
+            let values = self.read_tuple_arguments(
+                id,
+                (list, array),
+                &positions,
+                (0, rest),
+                Some(&mut supplied),
+            )?;
+            supplied.sources.extend(
+                positions[..values.len()]
+                    .iter()
+                    .map(|&position| (list, Some(position))),
+            );
+            args.extend(values);
         }
-        let typed_references = self.known_reference_path(id, function, &args[1..]);
-        self.argument_sources.insert(
-            id,
-            UniformArguments {
-                sources,
-                typed_references,
-            },
-        );
+        if rest.is_none() && supplied.tuple_absences.is_none() {
+            supplied.typed_references = self.known_reference_path(id, function, &args[1..]);
+        }
+        self.argument_sources.insert(id, supplied);
         self.finish_closure_call(id, function, Some(this), callee, args)
+    }
+
+    pub(super) fn tuple_argument_positions(&self, source: NodeId) -> Option<Vec<TypeId>> {
+        let ty = self.snapshot.node_types.get(&source).copied()?;
+        self.fixed_arity_positions(ty)
+    }
+
+    pub(super) fn read_tuple_arguments(
+        &mut self,
+        call: NodeId,
+        (source, array): (NodeId, ValueId),
+        positions: &[TypeId],
+        (prefix, rest): (usize, Option<usize>),
+        supplied: Option<&mut UniformArguments>,
+    ) -> Result<Vec<ValueId>, Diagnostic> {
+        // Uniform entries read the live array at the actual target's arity.
+        // Only a fixed target uses the tuple's positional absence tags.
+        if let Some(supplied) = supplied
+            && let Some(spread) = self.borrowed_spread(source, array)
+        {
+            supplied.supplied = Some(prefix);
+            supplied.spread = Some(spread);
+            let absences = if spread.1 == super::uniform_inputs::SpreadAbsence::Ambiguous {
+                positions
+                    .iter()
+                    .map(|ty| {
+                        let source = self.sources.get(ty).copied().unwrap_or(*ty);
+                        absent_of_result(self.snapshot, source)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            supplied.tuple_absences = Some(absences);
+            return Ok(Vec::new());
+        }
+        positions
+            .iter()
+            .enumerate()
+            .map(|(offset, &position)| {
+                let value = self.read_spread_position(array, offset, position, source)?;
+                let at = prefix + offset;
+                // Beyond the written prefix these are still individual operands
+                // of a positional entry, not values of the rest array type.
+                if rest.is_some_and(|rest| at >= rest) {
+                    Ok(value)
+                } else {
+                    self.coerce_to_parameter(call, at, value, source, Some(position))
+                }
+            })
+            .collect()
     }
 
     /// One position of an array being read out to fill a positional argument.
@@ -608,10 +661,21 @@ impl FuncBuilder<'_> {
         ty: &HirType,
     ) -> Result<ValueId, Diagnostic> {
         let arguments = self.argument_sources.remove(&id).unwrap_or_default();
-        let sources = arguments.sources;
         let ty = ty.clone();
         let origin = self.origin(id);
-        if let Some(index) = arguments.typed_references {
+        let bound_reference = arguments.typed_references.filter(|&index| {
+            self.closures
+                .get(index)
+                .is_some_and(|info| info.source == super::ClosureSource::Bound)
+                && args[1..].iter().all(|arg| {
+                    let ty = &self.values[arg.0 as usize].ty;
+                    *ty == HirType::Erased || super::erasable(ty)
+                })
+        });
+        if let Some(index) = arguments
+            .typed_references
+            .filter(|_| bound_reference.is_none())
+        {
             let mut args = args;
             let reads_this = self.closures.get(index).is_some_and(|info| info.reads_this);
             let name = if reads_this {
@@ -648,29 +712,18 @@ impl FuncBuilder<'_> {
         // showed as `call.closure[2] %0(%0) : f64` against an entry returning
         // `erased`, and C would have compiled.
         let ClosureEntry(slot) = callee;
-        // Save the written arguments for the typed entry. Its signature
-        // proof also establishes that every possible callee ignores `this`.
-        // A raising call keeps the uniform raising entry.
-        let written = (Some(slot) == self.hierarchy.erased_call_slot && !args.is_empty())
-            .then(|| args.clone());
-        let width = self.hierarchy.erased_call_arity;
-        let mut erased = Vec::with_capacity(width + crate::hir::UNIFORM_ARGUMENTS);
-        let mut args = args.into_iter();
-        erased.extend(args.next());
-        let this = self.erased_this(this, id)?;
-        erased.push(this);
-        // More arguments than any closure in this program reads are dropped,
-        // as JavaScript drops them; see [`Hierarchy::erased_call_arity`].
-        for (position, arg) in args.take(width).enumerate() {
-            erased.push(self.erase_uniform_argument(arg, id, sources.get(position).copied())?);
-        }
-        // Up to the entry's fixed arity, because this site does not know the
-        // closure and so cannot know how many it declares. `undefined` is what
-        // JavaScript hands an argument nobody passed, and it is what the entry
-        // unerases for a parameter the caller left out.
-        while erased.len() < width + crate::hir::UNIFORM_ARGUMENTS {
-            erased.push(self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone()));
-        }
+        // What a typed call here would pass, kept before anything is erased:
+        // `type_signature_calls` makes this site one where every closure that
+        // can arrive agrees with it, and its signature proof also establishes
+        // that every possible callee ignores `this`. Only the ordinary entry --
+        // a raising call keeps the uniform raising one. A rest signature, a
+        // spread or a bound forwarder keeps the supplied sequence instead.
+        let typed = Some(slot) == self.hierarchy.erased_call_slot
+            && !arguments.rest_signature
+            && arguments.spread.is_none()
+            && bound_reference.is_none();
+        let written = args;
+        let (erased, supplied) = self.erase_uniform_arguments(id, this, &written, &arguments)?;
         let answered = self.push(
             OpKind::Call {
                 callee: Callee::Closure { slot },
@@ -709,20 +762,76 @@ impl FuncBuilder<'_> {
             HirType::Never => self.push(OpKind::ConstUndefined, HirType::Never, origin),
             _ => self.push(OpKind::unerase(answered), ty.clone(), origin),
         };
-        if let Some(args) = written
+        if let Some(receiver) = written.first()
             && let HirType::Managed(ManagedType::Object(signature)) =
-                self.values[args[0].0 as usize].ty
+                self.values[receiver.0 as usize].ty
         {
             self.arrivals.pending_sites.push(UniformSite {
                 function: String::new(),
                 signature,
                 answered,
                 value,
-                args,
+                written: OpKind::Call {
+                    callee: bound_reference.map_or(
+                        Callee::Closure {
+                            slot: self.hierarchy.closure_slot.unwrap_or(slot),
+                        },
+                        |index| Callee::Direct(closure_names(index).1),
+                    ),
+                    args: written,
+                    frame: None,
+                },
+                supplied: OpKind::Call {
+                    callee: Callee::Closure { slot },
+                    args: supplied,
+                    frame: None,
+                },
+                spread: arguments.spread.map(|(_, absence)| absence),
+                tuple_absences: arguments.tuple_absences,
+                bound_prefix: arguments.bound_prefix,
+                typed,
+                written_when_fixed: bound_reference.is_some(),
                 ty,
             });
         }
         Ok(value)
+    }
+
+    fn erase_uniform_arguments(
+        &mut self,
+        id: NodeId,
+        this: Option<ValueId>,
+        written: &[ValueId],
+        arguments: &UniformArguments,
+    ) -> Result<(Vec<ValueId>, Vec<ValueId>), Diagnostic> {
+        let width = self.hierarchy.erased_call_arity;
+        let mut erased = Vec::with_capacity(width + crate::hir::UNIFORM_ARGUMENTS);
+        let mut args = written.iter().copied();
+        erased.extend(args.next());
+        erased.push(self.erased_this(this, id)?);
+        let count = arguments
+            .supplied
+            .unwrap_or(written.len().saturating_sub(1));
+        let mut supplied =
+            Vec::with_capacity(erased.len() + count + usize::from(arguments.spread.is_some()));
+        supplied.extend(&erased);
+        for (position, arg) in args.enumerate() {
+            let source = arguments.sources.get(position).copied();
+            let raw = self.erase_uniform_argument(arg, id, source)?;
+            if position < width {
+                erased.push(raw);
+            }
+            if position < count {
+                supplied.push(raw);
+            }
+        }
+        supplied.extend(arguments.spread.map(|(array, _)| array));
+        // The positional entry receives undefined for each omitted argument.
+        let origin = self.origin(id);
+        while erased.len() < width + crate::hir::UNIFORM_ARGUMENTS {
+            erased.push(self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone()));
+        }
+        Ok((erased, supplied))
     }
 
     /// Preserve literal absence as an argument enters the erased uniform ABI.

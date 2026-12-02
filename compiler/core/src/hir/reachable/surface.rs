@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Roots;
 use crate::hir::{
-    Func, HirType, ManagedType, Program, Terminator, TypeId, carried_values_from,
+    Func, HirType, ManagedType, Program, Terminator, TypeId, backend::Backend, carried_values_from,
     has_a_closure_body,
 };
 
@@ -91,7 +91,8 @@ fn observed<'p>(
             pending.push(Value::Typed(&global.ty));
         }
     }
-    walk(program, pending, by_name, observer)
+    let (entries, types) = walk(program, pending, by_name, observer);
+    keep_jvm_callback_faces(program, &types, entries)
 }
 
 fn value_names<'p>(
@@ -145,7 +146,7 @@ fn walk<'p>(
     mut pending: Vec<Value<'p>>,
     by_name: &FxHashMap<&str, usize>,
     observer: &mut impl Observer,
-) -> Vec<&'p str> {
+) -> (Vec<&'p str>, FxHashSet<TypeId>) {
     // A type may inhabit several layouts, and a layout may represent several
     // types. Keep every relation; Program::layout's first match is insufficient.
     let mut layouts: FxHashMap<TypeId, Vec<usize>> = FxHashMap::default();
@@ -246,7 +247,44 @@ fn walk<'p>(
             }
         }
     }
-    entries.into_iter().flatten().flatten().collect()
+    (entries.into_iter().flatten().flatten().collect(), types)
+}
+
+fn keep_jvm_callback_faces<'p>(
+    program: &'p Program,
+    types: &FxHashSet<TypeId>,
+    mut entries: Vec<&'p str>,
+) -> Vec<&'p str> {
+    let (Some(Backend::Jvm), Some(slot)) = (program.backend, program.erased_call_slot) else {
+        return entries;
+    };
+    if program.supplied_call_slots.is_empty() {
+        return entries;
+    }
+
+    // A published JVM callback face still uses its positional entry. Its
+    // supplied entry also needs the reader that extracts borrowed arguments.
+    let mut positional = program
+        .layouts
+        .iter()
+        .filter_map(|layout| {
+            let ty = layout.types.first()?;
+            let face = program.signature_faces.get(ty)?;
+            if !types.contains(ty) || face.params.iter().any(|param| param.rest) {
+                return None;
+            }
+            layout.methods.get(slot as usize)?.as_deref()
+        })
+        .peekable();
+    if positional.peek().is_some() {
+        entries.extend(program.supplied_call_slots.values().filter_map(|call| {
+            call.array_reader
+                .as_ref()
+                .map(|(_, reader)| reader.as_str())
+        }));
+    }
+    entries.extend(positional);
+    entries
 }
 
 fn results<'p>(func: &'p Func, pending: &mut Vec<Value<'p>>) {

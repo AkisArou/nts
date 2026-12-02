@@ -143,13 +143,19 @@ fn receives_a_function_value(snapshot: &SemanticSnapshot) -> bool {
 pub(super) struct UniformArguments {
     pub(super) sources: Vec<(NodeId, Option<TypeId>)>,
     pub(super) typed_references: Option<usize>,
+    pub(super) supplied: Option<usize>,
+    pub(super) spread: Option<(ValueId, uniform_inputs::SpreadAbsence)>,
+    pub(super) tuple_absences: Option<Vec<Absent>>,
+    pub(super) rest_signature: bool,
+    /// A bind body keeps these operands before the caller's own arguments.
+    pub(super) bound_prefix: Option<usize>,
 }
 
 impl UniformArguments {
     pub(super) fn new(sources: Vec<(NodeId, Option<TypeId>)>) -> Self {
         Self {
             sources,
-            typed_references: None,
+            ..Self::default()
         }
     }
 }
@@ -542,7 +548,7 @@ pub(super) fn erased_call(
 /// Shared with [`declare_erased_entries`], which builds the *declaration* a
 /// signature layout carries, so a declaration and every body that overrides it
 /// cannot drift apart.
-fn uniform_params(
+pub(super) fn uniform_params(
     receiver: &Param,
     written: &[Param],
     origin: &Origin,
@@ -1333,7 +1339,7 @@ impl FuncBuilder<'_> {
             None => crate::hir::has_a_closure_body(*from),
         };
         if !closure {
-            self.arrivals.opaque_arrivals.push(*to);
+            self.arrivals.opaque_arrivals.push((*from, *to));
             return;
         }
         let parameters = params.iter().map(|t| self.represent(*t)).collect();

@@ -40,7 +40,7 @@ use super::{
     Arrivals, ClosureInfo, ClosureSource, Hierarchy, SemanticSnapshot, TypeId, UniformSite,
     closure_index, closure_names, is_signature_name, representation, signature_key,
 };
-use crate::hir::typed_signatures::{descends, entries_from_elsewhere, layout_of};
+use crate::hir::typed_signatures::{SignatureEntry, descends, layout_of};
 use crate::hir::{Callee, Func, HirType, ManagedType, Op, OpKind, Program, read_elsewhere};
 
 /// A signature's written ABI: its parameters' representations, then its
@@ -58,17 +58,28 @@ pub(super) fn type_signature_calls(
     closures: &[ClosureInfo],
     hierarchy: &Hierarchy,
     arrivals: &Arrivals,
+    entries: &[SignatureEntry],
+    untyped: &std::collections::BTreeSet<usize>,
     program: &mut Program,
 ) {
     let Some(slot) = hierarchy.closure_slot else {
         return;
     };
-    let typed = typed_layouts(snapshot, closures, arrivals, program, slot as usize);
+    let typed = typed_layouts(
+        snapshot,
+        closures,
+        arrivals,
+        entries,
+        program,
+        slot as usize,
+    );
     let mut called = std::collections::BTreeSet::new();
     for site in &arrivals.uniform_sites {
-        if let Some(at) = layout_of(program, site.signature)
+        if site.typed
+            && let Some(at) = layout_of(program, site.signature)
+            && !untyped.contains(&at)
             && let Some(abi) = typed.get(&at)
-            && rewrite(program, site, abi, slot)
+            && rewrite(program, site, abi)
         {
             called.insert(at);
         }
@@ -97,10 +108,11 @@ fn typed_layouts(
     snapshot: &SemanticSnapshot,
     closures: &[ClosureInfo],
     arrivals: &Arrivals,
+    entries: &[SignatureEntry],
     program: &Program,
     slot: usize,
 ) -> rustc_hash::FxHashMap<usize, Abi> {
-    let unknown = entered_without_a_record(program, arrivals);
+    let unknown = entered_without_a_record(program, arrivals, entries);
     let mut typed = rustc_hash::FxHashMap::default();
     for (at, layout) in program.layouts.iter().enumerate() {
         if !is_signature_name(&layout.name) || unknown.contains(&at) {
@@ -175,7 +187,7 @@ fn takes(func: &Func, abi: &Abi) -> bool {
         && params
             .iter()
             .zip(&abi.params)
-            .all(|(param, want)| param.ty == *want)
+            .all(|(param, want)| param.ty == *want && param.shape != crate::hir::ParamShape::Rest)
 }
 
 /// Every layout extending the signature agrees with it, and every closure
@@ -254,13 +266,12 @@ fn result_fits(program: &Program, found: &HirType, want: &HirType) -> bool {
 fn entered_without_a_record(
     program: &Program,
     arrivals: &Arrivals,
+    entries: &[SignatureEntry],
 ) -> rustc_hash::FxHashSet<usize> {
     // Every way a value enters a signature that the program itself shows
     // (`hir::typed_signatures`), whoever produced it.
-    let mut unknown: rustc_hash::FxHashSet<usize> = entries_from_elsewhere(program)
-        .into_iter()
-        .map(|(signature, _)| signature)
-        .collect();
+    let mut unknown: rustc_hash::FxHashSet<usize> =
+        entries.iter().map(|entry| entry.signature).collect();
     // A conversion from another signature carries whatever reaches that one,
     // and an object that is not a closure carries no `#call` at all.
     for (from, to) in &arrivals.signature_flows {
@@ -270,7 +281,7 @@ fn entered_without_a_record(
             unknown.insert(at);
         }
     }
-    for to in &arrivals.opaque_arrivals {
+    for (_, to) in &arrivals.opaque_arrivals {
         if let Some(at) = layout_of(program, *to) {
             unknown.insert(at);
         }
@@ -280,7 +291,7 @@ fn entered_without_a_record(
 
 /// Make one recorded site a typed call, if it passes the ABI's parameters and
 /// reads the answer at the ABI's result. Whether it did.
-fn rewrite(program: &mut Program, site: &UniformSite, abi: &Abi, slot: u32) -> bool {
+fn rewrite(program: &mut Program, site: &UniformSite, abi: &Abi) -> bool {
     let Some(at) = program
         .funcs
         .iter()
@@ -289,7 +300,7 @@ fn rewrite(program: &mut Program, site: &UniformSite, abi: &Abi, slot: u32) -> b
         return false;
     };
     let func = &mut program.funcs[at];
-    let passed = site.args.get(1..).unwrap_or_default();
+    let passed = site.written_args().get(1..).unwrap_or_default();
     if passed.len() != abi.params.len()
         || passed
             .iter()
@@ -298,9 +309,17 @@ fn rewrite(program: &mut Program, site: &UniformSite, abi: &Abi, slot: u32) -> b
     {
         return false;
     }
-    let OpKind::Call { args: uniform, .. } = &func.values[site.answered.0 as usize].kind else {
+    let OpKind::Call {
+        callee: Callee::Closure { slot },
+        args: uniform,
+        ..
+    } = &func.values[site.answered.0 as usize].kind
+    else {
         return false;
     };
+    if Some(*slot) != program.erased_call_slot {
+        return false;
+    }
     // A reference's HIR storage does not distinguish present, null and
     // undefined. Only its source erasure carries the argument's absence.
     for (position, want) in abi.params.iter().enumerate() {
@@ -339,11 +358,7 @@ fn rewrite(program: &mut Program, site: &UniformSite, abi: &Abi, slot: u32) -> b
     }
     let origin = func.values[site.answered.0 as usize].origin.clone();
     let typed = |ty: HirType| Op {
-        kind: OpKind::Call {
-            callee: Callee::Closure { slot },
-            args: site.args.clone(),
-            frame: None,
-        },
+        kind: site.written.clone(),
         ty,
         origin: origin.clone(),
     };

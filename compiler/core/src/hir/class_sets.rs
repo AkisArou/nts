@@ -473,6 +473,45 @@ impl<'p> Facts<'p> {
         let name = layout.methods.get(slot as usize)?.as_deref()?;
         self.by_name.contains_key(name).then_some(name)
     }
+
+    fn call_receivers(&mut self, at: usize, call: ValueId) -> Option<Vec<TypeId>> {
+        let OpKind::Call { args, .. } = &self.program.funcs[at].value(call).kind else {
+            return None;
+        };
+        let Classes::Exactly(classes) = self.classes(at, *args.first()?) else {
+            return None;
+        };
+        (!classes.is_empty()).then_some(classes)
+    }
+}
+
+/// Complete receiver sets available when lowering chooses a closure's ABI.
+/// The product is not yet known, so keep external entries open.
+pub(super) fn closure_targets(
+    program: &Program,
+    calls: impl IntoIterator<Item = (usize, ValueId)>,
+) -> FxHashMap<(usize, ValueId), Vec<TypeId>> {
+    let mut calls = calls.into_iter().peekable();
+    if calls.peek().is_none() {
+        return FxHashMap::default();
+    }
+    let mut facts = Facts::build(program, super::reachable::Roots::EveryExport);
+    calls
+        .filter_map(|(at, call)| {
+            let OpKind::Call {
+                callee: Callee::Closure { slot },
+                ..
+            } = program.funcs[at].value(call).kind
+            else {
+                return None;
+            };
+            let classes = facts.call_receivers(at, call)?;
+            classes
+                .iter()
+                .all(|&class| super::has_a_closure_body(class) && facts.row(class, slot).is_some())
+                .then_some(((at, call), classes))
+        })
+        .collect()
 }
 
 /// One call this rewrites: where it is and what each arm calls.
@@ -501,27 +540,23 @@ pub(super) fn guard_calls(program: &mut Program, roots: super::reachable::Roots<
             };
             for call in placed {
                 let op = program.funcs[at].value(call);
-                let (slot, is_virtual) = match &op.kind {
+                let (slot, is_virtual, args) = match &op.kind {
                     OpKind::Call {
                         callee: Callee::Closure { slot },
+                        args,
                         ..
-                    } => (*slot, false),
+                    } => (*slot, false, args),
                     OpKind::Call {
                         callee: Callee::Virtual { slot, .. },
+                        args,
                         ..
-                    } => (*slot, true),
+                    } => (*slot, true, args),
                     _ => continue,
                 };
-                let OpKind::Call { args, .. } = &op.kind else {
+                let Some(mut classes) = facts.call_receivers(at, call) else {
                     continue;
                 };
-                let Some(&receiver) = args.first() else {
-                    continue;
-                };
-                let Classes::Exactly(mut classes) = facts.classes(at, receiver) else {
-                    continue;
-                };
-                if classes.is_empty() || classes.len() > MAX_TESTED {
+                if classes.len() > MAX_TESTED {
                     continue;
                 }
                 let ignores_this = !is_virtual

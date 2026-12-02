@@ -361,11 +361,10 @@ pub struct Arrivals {
     /// closure that can reach `from` can reach `to` this way, though no
     /// [`Arrival`] records it.
     pub signature_flows: Vec<(TypeId, TypeId)>,
-    /// A signature type an object that is neither a closure nor a signature was
-    /// coerced into -- a class token, a bound function: it fills no `#call` of
-    /// the signature's shape, so the signature cannot be typed
-    /// (`typed_signatures`).
-    pub opaque_arrivals: Vec<TypeId>,
+    /// Signature moves whose source layout could not be classified at the
+    /// coercion. Keep its type id for classification after closure layouts
+    /// are complete.
+    pub opaque_arrivals: Vec<(TypeId, TypeId)>,
 }
 
 /// A call through a signature that took the erased entry, recorded with what a
@@ -375,18 +374,52 @@ pub struct Arrivals {
 pub struct UniformSite {
     /// The function the call is in; empty until [`FuncBuilder::finish`].
     function: String,
-    /// The signature the receiver is typed as.
+    /// The class or signature the receiver is typed as.
     signature: TypeId,
     /// The erased call.
     answered: ValueId,
     /// What the site reads: the unerase of `answered`, or `answered` itself
     /// where the site reads the erased answer or nothing.
     value: ValueId,
-    /// The closure, then the arguments as the signature spells them -- the
-    /// written ABI, before anything was erased or padded.
-    args: Vec<ValueId>,
+    /// Alternate calls to materialize after the dispatch ABI is known. Keep
+    /// their operands in the ops so splitting and remapping see every read.
+    written: OpKind,
+    supplied: OpKind,
+    /// The last operand of the supplied call is a borrowed array when present.
+    spread: Option<uniform_inputs::SpreadAbsence>,
+    /// Positional absence tags for a borrowed fixed tuple.
+    tuple_absences: Option<Vec<Absent>>,
+    /// The retained arguments of a bind body's sole forwarding call.
+    bound_prefix: Option<usize>,
+    /// A site that can take a signature's written entry.
+    typed: bool,
+    /// A known bound wrapper can take its written entry when it only forwards to fixed bodies.
+    written_when_fixed: bool,
     /// What the site reads the answer as.
     ty: HirType,
+}
+
+impl UniformSite {
+    fn deferred_reads(&self) -> impl Iterator<Item = ValueId> + '_ {
+        [&self.written, &self.supplied]
+            .into_iter()
+            .flat_map(super::operands_of)
+    }
+
+    fn written_args(&self) -> &[ValueId] {
+        Self::call_args(&self.written)
+    }
+
+    fn supplied_args(&self) -> &[ValueId] {
+        Self::call_args(&self.supplied)
+    }
+
+    fn call_args(call: &OpKind) -> &[ValueId] {
+        let OpKind::Call { args, .. } = call else {
+            unreachable!("a uniform site records alternate calls");
+        };
+        args
+    }
 }
 
 /// A function a bridge calls to convert an argument C passes
@@ -1436,13 +1469,24 @@ pub fn lower_with(
     // After every step that makes a function or publishes one: the interface
     // adapters and bridges `finish_dispatch_tables` writes move values across
     // signatures too, and `publish_surface` says which parameters a host fills.
-    typed_signatures::type_signature_calls(
-        snapshot,
-        &closures,
-        hierarchy,
-        &lowered.arrivals,
-        &mut lowered.program,
-    );
+    if !lowered.arrivals.uniform_sites.is_empty() {
+        let signature_entries = super::typed_signatures::entry_sources(&lowered.program);
+        let untyped = supplied_calls::select(
+            snapshot,
+            &lowered.arrivals,
+            &signature_entries,
+            &mut lowered.program,
+        );
+        typed_signatures::type_signature_calls(
+            snapshot,
+            &closures,
+            hierarchy,
+            &lowered.arrivals,
+            &signature_entries,
+            &untyped,
+            &mut lowered.program,
+        );
+    }
     prune_class_tests(&mut lowered.program);
     report_unaccounted(
         snapshot,
@@ -2654,6 +2698,7 @@ mod string_normalize;
 mod string_positions;
 mod string_split;
 mod structural_copies;
+mod supplied_calls;
 mod suspended_bodies;
 mod symbol_builtins;
 mod table_methods;

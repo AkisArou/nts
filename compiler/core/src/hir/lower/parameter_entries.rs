@@ -430,9 +430,7 @@ fn crossing_values(entry: &Func, cut: &Cut, arrivals: &Arrivals) -> Vec<ValueId>
     for site in &arrivals.uniform_sites {
         if site.function == entry.name && (site.answered.0 as usize) >= cut.values {
             carried.extend(
-                site.args
-                    .iter()
-                    .copied()
+                site.deferred_reads()
                     .filter(|id| (id.0 as usize) < cut.values),
             );
         }
@@ -804,7 +802,7 @@ fn check_cut(entry: &Func, cut: &Cut, arrivals: &Arrivals) -> Result<(), &'stati
         site.function == entry.name
             && (site.answered.0 as usize) < cut.values
             && (site.value.0 as usize >= cut.values
-                || site.args.iter().any(|id| id.0 as usize >= cut.values))
+                || site.deferred_reads().any(|id| id.0 as usize >= cut.values))
     }) {
         return Err("entry metadata uses a value defined in the body");
     }
@@ -826,7 +824,7 @@ fn compact(func: &mut Func, arrivals: &mut Arrivals) -> Result<(), &'static str>
     for site in &arrivals.uniform_sites {
         if site.function == func.name {
             keep.extend([site.answered, site.value]);
-            keep.extend(site.args.iter().copied());
+            keep.extend(site.deferred_reads());
         }
     }
     for check in &arrivals.printer_checks {
@@ -880,8 +878,8 @@ fn compact(func: &mut Func, arrivals: &mut Arrivals) -> Result<(), &'static str>
         if site.function == func.name {
             site.answered = remap(site.answered);
             site.value = remap(site.value);
-            for id in &mut site.args {
-                *id = remap(*id);
+            for call in [&mut site.written, &mut site.supplied] {
+                crate::hir::simplify::substitute(call, remap);
             }
         }
     }

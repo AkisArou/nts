@@ -522,8 +522,19 @@ impl FuncBuilder<'_> {
             };
             match callback {
                 Some(callback) => {
+                    // A fulfillment without a payload still supplies one
+                    // argument. The separate finally path calls with none.
+                    let argument = settled.unwrap_or_else(|| {
+                        self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
+                    });
                     let answer = self.call_a_reaction_handler(
-                        site, receiver, &shape, callback, settled, promise, join,
+                        site,
+                        receiver,
+                        &shape,
+                        callback,
+                        Some(argument),
+                        promise,
+                        join,
                     )?;
                     self.settle(site, &result, answer)?;
                 }

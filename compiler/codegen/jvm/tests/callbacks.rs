@@ -149,3 +149,82 @@ fn the_table_is_a_function_in_both_directions() {
         "Lnts/rt/NtsResumable;"
     ));
 }
+
+#[test]
+fn a_java_callback_reads_its_fixed_arguments_from_a_supplied_spread() {
+    let dir = crate::scratch::ScratchDir::in_target("callback-supplied-spread");
+    let fixture_config = crate::repo_input::file("tsconfig.fixtures.json");
+    std::fs::write(
+        dir.join("main.ts"),
+        r"
+type Fixed = (x: number) => void;
+type Variadic = (...xs: number[]) => void;
+function observe(...xs: number[]): void { console.log(xs.length); }
+export function drive(callback: Fixed, value: number): void {
+  const handlers: Variadic[] = [callback, observe];
+  const args = [value];
+  handlers[0](...args);
+  handlers[1](...args);
+}
+export function driveFixed(callback: Fixed, value: number): void {
+  callback(value);
+}
+",
+    )
+    .unwrap();
+    // A bare "tsconfig.json" literal here names compiler/codegen/jvm/tsconfig.json.
+    let config = dir.join("supplied-spread.tsconfig.json");
+    std::fs::write(
+        &config,
+        format!(
+            "{{\"extends\":\"{}\",\"files\":[\"main.ts\"]}}",
+            fixture_config.display()
+        ),
+    )
+    .unwrap();
+    let snapshot = nts_frontend_ts::Frontend::new(dir.as_path())
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(&config)
+        .unwrap();
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    let prepared = crate::common::prepare(&snapshot).unwrap();
+    let emitted = nts_codegen_jvm::emit(&prepared.program);
+    assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+    for class in emitted.classes {
+        let path = dir.join(class.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, class.bytes).unwrap();
+    }
+    std::fs::write(dir.join("nts-runtime.jar"), nts_codegen_jvm::runtime_jar()).unwrap();
+    std::fs::write(
+        dir.join("Driver.java"),
+        r#"public class Driver {
+             public static void main(String[] args) {
+               nts.gen.Program.driveFixed(x -> System.out.println("fixed=" + x), 3);
+               nts.gen.Program.drive(x -> System.out.println("spread=" + x), 3);
+             }
+           }"#,
+    )
+    .unwrap();
+    for (tool, args) in [
+        ("javac", vec!["-cp", ".:nts-runtime.jar", "Driver.java"]),
+        (
+            "java",
+            vec!["-Xverify:all", "-cp", ".:nts-runtime.jar", "Driver"],
+        ),
+    ] {
+        let result = nts_codegen_jvm::toolchain::command(crate::common::tool(tool).unwrap())
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if tool == "java" {
+            assert_eq!(result.stdout, b"fixed=3.0\nspread=3.0\n1\n");
+        }
+    }
+}

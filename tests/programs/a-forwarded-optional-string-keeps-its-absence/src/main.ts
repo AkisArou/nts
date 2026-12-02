@@ -3,6 +3,10 @@
 // A tuple position, apply/call argument and captured bind argument each
 // keep their own optional-string source type until uniform erasure. The
 // control changes only undefined to a present string.
+// A spread or apply hands the tuple over as the live array: a tuple can be
+// popped, so the fixed target's positional adapter reads its length at run
+// time and erases a present position with its own absence there, where a
+// missing one arrives as undefined. call erases its argument at the site.
 function target(value: string = "missing"): number { return value.length; }
 export function spreadSubject(n: number): number {
   const callback = target as (value: string | undefined) => number;
@@ -49,6 +53,8 @@ export function boundControl(n: number): number {
   return callback.bind(undefined, value)();
 }
 
-// expect-ir: all: count erase in spreadSubject == 1
-// expect-ir: all: count erase in applySubject == 1
+// expect-ir: all: no erase in spreadSubject
+// expect-ir: all: no erase in applySubject
+// expect-ir: all: count array.len in Closure0##positional_spread0 == 1
+// expect-ir: all: count erase in Closure0##positional_spread0 == 1
 // expect-ir: all: count erase in callSubject == 1

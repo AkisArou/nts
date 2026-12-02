@@ -130,15 +130,12 @@ pub fn is_callable(program: &JvmProgram<'_>, layout: &Layout) -> bool {
     // and prune drops what nothing calls -- and asking only the erased slot
     // made it not callable: no `Callable` root, so storing it where its
     // signature is declared was refused (2026-10-02, `run(() => fail())`).
-    [program.erased_call_slot, program.raising_call_slot]
-        .into_iter()
-        .flatten()
-        .any(|slot| {
-            layout
-                .methods
-                .get(slot as usize)
-                .is_some_and(Option::is_some)
-        })
+    program.uniform_call_slots().any(|slot| {
+        layout
+            .methods
+            .get(slot as usize)
+            .is_some_and(Option::is_some)
+    })
 }
 
 /// A function value's storage identity survives removal of its unused entries.

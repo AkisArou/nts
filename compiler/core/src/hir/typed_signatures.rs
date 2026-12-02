@@ -38,6 +38,21 @@ use nts_semantic_schema::TypeId;
 /// rule admits there.
 #[must_use]
 pub(super) fn entries_from_elsewhere(program: &Program) -> Vec<(usize, usize)> {
+    entry_sources(program)
+        .into_iter()
+        .map(|entry| (entry.signature, entry.function))
+        .collect()
+}
+
+pub(super) struct SignatureEntry {
+    pub signature: usize,
+    pub function: usize,
+    pub source: Option<usize>,
+}
+
+/// Known storage moves name their source layout. An erased or host arrival
+/// may carry a closure that the signature cannot enumerate.
+pub(super) fn entry_sources(program: &Program) -> Vec<SignatureEntry> {
     let by_name: rustc_hash::FxHashMap<&str, &Func> = program
         .funcs
         .iter()
@@ -45,26 +60,52 @@ pub(super) fn entries_from_elsewhere(program: &Program) -> Vec<(usize, usize)> {
         .collect();
     let mut entries = Vec::new();
     for (at, func) in program.funcs.iter().enumerate() {
-        let mut enter = |signature: Option<usize>| {
+        let mut enter = |signature: Option<usize>, source| {
             if let Some(signature) = signature {
-                entries.push((signature, at));
+                entries.push(SignatureEntry {
+                    signature,
+                    function: at,
+                    source,
+                });
             }
         };
         for op in &func.values {
-            if matches!(op.kind, OpKind::Unerase { .. }) {
-                enter(signature_of(program, &op.ty));
+            if let OpKind::Unerase { value, .. } = op.kind {
+                let source = func
+                    .values
+                    .get(value.0 as usize)
+                    .and_then(|op| match op.kind {
+                        OpKind::Erase { value, .. } => func
+                            .values
+                            .get(value.0 as usize)
+                            .and_then(|op| callable_layout(program, &op.ty)),
+                        _ => None,
+                    });
+                enter(signature_of(program, &op.ty), source);
             }
         }
         if func.exported {
             for param in &func.params {
-                enter(signature_of(program, &param.ty));
+                enter(signature_of(program, &param.ty), None);
             }
         }
         for_each_move(program, &by_name, func, |found, want| {
-            enter(foreign_to(program, found, want));
+            if let Some(signature) = foreign_to(program, found, want) {
+                enter(Some(signature), callable_layout(program, found));
+            }
         });
     }
     entries
+}
+
+fn callable_layout(program: &Program, ty: &HirType) -> Option<usize> {
+    match ty {
+        HirType::Managed(ManagedType::Array(element)) => callable_layout(program, element),
+        HirType::Managed(ManagedType::Object(ty)) if super::has_a_closure_body(*ty) => {
+            layout_of(program, *ty)
+        }
+        _ => signature_of(program, ty),
+    }
 }
 
 /// The signature layout a type is, or holds as its elements, if it is one.

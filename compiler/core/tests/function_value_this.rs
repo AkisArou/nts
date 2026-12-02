@@ -44,7 +44,7 @@ fn this_passed(program: &hir::Program, name: &str) -> OpKind {
                 callee: Callee::Closure { slot },
                 args,
                 ..
-            } if Some(*slot) == program.erased_call_slot => Some(args),
+            } if program.uniform_call_slots().any(|uniform| *slot == uniform) => Some(args),
             _ => None,
         })
         .collect();

@@ -974,7 +974,7 @@ impl FuncBuilder<'_> {
         }
         let index = closure_index(class);
         let info = self.closures.get(index)?;
-        if generic_values::is_canonical(self.snapshot, info) {
+        if generic_values::is_canonical(self.snapshot, info) || self.closure_has_array_rest(info) {
             return None;
         }
         self.effective_parameters(call)

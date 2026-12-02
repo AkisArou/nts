@@ -3793,6 +3793,10 @@
           {
             "kind": "conservative",
             "path": "../../../../runtime/jvm/src/nts/rt/"
+          },
+          {
+            "kind": "file",
+            "path": "../../../../tsconfig.fixtures.json"
           }
         ]
       }
@@ -4869,6 +4873,13 @@
             "path": "../../../../tests/programs/a-method-adapted-to-a-structural-interface/tsconfig.json"
           }
         ]
+      }
+    },
+    {
+      "source": "compiler/codegen/jvm/tests/support/repo_input.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
       }
     },
     {
@@ -8583,6 +8594,13 @@
     },
     {
       "source": "compiler/core/src/hir/lower/structural_copies.rs",
+      "declarations": {
+        "imports": [],
+        "assets": []
+      }
+    },
+    {
+      "source": "compiler/core/src/hir/lower/supplied_calls.rs",
       "declarations": {
         "imports": [],
         "assets": []

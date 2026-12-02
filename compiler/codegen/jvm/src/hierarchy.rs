@@ -849,6 +849,9 @@ pub fn implemented(package: &str, program: &JvmProgram<'_>, layout: &Layout) -> 
 /// raising body there; see the comment at that branch.
 #[must_use]
 pub fn uniform_member(program: &JvmProgram<'_>, slot: usize) -> Option<String> {
+    if let Some(member) = program.supplied_call_member(u32::try_from(slot).ok()?) {
+        return Some(crate::generated_members::erased_closure(&member));
+    }
     let erased = program.erased_call_slot? as usize;
     let raising_slot = program.raising_call_slot.map(|slot| slot as usize);
     // The ordinary entry's member, from a layout that fills it -- or, where every

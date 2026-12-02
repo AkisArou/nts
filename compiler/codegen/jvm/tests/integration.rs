@@ -7,6 +7,9 @@ mod published_consuming;
 #[path = "../../../test-support/scratch.rs"]
 mod scratch;
 
+#[path = "support/repo_input.rs"]
+mod repo_input;
+
 #[path = "../../../test-support/uncaught_text.rs"]
 mod uncaught_text;
 

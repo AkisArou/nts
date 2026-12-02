@@ -1,9 +1,13 @@
 //! Evaluate and arrange arguments for the chosen parameter shape, including tuple/rest/spread gathering.
 
+use nts_semantic_schema::TupleElementKind;
+
+use super::absence::{Absence, absence_of_member};
+use super::uniform_inputs::{SpreadAbsence, packed_arguments_type};
 use super::{
-    ArrayFill, Callee, Counts, Diagnostic, Facts, FuncBuilder, HirType, ManagedType, NodeId,
-    Omitted, OpKind, Param, ParamShape, TypeId, TypeKind, ValueId, counted_helper, holds_counted,
-    in_a_slot, syntax,
+    Absent, ArrayFill, Callee, Counts, Diagnostic, Facts, FuncBuilder, HirType, ManagedType,
+    NodeId, Omitted, OpKind, Param, ParamShape, TypeId, TypeKind, ValueId, counted_helper,
+    holds_counted, in_a_slot, syntax,
 };
 
 /// A supplied expression, optionally evaluated during native argument preparation.
@@ -16,6 +20,42 @@ pub(super) struct Argument {
 impl Argument {
     pub(super) fn expression(node: NodeId) -> Self {
         Self { node, value: None }
+    }
+}
+
+#[derive(Default)]
+struct RestArguments {
+    fixed: Vec<(ValueId, NodeId)>,
+    spread: Option<(ValueId, SpreadAbsence)>,
+}
+
+pub(super) fn gather_positions(
+    ty: HirType,
+    length: ValueId,
+    positions: impl IntoIterator<Item = ValueId>,
+    mut emit: impl FnMut(OpKind, HirType) -> ValueId,
+) -> ValueId {
+    let array = emit(
+        OpKind::ArrayNew {
+            length,
+            fill: ArrayFill::Holes,
+        },
+        ty,
+    );
+    for (index, value) in positions.into_iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let index = emit(OpKind::ConstFloat(index as f64), HirType::NUMBER);
+        emit(rest_store(array, index, value), HirType::Void);
+    }
+    array
+}
+
+fn rest_store(array: ValueId, index: ValueId, value: ValueId) -> OpKind {
+    OpKind::ArraySet {
+        array,
+        index,
+        value,
+        checked: true,
     }
 }
 
@@ -117,26 +157,33 @@ impl FuncBuilder<'_> {
         // may write -- evaluates `1` and the callee never sees it. Passed along,
         // it was a call with more arguments than the function takes, and invalid
         // HIR rather than either an answer or a refusal.
-        let arity = match tail {
-            Some(_) => None,
-            None => self.fixed_arity(call),
+        let uniform = self.argument_sources.contains_key(&call);
+        let arity = if tail.is_some() || uniform {
+            None
+        } else {
+            self.fixed_arity(call)
         };
+        let trailing_tuple = uniform
+            && receiver.is_some()
+            && arguments.split_last().is_some_and(|(last, prefix)| {
+                self.argument_tuple_spread(last.node).is_some()
+                    && prefix
+                        .iter()
+                        .all(|arg| self.kind_of(arg.node) != Some(syntax::SPREAD_ELEMENT))
+            });
 
         let mut args = Vec::new();
         let mut sources = Vec::new();
+        let mut trailing = None;
         for (at, argument) in arguments.iter().enumerate() {
-            if rest == Some(args.len()) {
-                let gathered = self.gather_rest(call, args.len(), &arguments[at..])?;
-                args.push(gathered);
-                break;
-            }
-            if arity.is_some_and(|arity| args.len() >= arity) {
+            let at_rest = rest == Some(args.len());
+            if !at_rest && arity.is_some_and(|arity| args.len() >= arity) {
                 if argument.value.is_none() {
                     self.lower_for_its_effects(argument.node)?;
                 }
                 continue;
             }
-            // **A spread of a fixed-arity tuple is that many arguments.**
+            // A direct positional call reads the tuple's declared positions.
             // `cb(...args)` inside a generic rest forwards to a callback whose
             // `call` is positional -- a lambda written `(a, b) => …` has two
             // parameters and never had a rest -- so leaving the spread as one
@@ -145,29 +192,49 @@ impl FuncBuilder<'_> {
             //
             // Only a *fixed* arity can be expanded. `...xs` for `xs: number[]`
             // has no count until run time and keeps the refusal, which is now
-            // the only shape that message covers. The refusal is what made this
-            // visible at all: expanding the declaration turned the old invalid
-            // HIR into a named refusal here, and `agreed on every case` was
-            // still printed over the two functions that survived it.
-            if let Some((operand, shape)) = self.argument_tuple_spread(argument.node) {
+            // the only shape that message covers.
+            // A final fixed tuple has both forms, even where this position
+            // reaches the written rest. The actual target selects its form.
+            let final_uniform = uniform && at + 1 == arguments.len();
+            if (!at_rest || trailing_tuple)
+                && let Some((operand, shape)) = self.argument_tuple_spread(argument.node)
+            {
                 let positions = shape.elements.clone();
                 let array = self.lower_expression(operand)?;
                 // A position past the last parameter is dropped like any other
                 // excess argument; reading it has no effect to keep.
                 let taken = arity.map_or(positions.len(), |arity| arity.saturating_sub(args.len()));
-                for (offset, position) in positions.iter().enumerate().take(taken) {
-                    let value = self.read_spread_position(array, offset, *position, operand)?;
-                    let value = self.coerce_to_parameter(
-                        call,
-                        args.len(),
-                        value,
-                        operand,
-                        Some(*position),
-                    )?;
-                    sources.push((operand, Some(*position)));
-                    args.push(value);
+                let positions = &positions[..taken.min(positions.len())];
+                let mut needed = final_uniform
+                    .then(|| self.argument_sources.remove(&call).expect("a uniform call"));
+                let written_rest = rest.filter(|_| final_uniform);
+                let values = self.read_tuple_arguments(
+                    call,
+                    (operand, array),
+                    positions,
+                    (args.len(), written_rest),
+                    needed.as_mut(),
+                )?;
+                if let Some(needed) = needed {
+                    self.argument_sources.insert(call, needed);
                 }
+                sources.extend(
+                    positions[..values.len()]
+                        .iter()
+                        .map(|&position| (operand, Some(position))),
+                );
+                args.extend(values);
                 continue;
+            }
+            if at_rest && !trailing_tuple {
+                if uniform {
+                    trailing =
+                        Some(self.uniform_rest_arguments(call, args.len(), &arguments[at..])?);
+                } else {
+                    let gathered = self.gather_rest(call, args.len(), &arguments[at..])?;
+                    args.push(gathered);
+                }
+                break;
             }
             // **Lowered knowing the parameter's representation**, not merely
             // coerced into it afterwards. An array literal decides its own
@@ -193,6 +260,17 @@ impl FuncBuilder<'_> {
                 }
                 // A `Copied<T>` literal, which is the struct's storage.
                 _ if self.copied_pending.contains_key(&argument.node) => None,
+                _ if trailing_tuple
+                    && let Some(first) = rest
+                    && args.len() >= first =>
+                {
+                    let HirType::Managed(ManagedType::Array(element)) =
+                        self.rest_array_type(call, first)?
+                    else {
+                        return Err(self.unsupported(call, "a rest parameter that is not an array"));
+                    };
+                    Some(*element)
+                }
                 _ => self.parameter_representation(call, args.len()),
             };
             let defaulted_undefined = self
@@ -222,29 +300,55 @@ impl FuncBuilder<'_> {
         }
         // Decide the legacy reference route before defaults: those sites
         // retain the old caller-filled path instead of acquiring entry ownership.
-        let references =
-            receiver.and_then(|receiver| self.known_reference_path(call, receiver, &args));
+        let supplied = args.len();
+        let borrowed = self
+            .argument_sources
+            .get(&call)
+            .is_some_and(|needed| needed.tuple_absences.is_some());
+        let references = if uniform && (rest.is_some() || borrowed) {
+            None
+        } else {
+            receiver.and_then(|receiver| self.known_reference_path(call, receiver, &args))
+        };
         if let Some(needed) = self.argument_sources.get_mut(&call) {
             needed.typed_references = references;
+            needed.supplied.get_or_insert(supplied);
+            needed.rest_signature = rest.is_some();
         }
         // Defaults run in parameter order, after all supplied expressions,
         // including excess expressions and the expressions gathered into rest.
         for (at, (node, ty)) in sources.iter().copied().enumerate() {
             args[at] = self.unless_undefined(call, node, ty, args[at], &args[..at], receiver)?;
         }
-        for omitted in self.omitted_after(call, args.len()) {
-            let value = match omitted {
-                Omitted::Default(node, callee) => {
-                    self.lower_parameter_default(call, node, callee, &args, receiver)?
-                }
-                Omitted::Absent => self.absent_argument(call, args.len())?,
-            };
-            args.push(value);
+        if !borrowed {
+            for omitted in self.omitted_after(call, args.len()) {
+                let value = match omitted {
+                    Omitted::Default(node, callee) => {
+                        self.lower_parameter_default(call, node, callee, &args, receiver)?
+                    }
+                    Omitted::Absent => self.absent_argument(call, args.len())?,
+                };
+                args.push(value);
+            }
         }
-        // An empty rest follows the supplied and defaulted fixed parameters.
-        if rest == Some(args.len()) {
-            let gathered = self.gather_rest(call, args.len(), &[])?;
-            args.push(gathered);
+        // The fixed prefix includes defaults the entry has to apply. The actual
+        // rest is counted from the arguments supplied by the caller.
+        if !borrowed && rest == Some(args.len()) {
+            if uniform {
+                let reached_rest = trailing.is_some();
+                let RestArguments { fixed, spread } = trailing.unwrap_or_default();
+                for (value, node) in fixed {
+                    sources.push((node, self.read_type(node)));
+                    args.push(value);
+                }
+                if let Some(needed) = self.argument_sources.get_mut(&call) {
+                    needed.supplied = Some(if reached_rest { args.len() } else { supplied });
+                    needed.spread = spread;
+                }
+            } else {
+                let gathered = self.gather_rest(call, args.len(), &[])?;
+                args.push(gathered);
+            }
         }
         if let Some(needed) = self.argument_sources.get_mut(&call) {
             needed.sources = sources;
@@ -281,17 +385,7 @@ impl FuncBuilder<'_> {
         self.read_a_position(tuple, offset, &want, operand)
     }
 
-    /// The trailing arguments of a call, as the array its callee declared.
-    ///
-    /// Built here rather than at the declaration because that is where the
-    /// values are: `f(1, 2, 3)` and `f()` reach the same one-parameter function
-    /// and differ only in what this puts in the array.
-    fn gather_rest(
-        &mut self,
-        call: NodeId,
-        at: usize,
-        elements: &[Argument],
-    ) -> Result<ValueId, Diagnostic> {
+    fn rest_array_type(&self, call: NodeId, at: usize) -> Result<HirType, Diagnostic> {
         // The declaration and the call have to agree, and they ask two different
         // questions to get there. `lower_param` decided this parameter is an
         // array of `element`; if the call did not apply the same rule it would
@@ -327,17 +421,19 @@ impl FuncBuilder<'_> {
         //
         // Falling back on "not an array" rather than on `None` covers both, and
         // is the one phrasing where the two sides cannot disagree.
-        let ty = self
-            .parameter_type_id(call, at)
+        self.parameter_type_id(call, at)
             .and_then(|ty| match self.represent(ty) {
                 Some(array @ HirType::Managed(ManagedType::Array(_))) => Some(array),
                 _ => self.tuple_union_as_array(ty),
             })
-            .ok_or_else(|| self.unsupported(call, "a rest parameter of unrepresentable type"))?;
-        let HirType::Managed(ManagedType::Array(element)) = ty.clone() else {
-            return Err(self.unsupported(call, "a rest parameter that is not an array"));
-        };
-        let origin = self.origin(call);
+            .ok_or_else(|| self.unsupported(call, "a rest parameter of unrepresentable type"))
+    }
+
+    fn split_rest(
+        &self,
+        call: NodeId,
+        elements: &[Argument],
+    ) -> Result<(Vec<Argument>, Vec<NodeId>), Diagnostic> {
         // The spreads are set aside and folded on at the end. Everything before
         // the first one keeps its position; a spread in the *middle* would need
         // the elements after it placed at an offset this compiler does not know,
@@ -353,48 +449,248 @@ impl FuncBuilder<'_> {
         {
             return Err(self.unsupported(call, "a spread element before another argument"));
         }
-        let elements = &fixed[..];
+        Ok((
+            fixed,
+            spreads.into_iter().map(|argument| argument.node).collect(),
+        ))
+    }
+
+    fn rest_element(
+        &mut self,
+        argument: Argument,
+        element: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let value = match argument.value {
+            Some(value) => value,
+            None => self.lower_expecting(argument.node, element)?,
+        };
+        self.coerce(value, element, argument.node)
+    }
+
+    /// An erased call forwards evaluated positions and borrows spread arrays.
+    /// Only the implementation knows which of these belong to its rest.
+    fn uniform_rest_arguments(
+        &mut self,
+        call: NodeId,
+        at: usize,
+        elements: &[Argument],
+    ) -> Result<RestArguments, Diagnostic> {
+        let ty = self.rest_array_type(call, at)?;
+        let HirType::Managed(ManagedType::Array(element)) = &ty else {
+            return Err(self.unsupported(call, "a rest parameter that is not an array"));
+        };
+        let (fixed, spreads) = self.split_rest(call, elements)?;
+        let fixed = fixed
+            .into_iter()
+            .map(|argument| {
+                self.rest_element(argument, element)
+                    .map(|value| (value, argument.node))
+            })
+            .collect::<Result<_, _>>()?;
+        let spread_nodes = spreads
+            .into_iter()
+            .map(|spread| {
+                self.children(spread)
+                    .into_iter()
+                    .find(|child| self.kind_of(*child) != Some(syntax::DOT_DOT_DOT_TOKEN))
+                    .ok_or_else(|| self.unsupported(spread, "a spread with no operand"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let spread = match spread_nodes.as_slice() {
+            [] => None,
+            &[inner] => {
+                let value = self.lower_expression(inner)?;
+                if self.values[value.0 as usize].ty != ty {
+                    return Err(self.unsupported(
+                        inner,
+                        "a spread of an array whose elements are not the parameter's",
+                    ));
+                }
+                Some((value, self.spread_absence(inner, element)))
+            }
+            // A later operand can mutate the array an earlier spread read.
+            // Concatenation copies each source in evaluation order.
+            [_, ..] => Some(self.combine_supplied_spreads(call, &ty, element, &spread_nodes)?),
+        };
+        Ok(RestArguments { fixed, spread })
+    }
+
+    fn combine_supplied_spreads(
+        &mut self,
+        call: NodeId,
+        ty: &HirType,
+        element: &HirType,
+        sources: &[NodeId],
+    ) -> Result<(ValueId, SpreadAbsence), Diagnostic> {
+        let absences: Vec<_> = sources
+            .iter()
+            .map(|&node| self.spread_absence(node, element))
+            .collect();
+        let first = absences[0];
+        let origin = self.origin(call);
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        if absences.iter().all(|&absence| absence == first) {
+            let empty = self.new_rest_array(ty.clone(), zero, &origin);
+            let copies = self.concat_onto(call, element, ty, empty, sources)?;
+            return Ok((copies, first));
+        }
+        let packed = packed_arguments_type();
+        let mut combined = self.new_rest_array(packed.clone(), zero, &origin);
+        for (&source, absence) in sources.iter().zip(absences) {
+            let value = self.lower_expression(source)?;
+            if self.values[value.0 as usize].ty != *ty {
+                return Err(self.unsupported(
+                    source,
+                    "a spread of an array whose elements are not the parameter's",
+                ));
+            }
+            let origin = self.origin(source);
+            let copy = self.snapshot_erased_spread(value, element, absence, &origin);
+            combined =
+                self.append_rest_array("nts_array_concat_value", &packed, combined, copy, origin);
+        }
+        Ok((combined, SpreadAbsence::Uniform(Absent::Impossible)))
+    }
+
+    pub(super) fn spread_absence(&self, source: NodeId, element: &HirType) -> SpreadAbsence {
+        if !crate::hir::tags::payload_is_a_reference(element) {
+            return SpreadAbsence::Uniform(Absent::Impossible);
+        }
+        let mut null = false;
+        let mut undefined = false;
+        if let Some(ty) = self.read_type(source) {
+            self.spread_slot_absences(ty, &mut |absence| match absence {
+                Absence::Null => null = true,
+                Absence::Undefined => undefined = true,
+            });
+        }
+        match (null, undefined) {
+            (true, true) => SpreadAbsence::Ambiguous,
+            (true, false) => SpreadAbsence::Uniform(Absent::Null),
+            (false, _) => SpreadAbsence::Uniform(Absent::Undefined),
+        }
+    }
+
+    pub(super) fn borrowed_spread(
+        &self,
+        source: NodeId,
+        value: ValueId,
+    ) -> Option<(ValueId, SpreadAbsence)> {
+        let HirType::Managed(ManagedType::Array(element)) = &self.values[value.0 as usize].ty
+        else {
+            return None;
+        };
+        Some((value, self.spread_absence(source, element)))
+    }
+
+    /// Gather the meanings that any stored pointer in this array can have.
+    /// Tuple positions constrain the whole element domain after a mutation.
+    fn spread_slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
+        let ty = self.sources.get(&ty).copied().unwrap_or(ty);
+        match self
+            .snapshot
+            .types
+            .get(ty.0 as usize)
+            .map(|record| &record.kind)
+        {
+            Some(TypeKind::Array(element)) => self.slot_absences(*element, found),
+            Some(TypeKind::Tuple(tuple)) => {
+                for (&slot, &kind) in tuple.elements.iter().zip(&tuple.element_flags) {
+                    if kind == TupleElementKind::Variadic {
+                        self.spread_slot_absences(slot, found);
+                    } else {
+                        if kind == TupleElementKind::Optional {
+                            found(Absence::Undefined);
+                        }
+                        self.slot_absences(slot, found);
+                    }
+                }
+            }
+            Some(TypeKind::Union(arms)) => {
+                for &arm in arms {
+                    self.spread_slot_absences(arm, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn slot_absences(&self, ty: TypeId, found: &mut impl FnMut(Absence)) {
+        let ty = self.sources.get(&ty).copied().unwrap_or(ty);
+        if let Some(TypeKind::Union(arms)) = self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind)
+        {
+            for &arm in arms {
+                self.slot_absences(arm, found);
+            }
+        } else if let Some(absence) = absence_of_member(self.snapshot, ty) {
+            found(absence);
+        }
+    }
+
+    /// A direct call knows its implementation's array type and rest offset.
+    fn gather_rest(
+        &mut self,
+        call: NodeId,
+        at: usize,
+        elements: &[Argument],
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = self.rest_array_type(call, at)?;
+        let HirType::Managed(ManagedType::Array(element)) = &ty else {
+            return Err(self.unsupported(call, "a rest parameter that is not an array"));
+        };
+        let origin = self.origin(call);
+        let (fixed, spreads) = self.split_rest(call, elements)?;
         #[allow(clippy::cast_precision_loss)]
-        let count = elements.len() as f64;
+        let count = fixed.len() as f64;
+        let fixed: Vec<_> = fixed
+            .into_iter()
+            .map(|argument| self.rest_element(argument, element))
+            .collect::<Result<_, _>>()?;
         let length = self.push(OpKind::ConstFloat(count), HirType::NUMBER, origin.clone());
-        let array = self.push(
+        let array = self.gather_rest_positions(ty.clone(), length, fixed, &origin);
+        if spreads.is_empty() {
+            return Ok(array);
+        }
+        self.gather_rest_with_spreads(call, element, &ty, array, &spreads)
+    }
+
+    /// Gather positional values that have already reached the rest element's
+    /// representation. Both direct calls and uniform entries use this shape.
+    pub(super) fn gather_rest_positions(
+        &mut self,
+        ty: HirType,
+        length: ValueId,
+        positions: Vec<ValueId>,
+        origin: &super::Origin,
+    ) -> ValueId {
+        gather_positions(ty, length, positions, |kind, ty| {
+            self.push(kind, ty, origin.clone())
+        })
+    }
+
+    fn new_rest_array(&mut self, ty: HirType, length: ValueId, origin: &super::Origin) -> ValueId {
+        self.push(
             OpKind::ArrayNew {
                 length,
                 fill: ArrayFill::Holes,
             },
-            ty.clone(),
+            ty,
+            origin.clone(),
+        )
+    }
+
+    pub(super) fn store_rest_element(
+        &mut self,
+        array: ValueId,
+        index: ValueId,
+        value: ValueId,
+        origin: &super::Origin,
+    ) {
+        self.push(
+            rest_store(array, index, value),
+            HirType::Void,
             origin.clone(),
         );
-        for (index, argument) in elements.iter().enumerate() {
-            let value = match argument.value {
-                Some(value) => value,
-                None => self.lower_expecting(argument.node, &element)?,
-            };
-            // At the element's type, like every other store into a slot.
-            let value = self.coerce(value, &element, argument.node)?;
-            #[allow(clippy::cast_precision_loss)]
-            let position = index as f64;
-            let index = self.push(
-                OpKind::ConstFloat(position),
-                HirType::NUMBER,
-                origin.clone(),
-            );
-            self.push(
-                OpKind::ArraySet {
-                    array,
-                    index,
-                    value,
-                    checked: true,
-                },
-                HirType::Void,
-                origin.clone(),
-            );
-        }
-        if spreads.is_empty() {
-            return Ok(array);
-        }
-        let spreads: Vec<NodeId> = spreads.into_iter().map(|argument| argument.node).collect();
-        self.gather_rest_with_spreads(call, &element, &ty, array, &spreads)
     }
 
     /// `f(a, ...rest)` -- the rest array, built by concatenation.
@@ -485,17 +781,28 @@ impl FuncBuilder<'_> {
                 ));
             }
             let origin = self.origin(inner);
-            array = self.push(
-                OpKind::Call {
-                    callee: Callee::External(helper.to_owned()),
-                    args: vec![array, source],
-                    frame: None,
-                },
-                ty.clone(),
-                origin,
-            );
+            array = self.append_rest_array(helper, ty, array, source, origin);
         }
         Ok(array)
+    }
+
+    fn append_rest_array(
+        &mut self,
+        helper: &str,
+        ty: &HirType,
+        array: ValueId,
+        source: ValueId,
+        origin: super::Origin,
+    ) -> ValueId {
+        self.push(
+            OpKind::Call {
+                callee: Callee::External(helper.to_owned()),
+                args: vec![array, source],
+                frame: None,
+            },
+            ty.clone(),
+            origin,
+        )
     }
 
     /// The element type of a rest parameter written as a union of tuples.

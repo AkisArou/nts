@@ -1027,8 +1027,30 @@ type Rewrite = (
     Option<super::ValueId>,
     super::TypeId,
     bool,
+    Option<usize>,
     (Vec<super::Param>, HirType, bool, Option<String>),
 );
+
+fn positional_uniform_entry(program: &Program, layout: usize, slot: u32) -> Option<(u32, usize)> {
+    let supplied = program.supplied_call_slots.get(&slot)?;
+    let target = &program.layouts[layout];
+    // A positional entry pads to its width, so only a target that never
+    // observes the supplied count may take it once the receiver is known.
+    if supplied.spread
+        || target
+            .types
+            .iter()
+            .any(|ty| program.supplied_count_observers.contains(ty))
+    {
+        return None;
+    }
+    let name = target
+        .methods
+        .get(supplied.original_slot as usize)?
+        .as_ref()?;
+    let entry = program.funcs.iter().find(|func| &func.name == name)?;
+    Some((supplied.original_slot, entry.params.len()))
+}
 
 /// The one closure class each closure call's receiver can hold, by the calling
 /// function's index and the call's value: a receiver whose static type is a
@@ -1081,7 +1103,12 @@ pub fn called_closure_classes(program: &Program) -> FxHashMap<(usize, usize), su
 /// this one reads it, and the other needs `&mut` -- and because "which calls can
 /// be resolved" and "what resolving one costs the surrounding ops" are two
 /// questions, and the second is the one with the index arithmetic in it.
-fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex) -> Vec<Rewrite> {
+fn rewrites_for(
+    program: &Program,
+    known: &FieldClosures,
+    layouts: &LayoutIndex,
+    only_supplied: bool,
+) -> Vec<Rewrite> {
     let mut rewrites: Vec<Rewrite> = Vec::new();
     for (at, func) in program.funcs.iter().enumerate() {
         for (index, op) in func.values.iter().enumerate() {
@@ -1093,6 +1120,9 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
             else {
                 continue;
             };
+            if only_supplied && !program.supplied_call_slots.contains_key(slot) {
+                continue;
+            }
             let Some(receiver) = args.first() else {
                 continue;
             };
@@ -1129,11 +1159,15 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
             // 87.98 us to 35.17 us on this pass, and `callback-field` from 35
             // counting operations to 1, because a reference cannot be borrowed
             // across a call nothing can name.
-            let uniform = Some(*slot) == program.erased_call_slot;
+            let positional = layouts
+                .of_class(class)
+                .and_then(|layout| positional_uniform_entry(program, layout, *slot));
+            let entry_slot = positional.map_or(*slot, |(slot, _)| slot);
+            let uniform = Some(entry_slot) == program.erased_call_slot;
             let Some(read) = (if uniform {
                 program.closure_slot
             } else {
-                Some(*slot)
+                Some(entry_slot)
             }) else {
                 continue;
             };
@@ -1176,10 +1210,19 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
                 receiving.is_some(),
                 layouts
                     .of_class(class)
-                    .and_then(|at| program.layouts[at].methods.get(*slot as usize))
+                    .and_then(|at| program.layouts[at].methods.get(entry_slot as usize))
                     .and_then(Clone::clone),
             );
-            rewrites.push((at, index, name.clone(), erased, class, uniform, shape));
+            rewrites.push((
+                at,
+                index,
+                name.clone(),
+                erased,
+                class,
+                uniform,
+                positional.map(|(_, width)| width),
+                shape,
+            ));
         }
     }
 
@@ -1187,8 +1230,18 @@ fn rewrites_for(program: &Program, known: &FieldClosures, layouts: &LayoutIndex)
 }
 
 pub fn devirtualize(program: &mut Program, known: &FieldClosures) -> usize {
+    devirtualize_calls(program, known, false)
+}
+
+/// Cloning can prove a concrete receiver after the first devirtualization.
+/// Resolve the supplied entries that the clone's positional reader leaves.
+pub(super) fn devirtualize_supplied(program: &mut Program) -> usize {
+    devirtualize_calls(program, &FieldClosures::default(), true)
+}
+
+fn devirtualize_calls(program: &mut Program, known: &FieldClosures, only_supplied: bool) -> usize {
     let layouts = LayoutIndex::build(program);
-    let rewrites = rewrites_for(program, known, &layouts);
+    let rewrites = rewrites_for(program, known, &layouts, only_supplied);
     // The receiver's static type is the *signature* layout, and the function
     // about to be called declares its own class. C casts a pointer for free and
     // the JVM will not: `NTS4001 storing a Fn5__5 where a Closure0 is declared`
@@ -1209,9 +1262,20 @@ pub fn devirtualize(program: &mut Program, known: &FieldClosures) -> usize {
     // Four errors, in a C file no unit test reads. The example caught it and the
     // three tests over the HIR did not, because the shape they check was right.
     let mut count = 0;
-    for (func, index, name, erased, class, uniform, (params, returns, takes_this, uniform_name)) in
-        rewrites
+    for (
+        func,
+        index,
+        name,
+        erased,
+        class,
+        uniform,
+        positional,
+        (params, returns, takes_this, uniform_name),
+    ) in rewrites
     {
+        if let Some(width) = positional {
+            restore_positional_arguments(&mut program.funcs[func], index, width);
+        }
         let origin = program.funcs[func].values[index].origin.clone();
         let result_absent = super::erased_entry_absent(program, class);
         // The receiver read back at the class, which is the cast this pass is
@@ -1239,6 +1303,38 @@ pub fn devirtualize(program: &mut Program, known: &FieldClosures) -> usize {
         }
     }
     count
+}
+
+fn restore_positional_arguments(func: &mut super::Func, index: usize, width: usize) {
+    let op = super::ValueId(u32::try_from(index).expect("a placed value ID"));
+    let Some((block, at)) = func.blocks.iter().enumerate().find_map(|(block, body)| {
+        body.ops
+            .iter()
+            .position(|&id| id == op)
+            .map(|at| (block, at))
+    }) else {
+        return;
+    };
+    let OpKind::Call { args, .. } = &mut func.values[index].kind else {
+        return;
+    };
+    if args.len() >= width {
+        args.truncate(width);
+        return;
+    }
+    let mut padded = std::mem::take(args);
+    let undefined = super::ValueId(u32::try_from(func.values.len()).expect("a new value ID"));
+    padded.resize(width, undefined);
+    let origin = func.values[index].origin.clone();
+    func.values.push(super::Op {
+        kind: OpKind::ConstUndefined,
+        ty: HirType::Erased,
+        origin,
+    });
+    func.blocks[block].ops.insert(at, undefined);
+    if let OpKind::Call { args, .. } = &mut func.values[index].kind {
+        *args = padded;
+    }
 }
 
 /// The `(object, field)` a value was read from, seeing through the erasure.

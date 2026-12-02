@@ -362,8 +362,9 @@ impl FuncBuilder<'_> {
             .skip(1)
             .map(|node| (node, self.read_type(node)))
             .collect();
-        self.argument_sources
-            .insert(site, UniformArguments::new(sources));
+        let mut arguments = UniformArguments::new(sources);
+        arguments.bound_prefix = Some(own_at - 1);
+        self.argument_sources.insert(site, arguments);
         self.returns = returns.clone();
         let answered = self.call_a_closure_entry(site, callee, Some(this), args, &returns)?;
         let carried = (!matches!(returns, HirType::Void | HirType::Never)).then_some(answered);

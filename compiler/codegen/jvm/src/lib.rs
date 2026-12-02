@@ -1181,6 +1181,16 @@ fn interface_instance(
 /// is inside a `try` fills only the raising one, and is callable all the same
 /// (`types::is_callable`).
 fn uniform_entries(package: &str, program: &JvmProgram<'_>) -> Vec<(String, String)> {
+    uniform_entries_with_slots(package, program)
+        .into_iter()
+        .map(|(_, member, descriptor)| (member, descriptor))
+        .collect()
+}
+
+fn uniform_entries_with_slots(
+    package: &str,
+    program: &JvmProgram<'_>,
+) -> Vec<(u32, String, String)> {
     let entry_at = |slot: u32| {
         program.layouts.iter().find_map(|layout| {
             let name = layout.methods.get(slot as usize)?.as_ref()?;
@@ -1192,13 +1202,15 @@ fn uniform_entries(package: &str, program: &JvmProgram<'_>) -> Vec<(String, Stri
         })
     };
     let mut entries = Vec::new();
-    for entry in [program.erased_call_slot, program.raising_call_slot]
-        .into_iter()
-        .flatten()
-        .filter_map(entry_at)
+    for (slot, (member, descriptor)) in program
+        .uniform_call_slots()
+        .filter_map(|slot| Some((slot, entry_at(slot)?)))
     {
-        if !entries.contains(&entry) {
-            entries.push(entry);
+        if !entries
+            .iter()
+            .any(|(_, name, shape)| name == &member && shape == &descriptor)
+        {
+            entries.push((slot, member, descriptor));
         }
     }
     entries
@@ -1232,19 +1244,38 @@ fn unfilled_entry_stubs(
         return Ok(());
     }
     let class = types::class_name(package, layout);
-    let mut entries: Vec<(String, String, Vec<VType>)> = uniform_entries(package, program)
+    let mut entries: Vec<_> = uniform_entries_with_slots(package, program)
         .into_iter()
-        .map(|(member, descriptor)| {
-            let width =
-                nts_jvm_emitter::descriptor::parameters(&descriptor).map_or(0, |list| list.len());
-            let params = (0..width)
-                .map(|_| VType::Object(types::VALUE.to_owned()))
+        .map(|(slot, member, descriptor)| {
+            let params = nts_jvm_emitter::descriptor::parameters(&descriptor)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(nts_jvm_emitter::descriptor::verification_type)
                 .collect();
-            (member, descriptor, params)
+            let refused_as = program.supplied_call_slots.get(&slot).map_or_else(
+                || member.clone(),
+                |entry| {
+                    hierarchy::uniform_member(program, entry.original_slot as usize).unwrap_or_else(
+                        || {
+                            if program.raising_call_slot == Some(entry.original_slot) {
+                                generated_members::RAISING_CALL.to_owned()
+                            } else {
+                                generated_members::ERASED_CALL.to_owned()
+                            }
+                        },
+                    )
+                },
+            );
+            (member, descriptor, params, refused_as)
         })
         .collect();
-    entries.extend(typed_entry(package, program, layout));
-    for (member, descriptor, params) in entries {
+    entries.extend(
+        typed_entry(package, program, layout).map(|(member, descriptor, params)| {
+            let refused_as = member.clone();
+            (member, descriptor, params, refused_as)
+        }),
+    );
+    for (member, descriptor, params, refused_as) in entries {
         if builder
             .methods
             .iter()
@@ -1258,7 +1289,7 @@ fn unfilled_entry_stubs(
         let mut code = Code::new(locals, slots);
         // Only what is true of every case: a closure whose bodies lowering refused,
         // a class-value token that was never callable, one raising arm missing.
-        let why = format!("`{}` has no `{member}` to call", layout.name);
+        let why = format!("`{}` has no `{refused_as}` to call", layout.name);
         code.const_string(origin, pool, &why);
         code.invoke_static(
             origin,
@@ -2972,52 +3003,7 @@ fn lambda_adapter(
                 origin.location,
             )
         })?;
-    let width = nts_jvm_emitter::descriptor::parameters(&face.erased).map_or(0, |list| list.len());
-    // The ordinary uniform entry, and its raising variant where the root
-    // declares one, with **one body**: a Java lambda cannot raise a JavaScript
-    // error -- it fails by a Java exception, which propagates as one -- so the
-    // raising entry is the ordinary entry and never sets the flag. Leaving it
-    // abstract was UNFILLED (`dns`' `Fn25__188$Lambda`, 2026-10-04).
-    let mut members = vec![face.member.clone()];
-    members.extend(
-        uniform_entries(package, program)
-            .into_iter()
-            .filter(|(member, descriptor)| member != &face.member && descriptor == &face.erased)
-            .map(|(member, _)| member),
-    );
-    for member in members {
-        let mut locals = vec![VType::Object(name.clone())];
-        locals.extend((0..width).map(|_| VType::Object(types::VALUE.to_owned())));
-        let slots = u16::try_from(locals.len()).unwrap_or(u16::MAX);
-        let mut code = Code::new(locals, slots);
-        code.load(origin, Kind::Ref, 0);
-        code.get_field(origin, &mut pool, &name, held_field, &held);
-        // Local `n` is the entry's parameter `n`, every one a reference: the
-        // closure, the call's `this`, which a Java lambda has no use for, and
-        // then the arguments.
-        for (at, ty) in face.params.iter().enumerate() {
-            let local = at + nts_core::hir::UNIFORM_ARGUMENTS;
-            code.load(origin, Kind::Ref, u16::try_from(local).unwrap_or(u16::MAX));
-            face::unboxed(&mut code, &mut pool, origin, ty);
-        }
-        code.invoke_interface(origin, &mut pool, interface, "call", call);
-        code.get_static(
-            origin,
-            &mut pool,
-            types::VALUE,
-            "UNDEFINED_VALUE",
-            types::VALUE_DESCRIPTOR,
-        );
-        code.ret(origin, Some(Kind::Ref));
-        let body = code.finish(&pool).map_err(|error| {
-            Diagnostic::error(
-                "NTS4003",
-                format!("the lambda adapter's entry: {error}"),
-                origin.location,
-            )
-        })?;
-        builder.method(access::PUBLIC, member, face.erased.clone(), Some(body));
-    }
+    lambda_members(package, program, &face, &mut builder, &mut pool, origin)?;
 
     // What it is called: `""`. To the program a Java lambda is an anonymous
     // function, whose `name` is `""` -- the language's answer, not a guess --
@@ -3031,6 +3017,130 @@ fn lambda_adapter(
             origin.location,
         )
     })
+}
+
+fn callback_array_reader<'p>(
+    package: &str,
+    program: &'p JvmProgram<'_>,
+    slot: Option<u32>,
+    arity: usize,
+    origin: &nts_semantic_schema::Origin,
+) -> Result<Option<(usize, &'p str, String)>, Diagnostic> {
+    let Some((first, name)) = slot
+        .and_then(|slot| program.supplied_call_slots.get(&slot))
+        .and_then(|call| call.array_reader.as_ref())
+        .filter(|(first, _)| *first < arity)
+    else {
+        return Ok(None);
+    };
+    program
+        .funcs
+        .iter()
+        .find(|func| &func.name == name)
+        .and_then(|func| {
+            let signature = body::signature(package, program, func)?;
+            Some((*first, entry::implementation_name(program, func), signature))
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "NTS4003",
+                format!("the lambda adapter's position reader `{name}` is missing"),
+                origin.location,
+            )
+        })
+}
+
+fn lambda_members(
+    package: &str,
+    program: &JvmProgram<'_>,
+    face: &face::Face,
+    builder: &mut ClassBuilder,
+    pool: &mut Pool,
+    origin: &nts_semantic_schema::Origin,
+) -> Result<(), Diagnostic> {
+    let held = format!("L{};", face.interface);
+    // The ordinary uniform entry, and its raising variant where the root
+    // declares one, with **one body**: a Java lambda cannot raise a JavaScript
+    // error -- it fails by a Java exception, which propagates as one -- so the
+    // raising entry is the ordinary entry and never sets the flag. Leaving it
+    // abstract was UNFILLED (`dns`' `Fn25__188$Lambda`, 2026-10-04).
+    let mut members: Vec<_> = uniform_entries_with_slots(package, program)
+        .into_iter()
+        .map(|(slot, member, descriptor)| (Some(slot), member, descriptor))
+        .collect();
+    if !members
+        .iter()
+        .any(|(_, member, descriptor)| *member == face.member && *descriptor == face.erased)
+    {
+        members.push((None, face.member.clone(), face.erased.clone()));
+    }
+    for (slot, member, descriptor) in members {
+        let parameters = nts_jvm_emitter::descriptor::parameters(&descriptor).unwrap_or_default();
+        let mut locals = vec![VType::Object(builder.name.clone())];
+        locals.extend(
+            parameters
+                .iter()
+                .filter_map(|ty| nts_jvm_emitter::descriptor::verification_type(ty)),
+        );
+        let slots = locals.iter().map(VType::slots).sum();
+        let mut code = Code::new(locals, slots);
+        let reader = callback_array_reader(package, program, slot, face.params.len(), origin)?;
+        code.load(origin, Kind::Ref, 0);
+        code.get_field(
+            origin,
+            pool,
+            &builder.name,
+            generated_members::INTERFACE_HELD,
+            &held,
+        );
+        // Local `n` is the entry's parameter `n`, every one a reference: the
+        // closure, the call's `this`, which a Java lambda has no use for, and
+        // then the arguments.
+        for (at, ty) in face.params.iter().enumerate() {
+            let local = at + nts_core::hir::UNIFORM_ARGUMENTS;
+            if let Some((first, name, signature)) = &reader
+                && at >= *first
+            {
+                let array =
+                    u16::try_from(first + nts_core::hir::UNIFORM_ARGUMENTS).unwrap_or(u16::MAX);
+                code.load(origin, Kind::Ref, array);
+                #[allow(clippy::cast_precision_loss)]
+                code.const_double(origin, pool, (at - first) as f64);
+                code.invoke_static(origin, pool, &body::program_class(package), name, signature);
+            } else if parameters.get(local - 1) == Some(&types::VALUE_DESCRIPTOR) {
+                code.load(origin, Kind::Ref, u16::try_from(local).unwrap_or(u16::MAX));
+            } else {
+                code.get_static(
+                    origin,
+                    pool,
+                    types::VALUE,
+                    "UNDEFINED_VALUE",
+                    types::VALUE_DESCRIPTOR,
+                );
+            }
+            face::unboxed(&mut code, pool, origin, ty);
+        }
+        code.invoke_interface(origin, pool, face.interface, "call", &face.typed);
+        code.get_static(
+            origin,
+            pool,
+            types::VALUE,
+            "UNDEFINED_VALUE",
+            types::VALUE_DESCRIPTOR,
+        );
+        code.ret(origin, Some(Kind::Ref));
+        let body = code.finish(pool).map_err(|error| {
+            Diagnostic::error(
+                "NTS4003",
+                format!("the lambda adapter's entry: {error}"),
+                origin.location,
+            )
+        })?;
+        builder.method(access::PUBLIC, member, descriptor, Some(body));
+    }
+
+    Ok(())
 }
 
 /// Add a function to the program class, with its generic signature if it has one.
