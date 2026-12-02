@@ -92,28 +92,52 @@ impl FuncBuilder<'_> {
         if self.snapshot.ambient_values.is_empty() {
             return Ok(());
         }
-        let mut root = self.through_assertions(at);
-        let mut unresolved_member = None;
-        while matches!(
-            self.kind_of(root),
-            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
-        ) {
-            if self.snapshot.ambient_static_members.get(&root) == Some(&None) {
-                unresolved_member = Some(root);
+        let mut root = at;
+        let mut unresolved = None;
+        for node in self.value_receiver_chain(at) {
+            root = node;
+            if let Some(member) = self.snapshot.ambient_members.get(&node)
+                && member.target.is_none()
+            {
+                unresolved = Some((node, member.kind));
             }
-            let Some(&receiver) = self.children(root).first() else {
-                break;
-            };
-            root = self.through_assertions(receiver);
         }
         self.check_ambient_value(root)?;
-        if let Some(member) = unresolved_member {
-            return Err(self.unsupported(
-                member,
-                "a static member of an erased ambient without a supported runtime target",
-            ));
+        if let Some((member, kind)) = unresolved {
+            use nts_semantic_schema::AmbientMemberKind;
+            let reason = match kind {
+                AmbientMemberKind::Static => {
+                    "a static member of an erased ambient without a supported runtime target"
+                }
+                AmbientMemberKind::Namespace => {
+                    "a namespace member of an erased ambient without a supported runtime target"
+                }
+            };
+            return Err(self.unsupported(member, reason));
         }
         Ok(())
+    }
+
+    pub(super) fn value_receiver_chain(&self, at: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(self.through_assertions(at)), |&node| {
+            if !matches!(
+                self.kind_of(node),
+                Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+            ) {
+                return None;
+            }
+            self.children(node)
+                .first()
+                .map(|&receiver| self.through_assertions(receiver))
+        })
+    }
+
+    pub(super) fn ambient_member_kind(
+        &self,
+        at: NodeId,
+    ) -> Option<nts_semantic_schema::AmbientMemberKind> {
+        let member = self.snapshot.ambient_members.get(&at)?;
+        member.target.map(|_| member.kind)
     }
 
     pub(super) fn check_ambient_value(&self, at: NodeId) -> Result<(), Diagnostic> {
@@ -252,7 +276,7 @@ impl FuncBuilder<'_> {
         })
     }
 
-    fn read_constructor_binding(
+    pub(super) fn read_constructor_binding(
         &mut self,
         at: NodeId,
         reference: &ReferencedValue,

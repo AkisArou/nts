@@ -372,16 +372,18 @@ impl FuncBuilder<'_> {
         // `JsonValue.Parse(x)` — a function a namespace declares. The thing
         // before the dot is a namespace, which has no value to be a receiver,
         // so this is a call to the function, as `Parse(x)` would be.
-        let in_namespace = target
-            .callee
-            .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
-            && self.kind_of(callee_node) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
-            && self.children(callee_node).first().is_some_and(|object| {
-                self.names_a_namespace(*object)
-                    || target
-                        .callee
-                        .is_some_and(|callee| self.declared_in_namespace_of(*object, callee))
-            });
+        let in_namespace = self.ambient_member_kind(self.through_assertions(callee_node))
+            == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+            || target
+                .callee
+                .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
+                && self.kind_of(callee_node) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+                && self.children(callee_node).first().is_some_and(|object| {
+                    self.names_a_namespace(*object)
+                        || target
+                            .callee
+                            .is_some_and(|callee| self.declared_in_namespace_of(*object, callee))
+                });
 
         // `c.advance()` — a method call. The receiver becomes the first
         // argument, which is what a method is once it is explicit.

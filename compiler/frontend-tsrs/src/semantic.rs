@@ -71,6 +71,7 @@ use tsrs_checker::{
 use tsrs_core::P;
 
 use crate::{File, JsString, Node};
+use nts_semantic_schema::AmbientMemberKind;
 
 macro_rules! view {
     ($name:ident, $native:ty) => {
@@ -344,7 +345,7 @@ impl<'p> Node<'p> {
     }
 
     #[must_use]
-    pub fn checked_static_member(self) -> Option<Symbol<'p>> {
+    pub fn checked_member(self) -> Option<Symbol<'p>> {
         use tsrs_ast::Kind;
 
         if self.native.parent()?.kind() == Kind::ElementAccessExpression
@@ -355,7 +356,12 @@ impl<'p> Node<'p> {
         {
             return None;
         }
-        self.symbol().filter(|symbol| symbol.is_static_member())
+        self.symbol()
+    }
+
+    #[must_use]
+    pub fn is_function_declaration(self) -> bool {
+        self.native.kind() == tsrs_ast::Kind::FunctionDeclaration
     }
 
     /// The bound local tables are per declaration occurrence, including the
@@ -485,30 +491,87 @@ impl<'p> Symbol<'p> {
         })
     }
 
-    /// The type of a variable can name another class's static side. Only
-    /// a class binding itself identifies the static storage behind its type.
     #[must_use]
-    pub fn runtime_static_member(self, checked: Self, write: bool) -> Option<Self> {
+    pub fn ambient_member_kind(self) -> Option<AmbientMemberKind> {
+        if self.is_static_member() {
+            Some(AmbientMemberKind::Static)
+        } else if self
+            .owner()
+            .is_some_and(|owner| owner.classification().module)
+        {
+            Some(AmbientMemberKind::Namespace)
+        } else {
+            None
+        }
+    }
+
+    fn const_alias_target(self) -> Option<Self> {
+        use tsrs_ast::{Kind, OuterExpressionKinds, skip_outer_expressions};
+
+        let declaration = self.native.value_declaration()?;
+        if declaration.kind() != Kind::VariableDeclaration || !tsrs_ast::is_var_const(declaration) {
+            return None;
+        }
+        let initializer = skip_outer_expressions(
+            declaration.initializer()?,
+            OuterExpressionKinds::Parentheses | OuterExpressionKinds::Assertions,
+        );
+        if initializer.kind() != Kind::Identifier {
+            return None;
+        }
+        self.file.node_view(initializer)?.symbol()
+    }
+
+    fn runtime_member_owner(self) -> Option<Self> {
+        let mut current = self;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert((current.native.addr(), current.file.program_identity())) {
+            match current
+                .alias_target()
+                .or_else(|| current.const_alias_target())
+            {
+                Some(next) => current = next,
+                None => return Some(current),
+            }
+        }
+        None
+    }
+
+    /// Resolve directly named storage and calls through the runtime receiver.
+    /// A structural type is insufficient evidence of the supplying declaration.
+    #[must_use]
+    pub fn runtime_member(self, checked: Self, write: bool) -> Option<(AmbientMemberKind, Self)> {
         use tsrs_ast::Kind;
 
-        let class = self.alias_target().unwrap_or(self);
-        if !class.declarations().any(|declaration| {
+        let owner = self.runtime_member_owner()?;
+        let class = owner.declarations().any(|declaration| {
             declaration.native.kind() == Kind::ClassDeclaration
                 && (declaration.value_declaration() == Some(true)
                     || declaration.source_file().is_default_library())
-        }) {
+        });
+        let namespace = owner.classification().module
+            && owner.declarations().any(|declaration| {
+                declaration.native.kind() == Kind::SourceFile
+                    || (declaration.native.kind() == Kind::ModuleDeclaration
+                        && declaration.value_declaration() == Some(true))
+            });
+        if !class && !namespace {
             return None;
         }
-        let property = class.file.with_checker(|checker| {
-            let ty = checker.get_type_of_symbol_exported(class.native);
+        let property = owner.file.with_checker(|checker| {
+            let ty = checker.get_type_of_symbol_exported(owner.native);
             checker.get_property_of_type_exported(ty, checked.native.name())
         })?;
-        // A write to inherited static data can create a property on the
-        // receiver. The ancestor's storage is not the destination.
-        if write && property.parent() != Some(class.native) {
-            return None;
+        let member = Self::new(property, owner.file);
+        if class && member.is_static_member() {
+            // An inherited data write can create a property on the receiver.
+            if write && property.parent() != Some(owner.native) {
+                return None;
+            }
+            Some((AmbientMemberKind::Static, member))
+        } else {
+            namespace.then_some((AmbientMemberKind::Namespace, member))
         }
-        Some(Self::new(property, class.file)).filter(|symbol| symbol.is_static_member())
     }
 
     /// A separate source-file ambient value can name a real global at runtime.

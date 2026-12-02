@@ -225,6 +225,12 @@ impl FuncBuilder<'_> {
     /// the class binding. Its readiness check cannot vanish with that object.
     pub(super) fn check_class_binding(&mut self, at: NodeId) -> Result<(), Diagnostic> {
         let at = self.through_assertions(at);
+        if self.ambient_member_kind(at).is_some() {
+            let receiver = self.value_receiver_chain(at).last().unwrap_or(at);
+            if let Some(reference) = self.referenced_value(receiver) {
+                return self.read_constructor_binding(receiver, &reference);
+            }
+        }
         let at = if matches!(
             self.kind_of(at),
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)

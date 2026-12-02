@@ -668,6 +668,14 @@ impl FuncBuilder<'_> {
         {
             return self.place_of(inner);
         }
+        if self.ambient_member_kind(target)
+            == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+        {
+            return Err(self.unsupported(
+                target,
+                "an assignment to a namespace member through an erased ambient",
+            ));
+        }
         // **A namespace's members are read-only**: assigning one is a `TypeError`
         // in the module namespace's own `[[Set]]`. Asked before `names_a_property`,
         // which answers "not a property" for `ns.x` and `C.x` so that a *read*

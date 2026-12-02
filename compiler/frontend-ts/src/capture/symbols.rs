@@ -4,8 +4,8 @@ use nts_frontend_tsrs::{
     AmbientReference, InternalName, JsString, Symbol, SymbolClassification, SymbolName,
 };
 use nts_semantic_schema::{
-    AmbientAccess, AmbientGlobal, AmbientValue, Library, NodeId, PropertyKey, SnapshotError,
-    SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration, ValueProvenance,
+    AmbientAccess, AmbientGlobal, AmbientMember, AmbientValue, Library, NodeId, PropertyKey,
+    SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration, ValueProvenance,
 };
 
 use super::{Capture, PathRole, arena_index};
@@ -133,7 +133,7 @@ impl<'p> Capture<'p, '_> {
     pub(super) fn resolve_symbols(&mut self) -> Result<(), SnapshotError> {
         // The vector is arena/visitor order. The identity map is never iterated
         // to choose which symbol gets the next serialized ID.
-        let mut static_members = Vec::new();
+        let mut members = Vec::new();
         for index in 0..self.native_nodes.len() {
             if !self.queries[index].symbols {
                 continue;
@@ -179,32 +179,40 @@ impl<'p> Capture<'p, '_> {
                 );
                 let mut receiver = node;
                 while let Some((access, key)) = receiver.enclosing_member_access() {
-                    if let Some(checked) = key.checked_static_member() {
-                        let member = runtime.and_then(|symbol| {
-                            symbol.runtime_static_member(checked, access.is_value_write_target())
+                    let mut next = None;
+                    if let Some(checked) = key.checked_member() {
+                        let projected = runtime.and_then(|symbol| {
+                            symbol.runtime_member(checked, access.is_value_write_target())
                         });
-                        static_members.push((access, key, member));
+                        if let Some((kind, target)) = projected {
+                            members.push((access, key, kind, Some(target)));
+                            next = Some(target);
+                        } else if let Some(kind) = checked.ambient_member_kind() {
+                            members.push((access, key, kind, None));
+                        }
                     }
                     receiver = access;
-                    runtime = None;
+                    runtime = next;
                 }
             }
         }
         // All ordinary symbols have been captured. A projected member now
         // supplies the same identity to reachability and every lowering path.
-        for (access, key, member) in static_members {
+        for (access, key, kind, target) in members {
             let (Some(&access), Some(&key)) = (self.nodes.get(&access), self.nodes.get(&key))
             else {
                 continue;
             };
-            let member = member
+            let target = target
                 .map(|symbol| self.intern_symbol(symbol))
                 .transpose()?;
-            if let Some(member) = member {
-                self.snapshot.nodes[access.0 as usize].symbol = Some(member);
-                self.snapshot.nodes[key.0 as usize].symbol = Some(member);
+            if let Some(target) = target {
+                self.snapshot.nodes[access.0 as usize].symbol = Some(target);
+                self.snapshot.nodes[key.0 as usize].symbol = Some(target);
             }
-            self.snapshot.ambient_static_members.insert(access, member);
+            self.snapshot
+                .ambient_members
+                .insert(access, AmbientMember { kind, target });
         }
         for index in 0..self.files.len() {
             let (file, root) = self.files[index];

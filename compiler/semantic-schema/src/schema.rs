@@ -199,11 +199,9 @@ pub struct SemanticSnapshot {
     pub nodes: Vec<NodeRecord>,
     /// The exceptional value references whose checker binding is erased.
     pub ambient_values: std::collections::BTreeMap<NodeId, AmbientValue>,
-    /// Static accesses through erased ambient receivers. A resolved access
-    /// names the runtime member in both the access and member node. An absent
-    /// member means the type selected a static but the receiver supplies no
-    /// authenticated static identity.
-    pub ambient_static_members: std::collections::BTreeMap<NodeId, Option<SymbolId>>,
+    /// Direct member accesses through erased ambient receivers. A resolved
+    /// access names the runtime member in both the access and member node.
+    pub ambient_members: std::collections::BTreeMap<NodeId, AmbientMember>,
     /// Index signatures of a type — `[key: string]: T`.
     ///
     /// The single fact that decides representation: a type with an index
@@ -1215,6 +1213,20 @@ pub enum AmbientAccess {
     Write,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmbientMemberKind {
+    Static,
+    Namespace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientMember {
+    pub kind: AmbientMemberKind,
+    /// Absent if the checked member would need a direct target that the
+    /// runtime supplier cannot identify.
+    pub target: Option<SymbolId>,
+}
+
 /// One node of the flattened AST.
 ///
 /// Arena identities, source origins and semantic syntax roles are owned by nts,
@@ -1662,11 +1674,11 @@ impl SemanticSnapshot {
                 )));
             }
         }
-        for (&access, &member) in &self.ambient_static_members {
+        for (&access, member) in &self.ambient_members {
             self.check_node(access.0)?;
             let node = &self.nodes[access.0 as usize];
-            if let Some(member) = member {
-                check(member.0, "ambient static member", self.symbols.len())?;
+            if let Some(target) = member.target {
+                check(target.0, "ambient member target", self.symbols.len())?;
             }
             if !matches!(
                 node.kind,
@@ -1674,7 +1686,7 @@ impl SemanticSnapshot {
                     crate::syntax::PROPERTY_ACCESS_EXPRESSION
                         | crate::syntax::ELEMENT_ACCESS_EXPRESSION
                 )
-            ) || member.is_some_and(|symbol| {
+            ) || member.target.is_some_and(|symbol| {
                 node.symbol != Some(symbol)
                     || node
                         .children
@@ -1684,7 +1696,7 @@ impl SemanticSnapshot {
                         != Some(symbol)
             }) {
                 return Err(SnapshotError::Project(
-                    "invalid ambient static access".into(),
+                    "invalid ambient member access".into(),
                 ));
             }
         }
@@ -1971,7 +1983,7 @@ impl SemanticSnapshot {
             signatures,
             nodes,
             ambient_values,
-            ambient_static_members,
+            ambient_members,
             index_signatures,
             base_types,
             type_arguments,
@@ -1997,7 +2009,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, signatures)?;
         encode(&mut bytes, nodes)?;
         encode(&mut bytes, ambient_values)?;
-        encode(&mut bytes, ambient_static_members)?;
+        encode(&mut bytes, ambient_members)?;
         encode(&mut bytes, diagnostics)?;
         encode(&mut bytes, &by_key(index_signatures))?;
         encode(&mut bytes, &by_key(base_types))?;

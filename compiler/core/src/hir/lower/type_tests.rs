@@ -596,6 +596,7 @@ impl FuncBuilder<'_> {
         lhs: NodeId,
         rhs: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        self.check_ambient_value_root(rhs)?;
         let Some(symbol) = self.node(rhs).symbol else {
             return Err(self.unsupported(rhs, "an `instanceof` whose right side is not a class"));
         };

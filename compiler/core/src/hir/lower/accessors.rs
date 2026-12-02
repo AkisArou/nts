@@ -40,7 +40,9 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .find(|at| self.kind_of(*at) == Some(syntax::GET_ACCESSOR))?;
-        let owner = if self.snapshot.ambient_static_members.contains_key(&id) {
+        let owner = if self.ambient_member_kind(id)
+            == Some(nts_semantic_schema::AmbientMemberKind::Static)
+        {
             self.declaring_class_name(declaration)?
         } else {
             self.qualified_class_name(object)

@@ -177,7 +177,9 @@ impl FuncBuilder<'_> {
         if let Some(name) = self.enum_reverse_member(id)? {
             return Ok(name);
         }
-        if self.names_a_property(id) {
+        if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+            || self.names_a_property(id)
+        {
             return self.lower_property_access(id);
         }
         if let Some(read) = self.lower_string_index(id)? {

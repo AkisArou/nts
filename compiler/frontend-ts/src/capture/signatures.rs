@@ -2,8 +2,8 @@
 
 use nts_frontend_tsrs::{self as native, Signature};
 use nts_semantic_schema::{
-    CallTarget, ConstantValue, NodeId, NodeKind, ParameterRecord, SignatureId, SignatureRecord,
-    SnapshotError, TypePredicate, syntax,
+    AmbientAccess, AmbientMember, AmbientMemberKind, CallTarget, ConstantValue, NodeId, NodeKind,
+    ParameterRecord, SignatureId, SignatureRecord, SnapshotError, SymbolId, TypePredicate, syntax,
 };
 
 use super::{Capture, arena_index, symbols::semantic_name};
@@ -98,50 +98,33 @@ impl<'p> Capture<'p, '_> {
     /// The checked signature still describes arguments and results. Its
     /// declaration can name a different function (for example via `typeof`).
     /// Only a named runtime supplier can provide a direct call target here.
-    fn ambient_function_callee(
+    fn ambient_direct_callee(
         &self,
-        value: &nts_semantic_schema::AmbientValue,
+        mut symbol: SymbolId,
+        kind: NodeKind,
+        original: Option<native::Node<'p>>,
     ) -> Option<native::Node<'p>> {
-        use nts_semantic_schema::{AmbientAccess, SymbolFlags};
-
-        let AmbientAccess::Read(mut supplier) = value.access else {
-            return None;
-        };
         for _ in 0..self.snapshot.symbols.len() {
-            let record = &self.snapshot.symbols[supplier.0 as usize];
+            let record = &self.snapshot.symbols[symbol.0 as usize];
             if let Some(target) = record.aliased {
-                supplier = target;
+                symbol = target;
             } else {
-                return record.declarations.iter().copied().find_map(|id| {
-                    (record.flags.contains(SymbolFlags::FUNCTION)
-                        && self.snapshot.nodes[id.0 as usize].kind
-                            == NodeKind::Syntax(syntax::FUNCTION_DECLARATION))
-                    .then(|| self.native_nodes[id.0 as usize])
-                    .flatten()
-                });
+                let has_kind = |id: &NodeId| self.snapshot.nodes[id.0 as usize].kind == kind;
+                if original
+                    .and_then(|node| self.nodes.get(&node))
+                    .is_some_and(|node| has_kind(node) && record.declarations.contains(node))
+                {
+                    return original;
+                }
+                return record
+                    .declarations
+                    .iter()
+                    .copied()
+                    .find(has_kind)
+                    .and_then(|id| self.native_nodes[id.0 as usize]);
             }
         }
         None
-    }
-
-    fn ambient_static_callee(
-        &self,
-        member: nts_semantic_schema::SymbolId,
-        original: Option<native::Node<'p>>,
-    ) -> Option<native::Node<'p>> {
-        let declarations = &self.snapshot.symbols[member.0 as usize].declarations;
-        if original
-            .and_then(|node| self.nodes.get(&node))
-            .is_some_and(|node| declarations.contains(node))
-        {
-            return original;
-        }
-        declarations.iter().copied().find_map(|id| {
-            (self.snapshot.nodes[id.0 as usize].kind
-                == NodeKind::Syntax(syntax::METHOD_DECLARATION))
-            .then(|| self.native_nodes[id.0 as usize])
-            .flatten()
-        })
     }
 
     fn runtime_callee(
@@ -160,21 +143,43 @@ impl<'p> Capture<'p, '_> {
         else {
             return original;
         };
-        if let Some(member) = self.snapshot.ambient_static_members.get(&callee) {
+        let function = NodeKind::Syntax(syntax::FUNCTION_DECLARATION);
+        if let Some(member) = self.snapshot.ambient_members.get(&callee) {
+            let kind = match member.kind {
+                AmbientMemberKind::Static => NodeKind::Syntax(syntax::METHOD_DECLARATION),
+                AmbientMemberKind::Namespace => function,
+            };
             return member
+                .target
                 .filter(|_| !construct)
-                .and_then(|member| self.ambient_static_callee(member, original));
+                .and_then(|member| self.ambient_direct_callee(member, kind, original));
         }
         if !construct && let Some(value) = self.snapshot.ambient_values.get(&callee) {
-            return self.ambient_function_callee(value);
+            return match value.access {
+                AmbientAccess::Read(supplier) => {
+                    self.ambient_direct_callee(supplier, function, original)
+                }
+                _ => None,
+            };
         }
-        // A computed element can resolve a call signature without having a
-        // literal member key. That signature cannot certify static dispatch.
+        // A computed key can resolve a checked signature without identifying
+        // the member of the runtime receiver. Keep ordinary instance dispatch.
         if self.ambient_member_receiver(callee).is_some()
-            && original.is_some_and(|node| node.attributes().modifiers.static_)
+            && let Some(declaration) = original
         {
-            self.snapshot.ambient_static_members.insert(callee, None);
-            return None;
+            if declaration.attributes().modifiers.static_ {
+                self.snapshot.ambient_members.insert(
+                    callee,
+                    AmbientMember {
+                        kind: AmbientMemberKind::Static,
+                        target: None,
+                    },
+                );
+                return None;
+            }
+            if declaration.is_function_declaration() {
+                return None;
+            }
         }
         original
     }

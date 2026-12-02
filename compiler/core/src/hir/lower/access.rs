@@ -458,6 +458,9 @@ impl FuncBuilder<'_> {
                 ),
             ));
         };
+        if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace) {
+            return self.lower_identifier(*member);
+        }
         // **`super.accessor`**, which is a call and not a slot.
         //
         // `super.m()` and `super.field` were already answered -- the first by
