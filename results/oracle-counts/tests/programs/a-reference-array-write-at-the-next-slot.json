@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-reference-array-write-at-the-next-slot",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-reference-array-write-at-the-next-slot/src/main.ts",
+      "signature": "cefc0a1f271cef7c34acb335e024fea8c13ddfe5215ed9249ae8ecac15a37444",
+      "keys": {
+        "c": "ef841ac3dd3a7e09fbbe3f13f704c2d4",
+        "jvm": "b58fc7fe9b3fb53df1ee7b2ad19896e8",
+        "llvm": "f2b79fd0aeaa0fb781091f1f0ad13486"
+      },
+      "cases_sha256": "a7cd64c95f8b50b179e5eb999249bcf8040700e0a78bb05ea5852f8a83ee71d3",
+      "driver_sha256": "2ef21168d3a974183e44019a92a6fcd17a7f01486fd3bbf791d9a53bff0a0b68",
+      "populations": {
+        "writeManagedSlot": {
+          "count": 29,
+          "cases_sha256": "4e0892584add5c612c0d4c76f556a3be7904cb30c506a9587a5ce5b6072f897a"
+        },
+        "writeReferenceSlot": {
+          "count": 29,
+          "cases_sha256": "ff365e8dcf55d333906c3e5fd2c4ce5a44cb6056b44ff4834745c48415888323"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

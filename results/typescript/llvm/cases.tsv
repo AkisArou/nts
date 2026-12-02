@@ -225,30 +225,30 @@ tests/typescript/array-contents/write-splice-replace.ts	{"kind":"refused","diagn
 tests/typescript/array-contents/write-splice-sparse-shift.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents/write-spread-snapshot.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-contents/write-unshift.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/callbacks-every-readonly-operations-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-every-this-captured-let-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-filter-interface-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-filter-map-callback-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-filter-this-private-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-find-discriminant-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/callbacks-every-readonly-operations-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-every-this-captured-let-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-filter-interface-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-filter-map-callback-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-filter-this-private-field-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-find-discriminant-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-find-this-narrowed-union-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/callbacks-flatmap-generic-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-flatmap-this-static-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-foreach-captured-let-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-foreach-readonly-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-foreach-this-interface-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-map-generic-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-map-private-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-map-this-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/callbacks-flatmap-generic-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-flatmap-this-static-field-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-foreach-captured-let-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-foreach-readonly-field-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-foreach-this-interface-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-map-generic-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-map-private-field-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-map-this-field-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-reduce-empty-single-closure-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/callbacks-reduce-generic-record-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-reduce-initial-private-field-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-reduce-no-initial-tuple-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/callbacks-reduce-generic-record-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-reduce-initial-private-field-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-reduce-no-initial-tuple-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-reduceright-empty-single-static-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/callbacks-reduceright-initial-interface-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/callbacks-reduceright-no-initial-map-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/callbacks-reduceright-initial-interface-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/callbacks-reduceright-no-initial-map-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/callbacks-some-static-callback-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/callbacks-some-this-map-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/callbacks-some-this-map-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/construction-from-array-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-from-array-private-mapper-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-from-arraylike-generic-mapper-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -266,39 +266,39 @@ tests/typescript/array-method-routes-controls/construction-is-array-interface-re
 tests/typescript/array-method-routes-controls/construction-is-array-private-unknown-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/construction-is-array-union-narrowing-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/construction-of-discriminated-values-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/construction-of-generic-identity-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/construction-of-generic-identity-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/construction-of-readonly-arguments-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/construction-of-static-fields-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-spread-array-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-spread-mixed-readonly-tuple-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-spread-set-private-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/construction-spread-string-public-field-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-concat-generic-argument-kinds-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-concat-generic-argument-kinds-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-concat-map-nested-arrays-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-concat-readonly-empty-arguments-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-concat-readonly-empty-arguments-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-entries-private-field-pairs-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-flat-generic-shallow-levels-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-flat-interface-default-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-flat-private-field-depths-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-flatmap-callback-field-arrays-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/copies-flatmap-interface-scalar-results-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-flatmap-interface-scalar-results-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-flatmap-readonly-nested-results-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-join-interface-empty-nesting-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-join-private-field-nullish-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-join-readonly-separators-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-keys-static-field-indices-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-slice-generic-tail-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/copies-slice-private-field-shallow-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-slice-generic-tail-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/copies-slice-private-field-shallow-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-slice-readonly-ranges-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-toreversed-generic-values-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes-controls/copies-toreversed-private-field-shallow-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-toreversed-generic-values-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/copies-toreversed-private-field-shallow-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-tospliced-generic-insertion-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-tospliced-private-field-omitted-count-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-tospliced-readonly-ranges-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/copies-values-generic-elements-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-with-interface-reference-replacement-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-with-interface-reference-replacement-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/copies-with-map-out-of-range-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/copies-with-readonly-indices-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/copies-with-readonly-indices-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-at-generic-identity-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-at-interface-indices-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-at-private-field-control.ts	{"kind":"pass"}
@@ -321,11 +321,11 @@ tests/typescript/array-method-routes-controls/reads-last-index-of-generic-identi
 tests/typescript/array-method-routes-controls/reads-last-index-of-private-offsets-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-last-index-of-readonly-defaults-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-last-index-of-static-equality-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/reads-some-generic-empty-single-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/reads-some-generic-empty-single-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/reads-some-interface-short-circuit-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/writes-copywithin-generic-elements-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/writes-copywithin-generic-elements-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-copywithin-map-boundaries-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes-controls/writes-copywithin-public-field-overlap-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/writes-copywithin-public-field-overlap-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-copywithin-readonly-ranges-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-fill-captured-let-ranges-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-fill-private-field-shared-object-control.ts	{"kind":"pass"}
@@ -333,11 +333,11 @@ tests/typescript/array-method-routes-controls/writes-fill-readonly-ranges-contro
 tests/typescript/array-method-routes-controls/writes-fill-static-field-values-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-pop-captured-let-drain-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused at run time: an array read as `unknown[]` whose elements are not erased values, which this compiler holds as another kind of element"}}
 tests/typescript/array-method-routes-controls/writes-pop-private-field-results-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/writes-push-generic-values-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 1 is outside [0, 1)"}}
-tests/typescript/array-method-routes-controls/writes-push-public-field-length-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/writes-push-generic-values-control.ts	{"kind":"pass"}
+tests/typescript/array-method-routes-controls/writes-push-public-field-length-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-reverse-interface-references-control.ts	{"kind":"build-failure","stage":"link","diagnostic":"<path>: error: use of undefined value '@nts_array_mark_null_slots'"}
 tests/typescript/array-method-routes-controls/writes-reverse-private-field-values-control.ts	{"kind":"pass"}
-tests/typescript/array-method-routes-controls/writes-shift-interface-drain-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes-controls/writes-shift-interface-drain-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-shift-static-field-results-control.ts	{"kind":"pass"}
 tests/typescript/array-method-routes-controls/writes-splice-discriminated-count-presence-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes-controls/writes-splice-generic-replace-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -409,16 +409,16 @@ tests/typescript/array-method-routes/copies-join-interface-empty-nesting.ts	{"ki
 tests/typescript/array-method-routes/copies-join-private-field-nullish.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/copies-join-readonly-separators.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/copies-keys-static-field-indices.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes/copies-slice-generic-tail.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes/copies-slice-private-field-shallow.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes/copies-slice-generic-tail.ts	{"kind":"pass"}
+tests/typescript/array-method-routes/copies-slice-private-field-shallow.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/copies-slice-readonly-ranges.ts	{"kind":"pass"}
-tests/typescript/array-method-routes/copies-toreversed-generic-values.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes/copies-toreversed-generic-values.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/copies-toreversed-private-field-shallow.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/copies-tospliced-generic-insertion.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/copies-tospliced-private-field-omitted-count.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/copies-tospliced-readonly-ranges.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes/copies-values-generic-elements.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/array-method-routes/copies-with-interface-reference-replacement.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes/copies-values-generic-elements.ts	{"kind":"pass"}
+tests/typescript/array-method-routes/copies-with-interface-reference-replacement.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/copies-with-map-out-of-range.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/copies-with-readonly-indices.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/reads-at-generic-identity.ts	{"kind":"pass"}
@@ -443,7 +443,7 @@ tests/typescript/array-method-routes/reads-last-index-of-generic-identity.ts	{"k
 tests/typescript/array-method-routes/reads-last-index-of-private-offsets.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/reads-last-index-of-readonly-defaults.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/array-method-routes/reads-last-index-of-static-equality.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/array-method-routes/reads-some-generic-empty-single.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/array-method-routes/reads-some-generic-empty-single.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/reads-some-interface-short-circuit.ts	{"kind":"pass"}
 tests/typescript/array-method-routes/writes-copywithin-generic-elements.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/array-method-routes/writes-copywithin-map-boundaries.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -723,7 +723,7 @@ tests/typescript/async-iteration-routes/protocol-unawaited-value-map.ts	{"kind":
 tests/typescript/async-iteration-routes/protocol-unawaited-value-private.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/async-routes-controls/method-abstract-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes-controls/method-arrow-prototype-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/async-routes-controls/method-await-super-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
+tests/typescript/async-routes-controls/method-await-super-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes-controls/method-base-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes-controls/method-interface-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes-controls/method-this-after-await-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
@@ -768,7 +768,7 @@ tests/typescript/async-routes-controls/value-then-throw-after-resolve-control.ts
 tests/typescript/async-routes-controls/value-then-throw-before-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/async-routes/method-abstract.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes/method-arrow-prototype.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/async-routes/method-await-super.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
+tests/typescript/async-routes/method-await-super.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes/method-base.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes/method-interface.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/async-routes/method-this-after-await.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
@@ -2253,7 +2253,7 @@ tests/typescript/date-routes/setters-closure-live-replacement.ts	{"kind":"refuse
 tests/typescript/date-routes/setters-day-array-overflow.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-field-alias-chain.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-full-year-parameter-preserve.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/date-routes/setters-getters-interface-readback.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/date-routes/setters-getters-interface-readback.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/date-routes/setters-hours-field-optional.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/date-routes/setters-invalid-full-year-recovery.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/date-routes/setters-milliseconds-parameter-normalize.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
@@ -5133,7 +5133,7 @@ tests/typescript/layout-routes/presence-spread-base-parameter.ts	{"kind":"refuse
 tests/typescript/layout-routes/state-private-accessor-interface-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS2006","where":"body"}]}
 tests/typescript/layout-routes/state-private-brand-object-array.ts	{"kind":"pass"}
 tests/typescript/layout-routes/state-private-method-base-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/layout-routes/state-private-same-name-base-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
+tests/typescript/layout-routes/state-private-same-name-base-field.ts	{"kind":"pass"}
 tests/typescript/layout-routes/state-private-wrong-receiver-call.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/layout-routes/state-static-shadowed-map.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/layout-routes/state-static-shared-reference.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -5574,7 +5574,7 @@ tests/typescript/lifetimes/borrow-container-map-values.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-global-module-slots.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-global-static-string.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-hook-getter-publishes-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/lifetimes/borrow-hook-sort-keeps-element.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/lifetimes/borrow-hook-sort-keeps-element.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-iterator-next-result.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-iterator-spread-values.ts	{"kind":"pass"}
 tests/typescript/lifetimes/borrow-re-entry-borrowed-parameter.ts	{"kind":"pass"}
@@ -8276,9 +8276,9 @@ tests/typescript/scope-routes-controls/flow-array-destructuring-default-control.
 tests/typescript/scope-routes-controls/flow-for-let-module-state-control.ts	{"kind":"pass"}
 tests/typescript/scope-routes-controls/flow-for-var-module-state-control.ts	{"kind":"pass"}
 tests/typescript/scope-routes-controls/flow-forof-module-state-control.ts	{"kind":"pass"}
-tests/typescript/scope-routes-controls/flow-if-block-module-state-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/scope-routes-controls/flow-if-block-module-state-control.ts	{"kind":"pass"}
 tests/typescript/scope-routes-controls/flow-object-destructuring-default-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/scope-routes-controls/flow-switch-block-module-state-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/scope-routes-controls/flow-switch-block-module-state-control.ts	{"kind":"pass"}
 tests/typescript/scope-routes-controls/flow-while-module-state-control.ts	{"kind":"pass"}
 tests/typescript/scope-routes-controls/init-class-tdz-retained-reader-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/scope-routes-controls/init-const-tdz-reader-control.ts	{"kind":"pass"}
@@ -10131,27 +10131,27 @@ tests/typescript/tuple-routes-controls/conversion-map-callback-slots-control.ts	
 tests/typescript/tuple-routes-controls/conversion-slice-copy-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/conversion-spread-array-copy-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/conversion-spread-into-tuple-control.ts	{"kind":"pass"}
-tests/typescript/tuple-routes-controls/elements-labeled-array-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes-controls/elements-labeled-array-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-labeled-closure-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-labeled-field-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-labeled-filter-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-labeled-map-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-labeled-sort-control.ts	{"kind":"pass"}
-tests/typescript/tuple-routes-controls/elements-optional-array-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes-controls/elements-optional-array-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-optional-closure-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-optional-field-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-optional-filter-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-optional-map-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-optional-sort-control.ts	{"kind":"pass"}
-tests/typescript/tuple-routes-controls/elements-rest-array-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes-controls/elements-rest-array-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-rest-closure-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-rest-field-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-rest-filter-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-rest-map-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/elements-rest-sort-control.ts	{"kind":"pass"}
-tests/typescript/tuple-routes-controls/storage-array-boolean-bigint-number-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/tuple-routes-controls/storage-array-number-string-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/tuple-routes-controls/storage-array-objects-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes-controls/storage-array-boolean-bigint-number-control.ts	{"kind":"pass"}
+tests/typescript/tuple-routes-controls/storage-array-number-string-control.ts	{"kind":"pass"}
+tests/typescript/tuple-routes-controls/storage-array-objects-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/storage-closure-boolean-bigint-number-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/storage-closure-number-string-control.ts	{"kind":"pass"}
 tests/typescript/tuple-routes-controls/storage-closure-objects-control.ts	{"kind":"pass"}
@@ -10193,7 +10193,7 @@ tests/typescript/tuple-routes/conversion-map-callback-slots.ts	{"kind":"refused"
 tests/typescript/tuple-routes/conversion-slice-copy.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/tuple-routes/conversion-spread-array-copy.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/tuple-routes/conversion-spread-into-tuple.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/tuple-routes/elements-labeled-array.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes/elements-labeled-array.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/elements-labeled-closure.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/elements-labeled-field.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/elements-labeled-filter.ts	{"kind":"pass"}
@@ -10211,9 +10211,9 @@ tests/typescript/tuple-routes/elements-rest-field.ts	{"kind":"refused","diagnost
 tests/typescript/tuple-routes/elements-rest-filter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/tuple-routes/elements-rest-map.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/tuple-routes/elements-rest-sort.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/tuple-routes/storage-array-boolean-bigint-number.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/tuple-routes/storage-array-number-string.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/tuple-routes/storage-array-objects.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/tuple-routes/storage-array-boolean-bigint-number.ts	{"kind":"pass"}
+tests/typescript/tuple-routes/storage-array-number-string.ts	{"kind":"pass"}
+tests/typescript/tuple-routes/storage-array-objects.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/storage-closure-boolean-bigint-number.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/storage-closure-number-string.ts	{"kind":"pass"}
 tests/typescript/tuple-routes/storage-closure-objects.ts	{"kind":"pass"}
@@ -10611,7 +10611,7 @@ tests/typescript/typed-array-routes-controls/conversion-fill-negative-map-contro
 tests/typescript/typed-array-routes-controls/conversion-from-bigints-field-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/conversion-from-floating-field-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/conversion-from-integers-field-control.ts	{"kind":"pass"}
-tests/typescript/typed-array-routes-controls/conversion-invalid-indices-private-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/typed-array-routes-controls/conversion-invalid-indices-private-control.ts	{"kind":"pass"}
 tests/typescript/typed-array-routes-controls/conversion-map-bigints-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/typed-array-routes-controls/conversion-map-floating-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/typed-array-routes-controls/conversion-map-integers-generic-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
@@ -11936,13 +11936,13 @@ tests/typescript/union-routes-controls/storage-tuple-number-bigint-control.ts	{"
 tests/typescript/union-routes-controls/storage-tuple-number-null-control.ts	{"kind":"pass"}
 tests/typescript/union-routes-controls/storage-tuple-number-string-control.ts	{"kind":"pass"}
 tests/typescript/union-routes-controls/storage-tuple-string-undefined-control.ts	{"kind":"pass"}
-tests/typescript/union-routes-controls/values-array-array-isarray-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-equality-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-in-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-instanceof-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-predicate-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-switch-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes-controls/values-array-typeof-control.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/union-routes-controls/values-array-array-isarray-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-equality-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-in-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-instanceof-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-predicate-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-switch-control.ts	{"kind":"pass"}
+tests/typescript/union-routes-controls/values-array-typeof-control.ts	{"kind":"pass"}
 tests/typescript/union-routes-controls/values-closure-array-isarray-control.ts	{"kind":"pass"}
 tests/typescript/union-routes-controls/values-closure-equality-control.ts	{"kind":"pass"}
 tests/typescript/union-routes-controls/values-closure-in-control.ts	{"kind":"pass"}
@@ -12032,12 +12032,12 @@ tests/typescript/union-routes/storage-tuple-number-null.ts	{"kind":"pass"}
 tests/typescript/union-routes/storage-tuple-number-string.ts	{"kind":"pass"}
 tests/typescript/union-routes/storage-tuple-string-undefined.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/union-routes/values-array-array-isarray.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/union-routes/values-array-equality.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
-tests/typescript/union-routes/values-array-in.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/union-routes/values-array-equality.ts	{"kind":"pass"}
+tests/typescript/union-routes/values-array-in.ts	{"kind":"pass"}
 tests/typescript/union-routes/values-array-instanceof.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/union-routes/values-array-predicate.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/union-routes/values-array-predicate.ts	{"kind":"pass"}
 tests/typescript/union-routes/values-array-switch.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/union-routes/values-array-typeof.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 0 is outside [0, 0)"}}
+tests/typescript/union-routes/values-array-typeof.ts	{"kind":"pass"}
 tests/typescript/union-routes/values-closure-array-isarray.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/union-routes/values-closure-equality.ts	{"kind":"pass"}
 tests/typescript/union-routes/values-closure-in.ts	{"kind":"pass"}

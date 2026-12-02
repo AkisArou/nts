@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/an-interface-call-with-a-dispatch-supplier",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/an-interface-call-with-a-dispatch-supplier/src/main.ts",
+      "signature": "cd4967833fadb5a9852dba79dde5293a21e237e23ac30de79586ef10b60b562e",
+      "keys": {
+        "c": "0b6b3382c001a1929e8a8d57ec1ffd6a",
+        "jvm": "e21de268dfaeabce49d9666e1fb830bf",
+        "llvm": "4d23b9803f97d7b445e988ec149101d2"
+      },
+      "cases_sha256": "669a253f511c594151c2b6e42f420c0e90f2aa2f996396348f8cb8fcec99a9b6",
+      "driver_sha256": "3cff6ce644a522b32ef0a20ddc46bc0777bbc21dd58dcfe5ddfe2d05a52d1309",
+      "populations": {
+        "direct": {
+          "count": 29,
+          "cases_sha256": "3aa32d7d3a8d2988894064aa3f7a826dd0be67d2a0f33e75130562b024fc51eb"
+        },
+        "throughHelper": {
+          "count": 29,
+          "cases_sha256": "ff7025faf26be015451aaf6df20dd5a587e2c567f17ba082a44b3815e14c7643"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

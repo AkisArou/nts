@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/an-interface-method-supplied-by-a-class-field-control",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/an-interface-method-supplied-by-a-class-field-control/src/main.ts",
+      "signature": "256bbf73a0ebbf83ff747808f7d87152552095421244e282371889103b3ff614",
+      "keys": {
+        "c": "c2a9ed89176afaef4e46cd231583f1ac",
+        "jvm": "66d30f77566a0619c19801d4864c7e6f",
+        "llvm": "e2e54eddf1af90daeca21dfb15418cdc"
+      },
+      "cases_sha256": "0f499280e641dbe4b013f7599cf926720ca7e006a522ffe8208794e86fc44c2f",
+      "driver_sha256": "244782bca5a2c27407d3c4e3030bca07ee67e89e592db583a01be8aedb767966",
+      "populations": {
+        "caught": {
+          "count": 29,
+          "cases_sha256": "e9cc96d4e5a113c7e0d4205d51b73ce2d504d8ced0f86d116ef83d64f753e1a0"
+        },
+        "ordinary": {
+          "count": 29,
+          "cases_sha256": "89998ef32afc431e643a94f71a8a63d28f5ace521fdf1ec38f419281e2f9449b"
+        }
+      },
+      "complete": true,
+      "count": 58
+    }
+  ]
+}

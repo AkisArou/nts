@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "fixture": "tests/programs/a-stack-overflow-is-a-catchable-range-error",
+  "rows": [
+    {
+      "kind": "measured",
+      "source": "tests/programs/a-stack-overflow-is-a-catchable-range-error/src/main.ts",
+      "signature": "fe7c709357683dd70a6d6284220e158cc3babfd2810386b2d40417454456ea1b",
+      "keys": {
+        "c": "7d89394a51b4bdf789fd22cc5f96f253",
+        "jvm": "5e47a088bb90c09d26183aefef30bbf7",
+        "llvm": "3ff6897912d8d92b4682437494da9f76"
+      },
+      "cases_sha256": "cbf07c8e189a36b95191561900c1e024fc663dd6ef24df8a29190783a5994f64",
+      "driver_sha256": "fa1457f0607a0a2ef5d9a200cc289f1f3b26a1dedb5d3cf2f2a44396d0aab03c",
+      "populations": {
+        "bounded": {
+          "count": 1,
+          "cases_sha256": "cbf07c8e189a36b95191561900c1e024fc663dd6ef24df8a29190783a5994f64"
+        }
+      },
+      "complete": true,
+      "count": 1
+    }
+  ]
+}
