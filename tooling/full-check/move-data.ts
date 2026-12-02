@@ -5,6 +5,7 @@ import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, open
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { lockDescriptorSync } from "../differential/file-lock.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
 import { durableBytes } from "../gate/durable-record.ts";
@@ -27,6 +28,7 @@ const full = layout(cache);
 const fullCheckPaths = [relative(cache, full.tree), relative(cache, full.target)];
 const SCRATCH = "nts-scratch";
 const SLOT = /^[1-9][0-9]*$/;
+const slash = Buffer.from("/");
 const fullCheckUnits = [
   "nts-full-check-count.timer", "nts-full-check-disk-census.timer",
   "nts-full-check.service", "nts-full-check-count.service", "nts-full-check-disk-census.service",
@@ -228,9 +230,14 @@ export function attachedWorkers(trees: ReturnType<typeof worktrees>): string[] {
 
 export function scratchOmissions(source: string, context: IssueScratchContext, log: (line: string) => void = () => {}):
   { name: string; why: string }[] {
-  const folders = readdirSync(source, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && SLOT.test(entry.name))
-    .map(({ name }) => ({ path: join(source, name), folder: SCRATCH + "/" + name, issue: Number(name) }));
+  const prefix = Buffer.from(source + "/");
+  const folders = readdirSync(prefix, { encoding: "buffer" }).flatMap(name => {
+    if (name[0] === 0x30 || !name.every(byte => byte >= 0x30 && byte <= 0x39)) return [];
+    if (!lstatSync(Buffer.concat([prefix, name]), { throwIfNoEntry: false })?.isDirectory()) return [];
+    // The retention policy takes decimal issue identifiers.
+    const number = name.toString("ascii");
+    return [{ path: join(source, number), folder: SCRATCH + "/" + number, issue: Number(number) }];
+  });
   const judgment = judgeIssueScratch(folders, context);
   log(`Issue-scratch sweep judged ${folders.length} numbered directories`);
   for (const line of [...judgment.notes, ...judgment.notices]) log(line);
@@ -387,28 +394,32 @@ function plan(repo: string): void {
   });
 }
 
-export function directoryCounts(root: string, omitted: readonly string[] = [], links?: Map<bigint, string[]>): { entries: bigint; bytes: bigint } {
-  const device = lstatSync(root, { bigint: true }).dev;
+export function directoryCounts(root: string, omitted: readonly string[] = [], links?: Map<bigint, Buffer[]>): { entries: bigint; bytes: bigint } {
+  const rootPath = Buffer.from(root);
+  const rootPrefix = root.endsWith("/") ? rootPath : Buffer.concat([rootPath, slash]);
+  const device = lstatSync(rootPath, { bigint: true }).dev;
+  const omissionNames = omitted.map(name => Buffer.from(name));
   let entries = 0n, bytes = 0n;
-  function walk(path: string): void {
+  function walk(path: Buffer): void {
     const info = lstatSync(path, { bigint: true });
-    if (info.dev !== device) throw Error("cross-device entry " + path);
+    if (info.dev !== device) throw Error("cross-device entry " + path.toString());
     entries++;
     if (info.isDirectory()) {
-      for (const name of readdirSync(path))
-        if (path !== root || !omitted.includes(name)) walk(join(path, name));
+      const prefix = path === rootPath ? rootPrefix : Buffer.concat([path, slash]);
+      for (const name of readdirSync(path, { encoding: "buffer" }))
+        if (path !== rootPath || !omissionNames.some(omission => omission.equals(name))) walk(Buffer.concat([prefix, name]));
     } else {
       if (info.isFile() || info.isSymbolicLink()) bytes += info.size;
       else if (!info.isFIFO() && !info.isSocket() && !info.isBlockDevice() && !info.isCharacterDevice())
-        throw Error("unsupported entry " + path);
+        throw Error("unsupported entry " + path.toString());
       if (links && info.nlink > 1n) {
         const names = links.get(info.ino) ?? [];
-        names.push(relative(root, path));
+        names.push(path.subarray(rootPrefix.length));
         links.set(info.ino, names);
       }
     }
   }
-  walk(root);
+  walk(rootPath);
   return { entries, bytes };
 }
 
@@ -443,21 +454,22 @@ export function copyPayload(source: string, destination: string, omitted: readon
   rsync(run, source, destination, ["--checksum", "--fsync"], omitted);
 }
 
-function linkedNames(links: Map<bigint, string[]>): Set<string> {
-  return new Set([...links.values()].filter(names => names.length > 1).map(names => JSON.stringify(names.sort())));
+function linkedNames(links: Map<bigint, Buffer[]>): Buffer[][] {
+  // Every relative path belongs to at most one group, so the first name orders groups.
+  return [...links.values()].filter(names => names.length > 1).map(names => names.sort(Buffer.compare))
+    .sort((left, right) => Buffer.compare(left[0]!, right[0]!));
 }
 
 export function verifyCopy(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): { entries: bigint; bytes: bigint } {
   const differences = rsync(run, source, destination, ["--checksum", "--dry-run", "--itemize-changes", "--out-format=%i %n%L"], omitted);
   if (differences) throw Error("checksum verification differs:\n" + differences.slice(0, 2000));
-  const sourceLinks = new Map<bigint, string[]>(), destinationLinks = new Map<bigint, string[]>();
+  const sourceLinks = new Map<bigint, Buffer[]>(), destinationLinks = new Map<bigint, Buffer[]>();
   const left = directoryCounts(source, omitted, sourceLinks), right = directoryCounts(destination, [], destinationLinks);
   if (left.bytes !== right.bytes || left.entries !== right.entries)
     throw Error(`byte/entry verification differs (${left.bytes}/${left.entries} vs ${right.bytes}/${right.entries})`);
   // rsync -H creates required hard links but can leave extra links in a seed
   // when the origin unlinks two names without changing their bytes.
-  const expectedLinks = linkedNames(sourceLinks), actualLinks = linkedNames(destinationLinks);
-  if (expectedLinks.size !== actualLinks.size || [...expectedLinks].some(group => !actualLinks.has(group)))
+  if (!isDeepStrictEqual(linkedNames(sourceLinks), linkedNames(destinationLinks)))
     throw Error("hard-link verification differs");
   return right;
 }
@@ -468,7 +480,7 @@ function assertNoPendingTrash(target: string): void {
   if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) return;
   const trash = join(target, DISK_TRASH);
   const info = lstatSync(trash, { throwIfNoEntry: false });
-  if (info && (!info.isDirectory() || readdirSync(trash).length))
+  if (info && (!info.isDirectory() || readdirSync(trash, { encoding: "buffer" }).length))
     throw Error("pending disk reclamation trash: " + trash);
 }
 

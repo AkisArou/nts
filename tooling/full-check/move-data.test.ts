@@ -299,6 +299,54 @@ function scratchStageFixture(t: TestContext) {
   return { root, data, source, destination, backup, request, guards };
 }
 
+test("scratch seed and stage preserve byte names and agree with rsync's counts and hard links", t => {
+  const f = scratchStageFixture(t);
+  const topDir = Buffer.from("1\xff", "latin1");
+  const top = Buffer.concat([topDir, Buffer.from("/file")]);
+  const dir = Buffer.concat([topDir, Buffer.from("/tree-\xe2(\xa1", "latin1")]);
+  const nested = Buffer.concat([dir, Buffer.from("/file-\xed\xa0\x80", "latin1")]);
+  const unicodeDir = Buffer.from("2\u00e9");
+  const unicode = Buffer.concat([unicodeDir, Buffer.from("/file")]);
+  const bytePath = (root: string, name: Buffer) => Buffer.concat([Buffer.from(root + "/"), name]);
+  mkdirSync(bytePath(f.source, dir), { recursive: true });
+  mkdirSync(bytePath(f.source, unicodeDir));
+  writeFileSync(bytePath(f.source, top), "abc");
+  linkSync(bytePath(f.source, top), bytePath(f.source, nested));
+  writeFileSync(bytePath(f.source, unicode), "defg");
+
+  const omissions = () => scratchOmissions(f.source, {
+    now: 0, display: path => path, open: [], openIssues: () => [], readOpenIssues: () => [],
+  }, line => assert.match(line, /0 numbered directories/)).map(row => row.name);
+  assert.deepEqual(omissions(), []);
+  const empty = join(f.root, "empty");
+  mkdirSync(empty);
+  const rsync = spawnTest("rsync", ["-aHAXSx", "--dry-run", "--stats", "--itemize-changes", "--out-format=%i %n%L",
+    "--", f.source + "/", empty + "/"], { encoding: "utf8" });
+  assert.equal(rsync.status, 0, rsync.stderr);
+  const files = /^Number of files: (\d+)/m.exec(rsync.stdout);
+  const size = /^Total file size: (\d+) bytes$/m.exec(rsync.stdout);
+  assert.ok(files && size, rsync.stdout);
+  const counts = { entries: BigInt(files[1]!), bytes: BigInt(size[1]!) };
+  // The itemized report renders invalid bytes as octal sequences.
+  const rsyncLinks = rsync.stdout.split("\n").filter(line => line.startsWith("hf")).map(line =>
+    line.slice(line.indexOf(" ") + 1).split(" => ").map(path =>
+      Buffer.from(path.replace(/\\#([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))), "latin1"))
+      .sort(Buffer.compare));
+  assert.deepEqual(rsyncLinks, [[top, nested]]);
+
+  seedData(f.request, omissions);
+  for (const [name, content] of [[top, "abc"], [nested, "abc"], [unicode, "defg"]] as const)
+    assert.equal(readFileSync(bytePath(f.destination, name), "utf8"), content);
+
+  const staged = stageData(f.request, { ...f.guards, omissions });
+  chmodSync(f.source, 0o700);
+  assert.deepEqual(staged.counts, counts);
+  const links = new Map<bigint, Buffer[]>();
+  assert.deepEqual(directoryCounts(f.destination, [], links), counts);
+  assert.deepEqual([...links.values()].map(names => names.sort(Buffer.compare)), rsyncLinks);
+  assert.deepEqual(verifyCopy(f.backup, f.destination), counts);
+});
+
 test("a live seed leaves the origin intact and the quiet delta reconciles additions, edits and deletions", t => {
   const f = scratchStageFixture(t);
   const original = join(f.source, "edit");
