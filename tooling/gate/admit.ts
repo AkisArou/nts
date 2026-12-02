@@ -54,6 +54,7 @@ import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { hostObservations, type HostObservations } from "./host-observations.ts";
 import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
@@ -65,7 +66,7 @@ import { ancestorOoms, killCause, populated, waitForEmptyCgroup, type KillCause,
 import { newToolingSlice, stopToolingSlice } from "./tooling-slice.ts";
 import { ownedProcessGroup } from "./process-group.ts";
 import { describeHolderRows, memoryHolders, type HeldJob, type MemoryHolders } from "./memory-holders.ts";
-import { PRIORITIES, priorityOf, rankForOom, type Priority } from "./ranks.ts";
+import { placeScopedOom, PRIORITIES, priorityOf, rankForOom, rankOfSlice, type Priority } from "./ranks.ts";
 
 const RANKS = PRIORITIES.join("|");
 /** The status's rank column: as wide as the longest rank's name. */
@@ -75,6 +76,8 @@ const USAGE = `usage: node tooling/gate/admit.ts --key <name> [--memory-max <N|8
 /** How many times the machine's OOM killer may end one command before it ends as infrastructure. */
 export const MACHINE_KILL_RUNS = 2;
 const SIGNAL_CODE: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
+const ENTER_RANK = "--exec-in-rank";
+const ENTRY = fileURLToPath(import.meta.url);
 
 class Refusal extends Error {
   status: number;
@@ -159,6 +162,26 @@ function invocation(file: string, args: readonly string[]): string[] {
   return known ? [file, ...args] : ["/bin/sh", file, ...args];
 }
 
+/** A cross-rank scope places its own score after systemd moves the process.
+ * The ordinary same-rank route executes the command directly. */
+function scopedInvocation(program: readonly string[], slice: string | undefined, caller: Priority): readonly string[] {
+  const destination = slice === undefined ? undefined : rankOfSlice(slice);
+  if (destination === undefined || destination === caller) return program;
+  return [process.execPath, ENTRY, ENTER_RANK, caller, destination, ...program];
+}
+
+function execInRank(argv: readonly string[]): never {
+  const [caller, destination, file, ...args] = argv;
+  if (!file || !PRIORITIES.includes(caller as Priority) || !PRIORITIES.includes(destination as Priority))
+    throw new Refusal("invalid scope OOM placement handoff", 125);
+  const execve = process.execve?.bind(process);
+  if (execve === undefined) throw new Refusal(`node ${process.version} cannot become another program (process.execve)`, 125);
+  placeScopedOom(caller as Priority, destination as Priority);
+  prepareCommandExec();
+  try { return execve(file, [file, ...args], process.env); }
+  catch (error) { throw new Refusal(`cannot run ${file}: ${(error as Error).message}`, 126); }
+}
+
 // ---------------------------------------------------------------------------
 // The machine's kills.
 // ---------------------------------------------------------------------------
@@ -236,10 +259,13 @@ async function insideJob(options: Options, file: string, joint: (JointAdmission 
     catch (error) { joint.close(); if (waiting.signal.aborted) return; throw error; }
     finally { unregister(); }
   }
-  rankForOom(options.priority, say);
+  const caller = rankForOom(options.priority, say);
   const program = invocation(file, options.args);
   try {
-    if (placement !== null) execve(launcher!, ["systemd-run", ...placement, ...program], process.env);
+    if (placement !== null) {
+      const slice = placement.find(arg => arg.startsWith("--slice="))?.slice("--slice=".length);
+      execve(launcher!, ["systemd-run", ...placement, ...scopedInvocation(program, slice, caller)], process.env);
+    }
     else execve(program[0]!, [program[0] === "/bin/sh" ? "sh" : options.command, ...program.slice(1)], process.env);
   } catch (error) {
     joint?.close();
@@ -249,6 +275,7 @@ async function insideJob(options: Options, file: string, joint: (JointAdmission 
 
 async function main(argv: readonly string[]): Promise<number | undefined> {
   if (argv[0] === "--status") { status(argv); return undefined; }
+  if (argv[0] === ENTER_RANK) return execInRank(argv.slice(1));
   const options = parse(argv);
   const file = locate(options.command);
   const joint = options.measurement && measurementAdmission({ ...options.measurement, priority: options.priority, report: say });
@@ -258,7 +285,7 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
   let owner: string;
   try { owner = requireOwnUnit(); } catch (error) { throw new Refusal(`cannot place the command among the ranks' work: ${(error as Error).message}`, 125); }
   const peakBytes = keyPeak(options.key, env);
-  rankForOom(options.priority, say);
+  const caller = rankForOom(options.priority, say);
   const waiting = new AbortController();
   let child: OwnedGroup | undefined, signalled = false, slice: string | undefined, sampler: ReturnType<typeof samplePeak> | undefined;
   const id = randomUUID();
@@ -318,7 +345,8 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
       try { before = cgroupEvents(host, group); }
       catch (error) { say(`admit: ${options.what}: its memory events could not be read, so no kill will be named: ${String(error)}`); }
       const ancestorsBefore = ancestorOoms(host, group);
-      const running = runOnce(launcher, name, invocation(file, options.args), childEnv, group => { child = group; });
+      const program = scopedInvocation(invocation(file, options.args), name, caller);
+      const running = runOnce(launcher, name, program, childEnv, group => { child = group; });
       ended = running.catch(() => {});
       let result: Ended;
       try { result = await running; }

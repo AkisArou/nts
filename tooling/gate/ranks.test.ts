@@ -1,24 +1,20 @@
 import { startTestUnit, testUserManager } from "./test-unit.ts";
-import {fixtureEnvironment} from "./test-environment.ts";
-// The CPU ranks (ranks.ts): what each placement owner asks systemd for, and
-// what the kernel then holds. The kernel controls run inside this test's own
-// tooling slice (a gate step's, when the gate runs it), with a memory ledger
-// and scheduling history of their own (AGENTS.md). They never start a
-// weighted root under nts.slice: a root sits beside the machine's live runs,
-// and a weighted one there would take CPU from them for the test's length. So
-// the kernel controls start each rank's unit with the exact arguments its
-// owner produces for a root's place (`toolingSliceArgs`, the landing
-// service's properties), moved only into this test's slice; the root slice's
-// own property list (`rankProperties`) and its refusal are checked purely.
+import {assignTestValues, fixtureEnvironment} from "./test-environment.ts";
+// The CPU and OOM ranks (ranks.ts): what each placement owner asks systemd
+// for and what the kernel holds. CPU weight controls move the real placement
+// arguments into a private tooling slice so their idle units stay there.
+// OOM controls briefly enter the actual rank slices to check the destination
+// and its score together. Each admission fixture owns its memory ledger and
+// scheduling history.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gateEnvironment } from "./canonical-environment.ts";
-import { CPU_WEIGHT, OOM_SCORE, PRIORITIES, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "./ranks.ts";
-import { rankedScopeArgs, rankProperties, rankRoot, startBoundSlice, underRankSlice } from "./scopes/bound-slice.ts";
+import { CPU_WEIGHT, oomRank, oomScoreProperty, OOM_SCORE, placeScopedOom, PRIORITIES, PRIORITY_ENV, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "./ranks.ts";
+import { rankedScopeArgs, rankProperties, rankRoot, requireOwnUnit, startBoundSlice, underRankSlice } from "./scopes/bound-slice.ts";
 import { cpuControls } from "./scopes/cpu-limits.ts";
 import { scopeArgs } from "./affinity.ts";
 import { GateScopes } from "./scopes/step-scope.ts";
@@ -28,7 +24,8 @@ import { removable } from "./run-temporary.ts";
 import { ownMemory } from "./test-memory.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { waitFor } from "./test-wait.ts";
-import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { childSlice, newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs, unitComponent } from "./tooling-slice.ts";
+import { generatedJavaScript } from "./generated-javascript.ts";
 import { serviceArgs } from "../landing/queue.ts";
 import { lowPriority } from "../full-check/unit.ts";
 
@@ -44,6 +41,16 @@ test("the ranks are ordered the same way for memory, the OOM killer and the CPU"
   assert.deepEqual(scores, [...scores].sort((a, b) => a - b), "a higher rank is never killed first");
   assert.equal(CPU_WEIGHT.agent, 100, "an agent's weight is the kernel's default: unranked work ties with agents, never with a landing");
   for (const weight of weights) assert.ok(Number.isInteger(weight) && weight >= 1 && weight <= 10000, "cgroup v2 cpu.weight's range");
+});
+
+test("OOM rank follows a recognised enclosing slice and reports an unknown rank slice", () => {
+  const diagnostics: string[] = [], report = (line: string) => diagnostics.push(line);
+  assert.equal(oomRank("agent", report, AGENT_SHELL), "agent");
+  assert.equal(oomRank("full-check", report, `0::/${RANK_SLICE}/${RANK_SLICES.landing}/${childSlice(RANK_SLICES.landing, "r12345678")}/worker.scope\n`), "landing");
+  assert.deepEqual(diagnostics, []);
+  const unknown = "nts-runknowns.slice";
+  assert.equal(oomRank("full-check", report, `0::/${RANK_SLICE}/${unknown}/worker.scope\n`), "full-check");
+  assert.deepEqual(diagnostics, [`memory: unrecognised OOM rank slice ${unknown}; using requested rank full-check`]);
 });
 
 test("a unit outside any run goes into its rank's slice at the rank its launcher names, and one inside a run joins the run", () => {
@@ -162,6 +169,208 @@ test("the kernel holds each rank's unit at its weight: a job's scope at its rank
 });
 
 const OBSERVATIONS = new URL("./host-observations.ts", import.meta.url).href, LIMITS = new URL("./scopes/memory-limits.ts", import.meta.url).href;
+
+const TEST_UNIT = new URL("./test-unit.ts", import.meta.url).href, JOB_ADMISSION = new URL("./job-admission.ts", import.meta.url).href;
+const RANKS = new URL("./ranks.ts", import.meta.url).href;
+const CGROUP_MEMBERS = new URL("./test-cgroup-members.ts", import.meta.url).href;
+const READ_OOM_SCORE = generatedJavaScript(`import {readOomScore as score} from ${JSON.stringify(RANKS)};`);
+const READ_PLACEMENT = generatedJavaScript(`${READ_OOM_SCORE}
+import {fixtureCgroup} from ${JSON.stringify(CGROUP_MEMBERS)};`);
+const SCOPE_PROBE = generatedJavaScript(`${READ_PLACEMENT}
+process.stdout.write(JSON.stringify({pid: process.pid, score: score(), parent: score(process.ppid),
+  cgroup: fixtureCgroup(), argv: process.argv.slice(1)}));
+process.exitCode = 17;`);
+
+function oomUnit(t: TestContext, caller: Priority) {
+  const root = newTestScratch("ranks-transition"), units: string[] = [];
+  const slices = new Map<Priority, string>(), owner = requireOwnUnit();
+  const memory = ownMemory(join(root, "memory"), {
+    availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" },
+  });
+  // Revoke the enclosing worker's placement in both the process values and
+  // its canonical packet before this fixture names any slices of its own.
+  const source = fixtureEnvironment(t, { NTS_TOOLING_SLICE: undefined, NTS_MACHINE_JOB: undefined, [PRIORITY_ENV]: undefined });
+  const { env } = gateEnvironment(source, { run: join(root, "canonical"), standalone: true, owned: memory });
+  t.after(() => {
+    try {
+      for (const unit of units) testUserManager("systemctl", ["stop", unit], { env });
+      for (const slice of slices.values()) stopToolingSlice(slice);
+    } finally { removable(root); rmSync(root, { recursive: true, force: true }); }
+  });
+  const sliceFor = (rank: Priority): string => {
+    const existing = slices.get(rank);
+    if (existing !== undefined) return existing;
+    const slice = childSlice(RANK_SLICES[rank], unitComponent("t"));
+    startBoundSlice(slice, owner, { rank });
+    slices.set(rank, slice);
+    return slice;
+  };
+  const unitArgs = (rank: Priority, command: string[], extra: NodeJS.ProcessEnv = {}) => {
+    const unit = `nts-test-ranks-transition-${randomUUID()}`;
+    units.push(unit);
+    const child = { ...env };
+    assignTestValues(child, extra);
+    const setenv = Object.entries(child).flatMap(([key, value]) => value === undefined ? [] : [`--setenv=${key}=${value}`]);
+    return [`--slice=${sliceFor(rank)}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
+      "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+      ...setenv, "--", ...command];
+  };
+  const launch = async (code: string, extra?: NodeJS.ProcessEnv) =>
+    await startTestUnit(unitArgs(caller, [process.execPath, "--input-type=module", "-e", code], extra), { env }).ended;
+  return { root, sliceFor, unitArgs, launch };
+}
+
+for (const [caller, destination] of [["landing", "full-check"], ["full-check", "landing"]] as const) {
+  test(`a test service started by ${caller} takes its explicit ${destination} slice's OOM score`, async t => {
+    const f = oomUnit(t, caller);
+    const payload = generatedJavaScript(`${READ_PLACEMENT}
+process.stdout.write(JSON.stringify({score: score(), cgroup: fixtureCgroup()}));`);
+    const args = f.unitArgs(destination, [process.execPath, "--input-type=module", "-e", payload]);
+    if (caller === "full-check") args.splice(0, 1, "--slice", f.sliceFor(destination));
+    const result = await f.launch(generatedJavaScript(`${READ_PLACEMENT}
+import {spawnTestUnit} from ${JSON.stringify(TEST_UNIT)};
+import assert from "node:assert/strict";
+const service = spawnTestUnit(${JSON.stringify(args)});
+assert.equal(service.status, 0, service.stderr);
+process.stdout.write(JSON.stringify({caller: score(), callerGroup: fixtureCgroup(), service: JSON.parse(service.stdout)}));`));
+    assert.equal(result.status, 0, result.stderr);
+    const seen = JSON.parse(result.stdout) as { caller: number; callerGroup: string; service: { score: number; cgroup: string } };
+    t.diagnostic(result.stdout);
+    assert.ok(seen.callerGroup.includes(`/${f.sliceFor(caller)}/`), seen.callerGroup);
+    assert.ok(seen.service.cgroup.includes(`/${f.sliceFor(destination)}/`), seen.service.cgroup);
+    assert.deepEqual([seen.caller, seen.service.score], [OOM_SCORE[caller], OOM_SCORE[destination]]);
+  });
+}
+
+for (const [caller, destination, route] of [
+  ["landing", "full-check", "new"], ["full-check", "landing", "new"],
+  ["full-check", "landing", "capped"], ["landing", "landing", "new"], ["full-check", "landing", "refused"],
+] as const) {
+  test(`a ${route} admitted ${destination} scope from ${caller} places its payload's OOM score`, async t => {
+    const f = oomUnit(t, caller);
+    // The nightly-style route deliberately omits the slice grant so admit
+    // creates its own root at the explicitly requested full-check rank.
+    const destinationSlice = caller === "landing" && destination === "full-check" ? undefined : f.sliceFor(destination);
+    const preload = join(f.root, "observe-shim.mjs"), marker = join(f.root, "shim-pid");
+    // Node loads the preload in the scope before the shim can exec. A same-rank
+    // route must leave no marker, and a cross-rank route must keep this PID.
+    writeFileSync(preload, generatedJavaScript(`import fs from "node:fs";
+import {basename} from "node:path";
+import {syncBuiltinESMExports} from "node:module";
+if (process.argv[1] === ${JSON.stringify(ADMIT)} && process.argv[2] === "--exec-in-rank") {
+  fs.writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+  if (${route === "refused"}) {
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (path, ...args) => {
+      if (typeof path === "string" && basename(path) === "oom_score_adj") throw Error("EACCES: fixture OOM ceiling");
+      return write(path, ...args);
+    };
+    syncBuiltinESMExports();
+  }
+}`));
+    const args = [ADMIT, "--key", "ranks-oom-transition", ...(route === "capped" ? ["--memory-max", "256M"] : []),
+      "--", process.execPath, "--input-type=module", "-e", SCOPE_PROBE, "spaced argument", "$literal"];
+    const result = await f.launch(generatedJavaScript(`${READ_PLACEMENT}
+import {spawnSync} from "node:child_process";
+const result = spawnSync(process.execPath, ${JSON.stringify(args)}, {encoding: "utf8"});
+process.stdout.write(JSON.stringify({caller: score(), callerGroup: fixtureCgroup(), slice: process.env.NTS_TOOLING_SLICE ?? null,
+  status: result.status, stdout: result.stdout, stderr: result.stderr}));`),
+      { [PRIORITY_ENV]: destination, NTS_TOOLING_SLICE: destinationSlice, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+        NTS_MACHINE_JOB: route === "capped" ? "fixture" : undefined });
+    assert.equal(result.status, 0, result.stderr);
+    const seen = JSON.parse(result.stdout) as { caller: number; callerGroup: string; slice: string | null; status: number; stdout: string; stderr: string };
+    t.diagnostic(result.stdout);
+    assert.equal(seen.caller, OOM_SCORE[caller]);
+    assert.ok(seen.callerGroup.includes(`/${f.sliceFor(caller)}/`), seen.callerGroup);
+    assert.equal(seen.slice, destinationSlice ?? null);
+    if (route === "refused") {
+      assert.equal(seen.status, 125);
+      assert.equal(seen.stdout, "", "the refused shim did not run the payload");
+      assert.match(seen.stderr, /cannot place scope OOM score from full-check to landing: wanted 100, actual 500: write refused: Error: EACCES/);
+      assert.ok(existsSync(marker), "the refusal came from the scope's shim");
+      return;
+    }
+    assert.equal(seen.status, 17, seen.stderr);
+    const probe = JSON.parse(seen.stdout) as { pid: number; score: number; parent: number; cgroup: string; argv: string[] };
+    assert.ok(probe.cgroup.includes(`/${destinationSlice ?? RANK_SLICES[destination]}/`), probe.cgroup);
+    assert.deepEqual(probe.argv, ["spaced argument", "$literal"]);
+    assert.deepEqual([probe.parent, probe.score], [OOM_SCORE[caller], OOM_SCORE[destination]]);
+    if (caller === destination) assert.equal(existsSync(marker), false, "same-rank admission has no exec shim");
+    else assert.equal(Number(readFileSync(marker, "utf8")), probe.pid, "the payload keeps the shim's PID");
+  });
+}
+
+test("scope OOM placement refuses a write that reads back the caller's score", () => {
+  assert.throws(() => placeScopedOom("landing", "full-check", { write: () => {}, read: () => "100\n" }),
+    /cannot place scope OOM score from landing to full-check: wanted 500, actual 100/);
+});
+
+for (const rank of PRIORITIES) test(`a ${rank} parent passes its OOM score to a test service and an admitted job scope`, async t => {
+  const root = newTestScratch("ranks-oom");
+  let stop = () => {};
+  t.after(() => {
+    try { stop(); }
+    finally { removable(root); rmSync(root, { recursive: true, force: true }); }
+  });
+  // The incident's service was seven slices below its rank slice.
+  const components = [unitComponent("r"), unitComponent("r"), "w", unitComponent("c"), "w5", unitComponent("r"), unitComponent("t")];
+  const slice = components.reduce(childSlice, RANK_SLICES[rank]);
+  const parent = `nts-test-ranks-parent-${randomUUID()}`, service = `nts-test-bench-session-${randomUUID()}`;
+  const memory = ownMemory(join(root, "memory"), {
+    availableKiB: 8 * 2 ** 20, totalKiB: 32 * 2 ** 20, resident: { kind: "live" },
+  });
+  const plan = gateEnvironment(fixtureEnvironment(t), { run: join(root, "canonical"), standalone: true, owned: {
+    ...memory, NTS_TOOLING_SLICE: slice, [PRIORITY_ENV]: rank,
+  } });
+  startBoundSlice(slice, requireOwnUnit());
+  const env = plan.env;
+  stop = () => {
+    for (const unit of [service, parent]) testUserManager("systemctl", ["stop", unit], { env });
+    stopToolingSlice(slice);
+  };
+  const privateEnv = { ...env };
+  assignTestValues(privateEnv, { [PRIORITY_ENV]: "full-check" });
+  const setenv = (values: NodeJS.ProcessEnv) => Object.entries(values).flatMap(([key, value]) => value === undefined ? [] : [`--setenv=${key}=${value}`]);
+  const direct = generatedJavaScript(`${READ_OOM_SCORE}
+import {admitJob} from ${JSON.stringify(JOB_ADMISSION)};
+import {spawnSync} from "node:child_process";
+import assert from "node:assert/strict";
+const before = score();
+const admission = await admitJob({key: "ranks-oom-service", what: "test service with a private admission role"});
+const admitted = score();
+admission.release();
+await admission.closed;
+const scoped = spawnSync(process.execPath, ${JSON.stringify([ADMIT, "--key", "ranks-oom-scope", "--", process.execPath, "--input-type=module", "-e",
+  `${READ_OOM_SCORE}
+import {fixtureCgroup} from ${JSON.stringify(CGROUP_MEMBERS)};
+process.stdout.write(JSON.stringify({score: score(), cgroup: fixtureCgroup()}));`])}, {encoding: "utf8"});
+assert.equal(scoped.status, 0, scoped.stderr);
+process.stdout.write(JSON.stringify({before, admitted, scoped: JSON.parse(scoped.stdout)}));`);
+  const launch = generatedJavaScript(`${READ_OOM_SCORE}
+import {spawnTestUnit} from ${JSON.stringify(TEST_UNIT)};
+import assert from "node:assert/strict";
+const service = spawnTestUnit(${JSON.stringify([
+  `--slice=${slice}`, `--unit=${service}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
+  "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+  ...setenv(privateEnv),
+  "--", process.execPath, "--input-type=module", "-e", direct,
+])});
+assert.equal(service.status, 0, service.stderr);
+process.stdout.write(JSON.stringify({parent: score(), service: JSON.parse(service.stdout)}));`);
+  const { ended } = startTestUnit([
+    `--slice=${slice}`, `--unit=${parent}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
+    "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+    `--property=${oomScoreProperty(rank)}`, ...setenv(env), "--", process.execPath, "--input-type=module", "-e", launch,
+  ], { env });
+  const result = await ended;
+  assert.equal(result.status, 0, result.stderr);
+  const seen = JSON.parse(result.stdout) as { parent: number; service: { before: number; admitted: number; scoped: { score: number; cgroup: string } } };
+  t.diagnostic(result.stdout);
+  assert.ok(seen.service.scoped.cgroup.includes(`/${slice}/`), seen.service.scoped.cgroup);
+  assert.match(seen.service.scoped.cgroup, /\/nts-job-[^/]+\.scope$/);
+  const expected = OOM_SCORE[rank];
+  assert.deepEqual([seen.parent, seen.service.before, seen.service.admitted, seen.service.scoped.score], [expected, expected, expected, expected]);
+});
 
 test("an admitted job runs in a slice of its own inside its run's slice, under its cap, and the peak it records is its slice's", async t => {
   const f = fixture(t), report = join(f.root, "report.json"), release = join(f.root, "release");

@@ -50,6 +50,22 @@ export function priorityOf(env: NodeJS.ProcessEnv = process.env): Priority {
  */
 export const OOM_SCORE: Readonly<Record<Priority, number>> = { landing: 100, "culprit-search": 200, agent: 300, "full-check": 500 };
 
+const oomScoreFile = (pid: number | "self" = "self"): string => `/proc/${pid}/oom_score_adj`;
+
+/** The kernel adjustment of this process or a process identified by its unit's owner. */
+export function readOomScore(pid?: number): number {
+  return Number(readFileSync(oomScoreFile(pid), "utf8"));
+}
+
+export function oomScoreProperty(rank: Priority): string {
+  return `OOMScoreAdjust=${OOM_SCORE[rank]}`;
+}
+
+/** Give a service's existing properties the OOM score of its actual placement. */
+export function withOomScore(properties: readonly string[], rank: Priority): string[] {
+  return [...properties.filter(property => !property.startsWith("OOMScoreAdjust=")), oomScoreProperty(rank)];
+}
+
 /**
  * The cgroup v2 `cpu.weight` of each rank's work. Siblings under `nts.slice`
  * share a saturated machine in proportion: a landing beside two agents' runs
@@ -84,13 +100,67 @@ export function rankOfSlice(slice: string): Priority | undefined {
   return PRIORITIES.find(rank => slice === RANK_SLICES[rank] || slice.startsWith(RANK_SLICES[rank].slice(0, -6) + "-"));
 }
 
+const reportOom = (line: string): void => { process.stderr.write(line + "\n"); };
+
 /**
- * Raises this process's OOM score adjustment, which its children inherit, to
- * its rank's; never lowers it, which an unprivileged process cannot. It says
- * why it could not, and the work runs all the same.
+ * Inside a ranked run the physical placement owns the OOM score. A fixture
+ * can choose a different role for its private admission line, but that role
+ * does not place its processes among the machine's jobs.
  */
-export function rankForOom(priority: Priority, report: (line: string) => void = () => {}): void {
-  adjustOom(priority, "raise", report);
+export function oomRank(requested: Priority, report: (line: string) => void = reportOom, cgroup?: string): Priority {
+  if (cgroup === undefined) {
+    if (process.platform !== "linux") return requested;
+    try { cgroup = readFileSync("/proc/self/cgroup", "utf8"); }
+    catch (error) {
+      report(`memory: cannot read the enclosing OOM rank: ${(error as Error).message}`);
+      return requested;
+    }
+  }
+  const hierarchy = cgroup.split("\n").find(line => line.startsWith("0::"));
+  const components = hierarchy?.split("/") ?? [];
+  const root = components.indexOf(RANK_SLICE);
+  if (root < 0) return requested;
+  const slices = components.slice(root + 1).filter(part => part.endsWith(".slice"));
+  for (const slice of slices.toReversed()) {
+    const rank = rankOfSlice(slice);
+    if (rank !== undefined) return rank;
+  }
+  const outer = slices[0];
+  if (outer?.startsWith("nts-r")) report(`memory: unrecognised OOM rank slice ${outer}; using requested rank ${requested}`);
+  return requested;
+}
+
+/**
+ * Raises this process's OOM score adjustment, which its children inherit,
+ * to the enclosing run's rank or the rank of the new job. It says why it
+ * could not, and the work runs all the same.
+ */
+export function rankForOom(priority: Priority, report: (line: string) => void = reportOom): Priority {
+  const rank = oomRank(priority, report);
+  adjustOom(rank, "raise", report);
+  return rank;
+}
+
+type OomAdjustment = { read: () => string; write: (score: string) => void };
+const ownOomAdjustment: OomAdjustment = {
+  read: () => readFileSync(oomScoreFile(), "utf8"),
+  write: value => writeFileSync(oomScoreFile(), value),
+};
+
+/** Place this process after it enters a different rank's scope. Only the
+ * process's own adjustment changes. Rank slice protections belong to the landing service. */
+export function placeScopedOom(caller: Priority, destination: Priority, score = ownOomAdjustment): void {
+  const wanted = String(OOM_SCORE[destination]);
+  const failures: string[] = [];
+  let actual = "unavailable";
+  try { score.write(wanted); }
+  catch (error) { failures.push(`write refused: ${String(error)}`); }
+  try { actual = score.read().trim(); }
+  catch (error) { failures.push(`readback failed: ${String(error)}`); }
+  if (failures.length > 0 || actual !== wanted) {
+    const detail = failures.length > 0 ? `: ${failures.join(", ")}` : "";
+    throw new Error(`cannot place scope OOM score from ${caller} to ${destination}: wanted ${wanted}, actual ${actual}${detail}`);
+  }
 }
 
 /**
@@ -103,17 +173,17 @@ export function rankForOom(priority: Priority, report: (line: string) => void = 
  * that it says why, and the work runs at the score it has, which the OOM
  * killer reaches sooner, never later.
  */
-export function placeForOom(priority: Priority, report: (line: string) => void = () => {}, score?: { read: () => string; write: (score: string) => void }): void {
+export function placeForOom(priority: Priority, report: (line: string) => void = () => {}, score?: OomAdjustment): void {
   adjustOom(priority, "place", report, score);
 }
 
 /** The one owner of this process's OOM score: `raise` only ever raises it; `place` sets it exactly. */
-function adjustOom(priority: Priority, how: "raise" | "place", report: (line: string) => void, score?: { read: () => string; write: (score: string) => void }): void {
-  const path = "/proc/self/oom_score_adj", wanted = OOM_SCORE[priority];
+function adjustOom(priority: Priority, how: "raise" | "place", report: (line: string) => void, score?: OomAdjustment): void {
+  const wanted = OOM_SCORE[priority];
   try {
-    const now = Number(score ? score.read() : readFileSync(path, "utf8"));
+    const now = score ? Number(score.read()) : readOomScore();
     if (how === "raise" ? now < wanted : now !== wanted) {
-      if (score) score.write(String(wanted)); else writeFileSync(path, String(wanted));
+      if (score) score.write(String(wanted)); else writeFileSync(oomScoreFile(), String(wanted));
     }
   } catch (error) {
     report(`memory: cannot ${how === "raise" ? "raise this process's OOM score to" : "place this process's OOM score at"} its ${priority} priority's ${wanted}: ${(error as Error).message}`);

@@ -21,6 +21,7 @@ import {layout} from './state.ts';
 import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,readMeasurementProgress} from './measure-command.ts';
 import {lineView} from '../gate/live-admission.ts';
 import {historyFile,readCostHistory} from '../gate/step-scheduling.ts';
+import {OOM_SCORE,oomScoreProperty,RANK_SLICES,type Priority} from '../gate/ranks.ts';
 
 for(const target of ['controller','scope'] as const)test(`a named ${target} stop interrupts an active synchronous pinned measurement`,async t=>{
   const repo=scratchRepo(t,'full-check-active-stop'),paths=layout(repo.dir),installations=join(repo.dir,'installed');
@@ -109,21 +110,35 @@ runAsCommand(import.meta.url,async()=>{
   }
 });
 
-function measureShell(run:string,env:NodeJS.ProcessEnv,script:string){
-  const slice=newToolingSlice(true,env);mkdirSync(run);
+function measureCommand(run:string,env:NodeJS.ProcessEnv,payload:readonly string[],rank:Priority='agent',parentRank?:Priority){
+  const slice=newToolingSlice(true,env,rank);mkdirSync(run);
   const command=fileURLToPath(new URL('./measure-command.ts',import.meta.url));
   // The user manager starts a service with its own environment.
   const setenv=Object.entries(env).flatMap(([name,value])=>value===undefined?[]:[`--setenv=${name}=${value}`]);
-  return spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,'agent'),
+  return spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,parentRank??rank),
+    ...(parentRank===undefined?[]:[`--property=${oomScoreProperty(parentRank)}`]),
     '--property=RuntimeMaxSec=90','--property=LimitCORE=0',...setenv,
-    '--',process.execPath,command,'60','none','none',run,slice,'agent','full-check-drain','sh','-c',script],{env});
+    '--',process.execPath,command,'60','none','none',run,slice,rank,'full-check-drain',...payload],{env});
 }
+
+for(const rank of ['full-check','culprit-search'] as const)test(`a rooted ${rank} measurement places the scope at its destination's OOM rank`,t=>{
+  const root=testScratch(t,'measurement-oom'),env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:undefined});
+  const probe=generatedJavaScript(`import {readOomScore} from ${JSON.stringify(new URL('../gate/ranks.ts',import.meta.url).href)};
+import {fixtureCgroup} from ${JSON.stringify(new URL('../gate/test-cgroup-members.ts',import.meta.url).href)};
+process.stdout.write([readOomScore(),fixtureCgroup()].join("\\n"));`);
+  const result=measureCommand(join(root,'run'),env,[process.execPath,'--input-type=module','-e',probe],rank,'full-check');
+  assert.equal(result.status,0,result.stderr);
+  const [score,group]=result.stdout.trim().split('\n');
+  assert.equal(Number(score),OOM_SCORE[rank]);
+  assert.ok(group?.includes(`/${RANK_SLICES[rank]}/`),result.stdout);
+  t.diagnostic(result.stdout.trim());
+});
 
 test('ordinary shell exits 130 and 143 finish the scope without an interruption receipt',t=>{
   const root=testScratch(t,'measurement-numeric-exits'),{slice: parent}=fixtureToolingSlice(t);
   const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent});
   for(const status of [130,143]){
-    const run=join(root,String(status)),result=measureShell(run,env,`exit ${status}`);
+    const run=join(root,String(status)),result=measureCommand(run,env,['sh','-c',`exit ${status}`]);
     assert.equal(result.status,status,result.stderr);
     const progress=readMeasurementProgress(run);
     assert.ok(progress);
@@ -137,7 +152,7 @@ test('ordinary shell exits 130 and 143 finish the scope without an interruption 
 test('a measurement fixture missing its machine line fails before starting the scope',t=>{
   const root=testScratch(t,'measurement-missing-line'),{slice: parent}=fixtureToolingSlice(t);
   const env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:parent,NTS_MEMORY_LEDGER:undefined});
-  const run=join(root,'run'),result=measureShell(run,env,'printf "scope ran"');
+  const run=join(root,'run'),result=measureCommand(run,env,['sh','-c','printf "scope ran"']);
   assert.equal(result.status,1,result.stderr);
   assert.match(result.stderr,/fixture line capability missing: NTS_MEMORY_LEDGER/);
   assert.equal(result.stdout,'');
@@ -158,7 +173,7 @@ const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;
 const done=()=>{if(sampled()){watch.close();process.exitCode=0;}};
 const watch=fs.watch(dir,done);done();
 `));
-  const run=join(root,'run'),result=measureShell(run,env,`exec ${JSON.stringify(process.execPath)} ${JSON.stringify(hold)}`);
+  const run=join(root,'run'),result=measureCommand(run,env,[process.execPath,hold]);
   assert.equal(result.status,0,result.stderr);
   const entries=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.equal(entries.length,1,result.stdout);

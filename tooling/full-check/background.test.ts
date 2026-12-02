@@ -16,7 +16,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { waitFor } from "../gate/test-wait.ts";
-import { toolingSlice } from "../gate/tooling-slice.ts";
+import { childSlice, stopToolingSlice, toolingSlice, unitComponent } from "../gate/tooling-slice.ts";
+import { OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
+import { requireOwnUnit, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { look, newJob, readOutcome, start, startAgain, STARTS, systemdUnits, writeOutcome, type Units, type UnitSpec } from "./background.ts";
 import { stubUnits } from "./repository-fixture.ts";
 import { lowPriority } from "./unit.ts";
@@ -91,6 +93,28 @@ function ownedUnit(t: TestContext, what: string): string {
   t.after(() => { testUserManager("systemctl", ["stop", `${name}.service`], { env:fixtureEnvironment(t) }); });
   return name;
 }
+
+test("a background service takes its requested OOM rank at the root and inherits the landing rank when nested", async t => {
+  const dir = scratch(t);
+  const landing = childSlice(childSlice(RANK_SLICES.landing, unitComponent("r")), unitComponent("t"));
+  startBoundSlice(landing, requireOwnUnit());
+  t.after(() => stopToolingSlice(landing));
+  const work = generatedJavaScript(`import {readOomScore} from ${JSON.stringify(new URL("../gate/ranks.ts", import.meta.url).href)};
+import {fixtureCgroup} from ${JSON.stringify(new URL("../gate/test-cgroup-members.ts", import.meta.url).href)};
+process.stdout.write(JSON.stringify({score:readOomScore(),cgroup:fixtureCgroup()}));`);
+  for (const slice of [undefined, landing]) {
+    const env = fixtureEnvironment(t, { NTS_TOOLING_SLICE: slice });
+    const units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank), env);
+    const name = ownedUnit(t, "oom"), log = join(dir, name + ".log");
+    assert.equal(units.start({ name, cwd: dir, command: [process.execPath, "--input-type=module", "-e", work], log,
+      properties: ["RuntimeMaxSec=60s"], rank: "full-check" }), null);
+    await waitFor(`${name} to end`, () => !units.running(name));
+    const seen = JSON.parse(readFileSync(log, "utf8")) as { score: number; cgroup: string };
+    assert.ok(seen.cgroup.endsWith(`/${slice ?? RANK_SLICES["full-check"]}/${name}.service`), seen.cgroup);
+    assert.equal(seen.score, OOM_SCORE[slice === undefined ? "full-check" : "landing"]);
+    t.diagnostic(JSON.stringify(seen));
+  }
+});
 
 test("a real unit runs its command in its tree, at low priority off the measurement CPUs, its output in its log, and is read once it ends", async t => {
   const dir = scratch(t), tree = join(dir, "tree"), units = systemdUnits(rank => lowPriority(gateCpus(inheritedCpus()), rank));

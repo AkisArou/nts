@@ -7,6 +7,21 @@ import {spawnSync,type SpawnOptions,type SpawnSyncOptionsWithStringEncoding} fro
 import {startTransientUnit,transientUnit,userManager,type TransientUnitResult,type UserManagerCommand,type UserManagerPhase,type UserManagerResult} from './user-manager.ts';
 import {TEST_HANG_MS,testProcessResult} from './test-wait.ts';
 import {testEnvironment} from './test-environment.ts';
+import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
+import {commandAfterPrefixes} from './shell-commands.ts';
+
+function rankedTestUnit(args:readonly string[]):readonly string[]{
+  const {at}=commandAfterPrefixes(['systemd-run',...args]);
+  const separator=args.indexOf('--');
+  const options=args.slice(0,separator<0?at-1:Math.min(separator,at-1));
+  // A scope keeps the client's process. The manager forks a service and
+  // needs the destination rank, or the launcher's rank when none was named.
+  if(options.includes('--scope'))return args;
+  const atSlice=options.findLastIndex(arg=>arg==='--slice'||arg.startsWith('--slice='));
+  const slice=atSlice<0?undefined:options[atSlice]==='--slice'?options[atSlice+1]:options[atSlice]!.slice('--slice='.length);
+  const rank=slice===undefined?undefined:rankOfSlice(slice.endsWith('.slice')?slice:slice+'.slice');
+  return [`--property=${oomScoreProperty(rank??oomRank(priorityOf()))}`,...args];
+}
 
 /** Capture the manager's answer, including when the test only needs its status. */
 export function testUserManager(command:UserManagerCommand,args:readonly string[],
@@ -19,7 +34,7 @@ export function testUserManager(command:UserManagerCommand,args:readonly string[
 /** `systemd-run --user args`, waited for under the shared test hang guard. */
 export function spawnTestUnit(args:readonly string[],options:Omit<SpawnSyncOptionsWithStringEncoding,'encoding'|'timeout'>={},
   what=['systemd-run',...args.filter(arg=>arg.startsWith('--unit=')).slice(0,1)].join(' ')):TransientUnitResult{
-  return transientUnit(args,{...options,env:options.env??testEnvironment(),timeout:TEST_HANG_MS},
+  return transientUnit(rankedTestUnit(args),{...options,env:options.env??testEnvironment(),timeout:TEST_HANG_MS},
     (command,argv,spawnOptions)=>testProcessResult(spawnSync(command,argv,spawnOptions),what));
 }
 
@@ -27,7 +42,7 @@ export function spawnTestUnit(args:readonly string[],options:Omit<SpawnSyncOptio
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
 export function startTestUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>&{stdin?:'pipe'}={}):
   ReturnType<typeof startTransientUnit>&{stopped():string|undefined}{
-  const {child,ended:result}=startTransientUnit(args,{...options,env:options.env??testEnvironment()});
+  const {child,ended:result}=startTransientUnit(rankedTestUnit(args),{...options,env:options.env??testEnvironment()});
   let terminal:TransientUnitResult|undefined,fault:unknown;
   const ended=result.then(answer=>{
     if(answer.error)throw answer.error;

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { finishBudget } from "../bench/run-session.ts";
 import { readJournal } from "../bench/run-journal.ts";
 import { toolingSliceArgs } from "../gate/tooling-slice.ts";
+import { oomRank, withOomScore } from "../gate/ranks.ts";
 import type { BenchAttempt } from "./bench.ts";
 import { lowPriority } from "./unit.ts";
 import { systemdEnvironment } from "../gate/environment.ts";
@@ -39,7 +40,7 @@ export async function runSession(tree: string, run: string, binary: string, hist
   const handoff = join(run, `${unit}.command.json`);
   writeFileSync(handoff, JSON.stringify({ cwd: tree, env: sealed.env, command: ["sh", join(tree, "tooling/gate/with-lock.sh"), "--wait", "--key", "bench-session", binary, "--root", tree, "--journal", journal] }));
   const child = spawn("systemd-run", ["--user", ...toolingSliceArgs(process.env, "full-check"), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
-    ...lowPriority().map(setting => `--property=${setting}`), "--property=TimeoutStopSec=5s",
+    ...withOomScore(lowPriority(), oomRank("full-check")).map(setting => `--property=${setting}`), "--property=TimeoutStopSec=5s",
     `--property=BindsTo=${ownerUnit}.service`, `--property=After=${ownerUnit}.service`,
     `--working-directory=${tree}`, ...systemdEnvironment(), "--setenv=NTS_MEMORY_PRIORITY=full-check", `--setenv=NTS_GATE_COSTS_DIR=${history}`,
     process.execPath, fileURLToPath(import.meta.url), "--measure", handoff], { stdio: "inherit" });

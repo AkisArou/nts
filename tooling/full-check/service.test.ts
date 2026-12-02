@@ -55,7 +55,7 @@ import { ownMemory } from "../gate/test-memory.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
-import { OOM_SCORE } from "../gate/ranks.ts";
+import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
 import {snapshotOf} from './counts.ts';
 import {readSnapshots,storedRevisions} from '../records/native-counts.ts';
@@ -419,16 +419,17 @@ runAsCommand(import.meta.url, async () => {
   const progress = () => readMeasurementProgress(join(layout.runs, "fixture-verdict"));
   await until("the measurement supervisor to publish live progress", () => progress()?.live === true);
   assert.equal(progress()?.rank, "culprit-search");
-  const score = (unit: string) => Number(ctl("show", unit + ".service", "--property=OOMScoreAdjust", "--value").stdout.trim());
-  assert.equal(score(controller), OOM_SCORE["full-check"]);
+  const pidOf = (unit: string) => ctl("show", unit + ".service", "--property=MainPID", "--value").stdout.trim();
+  const enclosing = rankOfSlice(slice);
+  assert.ok(enclosing, slice);
+  assert.equal(readOomScore(Number(pidOf(controller))), OOM_SCORE[enclosing]);
   const active = readState(layout.state).measurement;
-  const pid = () => ctl("show", worker + ".service", "--property=MainPID", "--value").stdout.trim();
+  const pid = () => pidOf(worker);
   const workerPid = independent ? pid() : undefined;
   if (independent) {
     assert.equal(active?.request.options.rank, "culprit-search");
-    assert.equal(score(worker), OOM_SCORE["culprit-search"]);
-    assert.ok(score(worker) < score(controller));
     assert.ok(Number(workerPid) > 0);
+    assert.equal(readOomScore(Number(workerPid)), OOM_SCORE[enclosing]);
   }
   const killed = ctl("kill", "--kill-whom=main", "--signal=SIGKILL", controller + ".service");
   assert.equal(killed.status, 0, killed.stderr);

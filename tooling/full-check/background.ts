@@ -31,7 +31,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { systemdEnvironment } from "../gate/environment.ts";
 import { toolingSlice, toolingSliceArgs } from "../gate/tooling-slice.ts";
-import type { Priority } from "../gate/ranks.ts";
+import { oomRank, rankOfSlice, withOomScore, type Priority } from "../gate/ranks.ts";
 
 /** One unit: its name, the tree it works in and whose code it runs, its command, and the file its output goes to. */
 export type UnitSpec = {
@@ -148,13 +148,15 @@ export function systemdUnits(properties: (rank: Priority) => readonly string[], 
   return {
     start(spec) {
       const rank = spec.rank ?? "full-check";
-      const slice = spec.rank && toolingSlice(env);
+      const slice = toolingSlice(env);
+      const configured = [...properties(rank), ...spec.properties ?? []];
+      const settings = slice === undefined ? configured : withOomScore(configured, rankOfSlice(slice) ?? oomRank(rank));
       const r = spawnSync("systemd-run", [
         "--user", `--unit=${spec.name}`, "--collect", "--quiet", "--expand-environment=no", ...toolingSliceArgs(env, rank),
-        "--property=Type=exec", ...[...properties(rank), ...spec.properties ?? []].map(property => `--property=${property}`),
+        "--property=Type=exec", ...settings.map(property => `--property=${property}`),
         `--property=StandardOutput=append:${spec.log}`, `--property=StandardError=append:${spec.log}`,
         `--working-directory=${spec.cwd}`, ...systemdEnvironment(env),
-        ...(slice ? [`--setenv=NTS_TOOLING_SLICE=${slice}`] : []), "--", ...spec.command,
+        ...(spec.rank && slice ? [`--setenv=NTS_TOOLING_SLICE=${slice}`] : []), "--", ...spec.command,
       ], { encoding: "utf8" });
       if (r.error) return `systemd-run: ${r.error.message}`;
       return r.status === 0 ? null : `systemd-run exited ${r.status}: ${r.stderr.trim()}`;

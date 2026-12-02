@@ -21,7 +21,7 @@ import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryF
   snapshotCostHistory, stepPeak, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {type OwnMemory} from "./test-memory.ts";
-import {OOM_SCORE} from "./ranks.ts";
+import {oomRank,OOM_SCORE} from "./ranks.ts";
 import {lineView} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
@@ -289,7 +289,6 @@ type MemoryFixture = {
   /** The run's place in the line, as its launcher's code gives it. */
   priority?: "landing" | "agent" | "full-check";
   /** A controlled initial unit score; otherwise preserve the test's score. */
-  oomScore?: number;
   /** Runs before the runner starts, with the fixture's directory and memory. */
   before?: (own: string, memory: OwnMemory) => void;
   /** A private runner acknowledges this actual charge through the fixture's FIFO. */
@@ -306,7 +305,7 @@ type MemoryFixture = {
  * test writes, a line of the run's own, and a history of its own in which
  * each row's step was measured to hold what the row says.
  */
-function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, oomScore = Number(readFileSync("/proc/self/oom_score_adj", "utf8")), before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
+function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
   const own = newTestScratch("step-scheduling-memory");
   const inherited = toolingSlice(), unit = `nts-test-step-memory-${randomUUID()}`, slice = inherited ?? newToolingSlice(true);
   t.after(() => {
@@ -378,9 +377,6 @@ fi
   const setenv = Object.entries(planned.env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   const result = spawnTestUnit([`--unit=${unit}`, `--slice=${slice}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
-    // A service is forked by the manager, so explicitly retain the caller's
-    // score as a normal child would. The runner then raises it to its priority.
-    `--property=OOMScoreAdjust=${Math.max(oomScore, OOM_SCORE.landing)}`,
     `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])]);
   assert.ok(existsSync(join(run, "summary.json")), result.stdout + result.stderr);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as {
@@ -530,11 +526,9 @@ test("an unmeasured step is bounded at the widest step's share, half of what the
 // enforces every bound.
 const fill = (gibibytes: number, chunks: number) => `exec node -e 'const held = []; for (let i = 0; i < ${chunks}; i++) held.push(Buffer.alloc(Math.round(${gibibytes} * 2 ** 30 / ${chunks}), 1)); console.log(held.length)'`;
 
-for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${priority} run carries its OOM score into its production step scope`, t => {
-  // Start at the manager's floor even inside a full-check test process, so
-  // each real runner must apply its own priority before launching its scope.
+for (const priority of ["landing", "agent", "full-check"] as const) test(`a run on a private ${priority} line carries its enclosing OOM score into its production step scope`, t => {
   const { result, summary, step, output } = memoryRun(t, {
-    steps: "format", priority, oomScore: OOM_SCORE.landing, availableKiB: 16 * 2 ** 20,
+    steps: "format", priority, availableKiB: 16 * 2 ** 20,
     rows: { format: { slots: 1, peak: 0.25, bound: 120 } },
     times: "format\t100\t20\t1\n",
     payload: 'echo "oom_score_adj $(cat /proc/self/oom_score_adj)"\n',
@@ -542,15 +536,12 @@ for (const priority of ["landing", "agent", "full-check"] as const) test(`a ${pr
   assert.equal(result.status, 0, output);
   assert.equal(summary.memory.priority, priority);
   assert.equal(step("format").verdict, "PASS", output);
-  assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(step("format").log, "utf8"))?.[1]), OOM_SCORE[priority]);
+  assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(step("format").log, "utf8"))?.[1]), OOM_SCORE[oomRank("agent")]);
 });
 
 test("a step that fills past its measured peak, under its runaway bound, is never throttled and passes", t => {
   // format was measured at 768 MiB and fills 1 GiB at once: under its runaway
-  // bound (twice its peak, at least a block) nothing holds it. Its processes
-  // carry the run's agent OOM score, or the higher one this test inherited: a
-  // score is only ever raised, so inside the full check's unit (500) the run keeps 500.
-  const inherited = Number(readFileSync("/proc/self/oom_score_adj", "utf8"));
+  // bound (twice its peak, at least a block) nothing holds it.
   const { result, step, output } = memoryRun(t, {
     liveResident:true, acknowledgeCharge:GiB, steps: "format", availableKiB: 16 * 2 ** 20,
     rows: { format: { slots: 1, peak: 0.75, bound: 120 } },
@@ -563,7 +554,7 @@ test("a step that fills past its measured peak, under its runaway bound, is neve
   assert.equal(format.verdict, "PASS", JSON.stringify(format));
   assert.ok(format.memory.peak_bytes! >= GiB && format.memory.bound_bytes > format.memory.peak_bytes!, JSON.stringify(format.memory));
   assert.equal(format.memory.killed, 0);
-  assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(format.log, "utf8"))?.[1]), Math.max(inherited, OOM_SCORE.agent));
+  assert.equal(Number(/^oom_score_adj (\d+)$/m.exec(readFileSync(format.log, "utf8"))?.[1]), OOM_SCORE[oomRank("agent")]);
 });
 
 test("a step past its runaway bound is killed there and held as memory pressure, never a FAIL", t => {

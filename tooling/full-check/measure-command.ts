@@ -68,7 +68,7 @@ import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { admitLive, alive, leaveStarted, LINE_DIR, LINE_ENV, lineWait, processIdentity, writeStarted, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "../gate/job-admission.ts";
 import { KEY } from "../gate/step-scheduling.ts";
-import { placeForOom, PRIORITIES, type Priority } from "../gate/ranks.ts";
+import { placeForOom, PRIORITIES, rankOfSlice, type Priority } from "../gate/ranks.ts";
 import { ProgressBound, progressSummary, type CpuSample, type ProgressState, type StepLifecycle } from "../gate/step-bound.ts";
 import { readRunLifecycle } from "../gate/run-lifecycle.ts";
 import { DiskCapacity, describeDiskWait, type TemporaryDiskWait } from "../gate/disk-capacity.ts";
@@ -414,7 +414,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     writeStarted(line, { ...entry, measure: { cgroup: group } });
     sampler = samplePeak({ cgroup: group }, key, env, message => console.error(message), { dir: line, id });
     stage = "placing its OOM score";
-    placeForOom(rank, line => console.error(line));
+    placeForOom(rankOfSlice(slice) ?? rank, line => console.error(line));
     stage = `starting the run's scope ${unit}`;
     // Observe and relay the candidate's receipt. Preserve its tree lock.
     const inherited: (number | "inherit" | "pipe" | null)[] = process.env.NTS_GATE_LOCK_FD === "8"

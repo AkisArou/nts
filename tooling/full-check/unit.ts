@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, OOM_SCORE, PRIORITY_ENV, RANK_SLICES, type Priority } from "../gate/ranks.ts";
+import { CPU_WEIGHT, oomScoreProperty, PRIORITY_ENV, RANK_SLICES, type Priority } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -47,7 +47,7 @@ export const UNIT_SLICE = `Slice=${RANK_SLICES["full-check"]}`;
 /** CPU weight and OOM adjustment follow the unit's rank. Every unit uses low
  * I/O weight, excludes the measurement CPUs and disables core dumps. */
 export function lowPriority(cpus = "0-3 6-31", rank: Priority = "full-check"): string[] {
-  return ["Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, "IOWeight=20", `CPUAffinity=${cpus}`, `OOMScoreAdjust=${OOM_SCORE[rank]}`, "LimitCORE=0"];
+  return ["Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, "IOWeight=20", `CPUAffinity=${cpus}`, oomScoreProperty(rank), "LimitCORE=0"];
 }
 
 export type UnitOptions = { node: string; layout: Layout; schedule: Schedule; env: NodeJS.ProcessEnv };
