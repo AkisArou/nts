@@ -28,8 +28,12 @@ export type CountBackend = typeof COUNT_BACKENDS[number];
 export const COUNT_COLUMNS: Readonly<Record<CountBackend, string>> = { c: "nts C", llvm: "nts LLVM" };
 
 export interface CountMetadata { version: 1; backend: CountBackend; revision: string }
-export interface CountRow { source: string; driver: string; commit: string; instructions: number; reps: number }
+export interface CountIdentity { source: string; driver: string }
+export interface CountRow extends CountIdentity { commit: string; instructions: number; reps: number }
 export interface CountSnapshot { metadata: CountMetadata; rows: { path: string; value: CountRow }[] }
+
+export const sameCountIdentity = (row: CountIdentity, current: CountIdentity | undefined): boolean =>
+  row.source === current?.source && row.driver === current.driver;
 
 const object = (value: unknown, what: string): Record<string, unknown> => {
   assert.ok(value !== null && typeof value === "object" && !Array.isArray(value), `native counts: ${what} is not an object`);
@@ -126,12 +130,12 @@ export const UNSTEADY_LIMIT = 3;
 
 /** The comparable base rows whose count moved past the band: each is counted again before it decides anything. */
 export function movedRows({ base, identities, observations, band }: {
-  base: CountSnapshot | null; identities: ReadonlyMap<string, { source: string; driver: string }>;
+  base: CountSnapshot | null; identities: ReadonlyMap<string, CountIdentity>;
   observations: ReadonlyMap<string, CountObservation>; band: number;
 }): string[] {
   return (base?.rows ?? []).filter(({ path, value }) => {
-    const identity = identities.get(path), observed = observations.get(path);
-    return identity?.source === value.source && identity.driver === value.driver && observed?.kind === "counted"
+    const observed = observations.get(path);
+    return sameCountIdentity(value, identities.get(path)) && observed?.kind === "counted" && observed.reps === value.reps
       && changeBasisPoints(value, observed).exceeds(band) !== 0;
   }).map(row => row.path);
 }
@@ -141,7 +145,8 @@ export function movedRows({ base, identities, observations, band }: {
  * band (count-bands.json, basis points). `base` null is an explicit seeding:
  * every count is new. `identities` names every benchmark case now, with its
  * source and driver identity; a base row whose identity differs is not
- * compared, and its new count is written as pending.
+ * compared, and its new count is written as pending. Comparable rows must
+ * use their base repetitions for both the candidate and any repeat.
  *
  * A move past the band decides only when it reproduces: `repeats` holds a
  * second count of each moved row (movedRows), which must agree with the
@@ -164,7 +169,7 @@ export function movedRows({ base, identities, observations, band }: {
  */
 export function compareCounts({ backend, base, revision, identities, observations, repeats = new Map(), streaks = {}, known = new Map(), band }: {
   backend: CountBackend; base: CountSnapshot | null; revision: string;
-  identities: ReadonlyMap<string, { source: string; driver: string }>;
+  identities: ReadonlyMap<string, CountIdentity>;
   observations: ReadonlyMap<string, CountObservation>; repeats?: ReadonlyMap<string, CountObservation>;
   streaks?: Readonly<Record<string, number>>; known?: ReadonlyMap<string, KnownUnsteady>; band: number;
 }): CountComparison {
@@ -178,7 +183,10 @@ export function compareCounts({ backend, base, revision, identities, observation
   for (const [path, identity] of [...identities].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const observed = observations.get(path) ?? { kind: "missing", reason: "the count run named no result for this row" };
     const before = recorded.get(path);
-    const comparable = before !== undefined && before.source === identity.source && before.driver === identity.driver;
+    const comparable = before !== undefined && sameCountIdentity(before, identity);
+    const again = repeats.get(path);
+    const wrongRepeat = comparable && again?.kind === "counted" && again.reps !== before.reps
+      ? `repeat counted ${again.reps} repetitions; base requires ${before.reps}` : undefined;
     const fresh = (cell: { instructions: number; reps: number }): CountRow => ({ ...identity, commit: revision, instructions: cell.instructions, reps: cell.reps });
     if (observed.kind === "counted") {
       if (!comparable) {
@@ -189,10 +197,16 @@ export function compareCounts({ backend, base, revision, identities, observation
         result.snapshot.rows.push({ path, value: fresh(observed) });
         continue;
       }
+      const wrongCandidate = observed.reps !== before.reps
+        ? `candidate counted ${observed.reps} repetitions; base requires ${before.reps}` : undefined;
+      const wrongWork = wrongCandidate ?? wrongRepeat;
+      if (wrongWork) {
+        result.held.push({ path, text: wrongWork });
+        continue;
+      }
       const change = changeBasisPoints(before, observed), direction = change.exceeds(band);
       const text = `${perOp(before)} -> ${perOp(observed)} per op (${change.shown >= 0 ? "+" : ""}${change.shown} bp, band ${band} bp; base measured at ${before.commit.slice(0, 12)})`;
       if (direction !== 0) {
-        const again = repeats.get(path);
         if (again?.kind !== "counted") {
           result.held.push({ path, text: `${text}; its repeat ${again ? `failed: ${again.kind === "launch" ? "a launch row" : again.reason}` : "was not taken"}` });
           continue;
@@ -216,7 +230,8 @@ export function compareCounts({ backend, base, revision, identities, observation
       else { result.kept++; result.snapshot.rows.push({ path, value: before }); }
       continue;
     }
-    const why = observed.kind === "launch" ? "a launch row, never counted" : observed.reason;
+    const reason = observed.kind === "launch" ? "a launch row, never counted" : observed.reason;
+    const why = wrongRepeat ? `${reason}. ${wrongRepeat}` : reason;
     if (!comparable) {
       result.unmeasured.push({ path, text: before ? `identity changed, and no count now: ${why}` : why });
       continue;

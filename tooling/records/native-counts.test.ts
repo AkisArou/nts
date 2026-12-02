@@ -29,6 +29,55 @@ test("a rise past the band is red, and nothing of the run is accepted", () => {
   assert.equal(verdictOf([result]), "fail");
 });
 
+test("event-state compares equal work and still detects one extra instruction per event", () => {
+  const event = "benchmarks/cases/event-state";
+  const instructions = 97_546_656, reps = 60_167;
+  const was = base({ [event]: { instructions, reps } });
+  const stable = { [event]: counted(97_547_601, reps) };
+  assert.equal(compare(was, stable).kept, 1);
+  const rise = { [event]: counted(instructions + reps, reps) };
+  assert.equal(verdictOf([compare(was, rise)]), "fail");
+  assert.equal(compare(was, rise).rose[0]?.path, event);
+
+  const differentWork = { [event]: counted(104_078_840, 64_170) };
+  const ids = identities(event);
+  assert.deepEqual(movedRows({ base: was, identities: ids, observations: new Map(Object.entries(differentWork)), band: 1 }), []);
+  const candidate = compare(was, differentWork);
+  assert.equal(verdictOf([candidate]), "held");
+  assert.deepEqual(candidate.held, [{ path: event, text: "candidate counted 64170 repetitions; base requires 60167" }]);
+  const repeat = compare(was, rise, ids, differentWork);
+  assert.equal(verdictOf([repeat]), "held");
+  assert.deepEqual(repeat.held, [{ path: event, text: "repeat counted 64170 repetitions; base requires 60167" }]);
+
+  const absent = compare(was, { [event]: { kind: "absent", reason: "refused" } });
+  assert.equal(verdictOf([absent]), "fail");
+  assert.match(absent.lost[0]!.text, /no count now: refused/);
+});
+
+test("a repeat triggered by one backend validates the other backend's work size", () => {
+  const path = "benchmarks/cases/str-compare";
+  const ids = identities(path);
+  const cBase = base({ [path]: { instructions: 100_659_526, reps: 703 } });
+  const llvmBase = base({ [path]: { instructions: 100_082_979, reps: 705 } }, "llvm");
+  const firstC = counted(100_659_772, 703), firstLlvm = counted(99_675_900, 705);
+  const llvmObservations = new Map([[path, firstLlvm]]);
+  assert.deepEqual(movedRows({ base: cBase, identities: ids, observations: new Map([[path, firstC]]), band: 1 }), []);
+  assert.deepEqual(movedRows({ base: llvmBase, identities: ids, observations: llvmObservations, band: 1 }), [path]);
+  const llvm = compareCounts({ backend: "llvm", base: llvmBase, revision: NOW, identities: ids,
+    observations: llvmObservations, repeats: llvmObservations, band: 1 });
+  assert.equal(llvm.dropped[0]?.path, path);
+
+  const wrongRepeat = { [path]: counted(100_802_960, 704) };
+  const c = compare(cBase, { [path]: firstC }, ids, wrongRepeat);
+  assert.deepEqual(c.held, [{ path, text: "repeat counted 704 repetitions; base requires 703" }]);
+  assert.equal(verdictOf([c, llvm]), "held");
+  assert.equal(verdictOf([compare(cBase, { [path]: firstC }), llvm]), "pass");
+
+  const lost = compare(cBase, { [path]: { kind: "absent", reason: "refused" } }, ids, wrongRepeat);
+  assert.equal(verdictOf([lost, llvm]), "fail");
+  assert.match(lost.lost[0]!.text, /refused\. repeat counted 704 repetitions; base requires 703/);
+});
+
 test("a rise inside the band passes and keeps the base's row, measured commit and all", () => {
   const result = compare(base({ [fib]: { instructions: 10_000_000, reps: 10, commit: OLDER } }), { [fib]: counted(10_000_900) });
   assert.equal(verdictOf([result]), "pass");

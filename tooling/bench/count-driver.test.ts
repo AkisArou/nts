@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedRunFailure,instructionCount,netCount} from './count-driver.ts';
+import {COUNT_INSTRUMENT,COUNT_INSTRUMENT_EXIT,COUNT_TARGET_INSTRUCTIONS,CountFailure,countedRunFailure,instructionCount,netCount,replayRepetitions} from './count-driver.ts';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {testScratch} from '../gate/test-scratch.ts';
@@ -23,7 +23,39 @@ test('count sizing uses instructions and subtracts the matching empty bracket',a
   assert.deepEqual(calls,[{n:0,warmup:0,arm:'probe-empty'},{n:1,warmup:0,arm:'probe-1'},
     {n:0,warmup:reps,arm:'empty'},{n:reps,warmup:reps,arm:'work'}]);
   assert.equal(result.instructions,reps*6_000_000);assert.equal(result.instrument,COUNT_INSTRUMENT);
-  assert.equal(result.calibration.probe_operations,1);
+  assert.deepEqual(result.calibration,{reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,
+    probe_operations:1,per_operation_instructions:6_000_000});
+});
+
+test('replay skips the probes and repeats the original warmup and counted work',async()=>{
+  const calls:unknown[]=[];
+  const sample=(checksum:string)=>async(n:number,warmup:number,arm:string)=>{
+    calls.push({n,warmup,arm});
+    return {instructions:2200+n*1621,value:{n,warmup,checksum:arm==='work'?checksum:'same',nsPerOp:n?1:0}};
+  };
+  const reps=60_167;
+  const result=await netCount(sample('same'),reps);
+  assert.deepEqual(calls,[{n:0,warmup:reps,arm:'empty'},{n:reps,warmup:reps,arm:'work'}]);
+  assert.equal(result.instructions,reps*1621);
+  assert.deepEqual(result.calibration,{reps,warmup:reps,replay:true});
+  await assert.rejects(netCount(sample('changed'),reps),/checksums disagree/);
+});
+
+test('only listed executables replay, and each driver validates the entire packet',()=>{
+  const path='/build/event-state.nts';
+  const packet='{"event-state.nts":60167,"event-state.ntsllvm":63107,"str-compare.nts":703}';
+  assert.equal(replayRepetitions(undefined,path),undefined);
+  assert.equal(replayRepetitions(packet,path),60167);
+  assert.equal(replayRepetitions(packet,'/build/event-state.ntsllvm'),63107);
+  assert.equal(replayRepetitions(packet,'/build/str-compare.nts'),703);
+  for(const name of ['event-state.ntsf64','event-state.C++','java','unlisted.nts']){
+    const unlisted='/build/'+name;
+    assert.equal(replayRepetitions(packet,unlisted),undefined);
+    assert.throws(()=>replayRepetitions('{"event-state.ntsf64":60167}',unlisted),/invalid replay executable event-state.ntsf64/);
+    assert.throws(()=>replayRepetitions('{"event-state.nts":1.5}',unlisted),/event-state.nts repetitions must be a whole number/);
+  }
+  for(const value of [0,-5,1.5,'1',50_000_001])assert.throws(
+    ()=>replayRepetitions(JSON.stringify({'event-state.nts':value}),path),/event-state.nts repetitions must be a whole number/);
 });
 
 // node's empty brackets, measured for #992: 80k-235k user instructions from
@@ -39,6 +71,7 @@ test('a probe whose one operation is under its empty bracket grows until it reso
   const result=await netCount(async(n,warmup,arm)=>{if(arm.startsWith('probe'))calls.push(n);return sample(n,warmup);});
   // 1 and 16 operations sit inside the noise; 256 nets 2.0M against 106k.
   assert.deepEqual(calls,[0,1,16,256]);
+  assert.ok('probe_operations' in result.calibration);
   assert.equal(result.calibration.probe_operations,256);
   const estimate=result.calibration.per_operation_instructions;
   assert.ok(Math.abs(estimate-8_000)/8_000<0.15,'resolved estimate '+estimate);

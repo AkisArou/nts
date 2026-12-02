@@ -265,6 +265,24 @@ cannot take (a JIT's threads can leave the empty bracket above the work
 under load) prints `--` with a note beside the row and never drops it, and
 a row whose oracle run did not complete fails by name.
 
+To replay a verified count, run
+`node tooling/bench/native-counts.ts --base <store>/<revision> --output <dir> [case ...]`
+from the tree being compared. Use `--bench <nts-bench>` to name the release
+binary for that tree. The launcher checks the case and driver identities,
+then reuses the accepted warmup and counted repetitions for each comparable
+native column and any repeat. It compares with the existing column band and
+holds if a comparable count reports a different number of repetitions,
+including on a repeat triggered by another column.
+New rows and changed measurement identities size their work by calibration.
+A selection of cases writes only comparison evidence.
+
+The launcher passes the driver an internal `NTS_BENCH_COUNT_REPS` JSON
+object mapping native executable basenames such as `event-state.nts` and
+`event-state.ntsllvm` to positive integer repetitions. The driver validates
+the whole map before selecting the count for its executable. An unfiltered
+`nts-bench --count` invocation carrying that map calibrates unlisted
+executables, including the unspecialized C and C++ columns.
+
 Each counted row also writes its cost by phase to the file the header's
 `phase records:` line names (`target/bench/phases/<row>.phases.json`): the
 row's wall time, this process's CPU (capture, preparation and emission,

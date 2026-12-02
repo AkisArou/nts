@@ -10,12 +10,41 @@ import { gitArguments } from "../gate/git-arguments/main.ts";
 import { completedStep, ToolingInstrumentError } from "../gate/step-result.ts";
 import { acceptsLegacyNativeCountsSkip, LEGACY_NATIVE_COUNTS_SKIP } from "../gate/verdict-policy.ts";
 import { spawnTest } from "../gate/test-wait.ts";
-import { COUNT_BACKENDS, writeSnapshots } from "../records/native-counts.ts";
-import { chosenBase, comparisonLines, readBands, readBase, rowObservations } from "./native-counts.ts";
+import { COUNT_BACKENDS, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
+import { COUNT_DRIVER_REPLAY_COMPATIBILITY, chosenBase, comparisonLines, compatibleCountDriverTree, countReplayRequests, readBands, readBase, rowObservations } from "./native-counts.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });
 const lines = (...rows: unknown[]) => [header(), ...rows.map(row => JSON.stringify(row))].join("\n") + "\n";
+
+test("replay preserves the old measurement identity for exactly its approved driver blob", () => {
+  const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
+  assert.notEqual(previous, replay);
+  const entry = (blob: string, path = "tooling/bench/count-driver.ts") => `100644 blob ${blob}\t${path}\n`;
+  const unrelated = entry(replay, "benchmarks/common/main.cpp");
+  assert.equal(compatibleCountDriverTree(entry(replay) + unrelated), entry(previous) + unrelated);
+  const later = entry(replay.replace(/^./, c => c === "0" ? "1" : "0"));
+  assert.equal(compatibleCountDriverTree(later + unrelated), later + unrelated);
+  assert.equal(compatibleCountDriverTree(entry(previous)), entry(previous));
+});
+
+test("replay requests only the comparable case and backend cells", () => {
+  const event = "benchmarks/cases/event-state", other = "benchmarks/cases/changed", fresh = "benchmarks/cases/new";
+  const commit = "a".repeat(40), source = "b".repeat(64), driver = "c".repeat(64);
+  const identity = { source, driver };
+  const cell = (path: string, reps: number, patch = {}) => ({ path, value: { ...identity, commit, instructions: 100_000_000, reps, ...patch } });
+  const snapshots = new Map(COUNT_BACKENDS.map((backend): [typeof backend, CountSnapshot] => [backend, {
+    metadata: { version: 1, revision: commit, backend },
+    rows: backend === "c" ? [cell(event, 60167), cell(other, 89, { source: "d".repeat(64) })] : [cell(event, 63107)],
+  }]));
+  const identities = new Map([[event, identity], [other, identity], [fresh, identity]]);
+  assert.deepEqual([...countReplayRequests(identities, snapshots)], [[event, '{"event-state.nts":60167,"event-state.ntsllvm":63107}']]);
+  assert.deepEqual([...countReplayRequests(identities)], []);
+  snapshots.get("c")!.rows.push(cell(event, 2));
+  assert.throws(() => countReplayRequests(identities, snapshots), /duplicate replay for benchmarks\/cases\/event-state \(nts C\)/);
+  snapshots.get("c")!.rows = [cell(event, 1.5)];
+  assert.throws(() => countReplayRequests(identities, snapshots), /benchmarks\/cases\/event-state \(nts C\) repetitions must be a whole number/);
+});
 
 test("a row's structured counts become one observation per backend", () => {
   const counted = rowObservations(lines({ version: 1, row: "fib", status: "counted", cells: {

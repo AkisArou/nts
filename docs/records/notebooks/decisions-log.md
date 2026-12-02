@@ -5742,3 +5742,18 @@ What replaces it:
   events. A kill by the machine's OOM killer with no limit reached is
   recorded as an `oom-retry` line in the line's log and run once more after
   waiting its turn again; a second one ends the command.
+
+## Native count comparisons replay equal work (12-02)
+
+On 2026-12-02 the coordinator approved #1313. Perf's FIFO handshake
+varied the empty bracket used to pick repetitions. With the same release
+compiler, the stateful `event-state` workload then measured different
+sections of the event sequence, enough to move its C count past the 1 bp
+band. Replaying the accepted repetitions in two environments brought both
+counts within the existing band.
+
+Each comparable native column takes its warmup and counted repetitions
+from the accepted snapshot, which already carries them. Every counted
+repeat for a comparable cell is checked against that work size, including a
+repeat prompted by another column. New or incompatible rows still
+calibrate. The decision keeps the existing bands and snapshot format.

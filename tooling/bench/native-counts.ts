@@ -34,9 +34,10 @@ import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { LEGACY_NATIVE_COUNTS_SKIP, NATIVE_COUNT_PROTOCOL } from "../gate/verdict-policy.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
-import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readSnapshots, verdictOf, writeSnapshots,
-  type CountBackend, type CountComparison, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
+import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
+  type CountBackend, type CountComparison, type CountIdentity, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { benchmarkCases, benchmarkIdentities, runCells } from "./build-records.ts";
+import { COUNT_REPLAY_REQUEST, fixedRepetitions } from "./count-driver.ts";
 import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
 import { sourceDigest } from "./source-identity.ts";
 
@@ -49,6 +50,12 @@ export const COUNT_BANDS = fileInput(new URL("../../results/benchmarks/count-ban
  * invalidates every row, which is then recorded fresh, never compared.
  */
 export const COUNT_DRIVER_PATHS = ["tooling/bench/src", "tooling/bench/Cargo.toml", "tooling/bench/count-driver.ts", "tooling/bench/host-columns.ts", "benchmarks/common"] as const;
+// #1313 adds replay of the exact warmup and final brackets already recorded
+// by calibration. This equivalence applies only to these two exact blobs.
+export const COUNT_DRIVER_REPLAY_COMPATIBILITY: Readonly<{ previous: string; replay: string }> = {
+  previous: "281c2aa18f7fb56121f956324ca4529c6849d7d5",
+  replay: "0cf1a0487ce48b7899f5a59b320be71601321bf2",
+};
 /** The variable the full check names a run's base in: a snapshot directory, or `seed`. */
 export const COUNT_BASE = "NTS_COUNT_BASE";
 /** One row's whole count run, past which it is a runaway the instrument reports. */
@@ -60,7 +67,13 @@ const hold = (reason: string): never => { throw new ToolingInstrumentError("tool
 export function countDriverIdentity(root: string, commit: string, tools: { clang: string; perf: string }): string {
   const tree = execFileSync("git", gitArguments(["ls-tree", "-r", "--full-tree", commit, "--", ...COUNT_DRIVER_PATHS]), { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 });
   assert.ok(tree.includes("tooling/bench/count-driver.ts"), `no count driver at ${commit}`);
-  return hash(JSON.stringify({ version: 1, tree, tools }));
+  return hash(JSON.stringify({ version: 1, tree: compatibleCountDriverTree(tree), tools }));
+}
+
+export function compatibleCountDriverTree(tree: string): string {
+  const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
+  const entry = (blob: string) => `100644 blob ${blob}\ttooling/bench/count-driver.ts`;
+  return tree.split("\n").map(line => line === entry(replay) ? entry(previous) : line).join("\n");
 }
 
 /** The host tools' identity: the first line each prints for its version. */
@@ -129,14 +142,32 @@ export function readBase(directory: string, root: string): { revision: string; s
 
 type Measured = { path: string; observations: Map<CountBackend, CountObservation>; wall_s: number };
 
+/** Only comparable base cells request replay. Case directories are immediate
+ * children of benchmarks/cases, so their basenames identify the executables. */
+export function countReplayRequests(identities: ReadonlyMap<string, CountIdentity>, snapshots?: ReadonlyMap<CountBackend, CountSnapshot>): Map<string, string> {
+  const requests = new Map<string, Partial<Record<string, number>>>();
+  const suffix = { c: "nts", llvm: "ntsllvm" } as const;
+  for (const backend of COUNT_BACKENDS) {
+    for (const { path, value } of snapshots?.get(backend)?.rows ?? []) {
+      if (!sameCountIdentity(value, identities.get(path))) continue;
+      const executable = `${basename(path)}.${suffix[backend]}`;
+      const request = requests.get(path) ?? {};
+      assert.ok(!Object.hasOwn(request, executable), `native counts: duplicate replay for ${path} (${COUNT_COLUMNS[backend]})`);
+      request[executable] = fixedRepetitions(value.reps, `${path} (${COUNT_COLUMNS[backend]}) repetitions`);
+      requests.set(path, request);
+    }
+  }
+  return new Map([...requests].map(([path, request]) => [path, JSON.stringify(request)]));
+}
+
 /** Count one row in a build directory of its own, so rows run at once. */
-async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, clock: () => number, pass = ""): Promise<Measured> {
+export async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, clock: () => number, replay: string | undefined, pass = ""): Promise<Measured> {
   const name = basename(path), build = join(output, "build", name), rows = join(output, "rows");
   mkdirSync(rows, { recursive: true });
   const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = clock();
   const status = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>((done, fail) => {
     const child = scopedSpawn(bench, ["--root", ROOT, "--count", "--out", build, "--counts", counts, name],
-      { cwd: ROOT, env: { ...env, NTS_BENCH_LANES: COUNT_BACKENDS.join(",") }, stdio: ["ignore", "pipe", "pipe"], timeout: ROW_WALL_S * 1000 });
+      { cwd: ROOT, env: { ...env, NTS_BENCH_LANES: COUNT_BACKENDS.join(","), [COUNT_REPLAY_REQUEST]: replay }, stdio: ["ignore", "pipe", "pipe"], timeout: ROW_WALL_S * 1000 });
     let text = "";
     child.stdout.on("data", part => { text += part; }); child.stderr.on("data", part => { text += part; });
     child.once("error", fail); child.once("close", (code, signal) => done({ code, signal, output: text }));
@@ -187,7 +218,11 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     else if (flag === "--output") { output = args.shift(); assert.ok(output, "--output needs a directory"); }
     else if (flag === "--bench") { bench = args.shift(); assert.ok(bench, "--bench needs a binary"); }
     else if (flag === "--jobs") { jobs = Number(args.shift()); assert.ok(Number.isSafeInteger(jobs) && jobs >= 1, "--jobs takes a whole number of at least 1"); }
-    else if (flag && !flag.startsWith("-")) selected.push(`benchmarks/cases/${flag}`);
+    else if (flag && !flag.startsWith("-")) {
+      const path = `benchmarks/cases/${flag}`;
+      assert.ok(!selected.includes(path), `native counts: duplicate benchmark case ${path}`);
+      selected.push(path);
+    }
     else assert.fail(`usage: native-counts.ts [--base <store>/<revision> | --seed] [--output <dir>] [--bench <nts-bench>] [--jobs N] [case ...]; not ${flag}`);
   }
   const chosen = chosenBase(baseFlag, env);
@@ -215,6 +250,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const paths = selected.length ? all.filter(path => selected.includes(path)) : all;
     const sources = await benchmarkIdentities(ROOT, paths, scratch);
     const identities = new Map(paths.map(path => [path, { source: sources.get(path)!, driver }]));
+    const replay = countReplayRequests(identities, base?.snapshots);
     // The longest rows first, by their wall in the base's run: a long row
     // started last is the run's whole tail.
     const walls = base?.walls ?? {};
@@ -224,7 +260,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const lanes = Math.min(width, order.length);
     console.log(`native counts at ${commit.slice(0, 12)} against ${base ? `base ${base.revision.slice(0, 12)}` : "no base (seeding)"}: ${paths.length} rows, ${lanes} at once; bands ${JSON.stringify(bands)} bp; driver ${driver.slice(0, 12)} (${tools.clang}; ${tools.perf})`);
     reservation = await admitJob({ key: "native-counts", what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
-    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now()),
+    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), replay.get(cell.path)),
       { ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
     const byPath = new Map(measured.map(row => [row.path, row]));
     assert.equal(sourceDigest(ROOT, commit, "nts-bench"), digest, "the count sources changed during the run");
@@ -238,7 +274,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const moved = [...new Set(COUNT_BACKENDS.flatMap(backend => movedRows({ base: baseOf(backend), identities, observations: observed(backend, byPath), band: bands[backend] })))].sort();
     if (moved.length) console.log(`counting again ${moved.length} row(s) that moved past their band: ${moved.join(", ")}`);
     const repeated = new Map((await runCells(moved.map(path => ({ path, backend: "native-counts" })), Math.max(1, Math.min(lanes, moved.length)),
-      cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), ".repeat"))).map(row => [row.path, row]));
+      cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), replay.get(cell.path), ".repeat"))).map(row => [row.path, row]));
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
       observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend] }));
     const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),

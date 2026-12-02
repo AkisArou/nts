@@ -1,9 +1,9 @@
-// One definition of --count for native and host columns. Neither sizing nor
-// subtraction consults elapsed time: raw brackets remain beside the net count.
+// One definition of --count for native and host columns. A replay uses the
+// recorded work size, with the same warmup and empty subtraction.
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
 import {closeSync,existsSync,mkdirSync,openSync,readFileSync,rmSync} from 'node:fs';
-import {join} from 'node:path';
+import {basename,join} from 'node:path';
 import {durableRecord} from '../gate/durable-record.ts';
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
 import {runAsCommand} from '../differential/command-entry/main.ts';
@@ -13,6 +13,8 @@ export const COUNT_INSTRUMENT='instruction-calibrated-empty-subtracted-v1';
 // the chosen work depend on machine load. The existing driver bound remains.
 export const COUNT_TARGET_INSTRUCTIONS=100_000_000;
 const MAX_REPETITIONS=50_000_000;
+/** Private request from the native-count launcher to the executable's count owner. */
+export const COUNT_REPLAY_REQUEST='NTS_BENCH_COUNT_REPS';
 // A probe resolves when its net is at least this many empty brackets: node's
 // empty bracket moved by up to about 1.5 times itself between processes, so a
 // resolved probe's estimate is off by a bounded share, not by its sign.
@@ -61,16 +63,26 @@ export function countedRunFailure(receipt:{status:number|null;signal:NodeJS.Sign
   const ran=csv?.split('\n').some(line=>COUNTER_EVENT.test(line.split(',')[2]?.trim()??''))??false;
   return ran?'program':'instrument';
 }
-export async function netCount(sample:Sample){
-  const brackets:Record<string,Bracket>={};
-  const take=async(n:number,warmup:number,arm:string)=>{
-    const row=await sample(n,warmup,arm);positive(row.instructions,'raw instructions');
-    assert.equal(row.value.n,n,'count driver: driver changed the requested work');
-    assert.equal(row.value.warmup,warmup,'count driver: driver changed the requested warmup');
-    assert.ok(typeof row.value.checksum==='string'&&row.value.checksum.length>0,'count driver: driver named no checksum');
-    if(brackets['probe-empty'])assert.equal(row.value.checksum,brackets['probe-empty'].value.checksum,'count driver: checksums disagree');
-    brackets[arm]=row;return row;
-  };
+export function fixedRepetitions(value:unknown,what:string):number{
+  assert.ok(typeof value==='number'&&Number.isSafeInteger(value)&&value>0&&value<=MAX_REPETITIONS,
+    'count driver: '+what+' must be a whole number from 1 to '+MAX_REPETITIONS);
+  return value;
+}
+
+export function replayRepetitions(raw:string|undefined,program:string):number|undefined{
+  if(raw===undefined)return undefined;
+  const request:unknown=JSON.parse(raw);
+  assert.ok(request!==null&&typeof request==='object'&&!Array.isArray(request),'count driver: invalid replay request');
+  const entries=Object.entries(request);
+  assert.ok(entries.length>0,'count driver: empty replay request');
+  const reps=new Map(entries.map(([name,value])=>{
+    assert.match(name,/^[A-Za-z0-9][A-Za-z0-9_.-]*\.nts(?:llvm)?$/,'count driver: invalid replay executable '+name);
+    return [name,fixedRepetitions(value,name+' repetitions')];
+  }));
+  return reps.get(basename(program));
+}
+
+async function calibrate(take:Sample){
   // An empty bracket is not empty: a JIT's own threads run inside it, and
   // what they add moves between processes by as much as the bracket itself.
   // The probe grows until its net clears that floor PROBE_RESOLUTION times
@@ -88,13 +100,30 @@ export async function netCount(sample:Sample){
   }
   const perOperation=probeNet/probeOperations;
   const reps=Math.min(MAX_REPETITIONS,Math.max(1,Math.ceil(COUNT_TARGET_INSTRUCTIONS/perOperation)));
-  // Exactly the same warmup in the empty and work processes. Its size comes
-  // from instructions too; no wall-clock calibration survives in count mode.
+  return {reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,probe_operations:probeOperations,per_operation_instructions:perOperation};
+}
+
+export async function netCount(sample:Sample,replay?:number){
+  const brackets:Record<string,Bracket>={};
+  const take=async(n:number,warmup:number,arm:string)=>{
+    const row=await sample(n,warmup,arm);positive(row.instructions,'raw instructions');
+    assert.equal(row.value.n,n,'count driver: driver changed the requested work');
+    assert.equal(row.value.warmup,warmup,'count driver: driver changed the requested warmup');
+    assert.ok(typeof row.value.checksum==='string'&&row.value.checksum.length>0,'count driver: driver named no checksum');
+    const empty=brackets['probe-empty']??brackets['empty'];
+    if(empty)assert.equal(row.value.checksum,empty.value.checksum,'count driver: checksums disagree');
+    brackets[arm]=row;return row;
+  };
+  const calibration=replay===undefined?await calibrate(take):{
+    reps:fixedRepetitions(replay,'replay repetitions'),warmup:replay,replay:true
+  };
+  const {reps}=calibration;
+  // Replay takes both brackets at the original warmup, so a stateful row
+  // covers the same events as the count it is compared against.
   const empty=await take(0,reps,'empty'),work=await take(reps,reps,'work');
   const instructions=positive(work.instructions-empty.instructions,'empty-subtracted instructions');
   assert.ok(Number.isFinite(work.value.nsPerOp)&&work.value.nsPerOp>0,'count driver: invalid driver timing');
-  return {instrument:COUNT_INSTRUMENT,instructions,counted:work.value,
-    calibration:{reps,warmup:reps,target_instructions:COUNT_TARGET_INSTRUCTIONS,probe_operations:probeOperations,per_operation_instructions:perOperation},brackets};
+  return {instrument:COUNT_INSTRUMENT,instructions,counted:work.value,calibration,brackets};
 }
 
 function capture(command:string[],cwd:string,env:NodeJS.ProcessEnv){
@@ -104,8 +133,8 @@ function capture(command:string[],cwd:string,env:NodeJS.ProcessEnv){
     child.once('error',reject);child.once('close',(status,signal)=>resolve({command,cwd,status,signal,stdout,stderr}));
   });
 }
-export async function countDriver(options:{program:string;args:string[];cwd:string;folder:string;cpu:number;env:NodeJS.ProcessEnv}){
-  const {program,args,cwd,folder,cpu}=options;
+export async function countDriver(options:{program:string;args:string[];cwd:string;folder:string;cpu:number;env:NodeJS.ProcessEnv;replay?:number}){
+  const {program,args,cwd,folder,cpu,replay}=options;
   assert.ok(Number.isSafeInteger(cpu)&&cpu>=0&&![4,5].includes(cpu),'count driver: CPU must be outside 4-5');
   mkdirSync(folder,{recursive:true});
   const environment={...options.env};delete environment.NTS_BENCH_STARTUP;
@@ -131,7 +160,7 @@ export async function countDriver(options:{program:string;args:string[];cwd:stri
       const value=JSON.parse(line) as Value;
       return {instructions:instructionCount(readFileSync(csv,'utf8')),value,receipt};
     }finally{held.forEach(closeSync);}
-  });
+  },replay);
   durableRecord(join(folder,'net-count.json'),result);return result;
 }
 
@@ -141,7 +170,11 @@ runAsCommand(import.meta.url,async()=>{
   // These are benchmark programs, not tooling children: only declared host
   // tools, fixed ambient values and this counter's own temporary cross over.
   const env={...hostEnvironment(process.env),...FIXED_AMBIENT,TMPDIR:folder};
-  try{console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env})));return 0;}
+  try{
+    const replay=replayRepetitions(process.env[COUNT_REPLAY_REQUEST],program);
+    console.log(JSON.stringify(await countDriver({cpu:Number(cpu),folder,program,args,cwd:process.cwd(),env,replay})));
+    return 0;
+  }
   catch(error){
     if(error instanceof CountedProgramFailed)throw error;
     console.error(`count instrument failed: ${error instanceof Error?error.stack??error.message:String(error)}`);

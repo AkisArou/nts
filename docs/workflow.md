@@ -830,7 +830,12 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   the protocol gets a visible, accepted `SKIPPED` and writes no snapshot.
   A controller that declares the protocol without a base holds by name. A hand
   run supplies a base with `--base` or requests a seed with `--seed`.
-- **Comparison.** Counts compare per operation, as integers, against the
+- **Comparison.** Each comparable row and backend runs with the accepted
+  row's repetitions for both warmup and counted work. Every counted repeat
+  for a comparable cell must report the accepted work size, including a
+  repeat triggered by another backend. A different work size holds by name.
+  New rows and rows whose source or driver identity changed size their work
+  by calibration. Counts compare per operation, as integers, against the
   column's band in `results/benchmarks/count-bands.json`. A count that
   moves past its band is counted again, and the move decides only when that
   repeat agrees with it inside the band; one that does not is unsteady,
@@ -3682,6 +3687,12 @@ death; an absent timestamp remains explicit after forced termination.
   builds the measured checkout in admitted preparation and runs its own
   pin owner. Core candidates own their preparation and runner
   ([log](records/notebooks/decisions-log.md#verified-count-seeds-use-the-controllers-recipe-11-30)).
+- **Native count comparisons replay the accepted work size.** Each
+  comparable backend uses the accepted repetitions for its warmup,
+  measured work and every repeat. The comparison validates the repetitions
+  before using the existing count band. New rows and changed identities
+  calibrate their work
+  ([log](records/notebooks/decisions-log.md#native-count-comparisons-replay-equal-work-12-02)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each
