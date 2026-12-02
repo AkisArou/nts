@@ -1,10 +1,13 @@
 // Owner-operated data move. The default only inventories the host.
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
+import { spawnSync, type StdioOptions } from "node:child_process";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  realpathSync, rmdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { lockDescriptorSync } from "../differential/file-lock.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
+import { durableBytes } from "../gate/durable-record.ts";
 import { GateResource } from "../gate/gate-resource.ts";
 import { gitArguments } from "../gate/git-arguments/main.ts";
 import { hostObservations } from "../gate/host-observations.ts";
@@ -31,7 +34,7 @@ const fullCheckUnits = [
   "nts-full-check-records-wide.service", "nts-full-check-bench.service",
 ];
 const scratchReaders = fullCheckUnits.filter(unit => /-(count|disk-census)\./.test(unit));
-const rsyncFlags = ["-aHAXSx", "--checksum"];
+const rsyncFlags = ["-aHAXSx"];
 
 const HELP = `Owner runbook for #1139
 
@@ -75,6 +78,13 @@ Check that Git still registers the bound gate tree at the canonical path,
 and that a fresh full check is green before the owner retires backups.
 
 Scratch root
+Before stopping any writers, seed the data-drive destination:
+  node tooling/full-check/move-data.ts --seed nts-scratch
+
+The seed reads the origin while writers run and flushes once on the data
+drive. Its sibling .move-data-seed marker binds it to this origin and
+destination. A seed is only an input to staging.
+
 Use one quiet window for all scratch writers. Pause dispatch and have
 workers finish or detach normally. The dry run names attached or unconfirmed
 workers, the Signalbox services and agent scopes, the count and disk-census
@@ -92,6 +102,10 @@ continue during scratch cutover if they have no scratch users.
   node tooling/full-check/move-data.ts --citations > "$citation_baseline"
   mkdir -m 0700 -- "$backup_parent"
   node tooling/full-check/move-data.ts --stage nts-scratch --backup "$backup_parent/nts-scratch"
+Stage reconciles the seed by checksum, flushes the data drive, and verifies
+the copy before moving the origin aside. A verification mismatch stops
+cutover. Stage refuses an existing destination without its matching seed
+marker. Move an unusable copy and its marker aside before seeding again.
 Use a citation_baseline outside the moved root. The tool runs the existing
 issue-scratch judgment and omits only currently sweepable, uncited folders.
 Unknown folder observations leave those folders in the copy. An unavailable
@@ -114,8 +128,9 @@ backup path. For both full-check paths it holds the tree resource lock
 Use a physical backup parent on the
 origin's device, outside the moved directories. Keep all writers quiescent
 through the mount checks.
-A failed stage may leave a partial destination. The next stage refuses
-that path. Move it aside before retrying. Staging deletes no payload data.
+A failed stage may leave a partial destination. A scratch stage can retry
+its matching seed. Move any other partial copy aside before retrying.
+Scratch staging can delete obsolete entries from the seed on the data drive.
 If interrupted during cutover, inspect the origin, its .move-data-backup
 sibling and the requested backup before retrying. The sibling may hold
 the original and staging refuses to reuse it.
@@ -164,8 +179,9 @@ unit files and schedule before reopening dispatch. Keep the data copy
 until the owner accepts the rollback.
 `;
 
-function command(tool: string, args: string[], codes = [0], cwd = "/", lock?: GateResource): string {
-  const result = spawnSync(tool, args, { cwd, encoding: "utf8", maxBuffer: 64 << 20, stdio: lock?.stdio("pipe") });
+function command(tool: string, args: string[], codes = [0], cwd = "/", lock?: GateResource | number): string {
+  const stdio: StdioOptions | undefined = typeof lock === "number" ? ["ignore", "pipe", "pipe", lock] : lock?.stdio("pipe");
+  const result = spawnSync(tool, args, { cwd, encoding: "utf8", maxBuffer: 64 << 20, stdio });
   if (result.error || result.status === null || !codes.includes(result.status))
     throw Error(`${tool} ${args[0]}: ${result.error?.message ?? (result.stderr.trim() || result.signal || result.status)}`);
   return result.stdout;
@@ -260,8 +276,9 @@ function phaseUnits(units: readonly string[], scratch: boolean): string[] {
 type DuResult = { status: number | null; stdout: string; stderr: string; error?: Error };
 const du = (args: string[]): DuResult => spawnSync("du", args, { encoding: "utf8", maxBuffer: 8 << 20 });
 
-function allocated(path: string, log: (line: string) => void, measure = du, omitted: readonly string[] = []): bigint | undefined {
-  const result = measure(["--null", "-sx", "-B1", ...omitted.map(name => "--exclude=" + join(path, name)), "--", path]);
+function duTotal(path: string, log: (line: string) => void, measure = du, omitted: readonly string[] = [],
+  units: readonly string[] = ["-B1"]): bigint | undefined {
+  const result = measure(["--null", "-sx", ...units, ...omitted.map(name => "--exclude=" + join(path, name)), "--", path]);
   if (result.error || (result.status !== 0 && result.status !== 1))
     throw Error(`du ${path}: ${result.error?.message ?? (result.stderr.trim() || result.status)}`);
   if (result.status === 1) log(`Unreadable while measuring ${path}: ${result.stderr.trim() || "du returned a partial result"}`);
@@ -293,7 +310,7 @@ export function reportSurvey(survey: Survey, omissions: () => string[], log: (li
   let poolBytes = 0n;
   const pool = join(cache, "nts-pool");
   for (const tree of trees.filter(tree => dirname(tree.path) === pool && SLOT.test(basename(tree.path)))) {
-    const size = allocated(tree.path, log, measure);
+    const size = duTotal(tree.path, log, measure);
     if (!tree.branch && size !== undefined) poolBytes += size;
     log(`  ${tree.path} | ${size ?? "unknown"} allocated bytes | ${tree.branch ? "held on " + tree.branch : "detached candidate; recheck under pool ownership"}`);
   }
@@ -312,7 +329,8 @@ export function reportSurvey(survey: Survey, omissions: () => string[], log: (li
   function move(path: string, phase: string, bytes: bigint): void {
     const { source, destination, fstab } = mapping(path, cache, data);
     log(`${phase} | ${bytes} allocated bytes to copy | ${source} -> ${destination}`);
-    log(`  copy, verify and prepare mountpoint with --stage ${shellQuote(path)} --backup BACKUP`);
+    if (path === SCRATCH) log(`  seed while writers run with --seed ${shellQuote(path)}`);
+    log(`  ${path === SCRATCH ? "reconcile seed" : "copy"}, verify and prepare mountpoint with --stage ${shellQuote(path)} --backup BACKUP`);
     log(`  fstab: ${fstab}`);
     log(`  owner as root: mount ${shellQuote(source)}; verify cutover; retire backup after acceptance`);
   }
@@ -321,7 +339,7 @@ export function reportSurvey(survey: Survey, omissions: () => string[], log: (li
     const source = join(cache, path);
     if (!existsSync(source)) { log(`Full check | missing ${source}`); continue; }
     if (statSync(source).dev === device) { log(`Full check | already on data device: ${source}`); continue; }
-    const size = allocated(source, log, measure) ?? 0n;
+    const size = duTotal(source, log, measure) ?? 0n;
     fullBytes += size;
     move(path, "Full check", size);
   }
@@ -331,19 +349,21 @@ export function reportSurvey(survey: Survey, omissions: () => string[], log: (li
   if (existsSync(scratch) && statSync(scratch).dev !== device) {
     const names = omissions();
     for (const name of names) {
-      const size = allocated(join(scratch, name), log, measure);
+      const size = duTotal(join(scratch, name), log, measure);
       log(`  Omit ${SCRATCH}/${name} from copy | ${size ?? "unknown"} allocated bytes`);
       skippedBytes += size ?? 0n;
     }
-    scratchBytes = allocated(scratch, log, measure) ?? 0n;
-    copyBytes = names.length ? allocated(scratch, log, measure, names) ?? scratchBytes : scratchBytes;
+    scratchBytes = duTotal(scratch, log, measure) ?? 0n;
+    copyBytes = names.length ? duTotal(scratch, log, measure, names) ?? scratchBytes : scratchBytes;
     log(`Scratch root ${scratchBytes} allocated bytes; sweep omissions ${skippedBytes} in ${names.length} folders (independent sizes)`);
+    const copyEntries = duTotal(scratch, log, measure, names, ["--inodes", "--count-links"]);
+    log(`Scratch copy: ${copyEntries ?? "unknown"} entries to seed after sweep omissions`);
     move(SCRATCH, "Scratch root", copyBytes);
     log("  Compare committed citations after the bind and before retiring the root backup.");
   } else log(`Scratch root | ${existsSync(scratch) ? "already on data device" : "missing"}: ${scratch}`);
   const legacy = readdirSync(cache).filter(name => /^nts-[1-9][0-9]*-scratch$/.test(name));
   for (const name of legacy) log(`Legacy scratch outside this bind: ${join(cache, name)}`);
-  log(`Main target outside this move: ${target} | ${existsSync(target) ? allocated(target, log, measure) ?? "unknown" : 0n} allocated bytes | ${targetUsers}`);
+  log(`Main target outside this move: ${target} | ${existsSync(target) ? duTotal(target, log, measure) ?? "unknown" : 0n} allocated bytes | ${targetUsers}`);
   const [, root, freeData] = df.split("\n");
   const available = (line?: string) => BigInt(line!.trim().split(/\s+/)[1]!);
   const fullRoot = available(root) + fullBytes, fullData = available(freeData) - fullBytes;
@@ -367,19 +387,26 @@ function plan(repo: string): void {
   });
 }
 
-export function directoryCounts(root: string, omitted: readonly string[] = []): { entries: bigint; bytes: bigint } {
-  const device = lstatSync(root).dev;
+export function directoryCounts(root: string, omitted: readonly string[] = [], links?: Map<bigint, string[]>): { entries: bigint; bytes: bigint } {
+  const device = lstatSync(root, { bigint: true }).dev;
   let entries = 0n, bytes = 0n;
   function walk(path: string): void {
     const info = lstatSync(path, { bigint: true });
-    if (info.dev !== BigInt(device)) throw Error("cross-device entry " + path);
+    if (info.dev !== device) throw Error("cross-device entry " + path);
     entries++;
     if (info.isDirectory()) {
       for (const name of readdirSync(path))
         if (path !== root || !omitted.includes(name)) walk(join(path, name));
-    } else if (info.isFile() || info.isSymbolicLink()) bytes += info.size;
-    else if (!info.isFIFO() && !info.isSocket() && !info.isBlockDevice() && !info.isCharacterDevice())
-      throw Error("unsupported entry " + path);
+    } else {
+      if (info.isFile() || info.isSymbolicLink()) bytes += info.size;
+      else if (!info.isFIFO() && !info.isSocket() && !info.isBlockDevice() && !info.isCharacterDevice())
+        throw Error("unsupported entry " + path);
+      if (links && info.nlink > 1n) {
+        const names = links.get(info.ino) ?? [];
+        names.push(relative(root, path));
+        links.set(info.ino, names);
+      }
+    }
   }
   walk(root);
   return { entries, bytes };
@@ -396,24 +423,42 @@ function refusePartial(destination: string): never {
   throw Error(`staging destination already exists: ${destination}. Move it aside before retrying.`);
 }
 
-type Transfer = (tool: "rsync" | "mv", args: string[]) => string;
+type Transfer = (tool: "rsync" | "mv" | "sync", args: string[], codes?: number[]) => string;
+type WrapTransfer = (run: Transfer) => Transfer;
 
-export function copyPayload(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): void {
+function createDestination(destination: string): void {
   try { mkdirSync(destination); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") refusePartial(destination);
     throw error;
   }
-  run("rsync", [...rsyncFlags, "--fsync", ...excludes(omitted), "--", source + "/", destination + "/"]);
+}
+
+function rsync(run: Transfer, source: string, destination: string, flags: string[], omitted: readonly string[], codes?: number[]): string {
+  return run("rsync", [...rsyncFlags, ...flags, ...excludes(omitted), "--", source + "/", destination + "/"], codes);
+}
+
+export function copyPayload(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): void {
+  createDestination(destination);
+  rsync(run, source, destination, ["--checksum", "--fsync"], omitted);
+}
+
+function linkedNames(links: Map<bigint, string[]>): Set<string> {
+  return new Set([...links.values()].filter(names => names.length > 1).map(names => JSON.stringify(names.sort())));
 }
 
 export function verifyCopy(source: string, destination: string, omitted: readonly string[] = [], run: Transfer = command): { entries: bigint; bytes: bigint } {
-  const differences = run("rsync", [...rsyncFlags, "--dry-run", "--itemize-changes", "--out-format=%i %n%L",
-    ...excludes(omitted), "--", source + "/", destination + "/"]);
+  const differences = rsync(run, source, destination, ["--checksum", "--dry-run", "--itemize-changes", "--out-format=%i %n%L"], omitted);
   if (differences) throw Error("checksum verification differs:\n" + differences.slice(0, 2000));
-  const left = directoryCounts(source, omitted), right = directoryCounts(destination);
+  const sourceLinks = new Map<bigint, string[]>(), destinationLinks = new Map<bigint, string[]>();
+  const left = directoryCounts(source, omitted, sourceLinks), right = directoryCounts(destination, [], destinationLinks);
   if (left.bytes !== right.bytes || left.entries !== right.entries)
     throw Error(`byte/entry verification differs (${left.bytes}/${left.entries} vs ${right.bytes}/${right.entries})`);
+  // rsync -H creates required hard links but can leave extra links in a seed
+  // when the origin unlinks two names without changing their bytes.
+  const expectedLinks = linkedNames(sourceLinks), actualLinks = linkedNames(destinationLinks);
+  if (expectedLinks.size !== actualLinks.size || [...expectedLinks].some(group => !actualLinks.has(group)))
+    throw Error("hard-link verification differs");
   return right;
 }
 
@@ -454,15 +499,98 @@ function moveAside(source: string, sibling: string, backup: string, run: Transfe
   }
 }
 
-type StageRequest = { path: string; cache: string; data: string; device: number; backup?: string };
+type MoveRequest = { path: string; cache: string; data: string; device: number };
+type StageRequest = MoveRequest & { backup?: string };
 type StageGuards = {
   quiescent(source: string, scratch: boolean): void;
   assertUnused(path: string): void;
   omissions(): readonly string[];
 };
 
+function sourceDevice(source: string, cache: string): number {
+  const rootDevice = statSync(cache).dev, info = lstatSync(source);
+  if (!info.isDirectory() || realpathSync(source) !== source || info.dev !== rootDevice)
+    throw Error("source must be a physical root-drive directory: " + source);
+  return rootDevice;
+}
+
+function destinationParent(destination: string, device: number): string {
+  const parent = dirname(destination);
+  if (realpathSync(parent) !== parent || statSync(parent).dev !== device)
+    throw Error("destination parent must be on the data device: " + parent);
+  return parent;
+}
+
+function assertDestination(destination: string, device: number): void {
+  const info = lstatSync(destination);
+  if (!info.isDirectory() || info.dev !== device || realpathSync(destination) !== destination)
+    throw Error("destination must be a physical data-drive directory: " + destination);
+}
+
+function lockScratchDestination(source: string, destination: string, device: number): number {
+  if (source === destination || source.startsWith(destination + "/") || destination.startsWith(source + "/"))
+    throw Error("scratch source and destination must be disjoint: " + destination);
+  // The data root already exists. Lock its descriptor so no writable lock
+  // path can resolve back into the origin.
+  const parent = destinationParent(destination, device);
+  const fd = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let locked = false;
+  try {
+    locked = lockDescriptorSync(fd, "scratch destination parent " + parent);
+    if (!locked) throw Error("another scratch move holds the destination parent: " + parent);
+    return fd;
+  } finally { if (!locked) closeSync(fd); }
+}
+
+const seedMarker = (destination: string): string => destination + ".move-data-seed";
+
+function seedIdentity(source: string, destination: string): string {
+  const identity = (path: string) => {
+    const { dev, ino } = lstatSync(path, { bigint: true });
+    return { path, device: String(dev), inode: String(ino) };
+  };
+  return JSON.stringify({ version: 1, source: identity(source), destination: identity(destination) }) + "\n";
+}
+
+function assertSeed(source: string, destination: string): void {
+  const marker = seedMarker(destination), expected = seedIdentity(source, destination);
+  const info = lstatSync(marker, { throwIfNoEntry: false });
+  if (!info) refusePartial(destination);
+  if (!info.isFile() || info.size !== Buffer.byteLength(expected) || readFileSync(marker, "utf8") !== expected)
+    throw Error("scratch seed marker does not match the origin and destination: " + marker);
+}
+
+export function seedData({ path, cache, data, device }: MoveRequest, omissions: () => readonly string[],
+  wrapTransfer: WrapTransfer = run => run): { source: string; destination: string } {
+  if (path !== SCRATCH) throw Error("only the scratch root can be seeded: " + path);
+  const { source, destination } = mapping(path, cache, data);
+  sourceDevice(source, cache);
+  const lock = lockScratchDestination(source, destination, device);
+  try {
+    if (lstatSync(seedMarker(destination), { throwIfNoEntry: false }))
+      throw Error("scratch seed marker already exists: " + seedMarker(destination));
+    const omitted = omissions();
+    createDestination(destination);
+    const identity = seedIdentity(source, destination);
+    const run = wrapTransfer((tool, args, codes) => command(tool, args, codes, "/", lock));
+    // Code 24 means source entries vanished during the live copy. The quiet
+    // delta must still succeed with status 0 and pass both verification checks.
+    rsync(run, source, destination, [], omitted, [0, 24]);
+    run("sync", ["-f", "--", destination]);
+    if (seedIdentity(source, destination) !== identity) throw Error("scratch seed directory identity changed during copy");
+    durableBytes(seedMarker(destination), identity);
+    return { source, destination };
+  } finally { closeSync(lock); }
+}
+
+function stageScratchCopy(source: string, destination: string, omitted: readonly string[], run: Transfer): ReturnType<typeof verifyCopy> {
+  rsync(run, source, destination, ["--checksum", "--delete", "--delete-excluded"], omitted);
+  run("sync", ["-f", "--", destination]);
+  return verifyCopy(source, destination, omitted, run);
+}
+
 export function stageData({ path, cache, data, device, backup }: StageRequest, guards: StageGuards,
-  wrapTransfer: (run: Transfer) => Transfer = run => run): {
+  wrapTransfer: WrapTransfer = run => run): {
   source: string; destination: string; fstab: string; counts: ReturnType<typeof verifyCopy>;
 } {
   const scratch = path === SCRATCH;
@@ -471,17 +599,18 @@ export function stageData({ path, cache, data, device, backup }: StageRequest, g
   const tree = layout(cache).tree;
   const resource = scratch ? null : GateResource.tryAcquire(tree + ".lock");
   if (!scratch && !resource) throw Error("tree resource lock is held: " + tree + ".lock");
+  let scratchLock: number | undefined;
   try {
-    const run = wrapTransfer((tool, args) => command(tool, args, [0], "/", resource ?? undefined));
     const sibling = source + ".move-data-backup";
     if (lstatSync(sibling, { throwIfNoEntry: false })) throw Error("unfinished move at " + sibling);
-    const rootDevice = statSync(cache).dev;
-    if (!lstatSync(source).isDirectory() || realpathSync(source) !== source || statSync(source).dev !== rootDevice)
-      throw Error("source must be a physical root-drive directory: " + source);
+    const rootDevice = sourceDevice(source, cache);
+    if (scratch) scratchLock = lockScratchDestination(source, destination, device);
+    const run = wrapTransfer((tool, args, codes) => command(tool, args, codes, "/", resource ?? scratchLock));
     if (!scratch) assertNoPendingTrash(source === tree ? join(tree, "target") : source);
     guards.quiescent(source, scratch);
+    const existing = lstatSync(destination, { throwIfNoEntry: false });
     if (backup !== undefined) {
-      if (lstatSync(destination, { throwIfNoEntry: false })) refusePartial(destination);
+      if (existing && !scratch) refusePartial(destination);
       if (backup === sibling) throw Error("backup path is reserved for cutover: " + sibling);
       if (lstatSync(backup, { throwIfNoEntry: false })) throw Error("backup path already exists: " + backup);
       const parent = dirname(backup);
@@ -489,21 +618,35 @@ export function stageData({ path, cache, data, device, backup }: StageRequest, g
           [...fullCheckPaths, SCRATCH].some(moved => backup.startsWith(join(cache, moved) + "/")))
         throw Error("backup parent must be a physical root-drive directory outside the moved paths: " + parent);
     }
-    const omitted = scratch ? guards.omissions() : [];
-    if (backup !== undefined) {
+    if (backup !== undefined && !existing) {
       mkdirSync(dirname(destination), { recursive: true });
-      if (realpathSync(dirname(destination)) !== dirname(destination) || statSync(dirname(destination)).dev !== device)
-        throw Error("destination parent must be on the data device: " + dirname(destination));
-      copyPayload(source, destination, omitted, run);
+      destinationParent(destination, device);
+      if (scratch) {
+        if (lstatSync(seedMarker(destination), { throwIfNoEntry: false }))
+          throw Error("scratch seed destination is missing for marker: " + seedMarker(destination));
+        createDestination(destination);
+      } else copyPayload(source, destination, [], run);
     }
-    if (realpathSync(destination) !== destination || statSync(destination).dev !== device || !lstatSync(destination).isDirectory())
-      throw Error("destination must be a physical data-drive directory: " + destination);
+    assertDestination(destination, device);
+    if (scratch && existing && backup !== undefined) assertSeed(source, destination);
     guards.assertUnused(destination);
-    const counts = verifyCopy(source, destination, omitted, run);
+    const omitted = scratch ? guards.omissions() : [];
+    const counts = scratch && backup !== undefined
+      ? stageScratchCopy(source, destination, omitted, run)
+      : verifyCopy(source, destination, omitted, run);
     guards.quiescent(source, scratch);
     if (backup !== undefined) moveAside(source, sibling, backup, run);
     return { source, destination, fstab, counts };
-  } finally { resource?.close(); }
+  } finally {
+    if (scratchLock !== undefined) closeSync(scratchLock);
+    resource?.close();
+  }
+}
+
+function seed(repo: string, path: string): void {
+  const device = dataDevice();
+  const { source, destination } = seedData({ path, cache, data: DATA, device }, () => liveOmissions(repo, cache, console.log));
+  console.log(`Seeded ${destination} from ${source}. Use --stage nts-scratch --backup BACKUP during the quiet window.`);
 }
 
 function stage(repo: string, path: string, backup?: string): void {
@@ -572,12 +715,13 @@ function main(args: string[]): void {
   if (args.length === 1 && mode === "--help") { process.stdout.write(HELP); return; }
   const repo = sharedCheckout();
   if (args.length <= 1 && mode === "--dry-run") plan(repo);
+  else if (args.length === 2 && mode === "--seed" && value) seed(repo, value);
   else if (args.length === 4 && mode === "--stage" && value && option === "--backup" && backup)
     stage(repo, value, resolve(backup));
   else if (args.length === 2 && mode === "--verify" && value) stage(repo, value);
   else if (args.length === 1 && mode === "--citations") process.stdout.write(JSON.stringify(citations(repo), null, 2) + "\n");
   else if (args.length === 2 && value && mode === "--check-citations") checkCitations(repo, resolve(value));
-  else throw Error("usage: move-data.ts [--help | --dry-run | --stage PATH --backup BACKUP | --verify PATH | --citations | --check-citations FILE]");
+  else throw Error("usage: move-data.ts [--help | --dry-run | --seed nts-scratch | --stage PATH --backup BACKUP | --verify PATH | --citations | --check-citations FILE]");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

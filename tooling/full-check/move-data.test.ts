@@ -12,7 +12,7 @@ import { spawnTest } from "../gate/test-wait.ts";
 import { writeWorkerPresence } from "../landing/pool-presence.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { attachedWorkers, checkCitations, checkLegacyPool, citations, copyPayload, directoryCounts, reportSurvey,
-  scratchOmissions, stageData, verifyCopy } from "./move-data.ts";
+  scratchOmissions, seedData, stageData, verifyCopy } from "./move-data.ts";
 import type { IssueScratchObservations } from "./issue-scratch.ts";
 import { layout } from "./layout.ts";
 import { pinnedGate } from "./measure.ts";
@@ -50,6 +50,8 @@ test("the survey reports three binds and a partial pool measurement without writ
   assert.match(output, /Scratch root: drain attached or unconfirmed pool workers: #900 at /);
   assert.match(output, /nts-900-capture\.timer \(active\)/);
   assert.match(output, /sweep omissions \d+ in 1 folders/);
+  assert.match(output, /Scratch copy: 1 entries to seed after sweep omissions/);
+  assert.match(output, /seed while writers run with --seed 'nts-scratch'/);
   const binds = lines.filter(line => line.includes(" fstab:"));
   assert.equal(binds.length, 3);
   for (const bind of binds) assert.ok(bind.endsWith(` none bind,nofail,x-systemd.requires-mounts-for=${data} 0 0`));
@@ -286,16 +288,165 @@ test("the independent count refuses an extra zero-byte destination entry", t => 
   assert.throws(() => verifyCopy(source, destination), /byte\/entry verification differs/);
 });
 
+function scratchStageFixture(t: TestContext) {
+  const root = testScratch(t, "move-data-scratch-stage");
+  const path = "nts-scratch", cache = join(root, "cache"), data = join(root, "data");
+  const source = join(cache, path), destination = join(data, path), backup = join(root, "backup");
+  mkdirSync(source, { recursive: true });
+  mkdirSync(data);
+  const request = { path, cache, data, device: statSync(data).dev, backup };
+  const guards = { quiescent: () => {}, assertUnused: () => {}, omissions: () => [] };
+  return { root, data, source, destination, backup, request, guards };
+}
+
+test("a live seed leaves the origin intact and the quiet delta reconciles additions, edits and deletions", t => {
+  const f = scratchStageFixture(t);
+  const original = join(f.source, "edit");
+  const removed = join(f.source, "removed");
+  writeFileSync(original, "old");
+  utimesSync(original, stamp, stamp);
+  writeFileSync(removed, "remove");
+  const before = statSync(f.source, { bigint: true });
+  const phases: string[] = [];
+  seedData(f.request, f.guards.omissions, run => (tool, args, codes) => {
+    phases.push(tool);
+    if (tool === "rsync") {
+      assert.deepEqual(codes, [0, 24]);
+      assert.ok(!args.includes("--fsync"));
+      assert.throws(() => stageData(f.request, f.guards), /another scratch move holds the destination parent/);
+    }
+    return run(tool, args, codes);
+  });
+  const after = statSync(f.source, { bigint: true });
+  assert.deepEqual([after.dev, after.ino, after.mtimeNs, after.ctimeNs], [before.dev, before.ino, before.mtimeNs, before.ctimeNs]);
+  assert.deepEqual(readdirSync(f.source).sort(), ["edit", "removed"]);
+  assert.deepEqual(readdirSync(f.destination).sort(), ["edit", "removed"]);
+  assert.equal(readFileSync(original, "utf8"), "old");
+  assert.equal(readFileSync(removed, "utf8"), "remove");
+  assert.equal(existsSync(f.backup), false);
+  const marker = JSON.parse(readFileSync(f.destination + ".move-data-seed", "utf8")) as { source: { path: string } };
+  assert.equal(marker.source.path, f.source);
+
+  writeFileSync(original, "new");
+  utimesSync(original, stamp, stamp);
+  writeFileSync(join(f.source, "added"), "add");
+  renameSync(removed, join(f.root, "removed"));
+  const result = stageData(f.request, f.guards, run => (tool, args, codes) => {
+    if (tool === "rsync") {
+      phases.push(args.includes("--dry-run") ? "verify" : "delta");
+      assert.ok(args.includes("--checksum"));
+      if (!args.includes("--dry-run")) {
+        assert.ok(args.includes("--delete"));
+        assert.ok(!args.includes("--fsync"));
+      }
+    } else phases.push(tool);
+    return run(tool, args, codes);
+  });
+  chmodSync(f.source, 0o700);
+  assert.deepEqual(phases, ["rsync", "sync", "delta", "sync", "verify", "mv", "mv"]);
+  assert.deepEqual(result.counts, { entries: 3n, bytes: 6n });
+  assert.equal(readFileSync(join(f.destination, "edit"), "utf8"), "new");
+  assert.equal(readFileSync(join(f.destination, "added"), "utf8"), "add");
+  assert.equal(existsSync(join(f.destination, "removed")), false);
+  assert.equal(statSync(f.backup, { bigint: true }).ino, before.ino);
+});
+
+test("seed refuses a destination inside its origin before writing anything", t => {
+  const f = scratchStageFixture(t);
+  assert.throws(() => seedData({ ...f.request, data: f.source }, f.guards.omissions), /must be disjoint/);
+  assert.deepEqual(readdirSync(f.source), []);
+});
+
+test("scratch stage refuses an unmarked destination and a seed for a replaced directory", t => {
+  const f = scratchStageFixture(t);
+  mkdirSync(f.destination);
+  const unrelated = join(f.root, "unrelated");
+  writeFileSync(join(f.destination, "partial"), "retain");
+  assert.throws(() => stageData(f.request, f.guards), /staging destination already exists/);
+  assert.equal(readFileSync(join(f.destination, "partial"), "utf8"), "retain");
+  renameSync(f.destination, unrelated);
+  seedData(f.request, f.guards.omissions);
+  renameSync(f.destination, join(f.root, "moved-seed"));
+  renameSync(unrelated, f.destination);
+  assert.throws(() => stageData(f.request, f.guards), /scratch seed marker does not match/);
+  assert.equal(readFileSync(join(f.destination, "partial"), "utf8"), "retain");
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("scratch stage refuses a seed for a replaced origin", t => {
+  const f = scratchStageFixture(t);
+  seedData(f.request, f.guards.omissions);
+  renameSync(f.source, join(f.root, "moved-origin"));
+  mkdirSync(f.source);
+  assert.throws(() => stageData(f.request, f.guards), /scratch seed marker does not match/);
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("a vanished entry is tolerated in seed and status 24 refuses the quiet delta", t => {
+  const f = scratchStageFixture(t);
+  const simulatedExit24: Parameters<typeof seedData>[2] = run => (tool, args, codes = [0]) => {
+    const output = run(tool, args);
+    if (tool === "rsync" && !codes.includes(24)) throw Error("rsync: simulated status 24");
+    return output;
+  };
+  seedData(f.request, f.guards.omissions, simulatedExit24);
+  assert.throws(() => stageData(f.request, f.guards, simulatedExit24), /rsync: simulated status 24/);
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("checksum verification refuses a single corruption after the quiet delta", t => {
+  const f = scratchStageFixture(t);
+  const original = join(f.source, "file"), staged = join(f.destination, "file");
+  writeFileSync(original, "abc");
+  utimesSync(original, stamp, stamp);
+  seedData(f.request, f.guards.omissions);
+  let transfers = 0;
+  assert.throws(() => stageData(f.request, f.guards, run => (tool, args, codes) => {
+    const output = run(tool, args, codes);
+    if (tool === "rsync" && !args.includes("--dry-run") && ++transfers === 1) {
+      writeFileSync(staged, "abd");
+      utimesSync(staged, stamp, stamp);
+    }
+    return output;
+  }), /checksum verification differs/);
+  assert.equal(transfers, 1);
+  assert.equal(statSync(staged).mtimeMs, statSync(original).mtimeMs);
+  assert.deepEqual(directoryCounts(f.source), directoryCounts(f.destination));
+  assert.equal(readFileSync(original, "utf8"), "abc");
+  assert.equal(readFileSync(staged, "utf8"), "abd");
+  assert.equal(existsSync(f.backup), false);
+});
+
+test("scratch stage refuses an extra hard link left over from the seed", t => {
+  const f = scratchStageFixture(t);
+  const original = join(f.source, "file"), linked = join(f.source, "linked");
+  writeFileSync(original, "abc");
+  utimesSync(original, stamp, stamp);
+  linkSync(original, linked);
+  seedData(f.request, f.guards.omissions);
+  renameSync(linked, join(f.root, "old-link"));
+  writeFileSync(linked, "abc");
+  utimesSync(linked, stamp, stamp);
+  assert.throws(() => stageData(f.request, f.guards), /hard-link verification differs/);
+  assert.equal(existsSync(f.backup), false);
+});
+
 test("sweep judgments omit only eligible top-level folders from the verified scratch copy", t => {
   const root = testScratch(t, "move-data-sweep");
   const cache = join(root, "cache"), data = join(root, "data"), path = "nts-scratch";
   const source = join(cache, path), destination = join(data, path), backup = join(root, "backup");
   mkdirSync(data);
   const day = 86_400_000, now = Date.parse("2026-11-30T12:00:00Z");
+  const settled = (now - 10 * day) / 1000;
   for (const name of ["900", "901", "902", "other", "other/900"]) {
     const path = join(source, name);
     mkdirSync(path, { recursive: true });
-    utimesSync(path, (now - 10 * day) / 1000, (now - 10 * day) / 1000);
+    if (name === "900") {
+      const payload = join(path, "payload");
+      writeFileSync(payload, "payload");
+      utimesSync(payload, settled, settled);
+    }
+    utimesSync(path, settled, settled);
   }
   const observe: IssueScratchObservations = {
     main: () => new Map([["nts-scratch/901", "cited on main"]]),
@@ -307,11 +458,17 @@ test("sweep judgments omit only eligible top-level folders from the verified scr
   const omitted = scratchOmissions(source, { now, display: path => path, open: [], observe,
     openIssues: () => [], readOpenIssues: () => [] }).map(row => row.name);
   assert.deepEqual(omitted, ["900"]);
+  const request = { path, cache, data, device: statSync(data).dev };
+  seedData(request, () => []);
+  const omissions = () => omitted;
+  assert.throws(() => stageData(request, { quiescent() {}, assertUnused() {}, omissions }),
+    /byte\/entry verification differs \(0\/5 vs 7\/7\)/);
+  assert.equal(readFileSync(join(destination, "900", "payload"), "utf8"), "payload");
   let checks = 0;
-  const result = stageData({ path, cache, data, device: statSync(data).dev, backup }, {
+  const result = stageData({ ...request, backup }, {
     quiescent(origin, scratch) { assert.equal(origin, source); assert.ok(scratch); checks++; },
     assertUnused() {},
-    omissions: () => omitted,
+    omissions,
   });
   try {
     assert.equal(statSync(source).mode & 0o777, 0);
