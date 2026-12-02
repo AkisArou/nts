@@ -1141,7 +1141,7 @@ impl Summaries<'_, '_> {
                 .probe
                 .children(at)
                 .last()
-                .and_then(|member| self.probe.node(*member).symbol)
+                .and_then(|member| self.probe.access_member_symbol(at, *member))
         {
             self.function_values(at, self.probe.denoted_symbol(symbol), into);
         }

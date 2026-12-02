@@ -348,15 +348,23 @@ impl<'p> Node<'p> {
     pub fn checked_member(self) -> Option<Symbol<'p>> {
         use tsrs_ast::Kind;
 
-        if self.native.parent()?.kind() == Kind::ElementAccessExpression
-            && !matches!(
-                self.native.kind(),
-                Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral | Kind::NumericLiteral
-            )
-        {
-            return None;
+        let access = self.native.parent()?;
+        if access.kind() != Kind::ElementAccessExpression {
+            return self.symbol();
         }
-        self.symbol()
+        let file = self.source_file();
+        let member = file.with_checker(|checker| {
+            let key = checker.get_type_at_location(self.native);
+            if !tsrs_checker::is_type_usable_as_property_name_exported(key) {
+                return None;
+            }
+            let receiver = checker.get_type_at_location(access.expression()?);
+            checker.get_property_of_type_exported(
+                receiver,
+                &tsrs_checker::get_property_name_from_type_exported(key),
+            )
+        })?;
+        Some(Symbol::new(member, file))
     }
 
     #[must_use]
@@ -505,18 +513,22 @@ impl<'p> Symbol<'p> {
         }
     }
 
-    fn const_alias_target(self) -> Option<Self> {
+    fn const_initializer(self) -> Option<P<tsrs_ast::Node>> {
         use tsrs_ast::{Kind, OuterExpressionKinds, skip_outer_expressions};
 
         let declaration = self.native.value_declaration()?;
         if declaration.kind() != Kind::VariableDeclaration || !tsrs_ast::is_var_const(declaration) {
             return None;
         }
-        let initializer = skip_outer_expressions(
+        Some(skip_outer_expressions(
             declaration.initializer()?,
             OuterExpressionKinds::Parentheses | OuterExpressionKinds::Assertions,
-        );
-        if initializer.kind() != Kind::Identifier {
+        ))
+    }
+
+    fn const_alias_target(self) -> Option<Self> {
+        let initializer = self.const_initializer()?;
+        if initializer.kind() != tsrs_ast::Kind::Identifier {
             return None;
         }
         self.file.node_view(initializer)?.symbol()
@@ -544,11 +556,15 @@ impl<'p> Symbol<'p> {
         use tsrs_ast::Kind;
 
         let owner = self.runtime_member_owner()?;
-        let class = owner.declarations().any(|declaration| {
+        let class_declaration = owner.declarations().any(|declaration| {
             declaration.native.kind() == Kind::ClassDeclaration
                 && (declaration.value_declaration() == Some(true)
                     || declaration.source_file().is_default_library())
         });
+        let class_expression = owner
+            .const_initializer()
+            .filter(|initializer| initializer.kind() == Kind::ClassExpression);
+        let class = class_declaration || class_expression.is_some();
         let namespace = owner.classification().module
             && owner.declarations().any(|declaration| {
                 declaration.native.kind() == Kind::SourceFile
@@ -558,14 +574,23 @@ impl<'p> Symbol<'p> {
         if !class && !namespace {
             return None;
         }
-        let property = owner.file.with_checker(|checker| {
-            let ty = checker.get_type_of_symbol_exported(owner.native);
-            checker.get_property_of_type_exported(ty, checked.native.name())
+        let (property, class_owner) = owner.file.with_checker(|checker| {
+            let (ty, class_owner) = if let Some(expression) = class_expression {
+                let ty = checker.get_type_at_location(expression);
+                (ty, ty.symbol())
+            } else {
+                (
+                    checker.get_type_of_symbol_exported(owner.native),
+                    Some(owner.native),
+                )
+            };
+            let property = checker.get_property_of_type_exported(ty, checked.native.name())?;
+            Some((property, class_owner))
         })?;
         let member = Self::new(property, owner.file);
         if class && member.is_static_member() {
             // An inherited data write can create a property on the receiver.
-            if write && property.parent() != Some(owner.native) {
+            if write && (class_owner.is_none() || property.parent() != class_owner) {
                 return None;
             }
             Some((AmbientMemberKind::Static, member))

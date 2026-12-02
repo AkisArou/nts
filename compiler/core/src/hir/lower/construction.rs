@@ -140,6 +140,14 @@ impl FuncBuilder<'_> {
         member.target.map(|_| member.kind)
     }
 
+    pub(super) fn access_member_symbol(&self, access: NodeId, key: NodeId) -> Option<SymbolId> {
+        self.snapshot
+            .ambient_members
+            .get(&access)
+            .and_then(|member| member.target)
+            .or_else(|| self.node(key).symbol)
+    }
+
     pub(super) fn check_ambient_value(&self, at: NodeId) -> Result<(), Diagnostic> {
         use nts_semantic_schema::AmbientAccess;
 
@@ -714,6 +722,41 @@ impl FuncBuilder<'_> {
             class = next;
         }
         true
+    }
+
+    pub(super) fn ambient_heritage_operand(&self, class: NodeId) -> Option<NodeId> {
+        if self.snapshot.ambient_values.is_empty() {
+            return None;
+        }
+        let operand = self.extends_operand(class)?;
+        self.value_receiver_chain(operand)
+            .any(|node| self.snapshot.ambient_values.contains_key(&node))
+            .then_some(operand)
+    }
+
+    /// Definition reads the heritage before any static element can run.
+    /// A checked type alone cannot authorize an erased constructor operand.
+    pub(super) fn lower_ambient_heritage(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        let Some(operand) = self.ambient_heritage_operand(class) else {
+            return Ok(());
+        };
+        self.check_ambient_value_root(operand)?;
+        let reference = self
+            .referenced_value(operand)
+            .filter(|reference| {
+                self.checked_global_identity(reference.symbol).is_some()
+                    || self
+                        .referenced_declaration(reference.symbol)
+                        .is_some_and(|at| self.kind_of(at).is_some_and(declares_a_class))
+            })
+            .filter(|_| self.bases_are_what_they_reference(class))
+            .ok_or_else(|| {
+                self.unsupported(
+                    operand,
+                    "an erased ambient heritage operand without the checked runtime base",
+                )
+            })?;
+        self.read_constructor_binding(self.through_assertions(operand), &reference)
     }
 
     /// Whether `callee` references the class whose constructor `constructor`

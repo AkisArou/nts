@@ -712,8 +712,12 @@ impl FuncBuilder<'_> {
         classes.dedup();
 
         let value = self.lower_expression(lhs)?;
+        // The layout answers the test, but the RHS is still an evaluated read.
+        if let Some(reference) = self.referenced_value(rhs) {
+            self.read_constructor_binding(self.through_assertions(rhs), &reference)?;
+        }
         let origin = self.origin(id);
-        // Erased first, whatever it arrived as. The operation asks an object
+        // The operation asks an object
         // for its class, and a value that might not be an object has to say so
         // -- which is what a tag is. An erase of something already known to be
         // an object is one inline word.

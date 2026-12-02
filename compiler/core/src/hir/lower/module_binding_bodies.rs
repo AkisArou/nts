@@ -226,10 +226,27 @@ impl FuncBuilder<'_> {
     pub(super) fn check_class_binding(&mut self, at: NodeId) -> Result<(), Diagnostic> {
         let at = self.through_assertions(at);
         if self.ambient_member_kind(at).is_some() {
-            let receiver = self.value_receiver_chain(at).last().unwrap_or(at);
+            let chain: Vec<_> = self.value_receiver_chain(at).collect();
+            let receiver = chain.last().copied().unwrap_or(at);
             if let Some(reference) = self.referenced_value(receiver) {
-                return self.read_constructor_binding(receiver, &reference);
+                self.read_constructor_binding(receiver, &reference)?;
             }
+            for access in chain.into_iter().rev() {
+                if self.kind_of(access) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+                    && let Some(key) = self.children(access).last().copied()
+                    && !matches!(
+                        self.kind_of(key),
+                        Some(
+                            syntax::STRING_LITERAL
+                                | syntax::NUMERIC_LITERAL
+                                | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
+                        )
+                    )
+                {
+                    self.lower_expression(key)?;
+                }
+            }
+            return Ok(());
         }
         let at = if matches!(
             self.kind_of(at),
@@ -476,6 +493,7 @@ impl FuncBuilder<'_> {
     /// which is what makes a static field's storage indistinguishable from a
     /// module-scope `const`'s everywhere downstream.
     pub(super) fn lower_static_fields(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        self.lower_ambient_heritage(class)?;
         if let Some(member) = self.member_named_at_run_time(class) {
             return Err(self.unsupported(member, "a member whose name the program computes"));
         }

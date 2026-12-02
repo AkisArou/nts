@@ -459,7 +459,12 @@ impl FuncBuilder<'_> {
             ));
         };
         if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace) {
-            return self.lower_identifier(*member);
+            if self.kind_of(id) == Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+                return self.lower_identifier(*member);
+            }
+            if let Some(symbol) = self.node(id).symbol {
+                return self.lower_named_value(id, symbol);
+            }
         }
         // **`super.accessor`**, which is a call and not a slot.
         //
@@ -532,7 +537,7 @@ impl FuncBuilder<'_> {
         // through sent it back to "a class used as a value" -- a message about
         // a construct the read never wanted, which is the thing this arm exists
         // to stop saying.
-        if let Some(symbol) = self.node(*member).symbol
+        if let Some(symbol) = self.access_member_symbol(id, *member)
             && is_static_member_symbol(self.snapshot, symbol)
         {
             if let Some(reason) = self.module.unsupported.get(&symbol.0) {

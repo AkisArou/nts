@@ -31,7 +31,7 @@ impl FuncBuilder<'_> {
         object: NodeId,
         member: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
-        let symbol = self.node(member).symbol?;
+        let symbol = self.access_member_symbol(id, member)?;
         let declaration = self
             .snapshot
             .symbols
@@ -48,7 +48,7 @@ impl FuncBuilder<'_> {
             self.qualified_class_name(object)
                 .or_else(|| self.declaring_class_name(declaration))?
         };
-        let name = MemberKey::get(self.property_key(member)?).emitted_name();
+        let name = MemberKey::get(self.member_key(declaration)?).emitted_name();
         let Some(ty) = self.type_of(id) else {
             return Some(Err(self.unrepresentable(id, "a static accessor")));
         };
@@ -732,7 +732,7 @@ impl FuncBuilder<'_> {
     /// the member's symbol.
     fn setter_parameter(&self, access: NodeId) -> Option<NodeId> {
         let member = self.children(access).into_iter().last()?;
-        let symbol = self.node(member).symbol?;
+        let symbol = self.access_member_symbol(access, member)?;
         let declaration = self
             .snapshot
             .symbols
@@ -1054,7 +1054,8 @@ impl FuncBuilder<'_> {
         object: NodeId,
         member: NodeId,
     ) -> Option<Place> {
-        let symbol = self.node(member).symbol?;
+        let access = self.node(member).parent?;
+        let symbol = self.access_member_symbol(access, member)?;
         // **`static`, and asked about the symbol before anything else.** Without
         // this the walk below finds any `set`, so an *instance* setter took the
         // static path and was emitted as a direct call to `Class.set value` --
@@ -1071,10 +1072,15 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .find(|at| self.kind_of(*at) == Some(syntax::SET_ACCESSOR))?;
-        let owner = self
-            .qualified_class_name(object)
-            .or_else(|| self.declaring_class_name(declaration))?;
-        let key = self.property_key(member)?;
+        let owner = if self.ambient_member_kind(access)
+            == Some(nts_semantic_schema::AmbientMemberKind::Static)
+        {
+            self.declaring_class_name(declaration)?
+        } else {
+            self.qualified_class_name(object)
+                .or_else(|| self.declaring_class_name(declaration))?
+        };
+        let key = self.member_key(declaration)?;
         let setter = MemberKey::set(key.clone()).emitted_name();
         let getter = MemberKey::get(key).emitted_name();
         let declares_a_getter = self

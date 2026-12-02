@@ -4,8 +4,9 @@ use nts_frontend_tsrs::{
     AmbientReference, InternalName, JsString, Symbol, SymbolClassification, SymbolName,
 };
 use nts_semantic_schema::{
-    AmbientAccess, AmbientGlobal, AmbientMember, AmbientValue, Library, NodeId, PropertyKey,
-    SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration, ValueProvenance,
+    AmbientAccess, AmbientGlobal, AmbientMember, AmbientValue, Library, NodeId, NodeKind,
+    PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration,
+    ValueProvenance, syntax,
 };
 
 use super::{Capture, PathRole, arena_index};
@@ -199,8 +200,7 @@ impl<'p> Capture<'p, '_> {
         // All ordinary symbols have been captured. A projected member now
         // supplies the same identity to reachability and every lowering path.
         for (access, key, kind, target) in members {
-            let (Some(&access), Some(&key)) = (self.nodes.get(&access), self.nodes.get(&key))
-            else {
+            let Some(&access) = self.nodes.get(&access) else {
                 continue;
             };
             let target = target
@@ -208,7 +208,14 @@ impl<'p> Capture<'p, '_> {
                 .transpose()?;
             if let Some(target) = target {
                 self.snapshot.nodes[access.0 as usize].symbol = Some(target);
-                self.snapshot.nodes[key.0 as usize].symbol = Some(target);
+                // A bracket expression keeps its own binding and is evaluated
+                // before the projected access. A dot name belongs to the access.
+                if self.snapshot.nodes[access.0 as usize].kind
+                    == NodeKind::Syntax(syntax::PROPERTY_ACCESS_EXPRESSION)
+                    && let Some(&key) = self.nodes.get(&key)
+                {
+                    self.snapshot.nodes[key.0 as usize].symbol = Some(target);
+                }
             }
             self.snapshot
                 .ambient_members

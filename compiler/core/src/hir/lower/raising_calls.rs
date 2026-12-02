@@ -1008,6 +1008,14 @@ impl FuncBuilder<'_> {
         ) {
             return Vec::new();
         }
+        if let Some(member) = self.snapshot.ambient_members.get(&node) {
+            return member
+                .target
+                .map(|symbol| symbol.0)
+                .filter(|symbol| self.accessor_declarations_of(*symbol).next().is_some())
+                .into_iter()
+                .collect();
+        }
         if let Some((receiver, key)) = self.member_access_key(node)
             && let Some(ty) = self.snapshot.node_types.get(&receiver)
             && let Some(symbols) = self.accessor_symbols_declared_on(*ty, &key)

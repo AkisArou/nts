@@ -199,8 +199,8 @@ pub struct SemanticSnapshot {
     pub nodes: Vec<NodeRecord>,
     /// The exceptional value references whose checker binding is erased.
     pub ambient_values: std::collections::BTreeMap<NodeId, AmbientValue>,
-    /// Direct member accesses through erased ambient receivers. A resolved
-    /// access names the runtime member in both the access and member node.
+    /// Direct member accesses through erased ambient receivers. The access
+    /// names the runtime member. A bracket key keeps its own expression symbol.
     pub ambient_members: std::collections::BTreeMap<NodeId, AmbientMember>,
     /// Index signatures of a type — `[key: string]: T`.
     ///
@@ -1688,12 +1688,13 @@ impl SemanticSnapshot {
                 )
             ) || member.target.is_some_and(|symbol| {
                 node.symbol != Some(symbol)
-                    || node
-                        .children
-                        .last()
-                        .and_then(|key| self.nodes.get(key.0 as usize))
-                        .and_then(|key| key.symbol)
-                        != Some(symbol)
+                    || (node.kind == NodeKind::Syntax(crate::syntax::PROPERTY_ACCESS_EXPRESSION)
+                        && node
+                            .children
+                            .last()
+                            .and_then(|key| self.nodes.get(key.0 as usize))
+                            .and_then(|key| key.symbol)
+                            != Some(symbol))
             }) {
                 return Err(SnapshotError::Project(
                     "invalid ambient member access".into(),

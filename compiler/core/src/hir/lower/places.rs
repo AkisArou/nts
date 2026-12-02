@@ -359,7 +359,7 @@ impl FuncBuilder<'_> {
         if let Err(diagnostic) = self.check_class_binding(target) {
             return Some(Err(diagnostic));
         }
-        let symbol = self.node(member).symbol?;
+        let symbol = self.access_member_symbol(target, member)?;
         if !is_static_member_symbol(self.snapshot, symbol) {
             return None;
         }

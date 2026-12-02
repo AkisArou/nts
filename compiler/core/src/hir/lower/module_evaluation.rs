@@ -185,6 +185,35 @@ fn carries_code(probe: &FuncBuilder, id: NodeId) -> bool {
     })
 }
 
+/// Namespace bodies are evaluated in declaration order. Their flattened
+/// declarations normally need no statement, but an erased heritage operand
+/// still reads its actual binding when the class is defined.
+fn ambient_heritage_in_namespace(probe: &FuncBuilder, namespace: NodeId, into: &mut Vec<NodeId>) {
+    if probe.node(namespace).flags & syntax::NODE_FLAGS_AMBIENT != 0 {
+        return;
+    }
+    let Some([_, _, Some(body)]) = probe.child_slots::<3>(namespace) else {
+        return;
+    };
+    if probe.kind_of(body) == Some(syntax::MODULE_DECLARATION) {
+        ambient_heritage_in_namespace(probe, body, into);
+        return;
+    }
+    for statement in probe.children(body) {
+        match probe.kind_of(statement) {
+            Some(syntax::MODULE_DECLARATION) => {
+                ambient_heritage_in_namespace(probe, statement, into);
+            }
+            Some(syntax::CLASS_DECLARATION)
+                if probe.ambient_heritage_operand(statement).is_some() =>
+            {
+                into.push(statement);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The eager modules' statements in evaluation order, for `module#init`; and
 /// each lazy module's own, for its `#evaluate`.
 type ModuleStatements = (
@@ -233,7 +262,9 @@ pub(super) fn module_statements(
             if probe.is_source_import(child)
                 || is_module_statement(kind)
                 || runs_a_static_initializer(&probe, child)
-                || (kind == syntax::CLASS_DECLARATION && initialization.guards_declaration(child))
+                || (kind == syntax::CLASS_DECLARATION
+                    && (initialization.guards_declaration(child)
+                        || probe.ambient_heritage_operand(child).is_some()))
             {
                 per_module[at].push(child);
             } else if !is_module_declaration(kind) && carries_code(&probe, child) {
@@ -248,6 +279,9 @@ pub(super) fn module_statements(
                         spell(kind, "a module-scope construct")
                     ),
                 ));
+            }
+            if kind == syntax::MODULE_DECLARATION && !snapshot.ambient_values.is_empty() {
+                ambient_heritage_in_namespace(&probe, child, &mut per_module[at]);
             }
         }
     }
@@ -1091,11 +1125,8 @@ impl FuncBuilder<'_> {
         if self.kind_of(statement) == Some(syntax::VARIABLE_STATEMENT) {
             return self.lower_module_binding(statement, refused);
         }
-        // A class evaluates its `static` initializers here and nothing
-        // else; `lower_statement` has no arm for one and refuses. The
-        // `retain` pre-pass has the same branch, and having it in only one of
-        // the two is why the first attempt reported "a `class declaration` is
-        // not supported" from the emitter it had not been added to.
+        // The class definition checks heritage before running its static
+        // elements. Mark the outer binding ready only after that succeeds.
         if self.kind_of(statement) == Some(syntax::CLASS_DECLARATION) {
             self.lower_static_fields(statement)?;
             if let Some(symbol) = self
