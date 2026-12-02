@@ -2817,6 +2817,21 @@ fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
     }
     resized.extend(opaque);
 
+    // A resize of an object with no allocation site resizes something the
+    // outside handed in: a host-invoked closure's captures, an entry's
+    // argument, whatever the universal outside object holds. The program's
+    // arrays that can be such a thing are the ones exposed to the outside,
+    // which the graph opened. `setTimeout(() => values.push(v))` resizes
+    // `values` only through the timer callback's own entry, where the
+    // capture arrives as an outside object, so without this the array kept
+    // its fixed form and the callback's growable access failed its cast.
+    if resized
+        .iter()
+        .any(|&object| graph.objects[object].site.is_none())
+    {
+        resized.extend((0..graph.objects.len()).filter(|&object| graph.objects[object].open));
+    }
+
     resized
 }
 
