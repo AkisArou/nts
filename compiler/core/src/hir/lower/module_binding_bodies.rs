@@ -225,24 +225,17 @@ impl FuncBuilder<'_> {
     /// the class binding. Its readiness check cannot vanish with that object.
     pub(super) fn check_class_binding(&mut self, at: NodeId) -> Result<(), Diagnostic> {
         let at = self.through_assertions(at);
-        if self.ambient_member_kind(at).is_some() {
+        if self.ambient_member_kind(at).is_some()
+            || self.ambient_key_namespace_export(at).is_some()
+            || self.ambient_key_class_receiver(at).is_some()
+        {
             let chain: Vec<_> = self.value_receiver_chain(at).collect();
             let receiver = chain.last().copied().unwrap_or(at);
             if let Some(reference) = self.referenced_value(receiver) {
                 self.read_constructor_binding(receiver, &reference)?;
             }
             for access in chain.into_iter().rev() {
-                if self.kind_of(access) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
-                    && let Some(key) = self.children(access).last().copied()
-                    && !matches!(
-                        self.kind_of(key),
-                        Some(
-                            syntax::STRING_LITERAL
-                                | syntax::NUMERIC_LITERAL
-                                | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
-                        )
-                    )
-                {
+                if let Some(key) = self.computed_member_key(access) {
                     self.lower_expression(key)?;
                 }
             }

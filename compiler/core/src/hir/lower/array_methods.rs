@@ -178,6 +178,7 @@ impl FuncBuilder<'_> {
             return Ok(name);
         }
         if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+            || self.ambient_key_namespace_export(id).is_some()
             || self.names_a_property(id)
         {
             return self.lower_property_access(id);

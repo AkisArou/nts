@@ -8,6 +8,7 @@ use nts_semantic_schema::{
     PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration,
     ValueProvenance, syntax,
 };
+use rustc_hash::FxHashSet;
 
 use super::{Capture, PathRole, arena_index};
 
@@ -221,6 +222,7 @@ impl<'p> Capture<'p, '_> {
                 .ambient_members
                 .insert(access, AmbientMember { kind, target });
         }
+        self.capture_ambient_key_members()?;
         for index in 0..self.files.len() {
             let (file, root) = self.files[index];
             if let Some(symbol) = file.module_symbol() {
@@ -235,6 +237,36 @@ impl<'p> Capture<'p, '_> {
             }
         }
         self.resolve_symbol_edges()
+    }
+
+    /// An ambient read in a key still belongs to that expression. Record the
+    /// independently checked member on the access, as for a dot name. The
+    /// receiver has no ambient redirection in this case.
+    fn capture_ambient_key_members(&mut self) -> Result<(), SnapshotError> {
+        let mut accesses = FxHashSet::default();
+        for &reference in self.snapshot.ambient_values.keys() {
+            let mut child = reference;
+            while let Some(parent) = self.snapshot.nodes[child.0 as usize].parent {
+                let record = &self.snapshot.nodes[parent.0 as usize];
+                if record.kind == NodeKind::Syntax(syntax::ELEMENT_ACCESS_EXPRESSION)
+                    && record.children.last() == Some(&child)
+                    && !self.snapshot.ambient_members.contains_key(&parent)
+                {
+                    accesses.insert((parent, child));
+                }
+                child = parent;
+            }
+        }
+        let mut accesses: Vec<_> = accesses.into_iter().collect();
+        accesses.sort_unstable();
+        for (access, key) in accesses {
+            if let Some(member) =
+                self.native_nodes[key.0 as usize].and_then(nts_frontend_tsrs::Node::checked_member)
+            {
+                self.snapshot.nodes[access.0 as usize].symbol = Some(self.intern_symbol(member)?);
+            }
+        }
+        Ok(())
     }
 
     /// The existing arena worklist also drains symbols discovered by type

@@ -350,6 +350,16 @@ impl FuncBuilder<'_> {
                 .contains(nts_semantic_schema::DeclarationModifiers::STATIC)
             && let Some(class_name) = self.declaring_class_name(callee)
         {
+            let access = self.through_assertions(callee_node);
+            if self.ambient_in_member_key(access)
+                && self.ambient_member_kind(access).is_none()
+                && self.ambient_key_class_receiver(access).is_none()
+            {
+                return Err(self.unsupported(
+                    access,
+                    "a static call through an erased ambient key without a named class receiver",
+                ));
+            }
             return self.lower_static_call(id, &class_name, callee, &arguments);
         }
 
@@ -374,6 +384,9 @@ impl FuncBuilder<'_> {
         // so this is a call to the function, as `Parse(x)` would be.
         let in_namespace = self.ambient_member_kind(self.through_assertions(callee_node))
             == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+            || self
+                .ambient_key_namespace_export(self.through_assertions(callee_node))
+                .is_some()
             || target
                 .callee
                 .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))

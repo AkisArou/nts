@@ -466,6 +466,9 @@ impl FuncBuilder<'_> {
                 return self.lower_named_value(id, symbol);
             }
         }
+        if let Some(symbol) = self.ambient_key_namespace_export(id) {
+            return self.lower_named_value(id, symbol);
+        }
         // **`super.accessor`**, which is a call and not a slot.
         //
         // `super.m()` and `super.field` were already answered -- the first by

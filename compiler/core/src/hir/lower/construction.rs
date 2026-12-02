@@ -155,11 +155,86 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn access_member_symbol(&self, access: NodeId, key: NodeId) -> Option<SymbolId> {
-        self.snapshot
-            .ambient_members
-            .get(&access)
-            .and_then(|member| member.target)
-            .or_else(|| self.node(key).symbol)
+        if let Some(member) = self.snapshot.ambient_members.get(&access) {
+            return member.target;
+        }
+        if self.ambient_in_member_key(access) {
+            self.ambient_key_class_receiver(access)?;
+            return self.node(access).symbol;
+        }
+        self.node(key).symbol
+    }
+
+    pub(super) fn ambient_key_class_receiver(&self, access: NodeId) -> Option<NodeId> {
+        if !self.ambient_in_member_key(access) {
+            return None;
+        }
+        let receiver = *self.children(access).first()?;
+        if self.kind_of(receiver) != Some(syntax::IDENTIFIER) {
+            return None;
+        }
+        let symbol = self.denoted_symbol(self.node(receiver).symbol?);
+        let declaration = self.referenced_declaration(symbol)?;
+        (self.kind_of(declaration) == Some(syntax::CLASS_DECLARATION)).then_some(declaration)
+    }
+
+    fn checked_member_symbol(&self, access: NodeId) -> Option<SymbolId> {
+        let (receiver, key) = self.member_access_key(access)?;
+        let ty = *self.snapshot.node_types.get(&receiver)?;
+        let declaration = self.member_declaration(ty, &key)?;
+        self.node(self.name_node(declaration)?).symbol
+    }
+
+    /// A named namespace provides its export directly. A structural namespace
+    /// type on an arbitrary expression does not establish that identity.
+    fn namespace_export_symbol(&self, access: NodeId) -> Option<SymbolId> {
+        if let Some(member) = self.snapshot.ambient_members.get(&access) {
+            return (member.kind == AmbientMemberKind::Namespace)
+                .then_some(member.target)
+                .flatten();
+        }
+        let (receiver, _) = self.member_access_key(access)?;
+        if self.kind_of(receiver) == Some(syntax::IDENTIFIER)
+            && (self.names_a_namespace(receiver) || self.denotes_a_module(receiver))
+        {
+            return self
+                .node(access)
+                .symbol
+                .or_else(|| self.checked_member_symbol(access));
+        }
+        None
+    }
+
+    pub(super) fn ambient_key_namespace_export(&self, access: NodeId) -> Option<SymbolId> {
+        self.ambient_in_member_key(access)
+            .then(|| self.namespace_export_symbol(access))
+            .flatten()
+    }
+
+    pub(super) fn computed_member_key(&self, access: NodeId) -> Option<NodeId> {
+        if self.kind_of(access) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            return None;
+        }
+        let children = self.children(access);
+        let [_, key] = children.as_slice() else {
+            return None;
+        };
+        (!matches!(
+            self.kind_of(*key),
+            Some(
+                syntax::STRING_LITERAL
+                    | syntax::NUMERIC_LITERAL
+                    | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
+            )
+        ))
+        .then_some(*key)
+    }
+
+    pub(super) fn ambient_in_member_key(&self, access: NodeId) -> bool {
+        !self.snapshot.ambient_values.is_empty()
+            && self
+                .computed_member_key(access)
+                .is_some_and(|key| self.ambient_in_operand(key).is_some())
     }
 
     pub(super) fn check_ambient_value(&self, at: NodeId) -> Result<(), Diagnostic> {
@@ -813,23 +888,16 @@ impl FuncBuilder<'_> {
             }
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
                 let children = self.children(at);
-                let [object, member] = children.as_slice() else {
+                let [object, _] = children.as_slice() else {
                     return Err(unsupported("a member without a receiver and key"));
                 };
                 let receiver = self.constructor_operand_reference(*object, position)?;
-                let Some(symbol) = self
-                    .snapshot
-                    .ambient_members
-                    .get(&at)
-                    .filter(|member| member.kind == AmbientMemberKind::Namespace)
-                    .and_then(|member| member.target)
-                else {
+                let Some(symbol) = self.namespace_export_symbol(at) else {
                     return Err(unsupported(
                         "a member without an authenticated namespace export",
                     ));
                 };
-                let key = (self.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION))
-                    .then_some(*member);
+                let key = self.computed_member_key(at);
                 (
                     self.reference_from_symbol(symbol),
                     Some(Box::new(receiver)),
@@ -869,19 +937,18 @@ impl FuncBuilder<'_> {
         if let Some(receiver) = &operand.receiver {
             self.read_ambient_constructor_operand(receiver)?;
         }
-        if let Some(key) = operand.key
-            && !matches!(
-                self.kind_of(key),
-                Some(
-                    syntax::STRING_LITERAL
-                        | syntax::NUMERIC_LITERAL
-                        | syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL
-                )
-            )
-        {
+        if let Some(key) = operand.key {
             self.lower_expression(key)?;
         }
         self.read_constructor_binding(operand.at, &operand.reference)
+    }
+
+    /// A tag with a computed qualification needs the same evaluated reference
+    /// as a qualified constructor. Its checked function comes after those reads.
+    pub(super) fn read_computed_tag(&mut self, tag: NodeId) -> Result<Option<NodeId>, Diagnostic> {
+        let operand = self.constructor_operand_reference(tag, "a computed template tag")?;
+        self.read_ambient_constructor_operand(&operand)?;
+        Ok(self.referenced_declaration(operand.reference.symbol))
     }
 
     pub(super) fn source_constructor_class(&self, reference: &ReferencedValue) -> Option<u32> {

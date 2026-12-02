@@ -65,11 +65,22 @@ impl FuncBuilder<'_> {
         let (tag, template) = (*tag, *template);
         self.check_value_identity(tag)?;
         let bare = self.through_assertions(tag);
-        let tag = if self.snapshot.ambient_values.contains_key(&bare) {
+        let computed = self
+            .value_receiver_chain(bare)
+            .any(|access| self.computed_member_key(access).is_some());
+        let tag = if computed || self.snapshot.ambient_values.contains_key(&bare) {
             bare
         } else {
             tag
         };
+        let computed_declaration = if computed {
+            Some(self.read_computed_tag(tag)?)
+        } else {
+            None
+        };
+        if !computed && self.ambient_member_kind(bare).is_some() {
+            self.check_class_binding(bare)?;
+        }
         self.a_raising_body_carries_this_call(id)?;
         let target = self
             .snapshot
@@ -77,8 +88,9 @@ impl FuncBuilder<'_> {
             .get(&id)
             .copied()
             .ok_or_else(|| self.unresolved_call(id))?;
-        let declaration = self
-            .direct_callee(target.callee, tag)
+        let declaration =
+            computed_declaration.unwrap_or_else(|| self.direct_callee(target.callee, tag));
+        let declaration = declaration
             .filter(|declaration| {
                 self.kind_of(*declaration) == Some(syntax::FUNCTION_DECLARATION)
                     && self.defines(*declaration)
