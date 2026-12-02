@@ -89,18 +89,21 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
             array,
             index,
             guards_hold,
+            read_before,
         } = access;
-        if !provably_in_bounds(
-            func,
-            analysis,
-            lengths,
-            &least,
-            &readers,
-            at,
-            array,
-            index,
-            guards_hold,
-        ) {
+        if !read_before
+            && !provably_in_bounds(
+                func,
+                analysis,
+                lengths,
+                &least,
+                &readers,
+                at,
+                array,
+                index,
+                guards_hold,
+            )
+        {
             continue;
         }
         match &mut func.values[value.0 as usize].kind {
@@ -138,14 +141,16 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
     removed
 }
 
-/// A checked array or string access, where it is, and whether the guards
-/// that let control into its block still hold there.
+/// A checked array or string access, where it is, whether the guards
+/// that let control into its block still hold there, and whether a read of
+/// the same slot has already proven it on every path ([`read_slots`]).
 struct Access {
     at: BlockId,
     value: ValueId,
     array: ValueId,
     index: ValueId,
     guards_hold: bool,
+    read_before: bool,
 }
 
 /// Every checked access in `func`, in block order.
@@ -157,12 +162,15 @@ struct Access {
 /// or resize its buffer, which no array-length question asks.
 fn checked_accesses(func: &Func, growable: bool) -> Vec<Access> {
     let mut accesses = Vec::new();
+    let mut read = read_slots(func);
     for (index, block) in func.blocks.iter().enumerate() {
         let at = BlockId(u32::try_from(index).unwrap_or(0));
         let mut moved = false;
+        let mut slots = read[index].take().unwrap_or_default();
         for value in &block.ops {
             if may_move_a_length(&func.values[value.0 as usize].kind) {
                 moved = true;
+                slots.clear();
                 continue;
             }
             let (OpKind::ArrayGet {
@@ -194,10 +202,131 @@ fn checked_accesses(func: &Func, growable: bool) -> Vec<Access> {
                 array,
                 index: index_value,
                 guards_hold: !moved || (!growable && !view),
+                read_before: slots
+                    .iter()
+                    .any(|&(of, at)| at == index_value && same_array(func, of, array)),
             });
+            stopping_read(func, *value, &mut slots);
         }
     }
     accesses
+}
+
+/// The slots `(array, index)` a checked element read has proven on every path
+/// to the top of each block; `None` for a block nothing reaches.
+///
+/// **A checked read returns only with an element** ([`super::may_stop`]): out
+/// of range it stops the program rather than answering `undefined`. So once it
+/// has returned, `0 <= index < length` holds, and goes on holding until
+/// something can make that array shorter. Only a call can
+/// ([`may_move_a_length`]); a store that grows an array only lengthens it. A
+/// later access of the same slot needs no check, and a store there cannot
+/// grow:
+///
+/// ```text
+/// const top = piles[pile];      // stops out of range
+/// if (top === null) throw ...;
+/// piles[pile] = top.next;       // the slot exists: no check, no growth
+/// ```
+///
+/// `awfy-towers` is that shape, twice. Unproven, each store kept a growing
+/// write, and one growing write puts its array behind the growable
+/// representation.
+///
+/// A forward must-analysis: a block starts from what holds at the end of
+/// *every* predecessor, an op that may shorten an array empties the set, and a
+/// stopping read adds its slot. Edges:
+///
+/// - The read's own stop takes no edge: it ends the program, and no handler
+///   sees it. A `throw` is a jump the lowering emits, so an edge into a
+///   handler is a terminator edge and carries what held where it was taken.
+/// - The one edge that leaves mid-block is an `await`'s rejection. It carries
+///   nothing, as the resumption after any suspension does: `await`, `yield`
+///   and `suspend` all empty the set, on every edge out of them.
+/// - A block nothing reaches (a generator's resumption reached only through
+///   its dispatch included) starts from nothing proven.
+fn read_slots(func: &Func) -> Vec<Option<Vec<(ValueId, ValueId)>>> {
+    let mut entry: Vec<Option<Vec<(ValueId, ValueId)>>> = vec![None; func.blocks.len()];
+    let Some(first) = entry.first_mut() else {
+        return entry;
+    };
+    *first = Some(Vec::new());
+    let mut work = vec![0_usize];
+    while let Some(at) = work.pop() {
+        let Some(block) = func.blocks.get(at) else {
+            continue;
+        };
+        let mut slots = entry[at].clone().unwrap_or_default();
+        let mut edges = Vec::new();
+        for value in &block.ops {
+            let kind = &func.values[value.0 as usize].kind;
+            if let OpKind::Await {
+                rejects_to: Some(rejection),
+                ..
+            } = kind
+            {
+                edges.push((rejection.handler, Vec::new()));
+            }
+            if may_move_a_length(kind) {
+                slots.clear();
+            } else {
+                stopping_read(func, *value, &mut slots);
+            }
+        }
+        edges.extend(
+            block
+                .terminator
+                .successors()
+                .into_iter()
+                .map(|target| (target, slots.clone())),
+        );
+        for (target, incoming) in edges {
+            let Some(held) = entry.get_mut(target.0 as usize) else {
+                continue;
+            };
+            let next = match held {
+                None => incoming,
+                Some(old) => old
+                    .iter()
+                    .copied()
+                    .filter(|slot| incoming.contains(slot))
+                    .collect(),
+            };
+            if held.as_ref() != Some(&next) {
+                *held = Some(next);
+                work.push(target.0 as usize);
+            }
+        }
+    }
+    entry
+}
+
+/// Add the slot a checked element read proves once it has returned.
+///
+/// Only a read that stops out of range proves one. [`super::may_stop`] says
+/// which reads may stop, which is the safe direction for keeping a read; a
+/// proof needs the read that *must*, so a checked read of an erased slot,
+/// which [`answer_erased_reads`] turns into `undefined` out of range, proves
+/// nothing.
+fn stopping_read(func: &Func, value: ValueId, slots: &mut Vec<(ValueId, ValueId)>) {
+    let op = &func.values[value.0 as usize];
+    if let OpKind::ArrayGet { array, index, .. } = op.kind
+        && super::may_stop(op)
+        && !answers_undefined_out_of_range(func, array)
+        && !slots.contains(&(array, index))
+    {
+        slots.push((array, index));
+    }
+}
+
+/// Whether a checked read of this array answers `undefined` out of range
+/// rather than stopping: an erased slot has room for it. The one condition
+/// [`answer_erased_reads`] rewrites under and [`stopping_read`] refuses.
+fn answers_undefined_out_of_range(func: &Func, array: ValueId) -> bool {
+    matches!(
+        &func.value(array).ty,
+        HirType::Managed(super::ManagedType::Array(element)) if **element == HirType::Erased
+    )
 }
 
 /// Prove a program's growing index stores in range, as though none of them
@@ -251,17 +380,19 @@ pub fn prove_stores_cannot_grow(
             if !super::store_may_grow(func, &func.values[access.value.0 as usize].kind) {
                 continue;
             }
-            if !provably_in_bounds(
-                func,
-                analysis,
-                &lengths,
-                least.get_or_init(|| super::loops::least_lengths(func, analysis)),
-                &readers,
-                access.at,
-                access.array,
-                access.index,
-                access.guards_hold,
-            ) {
+            if !access.read_before
+                && !provably_in_bounds(
+                    func,
+                    analysis,
+                    &lengths,
+                    least.get_or_init(|| super::loops::least_lengths(func, analysis)),
+                    &readers,
+                    access.at,
+                    access.array,
+                    access.index,
+                    access.guards_hold,
+                )
+            {
                 return 0;
             }
             proven.push((at, access.value));
@@ -354,6 +485,14 @@ fn provably_in_bounds(
 /// change length at all ([`super::arrays_can_grow`]); where none can, a length
 /// read anywhere is the length everywhere. A view's length moves with its
 /// buffer, detached or resized by a call, whatever arrays do.
+///
+/// **Exhaustive, and failing closed.** [`read_slots`] keeps a slot proven
+/// across every op this answers no for, so a new kind of op has to say here
+/// whether it can shorten an array before anything compiles. A kind that
+/// suspends, registers a reaction, writes native memory or stays effectful
+/// until a later pass gives it meaning answers yes. A store that grows an
+/// array answers no: it only lengthens one, and nothing proven here is an
+/// upper bound.
 fn may_move_a_length(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
@@ -366,8 +505,69 @@ fn may_move_a_length(kind: &OpKind) -> bool {
         OpKind::Call { .. }
         | OpKind::Await { .. }
         | OpKind::Yield { .. }
-        | OpKind::Suspend { .. } => true,
-        _ => false,
+        | OpKind::Suspend { .. }
+        | OpKind::PromiseSubscribe { .. }
+        | OpKind::Validation(..)
+        | OpKind::NativeStore { .. }
+        | OpKind::NativeBitStore { .. }
+        | OpKind::NativeCopy { .. }
+        | OpKind::NativeFree { .. } => true,
+        OpKind::Optional { .. }
+        | OpKind::OptionalDefined(..)
+        | OpKind::OptionalPayload(..)
+        | OpKind::ConstHandle(..)
+        | OpKind::NativeLoad { .. }
+        | OpKind::NativeLocal { .. }
+        | OpKind::ObjcClass { .. }
+        | OpKind::ObjcSelector { .. }
+        | OpKind::NativeSizeOf(..)
+        | OpKind::NativeMalloc { .. }
+        | OpKind::NativePointerBits { .. }
+        | OpKind::NativeStringView { .. }
+        | OpKind::NativeIndexAddress { .. }
+        | OpKind::NativeFieldAddress { .. }
+        | OpKind::NativeBitLoad { .. }
+        | OpKind::NativeBridge { .. }
+        | OpKind::NativeBlock { .. }
+        | OpKind::DelegateInvoke { .. }
+        | OpKind::Param(..)
+        | OpKind::BlockParam(..)
+        | OpKind::ConstInt(..)
+        | OpKind::ConstFloat(..)
+        | OpKind::DispatchSlot(..)
+        | OpKind::ConstBool(..)
+        | OpKind::ConstString(..)
+        | OpKind::Provided(..)
+        | OpKind::ConstTemplate { .. }
+        | OpKind::Erase { .. }
+        | OpKind::TagOf { .. }
+        | OpKind::Unerase { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Convert(..)
+        | OpKind::FieldView { .. }
+        | OpKind::Return(..)
+        | OpKind::ArrayNew { .. }
+        | OpKind::Length(..)
+        | OpKind::ArrayGet { .. }
+        | OpKind::ArraySet { .. }
+        | OpKind::Retain(..)
+        | OpKind::Release(..)
+        | OpKind::StringUnitAt { .. }
+        | OpKind::GlobalGet(..)
+        | OpKind::GlobalSet { .. }
+        | OpKind::ConstNull
+        | OpKind::ConstUndefined
+        | OpKind::ObjectNew { .. }
+        | OpKind::CellReady { .. }
+        | OpKind::ClosureStatic
+        | OpKind::InstanceOf { .. }
+        | OpKind::ViewOfClass { .. }
+        | OpKind::FieldGet { .. }
+        | OpKind::SharedFieldGet { .. }
+        | OpKind::OpenFieldGet { .. }
+        | OpKind::OpenFieldSet { .. }
+        | OpKind::FieldSet { .. } => false,
     }
 }
 
@@ -650,7 +850,7 @@ fn length_facts(
 /// and `rc::insert`, because `nts_array_element` answers an owned value where
 /// an `ArrayGet` borrows, and both passes have to see the call.
 pub fn answer_erased_reads(func: &mut Func) -> usize {
-    use super::{Absent, Callee, ManagedType, Op};
+    use super::{Absent, Callee, Op};
     let mut answered = 0;
     for block in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[block].ops);
@@ -661,8 +861,7 @@ pub fn answer_erased_reads(func: &mut Func) -> usize {
                 index,
                 checked: true,
             } = func.value(id).kind
-                && matches!(&func.value(array).ty,
-                    HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
+                && answers_undefined_out_of_range(func, array)
             {
                 let origin = func.value(id).origin.clone();
                 let push = |func: &mut Func, ops: &mut Vec<ValueId>, kind, ty| {

@@ -13,5 +13,8 @@ mod flow_merge_bounds;
 #[path = "global_widths.rs"]
 mod global_widths;
 
+#[path = "read_proven_slots.rs"]
+mod read_proven_slots;
+
 #[path = "stores_in_range.rs"]
 mod stores_in_range;
