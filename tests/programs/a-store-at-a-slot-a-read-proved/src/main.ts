@@ -233,3 +233,136 @@ export function towers(n: number): number {
   game.move(disks, 0, 1);
   return game.moves * 10 + game.piles.length;
 }
+
+// Through a field: two reads of `this.items` name one array while nothing
+// writes that field, so the store after the read is proven as `bump`'s is.
+class Box {
+  items: number[];
+
+  constructor(items: number[]) {
+    this.items = items;
+  }
+
+  bump(at: number): number {
+    const seen = this.items[at];
+    this.items[at] = seen + 1;
+    return seen;
+  }
+
+  // A write of another field between them leaves `items` as it was.
+  bumpAcrossAnotherField(other: Labelled, at: number): number {
+    const seen = this.items[at];
+    other.label = seen;
+    this.items[at] = seen + 1;
+    return seen;
+  }
+
+  // A write of `items` through a subclass, which may be this very object:
+  // the second read may load a shorter array than the first proved a slot
+  // of, and the store may append to it.
+  bumpAcrossASubclassWrite(sub: Labelled, shorter: number[], at: number): number {
+    const seen = this.items[at];
+    sub.items = shorter;
+    this.items[at] = seen + 1;
+    return seen;
+  }
+}
+
+class Labelled extends Box {
+  label: number;
+
+  constructor(items: number[]) {
+    super(items);
+    this.label = 0;
+  }
+}
+
+export function readThroughAFieldStore(n: number): number {
+  const box = new Box(sample());
+  return answer(box.items, box.bump(slot(box.items, n)));
+}
+
+export function readAnotherFieldWriteStore(n: number): number {
+  const box = new Labelled(sample());
+  const seen = box.bumpAcrossAnotherField(box, slot(box.items, n));
+  return answer(box.items, seen) + box.label;
+}
+
+export function readSubclassWriteStore(n: number): number {
+  const box = new Labelled(sample());
+  const at = slot(box.items, n);
+  const seen = box.bumpAcrossASubclassWrite(box, box.items.slice(0, at), at);
+  return answer(box.items, seen);
+}
+
+// Around a loop: each iteration's read proves its own slot for the store
+// after it, and only that one.
+function bumpEach(xs: number[], at: number, count: number): number {
+  let i = at;
+  let total = 0;
+  for (let k = 0; k < count; k += 1) {
+    const seen = xs[i];
+    xs[i] = seen + 1;
+    total += seen;
+    i += 1;
+  }
+  return total;
+}
+
+// The index moves on before the store: the read proved the slot it left.
+function bumpEachNext(xs: number[], at: number, count: number): number {
+  let i = at;
+  let total = 0;
+  for (let k = 0; k < count; k += 1) {
+    const seen = xs[i];
+    i += 1;
+    xs[i] = seen + 1;
+    total += seen;
+  }
+  return total;
+}
+
+export function loopReadStore(n: number): number {
+  const xs = sample();
+  const at = slot(xs, n);
+  return answer(xs, bumpEach(xs, at, xs.length - at));
+}
+
+export function loopReadNextStore(n: number): number {
+  const xs = sample();
+  const at = slot(xs, n);
+  return answer(xs, bumpEachNext(xs, at, xs.length - at));
+}
+
+// After a join: proven where every arm read the slot, and not where one arm
+// did not.
+function bumpAfterBothArmsRead(xs: number[], at: number, twice: boolean): number {
+  let seen: number;
+  if (twice) {
+    seen = xs[at] * 2;
+  } else {
+    seen = xs[at];
+  }
+  xs[at] = seen + 1;
+  return seen;
+}
+
+function bumpAfterOneArmRead(xs: number[], at: number, read: boolean): number {
+  let seen = -1;
+  if (read) {
+    seen = xs[at];
+  }
+  xs[at] = seen + 1;
+  return seen;
+}
+
+export function joinBothArmsStore(n: number): number {
+  const xs = sample();
+  return answer(xs, bumpAfterBothArmsRead(xs, slot(xs, n), (n & 4) === 0));
+}
+
+export function joinOneArmStore(n: number): number {
+  const xs = sample();
+  const read = (n & 4) === 0;
+  return answer(xs, bumpAfterOneArmRead(xs, read ? slot(xs, n) : xs.length, read));
+}

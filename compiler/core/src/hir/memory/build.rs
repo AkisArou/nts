@@ -2984,12 +2984,8 @@ fn slot_names(program: &Program) -> Vec<Vec<Slot>> {
 }
 
 fn field_slot(field: &super::super::Field) -> Slot {
-    let owner = if matches!(field.name, super::super::PropertyKey::Private(_)) {
-        field.declared_by
-    } else {
-        None
-    };
-    Slot::Field(format!("{:?}@{owner:?}", field.name))
+    let (name, owner) = super::field_storage(field);
+    Slot::Field(format!("{name:?}@{owner:?}"))
 }
 
 fn parameters(

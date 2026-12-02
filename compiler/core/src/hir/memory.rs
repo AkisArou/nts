@@ -9,6 +9,21 @@
 
 use super::{Memory, Program, ValueId};
 
+/// Which storage a field names: two fields with one storage are one slot of
+/// whatever object holds them. A public name is the same slot in every layout
+/// that has it (a subclass, a structural view, an anonymous type); a `#` name
+/// is per declaring class. The memory graph keys its heap slots by this, and
+/// [`super::bounds`] asks it whether a field write can replace an array a
+/// read of another layout's field returned.
+pub(crate) fn field_storage(field: &super::Field) -> (&super::PropertyKey, Option<super::TypeId>) {
+    let owner = if matches!(field.name, super::PropertyKey::Private(_)) {
+        field.declared_by
+    } else {
+        None
+    };
+    (&field.name, owner)
+}
+
 mod build;
 mod census;
 mod comparison;

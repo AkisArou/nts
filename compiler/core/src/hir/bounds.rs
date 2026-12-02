@@ -29,7 +29,7 @@
 
 use super::facts::Facts;
 use super::flow::Analysis;
-use super::{BlockId, Callee, Func, HirType, OpKind, Program, ValueId};
+use super::{BlockId, Callee, Func, HirType, OpKind, Program, TypeId, ValueId};
 
 /// What the whole program says about lengths that one function cannot see for
 /// itself: how long the arrays its fields point at are, and whether a typed
@@ -41,6 +41,10 @@ pub struct ProgramLengths {
     /// of its own has that length for its whole life. `Default` says it may
     /// not, which proves nothing.
     pub views_hold: bool,
+    /// Which storage each object type's fields name, so a field write through
+    /// one type is known to miss a field read through another. `Default`
+    /// knows none, and then every field write may store every field.
+    pub storage: FieldStorage,
 }
 
 impl ProgramLengths {
@@ -49,6 +53,52 @@ impl ProgramLengths {
         Self {
             fields: super::fields::lengths(program, analyses),
             views_hold: !buffers_can_move(program),
+            storage: FieldStorage::of(program),
+        }
+    }
+}
+
+/// The storage a field of an object type names, numbered: one number for
+/// every `(type, field)` that names the same slot of an object
+/// ([`super::memory::field_storage`]). A class's field and the same field
+/// read through a subclass, an interface view or an anonymous object type
+/// share a number, so a write through any of them may replace what a read
+/// through another returned.
+#[derive(Debug, Default)]
+pub struct FieldStorage {
+    keys: rustc_hash::FxHashMap<(TypeId, u32), usize>,
+}
+
+impl FieldStorage {
+    fn of(program: &Program) -> Self {
+        let mut named = std::collections::BTreeMap::new();
+        let mut keys = rustc_hash::FxHashMap::default();
+        for layout in &program.layouts {
+            for (index, field) in layout.fields.iter().enumerate() {
+                let next = named.len();
+                let key = *named
+                    .entry(super::memory::field_storage(field))
+                    .or_insert(next);
+                for &ty in &layout.types {
+                    keys.insert((ty, u32::try_from(index).unwrap_or(u32::MAX)), key);
+                }
+            }
+        }
+        Self { keys }
+    }
+
+    /// Whether a write of `field` of a `written` object may store the slot a
+    /// read of `field` of a `read` object loads. Yes unless both name a known
+    /// storage and the two differ: a type this table does not lay out may be
+    /// anything.
+    fn may_store(&self, written: (&HirType, u32), read: (&HirType, u32)) -> bool {
+        let key = |(ty, field): (&HirType, u32)| match ty {
+            HirType::Managed(super::ManagedType::Object(id)) => self.keys.get(&(*id, field)),
+            _ => None,
+        };
+        match (key(written), key(read)) {
+            (Some(one), Some(two)) => one == two,
+            _ => true,
         }
     }
 }
@@ -82,7 +132,7 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
     // Read once. Clearing a `checked` flag below changes no value's operands,
     // and each question reads the readers' kinds as they are then.
     let readers = super::ArrayReaders::new();
-    for access in checked_accesses(func, analysis.growable()) {
+    for access in checked_accesses(func, analysis.growable(), &lengths.storage) {
         let Access {
             at,
             value,
@@ -160,7 +210,7 @@ struct Access {
 /// per block. See [`may_move_a_length`]. An array's length moves only where
 /// some array can change length at all; a view's, wherever a call could detach
 /// or resize its buffer, which no array-length question asks.
-fn checked_accesses(func: &Func, growable: bool) -> Vec<Access> {
+fn checked_accesses(func: &Func, growable: bool, storage: &FieldStorage) -> Vec<Access> {
     let mut accesses = Vec::new();
     let mut read = read_slots(func);
     for (index, block) in func.blocks.iter().enumerate() {
@@ -204,7 +254,7 @@ fn checked_accesses(func: &Func, growable: bool) -> Vec<Access> {
                 guards_hold: !moved || (!growable && !view),
                 read_before: slots
                     .iter()
-                    .any(|&(of, at)| at == index_value && same_array(func, of, array)),
+                    .any(|&(of, at)| at == index_value && same_array(func, storage, of, array)),
             });
             stopping_read(func, *value, &mut slots);
         }
@@ -376,7 +426,7 @@ pub fn prove_stores_cannot_grow(
         // it, and nothing here changes it.
         let least = std::cell::OnceCell::new();
         let readers = super::ArrayReaders::new();
-        for access in checked_accesses(func, false) {
+        for access in checked_accesses(func, false, &lengths.storage) {
             if !super::store_may_grow(func, &func.values[access.value.0 as usize].kind) {
                 continue;
             }
@@ -456,7 +506,7 @@ fn provably_in_bounds(
     let growable = analysis.growable();
     guards_hold
         && analysis.guarded_by(at, index, |candidate| {
-            names_the_length_of(func, readers, growable, array, candidate)
+            names_the_length_of(func, &lengths.storage, readers, growable, array, candidate)
         })
 }
 
@@ -599,7 +649,7 @@ fn may_move_a_length(kind: &OpKind) -> bool {
 /// leave a shorter array in the slot, and then the length proved of the first
 /// does not bound the second. Asked of the whole function rather than of the
 /// span between them, which is coarser and needs no order.
-fn same_array(func: &Func, a: ValueId, b: ValueId) -> bool {
+fn same_array(func: &Func, storage: &FieldStorage, a: ValueId, b: ValueId) -> bool {
     if a == b {
         return true;
     }
@@ -642,19 +692,35 @@ fn same_array(func: &Func, a: ValueId, b: ValueId) -> bool {
             if one != two || first != second {
                 return false;
             }
-            let held = func.values[one.0 as usize].ty.clone();
+            let read = (&func.values[one.0 as usize].ty, *first);
             // Sound while nothing writes that field. Asked of the whole
             // function rather than of the span between the reads -- coarser,
             // and needs no order, which is the choice the global arm already
             // made.
             //
-            // Narrowed by the holder's *type* as well as the field index,
-            // because a slot number means nothing on its own: `body.vx = ...`
-            // writes field 0 of a `Body` and would otherwise veto a proof about
-            // field 0 of an `NBodySystem`, which is every interesting loop.
-            let written = func.values.iter().any(|op| {
-                matches!(&op.kind, OpKind::FieldSet { object, field, .. }
-                    if field == first && func.values[object.0 as usize].ty == held)
+            // A write counts when it may store the same *storage*, whatever
+            // type it is written through: `s.items = shorter` through a
+            // `Sub` replaces the array `b.items` read through a `Box` when
+            // `b` is that `Sub`. Asking for the holder's exact type let that
+            // write by, and a store proven by the first read then wrote past
+            // the shorter array's end. The storage still tells fields apart:
+            // `body.vx = ...` writes a `Body`'s field 0 and does not veto a
+            // proof about an `NBodySystem`'s field 0, which is every
+            // interesting loop.
+            let written = func.values.iter().any(|op| match &op.kind {
+                OpKind::FieldSet { object, field, .. } => {
+                    storage.may_store((&func.values[object.0 as usize].ty, *field), read)
+                }
+                OpKind::OpenFieldSet { arms, .. } => arms.iter().any(|arm| {
+                    storage.may_store(
+                        (
+                            &HirType::Managed(super::ManagedType::Object(arm.ty)),
+                            arm.field,
+                        ),
+                        read,
+                    )
+                }),
+                _ => false,
             });
             // And while the object does not reach a call, which could write the
             // field from the other side. The global arm does not ask this and
@@ -673,6 +739,7 @@ fn same_array(func: &Func, a: ValueId, b: ValueId) -> bool {
 
 fn names_the_length_of(
     func: &Func,
+    storage: &FieldStorage,
     readers: &super::ArrayReaders,
     growable: bool,
     array: ValueId,
@@ -680,7 +747,7 @@ fn names_the_length_of(
 ) -> bool {
     let candidate = widened_from(func, candidate);
     if let OpKind::Length(of) = func.values[candidate.0 as usize].kind
-        && same_array(func, of, array)
+        && same_array(func, storage, of, array)
     {
         return true;
     }
@@ -695,7 +762,7 @@ fn names_the_length_of(
     } = &func.values[candidate.0 as usize].kind
         && name == "nts_view_length"
         && let [of] = args[..]
-        && same_array(func, of, array)
+        && same_array(func, storage, of, array)
     {
         return true;
     }
