@@ -15,7 +15,7 @@ import {fixtureEnvironment} from "./test-environment.ts";
 import { test, type TestContext } from "node:test";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { cpusOffMeasurement, cratesTouched, formattedRuntimeC, reachesCounting } from "./inner.ts";
+import { cpusOffMeasurement, cratesTouched, formattedRuntimeC, reachesCounting, unitKillSignal, unitStopRequested } from "./inner.ts";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -32,6 +32,8 @@ import { newTestScratch } from "./test-scratch.ts";
 import { removable } from "./run-temporary.ts";
 import {fixtureCargoEvidence} from './cargo-artifact-fixture.ts';
 import { newToolingSlice, stopToolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { UserBusUnreachableError } from "./user-manager.ts";
+import { generatedJavaScript } from "./generated-javascript.ts";
 
 const PACKAGES = [
   { name: "alpha", dir: "compiler/sample-alpha" },
@@ -79,7 +81,49 @@ test("runtime C is formatted at the top level and in tests/, never in a vendored
   );
 });
 
+test("a terminal with no user unit does not query systemd for stops", () => {
+  assert.equal(unitKillSignal(undefined, () => assert.fail("queried without an owned unit")), undefined);
+  assert.equal(unitStopRequested(undefined, () => assert.fail("queried without an owned unit")), false);
+});
+
+test("a different unit's stop and the inner unit's restart do not stop the inner loop", () => {
+  const jobs = [
+    [1, "build.scope", "stop", "running", "/job/1", "/unit/build"],
+    [2, "inner.service", "restart", "waiting", "/job/2", "/unit/inner"],
+  ];
+  assert.equal(unitStopRequested("inner.service", () => ({
+    status: 0, signal: null, stdout: JSON.stringify({ type: "a(usssoo)", data: [jobs] }), stderr: "", retried: false,
+  })), false);
+});
+
+test("an unanswered stop query keeps its user-manager instrument", () => {
+  const failure = new UserBusUnreachableError("tooling-setup", "ListJobs did not answer");
+  assert.throws(() => unitStopRequested("inner.service", () => { throw failure; }), error => error === failure);
+});
+
+test("an unanswered KillSignal query keeps its user-manager instrument", () => {
+  const failure = new UserBusUnreachableError("tooling-setup", "KillSignal did not answer");
+  assert.throws(() => unitKillSignal("inner.service", () => { throw failure; }), error => error === failure);
+});
+
+test("the configured signal keeps its number even without a Node signal name", () => {
+  assert.equal(unitKillSignal("inner.service", () => ({
+    status: 0, signal: null, stdout: "40\n", stderr: "", retried: false,
+  })), 40);
+});
+
 type InnerTree = { root: string; memory: string; tree: string; calls: string; script: string; unit: string; env: NodeJS.ProcessEnv; unitArgs: (args: readonly string[]) => string[]; cargoCalls: () => string[][] };
+
+type InnerFixtureOptions = {
+  initial?: string;
+  fails?: boolean;
+  build?: (paths: { calls: string; compiler: string; fresh: string }) => string;
+  admit?: "stand-in" | "real";
+  holdFmt?: boolean;
+  holdInnerSignal?: boolean;
+  killSignal?: "SIGINT";
+  pin?: (calls: string) => string;
+};
 
 /**
  * A copy of the inner CLI in a repository of its own, its cargo a fake on
@@ -88,9 +132,10 @@ type InnerTree = { root: string; memory: string; tree: string; calls: string; sc
  * this fixture's own memory reading, where the stand-in runs the command at once.
  * `holdFmt` holds the fake fmt until the test writes the FIFO `${calls}.fmt-go`, so a test can
  * change the reading (`memory`) between the run's own start and its first admission.
+ * `holdInnerSignal` holds the CLI's handler for the unit's stop signal.
  */
-function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false }:
-  { initial?: string; fails?: boolean; build?: (paths: { calls: string; compiler: string; fresh: string }) => string; admit?: "stand-in" | "real"; holdFmt?: boolean } = {}): InnerTree {
+function innerTree(t: TestContext, { initial = "stale", fails = false, build, admit = "stand-in", holdFmt = false, holdInnerSignal = false,
+  killSignal, pin }: InnerFixtureOptions = {}): InnerTree {
   const root = newTestScratch("inner-compiler"), tree = join(root, "tree"), bin = join(root, "bin");
   const unit = `nts-test-inner-compiler-${randomUUID()}`, slice = newToolingSlice(true);
   t.after(() => {
@@ -106,11 +151,23 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   const script = join(tree, "tooling/gate/inner.ts");
   // Route the CLI's run storage into this fixture; its control flow is exact.
   writeFileSync(script, readFileSync(script, "utf8").replace("homedir()", JSON.stringify(join(root, "home"))));
+  if (holdInnerSignal) {
+    const entry = join(tree, "tooling/differential/command-entry/main.ts");
+    const source = readFileSync(entry, "utf8");
+    const handler = "const onSignal=(signal:CommandSignal)=>{";
+    assert.ok(source.includes(handler), "the copied command entry owns the signal handler");
+    // Keep the OS stop and the child's handlers real. Withhold the work of
+    // inner's handler through exit so no scheduler choice can reverse the order.
+    writeFileSync(entry, source.replace(handler, handler + `
+      if (signal === ${JSON.stringify(killSignal ?? "SIGTERM")} && process.argv[1] === ${JSON.stringify(script)}) return;
+    `));
+  }
   writeFileSync(join(tree, ".tool-versions"), `nodejs ${process.versions.node}\n`);
   const manifest=readFileSync(new URL("../../Cargo.toml",import.meta.url),"utf8");
   writeFileSync(join(tree,"Cargo.toml"),"[workspace]\n"+manifest.split(/(?=^\[)/m).find(part=>part.startsWith("[profile.nts-dev]")));
   mkdirSync(bin);
   const compiler = join(tree, "target/nts-dev/nts"), calls = join(root, "cargo.jsonl");
+  if (pin) writeFileSync(join(tree, "tooling/conformance/pin.ts"), pin(calls));
   mkdirSync(dirname(compiler), { recursive: true });
   const executable = (value: string) => `#!${process.execPath}\nconsole.log(${JSON.stringify(value)});\n`;
   writeFileSync(compiler, executable(initial), { mode: 0o755 });
@@ -152,7 +209,12 @@ if(args[0]==='test') {
   // runs only fake cargo, while the real inner CLI builds its normal commands.
   if (holdFmt) { const made = spawnSync("mkfifo", [calls + ".fmt-go"], { env: fixtureEnvironment(t), encoding: "utf8" }); assert.equal(made.status, 0, made.stderr); }
   if (admit === "stand-in") writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawnSync} from 'node:child_process';
+import {durableRecord} from './durable-record.ts';
 const args=process.argv.slice(2),command=args.slice(args.indexOf('--')+1);
+if(args[1]==='inner-agree') {
+  durableRecord(${JSON.stringify(calls + ".agree-")}+process.env.NTS_BACKEND, command);
+  process.exit(0);
+}
 process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1);
 `);
   for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=inner-test", "-c", "user.email=inner@example.invalid", "commit", "-qm", "fixture"]]) {
@@ -165,6 +227,7 @@ process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1)
   // A run that ignores its stop is killed by its unit five seconds later, not ninety.
   const unitArgs = (args: readonly string[]) => [...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s", "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
+    ...(killSignal ? [`--property=KillSignal=${killSignal}`] : []),
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script, ...args])];
   const cargoCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
   return { root, memory: join(root, "memory"), tree, calls, script, unit, env, unitArgs, cargoCalls };
@@ -200,13 +263,25 @@ function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): HangDeadl
   return hangDeadline(STOPPED_WITHIN_MS);
 }
 
-for (const how of ["main", "unit"] as const) {
-  test(`a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} in the build phase, with --keep-going, starts no later phase, drains the build and exits 143`, async t => {
+for (const { how, admit, holdInnerSignal, signal, status } of [
+  { how: "main", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143 },
+  { how: "unit", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143 },
+  { how: "unit", admit: "stand-in", holdInnerSignal: true, signal: "SIGTERM", status: 143 },
+  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGTERM", status: 143 },
+  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGINT", status: 130 },
+] as const) {
+  const description = holdInnerSignal
+    ? `a unit ${signal} whose build finishes before inner's signal handler exits ${status} (${admit} admission)`
+    : `a SIGTERM to ${how === "main" ? "inner.ts alone" : "its unit"} in the build phase, with --keep-going, starts no later phase, drains the build and exits 143`;
+  test(description, async t => {
     // The build ends as cargo finishing its work would: exit 0 at its stop.
     // #1049's run tested that compiler after its stop. A message port keeps
     // the fake alive until then; nothing waits on time.
-    const f = innerTree(t, { build: ({ calls, fresh }) => `  ${fresh}
-  process.on('SIGTERM',()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},'SIGTERM');process.exit(0);});
+    // A real admission has its own scope with the default SIGTERM. The
+    // enclosing service's KillSignal can differ from what the build receives.
+    const buildSignal = admit === "real" ? "SIGTERM" : signal;
+    const f = innerTree(t, { admit, holdInnerSignal, killSignal: signal === "SIGINT" ? signal : undefined, build: ({ calls, fresh }) => `  ${fresh}
+  process.on(${JSON.stringify(buildSignal)},()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},${JSON.stringify(buildSignal)});process.exit(0);});
   const {MessageChannel}=await import('node:worker_threads');new MessageChannel().port1.on('message',()=>{});
   writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));` });
     const { ended, stopped } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
@@ -214,12 +289,70 @@ for (const how of ["main", "unit"] as const) {
     const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
-    assert.equal(result.status, 143, result.stdout + result.stderr);
-    assert.equal(readFileSync(f.calls + ".build-drained", "utf8"), "SIGTERM", "the build received the stop and drained");
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.equal(readFileSync(f.calls + ".build-drained", "utf8"), buildSignal, "the build received the stop and drained");
     assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
+    assert.doesNotMatch(result.stdout, /^== tests/m, "the loop did not ask for tests after the stop");
     assert.match(result.stdout, /STOPPED\s+build/);
-    assert.match(result.stdout, /stopped by SIGTERM; not started: tests/);
+    assert.ok(result.stdout.includes(`stopped by ${signal}; not started: tests`), result.stdout);
     assert.throws(() => process.kill(Number(readFileSync(f.calls + ".build-started", "utf8")), 0), /ESRCH/, "nothing of the build outlives the run");
+  });
+}
+
+for (const code of [0, 23]) {
+  test(`an unstopped agree pin preserves captured output and exit handling (pin exits ${code})`, t => {
+    const compiler = "/fixture pin/nts";
+    const pinNote = "fixture pin progress";
+    const diagnostic = "fixture pin diagnostic one\nfixture pin diagnostic two";
+    const f = innerTree(t, { pin: () => generatedJavaScript(`
+      process.stdout.write(${JSON.stringify(pinNote + "\n" + compiler + "\n")});
+      process.stderr.write(${JSON.stringify(diagnostic + "\n")});
+      process.exitCode = ${code};
+    `) });
+    const result = spawnTestUnit(f.unitArgs([]), {env:fixtureEnvironment(t)});
+    assert.equal(result.status, code === 0 ? 0 : 1, result.stdout + result.stderr);
+    assert.ok(!result.stdout.includes(pinNote) && !result.stdout.includes(compiler), result.stdout);
+    assert.ok(!result.stdout.includes(diagnostic), result.stdout);
+    if (code === 0) {
+      assert.ok(!result.stderr.includes(diagnostic), result.stderr);
+      for (const backend of ["c", "llvm", "jvm"]) {
+        const command = JSON.parse(readFileSync(f.calls + ".agree-" + backend, "utf8"));
+        assert.equal(command.at(-3), compiler);
+      }
+    } else {
+      assert.match(result.stderr, /node tooling\/conformance\/pin\.ts [a-f0-9]+: fixture pin diagnostic one\nfixture pin diagnostic two/);
+      assert.equal(existsSync(f.calls + ".agree-c"), false);
+    }
+  });
+}
+
+for (const exit of ["signal", "zero"] as const) {
+  test(`a unit SIGTERM whose agree pin exits by ${exit} before inner's handler exits 143 without agreeing`, async t => {
+    const f = innerTree(t, { holdInnerSignal: true, pin: calls => generatedJavaScript(`
+      import {MessageChannel} from 'node:worker_threads';
+      import {durableRecord} from '../gate/durable-record.ts';
+      ${exit === "zero" ? `process.on('SIGTERM', () => {
+        durableRecord(${JSON.stringify(calls + ".pin-drained")}, 'SIGTERM');
+        console.log('/fixture pin/nts');
+        process.exitCode = 0;
+        port.close();
+      });` : ""}
+      const {port1: port} = new MessageChannel();
+      port.on('message', () => {});
+      durableRecord(${JSON.stringify(calls + ".pin-started")}, process.pid);
+    `) });
+    const { ended, stopped } = startTestUnit(f.unitArgs(["--keep-going"]), {env:fixtureEnvironment(t)});
+    await waitFor("the agree pin to start", () => existsSync(f.calls + ".pin-started"), { stopped });
+    const deadline = stopUnit(t, f.unit, "unit");
+    const result = await ended;
+    assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
+    assert.equal(result.status, 143, result.stdout + result.stderr);
+    if (exit === "zero") assert.equal(JSON.parse(readFileSync(f.calls + ".pin-drained", "utf8")), "SIGTERM");
+    assert.throws(() => process.kill(Number(readFileSync(f.calls + ".pin-started", "utf8")), 0), /ESRCH/, "nothing of the pin outlives the run");
+    assert.equal(existsSync(f.calls + ".agree-c"), false, "no agree admission started");
+    assert.doesNotMatch(result.stderr, /node tooling\/conformance\/pin\.ts /, "a stopped pin is not a pin failure");
+    assert.match(result.stdout, /STOPPED\s+agree c/);
+    assert.match(result.stdout, /stopped by SIGTERM; not started: agree llvm, agree jvm/);
   });
 }
 
