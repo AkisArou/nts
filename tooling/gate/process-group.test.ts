@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {assertProcessGroupIdentity,assertObservedGroupEmpty,assertSignalTarget,ownedProcessGroup,ownedScopeMember,type ProcessGroupObservations,type SignalTargetObservations} from './process-group.ts';
+import {assertProcessGroupIdentity,assertObservedGroupEmpty,assertSignalTarget,liveSignalTargets,ownedProcessGroup,ownedScopeMember,type ProcessGroupObservations,type SignalTargetObservations} from './process-group.ts';
 import {userManagerPids,userManagerScope} from './host-observations.ts';
 import {processStat,readProcessStats,readProcessStat} from '../differential/process-stat/main.ts';
 import {spawn} from 'node:child_process';
@@ -199,7 +199,11 @@ test('lock and gate-root owners cannot reclaim a persistently malformed live pid
 // died, so its parent was the user manager. The owner refuses such targets by
 // name. Observations are supplied: the manager here is a fake PID.
 const MANAGER=4242,PARENT=4100;
-const targets=(manager:SignalTargetObservations['manager']=()=>({scope:'/user.slice/user-1000.slice/user@1000.service/init.scope',pids:[MANAGER,MANAGER+2]})):SignalTargetObservations=>({parent:()=>PARENT,manager});
+const MANAGER_SCOPE='/user.slice/user-1000.slice/user@1000.service/init.scope';
+const TARGET_SCOPE='/user.slice/user-1000.slice/user@1000.service/app.slice/fixture.scope';
+const targets=(manager:SignalTargetObservations['manager']=()=>({scope:MANAGER_SCOPE,pids:[MANAGER,MANAGER+2]})):SignalTargetObservations=>({
+  parent:()=>PARENT,manager,stat:pid=>stat(pid),cgroup:()=>TARGET_SCOPE,
+});
 
 test('the signal owner refuses PID 1 and below, the caller\'s parent and the user manager, each by name',()=>{
   for(const pid of [1,0,-1,-4242,Number.NaN,1.5])assert.throws(()=>assertSignalTarget(pid,targets()),/PID 1 and below are never a signal target/,String(pid));
@@ -223,12 +227,89 @@ test('a caller outside the user manager still refuses PID 1 and its parent, and 
   assert.throws(()=>assertSignalTarget(5000,targets(()=>({scope:'/x/init.scope',pids:[]}))),/cannot establish the user manager's PID: \/x\/init\.scope names no process/);
 });
 
+test('one manager scope reading refuses a member that disappears before the decision ends',()=>{
+  const transient=MANAGER+2;
+  let scopeReads=0;
+  const observations={...targets(()=>({scope:MANAGER_SCOPE,pids:++scopeReads===1?[MANAGER,transient]:[MANAGER]})),
+    stat:()=>{throw absent();},
+  };
+  assert.throws(()=>assertSignalTarget(transient,observations),/it is the systemd user manager/);
+  assert.equal(scopeReads,1);
+  assert.throws(()=>assertSignalTarget(transient,observations),/refusing to signal PID 4244: the process is no longer live/);
+  assert.equal(scopeReads,2);
+});
+
+test('a live manager identity refuses even when the scope reader omits its PID',()=>{
+  const reads:string[]=[];
+  let listed=true;
+  const observations={...targets(()=>{
+    reads.push('manager');
+    return {scope:MANAGER_SCOPE,pids:listed?[MANAGER,MANAGER+2]:[MANAGER+2]};
+  }),
+    stat:(pid:number)=>{reads.push('stat');assert.equal(pid,MANAGER);return stat(pid);},
+    cgroup:(pid:number)=>{reads.push('cgroup');assert.equal(pid,MANAGER);return MANAGER_SCOPE;},
+  };
+  const refusal=/refusing to signal PID 4242: it is the systemd user manager/;
+  assert.throws(()=>assertSignalTarget(MANAGER,observations),refusal);
+  listed=false;
+  assert.throws(()=>assertSignalTarget(MANAGER,observations),refusal);
+  assert.deepEqual(reads,['manager','manager','stat','cgroup','stat']);
+});
+
+test('a live unrelated PID needs one manager reading and the same birth on both sides of its cgroup read',()=>{
+  const reads:string[]=[];
+  const observations={...targets(()=>{reads.push('manager');return {scope:MANAGER_SCOPE,pids:[MANAGER]};}),
+    stat:(pid:number)=>{reads.push('stat');assert.equal(pid,5000);return stat(pid);},
+    cgroup:(pid:number)=>{reads.push('cgroup');assert.equal(pid,5000);return TARGET_SCOPE;},
+  };
+  assert.doesNotThrow(()=>assertSignalTarget(5000,observations,190));
+  assert.deepEqual(reads,['manager','stat','cgroup','stat']);
+});
+
+test('a changed birth, a vanished PID and unreadable process records refuse by name',()=>{
+  const pid=5000,live=targets();
+  const gone=()=>{throw absent();};
+  const denied=()=>{throw Object.assign(Error('controlled read denial'),{code:'EACCES'});};
+  assert.throws(()=>assertSignalTarget(pid,{...live,stat:gone}),/refusing to signal PID 5000: the process is no longer live/);
+  assert.throws(()=>assertSignalTarget(pid,{...live,stat:denied}),/refusing to signal PID 5000: cannot read its process stat: .*controlled read denial/);
+  assert.throws(()=>assertSignalTarget(pid,{...live,cgroup:denied}),/refusing to signal PID 5000: cannot read its cgroup: .*controlled read denial/);
+  assert.throws(()=>assertSignalTarget(pid,{...live,cgroup:gone}),/refusing to signal PID 5000: its cgroup entry disappeared/);
+  assert.throws(()=>assertSignalTarget(pid,live,189),/refusing to signal PID 5000: its start time changed from 189 to 190/);
+  for(const [next,refusal] of [
+    [()=>stat(pid,{started:191}),/its start time changed from 190 to 191/],
+    [gone,/the process is no longer live/],
+  ] as const){
+    let replaced=false;
+    const observations={...live,stat:()=>replaced?next():stat(pid),cgroup:()=>{replaced=true;return TARGET_SCOPE;}};
+    assert.throws(()=>assertSignalTarget(pid,observations,190),refusal);
+    assert.ok(replaced);
+  }
+});
+
+test('signal decisions use the shared recheck for a short process stat',()=>{
+  const pid=5000,live=targets();
+  const recovered=supplied(new Map([[pid,['',stat(pid)]]]));
+  assert.doesNotThrow(()=>assertSignalTarget(pid,{...live,stat:recovered.observations.stat}));
+  assert.deepEqual(recovered.reads,[pid,pid,pid]);
+
+  const gone=supplied(new Map([[pid,['',absent()]]]));
+  assert.throws(()=>assertSignalTarget(pid,{...live,stat:gone.observations.stat}),/refusing to signal PID 5000: the process is no longer live/);
+  assert.deepEqual(gone.reads,[pid,pid]);
+
+  const malformed=supplied(new Map([[pid,['','']]]));
+  assert.throws(()=>assertSignalTarget(pid,{...live,stat:malformed.observations.stat}),/refusing to signal PID 5000: cannot read its process stat: .*invalid process 5000 stat after recheck/);
+  assert.deepEqual(malformed.reads,[pid,pid]);
+});
+
 test('the live manager scope is the one this process runs under, and is never a signal target',()=>{
   const manager=userManagerPids();
   assert.match(manager.scope,/\/user@\d+\.service\/init\.scope$/);
   assert.ok(manager.pids.length>0&&manager.pids.every(pid=>pid>1));
-  for(const pid of manager.pids)assert.throws(()=>assertSignalTarget(pid),/it is the systemd user manager/);
-  assert.throws(()=>assertSignalTarget(process.ppid),/it is this process's parent/);
+  const parent=process.ppid,observations={...liveSignalTargets,parent:()=>parent,manager:()=>manager};
+  const parentRefusal=/it is this process's parent/;
+  for(const pid of manager.pids)
+    assert.throws(()=>assertSignalTarget(pid,observations),pid===parent?parentRefusal:/it is the systemd user manager/);
+  assert.throws(()=>assertSignalTarget(parent,observations),parentRefusal);
 });
 
 test('an owned group whose leader is the manager by observation is refused before any signal',async t=>{
@@ -242,6 +323,57 @@ test('an owned group whose leader is the manager by observation is refused befor
   assert.equal(child.exitCode,null);assert.equal(child.signalCode,null,'the refused group received nothing');
   real.signal('SIGTERM');
   assert.deepEqual(await closed,[null,'SIGTERM']);
+});
+
+for(const exit of ['before validation','during validation as a zombie','during validation after cgroup departure'] as const)
+test(`a spawn-owned group signals a surviving member when its leader exits ${exit}`,async t=>{
+  const stage=testScratch(t,'departed-group-leader');
+  let owner=ownedProcessGroup;
+  let staleDirectory:{pids:number[];reads:number}|undefined;
+  if(exit==='before validation'){
+    copyModuleClosure(['tooling/gate/process-group.ts'],stage);
+    const file=join(stage,'tooling/gate/process-group.ts'),source=readFileSync(file,'utf8');
+    const anchor=source.split('\n').find(line=>line.startsWith('const liveGroupObservations:'));assert.ok(anchor);
+    writeFileSync(file,source.replace(anchor,`export const staleDirectory={pids:[],reads:0};
+const liveGroupObservations:ProcessGroupObservations={boot:bootIdentity,pids:()=>{staleDirectory.reads++;return staleDirectory.pids;},stat:liveProcessStat};`));
+    const staged:typeof import('./process-group.ts')&{staleDirectory:{pids:number[];reads:number}}=await import(pathToFileURL(file).href);
+    owner=staged.ownedProcessGroup;
+    staleDirectory=staged.staleDirectory;
+  }
+  const member=`import {watch} from 'node:fs';watch(${JSON.stringify(stage)},()=>{});`;
+  const launch=`import {spawn} from 'node:child_process';
+    spawn(process.execPath,['--input-type=module','-e',${JSON.stringify(member)}],
+      {stdio:['ignore','inherit','inherit']}).unref();`;
+  const leader=spawn(process.execPath,['--input-type=module','-e',launch],{detached:true,env:fixtureEnvironment(t),stdio:['ignore','pipe','inherit']});
+  const exited=once(leader,'exit'),closed=once(leader,'close'),liveGroup=ownedProcessGroup(leader)!;
+  t.after(async()=>{liveGroup.signal('SIGKILL');await closed;});
+  if(staleDirectory)staleDirectory.pids.push(liveGroup.pid);
+  const reads:string[]=[];
+  const observations:SignalTargetObservations={
+    ...liveSignalTargets,
+    stat:pid=>{
+      if(exit==='before validation')return liveSignalTargets.stat(pid);
+      reads.push('stat');
+      const {started}=liveGroup;
+      if(reads.length===1)return stat(pid,{group:pid,session:pid,started,state:'R'});
+      if(exit==='during validation as a zombie')return stat(pid,{group:pid,session:pid,started,state:'Z'});
+      throw absent();
+    },
+    cgroup:()=>{
+      reads.push('cgroup');
+      if(exit==='during validation after cgroup departure')throw absent();
+      return TARGET_SCOPE;
+    },
+  };
+  const group=owner(leader,observations)!;
+  assert.deepEqual(await exited,[0,null]);
+  // The stale listing contains only the departed PID. The successor still
+  // holds both the PGID and the pipe after the leader exits.
+  assert.throws(()=>liveGroup.assertEmpty(),/has not drained: live member/);
+  group.signal('SIGTERM');
+  if(staleDirectory)assert.equal(staleDirectory.reads,0,'a process scan cannot suppress an owned group send');
+  else assert.deepEqual(reads,['stat','cgroup','stat']);
+  assert.deepEqual(await closed,[0,null]);
 });
 
 test('a scope member owner needs a started scope that holds the PID',()=>{

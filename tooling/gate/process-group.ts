@@ -7,31 +7,79 @@
 import type {ChildProcess} from 'node:child_process';
 import {readFileSync,readdirSync} from 'node:fs';
 import {setTimeout as pause} from 'node:timers/promises';
-import {liveProcessStat,readProcessStat,readProcessStats,type StatReader} from '../differential/process-stat/main.ts';
+import {liveProcessStat,processEntryGone,readProcessStat,readProcessStats,type ProcessStat,type StatReader} from '../differential/process-stat/main.ts';
 import {userManagerPids} from './host-observations.ts';
 
-/** What a target is refused against: the caller's parent, read when it signals,
- * and the user manager's PIDs, from the caller's own cgroup's manager. */
-export type SignalTargetObservations={parent:()=>number;manager:()=>{scope:string;pids:readonly number[]}};
-const liveSignalTargets:SignalTargetObservations={parent:()=>process.ppid,manager:userManagerPids};
+type ManagerScope={scope:string;pids:readonly number[]};
+const managerInitScope=/\/user@\d+\.service\/init\.scope(?:\/|$)/;
+const unifiedCgroup=(pid:number):string|undefined=>/^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
 
-/** Refuses, by name, every target no owned signal may reach. A manager that
- * cannot be established refuses every target: the check fails closed. */
-export function assertSignalTarget(target:number,observations:SignalTargetObservations=liveSignalTargets):void{
+/** Read the scope once per decision. Keep its membership even if a member
+ * moves before the target's own process records are read. */
+export type SignalTargetObservations=Readonly<{
+  parent:()=>number;manager:()=>ManagerScope;stat:StatReader;cgroup:(pid:number)=>string|undefined;
+}>;
+export const liveSignalTargets:SignalTargetObservations=Object.freeze({
+  parent:()=>process.ppid,manager:userManagerPids,stat:liveProcessStat,cgroup:unifiedCgroup,
+});
+
+function assertSignalExclusions(target:number,observations:SignalTargetObservations):ManagerScope{
   if(!Number.isSafeInteger(target)||target<=1)throw Error(`refusing to signal PID ${target}: PID 1 and below are never a signal target`);
   if(target===observations.parent())throw Error(`refusing to signal PID ${target}: it is this process's parent, which becomes the user manager when the parent exits`);
-  let manager:{scope:string;pids:readonly number[]};
+  let manager:ManagerScope;
   try{manager=observations.manager();}
   catch(error){throw Error(`refusing to signal PID ${target}: cannot establish the user manager's PID: ${String(error)}`,{cause:error});}
   if(!manager.pids.length)throw Error(`refusing to signal PID ${target}: cannot establish the user manager's PID: ${manager.scope} names no process`);
-  if(manager.pids.includes(target))throw Error(`refusing to signal PID ${target}: it is the systemd user manager (${manager.scope})`);
+  if(manager.pids.includes(target))throw managerRefusal(target,manager.scope);
+  return manager;
+}
+
+const managerRefusal=(pid:number,scope:string)=>Error(`refusing to signal PID ${pid}: it is the systemd user manager (${scope})`);
+
+function signalStat(pid:number,stat:StatReader):ProcessStat|undefined{
+  try{return readProcessStat(pid,stat);}
+  catch(error){throw Error(`refusing to signal PID ${pid}: cannot read its process stat: ${String(error)}`,{cause:error});}
+}
+
+function assertSignalBirth(pid:number,current:ProcessStat|undefined,started?:number):asserts current is ProcessStat{
+  if(!current?.live)throw Error(`refusing to signal PID ${pid}: the process is no longer live`);
+  if(started!==undefined&&current.started!==started)
+    throw Error(`refusing to signal PID ${pid}: its start time changed from ${started} to ${current.started}`);
+}
+
+function signalCgroup(pid:number,observe:SignalTargetObservations['cgroup']):string|undefined{
+  let scope:string|undefined;
+  try{scope=observe(pid);}
+  catch(error){
+    if(processEntryGone(error))return;
+    throw Error(`refusing to signal PID ${pid}: cannot read its cgroup: ${String(error)}`,{cause:error});
+  }
+  if(scope===undefined)throw Error(`refusing to signal PID ${pid}: its cgroup has no unified hierarchy`);
+  return scope;
+}
+
+function assertOutsideManagerScope(pid:number,scope:string,manager:ManagerScope):void{
+  if(scope===manager.scope||scope.startsWith(manager.scope+'/')||managerInitScope.test(scope))throw managerRefusal(pid,scope);
+}
+
+/** A positive PID needs a live birth on both sides of its cgroup read.
+ * The target's own cgroup independently rules out the manager's init.scope. */
+export function assertSignalTarget(pid:number,observations:SignalTargetObservations=liveSignalTargets,started?:number){
+  const manager=assertSignalExclusions(pid,observations);
+  const birth=signalStat(pid,observations.stat);
+  assertSignalBirth(pid,birth,started);
+  const scope=signalCgroup(pid,observations.cgroup);
+  if(scope===undefined)throw Error(`refusing to signal PID ${pid}: its cgroup entry disappeared`);
+  const current=signalStat(pid,observations.stat);
+  assertSignalBirth(pid,current,birth.started);
+  assertOutsideManagerScope(pid,scope,manager);
+  return {stat:current,scope};
 }
 
 export type ProcessGroupIdentity={group:number;session:number;started:number;live?:boolean};
 /** A persisted observation grants no signal authority. */
 export type ProcessGroupBirth={version:1;pid:number;started:number;boot:string};
 const bootIdentity=()=>readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
-const identityAt=(pid:number):ProcessGroupIdentity|undefined=>readProcessStat(pid);
 export type ProcessGroupObservations={boot:()=>string;pids:()=>Iterable<number>;stat:StatReader};
 const liveGroupObservations:ProcessGroupObservations={boot:bootIdentity,pids:()=>readdirSync('/proc').filter(name=>/^\d+$/.test(name)).map(Number),stat:liveProcessStat};
 
@@ -64,14 +112,14 @@ export async function waitForObservedGroupEmpty(birth:ProcessGroupBirth):Promise
 
 export function assertProcessGroupIdentity(pid:number,birth:ProcessGroupIdentity,current:ProcessGroupIdentity|undefined):void{
   if(current&&(current.started!==birth.started||current.group!==pid||current.session!==pid))
-    throw Error('refusing to stop a changed command group');
+    throw Error(`refusing to stop a changed command group (PID ${pid})`);
 }
 
 /** Capture synchronously, before the parent can reap a fast child. Linux keeps
  * a PGID reserved while any group member lives, so an exited leader does not
  * revoke this group's signal authority. An observed new leader must still
  * match the captured birth identity. This is active-process's shared fence.
- * Each signal first passes assertSignalTarget, which fails closed: on a host
+ * Each signal first checks signal exclusions, which fail closed: on a host
  * where the user manager cannot be established (no unified cgroup, no
  * user@<uid>.service for this uid, an unreadable or empty init.scope), every
  * signal is refused by name rather than sent unchecked. */
@@ -79,28 +127,37 @@ export function ownedProcessGroup(child:ChildProcess,targets:SignalTargetObserva
   const pid=child.pid;
   if(pid===undefined)return;
   if(!Number.isSafeInteger(pid)||pid<=1)throw Error('spawned command has no owned process group');
-  let birth:ProcessGroupIdentity,observation:ProcessGroupBirth;
+  let birth:ProcessStat|undefined,observation:ProcessGroupBirth;
   try{
-    const observed=identityAt(pid);
-    if(!observed||observed.group!==pid||observed.session!==pid)throw Error('spawned command has no owned process group');
-    birth=observed;
+    birth=signalStat(pid,liveProcessStat);
+    if(!birth||birth.group!==pid||birth.session!==pid)throw Error('spawned command has no owned process group');
     observation=Object.freeze({version:1,pid,started:birth.started,boot:bootIdentity()});
   }catch(error){
-    // Ownership acquisition failed. Kill only the child handle we just
-    // spawned; there is no authority to signal a negative group here.
-    try{child.kill('SIGKILL');}
+    // A captured birth can still authorize cleanup of the spawned child.
+    // Group ownership was not established.
+    if(!birth)throw error;
+    try{assertSignalTarget(pid,targets,birth.started);child.kill('SIGKILL');}
     catch(cleanup){throw new AggregateError([error,cleanup],'process-group acquisition and spawned-child cleanup failed');}
     throw error;
   }
-  return {pid,started:birth.started,observation,assertEmpty():void{assertObservedGroupEmpty(observation);},signal(signal:NodeJS.Signals):void{
-    assertProcessGroupIdentity(pid,birth,identityAt(pid));
-    assertSignalTarget(pid,targets);
+  const identity=birth;
+  return {pid,started:identity.started,observation,assertEmpty():void{assertObservedGroupEmpty(observation);},signal(signal:NodeJS.Signals):void{
+    const manager=assertSignalExclusions(pid,targets);
+    const leader=signalStat(pid,targets.stat);
+    assertProcessGroupIdentity(pid,identity,leader);
+    if(leader?.live){
+      const scope=signalCgroup(pid,targets.cgroup);
+      const current=signalStat(pid,targets.stat);
+      assertProcessGroupIdentity(pid,identity,current);
+      if(scope!==undefined)assertOutsideManagerScope(pid,scope,manager);
+      else if(current?.live)throw Error(`refusing to signal PID ${pid}: its cgroup entry disappeared while the leader is live`);
+    }
+    // The kernel retains the PGID while any member survives, even if a
+    // member exits and a successor takes its place during a /proc scan.
     try{process.kill(-pid,signal);}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}
   }};
 }
-
-const unifiedCgroup=(pid:number):string|undefined=>/^0::(\/.*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`,'utf8'))?.[1];
 
 /** A member of a scope or service the caller started itself (a launched
  * browser's renderer). Membership and birth are captured now and checked
@@ -108,13 +165,11 @@ const unifiedCgroup=(pid:number):string|undefined=>/^0::(\/.*)$/m.exec(readFileS
 export function ownedScopeMember(scope:string,pid:number,targets:SignalTargetObservations=liveSignalTargets){
   if(!scope.startsWith('/')||scope.split('/').includes('..')||!/\/[^/]+\.(?:scope|service)$/.test(scope)||/\/(?:init\.scope|user@\d+\.service)$/.test(scope))
     throw Error(`refusing a signal owner for ${JSON.stringify(scope)}: not a started scope or service`);
-  assertSignalTarget(pid,targets);
-  const birth=identityAt(pid);
-  if(!birth||unifiedCgroup(pid)!==scope)throw Error(`refusing a signal owner for PID ${pid}: not a live member of ${scope}`);
-  return {pid,started:birth.started,signal(signal:NodeJS.Signals):void{
-    const current=identityAt(pid);
-    if(!current||current.started!==birth.started||unifiedCgroup(pid)!==scope)throw Error(`refusing to signal PID ${pid}: it is no longer the member of ${scope} it was`);
-    assertSignalTarget(pid,targets);
+  const birth=assertSignalTarget(pid,targets);
+  if(birth.scope!==scope)throw Error(`refusing a signal owner for PID ${pid}: not a live member of ${scope}`);
+  return {pid,started:birth.stat.started,signal(signal:NodeJS.Signals):void{
+    const current=assertSignalTarget(pid,targets,birth.stat.started);
+    if(current.scope!==scope)throw Error(`refusing to signal PID ${pid}: it is no longer the member of ${scope} it was`);
     process.kill(pid,signal);
   }};
 }
