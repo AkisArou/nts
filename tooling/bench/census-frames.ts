@@ -16,20 +16,21 @@ function declaration(backend: Backend, line: string): { name: string; bytes: str
     const local = type
       ? /^(\w+)\s*(?:\[[^\]]+\])?\s*(?:;|=\s*\{.*\};)$/.exec(line.slice(type[0].length))
       : /^[\w *]+\s+(__nts_v\d+_(?:frame|storage|block))\s*(?:\[[^\]]+\])?;$/.exec(line);
-    if (local) return { name: local[1], bytes: `sizeof ${local[1]}` };
-    return;
+    const name = local?.[1];
+    return name === undefined ? undefined : { name, bytes: `sizeof ${name}` };
   }
   const alloca = /^(%[\w.$-]+) = alloca (.*)/.exec(line);
-  if (!alloca) return;
+  if (!alloca) return undefined;
   const [, name, storage] = alloca;
-  const runtime = /^(%struct\.NtsTask|%nts\.block)(?:,|$)/.exec(storage);
+  if (name === undefined || storage === undefined) return undefined;
+  const runtime = /^(%struct\.NtsTask|%nts\.block)(?:,|$)/.exec(storage)?.[1];
   if (runtime) {
-    return { name, bytes: `ptrtoint (ptr getelementptr (${runtime[1]}, ptr null, i32 1) to i64)` };
+    return { name, bytes: `ptrtoint (ptr getelementptr (${runtime}, ptr null, i32 1) to i64)` };
   }
-  const frame = name.endsWith(".frame") && /^i8, i64 (\d+),/.exec(storage);
-  const native = /^%v\d+$/.test(name) && /^\[(\d+) x i8\],/.exec(storage);
+  const frame = name.endsWith(".frame") && /^i8, i64 (\d+),/.exec(storage)?.[1];
+  const native = /^%v\d+$/.test(name) && /^\[(\d+) x i8\],/.exec(storage)?.[1];
   const bytes = frame || native;
-  if (bytes) return { name, bytes: bytes[1] };
+  return bytes ? { name, bytes } : undefined;
 }
 
 function hook(backend: Backend, line: string): RegExpExecArray | null {
@@ -83,6 +84,8 @@ export function assertCensusFrameSlots(source: string, backend: Backend): number
       const parsed = hook(backend, line);
       assert.ok(parsed, `${location}: malformed frame hook`);
       const [, name, site, bytes, entering] = parsed;
+      assert.ok(name !== undefined && site !== undefined && bytes !== undefined && entering !== undefined,
+        `${location}: incomplete frame hook`);
       const slot = slots.get(name);
       assert.ok(slot, `${location}: hook has no frame slot ${name}`);
       assert.equal(bytes, slot.bytes, `${location}: wrong size for ${name}`);
