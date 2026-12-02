@@ -618,9 +618,10 @@ fn may_move_a_length(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
             callee: super::Callee::External(name),
+            args,
             ..
         } => {
-            super::changes_array_length(name)
+            super::changes_array_length(name, args)
                 || !(super::runtime::stores_nothing(name) || super::keeps_field_borrows(name))
         }
         OpKind::Call { .. }

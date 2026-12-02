@@ -4220,17 +4220,25 @@ impl Emitter<'_> {
         );
         let grows = receiver_growth == ArrayGrowth::Growable;
         if name == "nts_array_sort_writeback_ref"
-            && grows
-            && let [_, snapshot, order] = *args
+            && let [target, snapshot, order] = *args
             && self.array_growth(snapshot) == ArrayGrowth::Fixed
             && types::descriptor(self.shape.value(self.func, order), self.ty(order)).as_deref()
                 == Some("[I")
         {
-            return Some((
-                "nts/rt/NtsArrayL",
-                "sortWriteback",
-                "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V".to_owned(),
-            ));
+            if grows {
+                return Some((
+                    "nts/rt/NtsArrayL",
+                    "sortWriteback",
+                    "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V".to_owned(),
+                ));
+            }
+            if target == snapshot && receiver_growth == ArrayGrowth::Fixed {
+                return Some((
+                    RUNTIME,
+                    "arraySortWriteback",
+                    "([Ljava/lang/Object;[Ljava/lang/Object;[I)V".to_owned(),
+                ));
+            }
         }
         let found = if let Some(found) = json_external(name, grows) {
             Some(found)

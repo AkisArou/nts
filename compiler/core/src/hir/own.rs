@@ -261,7 +261,7 @@ pub(super) fn settled_globals(program: &Program) -> rustc_hash::FxHashSet<u32> {
 /// none, erased or not, and no release in it can run foreign code. That is
 /// what lets a table write end no borrow ([`HelperEffect::of`]): giving up a
 /// managed value frees memory and gives up its fields, and runs nothing.
-fn holds_foreign_counts(program: &Program) -> bool {
+pub(super) fn holds_foreign_counts(program: &Program) -> bool {
     program
         .funcs
         .iter()

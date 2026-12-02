@@ -116,6 +116,12 @@ pub(super) enum Helper {
 }
 
 pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Option<Helper> {
+    use super::runtime::MemoryEffect;
+    match super::runtime::memory_effect(name) {
+        Some(MemoryEffect::ScalarRead) => return Some(Helper::Reads),
+        Some(MemoryEffect::Raise) => return Some(Helper::Raises),
+        _ => {}
+    }
     if super::runtime::reads_only(name) {
         return Some(Helper::Reads);
     }
@@ -203,7 +209,6 @@ pub(super) fn helper(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Op
         "nts_array_pop" | "nts_array_shift" | "nts_array_shift_ref" | "nts_array_shift_value" => {
             Helper::Takes { from: 0 }
         }
-        "nts_raise" => Helper::Raises,
         "nts_region_detach" => Helper::Detaches { from: 0 },
         // Ownership transfer alone does not escape a region when the process
         // ends. Only a product that installs a surviving landing keeps it.

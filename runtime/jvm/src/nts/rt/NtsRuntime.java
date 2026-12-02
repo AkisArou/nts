@@ -1774,6 +1774,27 @@ public final class NtsRuntime {
         }
     }
 
+    /** A private copy and its order tape keep their fixed array layouts. */
+    public static void arraySortWriteback(Object[] target, Object[] snapshot, int[] order) {
+        int n = snapshot.length;
+        if (target == snapshot) {
+            for (int start = 0; start < n; start++) {
+                int at = start;
+                Object held = target[at];
+                while (order[at] != start) {
+                    int next = order[at];
+                    target[at] = target[next];
+                    order[at] = at;
+                    at = next;
+                }
+                target[at] = held;
+                order[at] = at;
+            }
+        } else {
+            for (int i = 0; i < n; i++) target[i] = snapshot[order[i]];
+        }
+    }
+
     public static Object[] arraySortStr(Object[] a, int nullSlot) {
         sortStrings(a, a.length, nullSlot);
         return a;

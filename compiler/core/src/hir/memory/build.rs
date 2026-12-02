@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::super::contents::{Tags, Unknown, ValueFact};
 use super::super::{
     BinOp, BlockId, Callee, HirType, ManagedType, OpKind, Program, Terminator, ValueId, cfg, facts,
-    reachable, regions, verify,
+    own, reachable, regions, runtime, verify,
 };
-use super::graph::{Graph, Instance, Node, Object, ObjectInfo, Slot};
+use super::graph::{Graph, Instance, Node, OUTSIDE, Object, ObjectInfo, Slot};
 use super::lifetime::{self, Bound, Exposure};
 use super::outcomes;
 use super::report::{
@@ -23,6 +23,10 @@ mod outcome_tests;
 #[cfg(test)]
 #[path = "build/comparison_tests.rs"]
 mod comparison_tests;
+
+#[cfg(test)]
+#[path = "build/runtime_effect_tests.rs"]
+mod runtime_effect_tests;
 
 #[derive(Debug, Default)]
 #[expect(
@@ -2499,9 +2503,14 @@ struct Builder<'p> {
     reenters: Vec<bool>,
     globals: Vec<Node>,
     globals_opened: bool,
+    raised: Option<Node>,
+    foreign_counts: Option<bool>,
     parameters: Vec<Vec<(ValueId, u32)>>,
     allocations: Vec<Allocation>,
     roots: Vec<(Node, Exposure)>,
+    outside_results: Vec<Node>,
+    #[cfg(test)]
+    outside_entries: BTreeSet<usize>,
     calls: Vec<(usize, usize, ValueId)>,
     operations: usize,
     stages: Vec<(String, usize)>,
@@ -2544,12 +2553,29 @@ fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
         // The unseen-body walk below still inventories every actual function.
         rustc_hash::FxHashSet::default()
     } else {
-        reachable::outside_callers(program)
+        match purpose {
+            Purpose::ArrayLayout => reachable::array_layout_entries(program),
+            Purpose::MemoryReport => reachable::outside_callers(program),
+        }
     };
     for (at, function) in program.funcs.iter().enumerate() {
-        if outside.contains(function.name.as_str()) || function.name.ends_with("#init") {
+        let outside_entry = outside.contains(function.name.as_str());
+        if outside_entry || function.name.ends_with("#init") {
             let context = build.context(at, None, None);
             build.seed_parameters(context);
+            #[cfg(test)]
+            if outside_entry {
+                build.outside_entries.insert(context);
+            }
+            if purpose == Purpose::ArrayLayout
+                && outside_entry
+                && function.return_type.may_hold_a_reference()
+            {
+                // Add publication roots at the addon boundary when promise
+                // settlements or callback arguments (#575), or host-caught
+                // thrown references (#1316), can cross that boundary.
+                build.outside_results.push(build.contexts[context].result);
+            }
         }
     }
     // Any body left after pruning but reached only by an opaque protocol or
@@ -2805,34 +2831,59 @@ fn resized_objects(build: &Builder<'_>) -> BTreeSet<Object> {
             .or_default()
             .push(node);
     }
-    let mut pending: Vec<_> = opaque.iter().copied().collect();
+    include_contained(graph, &contained, &mut opaque);
+    resized.extend(opaque);
+
+    // The sentinel follows the values the outside can supply, including host
+    // parameters and closure captures. A weak class can merge an outside
+    // parameter with local allocations. The sentinel stays on the dataflow
+    // path that received the parameter even when a local site represents the
+    // class. That path can resize any array the program exposed to the host.
+    if resized.contains(&OUTSIDE) {
+        // A host can retain and pass back a result even when the graph knows
+        // all the writes to its slots. Keep those slot facts and follow the
+        // returned references, including those held by a carrier or promise.
+        let mut returned = build
+            .outside_results
+            .iter()
+            .flat_map(|&node| graph.values[node].objects.iter().copied())
+            .collect();
+        include_contained(graph, &contained, &mut returned);
+        resized.extend(returned);
+        for body in &build.contexts {
+            let func = &program.funcs[body.function];
+            for (&id, &node) in &body.values {
+                if super::is_array(&func.value(id).ty) {
+                    resized.extend(
+                        graph.values[node]
+                            .objects
+                            .iter()
+                            .copied()
+                            .filter(|&object| graph.objects[object].open),
+                    );
+                }
+            }
+        }
+    }
+
+    resized
+}
+
+fn include_contained(
+    graph: &Graph,
+    contained: &BTreeMap<Object, Vec<Node>>,
+    objects: &mut BTreeSet<Object>,
+) {
+    let mut pending: Vec<_> = objects.iter().copied().collect();
     while let Some(object) = pending.pop() {
         for &node in contained.get(&object).into_iter().flatten() {
             for &child in &graph.values[node].objects {
-                if opaque.insert(child) {
+                if objects.insert(child) {
                     pending.push(child);
                 }
             }
         }
     }
-    resized.extend(opaque);
-
-    // A resize of an object with no allocation site resizes something the
-    // outside handed in: a host-invoked closure's captures, an entry's
-    // argument, whatever the universal outside object holds. The program's
-    // arrays that can be such a thing are the ones exposed to the outside,
-    // which the graph opened. `setTimeout(() => values.push(v))` resizes
-    // `values` only through the timer callback's own entry, where the
-    // capture arrives as an outside object, so without this the array kept
-    // its fixed form and the callback's growable access failed its cast.
-    if resized
-        .iter()
-        .any(|&object| graph.objects[object].site.is_none())
-    {
-        resized.extend((0..graph.objects.len()).filter(|&object| graph.objects[object].open));
-    }
-
-    resized
 }
 
 struct CallGraph<'p> {
@@ -3270,9 +3321,14 @@ impl<'p> Builder<'p> {
             reenters: calls.reenters,
             globals,
             globals_opened: false,
+            raised: None,
+            foreign_counts: None,
             parameters,
             allocations: Vec::new(),
             roots: Vec::new(),
+            outside_results: Vec::new(),
+            #[cfg(test)]
+            outside_entries: BTreeSet::new(),
             calls: Vec::new(),
             operations,
             stages: vec![(
@@ -3450,6 +3506,11 @@ impl<'p> Builder<'p> {
             },
             value,
         );
+        if self.purpose == Purpose::ArrayLayout {
+            // The entry summary owns slots. The sentinel carries its outside
+            // provenance along dataflow, independently of weak class unions.
+            self.graph.insert(value, OUTSIDE);
+        }
         self.graph
             .payload(value, ValueFact::Unknown(Unknown::ExternalValue));
     }
@@ -4159,6 +4220,44 @@ impl<'p> Builder<'p> {
         let into = self.value(context, id);
         let op = self.program.funcs[self.contexts[context].function].value(id);
         let argument = |slot: usize| args.get(slot).copied();
+        match (runtime::memory_effect(name), args) {
+            (Some(runtime::MemoryEffect::Raise), [payload]) => {
+                let raised = self.raised();
+                let payload = self.value(context, *payload);
+                self.graph.store(raised, Slot::Raised, payload);
+                self.roots
+                    .push((payload, Exposure::Outside("pending exception".to_owned())));
+                self.contexts[context]
+                    .effects
+                    .writes
+                    .insert("runtime:raised".to_owned());
+                return;
+            }
+            (Some(runtime::MemoryEffect::TakeRaise), []) => {
+                let raised = self.raised();
+                self.graph.load(raised, Slot::Raised, into);
+                let empty = self.graph.node();
+                self.graph.payload(empty, ValueFact::undefined());
+                self.graph.store(raised, Slot::Raised, empty);
+                self.contexts[context]
+                    .effects
+                    .writes
+                    .insert("runtime:raised".to_owned());
+                // Native code can produce a payload without a placed raise.
+                // That opens the result's provenance, not any storage.
+                self.outside(
+                    context,
+                    into,
+                    format!("{}:%{}:exception", self.contexts[context].key, id.0),
+                );
+                return;
+            }
+            (Some(runtime::MemoryEffect::SortWriteback), [target, snapshot, order]) => {
+                self.sort_writeback(context, id, *target, *snapshot, *order);
+                return;
+            }
+            _ => {}
+        }
         if self.purpose == Purpose::ArrayLayout
             && (self.array_helper(context, id, name, args, repeated)
                 || self.promise_helper(context, id, name, args, repeated)
@@ -4284,6 +4383,66 @@ impl<'p> Builder<'p> {
             }
             Some(Helper::Raises) => self.opaque(context, id, args, "raised value"),
             _ => self.opaque(context, id, args, name),
+        }
+    }
+
+    fn raised(&mut self) -> Node {
+        *self.raised.get_or_insert_with(|| {
+            let node = self.graph.node();
+            self.graph.object(
+                ObjectInfo {
+                    label: "runtime:pending-exception".to_owned(),
+                    site: None,
+                    context: 0,
+                    instance: Instance::Summary,
+                    open: false,
+                },
+                node,
+            );
+            node
+        })
+    }
+
+    fn sort_writeback(
+        &mut self,
+        context: usize,
+        id: ValueId,
+        target: ValueId,
+        snapshot: ValueId,
+        order: ValueId,
+    ) {
+        let target_node = self.value(context, target);
+        let order_node = self.value(context, order);
+        self.transfer_array_contents(self.value(context, snapshot), Slot::Elements, target_node);
+        let index = self.graph.node();
+        self.graph
+            .payload(index, ValueFact::Unknown(Unknown::NotAnalysed));
+        self.graph.store(order_node, Slot::Elements, index);
+        self.contexts[context]
+            .effects
+            .writes
+            .insert("elements".to_owned());
+        if super::super::call_may_grow(
+            &self.program.funcs[self.contexts[context].function]
+                .value(id)
+                .kind,
+        ) {
+            self.contexts[context].effects.length = true;
+            if *self
+                .foreign_counts
+                .get_or_insert_with(|| own::holds_foreign_counts(self.program))
+            {
+                // Overwriting an old element releases it and can collect a
+                // pending cycle. Foreign finalizers can run program code.
+                self.opaque(
+                    context,
+                    id,
+                    &[target, snapshot, order],
+                    "sort element release",
+                );
+            } else {
+                self.backing(context, id, Some(target));
+            }
         }
     }
 

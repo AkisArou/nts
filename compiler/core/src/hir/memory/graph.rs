@@ -9,6 +9,8 @@ use super::Reason;
 
 pub(super) type Node = usize;
 pub(super) type Object = usize;
+/// A reference supplied through an unobserved route.
+pub(super) const OUTSIDE: Object = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Slot {
@@ -17,6 +19,7 @@ pub(super) enum Slot {
     Keys,
     Values,
     Backing,
+    Raised,
 }
 
 #[cfg(test)]
@@ -696,7 +699,7 @@ impl Graph {
                 }
                 if previously_open {
                     self.open(node);
-                    self.insert(node, 0);
+                    self.insert(node, OUTSIDE);
                     self.payload(node, ValueFact::Unknown(Unknown::OpenWriterSet));
                 }
             }
@@ -723,7 +726,7 @@ impl Graph {
     /// already in it. This is distinct from changing an SSA reference itself.
     pub(super) fn replaceable(&mut self, value: Node) {
         self.open(value);
-        self.insert(value, 0);
+        self.insert(value, OUTSIDE);
         self.payload(value, ValueFact::Unknown(Unknown::OpenWriterSet));
     }
 
@@ -819,10 +822,10 @@ impl Graph {
         // opens what it stores and roots it outside (`escapes`), so a
         // load that named the stored object would add no fact; collecting
         // them in one slot would only merge everything stored outside.
-        if object == 0 {
+        if object == OUTSIDE {
             match *watch {
                 Watch::Load { into, .. } => {
-                    self.insert(into, 0);
+                    self.insert(into, OUTSIDE);
                     self.payload(into, ValueFact::Unknown(Unknown::OpenWriterSet));
                 }
                 Watch::Store { from, .. } => {
@@ -866,7 +869,7 @@ impl Graph {
             }
             if self.objects[object].open {
                 // An outside object's unseen writers can return any value.
-                self.insert(field, 0);
+                self.insert(field, OUTSIDE);
                 self.payload(field, ValueFact::Unknown(Unknown::OpenWriterSet));
                 self.open(field);
             }
@@ -923,7 +926,7 @@ impl Graph {
                         .collect();
                     for field in fields {
                         self.open(field);
-                        self.insert(field, 0);
+                        self.insert(field, OUTSIDE);
                         self.payload(field, ValueFact::Unknown(Unknown::OpenWriterSet));
                     }
                 }

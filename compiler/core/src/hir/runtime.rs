@@ -3437,6 +3437,35 @@ pub const READS_A_SETTLEMENT: &[&str] = &[
     "nts_promise_value",
 ];
 
+/// Effects of helpers with a known memory contract, independent of their
+/// raising and calling conventions.
+#[derive(Clone, Copy)]
+pub(super) enum MemoryEffect {
+    /// Scalar computation. Any temporary storage is private to the helper.
+    ScalarRead,
+    /// Moves a payload into the runtime's pending exception slot.
+    Raise,
+    /// Moves the pending payload out and clears that slot.
+    TakeRaise,
+    /// Copies snapshot elements to the target, restoring its length if
+    /// necessary. An in-place permutation can also write the order tape.
+    SortWriteback,
+}
+
+pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
+    Some(match name {
+        // pow's operands are doubles. The numeric coercion switches on the
+        // tag, reads string units and may refuse BigInt. The object arm
+        // returns NaN without running ToPrimitive. Its parser only allocates
+        // private scratch, and neither helper releases a program value.
+        "nts_math_pow" | "nts_value_to_number" => MemoryEffect::ScalarRead,
+        "nts_raise" => MemoryEffect::Raise,
+        "nts_raise_take" => MemoryEffect::TakeRaise,
+        "nts_array_sort_writeback_ref" => MemoryEffect::SortWriteback,
+        _ => return None,
+    })
+}
+
 /// Whether a call overwrites no program storage a borrow depends on.
 ///
 /// This is not purity: diagnostics and stopping are observable effects.
@@ -3446,7 +3475,8 @@ pub const READS_A_SETTLEMENT: &[&str] = &[
 /// stop still mutates through that store.
 #[must_use]
 pub fn stores_nothing(name: &str) -> bool {
-    reads_only(name)
+    matches!(memory_effect(name), Some(MemoryEffect::ScalarRead))
+        || reads_only(name)
         || CONSUMES_STRING.contains(&name)
         || RETAINS_ONLY_ITS_RESULT.contains(&name)
         || READS_A_SHAPE.contains(&name)

@@ -1089,9 +1089,11 @@ mod tests {
             )
         };
         let string = HirType::Managed(ManagedType::String);
-        for (growing, expected) in [
-            (false, "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V"),
+        for (snapshot, growing, expected) in [
+            (1, false, "([Ljava/lang/Object;[Ljava/lang/Object;[I)V"),
+            (2, false, "(Lnts/rt/NtsArrayL;[Ljava/lang/Object;[I)V"),
             (
+                2,
                 true,
                 "(Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayL;Lnts/rt/NtsArrayD;)V",
             ),
@@ -1117,7 +1119,7 @@ mod tests {
             values.push(op(
                 OpKind::Call {
                     callee: Callee::External("nts_array_sort_writeback_ref".to_owned()),
-                    args: vec![ValueId(1), ValueId(2), ValueId(3)],
+                    args: vec![ValueId(1), ValueId(snapshot), ValueId(3)],
                     frame: None,
                 },
                 HirType::Void,

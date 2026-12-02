@@ -13,7 +13,7 @@
 //!   the two must move together or TypeScript becomes uncallable from Java.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
 use nts_jvm_emitter::{class::access, read};
@@ -208,4 +208,126 @@ fn no_emitted_class_names_a_java_collection_interface() {
             );
         }
     }
+}
+
+#[test]
+fn returned_array_can_be_grown_and_passed_back_by_java() {
+    let root = repository();
+    for (resize, host, expected) in [
+        (
+            "export function resize(xs: number[], n: number): number {
+                xs.push(Math.pow(n, 0.5));
+                return xs.length;
+            }",
+            "nts.rt.NtsArrayD xs = Program.read();
+             nts.rt.NtsArrayD.push(xs, 30);
+             System.out.println((int) Program.resize(xs, 20));
+             System.out.println(nts.rt.NtsArrayD.count(Program.read()));",
+            b"4\n4\n".as_slice(),
+        ),
+        (
+            "",
+            "double[] xs = Program.read();
+             System.out.println(xs.length);",
+            b"2\n".as_slice(),
+        ),
+    ] {
+        let dir = crate::scratch::ScratchDir::in_target("returned-array");
+        std::fs::write(
+            dir.join("main.ts"),
+            format!(
+                "let data: number[];
+                 export function publish(): void {{ data = [10, 11]; }}
+                 export function read(): number[] {{ return data; }}
+                 {resize}"
+            ),
+        )
+        .unwrap();
+        let config = dir.join("tsconfig.json");
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"extends":"{}/tsconfig.fixtures.json","files":["main.ts"]}}"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        run_surface_driver(&config, &dir, host, expected);
+    }
+}
+
+#[test]
+fn arrays_from_published_closures_can_be_passed_back_by_java() {
+    let config = Utf8PathBuf::from_path_buf(
+        repository().join("tests/interop/java-published-closure-array/tsconfig.json"),
+    )
+    .unwrap();
+    let dir = crate::scratch::ScratchDir::in_target("returned-closure-array");
+    run_surface_driver(
+        &config,
+        &dir,
+        "Closure0 direct = (Closure0) Program.read();
+         System.out.println((int) Program.resize(direct.call(), 20));
+         nts.rt.NtsValue missing = nts.rt.NtsValue.UNDEFINED_VALUE;
+         nts.rt.NtsArrayD erased = (nts.rt.NtsArrayD) Program.read().¢nts$call(missing, missing).ref;
+         System.out.println((int) Program.resize(erased, 20));
+         Closure1 field = (Closure1) Program.readHolder().¢nts$field$n$3a$read$payload;
+         System.out.println((int) Program.resize(field.call(0), 20));
+         Closure2 argument = (Closure2) Program.readArgument().ref;
+         if (!Program.accepts(argument)) throw new AssertionError(\"callable argument\");
+         System.out.println((int) Program.resize(argument.call(\"argument\"), 20));",
+        b"3\n4\n4\n2\n",
+    );
+}
+
+fn run_surface_driver(config: &Utf8Path, dir: &Utf8Path, host: &str, expected: &[u8]) {
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        eprintln!("SKIP java_surface/array_roundtrip: no JDK");
+        return;
+    };
+    let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+        .with_checkers(std::num::NonZeroU16::MIN)
+        .snapshot(config)
+        .unwrap();
+    assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+    let emitted = nts_codegen_jvm::emit(&common::prepare(&snapshot).unwrap().program);
+    assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+    for class in emitted.classes {
+        let file = dir.join(class.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, class.bytes).unwrap();
+    }
+    std::fs::write(dir.join("nts-runtime.jar"), nts_codegen_jvm::runtime_jar()).unwrap();
+    std::fs::write(
+        dir.join("Driver.java"),
+        format!(
+            "package nts.gen;
+             public class Driver {{ public static void main(String[] args) {{
+                Program.publish();
+                {host}
+             }} }}"
+        ),
+    )
+    .unwrap();
+    let compiled = nts_codegen_jvm::toolchain::command(&javac)
+        .args(["-cp", ".:nts-runtime.jar", "-d", ".", "Driver.java"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let ran = nts_codegen_jvm::toolchain::command(&java)
+        .args(["-Xverify:all", "-cp", ".:nts-runtime.jar", "nts.gen.Driver"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(ran.stdout, expected);
 }

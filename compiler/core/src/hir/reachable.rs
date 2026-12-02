@@ -161,9 +161,24 @@ pub fn host_may_reenter_after_uncaught(program: &Program) -> bool {
 /// lowering asked.
 #[must_use]
 pub fn outside_callers(program: &Program) -> FxHashSet<&str> {
+    outside_callers_with(program, root_names)
+}
+
+/// Array layout also covers the typed and erased entries of closures
+/// published through the selected surface. Pruning keeps these same entries.
+pub(super) fn array_layout_entries(program: &Program) -> FxHashSet<&str> {
+    outside_callers_with(program, artifact_entries)
+}
+
+fn outside_callers_with<'p>(
+    program: &'p Program,
+    entries: impl FnOnce(&'p Program, Roots<'_>) -> Vec<&'p str>,
+) -> FxHashSet<&'p str> {
     match &program.roots {
-        Some(roots) => root_names(program, roots.as_roots())
+        Some(roots) => entries(program, roots.as_roots())
             .into_iter()
+            // The runtime can invoke callbacks independently of the library
+            // surface, including in an executable.
             .chain(callback_names(program))
             .collect(),
         None => program
@@ -724,13 +739,20 @@ fn closure_entries_from_outside<'p>(
 /// callable surface. Ownership and materialization use pruning's enumeration.
 #[must_use]
 pub fn published_names(program: &Program) -> Vec<&str> {
+    artifact_entries(program, Roots::EntrySurface)
+}
+
+fn artifact_entries<'p>(program: &'p Program, roots: Roots<'_>) -> Vec<&'p str> {
+    if matches!(roots, Roots::Entry(_)) {
+        return root_names(program, roots);
+    }
     let by_name = program
         .funcs
         .iter()
         .enumerate()
         .map(|(at, func)| (func.name.as_str(), at))
         .collect();
-    entries(program, Roots::EntrySurface, &by_name)
+    entries(program, roots, &by_name)
 }
 
 /// The source members of a published class, shared with boundary emitters.

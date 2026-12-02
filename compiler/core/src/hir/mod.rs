@@ -4869,7 +4869,12 @@ fn use_keeps_the_array_here(array: ValueId, kind: &OpKind) -> bool {
 /// than NaN, is a `pop` that the list did not recognise. The `_ref` family
 /// would have been the second time. `shift`, `unshift` and `splice` are named
 /// here before they exist, so that building one cannot repeat it.
-fn changes_array_length(name: &str) -> bool {
+fn changes_array_length(name: &str, args: &[ValueId]) -> bool {
+    if name == "nts_array_sort_writeback_ref" {
+        // Distinct operands can restore the receiver after a comparator
+        // shrinks it. The same SSA operand only permutes its existing slots.
+        return !matches!(args, [target, snapshot, ..] if target == snapshot);
+    }
     [
         "nts_array_push",
         "nts_array_pop",
@@ -4881,7 +4886,6 @@ fn changes_array_length(name: &str) -> bool {
         // `arrays_can_grow` of `false`, so every array in the program takes a
         // representation that cannot change length.
         "nts_array_set_length",
-        "nts_array_sort_writeback_ref",
         "nts_check_or_grow_fn",
         "nts_slot_or_grow_fn",
     ]
@@ -4898,7 +4902,7 @@ fn resized_array(func: &Func, kind: &OpKind) -> Option<ValueId> {
             callee: Callee::External(name),
             args,
             ..
-        } if changes_array_length(name)
+        } if changes_array_length(name, args)
             || sets_length(name)
             || name.starts_with("nts_array_extend") =>
         {
@@ -5211,8 +5215,9 @@ pub fn call_may_grow(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
             callee: Callee::External(name),
+            args,
             ..
-        } => changes_array_length(name),
+        } => changes_array_length(name, args),
         // The host may keep an array or invoke a closure which mutates
         // one. There is no proof of no mutation on an authored ABI.
         OpKind::Call {
@@ -9641,7 +9646,7 @@ mod tests {
             if !name.starts_with("nts_array_") {
                 continue;
             }
-            if changes_array_length(name) || KEEPS_ITS_LENGTH.contains(&name) {
+            if changes_array_length(name, &[]) || KEEPS_ITS_LENGTH.contains(&name) {
                 continue;
             }
             unclassified.push(name);
