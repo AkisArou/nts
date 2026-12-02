@@ -99,9 +99,9 @@ import {HostObservationError,sampleCgroup} from "./host-observations.ts";
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
-import {admitLive,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
+import {admitLive,appendLog,gib,JOB_ENV,leaveStarted,lineDir,processIdentity,publishRunGrowth,recordRunPeak,RunPeakSampler,STARTED_VERSION,writeStarted} from "./live-admission.ts";
 import {rustTestSelection,wholeSteps} from "./narrowed-steps.ts";
-import {partsToCome, historyFile, inheritedStepWork, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestForecast, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+import {partsToCome, historyFile, inheritedStepWork, orderStepStarts, readCostHistory, readPreviousStepCpu, rustTestAdmissionPeak, rustTestForecast, stepCpu, stepPeak, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
 import {readRustTestObservations,RUST_TEST_PEAK_MEASURE} from './rust-test-measurement.ts';
 import {cargoRuntimeTargets} from './cargo-inputs.ts';
 import {readWorkspaceTestPin, workspaceTestCompiler, workspaceTestStep} from './test-profile.ts';
@@ -377,6 +377,7 @@ const estimate = (name) => BASE.get(name)?.wall ?? 60;
 const COSTS_DIR = resolve(env.NTS_GATE_COSTS_DIR ?? join(target, "gate-costs"));
 const HISTORY_FILE = historyFile({NTS_GATE_COSTS_DIR:COSTS_DIR},ROOT);
 const HISTORY = readCostHistory(HISTORY_FILE);
+if (HISTORY.invalidHistory) usage(HISTORY.invalidHistory);
 const CPU_HISTORY = new Map([...readPreviousStepCpu(join(dirname(RUN_DIR), "latest", "summary.json")), ...stepCpu(HISTORY)]);
 const INHERITED_WORK = inheritedStepWork(CPU_HISTORY, (name) => currentStepCpu(BASE.get(name)), STEP_SUCCESSORS);
 
@@ -943,7 +944,6 @@ let pending = [];
 // ---------------------------------------------------------------------------
 const GiB = 2 ** 30;
 const BLOCK = GiB;
-const MIB = 2 ** 20;
 const SAMPLE_MS = 250;
 /** What the run holds on the landing p90's basis, sampled on the memory clock (live-admission.ts). @type {RunPeakSampler | undefined} */
 let runPeaks;
@@ -1056,6 +1056,14 @@ function forecast(step, slots = width(step.name)) {
   const peak = stepPeak(HISTORY, step.name, step.elastic ? "token" : "step");
   return peak === undefined ? undefined : step.elastic ? peak * width(step.name) : peak;
 }
+/** @type {Map<number, number | undefined>} */
+const testAdmissionPeaks = new Map();
+/** @param {typeof STEPS[number]} step @param {number} [slots] */
+function admissionForecast(step, slots = width(step.name)) {
+  if (step.name !== "tests" || !rustTests) return forecast(step, slots);
+  if (!testAdmissionPeaks.has(slots)) testAdmissionPeaks.set(slots, rustTestAdmissionPeak(HISTORY, rustTests, testForecast(slots)));
+  return testAdmissionPeaks.get(slots);
+}
 const PAGE = 4096;
 const pages = (bytes) => Math.ceil(bytes / PAGE) * PAGE;
 // A step's MemoryMax (see "Memory"): only a runaway reaches it.
@@ -1105,17 +1113,14 @@ function watchMemory() {
 // The run's growth still to come from its running steps, and a step about to
 // start (step-scheduling.ts's partsToCome).
 /** @param {typeof STEPS[number]} [starting] @param {number} [slots] */
-const stepsToCome = (starting, slots) => partsToCome([...[...running].map(([name, r]) => ({ peak: forecast(BY_NAME.get(name), r.slots), charge: r.charge ?? 0 })),
-  ...(starting ? [{ peak: forecast(starting, slots), charge: 0 }] : [])]);
-// What it published last. A change of more than TO_COME_STEP is published at
-// once; the register is this run's own file, which only it writes.
+const stepsToCome = (starting, slots) => partsToCome([...[...running.values()].map(r => ({ peak: r.chargeForecast, charge: r.charge ?? 0 })),
+  ...(starting ? [{ peak: admissionForecast(starting, slots), charge: 0 }] : [])]);
+// The run batches sampled changes. A step drain updates its entry at once.
 let toComePublished = 0;
-const TO_COME_STEP = 64 * MIB;
-/** @param {number} [toCome] */
-function publishToCome(toCome = stepsToCome()) {
+function publishToCome(drained = false) {
   if (!runJob || stopping || summaryWritten) return;
-  if (Math.abs(toCome - toComePublished) < TO_COME_STEP) return;
-  try { writeStarted(runJob.dir, { ...runJob.entry, toCome }); toComePublished = toCome; }
+  const toCome = stepsToCome();
+  try { if (publishRunGrowth(runJob.dir, runJob.entry, toComePublished, toCome, drained)) toComePublished = toCome; }
   catch (error) { if (isCommandExit(error)) throw error; process.stderr.write(`run.mjs: the line keeps the run's last growth still to come: ${error.message}\n`); }
 }
 
@@ -1287,7 +1292,8 @@ function start(step, slots, rider = false) {
   });
   closeSync(fd);
   const started = Date.now();
-  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0 };
+  const owned = { child, slots, started, rider, elastic, scope, draining: false, overBound: false, peakCharge: undefined, charge: 0,
+    chargeForecast: admissionForecast(step, slots) };
   running.set(step.name, owned);
   lifecycle?.started(step.name);
   // **Past its bound the step is stopped through its own scope** and held: its
@@ -1392,6 +1398,7 @@ function start(step, slots, rider = false) {
     let stepDiagnostics;
     try{stepDiagnostics=diagnostics?.endStep(step.name);}catch(error){if(isCommandExit(error))throw error;diagnosticsFailure=String(error);cleanupError=`step host observation failed: ${error}`;stop(cleanupError);}
     running.delete(step.name);
+    publishToCome(true);
     // Drained: nothing of it can write the tree any more. The listing runs
     // while the rest of its end is recorded, and its verdict waits for it.
     // A step that exited cleanly gives its slot away at once: only the
@@ -1451,7 +1458,8 @@ function start(step, slots, rider = false) {
         stalled_s: boundState.stalled_s, ...(STEP_CEILING === undefined ? {} : { wall_ceiling_s: STEP_CEILING }) } };
     if (oracleCapture) extra.oracle_capture = oracleCapture;
     if (elastic) Object.assign(extra, { elastic: true, peak_tokens: tok.peak.get(step.name) ?? 0, token_s: Math.round(tok.used.get(step.name) ?? 0) });
-    if(testUnits)Object.assign(extra,{test_units:{forecast:testUnits,cpu_basis:testUnits.missing.length?'safety-allowance':'measured',
+    if(testUnits)Object.assign(extra,{test_units:{forecast:testUnits,charge_forecast_bytes:owned.chargeForecast??null,
+      cpu_basis:testUnits.missing.length?'safety-allowance':'measured',
       cpu_measure:STEP_CPU_MEASURE,peak_measure:RUST_TEST_PEAK_MEASURE,observed:readRustTestObservations(RUN_DIR)}});
     let instrument;
     try { instrument = readStepInstrument(join(RUN_DIR, `${step.name}.instrument.json`), step.name, RUN_DIR); }
@@ -1743,12 +1751,27 @@ async function writeSummary() {
     process.stderr.write(`could not write the summary files: ${e.message}\n`);
   }
   if (RECORD_TIMES) recordTimes();
+  const rust = results.get("tests");
+  const charge = rust?.memory?.peak_bytes;
+  const test = rust?.test_units;
+  let rustTestCharge;
+  if (test && rustTests && charge > 0 && (rust.verdict === "PASS" || rust.verdict === "FAIL") && rust.signal === null) {
+    const forecast = test.charge_forecast_bytes;
+    const miss = forecast !== null && charge > forecast;
+    const train = rust.verdict === "PASS" && !interrupted && Boolean(identities.commit) &&
+      identities.dirty === 0 && scopeCleanup.state === "complete";
+    if (train || miss) rustTestCharge = { run: RUN_DIR, targets: rustTests, width: test.forecast.width, peak: charge, forecast, train };
+    if (miss) {
+      process.stderr.write(`memory: Rust test forecast miss: width ${test.forecast.width}, forecast ${forecast} B, actual ${charge} B, targets ${rustTests.join(" ")}\n`);
+      appendLog(lineDir(env), { kind: "rust-test-forecast-miss", rank: PRIORITY, what: RUN_DIR, width: test.forecast.width,
+        targets: rustTests, forecast_bytes: forecast, actual_bytes: charge, at: new Date(host.wallNow()).toISOString() });
+    }
+  }
   if (normalized.report.canonical) {
-    const rust=results.get('tests');
     const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
       return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
-    }),rustTests:rust?.verdict==='PASS'||rust?.verdict==='FAIL'?rust.test_units?.observed:undefined }, CPU_HISTORY);
+    }),rustTests:rust?.verdict==='PASS'||rust?.verdict==='FAIL'?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
   process.exitCode = interrupted && interrupted.startsWith("signal") ? 130 : green ? 0 : 1;

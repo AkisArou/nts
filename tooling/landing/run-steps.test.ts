@@ -14,16 +14,93 @@ import { FAIL_FAST_STOP } from "../gate/fail-fast.ts";
 import { plannedGateSteps } from "../gate/program-oracle-consumers.ts";
 import { STEPS } from "../gate/step-table.mjs";
 import { GNU_CPU_MEASURE, STEP_CPU_MEASURE } from "../gate/step-time.ts";
+import { COST_HISTORY_NAME, readCostHistory, writeCostHistory } from "../gate/step-scheduling.ts";
+import { testScratch } from "../gate/test-scratch.ts";
 import { assertTestArtifact, testInvocation } from "../gate/test-profile.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { newWorkerTerminal, workerLifecycle } from "../gate/worker-lifecycle.ts";
-import { cancelReason, gateInterruption, launcherEnvironment, liveLandingRunEffects, PROFILE, runLanding, type StepResult } from "./run.ts";
+import { cancelReason, gateInterruption, launcherEnvironment, liveLandingRunEffects, PROFILE, runLanding, rustTestChargeReceipts, type StepResult } from "./run.ts";
+import type { Result } from "./queue.ts";
 import { WithdrawalRequested } from "./withdrawal-watch.ts";
 import { runnerCanary } from "./run-fixture.ts";
 import { missingCall, observedRun, testReservation } from "./run-observations-fixture.ts";
 import { writeLandingVerdict, readLandingVerdict } from "./verdict.ts";
 import { updateLandingCosts } from "./service.ts";
 import { costLookup, landingSelection, readLandingCosts, type Selection } from "./selection.ts";
+
+const archivedRustTests = {
+  name: "tests", verdict: "PASS", exit: 0, signal: null, slots: 2, scope: { populated: 0 },
+  memory: { peak_bytes: 9_985_741_760 },
+  test_units: {
+    forecast: { width: 2, units: ["workspace", "src/b.rs", "src/a.rs", "native"].map(name => ({ name })) },
+    observed: { width: { planned: 2, achieved: 2 } },
+  },
+} as const;
+const archiveSummary = (commit: string) => ({
+  schema: 1, verdict: "green", environment: { canonical: true }, identities: { commit, dirty: 0 },
+  interrupted: null, scope_execution: true, scope_cleanup: { state: "complete" },
+});
+const archivedCharge = (run: string) =>
+  ({ run, targets: ["src/a.rs", "src/b.rs"], width: 2, peak: 9_985_741_760, forecast: null, train: true });
+
+test("the Rust charge bootstrap binds a complete canonical receipt to the exact checked SHA", () => {
+  const checked = "a".repeat(40), published = "b".repeat(40);
+  const root = "/fixture/runs", run = join(root, checked.slice(0, 12) + "-42");
+  const answer: Result = { version: 1, id: "checked", state: "landed", message: "landed", at: "2026-12-01T22:43:00Z",
+    sha: checked, tip: published, commits: [checked, published], landing: ["tests"], run };
+  const row = archivedRustTests;
+  const landing = { run, state: "green", steps: [row] };
+  const summary = { ...archiveSummary(checked), steps: [row] };
+  const receipts = (gate: unknown, receipt: unknown = landing, result = answer) =>
+    rustTestChargeReceipts(root, [result], path => JSON.stringify(path === join(run, "summary.json") ? gate : receipt));
+  assert.deepEqual(receipts(summary), [archivedCharge(run)]);
+  assert.deepEqual(receipts({ ...summary, identities: { commit: checked.slice(0, 12) + "f".repeat(28), dirty: 0 } }), []);
+  assert.deepEqual(receipts({ ...summary, identities: { commit: checked, dirty: 1 } }), []);
+  assert.deepEqual(receipts({ ...summary, environment: { canonical: false } }), []);
+  assert.deepEqual(receipts({ ...summary, interrupted: "signal SIGTERM" }), []);
+  assert.deepEqual(receipts({ ...summary, steps: [{ ...row, verdict: "NOT RUN" }] }), []);
+  assert.deepEqual(receipts(summary, { ...landing, steps: [{ ...row, memory: { peak_bytes: 1 } }] }), []);
+  assert.deepEqual(receipts(summary, landing, { ...answer, state: "withdrawn" }), []);
+});
+
+for (const retried of ["tests", "tooling"] as const) {
+  test(`the Rust charge bootstrap uses the accepted tests attempt after retrying ${retried}`, async t => {
+    const f = observedRun(), runner = f.candidate.runner;
+    const runs = join(f.root, "runs"), run = join(runs, f.commit.slice(0, 12) + "-42");
+    const steps = ["tests", "tooling"];
+    f.candidate.runner = request => {
+      const first = request.run === run;
+      const rows = request.owned.NTS_GATE_STEPS!.split(" ").map((name): StepResult => {
+        if (first && name === retried) return { name, verdict: "INSTRUMENT", instrument: { kind: "memory-pressure" } };
+        return name === "tests" ? archivedRustTests : { name, verdict: "PASS" };
+      });
+      return runner(request, rows, { ...archiveSummary(f.commit), verdict: first ? "red" : "green" }, { status: first ? 1 : 0 });
+    };
+    const accepted = await f.execute(steps, { run });
+    assert.equal(accepted.state, "green");
+    const testsAttempt = retried === "tests" ? 2 : undefined;
+    assert.equal(accepted.steps.find(row => row.name === "tests")?.attempt, testsAttempt);
+    const receipt = archivedCharge(testsAttempt ? join(run, "attempt-2") : run);
+    const answer: Result = { version: 1, id: "checked", state: "landed", message: "landed", at: "2026-12-01T22:43:00Z",
+      sha: f.commit, tip: f.commit, landing: steps, run };
+    assert.deepEqual(rustTestChargeReceipts(runs, [answer], f.files.readFileSync), [receipt]);
+    if (retried === "tests") {
+      const directory = testScratch(t, "rust-archive-rollout");
+      const file = join(directory, COST_HISTORY_NAME);
+      const live = { ...archivedCharge(join(runs, "rollout")), forecast: 19_146_334_208 };
+      assert.equal(writeCostHistory(file, { rustTestCharge: live }), undefined);
+      f.candidate.runner = request => {
+        const history = readCostHistory(file);
+        assert.equal(history.rustTestArchiveSeeded, true, "archive imported before starting the first post-activation gate");
+        assert.deepEqual(history.rustTestCharges, [receipt, live]);
+        return runner(request);
+      };
+      const next = await f.execute(["tests"], { run: join(runs, "next"), rustTestReceipts: () => [answer],
+        owned: { NTS_GATE_COSTS_DIR: directory } });
+      assert.equal(next.state, "green");
+    }
+  });
+}
 
 test("the compiler builds first in nts-dev, and the steps drive it through the gate's own runner", async t => {
   const f = runnerCanary(t);

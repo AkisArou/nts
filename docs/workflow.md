@@ -2165,25 +2165,41 @@ the tooling strict checker owns the source's type checking.
   paths.
 - **A key keeps its last few peaks.** A job's or step's row in the
   scheduling history keeps its last few measured peaks; its measured peak is
-  the largest of them. `steps-v8.json` imports its newest available
-  predecessor (`steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
+  the largest of them. `steps-v9.json` imports its newest available
+  predecessor (`steps-v8.json`, `steps-v7.json`, `steps-v6.json`, `steps-v5.json` or
   `steps.json`) only while absent. Legacy `tests` and `tooling` aggregate rows
   lack selection provenance and are discarded. The previous-summary bootstrap
   also excludes both steps. Other step rows and job samples survive, whatever
   basis they were recorded on; a sample's width no longer divides it.
-  Historical writers retain their own namespace.
+  Historical writers retain their own namespace. A malformed v8 or v9
+  history is refused by name and its bytes are retained.
 - **Rust tests are sized by the units they run.** The workspace build and
   doctests, each binary replay keyed by Cargo target root, and the native C
   tests each retain their cgroup CPU work and kernel memory peak. A replay
   includes its descendant processes. The runner sums the largest recent CPU
   observations for the units it selects and applies the step safety factor.
   A missing observation keeps the existing CPU safety allowance. The step's
-  measured peak is the maximum of the workspace build's peak, the sum of the
+  runaway sizing uses the maximum of the workspace build's peak, the sum of the
   largest selected replay peaks up to the replay width, and the native C
   tests' peak; a missing peak leaves the step unmeasured. Replay width is the
   current slot grant capped at the number of selected binaries. The summary
   preserves the planned and achieved widths, the forecasts and the measured
   costs. History retains achieved widths as observations.
+- **Rust test admission uses concurrent step charge.** The runner uses the
+  maximum sampled charge of recent completed runs at the same replay width.
+  It prefers the exact target set and can use a prior selection that includes
+  every requested target. The last twenty observations calibrate the pad
+  from the largest shortfall when forecasting each completed run from its
+  predecessors, rounded up to a binary byte boundary. Workspace and native
+  stage measurements floor the estimate. A selection without compatible
+  observations uses the per-unit envelope. The landing owner seeds the
+  history from canonical completed test receipts bound to the exact checked
+  revision and accepted attempt in the landing's answer. This import is
+  recorded independently of live measurements and retains both sources,
+  preferring the live measurement if both describe the same run. Completed
+  steps that exceed their forecast report the target set, width, forecast and
+  charge in the gate log and scheduling history. Cancelled runs do not train
+  the estimate.
 - **Step CPU includes its complete retained cgroup.** After its processes exit
   and before its scope is deleted, the runner reads `cpu.stat` through
   `HostObservations`. A missing counter fails the instrument. The authoritative
@@ -2536,18 +2552,19 @@ the tooling strict checker owns the source's type checking.
   it. `--json` prints the same. Charges and the one-level listing come
   through `HostObservations` (`cgroupCharge`, `cgroupChildren`); a missing
   observation is printed by name in place of the census. A gate run is
-  measured as its run slice.
+  measured as its run slice. The status shows the last day's Rust test
+  forecast miss count beside the OOM retries.
 - **Heavy work starts through the machine's one line**
   (`tooling/gate/live-admission.ts`, in `~/.cache/nts-gate/admission-trial`).
   Nothing is reserved or held for a job; the line decides when it starts.
   - The line is one file per waiter, ordered by rank and then arrival; a dead
-    waiter's file is dropped. The head starts when MemAvailable, less the
-    headroom of a running or waiting landing and less the growth still to
-    come of the started jobs at its rank or higher, is at least the start
-    floor, and memory PSI `full` avg10 is under its threshold. That headroom
-    is the landing p90 less what the landing slice holds. A lower rank's
-    growth is not counted, since the kernel reclaims and kills it first; a
-    landing's own growth is its headroom.
+    waiter's file is dropped. The head starts when MemAvailable less the
+    growth still to come from started jobs at its rank or higher meets the
+    start floor, and memory PSI `full` avg10 is under its threshold. A landing
+    start counts the forecast growth of started landing jobs. Other ranks
+    account for a running or waiting landing through its headroom, the
+    landing p90 less what the landing slice holds. The kernel reclaims from
+    lower ranks first.
   - A started job is registered in the line's `started/` folder until it
     ends; a dead owner's entry is dropped. The start is decided again under
     the line's lock, and the job's entry is written before its waiter leaves

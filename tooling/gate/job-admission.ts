@@ -79,6 +79,7 @@ export function samplePeak(measure: JobMeasure, key: string, env: NodeJS.Process
 export function keyPeak(key: string, env: NodeJS.ProcessEnv): number | null {
   if (!KEY.test(key)) throw new TypeError(`memory: a job's key is lower-case words joined by hyphens, not ${JSON.stringify(key)}`);
   const history = readCostHistory(historyFile(env), () => {});
+  if (history.invalidHistory) throw Error(history.invalidHistory);
   return jobPeak(history, key) ?? null;
 }
 

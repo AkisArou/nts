@@ -61,7 +61,7 @@ import type {StepDiagnostics} from '../gate/step-result.ts';
 import { removable } from "../gate/run-temporary.ts";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join,relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { gateCommand } from "../gate/affinity.ts";
 import {ENVIRONMENT_EXPERIMENT} from '../gate/canonical-environment.ts';
 import {FIXTURE_DEPENDENCY_CACHE} from '../gate/cache-capabilities.ts';
@@ -94,6 +94,9 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {fileURLToPath} from 'node:url';
 import {WithdrawalRequested} from './withdrawal-watch.ts';
 import {FAIL_FAST_STOP} from '../gate/fail-fast.ts';
+import { historyFile, readCostHistory, rustTestCharge, writeCostHistory, type RustTestCharge } from "../gate/step-scheduling.ts";
+import { RUST_TEST_COMMON, RUST_TEST_NATIVE } from "../gate/narrowed-steps.ts";
+import type { Result } from "./queue.ts";
 
 const BUILD_OWNER=new URL('../gate/build.ts',import.meta.url);
 const SOURCE_ROOT=new URL('../../',import.meta.url);
@@ -134,6 +137,8 @@ export type RunOptions = {
   tooling?: import('./selection.ts').ToolingScope;
   /** The Rust test targets the `tests` step runs, by root source; absent, every target. */
   rust?: readonly string[];
+  /** The service's authoritative answers, read only to bootstrap Rust charge history. */
+  rustTestReceipts?: () => readonly Result[];
   /** The launcher's environment: only its host capabilities reach a step. */
   env?: NodeJS.ProcessEnv;
   /** The priority this run reserves memory at: the service's landings by default; `check.ts rerun` names an agent's. */
@@ -423,6 +428,15 @@ async function runLandingOwned(options:RunOptions,lifetime:RunLifetime,effects:L
       ...options.owned,
       ...(options.inventoryPolicy ? { [INVENTORY_POLICY]: inventoryPolicyPath(run) } : {}),
     };
+    if (options.rustTestReceipts && options.steps.includes("tests")) {
+      const file = historyFile({ ...launcher, ...owned }, tree);
+      const scheduling = readCostHistory(file);
+      const warning = scheduling.invalidHistory ?? scheduling.unsupportedVersion?.message ??
+        (!scheduling.rustTestArchiveSeeded
+          ? writeCostHistory(file, { seedRustTestCharges: rustTestChargeReceipts(dirname(run), options.rustTestReceipts(), readFileSync) })
+          : undefined);
+      if (warning) appendFileSync(join(run, "scheduling-history.log"), warning + "\n");
+    }
     probeContract = async () => {
       const helper = join(tree, "tooling/gate/verdict-contract.ts");
       if (!existsSync(helper)) return undefined;
@@ -730,6 +744,76 @@ export function gateInterruption(summary: Pick<Summary, "interrupted" | "fail_fa
 
 type Summary = { identities?: { commit?: string | null; nts?: { sha256?: string | null }; nts_suite?: { sha256?: string | null } };
   interrupted?: unknown; fail_fast?: boolean; environment?: { canonical?: boolean }; steps?: StepResult[];scope_cleanup?:{state:string};diagnostics?:{state:string} };
+
+type ArchivedTests = StepResult & {
+  exit?: unknown; signal?: unknown; slots?: number;
+  scope?: { populated?: unknown };
+  memory?: { peak_bytes?: unknown };
+  test_units?: {
+    forecast?: { width?: unknown; units?: { name?: unknown }[] };
+    observed?: { width?: { planned?: unknown; achieved?: unknown } };
+  };
+};
+type ArchivedSummary = Summary & {
+  schema?: unknown; verdict?: unknown; scope_execution?: unknown;
+  identities?: { dirty?: unknown }; steps?: ArchivedTests[];
+};
+
+function archivedTestCharge(run: string, row: ArchivedTests): RustTestCharge | undefined {
+  if (row.verdict !== "PASS" || row.exit !== 0 || row.signal !== null || row.scope?.populated !== 0 ||
+      typeof row.slots !== "number" || !Number.isSafeInteger(row.slots) || row.slots < 1) return;
+  const forecast = row.test_units?.forecast;
+  if (!Array.isArray(forecast?.units)) return;
+  const names = forecast.units.map(unit => unit?.name);
+  if (names.some(name => typeof name !== "string") || new Set(names).size !== names.length ||
+      !names.includes(RUST_TEST_COMMON) || !names.includes(RUST_TEST_NATIVE)) return;
+  const targets = names.filter(name => name !== RUST_TEST_COMMON && name !== RUST_TEST_NATIVE) as string[];
+  const width = Math.min(row.slots, targets.length);
+  const achieved = row.test_units?.observed?.width?.achieved;
+  if (forecast.width !== width || row.test_units?.observed?.width?.planned !== width ||
+      typeof achieved !== "number" || !Number.isSafeInteger(achieved) || achieved < 1 || achieved > width) return;
+  const charge = { run, targets: targets.sort(), width, peak: row.memory?.peak_bytes, forecast: null, train: true };
+  return rustTestCharge(charge) ? charge : undefined;
+}
+
+/** Match the archive to the service's exact checked commit. The final tip
+ * can include an inventory commit published after checks on its parent. */
+export function rustTestChargeReceipts(runs: string, answers: readonly Result[],
+  readText: (path: string, encoding: "utf8") => string): RustTestCharge[] {
+  const charges: RustTestCharge[] = [];
+  for (const answer of answers.slice(-20)) {
+    if (answer.state !== "landed" || typeof answer.run !== "string" ||
+        !Array.isArray(answer.landing) || !answer.landing.includes("tests")) continue;
+    const name = basename(answer.run);
+    if (!/^[0-9a-f]{12}-[0-9]+$/.test(name) || answer.run !== join(runs, name)) continue;
+    const commits = Array.isArray(answer.commits) ? answer.commits : [];
+    const candidates = [...new Set([answer.tip, ...commits])]
+      .filter(sha => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) && sha.startsWith(name.slice(0, 12)));
+    const [checked] = candidates;
+    if (!checked || candidates.length !== 1) continue;
+    try {
+      const landing = JSON.parse(readText(join(answer.run, "landing.json"), "utf8")) as Ran;
+      if (landing.run !== answer.run || landing.state !== "green") continue;
+      const accepted = (landing.steps as ArchivedTests[]).find(row => row.name === "tests");
+      if (!accepted) continue;
+      const attempt = accepted.attempt;
+      if (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 2)) continue;
+      const run = attempt === undefined ? answer.run : join(answer.run, `attempt-${attempt}`);
+      const summary = JSON.parse(readText(join(run, "summary.json"), "utf8")) as ArchivedSummary;
+      // A healthy tests row survives a retry of some other step, even
+      // when the summary of the original attempt was red.
+      if (summary.schema !== 1 || (summary.verdict !== "green" && summary.verdict !== "red") ||
+          summary.identities?.commit !== checked || summary.identities.dirty !== 0 || summary.environment?.canonical !== true ||
+          summary.interrupted !== null || summary.scope_execution !== true || summary.scope_cleanup?.state !== "complete") continue;
+      const step = (summary.steps as ArchivedTests[] | undefined)?.find(row => row.name === "tests");
+      if (!step) continue;
+      const charge = archivedTestCharge(run, step);
+      if (charge && JSON.stringify(charge) === JSON.stringify(archivedTestCharge(run, accepted))) charges.push(charge);
+    } catch { /* Missing, pruned or invalid receipts do not train. */ }
+  }
+  return charges;
+}
+
 async function runSteps(options: RunOptions, effects: LandingRunEffects, node: string, launcher: NodeJS.ProcessEnv, owned: Record<string, string>, dir: string, steps: readonly string[]): Promise<{ rows: StepResult[] } | { held: string }> {
   const {mkdirSync,writeFileSync,readFileSync}=effects.files;
   mkdirSync(dir, { recursive: true });

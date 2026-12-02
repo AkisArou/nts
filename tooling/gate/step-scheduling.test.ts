@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {test} from "node:test";
-import {existsSync,mkdirSync,readFileSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,mkdirSync,readdirSync,readFileSync,symlinkSync,writeFileSync,rmSync} from "node:fs";
 import {join, dirname} from "node:path";
 
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -16,13 +16,13 @@ import {removable} from "./run-temporary.ts";
 import {spawnTest} from "./test-wait.ts";
 import {spawnTestUnit, testUserManager } from "./test-unit.ts";
 import {randomUUID} from "node:crypto";
-import {newToolingSlice, stopToolingSlice, toolingSlice} from "./tooling-slice.ts";
+import {newToolingSlice, stopToolingSlice} from "./tooling-slice.ts";
 import {COST_HISTORY_NAME,COST_HISTORY_VERSION,historyFile as schedulingHistoryFile, inheritedStepWork, jobPeak, KEPT_PEAKS, measuredPeak, orderStepStarts, readCostHistory, readPreviousStepCpu, stepCpu,
-  snapshotCostHistory, stepPeak, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory} from "./step-scheduling.ts";
+  snapshotCostHistory, stepPeak, rustTestAdmissionPeak, rustTestChargePad, rustTestForecast, unmeasuredLimit, usableWidth, writeCostHistory, type RustTestCharge} from "./step-scheduling.ts";
 import {testScratch, newTestScratch} from "./test-scratch.ts";
 import {type OwnMemory} from "./test-memory.ts";
 import {oomRank,OOM_SCORE} from "./ranks.ts";
-import {lineView} from "./live-admission.ts";
+import {lineView, LOG_DIR, recentRustTestForecastMisses, type LogRecord, type StartedJob, type Waiter} from "./live-admission.ts";
 
 // Scheduling vectors are fixture-owned CPU observations of the current measure.
 const fixtureBaseline=(text:string)=>text.split('\n').map(line=>line&&!line.startsWith('#')&&line.split('\t').length===4?line+'\t'+STEP_CPU_MEASURE:line).join('\n');
@@ -62,6 +62,58 @@ test('Rust forecasts use the common stages and the selected binaries at the curr
   const partial=forecast([small,'core/new.rs']);
   assert.deepEqual(partial.missing,['core/new.rs']);
   assert.equal(partial.peak,undefined,'a selection with an unmeasured unit has no measured peak');
+});
+
+test("Rust admission forecasts joint charge at the chosen width and calibrates its pad from earlier rows", t => {
+  const dir = testScratch(t, "rust-charge-history");
+  const file = join(dir, COST_HISTORY_NAME), v8 = join(dir, "steps-v8.json");
+  const a = "core/a.rs", b = "core/b.rs", c = "core/c.rs", d = "core/d.rs";
+  const targets = [a, b, c];
+  const rows: RustTestCharge[] = [
+    { run: "initial", targets, width: 2, peak: 9_869_151_776, forecast: null, train: true },
+    { run: "subset", targets: [a, b], width: 2, peak: 9_784_727_160, forecast: null, train: true },
+    { run: "known-miss", targets: [a, b], width: 2, peak: 10_174_080_024, forecast: 9_784_727_160, train: true },
+    { run: "before-activation", targets, width: 2, peak: 9_985_741_760, forecast: null, train: true },
+    { run: "wider", targets, width: 3, peak: 12 * GiB, forecast: null, train: true },
+    { run: "failed", targets, width: 2, peak: 20 * GiB, forecast: 10 * GiB, train: false },
+  ];
+  assert.equal(rustTestChargePad(rows.slice(0, 2)), 0);
+  assert.equal(rustTestChargePad(rows), 512 * MiB);
+  const units = Object.fromEntries([...targets, d, "workspace", "native"].map(name => [name, { cpu: [1], peaks: [name.endsWith(".rs") ? 8 * GiB : GiB] }]));
+  const legacy = JSON.stringify({ version: 8, cpu_measure: STEP_CPU_MEASURE, steps: {}, jobs: {}, rustTests: { units, widths: {} } });
+  writeFileSync(v8, legacy);
+  const live = { ...rows[3]!, forecast: 16 * GiB };
+  assert.equal(writeCostHistory(file, { rustTestCharge: live }), undefined, "candidate runner writes while the old service still owns the landing");
+  const before = readCostHistory(file);
+  assert.equal(before.rustTestArchiveSeeded, undefined);
+  assert.deepEqual(before.rustTestCharges, [live]);
+  assert.equal(rustTestChargePad(before.rustTestCharges!), 0);
+  assert.equal(writeCostHistory(file, { seedRustTestCharges: rows }), undefined);
+  const history = readCostHistory(file);
+  assert.equal(history.rustTestArchiveSeeded, true);
+  const estimate = (selection: string[], width: number) => rustTestAdmissionPeak(history, selection, rustTestForecast(history, selection, width));
+  assert.equal(estimate(targets, 2), 9_985_741_760 + 512 * MiB, "use the prior concurrent step peak");
+  assert.equal(estimate([a, b], 2), 10_174_080_024 + 512 * MiB, "prefer the exact workload");
+  assert.equal(estimate([a, c], 2), 9_985_741_760 + 512 * MiB, "use a covering workload at the same width");
+  assert.equal(estimate([a, d], 2), 16 * GiB, "unseen inventory uses the old envelope");
+  assert.equal(estimate(targets, 1), 8 * GiB, "an unmeasured width uses the old envelope");
+  assert.equal(rustTestForecast(history, targets, 2).peak, 16 * GiB, "the runaway bound retains the kernel peak envelope");
+  const merged = rows.map(row => row.run === live.run ? live : row);
+  assert.deepEqual(history.rustTestCharges, merged, "the live forecast survives the archive import without duplicating its run");
+  assert.equal(writeCostHistory(file, { seedRustTestCharges: [] }), undefined);
+  assert.deepEqual(readCostHistory(file).rustTestCharges, merged, "a late seed cannot overwrite current history");
+  assert.equal(readFileSync(v8, "utf8"), legacy, "an older runner's history is left intact");
+});
+
+test("a malformed v8 history names its file and cannot be overwritten by migration", t => {
+  const dir = testScratch(t, "invalid-v8-costs");
+  const v8 = join(dir, "steps-v8.json"), current = join(dir, COST_HISTORY_NAME);
+  writeFileSync(v8, JSON.stringify({ version: 8, steps: [], jobs: {} }));
+  const diagnostics: string[] = [];
+  assert.equal(readCostHistory(current, line => diagnostics.push(line)).invalidHistory, "invalid scheduling history in " + v8);
+  assert.deepEqual(diagnostics, ["invalid scheduling history in " + v8]);
+  assert.equal(writeCostHistory(current, { seedRustTestCharges: [] }), "invalid scheduling history in " + v8);
+  assert.equal(existsSync(current), false);
 });
 
 test("completed CPU history survives small runs and corrupt or failed cache writes are harmless", t => {
@@ -199,7 +251,10 @@ test("measured CPU work starts TypeScript at full width against a competing fixe
   const baseline = fixtureBaseline("tests\t900\t10000\t8\ntypescript-c\t1\t1\t8\ntypescript-oracles\t1\t1\t8\n");
   writeFileSync(join(gate, "times.tsv"), baseline);
   // The run's history is the test's own, as its memory is.
-  const memory = gateFixtureMemory(join(own, "memory"),root,{cpu:{kind:"fixed",default:{usageUsec:5_000_000,userUsec:4_000_000,systemUsec:1_000_000}}}), historyFile = schedulingHistoryFile(memory);
+  const memory = gateFixtureMemory(join(own, "memory"), root, {
+    cpu: { kind: "fixed", default: { usageUsec: 5_000_000, userUsec: 4_000_000, systemUsec: 1_000_000 } },
+    resident: { kind: "fixed", defaultBytes: 256 * MiB },
+  }), historyFile = schedulingHistoryFile(memory);
   mkdirSync(memory.NTS_GATE_COSTS_DIR);
   assert.equal(writeCostHistory(historyFile,{steps:[
     {name:"typescript-c",verdict:"PASS",cpu_measure:STEP_CPU_MEASURE,cpu:8000},
@@ -236,6 +291,8 @@ fi
   assert.deepEqual(starts.map(row => row.step).sort(), ["tests", "typescript-c", "typescript-oracles"]);
   const admissions = [...actual.stderr.matchAll(/^-- ([a-z-]+) started /gm)].map(match => match[1]);
   assert.deepEqual(admissions, ["typescript-oracles", "tests", "typescript-c"], "measured CPU work takes precedence over the committed baseline");
+  assert.match(actual.stderr, /Rust test forecast miss: width 1, forecast 134217728 B, actual 268435456 B, targets compiler\/core\/src\/lib\.rs/);
+  assert.equal(recentRustTestForecastMisses(memory.NTS_MEMORY_LEDGER, 0), 1);
   assert.equal(readFileSync(join(gate, "times.tsv"), "utf8"), baseline, "scheduling must never rewrite timing-verdict baselines");
   // Only a canonical run writes the history (run.mjs); this test's run is
   // canonical alone and not inside a gate, whose variables make it an experiment.
@@ -244,6 +301,10 @@ fi
   assert.equal(JSON.parse(readFileSync(historyFile, "utf8")).version,COST_HISTORY_VERSION);
   assert.equal(stepCpu(readCostHistory(historyFile)).get("typescript-c"), written ? measured : 8000,
     "a canonical run records the step's measured CPU; any other run leaves the history as it was");
+  const charge = readCostHistory(historyFile).rustTestCharges?.at(-1);
+  assert.deepEqual(charge, written ? {
+    run, targets: ["compiler/core/src/lib.rs"], width: 1, peak: 256 * MiB, forecast: 128 * MiB, train: true,
+  } : undefined);
 });
 
 const GiB = 2 ** 30, MiB = 2 ** 20;
@@ -256,20 +317,26 @@ type MemoryStep = { name: string; verdict: string; reason?: string; started_at: 
   instrument?: { kind: string };
   memory: { peak_bytes: number | null; measured_peak_bytes: number | null; bound_bytes: number; killed: number | null } };
 
-// Exits once its argument exists, the directory holds a live --entry, or
-// --line-wait sees a waiter whose start the line holds.
-const UNTIL = `import { existsSync, mkdirSync, readFileSync, readdirSync, watch } from "node:fs";
+// Wait for a file, or capture the fixture's admission line before releasing format.
+const UNTIL = `import { existsSync, mkdirSync, watch } from "node:fs";
 import { dirname } from "node:path";
+import { durableRecord } from ${JSON.stringify(new URL("./durable-record.ts", import.meta.url).href)};
 import { waitFor } from ${JSON.stringify(new URL("./test-wait.ts", import.meta.url).href)};
-const [path, kind] = process.argv.slice(2), dir = kind ? path : dirname(path);
-mkdirSync(dir, { recursive: true });
-const ready = () => {
-  if (kind === "--entry" || kind === "--line-wait") return readdirSync(dir).some(name => name.endsWith(".json") && !name.startsWith(".tmp-"));
-  return existsSync(path);
-};
-if (kind === "--line-wait") await waitFor("a start waiting in the line", ready, { timeoutMs: 15_000 });
-else await new Promise(resolve => {
-  const check = () => { if (ready()) { watcher.close(); resolve(); } };
+import { lineView } from ${JSON.stringify(new URL("./live-admission.ts", import.meta.url).href)};
+const [path, receipt] = process.argv.slice(2);
+if (receipt) {
+  const name = "records of gate run " + process.env.NTS_GATE_RUN_DIR;
+  await waitFor("records on the fixture admission line", () => {
+    const { waiting, started } = lineView(path);
+    const waiter = waiting.find(row => row.what === name);
+    if (!waiter) return false;
+    durableRecord(receipt, { waiter, started });
+    return true;
+  });
+} else await new Promise(resolve => {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  const check = () => { if (existsSync(path)) { watcher.close(); resolve(); } };
   const watcher = watch(dir, check);
   check();
 });
@@ -288,7 +355,6 @@ type MemoryFixture = {
   owned?: Record<string, string>;
   /** The run's place in the line, as its launcher's code gives it. */
   priority?: "landing" | "agent" | "full-check";
-  /** A controlled initial unit score; otherwise preserve the test's score. */
   /** Runs before the runner starts, with the fixture's directory and memory. */
   before?: (own: string, memory: OwnMemory) => void;
   /** A private runner acknowledges this actual charge through the fixture's FIFO. */
@@ -307,10 +373,12 @@ type MemoryFixture = {
  */
 function memoryRun(t: { after: (fn: () => void) => void }, { steps, rows, times, payload, availableKiB, totalKiB = 32 * 2 ** 20, liveResident=false,owned = {}, priority, before, acknowledgeCharge, lateCleanup,reportOrder }: MemoryFixture) {
   const own = newTestScratch("step-scheduling-memory");
-  const inherited = toolingSlice(), unit = `nts-test-step-memory-${randomUUID()}`, slice = inherited ?? newToolingSlice(true);
+  const env = fixtureEnvironment(t, { NTS_MACHINE_JOB: undefined, NTS_TOOLING_SLICE: undefined, NTS_MEMORY_PRIORITY: undefined });
+  // Give the fixture its own slice inside any enclosing kernel limits.
+  const unit = `nts-test-step-memory-${randomUUID()}`, slice = newToolingSlice(true);
   t.after(() => {
-    testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) });
-    if (!inherited) stopToolingSlice(slice);
+    testUserManager("systemctl", ["stop", unit], { env });
+    stopToolingSlice(slice);
     removable(own); rmSync(own, { recursive: true, force: true });
   });
   const root = join(own, "repo"), gate = join(root, "tooling/gate"), target = join(own, "target"), run = join(own, "home/.cache/gate-run");
@@ -371,20 +439,20 @@ fi
   writeFileSync(history, JSON.stringify({ version: 3, jobs: {}, steps: Object.fromEntries(Object.entries(rows).flatMap(([name, row]) => row.peak === undefined ? []
     : [[name, { memory: { unit: row.elastic ? "token" : "step", peaks: [Math.floor(row.peak * GiB)] } }]])) }) + "\n");
   before?.(own, memory);
-  const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: {
+  const planned = gateEnvironment({ ...hostEnvironment(env), HOME: join(own, "home") }, { run, owned: {
     NTS_GATE_STEPS: steps, NTS_GATE_SLOTS: "10", ...memory, NTS_TOOLING_SLICE: slice, CARGO_TARGET_DIR: target, ...(priority ? { NTS_MEMORY_PRIORITY: priority } : {}), ...owned,
   } });
   const setenv = Object.entries(planned.env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   const result = spawnTestUnit([`--unit=${unit}`, `--slice=${slice}`, "--collect", "--wait", "--pipe", "--quiet",
     "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
-    `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])]);
+    `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])], { env });
   assert.ok(existsSync(join(run, "summary.json")), result.stdout + result.stderr);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as {
     verdict: string; steps: MemoryStep[];scope_cleanup:{state:string;reason?:string};
-    memory: { priority: string; peak_bytes: number; waited_s: number; starts_waited: number; unmeasured: string[]; steps_killed: number };
+    memory: { priority: string; job: string | null; peak_bytes: number; unmeasured: string[]; steps_killed: number };
   };
   const step = (name: string) => summary.steps.find(row => row.name === name)!;
-  return { own,result, summary, step, output: result.stdout + result.stderr, history,line:memory.NTS_MEMORY_LEDGER, canonical: (summary as { environment?: { canonical?: boolean } }).environment?.canonical === true };
+  return { own,run,result, summary, step, output: result.stdout + result.stderr, history,line:memory.NTS_MEMORY_LEDGER, canonical: (summary as { environment?: { canonical?: boolean } }).environment?.canonical === true };
 }
 
 test('an observed run uses the ordinary measured peak and leaves ordinary history byte-identical',t=>{
@@ -423,23 +491,29 @@ test("a step whose start the run's own growth still to come holds waits in the l
   // starts with nothing to come beside it; then its 5 GiB still to come
   // leaves 3.5 GiB of room, below the floor, so records waits in the line
   // until format has ended and its growth with it.
-  const { result, summary, step, output, line } = memoryRun(t, {
-    steps: "format records", availableKiB: 8.5 * 2 ** 20,
+  const { own, run, result, summary, output, line } = memoryRun(t, {
+    steps: "format records", priority: "landing", availableKiB: 8.5 * 2 ** 20,
     rows: { format: { slots: 1, peak: 5, bound: 60 }, records: { slots: 1, peak: 1, bound: 60 } },
     times: "format\t100\t200\t1\nrecords\t100\t100\t1\n",
     payload: `
 case $1 in
   # Keep format running until records waits in the run's line.
-  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line/waiters" --line-wait ;;
+  format) exec node "$(dirname "$0")/until.mjs" "$2/memory/line" "$2/records-wait.json" ;;
 esac
 ` });
   assert.equal(result.status, 0, output);
   assert.equal(summary.verdict, "green");
-  const format = step("format"), records = step("records");
-  assert.ok(Date.parse(records.started_at) >= Date.parse(format.started_at) + format.wall * 1000 - 1,
-    `records started at ${records.started_at}, before format ended: ${format.started_at} + ${format.wall} s`);
-  assert.match(output, /memory: records of gate run .* waits \(agent\): .* still to come for 1 started job, most for gate run .* below the 4\.0 GiB start floor/);
-  assert.equal(summary.memory.starts_waited, 1);
+  assert.match(output, /memory: records of gate run .* waits \(landing\): .* still to come for 1 started job, most for gate run .* below the 4\.0 GiB start floor/);
+  const held = JSON.parse(readFileSync(join(own, "records-wait.json"), "utf8")) as { waiter: Waiter; started: StartedJob[] };
+  assert.equal(held.waiter.what, `records of gate run ${run}`);
+  assert.deepEqual(held.started.map(job => [job.id, job.what, job.rank]), [[summary.memory.job, `gate run ${run}`, "landing"]]);
+  assert.ok((held.started[0]?.toCome ?? 0) > 4.5 * GiB, "format's forecast holds this records waiter");
+  const logs = join(line, LOG_DIR);
+  const starts = readdirSync(logs).sort().flatMap(name => readFileSync(join(logs, name), "utf8").trim().split("\n"))
+    .map(row => JSON.parse(row) as LogRecord).filter(row => row.kind === "start");
+  assert.deepEqual(starts.map(start => [start.what, start.growth_bytes]), [[`format of gate run ${run}`, 0], [held.waiter.what, 0]],
+    "format starts on its own and records starts only after format's growth is gone");
+  assert.equal(starts[1]?.id, held.waiter.id, "the admitted records start is the waiter observed during format");
   assert.deepEqual(lineView(line), { waiting: [], started: [] }, "the run left the line and the register");
 });
 

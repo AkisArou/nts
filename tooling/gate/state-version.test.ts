@@ -35,15 +35,15 @@ test('guarded durable publication cannot downgrade future bytes, including neste
  assert.equal(readFileSync(file,'utf8'),newer);
 });
 
-test('v8 history readers name a v9 read-only view and both publications leave its bytes intact',t=>{
+test('v9 history readers name a v10 read-only view and both publications leave its bytes intact',t=>{
  const root=testScratch(t,'history-future'),file=join(root,'steps.json'),warnings:string[]=[];
- const future='{ "version": 9, "steps": {"new-format":"opaque"}, "jobs": {}, "future": true }\n';writeFileSync(file,future);
+ const future='{ "version": 10, "steps": {"new-format":"opaque"}, "jobs": {}, "future": true }\n';writeFileSync(file,future);
  const history=readCostHistory(file,line=>warnings.push(line));
  assert.equal(history.steps.size,0);assert.equal(history.jobs.size,0);assert.ok(history.unsupportedVersion);
- assert.match(warnings.join('\n'),/unsupported future state version 9/);
+ assert.match(warnings.join('\n'),/unsupported future state version 10/);
  for(const observed of [{steps:[{name:'format',verdict:'PASS',cpu:9,cpu_measure:STEP_CPU_MEASURE,memory:{unit:'step' as const,peak:1024}}]},
    {jobs:[{key:'landing-build',peak:2048}]}]){
-  assert.match(writeCostHistory(file,observed)??'',/future state version 9/);assert.equal(readFileSync(file,'utf8'),future);
+  assert.match(writeCostHistory(file,observed)??'',/future state version 10/);assert.equal(readFileSync(file,'utf8'),future);
  }
 });
 
@@ -52,11 +52,11 @@ test('supported v3 memory migrates, and a stale controller cannot erase a newer 
  writeFileSync(file,json({version:3,steps:{format:{cpu:1,memory:{unit:'step',peaks:[peak]}}},jobs:{}}));
  const before=readCostHistory(file);assert.equal(stepPeak(before,'format','step'),peak);
  assert.equal(writeCostHistory(file,{jobs:[{key:'landing-build',peak:20*2**20}]}),undefined);
- const migrated=JSON.parse(readFileSync(file,'utf8'));assert.equal(migrated.version,8);assert.deepEqual(migrated.steps.format.memory.peaks,[peak]);
+ const migrated=JSON.parse(readFileSync(file,'utf8'));assert.equal(migrated.version,9);assert.deepEqual(migrated.steps.format.memory.peaks,[peak]);
  const current=readCostHistory(file);assert.equal(stepPeak(current,'format','step'),peak);
  // Runner publishes a new version after the old controller read its view.
- const future=json({...migrated,version:9,runner:'new'});writeFileSync(file,future);
- assert.match(writeCostHistory(file,{jobs:[{key:'landing-build',peak:30*2**20}]})??'',/future state version 9/);
+ const future=json({...migrated,version:10,runner:'new'});writeFileSync(file,future);
+ assert.match(writeCostHistory(file,{jobs:[{key:'landing-build',peak:30*2**20}]})??'',/future state version 10/);
  assert.equal(readFileSync(file,'utf8'),future);
 });
 

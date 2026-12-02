@@ -57,7 +57,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCommandExec, registerCommandCloser, runAsCommand } from "../differential/command-entry/main.ts";
 import { hostObservations, type HostObservations } from "./host-observations.ts";
-import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries,
+import { admitLive, alive, appendLog, gib, JOB_ENV, jobCharge, jobGrowth, leaveStarted, lineDir, lockLine, parseBytes, readLine, readStarted, recentOomRetries, recentRustTestForecastMisses,
   writeStarted, type JointAdmission, type StartedJob } from "./live-admission.ts";
 import { keyPeak, recordJobPeak, samplePeak, startedEntry } from "./job-admission.ts";
 import { measurementAdmission, MeasurementBusy } from "./measurement-admission.ts";
@@ -396,12 +396,14 @@ export type LineStatus = {
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
     sampled_peak_bytes: number | null; to_come_bytes: number }[];
   oom_retries: Record<string, unknown>[];
+  rust_test_forecast_misses: number;
   holders: MemoryHolders | { unavailable: string };
 };
 
 /** The line, its started jobs, the last day's OOM retries and who holds the machine's memory. */
 export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
   const host = hostObservations(env), dir = lineDir(env), now = host.wallNow();
+  const lastDay = now - 24 * 3_600_000;
   const started = readStarted(dir).map(job => {
     let charge: number | null = null;
     try { charge = jobCharge(job.measure, host); } catch { /* gone as it was read */ }
@@ -419,7 +421,8 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
     started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,
       charge_bytes: charge, peak_bytes: job.peakBytes, sampled_peak_bytes: job.sampledPeak ?? null, to_come_bytes: jobGrowth(job, charge ?? 0) })),
-    oom_retries: recentOomRetries(dir, now - 24 * 3_600_000),
+    oom_retries: recentOomRetries(dir, lastDay),
+    rust_test_forecast_misses: recentRustTestForecastMisses(dir, lastDay),
     holders };
 }
 
@@ -437,6 +440,7 @@ function describeStatus(status: LineStatus): string {
       + `${gib(job.to_come_bytes)} to come  pid ${job.owner_pid}  since ${clock(job.since)}  ${job.what}`),
     `  OOM retries in the last day (${status.oom_retries.length})${status.oom_retries.length ? ":" : ": none"}`,
     ...status.oom_retries.map(row => `    ${String(row.at).slice(0, 19)}  run ${String(row.run)}  ${row.retried ? "ran again" : "not run again"}  status ${String(row.status)}  ${String(row.what)}`),
+    `  Rust test forecast misses in the last day: ${status.rust_test_forecast_misses}`,
     ...("unavailable" in status.holders ? [`  held now: unavailable: ${status.holders.unavailable}`] : describeHolderRows(status.holders)),
   ];
   return lines.join("\n") + "\n";

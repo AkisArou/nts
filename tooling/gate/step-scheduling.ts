@@ -5,7 +5,7 @@ import {hasLegacyAggregate,RUST_TEST_COMMON,RUST_TEST_NATIVE} from './narrowed-s
 // Scheduling history is an optimization. Missing or corrupt history uses the
 // committed baseline; it never changes which checks run or their verdicts.
 //
-// **One history of what each step costs, per target**: `steps-v8.json` in
+// **One history of what each step costs, per target**: `steps-v9.json` in
 // <target>/gate-costs (NTS_GATE_COSTS_DIR, where a test's code names its own).
 // For each step, the CPU seconds its checks took when they last passed, and
 // the memory its last few runs held at most; beside the steps, by key, the
@@ -71,11 +71,14 @@ export type JobSample = {readonly peak:number;readonly width:number};
 export type JobPeaks = {readonly basis:JobBasis;readonly observations:readonly JobSample[]};
 export type CostHistory = { readonly steps: ReadonlyMap<string, StepCosts>; readonly jobs: ReadonlyMap<string, JobPeaks>;
   readonly rustTests?:RustTestHistory;
+  readonly rustTestCharges?: readonly RustTestCharge[];
+  readonly rustTestArchiveSeeded?: true;
+  readonly invalidHistory?: string;
   readonly unsupportedVersion?:FutureStateVersionError;readonly legacyJobs?:readonly string[];readonly legacyFile?:string };
-export const COST_HISTORY_VERSION=8;
-export const COST_HISTORY_NAME="steps-v8.json";
+export const COST_HISTORY_VERSION=9;
+export const COST_HISTORY_NAME="steps-v9.json";
 /** The namespaces a new history imports while it is absent, newest first. */
-const PREDECESSORS=["steps-v7.json","steps-v6.json","steps-v5.json","steps.json"];
+const PREDECESSORS=["steps-v8.json","steps-v7.json","steps-v6.json","steps-v5.json","steps.json"];
 const predecessor=(file:string)=>{
   if(basename(file)!==COST_HISTORY_NAME||existsSync(file))return file;
   return PREDECESSORS.map(name=>join(dirname(file),name)).find(existsSync)??file;
@@ -88,12 +91,35 @@ const empty = (): CostHistory => ({ steps: new Map(), jobs: new Map() });
 
 export type RustTestSample = {name:string;cpu:number;peak:number};
 export type RustTestObservation = {units:readonly RustTestSample[];width?:{planned:number;achieved:number}};
+/** Whole-step charge in the same units as live admission. A miss can be
+ * retained from a completed failure, whose work cannot train a forecast. */
+export type RustTestCharge = {
+  readonly run: string;
+  readonly targets: readonly string[];
+  readonly width: number;
+  readonly peak: number;
+  readonly forecast: number | null;
+  readonly train: boolean;
+};
+const RUST_TEST_CHARGE_SAMPLES = 20;
 type TestUnitCost = {cpu:readonly number[];peaks:readonly number[]};
 type RustTestHistory = {units:ReadonlyMap<string,TestUnitCost>;widths:ReadonlyMap<number,number>};
 
 const testUnitName=(name:string)=>name===RUST_TEST_COMMON||name===RUST_TEST_NATIVE||/^[^/\s][^\s]*\.rs$/.test(name);
 const cpuCost=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
 const validReplayWidth=(planned:unknown,achieved:unknown)=>bytes(planned)&&bytes(achieved)&&(achieved as number)<=(planned as number);
+
+export function rustTestCharge(value: unknown): value is RustTestCharge {
+  return record(value) && keys(value, ["run", "targets", "width", "peak", "forecast", "train"]) &&
+    typeof value.run === "string" && value.run.length > 0 &&
+    Array.isArray(value.targets) && value.targets.every((name, index, targets) =>
+      typeof name === "string" && testUnitName(name) && name !== RUST_TEST_COMMON && name !== RUST_TEST_NATIVE &&
+      !name.split("/").some(part => part === "" || part === "." || part === "..") &&
+      (index === 0 || targets[index - 1] < name)) &&
+    Number.isSafeInteger(value.width) && (value.width as number) >= 0 && (value.width as number) <= value.targets.length &&
+    ((value.width === 0) === (value.targets.length === 0)) &&
+    bytes(value.peak) && (value.forecast === null || bytes(value.forecast)) && typeof value.train === "boolean";
+}
 
 function parseRustTestHistory(value:unknown):RustTestHistory|null {
   if(!record(value)||!keys(value,['units','widths'])||!record(value.units)||!record(value.widths))return null;
@@ -129,25 +155,38 @@ function validPhases(value: unknown): boolean {
  * older historical candidates continue writing their own file. */
 export function readCostHistory(file: string,report:(line:string)=>void=console.error): CostHistory {
   const input=predecessor(file);
+  const versioned = basename(input) === COST_HISTORY_NAME || basename(input) === "steps-v8.json";
+  const invalid = () => {
+    const invalidHistory = "invalid scheduling history in " + input;
+    report(invalidHistory);
+    return { ...empty(), invalidHistory };
+  };
   let value: unknown;
-  try { value = JSON.parse(readFileSync(input, "utf8")); } catch { return empty(); }
+  try { value = JSON.parse(readFileSync(input, "utf8")); }
+  catch (error) {
+    return versioned && (error as NodeJS.ErrnoException).code !== "ENOENT" ? invalid() : empty();
+  }
   const unsupportedVersion=futureStateVersion(value,COST_HISTORY_VERSION,input);
   if(unsupportedVersion){report(unsupportedVersion.message);return {...empty(),unsupportedVersion};}
-  if (!record(value)) return empty();
-  if (value.version === 2) return empty(); // Legacy wait4 CPU cannot seed cgroup CPU history.
-  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7&&value.version!==8) ||
-    !keys(value, value.version===8?["version", "cpu_measure", "steps", "jobs", "rustTests"]:["version", "cpu_measure", "steps", "jobs"]) || !record(value.steps) || !record(value.jobs)) return empty();
+  if (!record(value)) return versioned ? invalid() : empty();
+  if (value.version === 2 && !versioned) return empty(); // Legacy wait4 CPU cannot seed cgroup CPU history.
+  const bad = versioned || value.version === 8 || value.version === 9 ? invalid : empty;
+  const fields = ["version", "cpu_measure", "steps", "jobs"];
+  if (value.version === 8 || value.version === 9) fields.push("rustTests");
+  if (value.version === 9) fields.push("rustTestCharges", "rustTestArchiveSeeded");
+  if ((value.version!==3&&value.version!==4&&value.version!==5&&value.version!==6&&value.version!==7&&value.version!==8&&value.version!==9) ||
+    !keys(value,fields) || !record(value.steps) || !record(value.jobs)) return bad();
   const steps = new Map<string, StepCosts>(), jobs = new Map<string, JobPeaks>();
   for (const [name, row] of Object.entries(value.steps)) {
     if (name==='tests'||value.version<8&&hasLegacyAggregate(name)) continue;
     const fields = value.version>=7 ? ["cpu", "memory", "disk", "phases"] :
       value.version===6 ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
-    if (!KEY.test(name) || !record(row) || !keys(row, fields)) return empty();
-    if (row.cpu !== undefined && !measured(row.cpu)) return empty();
+    if (!KEY.test(name) || !record(row) || !keys(row, fields)) return bad();
+    if (row.cpu !== undefined && !measured(row.cpu)) return bad();
     const memory = row.memory === undefined ? undefined : parsePeaks(row.memory, ["step", "token"]);
     // An old row's disk and phase peaks are read past: disk is admitted by statfs, and nothing is sized by phase.
     if (memory === null || (row.phases !== undefined && !validPhases(row.phases)) ||
-      (row.cpu === undefined && memory === undefined && row.disk === undefined && row.phases === undefined)) return empty();
+      (row.cpu === undefined && memory === undefined && row.disk === undefined && row.phases === undefined)) return bad();
     const cpu=value.version!==3&&value.cpu_measure===STEP_CPU_MEASURE?row.cpu:undefined;
     if(cpu!==undefined||memory)steps.set(name,{...(cpu!==undefined?{cpu:cpu as number}:{}),...(memory?{memory}:{})});
   }
@@ -158,17 +197,22 @@ export function readCostHistory(file: string,report:(line:string)=>void=console.
     return {steps,jobs,legacyJobs,legacyFile:input};
   }
   for (const [key, row] of Object.entries(value.jobs)) {
-    if(!KEY.test(key)||!record(row)||!keys(row,["basis","observations"])||(row.basis!=="job"&&row.basis!=="worker")||!Array.isArray(row.observations)||row.observations.length>KEPT_PEAKS)return empty();
+    if(!KEY.test(key)||!record(row)||!keys(row,["basis","observations"])||(row.basis!=="job"&&row.basis!=="worker")||!Array.isArray(row.observations)||row.observations.length>KEPT_PEAKS)return bad();
     const basis=row.basis,observations:JobSample[]=[];
     for(const sample of row.observations){
-      if(!record(sample)||!keys(sample,["peak","width"])||!bytes(sample.peak)||!bytes(sample.width)||(basis==="job"&&sample.width!==1))return empty();
+      if(!record(sample)||!keys(sample,["peak","width"])||!bytes(sample.peak)||!bytes(sample.width)||(basis==="job"&&sample.width!==1))return bad();
       observations.push({peak:sample.peak as number,width:sample.width as number});
     }
     jobs.set(key,{basis,observations});
   }
   const rustTests=value.rustTests===undefined?undefined:parseRustTestHistory(value.rustTests);
-  if(rustTests===null)return empty();
-  return { steps, jobs, rustTests };
+  if(rustTests===null)return bad();
+  const charges = value.rustTestCharges;
+  if (charges !== undefined &&
+      (!Array.isArray(charges) || charges.length > RUST_TEST_CHARGE_SAMPLES || !charges.every(rustTestCharge))) return bad();
+  const seeded = value.rustTestArchiveSeeded;
+  if (seeded !== undefined && seeded !== true) return bad();
+  return { steps, jobs, rustTests, rustTestCharges: charges, rustTestArchiveSeeded: seeded };
 }
 
 /** The CPU seconds each step's checks took when they last passed. */
@@ -292,6 +336,38 @@ export function rustTestForecast(history:CostHistory,targets:readonly string[],g
   return {cpu,missing,units,width,peak:unmeasured?undefined:Math.max(common.peak!,replay,native.peak!)};
 }
 
+function compatibleTestPeak(cohort: readonly RustTestCharge[], targets: readonly string[], width: number): number | undefined {
+  const compatible = cohort.filter(row => row.train && row.width === width &&
+    targets.every(target => row.targets.includes(target)));
+  const exact = compatible.filter(row => row.targets.length === targets.length);
+  const matches = exact.length ? exact : compatible;
+  return matches.length ? measuredPeak(matches.slice(-KEPT_PEAKS).map(row => row.peak)) : undefined;
+}
+
+/** Reforecast each observed workload from earlier completed rows, then round
+ * the largest positive residual up to a binary byte boundary. Cold forecasts
+ * have no comparable residual. */
+export function rustTestChargePad(cohort: readonly RustTestCharge[]): number {
+  let worst = 0;
+  for (const [index, row] of cohort.entries()) {
+    if (!row.train) continue;
+    const previous = compatibleTestPeak(cohort.slice(0, index), row.targets, row.width);
+    if (previous !== undefined) worst = Math.max(worst, row.peak - previous);
+  }
+  return worst ? 2 ** Math.ceil(Math.log2(worst)) : 0;
+}
+
+/** Only live admission uses joint charge. CPU allowances and cgroup runaway
+ * limits continue to use the independently measured unit history. */
+export function rustTestAdmissionPeak(history: CostHistory, targets: readonly string[],
+  units: ReturnType<typeof rustTestForecast>): number | undefined {
+  const cohort = history.rustTestCharges ?? [];
+  const joint = compatibleTestPeak(cohort, targets, units.width);
+  if (joint === undefined) return units.peak;
+  const phaseFloor = units.units.filter(unit => unit.name === RUST_TEST_COMMON || unit.name === RUST_TEST_NATIVE);
+  return Math.max(joint + rustTestChargePad(cohort), ...phaseFloor.map(unit => unit.peak ?? 0));
+}
+
 /**
  * The runaway cap of a step never measured, of the `capacityBytes` the
  * machine could ever give a run: half, as wide as the widest step. A step is
@@ -353,7 +429,10 @@ const appended = (kept: Peaks | undefined, unit: MemoryUnit, peak: number): Peak
  * where its parent exists: a target, or a test's own directory that has not
  * been removed. A failure is observation-only, returned as a warning.
  */
-export function writeCostHistory(file: string, observed: { steps?: Iterable<StepObservation>; jobs?: Iterable<JobObservation>; rustTests?:RustTestObservation },
+export function writeCostHistory(file: string, observed: {
+  steps?: Iterable<StepObservation>; jobs?: Iterable<JobObservation>; rustTests?: RustTestObservation;
+  rustTestCharge?: RustTestCharge; seedRustTestCharges?: readonly RustTestCharge[];
+},
   initialCpu: ReadonlyMap<string, number> = new Map()): string | undefined {
   let unlock: (() => void) | null = null;
   try {
@@ -362,6 +441,7 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
     if (unlock === null) return `${file} stayed locked for ${LOCK_WAIT_SECONDS} s`;
     const current = readCostHistory(file,()=>{});
     if(current.unsupportedVersion)return current.unsupportedVersion.message;
+    if(current.invalidHistory)return current.invalidHistory;
     const steps = new Map<string, StepCosts>();
     for (const [name, cpu] of initialCpu) if (name!=='tests'&&KEY.test(name) && measured(cpu)) steps.set(name, { cpu });
     for (const [name, row] of current.steps) steps.set(name, { ...steps.get(name), ...row });
@@ -394,7 +474,23 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
       }
       rustTests={units,widths};
     }
-    publishCostHistory(file,{steps,jobs,rustTests});
+    let rustTestCharges = current.rustTestCharges;
+    let rustTestArchiveSeeded = current.rustTestArchiveSeeded;
+    if (!rustTestArchiveSeeded && observed.seedRustTestCharges) {
+      if (!observed.seedRustTestCharges.every(rustTestCharge)) throw Error("invalid Rust test charge archive");
+      const byRun = new Map(observed.seedRustTestCharges.map(row => [row.run, row]));
+      // Old landing owners can run this gate before the new owner has
+      // imported the archive. Keep the live row if the archive has it too.
+      for (const row of rustTestCharges ?? []) byRun.set(row.run, row);
+      rustTestCharges = [...byRun.values()];
+      rustTestArchiveSeeded = true;
+    }
+    if (observed.rustTestCharge) {
+      const charge = observed.rustTestCharge;
+      rustTestCharges = [...(rustTestCharges ?? []).filter(row => row.run !== charge.run), charge];
+    }
+    if (rustTestCharges && !rustTestCharges.every(rustTestCharge)) throw Error("invalid Rust test charge observation");
+    publishCostHistory(file,{steps,jobs,rustTests,rustTestArchiveSeeded,rustTestCharges:rustTestCharges?.slice(-RUST_TEST_CHARGE_SAMPLES)});
     if(current.legacyJobs?.length)console.error(`memory history: migrated ${current.legacyFile} to ${file}; dropped ${current.legacyJobs.length} ambiguous job key(s), kept every supported step row: ${current.legacyJobs.join(", ")}`);
     return;
   } catch (error) { return error instanceof Error ? error.message : String(error); }
@@ -404,12 +500,13 @@ export function writeCostHistory(file: string, observed: { steps?: Iterable<Step
 }
 
 /** Called only while the history's existing flock is held. */
-function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs"|"rustTests">):void{
+function publishCostHistory(file:string,history:Pick<CostHistory,"steps"|"jobs"|"rustTests"|"rustTestCharges"|"rustTestArchiveSeeded">):void{
   assertWritableState(file,COST_HISTORY_VERSION);
   const pending=`${file}.${process.pid}.${randomUUID()}`;
   const sorted=<T>(map:ReadonlyMap<string,T>)=>Object.fromEntries([...map].sort(([a],[b])=>nameOrder(a,b)));
   const rustTests=history.rustTests&&{units:sorted(history.rustTests.units),widths:Object.fromEntries(history.rustTests.widths)};
-  try{writeFileSync(pending,JSON.stringify({version:COST_HISTORY_VERSION,cpu_measure:STEP_CPU_MEASURE,steps:sorted(history.steps),jobs:sorted(history.jobs),rustTests})+"\n",{flag:"wx",mode:0o600});renameSync(pending,file);}
+  try{writeFileSync(pending,JSON.stringify({version:COST_HISTORY_VERSION,cpu_measure:STEP_CPU_MEASURE,steps:sorted(history.steps),jobs:sorted(history.jobs),rustTests,
+    rustTestCharges:history.rustTestCharges,rustTestArchiveSeeded:history.rustTestArchiveSeeded})+"\n",{flag:"wx",mode:0o600});renameSync(pending,file);}
   finally{rmSync(pending,{force:true});}
 }
 

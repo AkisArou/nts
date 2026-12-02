@@ -36,8 +36,8 @@
 // for a job never measured UNMEASURED_GROWTH of its charge; a gate run
 // publishes its own figure from its running steps (`toCome`). A start counts
 // the growth of started jobs at its own rank or higher; lower ranks are
-// reclaimed and killed first. A landing's is its headroom, so a landing's own
-// entry is never counted again. The term is bounded by what is running: a
+// reclaimed and killed first. Other ranks account for the landing through
+// its headroom. The term is bounded by what is running: a
 // job's part is zero once it holds its peak, and goes with the job. Two
 // individually eligible heavy jobs therefore cannot both start into the same
 // memory (the global OOM of 07:26Z 11-29).
@@ -131,7 +131,7 @@ export type AdmissionObservation = {
   landingP90Bytes: number;
   /** Why the landing's slice could not be read, when it could not: it then counts as holding nothing, as no landing would. */
   landingUnread?: string;
-  /** Every started job's growth still to come; a decision counts those at its rank or higher, landings aside. */
+  /** Every started job's growth still to come; other ranks account for landings through headroom. */
   growth: readonly AdmittedGrowth[];
 };
 
@@ -174,11 +174,11 @@ export function parseBytes(text: string): number {
 
 /**
  * The started jobs' growth a start at `rank` counts: theirs at its rank or
- * higher, with the largest first. A landing's is its headroom, never counted
- * here; a lower rank's is reclaimed and killed first.
+ * higher, with the largest first. A landing start counts live landing jobs.
+ * Other ranks account for landings through headroom.
  */
 export function countedGrowth(rank: Priority, growth: readonly AdmittedGrowth[]): AdmittedGrowth[] {
-  return growth.filter(job => job.rank !== "landing" && job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank))
+  return growth.filter(job => job.bytes > 0 && rankIndex(job.rank) <= rankIndex(rank) && (job.rank !== "landing" || rank === "landing"))
     .sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
@@ -379,6 +379,13 @@ export function writeStarted(dir: string, job: StartedJob): void {
   writeWhole(join(dir, STARTED_DIR), startedFile(job.id), job);
 }
 
+/** Samples batch small changes. A drained step's growth leaves the register immediately. */
+export function publishRunGrowth(dir: string, job: StartedJob, previous: number, toCome: number, drained: boolean): boolean {
+  if (toCome === previous || (!drained && Math.abs(toCome - previous) < 64 * 2 ** 20)) return false;
+  writeStarted(dir, { ...job, toCome });
+  return true;
+}
+
 /** Removes started job `id` from `dir`'s register. */
 export function leaveStarted(dir: string, id: string): void {
   rmSync(join(dir, STARTED_DIR, startedFile(id)), { force: true });
@@ -454,7 +461,7 @@ export function lockLine(dir: string): FileLock | null {
 // The log.
 // ---------------------------------------------------------------------------
 
-export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry"; at: string } & Record<string, unknown>;
+export type LogRecord = { version: typeof LOG_VERSION; kind: "start" | "run-peak" | "landing-pressure" | "oom-retry" | "rust-test-forecast-miss"; at: string } & Record<string, unknown>;
 
 const unwritable = new Set<string>();
 
@@ -473,12 +480,13 @@ export function appendLog(dir: string, record: Omit<LogRecord, "version" | "at">
 }
 
 /** The newest records of `kind` in `dir`'s log, newest first, read day by day until `enough` says stop. */
-function newestRecords(dir: string, kind: LogRecord["kind"], take: (record: LogRecord) => boolean): void {
+function newestRecords(dir: string, kind: LogRecord["kind"], take: (record: LogRecord) => boolean, sinceDay = ""): void {
   const log = join(dir, LOG_DIR);
   let days: string[];
   try { days = readdirSync(log).filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort().reverse(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
   for (const day of days) {
+    if (day < sinceDay) break;
     for (const line of readFileSync(join(log, day), "utf8").split("\n").reverse()) {
       if (!line.includes(`"${kind}"`)) continue;
       let record: LogRecord;
@@ -514,12 +522,19 @@ export function landingProtection(dir: string): number {
 
 /** The OOM retries in `dir`'s log since `sinceMs` (wall clock), newest first: `admit.ts --status` shows them. */
 export function recentOomRetries(dir: string, sinceMs: number): LogRecord[] {
+  return recentRecords(dir, "oom-retry", sinceMs);
+}
+
+export function recentRustTestForecastMisses(dir: string, sinceMs: number): number {
+  return recentRecords(dir, "rust-test-forecast-miss", sinceMs).length;
+}
+
+function recentRecords(dir: string, kind: LogRecord["kind"], sinceMs: number): LogRecord[] {
   const found: LogRecord[] = [];
-  newestRecords(dir, "oom-retry", record => {
-    if (Date.parse(record.at) < sinceMs) return false;
-    found.push(record);
+  newestRecords(dir, kind, record => {
+    if (Date.parse(record.at) >= sinceMs) found.push(record);
     return true;
-  });
+  }, new Date(sinceMs).toISOString().slice(0, 10));
   return found;
 }
 

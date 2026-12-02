@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import {
   admitLive, alive, decideStart, enterLine, jobGrowth, landingHeadroom, landingP90, landingPeaks, leaveStarted, LINE_ENV, liveObservation, lockLine, processIdentity,
   readLine, readStarted, recordRunPeak, RUN_PEAK_BASIS, RunPeakSampler, START_FLOOR_BYTES, PRESSURE_FULL_MAX, LOG_DIR, STARTED_VERSION, startedGrowth, rankGroup,
-  countedGrowth, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
+  appendLog, countedGrowth, publishRunGrowth, recentRustTestForecastMisses, writeSampledPeak, writeStarted, STARTED_DIR, type AdmissionObservation, type AdmittedGrowth, type JointAdmission, type StartedJob, type Waiter,
 } from "./live-admission.ts";
 import { parseShown, rankSliceProperties, sliceChanges } from "./rank-slices.ts";
 import { mkdirSync } from "node:fs";
@@ -59,7 +59,7 @@ test("a running landing's uncharged headroom is kept from every other rank, neve
   assert.equal(agent.start, false, "3 GiB of room is below the floor");
   const landing = decideStart(waiter("l", "landing", 1), [], running);
   assert.equal(landing.headroomBytes, 0);
-  assert.equal(landing.start, true, "the landing's own start subtracts nothing");
+  assert.equal(landing.start, true, "the landing can start without outstanding landing growth");
   assert.equal(landingHeadroom(machine({ landingChargeBytes: 12 * GiB }), []), 0, "a landing past its p90 keeps nothing more");
   assert.equal(landingHeadroom(machine(), []), 0, "no landing runs or waits");
   assert.equal(landingHeadroom(machine(), [waiter("l", "landing", 1)]), 10 * GiB, "a waiting landing keeps its whole p90");
@@ -372,7 +372,7 @@ test("a step killed with no cgroup limit reached was killed by the machine runni
 
 const growing = (id: string, rank: Waiter["rank"], bytes: number): AdmittedGrowth => ({ id, what: id, rank, bytes });
 
-test("a start counts the growth still to come of started jobs at its rank or higher, a landing's only as its headroom", () => {
+test("a landing counts its own rank's growth and other ranks account for the landing through headroom", () => {
   const growth = [growing("agent-build", "agent", 6 * GiB), growing("culprit", "culprit-search", 3 * GiB), growing("records", "full-check", 20 * GiB), growing("landing-run", "landing", 30 * GiB)];
   const observation = machine({ availableBytes: 14 * GiB, landingP90Bytes: 0, growth });
   const agent = decideStart(waiter("a", "agent", 1), [], observation);
@@ -383,12 +383,75 @@ test("a start counts the growth still to come of started jobs at its rank or hig
   const culprit = decideStart(waiter("c", "culprit-search", 1), [], observation);
   assert.equal(culprit.growthBytes, 3 * GiB, "a higher rank is not held by an agent's growth");
   const landing = decideStart(waiter("l", "landing", 1), [], observation);
-  assert.deepEqual([landing.growthBytes, landing.start], [0, true], "a landing is never held by any started job's growth");
+  assert.deepEqual([landing.growthBytes, landing.start], [30 * GiB, false]);
   const background = decideStart(waiter("b", "full-check", 1), [], observation);
   assert.equal(background.growthBytes, 29 * GiB);
   assert.equal(background.start, false);
   assert.match(background.reason!, /29\.0 GiB still to come for 3 started jobs, most for records \(20\.0 GiB\)/);
   assert.deepEqual(countedGrowth("full-check", growth).map(job => job.id), ["records", "agent-build", "culprit"], "the largest first");
+});
+
+test("the December 1 landing holds its OOM tooling start and admits the healthy retry", () => {
+  // The 20:41:08.699Z and 21:07:00.473Z tooling starts in the machine line.
+  // Both attempts selected 57 roots at width eight.
+  const peak = 9_985_741_760 + 512 * 2 ** 20;
+  // All landing charge is attributed to the tests for a lower bound on outstanding growth.
+  const landingChargeBytes = 705_769_472;
+  const testsGrowth = partsToCome([{ peak, charge: landingChargeBytes }]);
+  const landing = growing("gate run a870f4dc8954-1796157635173", "landing", testsGrowth);
+  const observation = machine({
+    availableBytes: 8_976_171_008, memoryFullAvg10: 0.03, landingChargeBytes, landingP90Bytes: 13_239_701_504, growth: [landing],
+  });
+  const tooling = waiter("tooling", "landing", 1);
+  const held = decideStart(tooling, [], observation);
+  assert.equal(held.start, false);
+  assert.equal(held.roomBytes, -840_672_192);
+  assert.match(held.reason!, /9\.1 GiB still to come for 1 started job, most for gate run a870f4dc8954-1796157635173/);
+  assert.equal(decideStart(tooling, [], { ...observation, growth: [] }).start, true);
+
+  const retry = machine({
+    availableBytes: 17_364_172_800, memoryFullAvg10: 0.58, landingChargeBytes: 753_967_104,
+    landingP90Bytes: 13_239_701_504, growth: [growing("healthy retry", "landing", partsToCome([{ peak, charge: 0 }]))],
+  });
+  assert.equal(decideStart(tooling, [], retry).roomBytes, 6_841_560_128);
+  assert.equal(decideStart(tooling, [], retry).start, true, "admit even before tests receive any of the charge");
+});
+
+test("the machine line counts Rust forecast misses over the last day", t => {
+  const dir = testScratch(t, "rust-forecast-miss");
+  const row = { kind: "rust-test-forecast-miss" as const, width: 1, targets: ["compiler/tests/integration.rs"],
+    forecast_bytes: GiB, actual_bytes: 2 * GiB };
+  appendLog(dir, { ...row, at: "2026-12-01T22:44:59Z" });
+  appendLog(dir, { ...row, at: "2026-12-01T22:45:00Z" });
+  appendLog(dir, { ...row, at: "2026-12-02T22:44:59Z" });
+  appendLog(dir, { kind: "oom-retry", at: "2026-12-02T22:45:00Z" });
+  assert.equal(recentRustTestForecastMisses(dir, Date.parse("2026-12-01T22:45:00Z")), 2);
+});
+
+test("a drained landing step clears even subthreshold growth at once and admits the next step at the floor", t => {
+  const dir = testScratch(t, "drained-landing-growth");
+  const MiB = 2 ** 20;
+  const run: StartedJob = {
+    version: STARTED_VERSION, id: "landing-run", rank: "landing", what: "landing gate", key: null,
+    owner: me, measure: { cgroup: "/fixture/landing" }, peakBytes: null, toCome: 96 * MiB, since: "2026-12-01T20:41:08Z",
+  };
+  writeStarted(dir, run);
+  const landing = waiter("next-step", "landing", 1);
+  const decide = () => decideStart(landing, [], machine({
+    availableBytes: START_FLOOR_BYTES, landingChargeBytes: GiB,
+    growth: startedGrowth(dir, { cgroupCharge: () => 0, processCharge: () => 0 }, () => true),
+  }));
+  assert.equal(publishRunGrowth(dir, run, 96 * MiB, 24 * MiB, false), true, "one large sampled change publishes");
+  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 8 * MiB, false), false, "small samples stay batched");
+  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 0, false), false, "a periodic sample still obeys the threshold");
+  assert.equal(decide().growthBytes, 24 * MiB);
+  assert.equal(decide().start, false);
+  assert.equal(publishRunGrowth(dir, run, 24 * MiB, 0, true), true, "one write retires the drained step's growth");
+  assert.equal(readStarted(dir)[0]?.toCome, 0);
+  assert.equal(decide().start, true);
+  assert.equal(publishRunGrowth(dir, run, 0, 0, true), false, "nothing is written when another drain leaves the total unchanged");
+  leaveStarted(dir, run.id);
+  assert.equal(decide().start, true, "with no started landing job, the floor admits");
 });
 
 test("everyone behind a head held by growth is held too: the head counts no more growth than they do", () => {
