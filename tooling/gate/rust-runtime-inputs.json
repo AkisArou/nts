@@ -4238,6 +4238,11 @@
           {
             "kind": "project-config",
             "role": "compiled-program",
+            "path": "../../../../tests/interop/java-published-closure-array/tsconfig.concrete.json"
+          },
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
             "path": "../../../../tests/interop/java-published-closure-array/tsconfig.json"
           },
           {
@@ -8554,6 +8559,11 @@
       "declarations": {
         "imports": [],
         "assets": [
+          {
+            "kind": "project-config",
+            "role": "compiled-program",
+            "path": "../../../../../../tests/interop/java-published-closure-array/tsconfig.concrete.json"
+          },
           {
             "kind": "project-config",
             "role": "compiled-program",

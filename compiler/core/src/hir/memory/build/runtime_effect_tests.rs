@@ -337,6 +337,7 @@ fn only_a_host_visible_return_with_an_outside_resize_grows_the_array() {
 fn array_layout_seeds_the_published_jvm_entries() {
     assert_published_jvm_entries("tsconfig.json", 3);
     assert_published_jvm_entries("tsconfig.nested.json", 8);
+    assert_published_jvm_entries("tsconfig.concrete.json", 12);
 }
 
 fn assert_published_jvm_entries(config: &str, closures: usize) {
@@ -379,7 +380,10 @@ fn assert_published_jvm_entries(config: &str, closures: usize) {
                 .and_then(|slot| layout.methods.get(slot as usize))
                 .and_then(Option::as_deref)
                 .unwrap_or_else(|| panic!("missing Java entry for {}", layout.name));
-            assert!(published.contains(name), "{name} must reach the host");
+            assert!(
+                published.contains(name),
+                "{config}: {name} must reach the host"
+            );
         }
     }
     let layout = solved(&program, Limits::default(), Purpose::ArrayLayout);

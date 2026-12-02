@@ -300,6 +300,33 @@ fn arrays_from_callables_in_closure_results_can_be_passed_back_by_java() {
     );
 }
 
+#[test]
+fn concrete_callable_results_survive_erased_and_interface_faces() {
+    let config = Utf8PathBuf::from_path_buf(
+        repository().join("tests/interop/java-published-closure-array/tsconfig.concrete.json"),
+    )
+    .unwrap();
+    let dir = crate::scratch::ScratchDir::in_target("concrete-closure-results");
+    run_surface_driver(
+        &config,
+        &dir,
+        "Object unknown = ((Closure3) Program.read(true)).call().call(\"test\");
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) unknown, 20));
+         Object any = ((Closure7) Program.readAny(true)).call().call(0);
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) any, 20));
+         Carrier$Face carrier = ((Closure11) Program.readCarrier(true)).call();
+         ArrayCarrier array = (ArrayCarrier) carrier;
+         Closure9 run = (Closure9) array.¢nts$field$n$3a$run$payload;
+         Object items = ((Closure8) run.call()).call(true);
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) items, 20));
+         carrier = ((Closure11) Program.readCarrier(false)).call();
+         ScalarCarrier scalar = (ScalarCarrier) carrier;
+         Closure10 get = (Closure10) scalar.¢nts$field$n$3a$run$payload;
+         System.out.println((int) get.call());",
+        b"3\n4\n5\n7\n",
+    );
+}
+
 fn run_surface_driver(config: &Utf8Path, dir: &Utf8Path, host: &str, expected: &[u8]) {
     let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
         eprintln!("SKIP java_surface/array_roundtrip: no JDK");

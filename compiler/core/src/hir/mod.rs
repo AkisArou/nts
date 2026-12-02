@@ -5699,7 +5699,7 @@ pub(super) fn carried_source(kind: &OpKind) -> Option<ValueId> {
 /// built in an `activate` handler and captured by a closure the demo connected
 /// to a signal, was a pointer into a dead frame for the cycle collector to walk.
 pub(super) fn carried_values(func: &Func, value: ValueId) -> impl Iterator<Item = ValueId> {
-    if !matches!(
+    let values = if matches!(
         func.values.get(value.0 as usize).map(|op| &op.kind),
         Some(
             OpKind::Erase { .. }
@@ -5710,12 +5710,18 @@ pub(super) fn carried_values(func: &Func, value: ValueId) -> impl Iterator<Item 
                 | OpKind::BlockParam(_)
         )
     ) {
-        return std::iter::once(value).chain(Vec::new());
-    }
-    let mut pending = vec![value];
+        carried_values_from(func, vec![value])
+    } else {
+        Vec::new()
+    };
+    std::iter::once(value).chain(values.into_iter().skip(1))
+}
+
+/// Trace a set of results together so shared joins and view chains are read once.
+pub(super) fn carried_values_from(func: &Func, mut pending: Vec<ValueId>) -> Vec<ValueId> {
     let mut seen = rustc_hash::FxHashSet::default();
     let mut values = Vec::new();
-    let mut incoming = None;
+    let mut joins = None;
     while let Some(at) = pending.pop() {
         if !seen.insert(at) {
             continue;
@@ -5723,23 +5729,24 @@ pub(super) fn carried_values(func: &Func, value: ValueId) -> impl Iterator<Item 
         let Some(op) = func.values.get(at.0 as usize) else {
             continue;
         };
-        if at != value {
-            values.push(at);
-        }
+        values.push(at);
         if let Some(value) = carried_source(&op.kind) {
             pending.push(value);
             continue;
         }
         if let OpKind::BlockParam(_) = op.kind {
-            let Some((block, slot)) = func.blocks.iter().enumerate().find_map(|(block, body)| {
-                body.params
-                    .iter()
-                    .position(|param| *param == at)
-                    .map(|slot| (block, slot))
-            }) else {
+            let (params, incoming) = joins.get_or_insert_with(|| {
+                let mut params = rustc_hash::FxHashMap::default();
+                for (block, body) in func.blocks.iter().enumerate() {
+                    for (slot, &param) in body.params.iter().enumerate() {
+                        params.insert(param, (block, slot));
+                    }
+                }
+                (params, loops::predecessors(func))
+            });
+            let Some(&(block, slot)) = params.get(&at) else {
                 continue;
             };
-            let incoming = incoming.get_or_insert_with(|| loops::predecessors(func));
             for (_, args) in &incoming[block] {
                 if let Some(arg) = args.get(slot) {
                     pending.push(*arg);
@@ -5747,7 +5754,7 @@ pub(super) fn carried_values(func: &Func, value: ValueId) -> impl Iterator<Item 
             }
         }
     }
-    std::iter::once(value).chain(values)
+    values
 }
 
 /// The values a terminator reads.

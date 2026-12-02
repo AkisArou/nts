@@ -703,38 +703,6 @@ pub fn root_names<'p>(program: &'p Program, roots: Roots<'_>) -> Vec<&'p str> {
     names
 }
 
-/// The written `#call` and uniform entry of every closure a caller outside the
-/// program can be handed through one of `surface`'s function types -- one that
-/// was admitted into it (its `base`), or that is one -- where the entry exists:
-/// a refused closure's entry names nothing, and keeping the name would leave a
-/// table pointing at an undefined function.
-fn closure_entries_from_outside<'p>(
-    program: &'p Program,
-    surface: &FxHashSet<super::TypeId>,
-    by_name: &FxHashMap<&str, usize>,
-) -> Vec<&'p str> {
-    let slots: Vec<usize> = [program.closure_slot, program.erased_call_slot]
-        .into_iter()
-        .flatten()
-        .map(|slot| slot as usize)
-        .collect();
-    program
-        .layouts
-        .iter()
-        .filter(|layout| layout.types.iter().any(|ty| super::has_a_closure_body(*ty)))
-        .filter(|layout| {
-            layout.base.is_some_and(|base| surface.contains(&base))
-                || layout.types.iter().any(|ty| surface.contains(ty))
-        })
-        .flat_map(|layout| {
-            slots
-                .iter()
-                .filter_map(|slot| layout.methods.get(*slot).and_then(Option::as_deref))
-        })
-        .filter(|name| by_name.contains_key(name))
-        .collect()
-}
-
 /// Every entry the artifact publishes, including closures carried only by its
 /// callable surface. Ownership and materialization use pruning's enumeration.
 #[must_use]
