@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
-import { Queue, type Checking, type Entry, type Result } from "./queue.ts";
+import { Queue, UnreadableWaitingSubmissionError, type Checking, type Entry, type Result } from "./queue.ts";
 import { createWithdrawalWatch, WithdrawalRequested, type WithdrawalWatch } from './withdrawal-watch.ts';
 import {landingLayout} from './layout.ts';
 import { RunLifetime, cancelReason, certifyDrain, recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
@@ -167,15 +167,15 @@ export async function drain(config: Config): Promise<Drained> {
   const answered: Result[] = [];
   let withdrawals:WithdrawalWatch|undefined;
   let currentHold:string|undefined;
+  const reportHold=(reason?:string,error?:Error)=>{
+    if(reason!==undefined)currentHold=reason;
+    const current=queue.checking();
+    const fault=error??withdrawals?.error;
+    const message=fault?`service held: withdrawal watcher failed: ${fault.message}; restart nts-landing-check${currentHold?`; current check held: ${currentHold}`:''}`:currentHold!;
+    queue.setStatus({state:'held',...(current?{id:current.id,sha:current.sha,...(current.run?{run:current.run}:{})}:{}),message});config.log(message);
+  };
   try {
     // A broken watch refuses service startup before any queued entry is taken.
-    const reportHold=(reason?:string,error?:Error)=>{
-      if(reason!==undefined)currentHold=reason;
-      const current=queue.checking();
-      const fault=error??withdrawals?.error;
-      const message=fault?`service held: withdrawal watcher failed: ${fault.message}; restart nts-landing-check${currentHold?`; current check held: ${currentHold}`:''}`:currentHold!;
-      queue.setStatus({state:'held',...(current?{id:current.id,sha:current.sha,...(current.run?{run:current.run}:{})}:{}),message});config.log(message);
-    };
     const watcherFailed=(error:Error)=>reportHold(undefined,error);
     try{withdrawals=config.watchWithdrawals(queue,watcherFailed);}
     catch(error){watcherFailed(error as Error);throw error;}
@@ -219,6 +219,7 @@ export async function drain(config: Config): Promise<Drained> {
       try { result = await landOne(config, queue, entry,{...cancellation,hold:reportHold},disk); }
       catch (error) {
         if (error instanceof InventoryObservationInterrupted) return { state: "drained", answered };
+        if (error instanceof UnreadableWaitingSubmissionError) throw error;
         result = unfinished(config, queue, error);
       }
       finally{cancellation.close();currentHold=undefined;}
@@ -241,6 +242,11 @@ export async function drain(config: Config): Promise<Drained> {
     effects.prune(join(config.home, "runs"), KEEP_DAYS);
     queue.setStatus({ state: "idle" });
     return { state: "drained", answered };
+  } catch (error) {
+    if (!(error instanceof UnreadableWaitingSubmissionError)) throw error;
+    // Keep the checking owner so recovery can finish the withdrawal after repair.
+    reportHold(`service held: ${error.message}; restore the original bytes at that path, then restart nts-landing-check`);
+    return { state: "held", answered };
   } finally { withdrawals?.close();lock.release(); }
 }
 

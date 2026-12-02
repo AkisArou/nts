@@ -75,6 +75,15 @@ export type Result = {
 export type DiskHold = { target: string; freeBytes: number; floorBytes: number; mount: string };
 export type Status = { version: 1; state: "idle" | "checking" | "landing" | "held"; at: string; id?: string; sha?: string; message?: string; run?: string; since?: string };
 
+/** A checked withdrawal cannot determine whether this waiting row belongs to it. */
+export class UnreadableWaitingSubmissionError extends Error {
+  readonly path: string;
+  constructor(path: string, cause?: FutureStateVersionError) {
+    super(cause?.message ?? `cannot read waiting submission ID from ${path}`, { cause });
+    this.path = path;
+  }
+}
+
 const now = () => new Date().toISOString();
 const readJson = <T>(path: string): T | null => { try { const value:unknown=JSON.parse(readFileSync(path,"utf8"));assertStateVersion(value,1,path);return value as T; } catch(error) {if(error instanceof FutureStateVersionError)throw error;return null;} };
 const files = (dir: string) => { try { return readdirSync(dir).filter(name => name.endsWith(".json")).sort(); } catch { return []; } };
@@ -154,17 +163,37 @@ export class Queue {
 
   private checkedWithdrawalPaths(entry: Checking): string[] {
     // Ordering keys can change while a submission's ID remains the same.
-    const waiting = this.effects.files(this.path("queue")).map(name => this.path("queue", name)).filter(path => {
-      const owner = this.effects.readJson<Entry>(path);
-      if (typeof owner?.id !== "string" || !owner.id) throw Error(`cannot read waiting submission ID from ${path}`);
-      return owner.id === entry.id;
-    });
+    const waiting: string[] = [];
+    for (const { path, record } of this.waitingRecords()) {
+      if (record instanceof FutureStateVersionError) throw new UnreadableWaitingSubmissionError(path, record);
+      if (typeof record?.id !== "string" || !record.id) throw new UnreadableWaitingSubmissionError(path);
+      if (record.id === entry.id) waiting.push(path);
+    }
     return [...waiting, this.path("held", `${entry.id}.json`), this.path("withdraw", entry.id), this.path("checking.json")];
+  }
+
+  /** Read every waiting record in order, preserving version refusals at their path. */
+  *waitingRecords(): IterableIterator<{ path: string; record: Entry | FutureStateVersionError | null }> {
+    for (const name of this.effects.files(this.path("queue"))) {
+      const path = this.path("queue", name);
+      let record: Entry | FutureStateVersionError | null;
+      try { record = this.effects.readJson<Entry>(path); }
+      catch (error) {
+        if (!(error instanceof FutureStateVersionError)) throw error;
+        record = error;
+      }
+      yield { path, record };
+    }
   }
 
   /** The changes waiting, in the order they will be checked. */
   waiting(): Entry[] {
-    return this.effects.files(this.path("queue")).map(name => this.effects.readJson<Entry>(this.path("queue", name))).filter((e): e is Entry => e !== null);
+    const entries: Entry[] = [];
+    for (const { record } of this.waitingRecords()) {
+      if (record instanceof FutureStateVersionError) throw record;
+      if (record) entries.push(record);
+    }
+    return entries;
   }
   /** Move the next waiting change to `checking.json`; null when none waits. */
   take(): Checking | null {

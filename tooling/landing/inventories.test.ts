@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { API } from "typescript/sync";
 import { collectFullGateCensus, fullGateRetirements, restoreFullGateAllowances, runFullGateCensus } from "../gate/full-gate-census.ts";
 import { fullGateFamily } from "../gate/full-gate-record-family.ts";
 import { emitInventory, INVENTORY_STEPS, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
@@ -11,6 +13,8 @@ import { parseDelta } from "../records/delta.ts";
 import { createRecorder } from "../records/recorder-core.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
+import { SourceFacts } from "../gate/source-facts.ts";
+import { FutureStateVersionError } from "../gate/state-version.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { assertObservedGroupEmpty } from "../gate/process-group.ts";
 import { ownMemoryEnv } from "../gate/test-memory.ts";
@@ -23,8 +27,9 @@ import { assertInventoryPublication, keepCheckedDiagnostics, landingInventoryPol
 import { liveQueueEffects, Queue } from "./queue.ts";
 import type { Ran } from "./run.ts";
 import { scratchRepo } from "./scratch-repo.ts";
-import { machineConfig, observeInventories, prepareTree, recoverInterruptedLanding } from "./service.ts";
+import { drain, machineConfig, observeInventories, prepareTree, recoverInterruptedLanding, type Config } from "./service.ts";
 import { certifyCandidateGroups } from "./candidate-environment.ts";
+import { describeLandingStatus, reportLandingStatus } from "./status.ts";
 import { createWithdrawalWatch } from "./withdrawal-watch.ts";
 
 const SERVICE = new URL("./service.ts", import.meta.url);
@@ -570,13 +575,139 @@ test("withdrawal survives every durable write boundary of a recovered observatio
       writeFileSync(file, invalid);
       assert.equal(queue.withdraw(entry.id), "requested");
       const marker = queue.withdrawalMarker(entry.id);
-      await assert.rejects(recover(queue), { message: `cannot read waiting submission ID from ${file}` });
+      await assert.rejects(recover(queue), { message: `cannot read waiting submission ID from ${file}`, path: file });
       assert.equal(readFileSync(file, "utf8"), invalid);
       assert.equal(queue.checking()?.id, entry.id);
       assert.equal(queue.withdrawalMarker(entry.id), marker);
       assert.equal(queue.result(entry.id), null);
       writeFileSync(file, original);
       await finish(home, entry.id, next.id);
+    });
+  }
+});
+
+test("landing queue operations do not reach the status projection", () => {
+  const root = fileURLToPath(new URL("../..", import.meta.url));
+  const status = new URL("./status.ts", import.meta.url).href;
+  const imports = new Set([SERVICE.href, QUEUE.href, WITHDRAWAL_WATCH.href]);
+  const api = new API({ cwd: root });
+  try {
+    for (const url of imports) {
+      assert.notEqual(url, status, "operational readers cannot import the status projection");
+      const file = fileURLToPath(url), source = readFileSync(file, "utf8");
+      const lease = api.createSourceFile(file, source);
+      try {
+        const facts = new SourceFacts(relative(root, file), source, lease.sourceFile);
+        for (const specifier of facts.hostModuleImports()) imports.add(new URL(specifier, url).href);
+      } finally { lease.dispose(); }
+    }
+  } finally { api.close(); }
+});
+
+test("the service retains a checked withdrawal while its alternate waiting row is unreadable", async t => {
+  const { repo, tip, revert, culprit } = historicalFixture(t);
+  const future = '{ "version": 2, "id": "opaque", "extra": true }\n';
+  for (const [name, invalid] of [["valid bytes", undefined], ["malformed JSON", "{"], ["missing ID", '{"version":1}'], ["future version", future], ["ordinary failure", undefined]] as const) {
+    await t.test(name, async t => {
+      const home = join(repo.dir, "live-withdrawal", name), queue = new Queue(home);
+      const ordinary = name === "ordinary failure";
+      const entry = queue.submit(revert, { first: ordinary });
+      const file = join(home, "queue", readdirSync(join(home, "queue"))[0]!);
+      const original = readFileSync(file, "utf8");
+      if (!ordinary) {
+        // The interrupted take left its original key behind. The service will
+        // take the requeued copy (with first priority) before we change any bytes.
+        await interruptQueueWrite(home, ["write checking.json"], 0, fault => fault.take());
+        queue.requeue();
+      }
+      const next = queue.submit(culprit);
+      const versionRefused = invalid === future;
+      const reason = versionRefused ? `${file}: unsupported future state version 2; this reader supports through 1; left untouched`
+        : `cannot read waiting submission ID from ${file}`;
+      let marker: string | undefined;
+      let owner: string | undefined;
+      const logs: string[] = [];
+      const unexpected = () => assert.fail("fixture only runs the withdrawal answer and recovery");
+      const config: Config = {
+        root: repo.root, home, tree: join(home, "tree"), target: join(home, "target"),
+        remote: null, pool: null, env: ownMemoryEnv(home, repo.env),
+        select: unexpected, holdSelection: unexpected, prepare: unexpected, runSteps: unexpected,
+        watchWithdrawals: createWithdrawalWatch, log: line => logs.push(line),
+        effects: {
+          git: {
+            revParse: () => tip, isAncestor: unexpected,
+            hasCommit(_git, sha) {
+              if (sha === culprit) return false;
+              assert.equal(sha, revert);
+              assert.equal(queue.checking()?.id, entry.id);
+              assert.equal(queue.checking()?.first, true);
+              if (ordinary) throw Error(reason);
+              assert.equal(readFileSync(file, "utf8"), original);
+              if (invalid !== undefined) writeFileSync(file, invalid);
+              assert.equal(queue.withdraw(entry.id), "requested");
+              owner = readFileSync(join(home, "checking.json"), "utf8");
+              marker = queue.withdrawalMarker(entry.id);
+              assert.ok(marker);
+              return true;
+            },
+            replay: unexpected, changedPaths: unexpected, treeOf: unexpected, advance: unexpected,
+            push: unexpected, pushed: unexpected, deleteBranch: unexpected, commits: unexpected,
+          },
+          queue: home => new Queue(home), lock: () => ({ release() {} }), disk: () => ({ read: unexpected }),
+          wallNow: unexpected, waitForDisk: unexpected, closeRecovered: unexpected, recordCosts: unexpected,
+          verdict: unexpected, prune: () => [], slices: () => [],
+        },
+      };
+      const first = await drain(config);
+      if (invalid !== undefined) {
+        const message = `service held: ${reason}; restore the original bytes at that path, then restart nts-landing-check`;
+        const assertRetained = (drained: typeof first) => {
+          assert.deepEqual({
+            drain: drained.state, owner: queue.checking()?.id ?? null,
+            bytes: existsSync(file) ? readFileSync(file, "utf8") : null,
+            marker: queue.withdrawalMarker(entry.id), answer: queue.result(entry.id)?.state ?? null,
+            nextWaiting: readdirSync(join(home, "queue")).some(name => name.endsWith(`${next.id}.json`)),
+          }, { drain: "held", owner: entry.id, bytes: invalid, marker, answer: null, nextWaiting: true });
+          assert.equal(readFileSync(join(home, "checking.json"), "utf8"), owner);
+          assert.deepEqual(drained.answered, []);
+          assert.equal(queue.status().message, message);
+          assert.ok(logs.includes(message));
+        };
+        assertRetained(first);
+        assertRetained(await drain(config));
+        if (versionRefused) {
+          const refused = (error: unknown) => error instanceof FutureStateVersionError && error.file === file;
+          assert.throws(() => queue.waiting(), refused);
+          assert.throws(() => queue.withdraw(next.id), refused);
+        }
+        const model = describeLandingStatus(queue, null, Date.parse(queue.status().at), () => tip);
+        assert.ok(model.waiting.some(row => row.id === next.id));
+        const output: string[] = [];
+        const log = t.mock.method(console, "log", (line: string) => output.push(line));
+        try {
+          assert.equal(reportLandingStatus(model, { pool: { dir: home, statusTrees: () => [] } }), 0);
+          const text = output.pop()!;
+          assert.ok(text.includes(message));
+          if (versionRefused) assert.ok(text.includes(`unreadable waiting record: ${reason}`));
+          assert.equal(reportLandingStatus(model, { json: true }), 0);
+          const json = JSON.parse(output.pop()!);
+          assert.equal(json.version, 2);
+          assert.deepEqual(json.service, { ...model.service, state: "held", message });
+          assert.deepEqual(json.waitingDiagnostics, versionRefused ? [reason] : undefined);
+        } finally { log.mock.restore(); }
+        writeFileSync(file, original);
+      }
+      const finished = invalid === undefined ? first : await drain(config);
+      assert.equal(finished.state, "drained");
+      const answer = ordinary ? "held" : "withdrawn";
+      assert.deepEqual(finished.answered.map(row => [row.id, row.state]), [[entry.id, answer], [next.id, "refused"]]);
+      assert.equal(queue.result(entry.id)?.state, answer);
+      if (ordinary) assert.equal(queue.result(entry.id)!.message, `held: the check could not finish: ${reason}`);
+      assert.equal(queue.checking(), null);
+      assert.equal(queue.withdrawalMarker(entry.id), undefined);
+      assert.equal(existsSync(file), false);
+      assert.deepEqual(queue.waiting(), []);
+      assert.equal(queue.status().state, "idle");
     });
   }
 });
