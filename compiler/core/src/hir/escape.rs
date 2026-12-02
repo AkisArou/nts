@@ -231,8 +231,8 @@ fn returned_params(func: &Func) -> FxHashSet<u32> {
 /// The same target authority as `analyze`, including virtual and closure
 /// calls. Tarjan numbers caller -> callee components bottom-up.
 pub(super) struct CallGraph {
-    components: Vec<usize>,
-    members: Vec<Vec<usize>>,
+    pub(super) components: Vec<usize>,
+    pub(super) members: Vec<Vec<usize>>,
     pub(super) callers: Vec<Vec<usize>>,
 }
 
