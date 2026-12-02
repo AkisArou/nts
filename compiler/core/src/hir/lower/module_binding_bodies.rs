@@ -226,7 +226,7 @@ impl FuncBuilder<'_> {
     pub(super) fn check_class_binding(&mut self, at: NodeId) -> Result<(), Diagnostic> {
         let at = self.through_assertions(at);
         if self.ambient_member_kind(at).is_some()
-            || self.ambient_key_namespace_export(at).is_some()
+            || self.namespace_qualification_has_ambient_key(at)
             || self.bracket_class_receiver(at).is_some()
         {
             let chain: Vec<_> = self.value_receiver_chain(at).collect();

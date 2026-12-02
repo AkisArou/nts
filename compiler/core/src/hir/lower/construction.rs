@@ -212,13 +212,22 @@ impl FuncBuilder<'_> {
             .flatten()
     }
 
-    pub(super) fn computed_namespace_callee(&self, access: NodeId) -> bool {
-        let access = self.through_assertions(access);
-        (self.ambient_member_kind(access) == Some(AmbientMemberKind::Namespace)
-            || self.ambient_key_namespace_export(access).is_some())
+    /// Direct export lookup omits the receiver, including its bracket keys.
+    pub(super) fn namespace_qualification_has_ambient_key(&self, access: NodeId) -> bool {
+        !self.snapshot.ambient_values.is_empty()
             && self
                 .value_receiver_chain(access)
-                .any(|link| self.computed_member_key(link).is_some())
+                .any(|link| self.ambient_in_member_key(link))
+            && self.namespace_export_symbol(access).is_some()
+    }
+
+    pub(super) fn computed_namespace_callee(&self, access: NodeId) -> bool {
+        let access = self.through_assertions(access);
+        self.namespace_qualification_has_ambient_key(access)
+            || (self.ambient_member_kind(access) == Some(AmbientMemberKind::Namespace)
+                && self
+                    .value_receiver_chain(access)
+                    .any(|link| self.computed_member_key(link).is_some()))
     }
 
     pub(super) fn computed_member_key(&self, access: NodeId) -> Option<NodeId> {
