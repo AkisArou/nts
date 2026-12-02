@@ -26,23 +26,28 @@ import {withStateWrite} from '../gate/state-file.ts';
 // the landing. Runs older than three days are deleted: the logs are the
 // evidence, and they are kept that long.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { cpus } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { setImmediate as yieldToSignals } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { advanceMain, changedPaths, commitMessage, deleteBranch, hasCommit, hasInventoryWriters, isAncestor, landingReplay, pushedMain, pushMain, revParse, treeOf, type BranchOutcome, type Git } from "./git.ts";
 import { acquire } from "./lock.ts";
 import { Pool, POOL_HOME, linkInputs, presenceUpkeepLines } from "./pool.ts";
 import { Queue, type Checking, type Entry, type Result } from "./queue.ts";
-import {createWithdrawalWatch,type WithdrawalWatch} from './withdrawal-watch.ts';
+import { createWithdrawalWatch, WithdrawalRequested, type WithdrawalWatch } from './withdrawal-watch.ts';
 import {landingLayout} from './layout.ts';
-import { recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
+import { RunLifetime, cancelReason, certifyDrain, recoverLandingCancellation,removeRun, runLanding, type Ran, type RunOptions, type StepResult } from "./run.ts";
+import { certifyCandidateGroups, recordedCommandAsync } from "./candidate-environment.ts";
 import { landingCeiling } from "../gate/step-bound.ts";
 import { closeSelection, holdSelection } from "./selection-memory.ts";
-import type { JobAdmission } from "../gate/job-admission.ts";
+import { admitJob, type JobAdmission } from "../gate/job-admission.ts";
+import { PRIORITY_ENV } from "../gate/ranks.ts";
+import { FIXED_AMBIENT, hostEnvironment } from "../gate/host-environment.ts";
 import { landingProtection, lineDir } from "../gate/live-admission.ts";
 import { ensureRankSlices } from "../gate/rank-slices.ts";
 import { DOCTEST_PREPARATION, landingCpuMeasure, costKey, deferredSteps, landingSteps, machineBudget, readLandingCosts, type ChangeKind, type Selection } from "./selection.ts";
-import { durableRecord } from "../gate/durable-record.ts";
+import { durableBytes, durableRecord } from "../gate/durable-record.ts";
 import { selectionInfrastructure } from "../gate/owed-range.ts";
 import { linkTree } from "../inputs/linker.ts";
 import { writeLandingVerdict } from "./verdict.ts";
@@ -52,10 +57,16 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {retainTarget} from '../gate/incremental-retention.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {workspaceTestStep} from '../gate/test-profile.ts';
-import { INVENTORY_STEPS } from "../gate/landing-inventory-output.ts";
-import { assertInventoryPublication, keepCheckedDiagnostics, observationInventoryPolicy, observedTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
+import { parseDiagnosticRecord } from "../gate/tooling-type-records.ts";
+import { runAsCommand } from "../differential/command-entry/main.ts";
+import { assertInventoryPublication, keepCheckedDiagnostics, observeToolingTypes, ownedCulprit, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
 
 export const KEEP_DAYS = 3;
+const LANDING_BUDGET_SECONDS = 600;
+const inventoryObservations = "tooling-types-observations.json";
+const inventoryRunPrefix = "inventory-revert-";
+const observerGroups = (run: string) => join(run, "candidate-groups");
+class InventoryObservationInterrupted extends Error {}
 
 export type Selected = { selection: Selection; kind: ChangeKind; interop: string | null; doctests: string | null;rustRecords?:import('../gate/rust-selector-decision.ts').RustRecordDecisionAtRevision[];
   /** The tooling step's files and slow-list deferrals (selection.ts); absent, the whole suite. */
@@ -168,9 +179,9 @@ export async function drain(config: Config): Promise<Drained> {
     const watcherFailed=(error:Error)=>reportHold(undefined,error);
     try{withdrawals=config.watchWithdrawals(queue,watcherFailed);}
     catch(error){watcherFailed(error as Error);throw error;}
-    const recovered = await recover(config, queue,withdrawals,reportHold);
+    const recovered = await recoverInterruptedLanding(config, queue, withdrawals, reportHold);
     if (recovered) answered.push(recovered);
-    if (recovered?.state === "held" && queue.checking()?.inventoryPublication) {
+    if (recovered?.state === "held" && queue.checking()) {
       reportHold(recovered.message);
       return { state: "held", answered };
     }
@@ -206,7 +217,10 @@ export async function drain(config: Config): Promise<Drained> {
       const cancellation=withdrawals.entry(entry.id);
       let result: Result;
       try { result = await landOne(config, queue, entry,{...cancellation,hold:reportHold},disk); }
-      catch (error) { result = unfinished(config, queue, error); }
+      catch (error) {
+        if (error instanceof InventoryObservationInterrupted) return { state: "drained", answered };
+        result = unfinished(config, queue, error);
+      }
       finally{cancellation.close();currentHold=undefined;}
       answered.push(result);
       config.log(`${result.state.toUpperCase()} ${short(entry.sha)}: ${result.message}`);
@@ -250,7 +264,7 @@ function recoveredPublication(config: Config, queue: Queue, checking: Checking):
 }
 
 /** A change the service was checking when it stopped: landed already, or checked again from the front. */
-async function recover(config: Config, queue: Queue,withdrawals:WithdrawalWatch,reportHold:(reason:string)=>void): Promise<Result | null> {
+export async function recoverInterruptedLanding(config: Config, queue: Queue,withdrawals:WithdrawalWatch,reportHold:(reason:string)=>void): Promise<Result | null> {
   const checking = queue.checking();
   if (!checking) return null;
   const main = effectsOf(config).git.revParse(git(config), "refs/heads/main");
@@ -260,10 +274,18 @@ async function recover(config: Config, queue: Queue,withdrawals:WithdrawalWatch,
     config.log(`${short(checking.sha)} landed before the service stopped; finishing it`);
     return finishLanding(config, queue, checking, checking.base, checking.tip, null, null, null);
   }
+  const observation = checking.run && basename(checking.run).startsWith(inventoryRunPrefix) ? checking.run : undefined;
+  if (observation) {
+    try { certifyCandidateGroups(observerGroups(observation)); }
+    catch (error) {
+      return queue.answer(checking, { state: "held", base: checking.base, tip: checking.tip, run: observation,
+        message: `held: cannot certify recovered tooling-types observation: ${String(error)}; logs ${observation}` }, { retainChecking: true });
+    }
+  }
   if(queue.withdrawRequested(checking.id)){
     const cancellation=withdrawals.entry(checking.id);
     try{
-      if(checking.run)await effectsOf(config).closeRecovered({tree:config.tree,target:config.target,run:checking.run,commit:checking.tip??checking.sha,steps:[],env:config.env,
+      if(checking.run&&!observation)await effectsOf(config).closeRecovered({tree:config.tree,target:config.target,run:checking.run,commit:checking.tip??checking.sha,steps:[],env:config.env,
         drainRetry:cancellation.waitForRetry,cancellationHold:reason=>retainCancellation(config,queue,checking,checking.run!,reason,reportHold)});
       return queue.answer(checking,{state:'withdrawn',message:'withdrawn after restart: its recorded groups and gate root are certified empty',...(checking.run?{run:checking.run}:{})});
     }finally{cancellation.close();}
@@ -321,15 +343,11 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
     const paths = effectsOf(config).git.changedPaths(g, base, tip);
     const checked = await selectAndRun(config, queue, entry, base, tip, paths, cancellation, disk);
     if ("answer" in checked) return checked.answer;
-    const { selected, steps, run, ran, culprit, legacyTypes, unavailableRevert } = checked;
+    const { selected, steps, run, ran, culprit, legacyTypes } = checked;
     const facts = { base, tip, run, landing: steps, deferred: deferredSteps(selected.selection),
       ...(selected.tooling?.deferred.length && deferredSteps(selected.selection).includes("tooling") ? { deferred_tests: selected.tooling.deferred } : {}), estimate_s: Math.round(selected.selection.estimate.seconds), wall_s: Math.round(ran.wall_s), pending: ran.pending, refresh: ran.refresh };
     if(ran.state==='cancelled')return queue.answer(entry,{state:'withdrawn',...facts,message:'withdrawn: its owned commands, scopes and reservation have drained'});
-    if (ran.state === "red") {
-      if (unavailableRevert && ran.steps.some(row => row.name === "tooling-types" && row.verdict === "FAIL"))
-        return queue.answer(entry, { state: "held", ...facts, message: `held: ${unavailableRevert}; ${ran.message}` });
-      return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
-    }
+    if (ran.state === "red") return queue.answer(entry, { state: "refused", ...facts, message: `red: ${ran.message}` });
     if (ran.state === "held") return queue.answer(entry, { state: "held", ...facts, message: `held: ${ran.message}` });
     if (queue.withdrawRequested(entry.id)) return queue.answer(entry, { state: "withdrawn", ...facts, message: "withdrawn while it was checked: green, and not landed" });
     let inventoryPublication: ReturnType<typeof publishInventories> | undefined;
@@ -364,29 +382,80 @@ export async function landOne(config: Config, queue: Queue, entry: Checking,canc
   return queue.answer(entry, { state: "held", message: "main moved under three checks of it in a row" });
 }
 
-type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; legacyTypes: boolean; unavailableRevert?: string };
+type Checked = { selected: Selected; steps: string[]; run: string; ran: Ran; culprit?: string; legacyTypes: boolean };
 type Cancellation = { signal: AbortSignal; waitForRetry: () => Promise<void>; hold: (reason: string) => void };
 
-/** The historical checks share the service's private scratch checkout and
- * leave evidence in separate run directories. Each run drains before checkout. */
-async function observeInventoriesAt(config: Config, queue: Queue, entry: Checking, base: string, tip: string, revision: string, cancellation?: Cancellation) {
-  const run = join(config.home, "runs", `inventory-revert-${short(revision)}-${effectsOf(config).wallNow()}`);
+/** Prepare each endpoint synchronously, then lend the checkout to the
+ * read-only checker until its recorded group has drained. */
+export async function observeInventories(config: Config, queue: Queue, entry: Checking, base: string, parent: string, culprit: string, cancellation?: Cancellation) {
+  const run = join(config.home, "runs", `${inventoryRunPrefix}${short(entry.sha)}-${effectsOf(config).wallNow()}`);
+  const path = join(run, inventoryObservations);
+  const launcher = config.env ?? process.env;
+  const commandEnv = { ...hostEnvironment(launcher), ...FIXED_AMBIENT, TMPDIR: run };
+  const admissionEnv = { ...launcher, CARGO_TARGET_DIR: config.target, [PRIORITY_ENV]: "landing" };
+  const clock = hostObservations(launcher);
+  const started = clock.now();
+  const elapsed = () => (clock.now() - started) / 1000;
+  const owner = { commit: base, node: process.version };
+  const endpoints: { revision: string; wall_s: number; inventory: ReturnType<typeof parseDiagnosticRecord> }[] = [];
+  const audit = () => ({ version: 1, owner, parent, culprit, wall_s: elapsed(), endpoints });
+  const deadline = AbortSignal.timeout(LANDING_BUDGET_SECONDS * 1000);
   queue.update({ run });
-  queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `measuring the culprit's inventories at ${short(revision)}` });
+  const lifetime = new RunLifetime(cancellation?.signal, "landing tooling-types observation drain");
+  const signal = AbortSignal.any([deadline, lifetime.signal]);
+  const budgetExceeded = () => Error(`observation exceeded the ${LANDING_BUDGET_SECONDS} s landing budget`);
+  const recheck = () => {
+    if (queue.withdrawRequested(entry.id)) throw new WithdrawalRequested(entry.id);
+    if (deadline.aborted || elapsed() >= LANDING_BUDGET_SECONDS) throw budgetExceeded();
+    signal.throwIfAborted();
+  };
+  let revision = parent;
   try {
-    cancellation?.signal.throwIfAborted();
-    config.prepare(revision);
-    const ran = await config.runSteps({
-      tree: config.tree, target: config.target, run, commit: revision, steps: INVENTORY_STEPS, env: config.env,
-      inventoryPolicy: observationInventoryPolicy(git(config), revision), ceiling: landingCeiling(600),
-      signal: cancellation?.signal, drainRetry: cancellation?.waitForRetry,
-      cancellationHold: reason => retainCancellation(config, queue, { ...entry, base, tip }, run, reason, cancellation?.hold),
-      hold: reason => cancellation?.hold(reason),
-    });
-    if (ran.state !== "green") throw Error(ran.message);
-    return observedTypes(ran).body;
+    durableRecord(path, audit());
+    const hold = await admitJob({ key: "landing-inventory-revert", what: `tooling-types revert observations for ${short(culprit)}` },
+      { env: admissionEnv, signal, report: line => config.log(line) });
+    lifetime.move();
+    const observe = async (endpoint: string) => {
+      revision = endpoint;
+      const start = elapsed();
+      recheck();
+      queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `preparing tooling-types at ${short(revision)}` });
+      config.prepare(revision);
+      // Git and the linker have joined. Deliver any main-process-only signal
+      // queued while preparation blocked the event loop, and read the marker
+      // even if its filesystem watch callback has yet to run.
+      await yieldToSignals();
+      recheck();
+      queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `measuring tooling-types at ${short(revision)}` });
+      const result = await recordedCommandAsync({ program: process.execPath,
+        args: [fileURLToPath(import.meta.url), "--observe-tooling-types"], input: config.tree,
+        options: { cwd: config.tree, env: { ...commandEnv, ...hold.env }, stdio: ["pipe", "pipe", "pipe"] },
+      }, "tooling-types observation", { signal, stopSignal: "SIGKILL", retainDrain: true, groupDirectory: observerGroups(run),
+        cancelled: () => config.log(`waiting to certify the stopped tooling-types observation at ${short(revision)}; logs ${run}`) });
+      await certifyDrain({ drainRetry: cancellation?.waitForRetry,
+        cancellationHold: reason => retainCancellation(config, queue, entry, run, reason, cancellation?.hold) }, () => result.certifyDrain!());
+      if (result.stderr) durableBytes(join(run, `${revision}.log`), result.stderr);
+      recheck();
+      if (result.error || result.signal || result.status !== 0 || result.stdout === null)
+        throw Error(result.error?.message ?? (result.stderr?.trim() || `exit ${result.signal ?? result.status}`));
+      endpoints.push({ revision, wall_s: elapsed() - start, inventory: parseDiagnosticRecord(JSON.parse(result.stdout)) });
+      durableRecord(path, audit());
+      return result.stdout;
+    };
+    let before: string, after: string;
+    try { before = await observe(parent); after = await observe(culprit); }
+    finally { await closeSelection(hold); }
+    const measured = audit();
+    durableRecord(path, measured);
+    return { before, after, audit: measured };
   } catch (error) {
-    throw Error(`could not observe the culprit's inventory at ${short(revision)}: ${(error as Error).message}; logs ${run}`);
+    if (lifetime.stopping) throw new InventoryObservationInterrupted(cancelReason(lifetime.signal.reason), { cause: error });
+    if (error instanceof WithdrawalRequested || queue.withdrawRequested(entry.id)) throw new WithdrawalRequested(entry.id);
+    const reason = deadline.aborted ? budgetExceeded().message : String(error);
+    throw Error(`could not observe tooling-types at ${revision}: ${reason}; logs ${run}`);
+  } finally {
+    try { config.log(`tooling-types revert observations for ${short(culprit)} took ${elapsed().toFixed(1)} s; ${path}`); }
+    finally { lifetime.complete(); }
   }
 }
 
@@ -397,7 +466,9 @@ async function observeInventoriesAt(config: Config, queue: Queue, entry: Checkin
  * build. An answer when the change stops before a verdict.
  */
 async function selectAndRun(config: Config, queue: Queue, entry: Checking, base: string, tip: string, paths: string[], cancellation?: Cancellation, disk?: PacedDisk): Promise<Checked | { answer: Result }> {
+  const beganAt = effectsOf(config).wallNow();
   let inventoryPolicy: Awaited<ReturnType<typeof prepareInventoryPolicy>> | undefined;
+  let observations: Awaited<ReturnType<typeof observeInventories>>["audit"] | undefined;
   let culprit: string | undefined;
   let legacyTypes = false;
   try {
@@ -406,13 +477,16 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       const g = git(config);
       culprit = ownedCulprit(g, base, entry);
       legacyTypes = !!culprit && !hasInventoryWriters(g, tip);
-      inventoryPolicy = await inventories.policy(g, base, entry,
-        revision => observeInventoriesAt(config, queue, entry, base, tip, revision, cancellation));
-      if (inventoryPolicy.unavailableRevert) config.log(inventoryPolicy.unavailableRevert);
+      inventoryPolicy = await inventories.policy(g, base, entry, async (parent, culprit) => {
+        const measured = await observeInventories(config, queue, entry, base, parent, culprit, cancellation);
+        observations = measured.audit;
+        return measured;
+      });
     }
   } catch (error) {
+    if (error instanceof InventoryObservationInterrupted) throw error;
     const run = queue.checking()?.run;
-    if (cancellation?.signal.aborted) return { answer: queue.answer(entry, { state: "withdrawn", base, tip, run, message: "withdrawn during inventory preparation" }) };
+    if (error instanceof WithdrawalRequested) return { answer: queue.answer(entry, { state: "withdrawn", base, tip, run, message: "withdrawn during inventory preparation" }) };
     return { answer: queue.answer(entry, { state: "held", base, tip, run, message: `held: ${(error as Error).message}` }) };
   }
   queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, message: `selecting ${short(tip)}'s steps on main ${short(base)}` });
@@ -435,6 +509,7 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
     const steps = landingSteps(selected.selection);
     reportRustRecordDecisions(selected.rustRecords,config.log);
     const run = join(config.home, "runs", `${short(tip)}-${selectedAt}`);
+    if (observations) durableRecord(join(run, inventoryObservations), observations);
     queue.update({ run, selected_at: new Date(selectedAt).toISOString() });
     queue.setStatus({ state: "checking", id: entry.id, sha: entry.sha, run, message: `${steps.join(" ")} on ${short(tip)}, ~${Math.round(selected.selection.estimate.seconds)} s` });
     config.log(`${short(entry.sha)} as ${short(tip)} on main ${short(base)}: ${steps.join(" ") || "nothing to run"}; deferred ${deferredSteps(selected.selection).join(" ") || "none"}`
@@ -464,7 +539,11 @@ async function selectAndRun(config: Config, queue: Queue, entry: Checking, base:
       // What the steps cost is for the next estimate; it never decides this one.
       try { effectsOf(config).recordCosts(config.home, ran, selected.kind); } catch (error) { config.log(`costs not recorded: ${String(error)}`); }
     }
-    return { selected, steps, run, ran, culprit, legacyTypes, unavailableRevert: inventoryPolicy?.unavailableRevert };
+    if (observations) {
+      const total = (effectsOf(config).wallNow() - beganAt) / 1000;
+      config.log(`revert landing ${short(tip)}: ${total.toFixed(1)} s including ${observations.wall_s.toFixed(1)} s for tooling-types observations${total > LANDING_BUDGET_SECONDS ? `; exceeded the ${LANDING_BUDGET_SECONDS} s landing budget` : ""}`);
+    }
+    return { selected, steps, run, ran, culprit, legacyTypes };
   } finally { await closeSelection(selectionHold); }
 }
 
@@ -566,3 +645,11 @@ export function machineConfig(root: string, select: Config["select"], log: Confi
 
 /** The budget the selection fits: ten minutes on this machine's slots. */
 export const landingBudget = () => machineBudget(cpus().length);
+
+runAsCommand(import.meta.url, () => {
+  if (process.argv.length !== 3 || process.argv[2] !== "--observe-tooling-types")
+    throw Error("usage: service.ts --observe-tooling-types (landing tree from recorded command on stdin)");
+  const tree = readFileSync(0, "utf8");
+  if (!tree || tree !== process.cwd()) throw Error("tooling-types observation requires its prepared landing tree");
+  process.stdout.write(observeToolingTypes(tree));
+});

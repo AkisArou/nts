@@ -168,24 +168,27 @@ export type RunOptions = {
 /** The run is a resource too: process shutdown waits for its actual drain
  * before reaching the older reservation closer. Move it after acquiring the
  * hold so reverse-acquisition shutdown preserves that order. */
-class RunLifetime{
+export class RunLifetime{
   private readonly abort=new AbortController();
   readonly signal:AbortSignal;
   private readonly closed:Promise<void>;
+  private readonly name:string;
   private resolve!:()=>void;
   private unregister:(()=>void)|undefined;
-  constructor(signal:AbortSignal|undefined){
+  constructor(signal:AbortSignal|undefined,name='landing run drain'){
+    this.name=name;
     this.signal=signal?AbortSignal.any([signal,this.abort.signal]):this.abort.signal;
     this.closed=new Promise<void>(resolve=>{this.resolve=resolve;});this.move();
   }
+  get stopping():boolean{return this.abort.signal.aborted;}
   move():void{
     this.unregister?.();
-    this.unregister=registerCommandCloser('landing run drain',{cancel:reason=>this.abort.abort(reason),close:()=>this.closed});
+    this.unregister=registerCommandCloser(this.name,{cancel:reason=>this.abort.abort(reason),close:()=>this.closed});
   }
   complete():void{this.resolve();this.unregister?.();}
 }
 
-async function certifyDrain(options:RunOptions,check:()=>void|Promise<void>):Promise<void>{
+export async function certifyDrain(options:Pick<RunOptions,'cancellationHold'|'drainRetry'>,check:()=>void|Promise<void>):Promise<void>{
   for(;;){
     try{await check();return;}
     catch(error){
@@ -225,7 +228,7 @@ async function certifyGateDrain(options:RunOptions,node:string,launcher:NodeJS.P
       tree:options.tree,run:join(run,'drain'),owned,
       command:[node,fileURLToPath(new URL('./gate-drain.ts',import.meta.url)),owner],
     },launcher,{retainDrain:true,groupDirectory:join(options.run,'candidate-groups')});
-    cleanup.certifyDrain?.();
+    await cleanup.certifyDrain?.();
     if(cleanup.error||cleanup.signal||cleanup.status!==0)throw Error(`gate scope drain could not be certified: ${cleanup.error?.message??cleanup.signal??cleanup.stderr??cleanup.status}`);
   });
 }

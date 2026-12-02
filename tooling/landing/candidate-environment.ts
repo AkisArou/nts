@@ -8,7 +8,7 @@ import {isAbsolute,join} from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import {ownRunTemporary} from '../gate/run-temporary-lifetime.ts';
 import {finishRunTemporary} from '../gate/run-temporary.ts';
-import {assertObservedGroupEmpty,ownedProcessGroup} from '../gate/process-group.ts';
+import {assertObservedGroupEmpty,ownedProcessGroup,waitForObservedGroupEmpty} from '../gate/process-group.ts';
 import {randomUUID} from 'node:crypto';
 import {durableRecord} from '../gate/durable-record.ts';
 import {HOST_OBSERVATIONS} from '../gate/host-observations.ts';
@@ -19,9 +19,10 @@ type LaunchRequest=CandidateCommand&{treeLock?:boolean;node?:string};
 class CandidateEnvironmentContractError extends Error {}
 type CandidateOptions={output?:number;treeLock?:number;supervisor?:readonly [string,...string[]]};
 type AsyncCandidateOptions=CandidateOptions&{signal?:AbortSignal;cancelled?:()=>void;groupDirectory?:string;retainDrain?:true};
+type RecordedOptions=Pick<AsyncCandidateOptions,'signal'|'cancelled'|'retainDrain'>&{groupDirectory:string;stopSignal?:'SIGKILL'};
 export type CandidateResult={status:number|null;signal:NodeJS.Signals|null;stdout:string|null;stderr:string|null;error?:Error;cancelled?:boolean;
   /** Retained after cancellation until the directly acquired group is empty. */
-  certifyDrain?:()=>void};
+  certifyDrain?:()=>Promise<void>};
 const MAX_OUTPUT=1<<30;
 
 /** Spawn facts are retained with the run for read-only restart certification.
@@ -83,7 +84,7 @@ type AsyncCandidateEffects = {
 };
 const liveAsyncCandidate: AsyncCandidateEffects = {
   start: spawn, group: ownedProcessGroup, mkdir:path=>mkdirSync(path,{recursive:true}),
-  receipt:durableRecord, remove:rmSync, uuid:randomUUID,
+  receipt:durableRecord, remove:path=>rmSync(path,{force:true}), uuid:randomUUID,
 };
 type SyncCandidateStart = (program:string,args:readonly string[],options:SpawnSyncOptionsWithStringEncoding)=>SpawnSyncReturns<string>;
 
@@ -97,19 +98,31 @@ export function candidateCommand(node:string,request:CandidateCommand,env:NodeJS
 /** An owned sampler must keep receiving events while a candidate runs.
  * Retain the same wire protocol, output budget and killed-child receipt. */
 export function candidateCommandAsync(node:string,request:CandidateCommand,env:NodeJS.ProcessEnv,options:AsyncCandidateOptions={},effects=liveAsyncCandidate):Promise<CandidateResult>{
+  return recordedCommandAsync(candidateLaunch(node,request,env,options),request.command[0]!,
+    {...options,groupDirectory:options.groupDirectory??join(request.run,'candidate-groups')},effects);
+}
+
+/** Payloads wait for the stdin request, granted only after their group's birth
+ * is durable. A read-only observer can use the same owner without a candidate environment. */
+export function recordedCommandAsync(launch:{program:string;args:string[];options:import('node:child_process').SpawnOptions;input:string},
+  name:string,options:RecordedOptions,effects=liveAsyncCandidate):Promise<CandidateResult>{
   options.signal?.throwIfAborted();
-  const launch=candidateLaunch(node,request,env,options);
-  let stop=()=>{},certify=()=>{},receipt:string|undefined,drained=false;
+  let stop=()=>{},certify=async()=>{},receipt:string|undefined,drained=false;
   const completed=new Promise<CandidateResult>(resolve=>{
     const child=effects.start(launch.program,launch.args,{...launch.options,detached:true});
     const captured:(Buffer[]|null)[]=child.stdio.map(stream=>stream?[]:null),sizes:number[]=[];
     let error:Error|undefined,overflow=false,cancelled=false,group:ReturnType<typeof ownedProcessGroup>;
     stop=()=>{
       if(cancelled)return;cancelled=true;
-      try{group?.signal('SIGTERM');}catch(cause){error??=cause as Error;}
+      try{group?.signal(options.stopSignal??'SIGTERM');}catch(cause){error??=cause as Error;}
       try{options.cancelled?.();}catch(cause){error??=cause as Error;}
     };
-    certify=()=>{if(drained)return;group?.assertEmpty();if(receipt)effects.remove(receipt);drained=true;};
+    certify=async()=>{
+      if(drained)return;
+      if(group&&options.stopSignal==='SIGKILL'&&cancelled)await waitForObservedGroupEmpty(group.observation);
+      if(drained)return;
+      group?.assertEmpty();if(receipt)effects.remove(receipt);drained=true;
+    };
     child.on('error',cause=>{error??=cause;});
     for(const index of [1,2,3]){
       const stream=child.stdio[index];
@@ -133,7 +146,7 @@ export function candidateCommandAsync(node:string,request:CandidateCommand,env:N
     try{
       group=effects.group(child);
       if(group){
-        const directory=options.groupDirectory??join(request.run,'candidate-groups');effects.mkdir(directory);
+        const directory=options.groupDirectory;effects.mkdir(directory);
         receipt=join(directory,effects.uuid()+'.json');effects.receipt(receipt,group.observation);
       }
     }catch(cause){
@@ -145,12 +158,14 @@ export function candidateCommandAsync(node:string,request:CandidateCommand,env:N
     options.signal?.addEventListener('abort',stop,{once:true});
     if(options.signal?.aborted)stop();
     child.stdin!.on('error',cause=>{error??=cause;});
-    child.stdin!.end(launch.input);
+    if(group&&!error&&!cancelled)child.stdin!.end(launch.input);
+    else child.stdin!.destroy();
   });
-  const unregister=registerCommandCloser('candidate command '+request.command[0],{cancel:()=>stop(),close:async()=>{await completed;certify();}});
-  return completed.then(result=>{
-    if(!options.retainDrain){certify();unregister();return result;}
-    return {...result,certifyDrain:()=>{certify();unregister();}};
+  const unregister=registerCommandCloser('candidate command '+name,{cancel:()=>stop(),close:async()=>{await completed;await certify();}});
+  return completed.then(async result=>{
+    const certifyDrain=async()=>{await certify();unregister();};
+    if(!options.retainDrain){await certifyDrain();return result;}
+    return {...result,certifyDrain};
   });
 }
 

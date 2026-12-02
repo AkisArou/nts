@@ -444,10 +444,19 @@ enters culprit search. If the search attributes that rise to a records commit
 carrying earlier fallback retirements, it holds and names the measured source
 for investigation.
 A full-check-owned culprit revert can restore only allowances that fell
-between the culprit's parent and the culprit. Each ratchet measures those
-revisions in its own private checkout at its owning rank. The full check
-reuses the measured census delta by culprit SHA. A revision from before the
-writer protocol grants zero allowance and is named if the check holds.
+between the culprit's parent and the culprit. The landing measures tooling
+diagnostics at both revisions in its private checkout, using the same current
+checker and project registry under one bounded job at landing rank. It measures
+even revisions without inventory writers. Each module in each recorded project
+can regain at most the count removed by the culprit and cannot exceed its
+parent's count. Withdrawal and deadline take effect after Git preparation
+completes. The read-only checker has a durable group receipt before it starts.
+The landing certifies its drain before releasing admission or reusing the
+checkout, including at restart. The landing's logs record both revisions, the
+checker identity, the measured inventories and elapsed time. An incomplete
+observation holds the revert and names the revision and step. The full check
+reuses the measured census delta by culprit SHA. The census allowance for a
+revision without its writer protocol is zero.
 
 Generated-output provenance owns a freshness check, not execution of the
 generator by the suites consuming its output. `unicode-freshness` checks the

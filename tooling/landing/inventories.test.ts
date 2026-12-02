@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { collectFullGateCensus, fullGateRetirements, restoreFullGateAllowances, runFullGateCensus } from "../gate/full-gate-census.ts";
 import { fullGateFamily } from "../gate/full-gate-record-family.ts";
@@ -9,44 +10,60 @@ import { emitInventory, INVENTORY_STEPS, type InventoryPolicy } from "../gate/la
 import { parseDelta } from "../records/delta.ts";
 import { createRecorder } from "../records/recorder-core.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
-import { TYPE_PROJECTS } from "../gate/tooling-type-projects.ts";
+import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
+import { generatedJavaScript } from "../gate/generated-javascript.ts";
+import { assertObservedGroupEmpty } from "../gate/process-group.ts";
+import { ownMemoryEnv } from "../gate/test-memory.ts";
+import { spawnTest, waitFor } from "../gate/test-wait.ts";
+import { TYPE_PROJECTS, typeProjectName } from "../gate/tooling-type-projects.ts";
 import { parseDiagnosticRecord, serializeDiagnosticRecord, TOOLING_PROJECT } from "../gate/tooling-type-records.ts";
 import { checkTypeInventory, checkTypeProjects, writeTypeProjectRecord } from "../gate/tooling-types.ts";
-import { advanceMain, committedInventory, commitMessage, commitParents, conflictedFiles, INVENTORY_PATHS, landingReplay } from "./git.ts";
-import { assertInventoryPublication, keepCheckedDiagnostics, landingInventoryPolicy, observationInventoryPolicy, observedTypes, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
-import { Queue } from "./queue.ts";
+import { advanceMain, committedInventory, commitMessage, commitParents, conflictedFiles, hasInventoryWriters, INVENTORY_PATHS, landingReplay } from "./git.ts";
+import { assertInventoryPublication, keepCheckedDiagnostics, landingInventoryPolicy, observeToolingTypes, prepareInventoryPolicy, publishInventories } from "./inventories.ts";
+import { liveQueueEffects, Queue } from "./queue.ts";
 import type { Ran } from "./run.ts";
 import { scratchRepo } from "./scratch-repo.ts";
+import { machineConfig, observeInventories, prepareTree, recoverInterruptedLanding } from "./service.ts";
+import { certifyCandidateGroups } from "./candidate-environment.ts";
+import { createWithdrawalWatch } from "./withdrawal-watch.ts";
+
+const SERVICE = new URL("./service.ts", import.meta.url);
+const COMMAND_ENTRY = new URL("../differential/command-entry/main.ts", import.meta.url);
+const QUEUE = new URL("./queue.ts", import.meta.url);
+const WITHDRAWAL_WATCH = new URL("./withdrawal-watch.ts", import.meta.url);
 
 const fallback = INVENTORY_PATHS["gate-inputs"], diagnostics = INVENTORY_PATHS["tooling-types"];
 const a = "unplaced/a.data", b = "unplaced/b.data";
 const first = "tooling/a.ts", second = "tooling/b.ts", kept = "tooling/keep.ts";
 const marker = "tooling/gate/landing-inventory-output.ts";
 const broken = 'export const value: number = "wrong";\n';
-const configBase = fileURLToPath(fileInput(new URL("../../tsconfig.base.json", import.meta.url)));
+const configBase = { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) } as const;
 
 function fallbackRecord(files: string[]): string {
   return JSON.stringify({ version: 2, files, policy: [] }, null, 2) + "\n";
 }
 
-function fixture(t: TestContext, writers = true) {
+function fixture(t: TestContext, writers = true, extra: Record<string, string> = {}, production = false) {
   const repo = scratchRepo(t, "landing-inventories"), git = { root: repo.root, env: repo.env };
+  const [baseConfig] = copyModuleClosure([configBase], repo.root);
+  repo.git(["add", "--", baseConfig!]);
   const fullCensus = () => collectFullGateCensus(repo.git(["ls-files", "unplaced"]).split("\n").filter(Boolean),
     () => ({ full: true, reasons: ["fixture has no reader"] }), []);
-  const types = () => checkTypeProjects(repo.root, [TYPE_PROJECTS[0]!]);
+  const types = () => checkTypeProjects(repo.root, TYPE_PROJECTS.filter(project => existsSync(join(repo.root, typeProjectName(project)))));
   repo.commit({
     [a]: "a\n", [b]: "b\n", [first]: broken, [second]: broken, [kept]: "export const kept = 1;\n",
     ...(writers ? { [marker]: "export {};\n" } : {}),
-    [TOOLING_PROJECT]: JSON.stringify({ extends: configBase, compilerOptions: {
+    [TOOLING_PROJECT]: JSON.stringify({ extends: "../" + baseConfig, compilerOptions: {
       rootDir: "..", types: [], allowJs: true, checkJs: true, noCheck: false, composite: false, incremental: false,
       declaration: false, declarationMap: false, emitDeclarationOnly: false, noEmit: true,
     }, include: ["**/*.ts"] }),
     [fallback]: fallbackRecord([a, b]), [diagnostics]: serializeDiagnosticRecord({ version: 2, projects: {} }),
+    ...extra,
   }, "inventory fixture");
   writeTypeProjectRecord(join(repo.root, diagnostics), types(), { version: 2, projects: {} }, true);
   const seed = readFileSync(join(repo.root, diagnostics), "utf8");
   const base = repo.commit({ [diagnostics]: seed }, "accept fixture allowances");
-  const queue = new Queue(join(repo.dir, "queue"));
+  const tree = join(repo.dir, "landing-tree");
   const measure = (policy: InventoryPolicy, run: string) => {
     const env = { ...repo.env, NTS_GATE_RUN_DIR: run };
     const type = checkTypeInventory(types(), parseDiagnosticRecord(JSON.parse(policy.baseline["tooling-types"]!)), policy.pendingTypes, policy.observe);
@@ -58,21 +75,37 @@ function fixture(t: TestContext, writers = true) {
     return repo.commit(edits, message);
   };
   const check = async (on: string, sha: string, run: string, by = "agent", first = false) => {
-    const entry = queue.submit(sha, { by, first });
+    const queue = new Queue(join(run, "queue"));
+    queue.submit(sha, { by, first });
+    const entry = queue.take()!;
     const replay = landingReplay(git, on, sha, null, () => {});
     assert.equal(replay.state, "check", JSON.stringify(replay));
     if (replay.state !== "check") throw Error("fixture did not replay");
-    const observed: string[] = [];
-    const policy = await prepareInventoryPolicy(git, on, entry, async revision => {
-      observed.push(revision);
-      const history = join(run, revision);
+    const observed: string[] = [], measurements: string[] = [];
+    const observe = (revision: string) => {
       repo.git(["switch", "-q", "--detach", revision]);
-      assert.deepEqual(measure(observationInventoryPolicy(git, revision), history), []);
+      const body = observeToolingTypes(repo.root);
       assert.equal(repo.git(["status", "--porcelain"]), "");
-      return observedTypes(green(history)).body;
+      observed.push(revision);
+      measurements.push(body);
+      return body;
+    };
+    const policy = await prepareInventoryPolicy(git, on, entry, async (parent, culprit) => {
+      if (!production) return { before: observe(parent), after: observe(culprit) };
+      const config = machineConfig(repo.root, () => { throw Error("fixture measures only the inventory"); }, () => {}, () => null);
+      const result = await observeInventories({ ...config, home: run, tree, target: join(run, "target"), env: ownMemoryEnv(join(run, "memory"), repo.env),
+        prepare: revision => prepareTree(repo.root, tree, revision, repo.env) }, queue, entry, on, parent, culprit);
+      assert.equal(result.audit.owner.commit, on);
+      assert.deepEqual([result.audit.parent, result.audit.culprit], [parent, culprit]);
+      assert.equal(repo.git(["rev-parse", "HEAD"], tree), culprit);
+      assert.deepEqual(readdirSync(join(queue.checking()!.run!, "candidate-groups")), []);
+      assert.deepEqual(JSON.parse(readFileSync(join(queue.checking()!.run!, "tooling-types-observations.json"), "utf8")), result.audit);
+      observed.push(...result.audit.endpoints.map(row => row.revision));
+      measurements.push(result.before, result.after);
+      return result;
     });
     repo.git(["switch", "-q", "--detach", replay.tip]);
-    return { problems: measure(policy, run), candidate: replay.tip, observed };
+    return { problems: measure(policy, run), candidate: replay.tip, observed, measurements, allowance: policy.baseline["tooling-types"]! };
   };
   return { repo, git, types, fullCensus, base, seed, start, check, measure };
 }
@@ -204,6 +237,350 @@ test("an owned revert of the middle commit restores just its measured allowances
   assert.deepEqual(parseDiagnosticRecord(JSON.parse(committedInventory(git, publication.tip, diagnostics))).projects[TOOLING_PROJECT]?.counts, { [first]: 1 });
 });
 
+function historicalFixture(t: TestContext) {
+  const bindingsProject = typeProjectName(TYPE_PROJECTS[1]!);
+  const internal = "runtime/node/internal/bindings.node.mjs", processBinding = "runtime/node/process/bindings.node.mjs";
+  // The nextTick hunks in 229fc6ce86 and e00c276d32, with unrelated bindings omitted.
+  const oldInternal = "globalThis.nts_next_tick = (callback, args) => { process.nextTick(callback, ...(args ?? [])); };\n";
+  const newInternal = "globalThis.nts_next_tick = (callback) => { process.nextTick(callback); };\n";
+  const internalHeader = "/** @type {{ nextTick(callback: unknown, ...args: unknown[]): void }} */\nconst process = { nextTick() {} };\n";
+  const oldProcess = `globalThis.nts_next_tick = (callback, args) => {
+  plainNextTick((...received) => {
+    try { callback(...received); }
+    catch (e) { if (!globalThis.process?._fatalException?.(e)) throw e; }
+  }, args);
+};
+`;
+  const newProcess = `globalThis.nts_next_tick = (callback) => {
+  plainNextTick(() => {
+    try { callback(); }
+    catch (e) { if (!globalThis.process?._fatalException?.(e)) throw e; }
+  });
+};
+`;
+  const processHeader = 'import "../internal/bindings.node.mjs";\nconst plainNextTick = globalThis.nts_next_tick;\n';
+  const f = fixture(t, false, {
+    [bindingsProject]: JSON.stringify({ compilerOptions: { strict: true, noEmit: true, allowJs: true, checkJs: true, types: [] }, include: ["**/bindings.node.mjs"] }),
+    [internal]: internalHeader + oldInternal, [processBinding]: processHeader + oldProcess,
+  }, true);
+  const { repo, git, base: parent, types } = f;
+  const culprit = repo.commit({ [internal]: internalHeader + newInternal, [processBinding]: processHeader + newProcess }, "use managed nextTick closures");
+  assert.equal(hasInventoryWriters(git, parent), false);
+  assert.equal(hasInventoryWriters(git, culprit), false);
+  const record = join(repo.root, diagnostics);
+  writeTypeProjectRecord(record, types(), parseDiagnosticRecord(JSON.parse(readFileSync(record, "utf8"))));
+  const tip = repo.commit({ [diagnostics]: readFileSync(record, "utf8"), [marker]: "export {};\n" }, "publish the measured diagnostic limits");
+  const revertRef = "refs/full-check/reverts/" + culprit.slice(0, 12);
+  repo.git(["switch", "-q", "-c", "controller-revert", tip]);
+  repo.git(["revert", "--no-edit", culprit]);
+  const revert = repo.git(["rev-parse", "HEAD"]);
+  return { ...f, parent, culprit, tip, revert, revertRef, bindingsProject, internal, processBinding, internalHeader, processHeader, oldInternal, oldProcess };
+}
+
+test("the 4772ee2731 revert restores only the diagnostics removed by its pre-writer culprit", async t => {
+  const { repo, git, parent, culprit, tip, revert, revertRef, bindingsProject, internal, processBinding, internalHeader, processHeader, oldInternal, oldProcess, start, check } = historicalFixture(t);
+  const unowned = await check(tip, revert, join(repo.dir, "unowned"), "full-check", true);
+  assert.deepEqual(unowned.observed, []);
+  assert.equal(unowned.problems.length, 2);
+
+  repo.git(["update-ref", revertRef, revert]);
+  const exact = await check(tip, revert, join(repo.dir, "exact"), "full-check", true);
+  assert.deepEqual(exact.observed, [parent, culprit]);
+  const counts = (body: string) => parseDiagnosticRecord(JSON.parse(body)).projects[bindingsProject]!.counts;
+  const before = counts(exact.measurements[0]!), after = counts(exact.measurements[1]!);
+  assert.equal(before[internal]! - after[internal]!, 1);
+  assert.equal(before[processBinding]! - after[processBinding]!, 2);
+  assert.deepEqual(counts(exact.allowance), before);
+  assert.deepEqual(exact.problems, []);
+
+  const extra = 'export const extra = missing;\n';
+  const message = commitMessage(git, revert);
+  const excess = start(tip, "excess-revert", { [internal]: internalHeader + oldInternal + extra, [processBinding]: processHeader + oldProcess }, message);
+  repo.git(["update-ref", revertRef, excess]);
+  assert.deepEqual((await check(tip, excess, join(repo.dir, "excess"), "full-check", true)).problems, [
+    `${bindingsProject}: ${internal}: strict diagnostics rose from ${before[internal]} to ${before[internal]! + 1}`,
+  ]);
+
+  const tightened = parseDiagnosticRecord(JSON.parse(committedInventory(git, tip, diagnostics)));
+  tightened.projects[bindingsProject]!.counts[internal] = after[internal]! - 1;
+  const tightenedTip = start(tip, "tightened-limits", { [diagnostics]: serializeDiagnosticRecord(tightened) });
+  repo.git(["update-ref", revertRef, revert]);
+  const tighter = await check(tightenedTip, revert, join(repo.dir, "tightened"), "full-check", true);
+  assert.deepEqual(tighter.problems, [
+    `${bindingsProject}: ${internal}: strict diagnostics rose from ${before[internal]! - 1} to ${before[internal]}`,
+  ]);
+});
+
+function observationProcess(t: TestContext, f: ReturnType<typeof historicalFixture>, checkerFifo?: string, withdrawAfterRestart = false) {
+  const { repo, tip, parent, culprit, revert } = f;
+  const tree = join(repo.dir, "control-tree"), home = join(repo.dir, "control-landing");
+  const queue = new Queue(home);
+  const entry = queue.submit(revert, { by: "full-check", first: true });
+  queue.take();
+  const driver = join(repo.dir, "observe.mjs");
+  writeFileSync(driver, generatedJavaScript(`
+    import { renameSync, symlinkSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { runAsCommand } from ${JSON.stringify(COMMAND_ENTRY.href)};
+    import { machineConfig, observeInventories, prepareTree } from ${JSON.stringify(SERVICE.href)};
+    import { Queue } from ${JSON.stringify(QUEUE.href)};
+    import { createWithdrawalWatch, WithdrawalRequested } from ${JSON.stringify(WITHDRAWAL_WATCH.href)};
+
+    runAsCommand(import.meta.url, async () => {
+      const [root, tree, home, tip, parent, culprit, fifo, withdrawAfterRestart] = process.argv.slice(2);
+      const queue = new Queue(home), entry = queue.checking();
+      const watch = withdrawAfterRestart ? undefined : createWithdrawalWatch(queue, error => { throw error; });
+      const cancellation = watch?.entry(entry.id);
+      const config = machineConfig(root, () => { throw Error('unexpected selection'); }, () => {}, () => null);
+      try {
+        await observeInventories({ ...config, home, tree, target: join(home, 'target'), prepare(revision) {
+          prepareTree(root, tree, revision);
+          if (fifo && revision === parent) {
+            const project = join(tree, ${JSON.stringify(TOOLING_PROJECT)});
+            renameSync(project, project + '.original');
+            symlinkSync(fifo, project);
+          }
+        } }, queue, entry, tip, parent, culprit, cancellation && { ...cancellation, hold: reason => console.error(reason) });
+        throw Error('observation finished without cancellation');
+      } catch (error) {
+        if (!(error instanceof WithdrawalRequested)) throw error;
+        process.stdout.write(error.message);
+      } finally { cancellation?.close(); watch?.close(); }
+    });
+  `));
+  return { tree, queue, entry, start() {
+    const child = spawn(process.execPath, [driver, repo.root, tree, home, tip, parent, culprit, checkerFifo ?? "", ...(withdrawAfterRestart ? ["withdraw-after-restart"] : [])], {
+      env: ownMemoryEnv(join(home, "memory"), repo.env), stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", part => { stdout += part; });
+    child.stderr.setEncoding("utf8").on("data", part => { stderr += part; });
+    const ended = once(child, "close").then(([status, signal]) => ({ status, signal, stdout, stderr }));
+    const stopped = () => child.exitCode !== null || child.signalCode !== null ? `observer service stopped: ${stderr}` : undefined;
+    t.after(async () => { if (!stopped()) child.kill("SIGTERM"); await ended; });
+    return { child, ended, stopped };
+  } };
+}
+
+function makeFifo(path: string, env: NodeJS.ProcessEnv): void {
+  const result = spawnTest("mkfifo", [path], { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+async function fifoWriter(path: string, stopped: () => string | undefined): Promise<number> {
+  let fd: number | undefined;
+  await waitFor("the controlled tool to open its FIFO", () => {
+    try { fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENXIO") return false; throw error; }
+  }, { stopped });
+  return fd!;
+}
+
+test("withdrawal lets a historical Git checkout finish with its index lock held", async t => {
+  const f = historicalFixture(t), { repo } = f;
+  const { tree, queue, entry, start } = observationProcess(t, f);
+  prepareTree(repo.root, tree, f.tip, repo.env);
+  const release = join(repo.dir, "checkout-release"), attributes = join(repo.dir, "attributes");
+  makeFifo(release, repo.env);
+  writeFileSync(attributes, `${f.internal} filter=inventory-barrier\n`);
+  repo.git(["config", "core.attributesFile", attributes], tree);
+  repo.git(["config", "filter.inventory-barrier.smudge", `sh -c 'cat "$1" >/dev/null && cat' sh "${release}"`], tree);
+  repo.git(["config", "filter.inventory-barrier.required", "true"], tree);
+  const indexLock = repo.git(["rev-parse", "--path-format=absolute", "--git-path", "index.lock"], tree);
+  const { ended, stopped } = start();
+  const releaseFd = await fifoWriter(release, stopped);
+  try {
+    assert.equal(existsSync(indexLock), true, "Git owns the checkout index lock at withdrawal");
+    assert.equal(queue.withdraw(entry.id), "requested");
+  } finally { closeSync(releaseFd); }
+  const result = await ended;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /withdrawal requested/);
+  assert.equal(repo.git(["rev-parse", "HEAD"], tree), f.parent, "the historical checkout completed");
+  assert.equal(existsSync(indexLock), false);
+  const run = queue.checking()!.run!;
+  assert.equal(existsSync(join(run, "candidate-groups")), false, "withdrawal fenced checker launch");
+  repo.git(["config", "--unset", "core.attributesFile"], tree);
+  prepareTree(repo.root, tree, f.culprit, repo.env);
+  assert.equal(repo.git(["rev-parse", "HEAD"], tree), f.culprit);
+});
+
+for (const withdraw of [false, true]) test(withdraw
+  ? "retry followed by withdrawal cannot requeue a retained historical observation"
+  : "a main-process SIGHUP joins and certifies the historical checker before checkout reuse", async t => {
+  const f = historicalFixture(t), { repo } = f;
+  const checkerFifo = join(repo.dir, "checker-config");
+  makeFifo(checkerFifo, repo.env);
+  // The withdrawal arm models a restarted service inspecting a live receipt.
+  // Only that service consumes the marker, once the old checker has drained.
+  const { tree, queue, entry, start } = observationProcess(t, f, checkerFifo, withdraw);
+  const { child, ended, stopped } = start();
+  const writer = await fifoWriter(checkerFifo, stopped);
+  const groups = join(queue.checking()!.run!, "candidate-groups");
+  const config = machineConfig(repo.root, () => { throw Error("fixture measures only the inventory"); }, () => {}, () => null);
+  const recovery = { ...config, home: queue.home, tree, env: repo.env };
+  const watch = createWithdrawalWatch(queue, error => { throw error; });
+  const recover = () => recoverInterruptedLanding(recovery, queue, watch, reason => { throw Error(reason); });
+  const copies = () => queue.waiting().filter(row => row.id === entry.id).length + Number(queue.checking()?.id === entry.id);
+  try {
+    const [receipt] = readdirSync(groups);
+    const birth: unknown = JSON.parse(readFileSync(join(groups, receipt!), "utf8"));
+    assert.throws(() => certifyCandidateGroups(groups), /has not drained: live member/);
+    const held = await recover();
+    assert.ok(held);
+    assert.equal(held.state, "held");
+    assert.match(held.message, /cannot certify recovered tooling-types observation/);
+    assert.equal(queue.checking()?.id, entry.id, "a live receipt retains checkout ownership after restart");
+    assert.equal(copies(), 1);
+    const heldRows = queue.held();
+    const heldResult = queue.result(entry.id);
+    assert.throws(() => queue.retry(entry.id), { message: `still checking under ${entry.id}; its check cannot be retried` });
+    assert.deepEqual(queue.held(), heldRows);
+    assert.deepEqual(queue.result(entry.id), heldResult);
+    assert.equal(copies(), 1);
+    if (withdraw) {
+      assert.equal(queue.withdraw(entry.id), "requested");
+      assert.equal((await recover())?.state, "held", "withdrawal waits for the recorded checker");
+      assert.equal(queue.withdrawRequested(entry.id), true);
+      assert.equal(copies(), 1);
+    }
+    assert.equal(child.kill("SIGHUP"), true);
+    const result = await ended;
+    assert.equal(result.status, 129, result.stderr);
+    assertObservedGroupEmpty(birth);
+    assert.deepEqual(readdirSync(groups), [], "shutdown removed the receipt only after certification");
+    const recovered = await recover();
+    assert.equal(queue.checking(), null, "recovery unlocked the checkout after certification");
+    assert.deepEqual(queue.held(), []);
+    assert.throws(() => queue.retry(entry.id), /no held change/);
+    assert.equal(copies(), withdraw ? 0 : 1);
+    if (withdraw) {
+      assert.equal(recovered?.state, "withdrawn");
+      assert.equal(queue.result(entry.id)?.state, "withdrawn");
+      assert.equal(queue.withdrawRequested(entry.id), false);
+      assert.equal(queue.take(), null, "withdrawal left no waiting copy for the service to take");
+    } else {
+      assert.equal(recovered, null);
+      assert.equal(queue.take()?.id, entry.id);
+      assert.equal(copies(), 1);
+    }
+  } finally { watch.close(); closeSync(writer); }
+  assert.equal(repo.git(["rev-parse", "HEAD"], tree), f.parent, "shutdown started no second endpoint");
+  prepareTree(repo.root, tree, f.culprit, repo.env);
+  assert.equal(repo.git(["rev-parse", "HEAD"], tree), f.culprit);
+});
+
+async function interruptQueueWrite(home: string, sequence: string[], at: number,
+  advance: (queue: Queue) => unknown, now = liveQueueEffects.now) {
+  const cut = Error("interrupted after " + sequence[at]), observed: string[] = [];
+  const updated = (action: string, path: string) => {
+    const record = dirname(path) === home ? basename(path) : basename(dirname(path));
+    observed.push(`${action} ${record}`);
+    if (observed.length === at + 1) throw cut;
+  };
+  const fault = new Queue(home, { ...liveQueueEffects, now,
+    record(path, value, lock) { liveQueueEffects.record(path, value, lock); updated("write", path); },
+    remove(path, lock) {
+      const present = existsSync(path);
+      liveQueueEffects.remove(path, lock);
+      if (present) updated("unlink", path);
+    },
+  });
+  await assert.rejects(async () => advance(fault), error => error === cut);
+  assert.deepEqual(observed, sequence.slice(0, at + 1));
+}
+
+test("withdrawal survives every durable write boundary of a recovered observation", async t => {
+  const { repo, tip, revert, culprit } = historicalFixture(t);
+  const config = machineConfig(repo.root, () => { throw Error("fixture measures only recovery"); }, () => {}, () => null);
+  const requeue = ["write queue", "unlink held", "unlink checking.json"];
+  const answer = ["write results", "unlink queue", "unlink held", "unlink withdraw", "unlink checking.json"];
+  const recover = async (queue: Queue) => {
+    const watch = createWithdrawalWatch(queue, error => { throw error; });
+    try { return await recoverInterruptedLanding({ ...config, home: queue.home, env: repo.env }, queue, watch, reason => { throw Error(reason); }); }
+    finally { watch.close(); }
+  };
+  const finish = async (home: string, id: string, next: string) => {
+    const restarted = new Queue(home), before = restarted.result(id);
+    await recover(restarted);
+    const copies = [...restarted.waiting(), ...restarted.held(), restarted.checking()].filter(row => row?.id === id);
+    assert.deepEqual(copies, []);
+    const answers = restarted.results().filter(row => row.id === id);
+    assert.equal(answers.length, 1);
+    assert.equal(answers[0]!.state, "withdrawn");
+    if (before?.state === "withdrawn") assert.deepEqual(answers[0], before, "recovery preserves the durable answer");
+    assert.equal(restarted.withdrawRequested(id), false);
+    assert.equal(restarted.take()?.id, next);
+    assert.equal(restarted.take(), null);
+  };
+  for (const [phase, writes] of [["requeue", requeue], ["answer", answer]] as const) {
+    for (const [index, boundary] of writes.entries()) await t.test(`${phase} after ${boundary}`, async () => {
+      const home = join(repo.dir, phase, String(index));
+      const queue = new Queue(home);
+      const entry = queue.submit(revert, { by: "full-check", first: true });
+      const next = queue.submit(culprit);
+      queue.take();
+      const run = join(home, "runs", "inventory-revert-drained");
+      mkdirSync(join(run, "candidate-groups"), { recursive: true });
+      const checking = queue.update({ base: tip, tip: revert, run });
+      queue.answer(checking, { state: "held", message: "fixture observer was retained", run }, { retainChecking: true });
+
+      await interruptQueueWrite(home, requeue, phase === "requeue" ? index : 0, recover);
+      const reopened = new Queue(home);
+      assert.equal(reopened.withdraw(entry.id), reopened.checking() ? "requested" : "withdrawn");
+      if (phase === "answer") await interruptQueueWrite(home, answer, index, recover);
+      await finish(home, entry.id, next.id);
+    });
+  }
+  for (const origin of ["take", "retry"] as const) await t.test(`alternate waiting key after interrupted ${origin}`, async () => {
+    const home = join(repo.dir, "alternate", origin);
+    let stamp = "2026-01-01T00:00:00.000Z";
+    const now = () => stamp;
+    const queue = new Queue(home, { ...liveQueueEffects, now });
+    const entry = queue.submit(revert, origin === "retry" ? { by: "full-check", first: true } : {});
+    stamp = "2026-01-01T00:00:01.000Z";
+    const next = queue.submit(revert);
+    if (origin === "take") {
+      await interruptQueueWrite(home, ["write checking.json"], 0, fault => fault.take(), now);
+      await recover(new Queue(home));
+    } else {
+      queue.answer(queue.take()!, { state: "held", message: "fixture revert awaiting retry" });
+      await interruptQueueWrite(home, ["write queue"], 0, fault => fault.retry(entry.id), now);
+      stamp = "2026-01-01T00:00:02.000Z";
+      queue.retry(entry.id);
+    }
+    const checked = queue.take()!;
+    assert.equal(checked.id, entry.id);
+    const alternate = queue.waiting().filter(row => row.id === entry.id);
+    assert.equal(alternate.length, 1);
+    assert.notDeepEqual([alternate[0]!.first, alternate[0]!.queued_at], [checked.first, checked.queued_at]);
+    assert.equal(queue.withdraw(entry.id), "requested");
+    await interruptQueueWrite(home, answer, 0, recover);
+    await finish(home, entry.id, next.id);
+  });
+  for (const [name, invalid] of [["malformed JSON", "{"], ["missing ID", '{"version":1}']] as const) {
+    await t.test(`withdrawal refuses a waiting record with ${name}`, async () => {
+      const home = join(repo.dir, "unreadable", name), queue = new Queue(home);
+      const entry = queue.submit(revert, { first: true }), next = queue.submit(revert);
+      await interruptQueueWrite(home, ["write checking.json"], 0, fault => fault.take());
+      assert.equal(queue.checking()?.id, entry.id);
+      const directory = join(home, "queue");
+      const file = join(directory, readdirSync(directory).find(path => path.endsWith(`${entry.id}.json`))!);
+      const original = readFileSync(file, "utf8");
+      writeFileSync(file, invalid);
+      assert.equal(queue.withdraw(entry.id), "requested");
+      const marker = queue.withdrawalMarker(entry.id);
+      await assert.rejects(recover(queue), { message: `cannot read waiting submission ID from ${file}` });
+      assert.equal(readFileSync(file, "utf8"), invalid);
+      assert.equal(queue.checking()?.id, entry.id);
+      assert.equal(queue.withdrawalMarker(entry.id), marker);
+      assert.equal(queue.result(entry.id), null);
+      writeFileSync(file, original);
+      await finish(home, entry.id, next.id);
+    });
+  }
+});
+
 test("altered writer bytes or a different published tree cannot satisfy the publication binding", async t => {
   const { repo, git, base, start, check } = fixture(t);
   const submission = start(base, "retire-for-binding", { [a]: null, [first]: null });
@@ -237,7 +614,7 @@ test("a full-check records submission can nominate a pending type row for fresh 
   assert.equal(committedInventory(git, tip, diagnostics), seed, "the landing measures the nomination afresh");
 });
 
-test("a full-check revert of the inventory rollout needs no historical allowance or new writer", async t => {
+test("a full-check revert of the inventory rollout keeps the accepted diagnostic bytes", async t => {
   const { repo, git, base, start, check } = fixture(t, false);
   const rollout = start(base, "rollout", { [marker]: "export {};\n" });
   assert.equal(advanceMain(git, base, rollout).ok, true);
@@ -247,6 +624,6 @@ test("a full-check revert of the inventory rollout needs no historical allowance
   repo.git(["update-ref", "refs/full-check/reverts/" + rollout.slice(0,12), revert]);
   const result = await check(rollout, revert, join(repo.dir, "legacy-revert"), "full-check", true);
   assert.deepEqual(result.problems, []);
-  assert.deepEqual(result.observed, []);
+  assert.deepEqual(result.observed, [base, rollout]);
   assert.equal(keepCheckedDiagnostics(git, result.candidate, rollout).tip, result.candidate);
 });

@@ -95,7 +95,7 @@ export type QueueEffects = {
 };
 type Placement = { branch?: string | null; tree?: string | null; first?: boolean; by?: string; note?: string };
 
-const liveQueueEffects: QueueEffects = {
+export const liveQueueEffects: Readonly<QueueEffects> = {
   mkdir: path => mkdirSync(path, { recursive: true }),
   mutate: withStateLock,
   record: (path, value, lock) => versionedRecord(path, 1, value, lock),
@@ -141,12 +141,25 @@ export class Queue {
     const first = options.first === true;
     const entry: Entry = { version: 1, id: `${sha.slice(0, 12)}-${this.effects.uuid().slice(0, 8)}`, sha, branch: options.branch ?? null,
       tree: options.tree ?? null, first, submitted_at: this.effects.now(), by: options.by ?? "agent", ...(options.note ? { note: options.note } : {}) };
-    this.record(this.path("queue", `${this.key(entry)}.json`), entry);
+    this.record(this.waitingPath(entry), entry);
     return entry;
   }
   // `0-` sorts ahead of `1-`; among equals, by time and then id.
   private key(entry: Entry): string {
     return `${entry.first ? 0 : 1}-${String(Date.parse(entry.queued_at ?? entry.submitted_at)).padStart(15, "0")}-${entry.id}`;
+  }
+  private waitingPath(entry: Entry): string {
+    return this.path("queue", `${this.key(entry)}.json`);
+  }
+
+  private checkedWithdrawalPaths(entry: Checking): string[] {
+    // Ordering keys can change while a submission's ID remains the same.
+    const waiting = this.effects.files(this.path("queue")).map(name => this.path("queue", name)).filter(path => {
+      const owner = this.effects.readJson<Entry>(path);
+      if (typeof owner?.id !== "string" || !owner.id) throw Error(`cannot read waiting submission ID from ${path}`);
+      return owner.id === entry.id;
+    });
+    return [...waiting, this.path("held", `${entry.id}.json`), this.path("withdraw", entry.id), this.path("checking.json")];
   }
 
   /** The changes waiting, in the order they will be checked. */
@@ -183,9 +196,20 @@ export class Queue {
     return this.mutate(()=>{
       const current = this.checking();
       if (!current) return null;
+      if (this.result(current.id)?.state === "withdrawn") {
+        // A crash after the marker unlink leaves checking as the cleanup owner.
+        // The durable answer still forbids a replay of this check.
+        const cleanup = this.checkedWithdrawalPaths(current);
+        for (const path of cleanup) this.effects.assertWritable(path);
+        for (const path of cleanup) this.remove(path);
+        return null;
+      }
       const entry=entryOf(current);
       const again: Entry = { ...entry, first: true };
-      this.record(this.path("queue", `${this.key(again)}.json`), again);
+      const held = this.path("held", `${entry.id}.json`);
+      this.effects.assertWritable(held);
+      this.record(this.waitingPath(again), again);
+      this.remove(held);
       this.remove(this.path("checking.json"));
       return again;
     });
@@ -198,12 +222,26 @@ export class Queue {
       // Validate every existing destination before publishing any part of a
       // transition; an incompatible checking/held record cannot leave an answer.
       const checking=this.checking();
-      for(const path of [this.path("results",`${entry.id}.json`),this.path("withdraw",entry.id),
-        this.path("held",`${entry.id}.json`)])this.effects.assertWritable(path);
+      const cleanup = result.state === "withdrawn" && checking?.id === entry.id ? this.checkedWithdrawalPaths(checking) : undefined;
+      const destinations = cleanup ?? [this.path("withdraw", entry.id), this.path("held", `${entry.id}.json`)];
+      for (const path of [this.path("results", `${entry.id}.json`), ...destinations]) this.effects.assertWritable(path);
+      if (cleanup) {
+        const prior = this.result(entry.id);
+        if (prior?.state === "withdrawn") {
+          for (const path of cleanup) this.remove(path);
+          return prior;
+        }
+      }
       const history = entryOf(checking?.id === entry.id ? checking : entry);
       const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result,answerNonce:this.effects.uuid(),
         submitted_at: history.submitted_at, first_checking_at: history.first_checking_at ?? null, selected_at: history.selected_at ?? null };
       this.record(this.path("results", `${entry.id}.json`), full);
+      if (cleanup) {
+        // Retire the marker while checking still owns cleanup. After a crash,
+        // requeue can finish this sequence from the durable answer alone.
+        for (const path of cleanup) this.remove(path);
+        return full;
+      }
       if (result.state === "held") this.record(this.path("held", `${entry.id}.json`), history);
       else this.remove(this.path("held",`${entry.id}.json`));
       if (checking?.id === entry.id&&!options.retainChecking) this.remove(this.path("checking.json"));
@@ -227,8 +265,9 @@ export class Queue {
       const entry = this.effects.readJson<Entry>(this.path("held", `${id}.json`));
       if (!entry) throw new Error(`no held change ${id}`);
       if(this.withdrawRequested(id))throw Error(`withdrawal of ${id} has not drained; its check cannot be retried`);
+      if (this.checking()?.id === id) throw Error(`still checking under ${id}; its check cannot be retried`);
       const again: Entry = { ...entryOf(entry), first: true, queued_at: this.effects.now() };
-      this.record(this.path("queue", `${this.key(again)}.json`), again);
+      this.record(this.waitingPath(again), again);
       this.remove(this.path("held", `${id}.json`));
       return again;
     });
@@ -239,7 +278,7 @@ export class Queue {
       const held=this.effects.readJson<Entry>(this.path('held',`${id}.json`)),answer=this.result(id);
       if(!held||answer?.state!=='held'||!answer.answerNonce||answer.answerNonce!==answerNonce||!answer.diskHold||this.withdrawRequested(id))return null;
       const entry=entryOf(held);
-      this.record(this.path('queue',`${this.key(entry)}.json`),entry);
+      this.record(this.waitingPath(entry),entry);
       this.remove(this.path('held',`${id}.json`));
       return entry;
     });

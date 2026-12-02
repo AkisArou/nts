@@ -1,8 +1,10 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkedInventoryOutput, inventoryDigest, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
+import { TYPE_PROJECTS, typeProjectName } from "../gate/tooling-type-projects.ts";
 import { parseDiagnosticRecord, serializeDiagnosticRecord } from "../gate/tooling-type-records.ts";
-import { changedPaths, committedInventory, commitMessage, commitParents, fullCheckOwns, hasInventoryWriters, INVENTORY_PATHS, inventoryCommit,
+import { checkTypeInventory, checkTypeProjects } from "../gate/tooling-types.ts";
+import { changedPaths, committedInventory, commitMessage, commitParents, fullCheckOwns, INVENTORY_PATHS, inventoryCommit,
   isAncestor, revParse, type Git } from "./git.ts";
 import type { Entry } from "./queue.ts";
 import type { Ran } from "./run.ts";
@@ -20,8 +22,9 @@ function revertAllowances(baseline: string, before: string, after: string): stri
     const current = currentTypes.projects[name], lowered = afterTypes.projects[name];
     if (!current || !lowered) continue;
     for (const [file, count] of Object.entries(prior.counts)) {
-      if (count <= (lowered.counts[file] ?? 0) || count <= (current.counts[file] ?? 0)) continue;
-      current.counts[file] = count;
+      const restored = count - (lowered.counts[file] ?? 0), accepted = current.counts[file] ?? 0;
+      if (restored <= 0 || count <= accepted) continue;
+      current.counts[file] = Math.min(count, accepted + restored);
       if (!current.modules.includes(file)) current.modules.push(file);
     }
   }
@@ -43,8 +46,12 @@ export function landingInventoryPolicy(git: Git, base: string, entry?: Entry): I
   return { baseline: { "tooling-types": baseline }, pendingTypes, emit: entry !== undefined };
 }
 
-export function observationInventoryPolicy(git: Git, revision: string): InventoryPolicy {
-  return { baseline: { "tooling-types": typesAt(git, revision) }, emit: true, observe: true };
+/** Use this checker's project registry against the historical root's inputs. */
+export function observeToolingTypes(root: string): string {
+  const definitions = TYPE_PROJECTS.filter(project => lstatSync(join(root, typeProjectName(project)), { throwIfNoEntry: false }) !== undefined);
+  const observation = checkTypeInventory(checkTypeProjects(root, definitions), { version: 2, projects: {} }, [], true);
+  if (observation.body === undefined) throw Error(observation.problems.join("\n"));
+  return observation.body;
 }
 
 export function ownedCulprit(git: Git, base: string, entry: Entry): string | undefined {
@@ -53,15 +60,13 @@ export function ownedCulprit(git: Git, base: string, entry: Entry): string | und
   return culprit && fullCheckOwns(git, "reverts", culprit, entry.sha) && isAncestor(git, culprit, base) ? culprit : undefined;
 }
 
-export async function prepareInventoryPolicy(git: Git, base: string, entry: Entry, observe: (revision: string) => Promise<string>): Promise<InventoryPolicy> {
+export async function prepareInventoryPolicy(git: Git, base: string, entry: Entry,
+  observe: (parent: string, culprit: string) => Promise<{ before: string; after: string }>): Promise<InventoryPolicy> {
   const policy = landingInventoryPolicy(git, base, entry);
   const culprit = ownedCulprit(git, base, entry);
   if (!culprit) return policy;
   const parent = revParse(git, culprit + "^");
-  const unavailable = [parent, culprit].find(revision => !hasInventoryWriters(git, revision));
-  if (unavailable) return { ...policy, unavailableRevert: `${unavailable.slice(0,12)} predates the inventory writers and grants no diagnostic allowance` };
-  const before = await observe(parent);
-  const after = await observe(culprit);
+  const { before, after } = await observe(parent, culprit);
   policy.baseline["tooling-types"] = revertAllowances(policy.baseline["tooling-types"]!, before, after);
   return policy;
 }
