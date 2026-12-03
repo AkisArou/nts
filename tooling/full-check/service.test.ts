@@ -14,11 +14,13 @@ import {censusReport} from "./census-log-fixture.ts";
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
+import fs, {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 import {test, type TestContext} from "node:test";
-import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
+import {applyEveryRow, assertMessage, checkoutIn, fakeGate, publishEveryRun as publishFixtureRun, recording, repository as diskRepository, stubBench as fixtureBench, stubQueue, stubUnits, type FakeGate, type Repository, type StubQueue, type StubUnits} from "./repository-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
+import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
@@ -31,7 +33,7 @@ import type {CandidateCommand} from "../landing/candidate-environment.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, type Gh} from "./revert.ts";
-import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part} from "./state.ts";
+import {emptyState, probeKey, readCount, readState, writeState, newTask, type CountRecord, type Part, type State} from "./state.ts";
 import {BENCH_UNIT, lowPriority, recordsUnitName} from "./unit.ts";
 import {GateResource} from "../gate/gate-resource.ts";
 import {collectFullGateCensus, FULL_GATE_RECORD, fullGateProblems, parseFullGateRecord} from "../gate/full-gate-census.ts";
@@ -46,6 +48,8 @@ import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
+import { answerOf, landingQueue, type LandingQueue } from "./queue.ts";
+import { Queue, SERVICE_UNIT, liveQueueEffects } from "../landing/queue.ts";
 import {waiterOrder,type Waiter} from '../gate/live-admission.ts';
 import { waitFor } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
@@ -53,12 +57,14 @@ import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
-import { systemdUnits, writeOutcome } from "./background.ts";
+import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
 import {snapshotOf} from './counts.ts';
 import {COUNT_BACKENDS,readSnapshots,storedRevisions,writeSnapshots} from '../records/native-counts.ts';
+
+const originalRenameSync = fs.renameSync;
 
 type Harness = Effects & {
   lines: string[]; queue: StubQueue; submitted: StubQueue["submitted"]; withdrawn: string[]; told: { n: number; comment: string }[]; units: StubUnits;
@@ -134,6 +140,42 @@ function measuredInline(fx: Harness, code: string): Harness {
   };
   return fx;
 }
+
+for (const moved of [false, true]) test(`a benchmark replacement accepted before a stop is adopted on ${moved ? "moved" : "unchanged"} main`, async t => {
+  const { repo, fx, at, queue, entry, commit } = await heldBenchmarkFixture(t, moved ? undefined : diskRepository(t));
+  const base = repo.commit({ "main.txt": "replacement base" }, "main before replacement");
+  const ref = `refs/full-check/benchmarks/${commit.slice(0, 12)}`;
+  const effect: LandingQueue = fx.queue, submit = effect.submit;
+  const accepted = Promise.withResolvers<string>();
+  effect.submit = (sha, options) => {
+    submit(sha, options);
+    accepted.resolve(sha);
+    // The accepted entry is durable, but the stopped controller never receives the return.
+    return new Promise(() => {});
+  };
+  const stopped = cycle(fx);
+  const submitted = await Promise.race([accepted.promise, stopped.then(() => assert.fail("the queue never accepted the replacement"))]);
+  const saved = readState(repo.layout.state).bench_publication?.prepared;
+  assert.equal(queue.waiting().length, 1);
+  assert.equal(queue.result(entry.id)?.state, "withdrawn");
+  if (!moved) {
+    assert.equal(repo.git.commit(ref), submitted);
+    repo.git.run(["gc", "--prune=now"]);
+    assert.equal(repo.git.commit(submitted), submitted, "the ref keeps the rendered commit through Git GC");
+  }
+  effect.submit = submit;
+  if (moved) repo.commit({ "main.txt": "main moved" }, "main moved while stopped");
+  const restarted = at(NIGHT), publish = restarted.publisher;
+  let renders = 0;
+  restarted.publisher = (...args) => { renders++; return publish(...args); };
+  assert.equal(await cycle(restarted), "benchmarks");
+  const final = benchmarkPublication(readState(repo.layout.state))!;
+  assert.deepEqual(queue.waiting().map(item => item.sha), [submitted], `the accepted entry stays the only replacement (re-rendered ${renders} times)`);
+  assert.deepEqual(saved, { commit: submitted, base, attempt: 2 });
+  assert.deepEqual([final.submitted, final.base, final.attempts, renders], [submitted, base, 2, 0]);
+  assert.equal(readState(repo.layout.state).bench_publication?.replacement, undefined);
+  assert.equal(repo.git.commit(ref), submitted);
+});
 
 for (const fault of ["submission", "notification"] as const) test(`a controller interrupted after culprit ${fault} applies the recorded decision once`, async t => {
   const repo = repository(t), gate = fakeGate(repo), units = stubUnits(), queue = stubQueue();
@@ -771,9 +813,9 @@ function recordIn(fx: Harness, part: Part = "core"): void {
  * Harnesses that stand for one machine at different times, as controllers
  * that restart find it: one landing queue, one set of units, one nts-bench.
  */
-function machine(repo: Repository, gate: FakeGate, shared: { bench?: Bench } = {}): (now: Date, options?: { bench?: Bench }) => Harness {
+function machine(repo: Repository, gate: FakeGate, shared: { bench?: Bench; publisher?: Publisher } = {}): (now: Date, options?: { bench?: Bench }) => Harness {
   const units = stubUnits(), queue = stubQueue();
-  return (now, options = {}) => harness(repo, gate, { now, units, queue, idle: true, bench: options.bench ?? shared.bench });
+  return (now, options = {}) => harness(repo, gate, { now, units, queue, idle: true, bench: options.bench ?? shared.bench, publisher: shared.publisher });
 }
 
 /**
@@ -786,7 +828,41 @@ function measureIn(fx: Harness): void {
     const job = parseOptions(spec.command.slice(2)).benchmarks;
     assert.ok(job, spec.command.join(" "));
     measureJob(spec.cwd, job, fx.bench);
+    const { at: _at, version: _version, ...result } = readOutcome(job.outcome)!;
+    writeOutcome(job.outcome, result, fx.now());
   });
+}
+
+/** Recover the exact persisted state at a simulated process death, even if JS unwinds a finally block. */
+async function benchmarkSaves(t: TestContext, fx: Harness, stopAfter?: number): Promise<State[]> {
+  const saves: State[] = [], stopped = Error("controller stopped after a state save");
+  if (stopAfter === undefined) {
+    t.after(() => assert.equal(fs.renameSync, originalRenameSync, "the checkpoint and filesystem fixture restore renameSync"));
+  }
+  let checkpoint: string | undefined;
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    if (to !== fx.layout.state || checkpoint !== undefined) return;
+    saves.push(readState(fx.layout.state));
+    if (saves.length === stopAfter) {
+      checkpoint = readFileSync(fx.layout.state, "utf8");
+      throw stopped;
+    }
+  };
+  syncBuiltinESMExports();
+  try { await cycle(fx); }
+  catch (error) { if (error !== stopped) throw error; }
+  finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  if (stopAfter !== undefined) {
+    assert.equal(saves.length, stopAfter, "the interruption reached the selected state save");
+    assert.ok(checkpoint, "the state writer reached the rename hook");
+    writeFileSync(fx.layout.state, checkpoint);
+  }
+  return saves;
 }
 
 /** The part's records unit ends, and the next cycle applies what it recorded on main and submits it. */
@@ -2219,6 +2295,442 @@ test('a held straddling wide leaves one rerun owed and a held post-slot rerun th
 });
 
 const BEFORE = new Date(2026, 10, 6, 23, 0), NIGHT = new Date(2026, 10, 7, 3, 30), NEXT_NIGHT = new Date(2026, 10, 8, 3, 30);
+const SLOT_START = new Date(2026, 10, 7, 3), SLOT_END = new Date(2026, 10, 8, 3);
+const MINUTE = 60_000;
+
+async function benchmarkSaveFixture(t: TestContext, bench?: Bench, repo: Repository = repository(t), publisher?: Publisher) {
+  const gate = fakeGate(repo), at = machine(repo, gate, { bench, publisher });
+  const commit = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(at(BEFORE)), "core");
+  const fx = at(NIGHT);
+  assert.equal(await cycle(fx), "wide");
+  assert.equal(await cycle(fx), "benchmarks");
+  const measuring = readState(repo.layout.state).benchmarks_due!.measuring!;
+  return { repo, gate, at, fx, commit, measuring };
+}
+
+const benchmarkPublication = (state: State) => state.bench_publication ?? state.bench;
+
+async function heldBenchmarkFixture(t: TestContext, disk?: Repository) {
+  const gitOf = (tree: string) => new Git(tree, disk?.git.env);
+  const fixture = await benchmarkSaveFixture(t, disk ? fixtureBench({}, gitOf) : undefined, disk,
+    disk ? (tree, record, log) => publishFixtureRun(tree, record, log, gitOf) : undefined);
+  const { repo, fx } = fixture;
+  const queue = new Queue(join(repo.root, "benchmark-landings"), { ...liveQueueEffects, now: () => NIGHT.toISOString() });
+  const trackSubmit = fx.queue.submit;
+  fx.queue.submit = (sha, options) => {
+    if (options?.once && !queue.submitOnce(sha, options)) return null;
+    if (!options?.once) queue.submit(sha, options);
+    return trackSubmit(sha, options);
+  };
+  fx.queue.answer = sha => answerOf(queue, sha);
+  fx.queue.busy = () => {
+    const active = queue.checking() ?? queue.waiting()[0];
+    return active ? `fixture landing ${active.id} is active` : null;
+  };
+  fx.queue.withdraw = (sha, options?: { once?: boolean }) => {
+    const result = queue.withdraw(sha, options);
+    assert.ok(result === "withdrawn" || result === "unknown");
+    return result;
+  };
+  measureIn(fx);
+  assert.equal(await cycle(fx), "benchmarks");
+  const publication = benchmarkPublication(readState(repo.layout.state))!;
+  const entry = queue.take();
+  assert.ok(entry);
+  assert.equal(entry.sha, publication.submitted);
+  queue.answer(entry, { state: "held", message: "fixture could not finish" });
+  return { ...fixture, queue, entry, publication };
+}
+
+/** A private queue using the service's adapter, with an idle user manager supplied as an observation. */
+async function benchmarkLandingFixture(t: TestContext) {
+  const repo = repository(t), fixture = await benchmarkSaveFixture(t, undefined, repo);
+  const home = join(repo.root, "benchmark-landings"), queue = new Queue(home);
+  const adapter = landingQueue({ root: repo.dir, home });
+  const starts: string[][] = [], ensureCalls: string[][] = [];
+  const observations: Record<string, ObservedCommand> = {
+    git: (_command, argv, { cwd }) => {
+      assert.equal(cwd, repo.dir);
+      assert.deepEqual(argv.slice(0, -1), ["--no-optional-locks", "rev-parse", "--verify", "--end-of-options"]);
+      return { ...repo.git.try(argv.slice(1)), signal: null };
+    },
+    "systemd-run": (_command, argv) => {
+      if (argv[0] === "--version") ensureCalls.push([...argv]);
+      else {
+        assert.ok(argv.includes(`--unit=${SERVICE_UNIT}`) && argv.includes(`--working-directory=${repo.dir}`));
+        starts.push([...argv]);
+      }
+      return { status: 0, signal: null, stdout: "", stderr: "" };
+    },
+  };
+  for (const [command, observe] of Object.entries(observations)) repo.commands.set(command, observe);
+  const fx = fixture.fx;
+  Object.assign(fx.queue, adapter);
+  measureIn(fx);
+  const record = readOutcome<{ record: string }>(fixture.measuring.job!.outcome)?.record;
+  assert.ok(record);
+  return { ...fixture, queue, adapter, starts, ensureCalls, record };
+}
+
+for (const moved of [false, true]) test(`the first benchmark publication accepted before a stop is adopted on ${moved ? "moved" : "unchanged"} main`, async t => {
+  const { repo, fx, at, queue, adapter, starts, ensureCalls, commit } = await benchmarkLandingFixture(t);
+  const accepted = Promise.withResolvers<string>();
+  const effect: LandingQueue = fx.queue;
+  effect.submit = (sha, options) => {
+    adapter.submit(sha, options);
+    accepted.resolve(sha);
+    // Enqueue and service startup finished, but the controller stopped before it could save the result.
+    return new Promise(() => {});
+  };
+  const stopped = cycle(fx);
+  const submitted = await Promise.race([accepted.promise, stopped.then(() => assert.fail("the queue never accepted the first publication"))]);
+  const saved = readState(repo.layout.state);
+  assert.deepEqual([queue.waiting().length, ensureCalls.length, starts.length], [1, 1, 1]);
+  effect.submit = adapter.submit;
+  if (moved) repo.commit({ "main.txt": "new main" }, "main moved while stopped");
+  const restarted = at(NIGHT), publish = restarted.publisher;
+  let renders = 0;
+  restarted.publisher = (...args) => { renders++; return publish(...args); };
+  await cycle(restarted);
+  const final = benchmarkPublication(readState(repo.layout.state))!;
+  t.diagnostic(JSON.stringify({ waiting: queue.waiting().map(entry => entry.sha), submitted: final.submitted, attempt: final.attempts,
+    ensureCalls: ensureCalls.length, starts: starts.length, renders }));
+  assert.deepEqual(queue.waiting().map(entry => entry.sha), [submitted]);
+  assert.deepEqual([final.submitted, final.base, final.attempts, renders], [submitted, commit, 1, 0]);
+  assert.deepEqual(saved.bench_publication?.prepared, { commit: submitted, base: commit, attempt: 1 });
+  assert.equal(readState(repo.layout.state).bench_publication?.prepared, undefined);
+  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "recovery ensures the service once for the accepted row");
+  queue.answer(queue.take()!, { state: "landed", message: "landed" });
+  await cycle(restarted);
+  await cycle(restarted);
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "settlement and later ticks leave the service alone");
+});
+
+test("replaying a replacement accepted before service startup wakes the idle queue", async t => {
+  const { repo, fx, at, queue, starts, ensureCalls } = await benchmarkLandingFixture(t);
+  assert.equal(await cycle(fx), "benchmarks");
+  const first = queue.take()!;
+  queue.answer(first, { state: "held", message: "fixture landing was held and the service drained" });
+  assert.deepEqual([ensureCalls.length, starts.length], [1, 1]);
+  const submitOnce = Queue.prototype.submitOnce;
+  let checkpoint: string | undefined;
+  const hook = t.mock.method(Queue.prototype, "submitOnce", function (this: Queue, ...args: Parameters<typeof submitOnce>) {
+    if (checkpoint === undefined) {
+      submitOnce.call(this, ...args);
+      checkpoint = readFileSync(repo.layout.state, "utf8");
+    }
+    throw Error("controller stopped after queue acceptance, before ensuring the service");
+  });
+  try { await cycle(fx); }
+  finally { hook.mock.restore(); }
+  assert.ok(checkpoint, "the interruption reached the queue transaction");
+  writeFileSync(repo.layout.state, checkpoint);
+  const waiting = queue.waiting()[0]!;
+  assert.ok(waiting && waiting.sha !== first.sha);
+  assert.deepEqual([queue.waiting().length, ensureCalls.length, starts.length], [1, 1, 1], "the stopped replacement never reached service startup");
+  const restarted = at(NIGHT);
+  assert.equal(await cycle(restarted), "benchmarks");
+  await cycle(restarted);
+  assert.deepEqual(queue.waiting().map(entry => entry.id), [waiting.id]);
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.submitted, waiting.sha);
+  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "restart starts the idle landing service exactly once");
+  queue.answer(queue.take()!, { state: "landed", message: "landed" });
+  await cycle(restarted);
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+  assert.deepEqual([ensureCalls.length, starts.length], [2, 2]);
+});
+
+test("a completed benchmark survives a controller stop at every state save", async t => {
+  const trial = await benchmarkLandingFixture(t), saves = await benchmarkSaves(t, trial.fx);
+  assert.equal(saves.length, 7, "the state writer reached every first-publication save");
+  assert.deepEqual([trial.queue.waiting().length, trial.ensureCalls.length, trial.starts.length], [1, 1, 1]);
+  t.diagnostic(`restarting at ${saves.length} completion and publication saves through the landing adapter`);
+  for (let stop = 1; stop <= saves.length; stop++) {
+    const { repo, gate, fx, at, queue, ensureCalls, starts, commit, measuring, record } = await benchmarkLandingFixture(t);
+    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    const owners = Number(saved.benchmarks_due?.measuring?.job?.outcome === measuring.job!.outcome)
+      + Number(benchmarkPublication(saved)?.record === record);
+    const restarted = at(NIGHT), publish = restarted.publisher;
+    let renders = 0;
+    restarted.publisher = (...args) => { renders++; return publish(...args); };
+    await cycle(restarted);
+    const builds = gate.measured.filter(row => row.label === "bench-build" && row.commit === commit).length;
+    assert.deepEqual({ owners, submissions: queue.waiting().length, builds }, { owners: 1, submissions: 1, builds: 1 }, `after save ${stop} of ${saves.length}`);
+    const final = benchmarkPublication(readState(repo.layout.state))!;
+    const entry = queue.take()!;
+    assert.equal(final.record, record);
+    assert.deepEqual([final.attempts, final.submitted, ensureCalls.length, starts.length], [1, entry.sha, 1, 1]);
+    if (saved.bench_publication?.prepared) {
+      assert.deepEqual([renders, final.submitted], [0, saved.bench_publication.prepared.commit]);
+    }
+    queue.answer(entry, { state: "landed", message: "landed" });
+    await cycle(restarted);
+    assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+    assert.deepEqual([ensureCalls.length, starts.length], [1, 1]);
+  }
+});
+
+test("benchmark replacement after a held answer survives every state save", async t => {
+  const trial = await heldBenchmarkFixture(t);
+  const saves = await benchmarkSaves(t, trial.fx);
+  assert.ok(saves.length >= 6, `observed ${saves.length} held replacement saves`);
+  assert.equal(trial.fx.queue.submitted.length, 2);
+  const observed = [];
+  for (let stop = 1; stop <= saves.length; stop++) {
+    const { repo, gate, at, fx, queue, entry, publication } = await heldBenchmarkFixture(t);
+    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    const before = queue.result(entry.id)?.state;
+    const intent = saved.bench_publication?.replacement;
+    const restarted = at(NIGHT), publish = restarted.publisher;
+    let renders = 0;
+    restarted.publisher = (...args) => { renders++; return publish(...args); };
+    await cycle(restarted);
+    const final = benchmarkPublication(readState(repo.layout.state))!;
+    if (saved.bench_publication?.prepared) {
+      assert.equal(renders, 0, "the prepared commit is submitted without rendering again");
+      assert.equal(final.submitted, saved.bench_publication.prepared.commit);
+    }
+    assert.equal(final.record, publication.record);
+    assert.equal(gate.measured.filter(row => row.label === "bench-build").length, 1);
+    observed.push({ stop, before, intent: intent && { submitted: intent.submitted === entry.sha, attempt: intent.attempt },
+      outcome: final.outcome, attempt: final.attempts, submissions: fx.queue.submitted.length });
+    if (final.attempts === 2 && final.outcome === "submitted") {
+      assert.equal(queue.result(entry.id)?.state, "withdrawn");
+      assert.deepEqual(queue.waiting().map(item => item.sha), [final.submitted]);
+      assert.equal(readState(repo.layout.state).bench_publication?.replacement, undefined);
+    }
+  }
+  t.diagnostic(JSON.stringify(observed));
+  assert.deepEqual(observed.filter(row => row.outcome !== "submitted" || row.attempt !== 2 || row.submissions !== 2), []);
+  assert.ok(observed.some(row => row.before === "held" && row.intent?.submitted && row.intent.attempt === 2), "the held entry and reserved attempt were saved before withdrawal");
+  assert.ok(observed.some(row => row.before === "withdrawn" && row.intent?.submitted), "the intent still owns the withdrawn entry during rendering");
+});
+
+for (const verdict of ["landed", "withdrawn"] as const) test(`a ${verdict} benchmark replacement releases its publication ref`, async t => {
+  const { repo, fx, queue, entry, commit } = await heldBenchmarkFixture(t);
+  const ref = `refs/full-check/benchmarks/${commit.slice(0, 12)}`;
+  assert.equal(await cycle(fx), "benchmarks");
+  const replacement = queue.take();
+  assert.ok(replacement);
+  assert.notEqual(replacement.sha, entry.sha);
+  assert.equal(repo.git.run(["rev-parse", `${replacement.sha}^{tree}`]), repo.git.run(["rev-parse", `${entry.sha}^{tree}`]), "the attempt trailer leaves the rendered tree identical on the same main");
+  assert.match(repo.git.run(["log", "-1", "--format=%B", replacement.sha]), /Benchmark-Publication-Attempt: 2/);
+  assert.equal(repo.git.commit(ref), replacement.sha, "the one publication ref replaces its previous target");
+  queue.answer(replacement, { state: verdict, message: verdict });
+  await cycle(fx);
+  assert.equal(readState(repo.layout.state).bench_publication?.outcome, verdict);
+  assert.equal(repo.git.commit(ref), null, "terminal publication releases the ref");
+});
+
+test("failed held replacements stop at the attempt limit and release the next benchmark", async t => {
+  const { repo, at, gate, commit } = await heldBenchmarkFixture(t);
+  const ref = `refs/full-check/benchmarks/${commit.slice(0, 12)}`;
+  let renders = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    repo.commit({ "main.txt": String(attempt) }, "advancing main");
+    const fx = at(NIGHT);
+    fx.publisher = () => { renders++; return { status: 1, output: "fixture renderer failed" }; };
+    await cycle(fx);
+  }
+  const beforeNext = at(new Date(SLOT_END.getTime() - MINUTE)), main = repo.git.commit("refs/heads/main");
+  beforeNext.publisher = () => { renders++; return { status: 1, output: "fixture renderer failed" }; };
+  for (let cycleNumber = 0; cycleNumber < 4 && verified(repo) !== main; cycleNumber++) await cycle(beforeNext);
+  assert.equal(verified(repo), main, "the next night has a new verified commit");
+  const next = at(NEXT_NIGHT);
+  for (let cycleNumber = 0; cycleNumber < 4 && !next.units.running(BENCH_UNIT); cycleNumber++) await cycle(next);
+  const state = readState(repo.layout.state), bench = state.bench_publication!;
+  const reports = state.tasks.filter(report => report.line.includes("The nightly benchmark run") && report.line.includes("3 attempt(s) made")).length;
+  const result = { renders, attempts: bench.attempts, outcome: bench.outcome, reports, builds: gate.measured.filter(row => row.label === "bench-build").length };
+  assert.deepEqual(result, { renders: 2, attempts: 3, outcome: "given-up", reports: 1, builds: 2 }, next.lines.join("\n"));
+  assert.ok(bench.settled);
+  assert.equal(bench.replacement, undefined);
+  assert.equal(repo.git.commit(ref), null);
+});
+
+test("a failed enqueue replays the adapter once and counts if the queue stays unreadable", async t => {
+  const { repo, fx, at, entry } = await heldBenchmarkFixture(t);
+  const answer = fx.queue.answer;
+  const submissions: [string, boolean | undefined][] = [];
+  fx.queue.answer = sha => {
+    assert.equal(sha, entry.sha, "enqueue and replay read candidate identity through the adapter");
+    return answer(sha);
+  };
+  fx.queue.submit = (sha, options) => {
+    submissions.push([sha, options?.once]);
+    throw Error("fixture queue is unreadable during enqueue");
+  };
+  assert.equal(await cycle(fx), "benchmarks");
+  const failed = readState(repo.layout.state).bench_publication!;
+  assert.deepEqual([failed.attempts, failed.outcome, submissions.length], [2, "failed", 2]);
+  assert.deepEqual(submissions, [[submissions[0]![0], true], [submissions[0]![0], true]]);
+  assert.match(failed.result, /fixture queue is unreadable during enqueue/);
+  await cycle(at(NIGHT));
+  assert.equal(submissions.length, 2);
+});
+
+test("an external withdrawal never resumes a replacement intent for another submission", async t => {
+  const { repo, fx, queue, entry } = await heldBenchmarkFixture(t);
+  const state = readState(repo.layout.state);
+  const different = repo.commit({ "a.txt": "other submission" }, "other submission");
+  state.bench_publication!.replacement = { submitted: different, attempt: 2 };
+  writeState(repo.layout.state, state);
+  assert.equal(queue.withdraw(entry.id), "withdrawn");
+  await cycle(fx);
+  const settled = readState(repo.layout.state).bench_publication!;
+  assert.equal(settled.outcome, "withdrawn");
+  assert.equal(settled.attempts, 1);
+  assert.equal(settled.replacement, undefined);
+  assert.equal(fx.queue.submitted.length, 1);
+});
+
+for (const failing of ["render", "submit"] as const) test(`a failed replacement ${failing} counts once and waits for new main`, async t => {
+  const { repo, at, fx, queue, entry, commit } = await heldBenchmarkFixture(t);
+  const submit = fx.queue.submit, failed = "fixture replacement failure";
+  let failures = 0;
+  const failedCalls = failing === "submit" ? 2 : 1;
+  if (failing === "render") fx.publisher = () => { failures++; return { status: 1, output: failed }; };
+  else fx.queue.submit = () => { failures++; throw Error(failed); };
+  assert.equal(await cycle(fx), "benchmarks");
+  const first = readState(repo.layout.state).bench_publication!;
+  assert.deepEqual([first.submitted, first.attempts, first.outcome], [entry.sha, 2, "failed"]);
+  assert.deepEqual(first.replacement, { submitted: entry.sha, attempt: 3, failed_on: commit });
+  assert.equal(queue.result(entry.id)?.state, "withdrawn");
+  assert.match(first.result, /Waiting for main to move before retrying attempt 3/);
+  assert.ok(first.result.includes(commit.slice(0, 12)));
+  assert.equal(failures, failedCalls);
+
+  const restarted = at(NIGHT);
+  const publish = restarted.publisher;
+  restarted.publisher = (...args) => { failures++; return publish(...args); };
+  await cycle(restarted);
+  assert.equal(failures, failedCalls, "restart on the failed main makes no new attempt");
+  assert.deepEqual(readState(repo.layout.state).bench_publication, first);
+  assert.equal(fx.queue.submitted.length, 1);
+
+  fx.queue.submit = submit;
+  const newest = repo.commit({ "a.txt": "new main" }, "new main");
+  assert.equal(await cycle(at(NIGHT)), "benchmarks");
+  const replacement = readState(repo.layout.state).bench_publication!;
+  assert.deepEqual([replacement.outcome, replacement.attempts, replacement.base], ["submitted", 3, newest]);
+  assert.equal(replacement.replacement, undefined);
+  assert.equal(fx.queue.submitted.length, 2);
+  assert.deepEqual(queue.waiting().map(item => item.sha), [replacement.submitted]);
+});
+
+for (const outcome of ["cooldown", "no-record", "interrupted"] as const) test(`a benchmark ${outcome} survives a controller stop at every state save`, async t => {
+  async function setup() {
+    const bench = stubBench(outcome === "cooldown" ? { refuse: ["fixture admission refusal"] } : { noRecord: true });
+    const fixture = await benchmarkSaveFixture(t, bench);
+    if (outcome === "interrupted") {
+      fixture.fx.units.stop(BENCH_UNIT);
+      await cycle(fixture.fx);
+      assert.equal(fixture.fx.units.running(BENCH_UNIT), true);
+      fixture.fx.units.stop(BENCH_UNIT);
+    } else measureIn(fixture.fx);
+    return fixture;
+  }
+  const trial = await setup(), count = (await benchmarkSaves(t, trial.fx)).length;
+  assert.ok(count >= 3, `observed ${count} ${outcome} saves`);
+  t.diagnostic(`restarting at ${count} ${outcome} saves`);
+  for (let stop = 1; stop <= count; stop++) {
+    const { repo, gate, at, fx, measuring } = await setup();
+    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    if (!saved.benchmarks_due?.measuring) {
+      if (outcome === "cooldown") assert.equal(saved.benchmarks_due?.asked, NIGHT.toISOString());
+      else assert.equal(saved.tasks.filter(report => report.line.includes(measuring.run)).length, 1);
+    }
+    await cycle(at(NIGHT));
+    const final = readState(repo.layout.state);
+    if (outcome === "cooldown") {
+      assert.equal(final.benchmarks_due?.asked, NIGHT.toISOString());
+      assert.equal(final.benchmarks_due?.measuring, undefined);
+    } else {
+      assert.equal(final.bench?.outcome, outcome);
+      assert.equal(final.tasks.filter(report => report.line.includes(measuring.run)).length, 1);
+    }
+    assert.equal(gate.measured.filter(row => row.label === "bench-build").length, 1);
+    assert.equal(fx.queue.submitted.length, 0);
+  }
+});
+
+for (const transition of ["rollover", "settlement", "retry", "adoption"] as const) test(`benchmark ${transition} survives a controller stop at every state save`, async t => {
+  async function setup() {
+    const fixture = await benchmarkSaveFixture(t), { repo, fx, commit, at } = fixture;
+    measureIn(fx);
+    assert.equal(await cycle(fx), "benchmarks");
+    const state = readState(repo.layout.state), publication = state.bench_publication!;
+    const newest = transition === "retry" || transition === "adoption" ? repo.commit({ "a.txt": "new main" }, "new main") : commit;
+    const now = transition === "rollover" ? SLOT_END : NIGHT;
+    const next = at(now);
+    if (transition === "rollover") {
+      state.benchmarks_due = { since: state.nightly!, until: SLOT_END.toISOString() };
+      writeState(repo.layout.state, state);
+    } else if (transition === "settlement" || transition === "retry") {
+      const verdict = transition === "settlement" ? "landed" : "refused";
+      fx.queue.answers.set(publication.submitted!, answer(verdict, verdict));
+    } else {
+      const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, BEFORE, {
+        commit: newest, controller: commit, label: "core-probe", steps: ["tests"], options: { rank: "culprit-search" },
+      });
+      state.measurement = { ...active, owner: { slot: "running probe", base: newest, reverts: [], steps: ["tests"] } };
+      state.searching = { part: "core", commit: newest, run: "red core", start: newest, probes: {} };
+      state.now = { doing: "benchmarks", commit, since: NIGHT.toISOString() };
+      const { bench_publication: _publication, ...legacy } = state;
+      writeFileSync(repo.layout.state, JSON.stringify({ ...legacy, version: 2, bench: publication }));
+      assert.equal(next.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["retained probe"], log: join(repo.root, "probe.log") }), null);
+    }
+    return { ...fixture, next, now, newest, publication, state };
+  }
+  const trial = await setup(), count = (await benchmarkSaves(t, trial.next)).length;
+  const minimum = { rollover: 4, settlement: 3, retry: 6, adoption: 1 }[transition];
+  assert.ok(count >= minimum, `observed ${count} ${transition} saves`);
+  t.diagnostic(`restarting at ${count} ${transition} saves`);
+  for (let stop = 1; stop <= count; stop++) {
+    const { repo, gate, at, next, now, newest, publication, state } = await setup();
+    const saved = (await benchmarkSaves(t, next, stop)).at(-1)!;
+    assert.equal(saved.bench_publication?.record, publication.record, `record owner at save ${stop} of ${count}`);
+    assert.equal(saved.benchmarks_due?.measuring, undefined);
+    if (transition === "rollover" && saved.nightly === now.toISOString()) {
+      assert.equal(saved.bench?.outcome, "not-run");
+      assert.ok(saved.benchmarks_due && Date.parse(saved.benchmarks_due.until) > now.getTime(), "the rollover save includes the new slot");
+    }
+    await cycle(at(now));
+    const final = readState(repo.layout.state);
+    assert.equal(final.bench_publication?.record, publication.record);
+    assert.equal(gate.measured.filter(row => row.label === "bench-build").length, 1);
+    assert.equal(next.queue.submitted.length, transition === "retry" ? 2 : 1, `after save ${stop} of ${count}`);
+    assert.equal(final.bench_publication.submitted, next.queue.submitted.at(-1)?.commit);
+    if (transition === "rollover") assert.ok(final.benchmarks_due && Date.parse(final.benchmarks_due.until) > now.getTime());
+    if (transition === "settlement") assert.equal(final.bench_publication.outcome, "landed");
+    if (transition === "retry") assert.deepEqual([final.bench_publication.attempts, final.bench_publication.base], [2, newest]);
+    if (transition === "adoption") {
+      assert.deepEqual(final.measurement, state.measurement);
+      assert.deepEqual(final.now, { doing: "probe", commit: newest, since: BEFORE.toISOString() });
+      assert.equal(final.version, 3);
+    }
+  }
+});
+
+test("a stopped controller can spend a benchmark retry recorded before dispatch", async t => {
+  async function setup() {
+    const fixture = await benchmarkSaveFixture(t);
+    fixture.fx.units.stop(BENCH_UNIT);
+    return fixture;
+  }
+  const trial = await setup(), saves = await benchmarkSaves(t, trial.fx);
+  const retry = saves.findIndex(state => state.benchmarks_due?.measuring?.job?.starts === 2) + 1;
+  assert.ok(retry >= 3, "the save hook sees the durable retry intent");
+  const { repo, gate, at, fx } = await setup();
+  await benchmarkSaves(t, fx, retry);
+  assert.equal(fx.units.running(BENCH_UNIT), false, "the unit has not been dispatched at the cutoff");
+  assert.equal(await cycle(at(NIGHT)), "benchmarks");
+  assert.equal(readState(repo.layout.state).bench?.outcome, "interrupted");
+  t.diagnostic(`retry intent saved at checkpoint ${retry} without dispatch. Restart records interrupted.`);
+  assert.equal(gate.measured.filter(row => row.label === "bench-build").length, 1);
+  assert.equal(fx.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1);
+});
 
 test("wide follows the latest verified at the gap boundary, without delaying core inside the gap", async t => {
   const repo = repository(t), gate = fakeGate(repo);
@@ -2317,7 +2829,7 @@ test("a benchmark session's budget answers the night once, with or without a ret
     assert.equal(state.benchmarks_due, undefined);
     assert.deepEqual(state.bench!.budget, { milliseconds: 10, unreached: ["never-started"] });
     assert.ok(night.lines.some(line => line.includes("session time budget exhausted; unreached: never-started")));
-    assert.equal(Boolean(state.bench!.record), kept);
+    assert.equal(Boolean(state.bench_publication?.record), kept);
     await cycle(night);
     assert.equal(attempts, 1, "a budget is an outcome, so the controller never repeats that session");
   }
@@ -2337,7 +2849,7 @@ test("the nightly slot makes the benchmarks due; nts-bench measures verified in 
   assert.equal(await cycle(night), "benchmarks", "built at verified, and its unit started");
   assert.deepEqual(gate.measured.map(m => `${m.label} ${m.steps.join(" ")}`).slice(-2), ["wide integrity", "bench-build build"], "nts-bench is built from the commit it measures");
   const starting = readState(repo.layout.state), measuring = starting.benchmarks_due?.measuring;
-  assert.ok(measuring, starting.bench?.result ?? "the benchmark did not start");
+  assert.ok(measuring, starting.bench_publication?.result ?? "the benchmark did not start");
   assert.equal(measuring.commit, first);
   assert.ok(night.units.running(BENCH_UNIT));
   assert.equal(readFileSync(join(measuring.run, "nts-bench"), "utf8"), `nts-bench at ${first}\n`, "with the run's own copy of that build, which the next core run cannot build over");
@@ -2355,24 +2867,24 @@ test("the nightly slot makes the benchmarks due; nts-bench measures verified in 
   measureIn(night);
   assert.deepEqual(bench.calls, [repo.layout.bench]);
   assert.equal(await cycle(night), "benchmarks", "the night has its answer, and its record is published");
-  const state = readState(repo.layout.state), results = state.bench!.submitted!;
+  const state = readState(repo.layout.state), results = state.bench_publication!.submitted!;
   assert.equal(state.benchmarks_due, undefined);
-  assert.deepEqual([existsSync(join(measuring.run, "nts-bench")), existsSync(join(measuring.run, "nts")), existsSync(join(measuring.run, "nts.d")), existsSync(state.bench!.record!), existsSync(join(measuring.run, BENCH_OUTCOME))], [false, false, false, true, true],
+  assert.deepEqual([existsSync(join(measuring.run, "nts-bench")), existsSync(join(measuring.run, "nts")), existsSync(join(measuring.run, "nts.d")), existsSync(state.bench_publication!.record!), existsSync(join(measuring.run, BENCH_OUTCOME))], [false, false, false, true, true],
     "its copies of nts-bench and nts go once the unit ended; its record and outcome stay with its logs");
-  assert.deepEqual([state.bench?.commit, state.bench?.measured, state.bench?.outcome, state.bench?.attempts, state.bench?.base], [first, true, "submitted", 1, moved]);
+  assert.deepEqual([state.bench_publication?.commit, state.bench_publication?.measured, state.bench_publication?.outcome, state.bench_publication?.attempts, state.bench_publication?.base], [first, true, "submitted", 1, moved]);
   assert.deepEqual(night.submitted, [{ commit: results, first: false }]);
   assert.equal(repo.git.run(["rev-parse", `${results}^`]), moved, "published on the newest main, not on verified");
-  assert.deepEqual(repo.git.run(["diff", "--name-only", moved, results]).split("\n"), [FULL_MD, `${RUNS}/${basename(state.bench!.record!)}`]);
-  assert.equal(readFileSync(state.bench!.record!, "utf8"), repo.git.output(["show", `${results}:${RUNS}/${basename(state.bench!.record!)}`]), "the record as nts-bench kept it");
+  assert.deepEqual(repo.git.run(["diff", "--name-only", moved, results]).split("\n"), [FULL_MD, `${RUNS}/${basename(state.bench_publication!.record!)}`]);
+  assert.equal(readFileSync(state.bench_publication!.record!, "utf8"), repo.git.output(["show", `${results}:${RUNS}/${basename(state.bench_publication!.record!)}`]), "the record as nts-bench kept it");
   assertMessage(repo.git, results, /^results: retain benchmark run /);
   assert.equal(repo.git.commit(`refs/full-check/benchmarks/${first.slice(0, 12)}`), results, "kept reachable until it lands");
   assert.ok(night.lines.some(line => line.includes("TASK") && line.includes("2 benchmark row(s) slower than their own best") && line.includes("awfy-list, richards")), night.lines.join("\n"));
-  assert.deepEqual(state.bench?.slower, ["awfy-list", "richards"], "as main's page marks them");
+  assert.deepEqual(state.bench_publication?.slower, ["awfy-list", "richards"], "as main's page marks them");
   // It lands; the next night, verified unchanged, measures nothing again.
   night.queue.answers.set(results, answer("landed", "LANDED", "f".repeat(40)));
   const next = at(NEXT_NIGHT);
   await cycle(next);
-  assert.deepEqual([readState(repo.layout.state).bench?.result, readState(repo.layout.state).bench?.outcome, readState(repo.layout.state).bench?.measured], ["landed as ffffffffffff", "landed", true]);
+  assert.deepEqual([readState(repo.layout.state).bench_publication?.result, readState(repo.layout.state).bench_publication?.outcome, readState(repo.layout.state).bench_publication?.measured], ["landed as ffffffffffff", "landed", true]);
   assert.equal(bench.calls.length, 1);
   assert.ok(next.lines.some(line => line.includes("already measured")), next.lines.join("\n"));
 });
@@ -2422,13 +2934,13 @@ test("a refused results commit is published again on the newest main, a held one
   await cycle(night);
   measureIn(night);
   assert.equal(await cycle(night), "benchmarks");
-  const published = readState(repo.layout.state).bench!.submitted!;
+  const published = readState(repo.layout.state).bench_publication!.submitted!;
   night.queue.answers.set(published, answer("refused", `${published.slice(0, 12)} conflicts with main in ${FULL_MD}`));
   assert.equal(await cycle(night), "idle", "on the main it was published on, it would be refused the same way");
-  assert.equal(readState(repo.layout.state).bench!.outcome, "failed");
+  assert.equal(readState(repo.layout.state).bench_publication!.outcome, "failed");
   const moved = repo.commit({ "elsewhere.txt": "x\n" }, "main moves on");
   assert.equal(await cycle(night), "benchmarks", "published again first, before the core takes the new main");
-  const again = readState(repo.layout.state).bench!;
+  const again = readState(repo.layout.state).bench_publication!;
   assert.deepEqual([again.attempts, again.base, again.answer, again.settled, again.outcome], [2, moved, undefined, undefined, "submitted"]);
   assert.equal(repo.git.run(["rev-parse", `${again.submitted}^`]), moved, "on the newest main");
   assert.equal(repo.git.commit(`refs/full-check/benchmarks/${first.slice(0, 12)}`), again.submitted);
@@ -2436,13 +2948,13 @@ test("a refused results commit is published again on the newest main, a held one
   night.queue.answers.set(again.submitted!, answer("held", "held: the check could not finish"));
   assert.equal(await cycle(night), "benchmarks", "a held one is published again at once");
   assert.deepEqual(night.withdrawn, [again.submitted], "withdrawn first, so it never lands behind its replacement");
-  const third = readState(repo.layout.state).bench!;
+  const third = readState(repo.layout.state).bench_publication!;
   assert.equal(third.attempts, RECORDS_ATTEMPTS);
   night.queue.answers.set(third.submitted!, answer("refused", "red: records FAIL"));
   repo.commit({ "later.txt": "x\n" }, "main moves on again");
   assert.equal(await cycle(night), "core", "not published again: the core takes the new main");
   const given = readState(repo.layout.state);
-  assert.deepEqual([typeof given.bench?.settled, given.bench?.outcome], ["string", "given-up"]);
+  assert.deepEqual([typeof given.bench_publication?.settled, given.bench_publication?.outcome], ["string", "given-up"]);
   assert.ok(given.tasks.some(one => one.line === `- The nightly benchmark run at ${first.slice(0, 12)} did not land: refused: red: records FAIL; not published again: ${RECORDS_ATTEMPTS} attempt(s) made. `
     + `Its record ${third.record} is kept with its run's logs; publish it on main with tooling/bench/run-record.ts publish.`), JSON.stringify(given.tasks));
   assert.equal(night.submitted.length, RECORDS_ATTEMPTS);
@@ -2459,14 +2971,14 @@ test("a publication that fails is made again once main moves, and a record main 
   await cycle(night);
   measureIn(night);
   assert.equal(await cycle(night), "benchmarks");
-  const failed = readState(repo.layout.state).bench!;
+  const failed = readState(repo.layout.state).bench_publication!;
   assert.deepEqual([failed.outcome, failed.submitted, failed.attempts], ["failed", null, 1]);
   assert.match(failed.result, /^run-record\.ts publish exited 1 on main [0-9a-f]{12} \(attempt 1\); see /);
   // main moves; main already has the record and its page, as a hand publication would leave it.
   publisher = (tree, record, log) => { writeFileSync(log, `${join(tree, RUNS, basename(record))}\n`); return { status: 0, output: "" }; };
   repo.commit({ "b.txt": "2\n" }, "main moves on");
   assert.equal(await cycle(night), "benchmarks");
-  const nothing = readState(repo.layout.state).bench!;
+  const nothing = readState(repo.layout.state).bench_publication!;
   assert.deepEqual([nothing.outcome, typeof nothing.settled, nothing.attempts], ["nothing", "string", 2]);
   assert.match(nothing.result, /^nothing left to publish on main/);
 });
@@ -2480,7 +2992,7 @@ test("one night's run is in flight at a time: a night due while the last run wai
   await cycle(night);
   measureIn(night);
   assert.equal(await cycle(night), "benchmarks");
-  const published = readState(repo.layout.state).bench!.submitted!;
+  const published = readState(repo.layout.state).bench_publication!.submitted!;
   // It waits in the landing queue past the next night, and verified moves meanwhile.
   const second = repo.commit({ "b.txt": "2\n" }, "two");
   assert.equal(await cycle(night), "core");
@@ -2571,7 +3083,7 @@ test("an attempt not admitted keeps its logs and reason and leaves the benchmark
   measureIn(next);
   assert.equal(await cycle(next), "benchmarks");
   const measured = readState(repo.layout.state);
-  assert.deepEqual([measured.bench?.outcome, measured.bench?.commit, measured.bench?.measured], ["submitted", first, true], "measured, and its record submitted");
+  assert.deepEqual([measured.bench_publication?.outcome, measured.bench_publication?.commit, measured.bench_publication?.measured], ["submitted", first, true], "measured, and its record submitted");
 });
 
 for (const route of ["core", "nightly-wide", "stale-core"] as const) test(`ordinary ${route} work keeps its order before a held culprit retry`, async t => {
@@ -2622,7 +3134,7 @@ for (const blocker of ["held-search", "cooldown", "publication"] as const) test(
       ...(blocker === "cooldown" ? { asked: now.toISOString(), waiting: "the prior admission refusal" } : {}) };
     if (blocker === "publication") {
       const submitted = "b".repeat(40); fx.queue.submit(submitted);
-      state.bench = { commit: first, at: now.toISOString(), run: repo.root, result: "queued", measured: true, record: join(repo.root, "record.json"), submitted };
+      state.bench_publication = { commit: first, at: now.toISOString(), run: repo.root, result: "queued", measured: true, record: join(repo.root, "record.json"), submitted };
     }
   }
   writeState(repo.layout.state, state);
@@ -2632,7 +3144,7 @@ for (const blocker of ["held-search", "cooldown", "publication"] as const) test(
   assert.equal(gate.measured.length, before, "following completed records starts no core, wide or culprit measurement");
 });
 
-test("an overdue night waiting for a prior publication persists its status reason", async t => {
+test("an overdue night waiting for a prior publication lets core and records start", async t => {
   const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
   const first = repo.commit({ "a.txt": "first" }, "first verified");
   await cycle(at(BEFORE));
@@ -2640,12 +3152,14 @@ test("an overdue night waiting for a prior publication persists its status reaso
   await cycle(night); await cycle(night); measureIn(night); await cycle(night);
   repo.commit({ "a.txt": "new verified" }, "new verified while the record waits");
   assert.equal(await cycle(night), "core");
+  const newest = repo.commit(NEW_CASE, "more main work while the benchmark still waits to land");
   const afterOutage = at(new Date(2026, 10, 9, 4));
-  assert.equal(await cycle(afterOutage), "idle");
+  assert.equal(await cycle(afterOutage), "core");
+  assert.equal(verified(repo), newest);
   const waiting = readState(repo.layout.state);
   assert.equal(waiting.benchmarks_overdue, true);
-  assert.equal(waiting.benchmarks_due!.waiting, `the run at ${first.slice(0, 12)} still waits to land (${waiting.bench!.result})`);
-  assert.equal(afterOutage.units.specs.length, 1);
+  assert.equal(waiting.benchmarks_due!.waiting, `the run at ${first.slice(0, 12)} still waits to land (${waiting.bench_publication!.result})`);
+  assert.deepEqual(afterOutage.units.specs.map(spec => spec.name), [BENCH_UNIT, recordsUnitName("core")]);
 });
 
 test("a measured night answered before dawn detects the following skipped slot", async t => {
@@ -2653,10 +3167,10 @@ test("a measured night answered before dawn detects the following skipped slot",
   repo.commit({ "a.txt": "first" }, "first verified");
   await cycle(at(new Date(2026, 10, 8, 1)));
   const late = at(new Date(2026, 10, 9, 1)); // Answers Nov 8's 03:00 slot.
-  assert.equal(await cycle(late), "wide");
-  assert.equal(await cycle(late), "benchmarks");
+  assert.equal(await cycle(late), "benchmarks", "only two hours remain, so the benchmark goes first");
   measureIn(late); assert.equal(await cycle(late), "benchmarks");
-  late.queue.answers.set(readState(repo.layout.state).bench!.submitted!, answer("landed", "landed"));
+  late.queue.answers.set(readState(repo.layout.state).bench_publication!.submitted!, answer("landed", "landed"));
+  assert.equal(await cycle(late), "wide", "wide runs once the benchmark has finished");
   const nextVerified = repo.commit({ "a.txt": "second" }, "verified before the outage");
   assert.equal(await cycle(late), "core");
   repo.commit({ "a.txt": "unchecked" }, "main moves during the outage");
@@ -2731,6 +3245,435 @@ test("overdue benchmarks start at the second slot despite moving main, then stal
   measureIn(restarted);
   assert.equal(await cycle(restarted), "benchmarks");
   assert.equal(readState(repo.layout.state).benchmarks_overdue, undefined, "only a measured record clears the barrier");
+});
+
+test("continuous landings through a whole slot still publish", async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
+  let now = BEFORE;
+  fx.now = () => now;
+  const previous = repo.commit({ "a.txt": "previous" }, "previous benchmark commit");
+  const first = repo.commit({ "a.txt": "first" }, "first verified of this slot");
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state), previousRun = join(repo.layout.runs, "previous-benchmark");
+  const duration = 50 * MINUTE, builtAt = new Date(BEFORE.getTime() - 12 * 60 * MINUTE);
+  mkdirSync(previousRun, { recursive: true });
+  writeOutcome(join(previousRun, BENCH_OUTCOME), { status: 0 }, new Date(builtAt.getTime() + duration));
+  state.bench = { commit: previous, at: builtAt.toISOString(), run: previousRun, result: "landed", measured: true,
+    settled: BEFORE.toISOString(), submitted: null };
+  state.wide.last_run = { commit: first, at: SLOT_START.toISOString(), run: "nightly wide", verdict: "green", failed: [] };
+  writeState(repo.layout.state, state);
+
+  let started: { at: number; commit: string } | undefined, publishedAt: number | undefined;
+  for (let time = SLOT_START.getTime(); time < SLOT_END.getTime(); time += 20 * MINUTE) {
+    now = new Date(time);
+    repo.commit({ "a.txt": now.toISOString() }, "the next main landing");
+    if (started && time >= started.at + duration && fx.units.running(BENCH_UNIT)) measureIn(fx);
+    const newestVerified = verified(repo);
+    await cycle(fx);
+    const current = readState(repo.layout.state);
+    if (!started && current.benchmarks_due?.measuring) {
+      assert.equal(current.benchmarks_due.measuring.commit, newestVerified);
+      started = { at: time, commit: current.benchmarks_due.measuring.commit };
+    }
+    const publication = current.bench_publication ?? current.bench;
+    if (!publishedAt && publication?.submitted) {
+      assert.equal(publication.commit, started?.commit);
+      assert.equal(publication.measured, true);
+      assert.equal(publication.outcome, "submitted");
+      const completedAt = readOutcome(join(publication.run, BENCH_OUTCOME))?.at;
+      assert.equal(completedAt, now.toISOString());
+      assert.ok(Date.parse(completedAt) < SLOT_END.getTime(), "the retained outcome completed within the slot");
+      publishedAt = time;
+      fx.queue.answers.set(publication.submitted, answer("landed", "landed"));
+    }
+  }
+  now = SLOT_END;
+  repo.commit({ "a.txt": "next slot" }, "main moves when the slot ends");
+  await cycle(fx);
+  assert.ok(publishedAt && publishedAt < SLOT_END.getTime(), fx.lines.slice(-18).join("\n"));
+  assert.equal(started?.at, SLOT_END.getTime() - (50 + 90) * MINUTE, "the history excludes the long publication wait");
+  assert.ok(fx.lines.some(line => line.includes(`deadline ${SLOT_END.toISOString()}, expected duration 50.0 min (measured run at ${previous.slice(0, 12)}`)));
+  assert.ok(!fx.lines.some(line => line.includes("replaced the night")));
+});
+
+test("deadline benchmarks start ahead of a stale-verified core, which keeps its admission rank", async t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  const at = machine(repo, gate);
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(at(BEFORE)), "core");
+  const main = repo.commit({ "a.txt": "next" }, "next main");
+  const now = new Date(SLOT_END.getTime() - 4 * 60 * MINUTE), fx = at(now);
+  fx.landedTimes = () => new Map([[main, new Date(now.getTime() - 3 * 60 * MINUTE).toISOString()]]);
+  assert.equal(await cycle(fx), "benchmarks");
+  assert.deepEqual(gate.measured.at(-1), { commit: first, steps: ["build"], label: "bench-build", rank: "full-check" });
+  assert.equal(await cycle(fx), "core");
+  assert.equal(gate.measured.at(-1)?.rank, "culprit-search");
+});
+
+test("a deadline benchmark in retry cooldown lets core and records start", async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate, { now: BEFORE });
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(fx), "core");
+  const now = new Date(SLOT_END.getTime() - 3 * 60 * MINUTE);
+  fx.now = () => now;
+  const state = readState(repo.layout.state);
+  state.nightly = SLOT_START.toISOString();
+  state.wide.last_run = { commit: first, at: state.nightly, verdict: "green", failed: [], run: "nightly wide" };
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString(), asked: now.toISOString(), waiting: "benchmark admission was refused" };
+  writeState(repo.layout.state, state);
+  const newest = repo.commit(NEW_CASE, "main changes before the retry");
+  assert.equal(await cycle(fx), "core");
+  assert.equal(verified(repo), newest);
+  assert.deepEqual(fx.units.specs.map(spec => spec.name), [recordsUnitName("core")]);
+  assert.equal(readState(repo.layout.state).benchmarks_due?.waiting, "benchmark admission was refused");
+});
+
+test("a landing queued during a held deadline build keeps daytime wide waiting", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
+  const previous = repo.commit({ "a.txt": "previous" }, "previous wide");
+  const first = repo.commit({ "a.txt": "verified" }, "newer verified");
+  assert.equal(await cycle(at(BEFORE)), "core");
+  const state = readState(repo.layout.state);
+  state.nightly = SLOT_START.toISOString();
+  state.wide.last_run = { commit: previous, at: state.nightly, verdict: "green", failed: [], run: "previous wide" };
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  writeState(repo.layout.state, state);
+  const fx = at(new Date(SLOT_END.getTime() - 3 * 60 * MINUTE));
+  let builds = 0;
+  fx.buildBench = commit => {
+    assert.equal(commit, first);
+    assert.equal(fx.queue.busy(), null);
+    fx.queue.submit(previous);
+    builds++;
+    return { commit, run: "held build", steps: { build: "HELD" }, reasons: { build: "fixture hold" }, verdict: "held" };
+  };
+  assert.equal(await cycle(fx), "idle");
+  assert.equal(builds, 1);
+  assert.ok(!gate.measured.some(row => row.label === "wide"));
+  assert.equal(readState(repo.layout.state).wide.waiting, "a fixture landing is queued");
+});
+
+test("a held deadline build crossing 03:00 gives the next benchmark its overdue turn before wide", async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate, { idle: true });
+  let now = BEFORE;
+  fx.now = () => now;
+  const commit = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state);
+  state.nightly = SLOT_START.toISOString();
+  state.wide.last_run = { commit, at: state.nightly, verdict: "green", failed: [], run: "previous wide" };
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  writeState(repo.layout.state, state);
+
+  now = new Date(SLOT_END.getTime() - MINUTE);
+  const build = fx.buildBench;
+  let attempts = 0;
+  fx.buildBench = candidate => {
+    if (++attempts > 1) return build(candidate);
+    now = new Date(SLOT_END.getTime() + MINUTE);
+    return { commit: candidate, run: "straddling build", steps: { build: "HELD" }, reasons: { build: "fixture hold" }, verdict: "held" };
+  };
+  assert.equal(await cycle(fx), "benchmarks");
+  assert.equal(attempts, 2);
+  assert.ok(!gate.measured.some(row => row.label === "wide"));
+  const rolled = readState(repo.layout.state);
+  assert.equal(rolled.benchmarks_overdue, true);
+  assert.equal(rolled.benchmarks_due?.measuring?.at, now.toISOString());
+  assert.ok(fx.lines.some(line => line.includes("fixture hold") && line.includes(`slot at ${SLOT_END.toISOString()} replaced the night`)));
+});
+
+test("a due red-core retry submits its ranked probe before the deadline benchmark build", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(at(BEFORE)), "core");
+  const { d: red } = redHistory(repo);
+  repo.commit({ "later.txt": "next" }, "newer main");
+  const state = readState(repo.layout.state);
+  state.core.last_run = { commit: red, at: BEFORE.toISOString(), verdict: "red", failed: ["typescript-c"], run: "red core",
+    search: { result: "held control", at: BEFORE.toISOString() } };
+  writeState(repo.layout.state, state);
+  const fx = detached(at(new Date(SLOT_END.getTime() - 4 * 60 * MINUTE)), first);
+  const build = fx.buildBench;
+  fx.buildBench = commit => {
+    const active = readState(repo.layout.state).measurement;
+    assert.equal(active?.request.label, "core-probe");
+    assert.equal(active.request.options.rank, "culprit-search");
+    assert.equal(fx.units.running(TEST_MEASUREMENT), true, "the ranked probe may enter admission while the build waits");
+    return build(commit);
+  };
+  fx.measurement!.wait = async () => {
+    const pending = readState(repo.layout.state);
+    assert.equal(pending.now?.doing, "probe", "the benchmark build restores the active probe's status");
+    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(pending.measurement!, first, gate));
+  };
+  assert.equal(await cycle(fx), "core");
+  assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, first);
+  assert.ok(gate.measured.some(row => row.label === "core-probe" && row.rank === "culprit-search"));
+  assert.equal(gate.measured.filter(row => row.label === "core").length, 1, "the retry gets the controller's next core decision");
+});
+
+test("the durable probe owns active status during benchmark build and publication and after restart", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(at(BEFORE)), "core");
+  const red = repo.commit({ "RED/tests": "" }, "red core");
+  const now = new Date(SLOT_END.getTime() - 3 * 60 * MINUTE), started = new Date(now.getTime() - MINUTE);
+  const fx = at(now);
+  const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, started, {
+    commit: red, controller: first, label: "core-probe", steps: ["tests"], options: { rank: "culprit-search" },
+  });
+  const state = readState(repo.layout.state);
+  state.measurement = { ...active, owner: { slot: "running probe", base: red, reverts: [], steps: ["tests"] } };
+  state.searching = { part: "core", commit: red, run: "red core", start: red, probes: {} };
+  state.now = { doing: "benchmarks", commit: first, since: now.toISOString() };
+  writeState(repo.layout.state, state);
+  assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["retained probe"], log: join(repo.root, "probe.log") }), null);
+
+  const expected = { doing: "probe", commit: red, since: started.toISOString() };
+  const observed = (snapshot: typeof state) => fullCheckStatus(snapshot, {
+    main: red, verified: first, unverified: [red], landedAt: () => started.toISOString(),
+    controller: { pid: 42, alive: true }, count: null, now,
+  }).now;
+  assert.deepEqual(observed(state), { ...expected, seconds: 60 }, "a stale status from the old controller cannot hide the retained probe");
+  function assertProbeStatus() {
+    const snapshot = readState(repo.layout.state);
+    assert.deepEqual(snapshot.now, expected);
+    assert.deepEqual(observed(snapshot), { ...expected, seconds: 60 });
+  }
+  const build = fx.buildBench, publish = fx.publisher;
+  let built = false, published = false;
+  fx.buildBench = commit => { assertProbeStatus(); built = true; return build(commit); };
+  fx.publisher = (...args) => { assertProbeStatus(); published = true; return publish(...args); };
+  assert.equal(await cycle(fx), "idle");
+  assert.ok(built);
+  measureIn(fx);
+  assert.equal(await cycle(fx), "idle");
+  assert.ok(published);
+  assertProbeStatus();
+});
+
+for (const verdict of ["landed", "withdrawn", "refused", "waiting"] as const) test(`a ${verdict} benchmark publication during an active core probe`, async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate, { now: BEFORE });
+  const previous = repo.commit({ "a.txt": "previous" }, "previous benchmark commit");
+  const first = repo.commit({ "a.txt": "verified" }, "newer verified");
+  assert.equal(await cycle(fx), "core");
+  const red = repo.commit({ "RED/tests": "" }, "red core under investigation");
+  let now = new Date(SLOT_END.getTime() - 3 * 60 * MINUTE);
+  fx.now = () => now;
+  const active = newMeasurement(TEST_MEASUREMENT, repo.layout.runs, now, {
+    commit: red, controller: first, label: "core-probe", steps: ["tests"], options: { rank: "culprit-search" },
+  });
+  const state = readState(repo.layout.state);
+  state.nightly = SLOT_START.toISOString();
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  state.measurement = { ...active, owner: { slot: "running probe", base: red, reverts: [], steps: ["tests"] } };
+  state.searching = { part: "core", commit: red, run: "red core", start: red, probes: {} };
+  const submitted = "b".repeat(40), run = join(repo.layout.runs, "previous-benchmark");
+  mkdirSync(run, { recursive: true });
+  const record = join(run, "previous.json");
+  writeFileSync(record, "{}\n");
+  writeOutcome(join(run, BENCH_OUTCOME), { status: 0 }, BEFORE);
+  const previousBench = { commit: previous, at: new Date(BEFORE.getTime() - 3 * 60 * MINUTE).toISOString(), run, record,
+    result: "previous benchmark submitted", outcome: "submitted" as const, submitted, attempts: 1, base: first, measured: true };
+  writeFileSync(repo.layout.state, JSON.stringify({ ...state, version: 2, bench: previousBench }));
+  fx.queue.submit(submitted);
+  assert.equal(fx.units.start({ name: TEST_MEASUREMENT, cwd: repo.root, command: ["retained probe"], log: join(repo.root, "probe.log") }), null);
+
+  let reads = 0, unreadable: "missing" | "throws" | null = null;
+  const answerOf = fx.queue.answer, readsPerTick: number[] = [];
+  fx.queue.answer = commit => {
+    assert.equal(commit, submitted);
+    reads++;
+    if (unreadable === "throws") throw Error("fixture queue answer could not be read");
+    return unreadable === "missing" ? null : answerOf(commit);
+  };
+  async function tick() {
+    const before = reads;
+    assert.equal(await cycle(fx), "idle");
+    readsPerTick.push(reads - before);
+    const current = readState(repo.layout.state);
+    assert.deepEqual(current.measurement, state.measurement, "the probe SHA, request, job start and rank stay with the same receipt");
+    assert.equal(fx.units.running(TEST_MEASUREMENT), true);
+    return current;
+  }
+  for (const observation of ["waiting", "refused", "missing", "throws"] as const) {
+    if (observation === "refused") fx.queue.answers.set(submitted, answer("refused", "fixture refused"));
+    if (observation === "missing" || observation === "throws") unreadable = observation;
+    const current = await tick();
+    assert.deepEqual(current.bench_publication ?? current.bench, previousBench, `the previous record stays submitted when the answer is ${observation}`);
+    assert.equal(fx.units.running(BENCH_UNIT), false);
+    assert.ok(!gate.measured.some(row => row.label === "bench-build"));
+    assert.deepEqual(fx.queue.submitted.map(item => item.commit), [submitted]);
+    now = new Date(now.getTime() + 10 * MINUTE);
+  }
+
+  unreadable = null;
+  if (verdict === "waiting") fx.queue.answers.delete(submitted);
+  else fx.queue.answers.set(submitted, answer(verdict, `fixture previous submission was ${verdict}`));
+  if (verdict !== "withdrawn") now = SLOT_END;
+  const next = await tick();
+  assert.deepEqual(fx.queue.submitted.map(item => item.commit), [submitted]);
+  if (verdict === "refused" || verdict === "waiting") {
+    assert.deepEqual(next.bench_publication ?? next.bench, previousBench, "rollover preserves the submitted record and its retry history");
+    assert.equal(next.bench?.outcome, "not-run");
+    assert.ok(next.benchmarks_due && Date.parse(next.benchmarks_due.until) > now.getTime());
+    assert.ok(!gate.measured.some(row => row.label === "bench-build"));
+    assert.equal(fx.units.running(BENCH_UNIT), false);
+    assert.deepEqual(readsPerTick, [1, 1, 1, 1, 1]);
+    if (verdict === "waiting") fx.queue.answers.set(submitted, answer("refused", "fixture refused after rollover"));
+    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+    assert.equal(await cycle(fx), "benchmarks", "publication retries once the probe ends");
+    const retried = readState(repo.layout.state);
+    assert.equal(retried.measurement, undefined);
+    assert.equal(retried.bench?.outcome, "not-run");
+    assert.deepEqual([retried.bench_publication?.record, retried.bench_publication?.base, retried.bench_publication?.attempts], [record, red, 2]);
+    assert.equal(retried.bench_publication?.outcome, "submitted");
+    assert.equal(fx.queue.submitted.length, 2);
+    assert.equal(fx.queue.submitted.at(-1)?.commit, retried.bench_publication.submitted);
+    return;
+  }
+  if (!next.benchmarks_due?.measuring) {
+    now = SLOT_END;
+    await tick();
+  }
+  assert.ok(next.benchmarks_due?.measuring, `queue reads: ${reads}, benchmark builds: ${gate.measured.filter(row => row.label === "bench-build").length}\n${fx.lines.join("\n")}`);
+  assert.equal(next.bench_publication?.outcome, verdict);
+  if (verdict === "landed") assert.equal(next.bench?.outcome, "not-run");
+  assert.equal(next.benchmarks_due.measuring.commit, first);
+  assert.equal(next.benchmarks_due.measuring.at, now.toISOString());
+  now = new Date(now.getTime() + 60 * MINUTE);
+  measureIn(fx);
+  const published = await tick();
+  assert.equal(published.bench_publication?.outcome, "submitted");
+  assert.equal(published.bench_publication?.commit, first);
+  assert.equal(readOutcome(join(published.bench_publication.run, BENCH_OUTCOME))?.at, now.toISOString());
+  assert.ok(now.getTime() < Date.parse(next.benchmarks_due.until));
+  assert.deepEqual(readsPerTick, [1, 1, 1, 1, 1, 0]);
+});
+
+test("a durable wide search can cross the benchmark deadline and gives the next night precedence", async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
+  let now = BEFORE;
+  fx.now = () => now;
+  const first = repo.commit({ "a.txt": "first" }, "green wide");
+  assert.equal(await cycle(fx), "core");
+  const red = repo.commit({ "RED/integrity": "" }, "red wide");
+  assert.equal(await cycle(fx), "core");
+  const state = readState(repo.layout.state), redRun = "red wide run";
+  state.wide.last_green = { commit: first, at: BEFORE.toISOString(), verdict: "green", failed: [], run: "green wide run" };
+  state.wide.last_run = { commit: red, at: SLOT_START.toISOString(), verdict: "red", failed: ["integrity"], run: redRun };
+  state.searching = { part: "wide", commit: red, run: redRun, start: red, probes: {} };
+  state.nightly = SLOT_START.toISOString();
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  writeState(repo.layout.state, state);
+
+  const urgent = SLOT_END.getTime() - (3 * 60 + 90) * MINUTE;
+  now = new Date(urgent - MINUTE);
+  detached(fx, first);
+  const warning = `wide culprit search at ${red.slice(0, 12)} is still active; benchmark deadline ${SLOT_END.toISOString()} is at risk`;
+  let checks = 0;
+  fx.measurement!.wait = async () => {
+    assert.equal(fx.units.running(BENCH_UNIT), false, "wide owns the controller until the search finishes");
+    if (++checks === 1) {
+      assert.ok(!fx.lines.includes(warning));
+      now = new Date(urgent);
+      return;
+    }
+    assert.equal(fx.lines.filter(line => line === warning).length, 1);
+    now = SLOT_END;
+    const active = readState(repo.layout.state).measurement!;
+    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+  };
+  assert.equal(await cycle(fx), "wide");
+  assert.equal(readState(repo.layout.state).searching, undefined);
+  assert.ok(fx.lines.some(line => line.includes(warning) && line.includes("replaced the night")));
+  repo.commit({ "later.txt": "new" }, "new core work");
+  assert.equal(await cycle(fx), "benchmarks", "the lost night gives the next benchmark precedence over core");
+  assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, red);
+});
+
+test("a lost benchmark keeps its retry until a retained wide search finishes", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate);
+  const setup = harness(repo, gate, { now: BEFORE });
+  const green = repo.commit({ "a.txt": "green" }, "green wide");
+  assert.equal(await cycle(setup), "core");
+  const red = repo.commit({ "RED/integrity": "" }, "red wide");
+  assert.equal(await cycle(setup), "core");
+  const now = new Date(SLOT_END.getTime() - 4 * 60 * MINUTE), before = at(now);
+  assert.equal(await cycle(before), "benchmarks");
+  const state = readState(repo.layout.state), original = state.benchmarks_due!.measuring!;
+  const redRun = "red wide run";
+  state.wide.last_green = { commit: green, at: BEFORE.toISOString(), verdict: "green", failed: [], run: "green wide run" };
+  state.wide.last_run = { commit: red, at: SLOT_START.toISOString(), verdict: "red", failed: ["integrity"], run: redRun };
+  state.searching = { part: "wide", commit: red, run: redRun, start: red, probes: {} };
+  writeState(repo.layout.state, state);
+  before.units.stop(BENCH_UNIT);
+
+  const restarted = measuredInline(at(now), green);
+  restarted.buildBench = () => assert.fail("the retry must use the original benchmark build");
+  assert.equal(await cycle(restarted), "wide");
+  assert.ok(gate.measured.some(row => row.label === "wide-probe" && row.rank === "culprit-search"));
+  const after = readState(repo.layout.state);
+  assert.equal(after.searching, undefined);
+  assert.deepEqual(after.benchmarks_due?.measuring, original);
+  assert.equal(restarted.units.running(BENCH_UNIT), false);
+  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 1);
+
+  await cycle(restarted);
+  const retry = readState(repo.layout.state).benchmarks_due?.measuring;
+  assert.equal(retry?.job?.starts, 2);
+  assert.equal(retry?.job?.outcome, original.job?.outcome);
+  assert.equal(restarted.units.running(BENCH_UNIT), true);
+  measureIn(restarted);
+  assert.equal(await cycle(restarted), "benchmarks");
+  assert.equal(readState(repo.layout.state).bench_publication?.outcome, "submitted");
+  assert.equal(restarted.units.specs.filter(spec => spec.name === BENCH_UNIT).length, 2);
+});
+
+test("back-to-back culprit probes through the deadline window still let benchmarks start and publish", async t => {
+  const repo = repository(t), gate = fakeGate(repo), fx = harness(repo, gate);
+  let now = BEFORE;
+  fx.now = () => now;
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  assert.equal(await cycle(fx), "core");
+  redHistory(repo);
+  const state = readState(repo.layout.state), previousRun = join(repo.layout.runs, "invalid-benchmark-history");
+  mkdirSync(previousRun, { recursive: true });
+  writeOutcome(join(previousRun, BENCH_OUTCOME), { status: 0, at: "invalid timestamp" }, BEFORE);
+  state.bench = { commit: first, at: BEFORE.toISOString(), run: previousRun, result: "landed", measured: true,
+    settled: BEFORE.toISOString(), submitted: null };
+  state.nightly = SLOT_START.toISOString();
+  state.benchmarks_due = { since: state.nightly, until: SLOT_END.toISOString() };
+  state.wide.last_run = { commit: first, at: state.nightly, verdict: "green", failed: [], run: "nightly wide" };
+  writeState(repo.layout.state, state);
+
+  const urgent = SLOT_END.getTime() - (3 * 60 + 90) * MINUTE;
+  now = new Date(urgent - 20 * MINUTE);
+  let probes = 0;
+  detached(fx, first);
+  fx.measurement!.wait = async () => {
+    const active = readState(repo.layout.state).measurement!;
+    if (active.request.label === "core-probe") {
+      probes++;
+      if (probes === 1) assert.equal(fx.units.running(BENCH_UNIT), false);
+      if (probes === 2) {
+        assert.equal(fx.units.running(BENCH_UNIT), true, "the benchmark starts beside the first in-window probe");
+        assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.at, new Date(urgent).toISOString());
+      }
+      if (probes === 3) measureIn(fx);
+      if (probes === 4) {
+        const bench = readState(repo.layout.state).bench_publication;
+        assert.equal(bench?.measured, true);
+        assert.equal(bench?.outcome, "submitted", "the record publishes while the search is still probing");
+      }
+      now = new Date(now.getTime() + (probes === 1 ? 20 : 60) * MINUTE);
+    }
+    fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+  };
+  assert.equal(await cycle(fx), "core");
+  assert.ok(probes >= 4);
+  assert.ok(now < SLOT_END);
+  assert.ok(fx.lines.some(line => line.includes(`deadline ${SLOT_END.toISOString()}, expected duration 180.0 min (three-hour fallback: invalid build start or outcome timestamp`)));
 });
 
 test("a core crossing the second slot starts overdue benchmarks before its records unit", async t => {
@@ -2814,7 +3757,7 @@ test("a nightly slot the controller first reaches hours later still makes the be
   assert.equal(bench.calls.length, 1);
 });
 
-test("the core goes first while the benchmarks are due, and they then measure the newest verified", async t => {
+test("on a quiet day benchmarks wait for the core, then measure the newest verified", async t => {
   const repo = repository(t), gate = fakeGate(repo), bench = stubBench(), at = machine(repo, gate, { bench });
   repo.commit({ "a.txt": "1\n" }, "verified one");
   await cycle(at(BEFORE));
@@ -3638,8 +4581,8 @@ test("nightly own-best coverage collapse is red even with no slower rows and sur
     const night = at(NIGHT);
     await cycle(night); await cycle(night); measureIn(night); await cycle(night);
     const state = readState(repo.layout.state);
-    assert.deepEqual(state.bench?.slower, []);
-    assert.deepEqual(state.bench?.coverage ?? null, counts);
+    assert.deepEqual(state.bench_publication?.slower, []);
+    assert.deepEqual(state.bench_publication?.coverage ?? null, counts);
     const shouldAlarm = counts === null || Object.values(counts).some(c => c.verdict !== "green");
     assert.equal(night.lines.some(line => line.includes("RED benchmark own-best coverage")), shouldAlarm);
     assert.equal(night.lines.some(line => line.includes("unreadable coverage marker")), marker !== undefined);
@@ -3660,6 +4603,20 @@ test("status says when the last night predates its coverage reading", () => {
   assert.match(statusText(status), /own-best coverage \(minimum 80%\): not recorded for the last night/);
   state.bench.coverage = null;
   assert.match(statusText(fullCheckStatus(state, { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT })), /own-best coverage \(minimum 80%\): unavailable/);
+});
+
+test("benchmark status JSON preserves the ordinary night and adds the separate publication", () => {
+  const publication = { commit: "a".repeat(40), at: NIGHT.toISOString(), run: "/run", record: "/run/bench.json",
+    result: "record submitted", submitted: "b".repeat(40), measured: true, outcome: "submitted" as const, slower: ["row"] };
+  const inputs = { main: null, verified: null, unverified: null, landedAt: () => "", controller: null, count: null, now: NIGHT };
+  const previous = fullCheckStatus({ ...emptyState(), bench: publication }, inputs);
+  const current = fullCheckStatus({ ...emptyState(), bench_publication: publication,
+    bench: { commit: publication.commit, at: publication.at, run: publication.run, measured: true, outcome: "record", submitted: null, result: "measured" } }, inputs);
+  const ordinary = { last: publication, slower: ["row"], coverage: null, due: null, slot: null };
+  assert.deepEqual(JSON.parse(JSON.stringify(previous.benchmarks)), { ...ordinary, publication: null });
+  assert.deepEqual(JSON.parse(JSON.stringify(current.benchmarks)), { ...ordinary, publication });
+  assert.deepEqual(Object.keys(current), Object.keys(previous));
+  assert.deepEqual(Object.keys(current.benchmarks).filter(key => key !== "publication"), Object.keys(ordinary));
 });
 
 test("native counts: the first core seeds its own snapshot, and each green core's snapshot becomes verified's base", async t => {

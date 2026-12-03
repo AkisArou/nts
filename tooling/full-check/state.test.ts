@@ -55,7 +55,7 @@ for (const route of ['explicit-false', 'explicit-true', 'measured', 'no-prior', 
   assert.equal(readFileSync(file, 'utf8'), original);
 });
 
-for (const version of [0, 3]) test(`overdue adoption cannot bypass protected state version ${version}`, t => {
+for (const version of [0, 4]) test(`overdue adoption cannot bypass protected state version ${version}`, t => {
   const file = join(testScratch(t, 'overdue-version'), 'state-v2.json'), state = emptyState();
   state.benchmarks_due = { since: AT, until: '2026-11-14T03:00:00.000Z' };
   state.bench = { commit: 'a'.repeat(40), at: '2026-11-12T03:30:00.000Z', run: '', result: 'not run', measured: false, submitted: null };
@@ -70,7 +70,7 @@ test('legacy task rows migrate once with stable distinct identities and no answe
   const original=JSON.stringify({version:1,core:{},wide:{},culprits:[],probes:[],tasks:rows});
   writeFileSync(legacy,original);
   const migrated=readState(file);
-  assert.equal(migrated.version,2);
+  assert.equal(migrated.version,3);
   assert.deepEqual(migrated.tasks.map(({at,line,answer})=>({at,line,answer})),rows.map(row=>({...row,answer:undefined})));
   assert.notEqual(migrated.tasks[0]!.id,migrated.tasks[1]!.id);
   assert.deepEqual(readState(file).tasks,migrated.tasks);
@@ -80,6 +80,22 @@ test('legacy task rows migrate once with stable distinct identities and no answe
   assert.equal(readFileSync(legacy,'utf8'),original);
   writeFileSync(legacy,JSON.stringify({version:1,core:{},wide:{},culprits:[],probes:[],tasks:[]}));
   assert.deepEqual(readState(file).tasks,migrated.tasks,'an old-format writer cannot replace v2');
+});
+
+for (const version of [1, 2]) test(`a v${version} benchmark publication is adopted once`, t => {
+  const file = join(testScratch(t, 'benchmark-publication-adoption'), 'state-v2.json');
+  const bench = { commit: 'a'.repeat(40), at: AT, run: '/run', record: '/run/record.json', result: 'submitted',
+    outcome: 'submitted', measured: true, submitted: 'b'.repeat(40), attempts: 1, base: 'c'.repeat(40) };
+  const original = JSON.stringify({ ...emptyState(), version, bench });
+  writeFileSync(file, original);
+  const migrated = readState(file);
+  assert.deepEqual(migrated.bench_publication, bench);
+  assert.equal(migrated.bench?.outcome, 'record');
+  assert.equal(migrated.bench.record, undefined);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  writeState(file, migrated);
+  assert.deepEqual(readState(file), migrated);
+  assert.equal(migrated.version, 3);
 });
 
 test('answers survive a controller publication from before the answer',t=>{

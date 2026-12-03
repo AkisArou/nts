@@ -49,7 +49,7 @@ export function controllerRunReferences(state: State, runs: string): Map<string,
   keep(state.measurement?.request.lastGreen?.run,'controller\'s measurement baseline');
   keep(state.benchmarks_due?.measuring?.run,'controller\'s active benchmark');
   keep(state.benchmarks_due?.measuring?.job?.outcome,'controller\'s benchmark job');
-  if(state.bench?.record && !state.bench.settled)keep(state.bench.run,'controller\'s benchmark awaiting publication');
+  if(state.bench_publication && !state.bench_publication.settled)keep(state.bench_publication.run,'controller\'s benchmark awaiting publication');
   return references;
 }
 

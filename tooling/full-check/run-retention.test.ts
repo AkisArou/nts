@@ -10,7 +10,7 @@ import {count,countLines,readKeep,sweep,type CountInput} from './count.ts';
 import {layout} from './layout.ts';
 import {readOpenIssueTexts,type GhRead} from './open-issues.ts';
 import {controllerRunReferences,liveRunRetention,type RunRetention} from './run-retention.ts';
-import {emptyState,writeState,type RunRecord} from './state.ts';
+import {emptyState,readState,writeState,type RunRecord} from './state.ts';
 
 const NOW=Date.parse('2026-11-29T12:00:00Z'), DAY=86_400_000;
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
@@ -209,4 +209,24 @@ test('settled records, finished searches and references outside the run root rel
   state.wide.records={commit:base.commit,at:base.at,run:'/cache/nts-full-check/runs/record',submitted:null,result:'landed',settled:base.at};
   assert.deepEqual([...controllerRunReferences(state,'/cache/nts-full-check/runs')],[]);
   assert.throws(()=>readOpenIssueTexts(()=>response({issues:page([],'same-cursor')})),/incomplete GitHub pagination/);
+});
+
+test('a pending benchmark record survives a sweep after a missed night and is released on landing', t => {
+  const f = fixture(t), run = f.run('benchmark-awaiting-publication'), record = join(run, 'record.json');
+  writeFileSync(record, '{}\n');
+  at(record, 4); at(run, 4);
+  const state = emptyState();
+  const publication = { commit: 'a'.repeat(40), at: '2026-11-25T03:00:00Z', run, record, result: 'submitted',
+    outcome: 'submitted' as const, submitted: 'b'.repeat(40), measured: true };
+  state.bench_publication = publication;
+  state.bench = { commit: 'c'.repeat(40), at: '2026-11-29T03:00:00Z', run: '', result: 'missed night', outcome: 'not-run', submitted: null, measured: false };
+  writeState(f.paths.state, state);
+  f.retention.references = () => controllerRunReferences(readState(f.paths.state), f.paths.runs);
+  assert.deepEqual(sweep(f.count().removable, f.cache), []);
+  assert.equal(readFileSync(record, 'utf8'), '{}\n');
+
+  state.bench_publication = { ...publication, outcome: 'landed', settled: '2026-11-29T04:00:00Z' };
+  writeState(f.paths.state, state);
+  assert.match(sweep(f.count().removable, f.cache)[0]!, /^swept .*\/benchmark-awaiting-publication/);
+  assert.equal(existsSync(record), false);
 });

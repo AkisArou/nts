@@ -63,8 +63,9 @@ test('supported v3 memory migrates, and a stale controller cannot erase a newer 
 
 test('future full-check state and outcomes refuse read, overwrite and restart deletion',t=>{
  const root=testScratch(t,'controller-future'),state=join(root,'state.json'),outcome=join(root,'outcome.json');
- const controllerFuture='{ "version": 3, "unrecognized": "preserved" }\n',future='{ "version": 2, "unrecognized": "preserved" }\n';
- for(const [file,read,write,bytes,version] of [[state,()=>readState(state),()=>writeState(state,emptyState()),controllerFuture,3],
+ const controllerVersion=emptyState().version+1;
+ const controllerFuture=json({version:controllerVersion,unrecognized:'preserved'}),future='{ "version": 2, "unrecognized": "preserved" }\n';
+ for(const [file,read,write,bytes,version] of [[state,()=>readState(state),()=>writeState(state,emptyState()),controllerFuture,controllerVersion],
    [outcome,()=>readOutcome(outcome),()=>writeOutcome(outcome,{status:0}),future,2]] as const){
   writeFileSync(file,bytes);assert.throws(read,new RegExp('future state version '+version));assert.throws(write,new RegExp('future state version '+version));
   assert.equal(readFileSync(file,'utf8'),bytes);

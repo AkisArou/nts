@@ -167,6 +167,15 @@ export type BenchRun = {
   settled?: string;
 };
 
+/** Publication survives the slot's result and the next slot's deadline. */
+export type BenchPublication = BenchRun & {
+  record: string;
+  /** A held queue entry the controller intends to withdraw and replace. */
+  replacement?: { submitted: string; attempt: number; failed_on?: string };
+  /** The reachable commit and attempt to enqueue or replay through the landing service. */
+  prepared?: { commit: string; base: string; attempt: number };
+};
+
 /** The attempt in flight: its commit, when it began, its run's folder, and the benchmarks unit that measures (background.ts). */
 export type Measuring = { commit: string; at: string; run: string; job?: Job };
 
@@ -213,8 +222,10 @@ export type CulpritAction = {
   };
 };
 
+const STATE_VERSION = 3;
+
 export type State = {
-  version: 2;
+  version: typeof STATE_VERSION;
   core: PartState;
   wide: PartState & {
     /** Full verified SHA whose owed wide has already yielded once to a stale core. */
@@ -234,6 +245,8 @@ export type State = {
    * (bench.ts).
    */
   bench?: BenchRun;
+  /** Latest measured record's publication, retained until a newer measurement has its own record. */
+  bench_publication?: BenchPublication;
   /** The nightly benchmarks while they are due (service.ts's runBenchmarks). */
   benchmarks_due?: BenchmarksDue;
   /** A night missed its record: order benchmark starts first until a record is measured. */
@@ -253,12 +266,12 @@ export type State = {
 };
 
 export function emptyState(): State {
-  return { version: 2, core: {}, wide: {}, culprits: [], probes: [], tasks: [], task_sequence: 0 };
+  return { version: STATE_VERSION, core: {}, wide: {}, culprits: [], probes: [], tasks: [], task_sequence: 0 };
 }
 
 export function readState(file: string, required = false): State {
-  // Import the old controller's last publication only before the new path exists.
-  // Older controllers/candidates keep their own file and never overwrite v2.
+  // Import the v1 controller's last publication only before the current path exists.
+  // Keep the v2 path for v3 so a v2 controller refuses the newer state by name.
   const legacy = basename(file) === 'state-v2.json' ? join(dirname(file), 'state.json') : file;
   let source = file, body: string;
   try { body = readFileSync(file, 'utf8'); }
@@ -272,8 +285,8 @@ export function readState(file: string, required = false): State {
     }
   }
   const value = JSON.parse(body) as Omit<State,'version'|'tasks'|'task_sequence'> & { version: number; records?: RecordsRun; task_sequence?: number; tasks?: Array<TaskRecord | Omit<TaskRecord,'id'|'sequence'>> };
-  assertStateVersion(value,2,source);
-  if (value.version !== 1 && value.version !== 2) throw new Error(`${source}: unknown state version ${String(value.version)}`);
+  assertStateVersion(value,STATE_VERSION,source);
+  if (value.version !== 1 && value.version !== 2 && value.version !== STATE_VERSION) throw new Error(`${source}: unknown state version ${String(value.version)}`);
   // One records run for both parts, from before each part kept its own: it was the core's.
   const { records, ...rest } = value;
   if (records && !rest.core?.records) rest.core = { ...rest.core, records };
@@ -281,9 +294,14 @@ export function readState(file: string, required = false): State {
   if (rest.wide) delete (rest.wide as PartState & { slot?: string }).slot;
   // The count the cycle kept, from before the count had a timer and a file of its own.
   delete (rest as { count?: unknown }).count;
-  if (rest.bench?.coverage !== undefined && rest.bench.coverage !== null) {
-    try { rest.bench.coverage = parseCoverage(rest.bench.coverage); }
+  for (const bench of [rest.bench, rest.bench_publication]) if (bench?.coverage !== undefined && bench.coverage !== null) {
+    try { bench.coverage = parseCoverage(bench.coverage); }
     catch (error) { throw new Error(`${source}: invalid benchmark own-best coverage`, { cause: error }); }
+  }
+  if (value.version < STATE_VERSION && rest.bench?.record) {
+    const { commit, at, run, result, measured, budget, record } = rest.bench;
+    rest.bench_publication = { ...rest.bench, record };
+    rest.bench = { commit, at, run, result, measured, outcome: "record", submitted: null, ...(budget ? { budget } : {}) };
   }
   const migrated = emptyState(), tasks = migrated.tasks;
   for (const row of rest.tasks ?? []) {
@@ -296,7 +314,7 @@ export function readState(file: string, required = false): State {
   // A due slot after an unmeasured night already owes the benchmark start,
   // including state written before this marker existed. Explicit choices stay.
   if (rest.benchmarks_overdue === undefined && rest.benchmarks_due && rest.bench && !rest.bench.measured) rest.benchmarks_overdue = true;
-  return { ...emptyState(), ...rest, version: 2, tasks, task_sequence: value.version === 1 ? migrated.task_sequence : rest.task_sequence! };
+  return { ...emptyState(), ...rest, version: STATE_VERSION, tasks, task_sequence: value.version === 1 ? migrated.task_sequence : rest.task_sequence! };
 }
 
 export type TaskAnswer = { issue: number; reason?: never } | { reason: string; issue?: never };
@@ -337,9 +355,9 @@ export function retainTaskHistory(state: State, now: Date): void {
 }
 
 export function writeState(file: string, state: State): void {
-  withStateWrite(file,2,() => {
-    assertStateVersion(state,2,file);
-    if (state.version !== 2) throw Error(`${file}: refusing a non-v2 controller publication`);
+  withStateWrite(file,STATE_VERSION,() => {
+    assertStateVersion(state,STATE_VERSION,file);
+    if (state.version !== STATE_VERSION) throw Error(`${file}: refusing controller publication with state version ${state.version}`);
     validateTasks(state.tasks,state.task_sequence,file);
     const current = existsSync(file) ? readState(file) : emptyState();
     const persisted = new Map(current.tasks.map(task => [task.id, task]));
@@ -373,8 +391,8 @@ export function writeState(file: string, state: State): void {
 export function answerTask(file: string, id: string, answer: TaskAnswer, now: Date): TaskRecord {
   if (!/^[0-9a-f]{16}$/.test(id)) throw Error(`invalid task id ${JSON.stringify(id)}`);
   if (!validAnswer(answer)) throw Error('a task answer needs a positive issue or a nonempty reason');
-  return withStateWrite(file,2,() => {
-    if (!existsSync(file) || (JSON.parse(readFileSync(file,'utf8')) as {version?:number}).version !== 2) throw Error('task answers wait for the controller to adopt state-v2.json');
+  return withStateWrite(file,STATE_VERSION,() => {
+    if (!existsSync(file) || (JSON.parse(readFileSync(file,'utf8')) as {version?:number}).version !== STATE_VERSION) throw Error(`task answers wait for the controller to adopt state version ${STATE_VERSION}`);
     const state = readState(file), task = state.tasks.find(task => task.id === id);
     if (!task) throw Error(`unknown task ${id}`);
     if (task.answer) {

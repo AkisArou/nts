@@ -27,9 +27,10 @@ import {declaredRunRoots,readKeep} from './keep.ts';
 //      submitted (seconds; followRecords); then the same for the benchmarks
 //      unit and the run record it kept (followBenchmarks). A unit still
 //      running benchmarks hold wide; core and records continue;
-//   1. overdue benchmarks after a night without a record, before another
-//      core, wide or records start; their unit queues for measurement at
-//      full-check rank. Existing work finishes and culprit probes keep rank.
+//   1. benchmarks near their deadline, or after a night without a record,
+//      before another core or wide start. A submitted core probe can run
+//      beside the benchmark; a wide search finishes first. The benchmark
+//      unit queues for measurement at full-check rank.
 //   2. a due core advancing stale `verified`, before an owed wide run, once
 //      per verified until that wide starts; otherwise the wide steps on changed
 //      `verified`, after their minimum gap, when no
@@ -88,7 +89,7 @@ import {nodeToolchain} from '../gate/toolchain.ts';
 import { CENSUS_RETIREMENTS_TRAILER, sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
-import { look, newJob, start, startAgain, systemdUnits, writeOutcome, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
+import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Outcome, type Seen, type Units, type UnitSpec } from "./background.ts";
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
@@ -110,7 +111,7 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { readSnapshots } from "../records/native-counts.ts";
@@ -167,16 +168,28 @@ export type Effects = {
 const short = (sha: string) => sha.slice(0, 12);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+function measurementDoing(active: ActiveMeasurement): Doing {
+  return { doing: typeof active.owner === "string" ? active.owner : "probe", commit: active.request.commit, since: active.job.at };
+}
+
+function currentWork(state: State): Doing | undefined {
+  return state.measurement ? measurementDoing(state.measurement) : state.now;
+}
+
 /** One cycle: the first due piece of work, or nothing. */
 export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks" | "idle" | "restart"> {
   const state = readState(fx.layout.state);
   retainTaskHistory(state,fx.now());
+  if (state.measurement) state.now = measurementDoing(state.measurement);
   writeState(fx.layout.state,state);
   try {
     if (state.measurement) {
       const active = state.measurement;
       const m = measurementResult(active, fx.units, fx.now());
-      if (!m) return "idle";
+      if (!m) {
+        if (typeof active.owner !== "string" && state.searching) await followBenchmarksDuringProbe(fx, state, state.searching.part);
+        return "idle";
+      }
       if (active.owner === "count-seed") {
         finishSeed(fx, state, active.request.commit, m);
         return "core";
@@ -212,11 +225,18 @@ function beforeWideMeasurement(fx:Effects,state:State):void{
   const reason=benchmarkBusy(fx,state);if(reason)throw new WideBenchmarkWait(reason);
 }
 function benchmarkBusy(fx:Pick<Effects,'units'>,state:State):string|null{
-  let active:boolean;
-  try{active=fx.units.running(BENCH_UNIT);}
-  catch(error){throw new ToolingInstrumentError('tooling-setup','cannot observe nightly benchmark unit '+BENCH_UNIT+': '+message(error),{cause:error});}
-  const retained=state.benchmarks_due?.measuring;
-  return active||retained?'benchmark measurement: '+(retained?.job?.unit??BENCH_UNIT)+' blocks wide work':null;
+  const running = (unit: string) => {
+    try { return fx.units.running(unit); }
+    catch (error) { throw new ToolingInstrumentError("tooling-setup", `cannot observe nightly benchmark unit ${unit}: ${message(error)}`, { cause: error }); }
+  };
+  const block = (unit: string) => `benchmark measurement: ${unit} blocks wide work`;
+  if (running(BENCH_UNIT)) return block(BENCH_UNIT);
+  const retained = state.benchmarks_due?.measuring;
+  if (!retained) return null;
+  const unit = retained.job?.unit ?? BENCH_UNIT;
+  // An existing wide search can continue beside an inactive benchmark job whose retry waits for the search.
+  if (state.searching?.part === "wide" && (unit === BENCH_UNIT || !running(unit))) return null;
+  return block(unit);
 }
 
 async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records" | "benchmarks" | "idle"> {
@@ -230,9 +250,24 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     await findCulprit(fx, state, part, red);
     return part;
   }
-  refreshNightly(fx, state);
-  const now = fx.now();
+  let now = fx.now();
+  refreshNightly(fx, state, now);
   const verified = fx.git.commit("refs/heads/verified");
+  let earlyBench;
+  for (;;) {
+    const priority = benchmarkStartPriority(state, now);
+    const canTryEarly = priority && verified && !benchmarkBusy(fx, state);
+    // Let a due core search submit its ranked probe before trying the benchmark build.
+    if (canTryEarly && await retryCulprit(fx, state, "core", now)) return "core";
+    earlyBench = canTryEarly ? startDueBenchmarks(fx, state, verified, now, priority.reason) : null;
+    if (earlyBench === "started" || earlyBench === "done") return "benchmarks";
+    if (earlyBench !== "waiting") break;
+    // A held build can return after the next slot has already opened. Use the
+    // same clock observation for the slot and the following wide decision.
+    now = fx.now();
+    if (!refreshNightly(fx, state, now)) break;
+  }
+
   // With no previous wide result, only nights after scheduling began are
   // owed. Keep that origin across restarts and idle deferrals, as for benches.
   if (!state.wide.since) {
@@ -255,8 +290,6 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     delete state.wide.postponed_for_verified;
     writeState(fx.layout.state, state);
   }
-  const overdue = startOverdueBenchmarks(fx, state);
-  if (overdue) return overdue === "waiting" ? "idle" : "benchmarks";
   const coreFirst = coreDue && verified && wide.due && !wide.waiting
     && state.wide.postponed_for_verified !== verified && coreRank(fx, main) === CULPRIT_SEARCH_RANK;
   if (coreFirst) {
@@ -268,42 +301,40 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   if (wide.due && !wide.waiting && verified && !coreFirst) {
     if (wide.due === "nightly" && busy) fx.log(`nightly wide idle deadline passed (${busy}); entering admission at full-check priority`);
     fx.log(`wide steps due (${wide.due === "nightly" ? "the nightly run" : "verified advanced and the machine is idle"}) on verified ${short(verified)}`);
-    holds(state, `the wide steps on verified ${short(verified)} go first`);
+    if (!earlyBench) holds(state, `the wide steps on verified ${short(verified)} go first`);
     await runPart(fx, state, "wide", verified);
     return "wide";
   }
   if (coreDue) {
-    holds(state, `the core on main ${short(main)} goes first`);
+    if (!earlyBench) holds(state, `the core on main ${short(main)} goes first`);
     await runPart(fx, state, "core", main);
     return "core";
   }
   // A search that could not finish is taken up again; what it measured is kept.
   for (const part of ["core", "wide"] as const) {
-    if(part==="wide"&&benchmark)continue;
-    const red = state[part].last_run;
-    if (heldCulpritSearch(red) && now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS) {
-      holds(state, `the ${part} culprit search goes first`);
-      await findCulprit(fx, state, part, red);
-      writeState(fx.layout.state, state);
-      return part;
-    }
+    if (part === "wide" && benchmark) continue;
+    if (await retryCulprit(fx, state, part, now)) return part;
   }
   // One night's run in flight at a time, as one delta of a part's rows is: a
   // night measures once the last run has landed or been given up.
   const due = state.benchmarks_due;
-  if(benchmark)return "idle";
+  if (benchmark || earlyBench) return "idle";
   if (wide.due === "nightly" && wide.waiting && due && !due.measuring) {
     holds(state, `the nightly wide run waits: ${wide.waiting}`);
     writeState(fx.layout.state, state);
     return "idle";
   }
-  if (due && !due.measuring && verified && !(due.asked && now.getTime() - Date.parse(due.asked) < BENCH_ASK_AGAIN_MS)) {
-    if (publishing(state.bench)) {
-      const waiting = `the run at ${short(state.bench.commit)} still waits to land (${state.bench.result})`;
-      if (due.waiting !== waiting) { due.waiting = waiting; writeState(fx.layout.state, state); }
-    } else if (startBenchmarks(fx, state, verified) !== "waiting") return "benchmarks";
-  }
-  return "idle";
+  const bench = startDueBenchmarks(fx, state, verified, now);
+  return bench === "started" || bench === "done" ? "benchmarks" : "idle";
+}
+
+async function retryCulprit(fx: Effects, state: State, part: Part, now: Date): Promise<boolean> {
+  const red = state[part].last_run;
+  if (!heldCulpritSearch(red) || !(now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS)) return false;
+  holds(state, `the ${part} culprit search goes first`);
+  await findCulprit(fx, state, part, red);
+  writeState(fx.layout.state, state);
+  return true;
 }
 
 /** The steps a part runs at a commit, from that commit's own all.sh and owed.mjs. */
@@ -366,7 +397,7 @@ async function runPart(fx: Effects, state: State, part: Part, commit: string): P
 }
 
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
-  work: Omit<MeasurementRequest, "id" | "version" | "controller">): Promise<Measurement> {
+  work: Omit<MeasurementRequest, "id" | "version" | "controller">, probePart?: Part): Promise<Measurement> {
   if (work.steps.includes("gate-inputs")) {
     const reverts = fx.queue.censusReverts?.() ?? [];
     if (reverts.length) {
@@ -381,8 +412,12 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   }
   const what = typeof owner === "string" ? owner : "probe";
   const worker = fx.measurement;
-  if (!worker) return doing(fx, state, what, work.commit,
-    () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
+  if (!worker) {
+    const result = doing(fx, state, what, work.commit,
+      () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
+    if (probePart) await followBenchmarksDuringProbe(fx, state, probePart);
+    return result;
+  }
   if (state.measurement || fx.units.running(worker.unit)) throw Error(`measurement unit ${worker.unit} already owns the gate tree`);
   const active = { ...newMeasurement(worker.unit, fx.layout.runs, new Date(at), { ...work, controller: worker.code() }), owner };
   const source = worker.source(active.request.controller), node = fx.node(source);
@@ -390,15 +425,19 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   const spec = measurementUnit(source, active, node);
   const error = start(fx.units, spec, active.job, () => {
     state.measurement = active;
-    state.now = { doing: what, commit: work.commit, since: at };
+    state.now = measurementDoing(active);
     writeState(fx.layout.state, state);
   });
   fx.log(error ? `measurement unit ${active.job.unit} did not start: ${error}; logs ${spec.log}`
     : `${work.label} at ${short(work.commit)} measures in ${active.job.unit}; logs ${spec.log}`);
   for (;;) {
     const result = measurementResult(active, fx.units, fx.now(), error ?? undefined);
-    if (result) return result;
+    if (result) {
+      if (probePart === "wide") refreshNightly(fx, state);
+      return result;
+    }
     beforeRun(fx);
+    if (probePart) await followBenchmarksDuringProbe(fx, state, probePart);
     await worker.wait();
   }
 }
@@ -539,6 +578,7 @@ function pushVerified(fx: Effects, state: State): void {
  */
 const activeOperations = new WeakSet<State>();
 function doing<T>(fx: Effects, state: State, what: Doing["doing"], commit: string, work: () => T, since = fx.now().toISOString()): T {
+  if (state.measurement) return work();
   const nested = activeOperations.has(state);
   const previous = nested ? state.now : undefined;
   activeOperations.add(state);
@@ -1054,7 +1094,7 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
       ...(files?.length ? { tooling: files } : {}), ...countProbe,
       ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
-      lastGreen: state[part].last_green, options });
+      lastGreen: state[part].last_green, options }, part);
     return finishProbe(fx, state, owner, present, options, m);
   };
 }
@@ -1198,11 +1238,9 @@ export function recordsUnit(layout: Layout, part: Part, records: { commit: strin
  */
 function startRecords(fx: Effects, state: State, part: Part, records: RecordsRun & { run: string }, again = false): void {
   const tree = fx.layout.records[part], now = fx.now(), save = () => writeState(fx.layout.state, state);
-  if (startOverdueBenchmarks(fx, state) === "waiting") {
-    records.result = "waiting for overdue benchmarks to start";
-    save();
-    return;
-  }
+  refreshNightly(fx, state);
+  const priority = state.benchmarks_overdue ? benchmarkStartPriority(state, now) : null;
+  if (priority && !benchmarkBusy(fx, state)) startDueBenchmarks(fx, state, fx.git.commit("refs/heads/verified"), now, priority.reason);
   let spec: UnitSpec | null = null, error: string | null = null;
   try {
     if (!records.pin) throw new Error("the records have no pin to record with");
@@ -1366,6 +1404,8 @@ type Follow = {
   gone: string;
   given: (result: string) => string;
   remake: (main: string) => Promise<void>;
+  /** Benchmark retries journal the withdrawal before replacing a held entry. */
+  bench?: BenchPublication;
 };
 
 /**
@@ -1378,18 +1418,37 @@ type Follow = {
  * once; a held one is withdrawn before it is replaced, so it never lands
  * behind its replacement. Returns whether it made it again.
  */
-async function followLanding(fx: Effects, state: State, landing: Landing, follow: Follow): Promise<boolean> {
-  const answer = landing.submitted ? fx.queue.answer(landing.submitted) : null;
+async function followLanding(fx: Effects, state: State, landing: Landing, follow: Follow, mode: "all" | "settle-only" = "all"): Promise<boolean> {
+  const bench = follow.bench, replacement = bench?.replacement;
+  if (bench?.prepared) {
+    if (mode === "settle-only") return false;
+    await publishBenchmark(fx, state, bench);
+    return true;
+  }
+  let answer: LandingAnswer | "waiting" | null;
+  try { answer = landing.submitted ? fx.queue.answer(landing.submitted) : null; }
+  catch (error) {
+    if (mode === "settle-only") return false;
+    throw error;
+  }
+  if (bench && replacement?.submitted === landing.submitted && (answer === "waiting" || answer?.state !== "landed")) {
+    if (mode === "settle-only") return false;
+    return resumeBenchmarkReplacement(fx, state, bench, fx.git.commit("refs/heads/main")!);
+  }
   if (answer === "waiting") return false;
-  if (answer) landing.answer = answer;
   if (answer?.state === "landed" || answer?.state === "withdrawn") {
+    if (bench) delete bench.replacement;
+    landing.answer = answer;
     landing.settled = fx.now().toISOString();
     landing.result = answer.state === "landed" ? `landed as ${short(answer.tip ?? landing.submitted!)}` : `withdrawn: ${answer.message}`;
     landing.outcome = answer.state;
     fx.log(`${follow.named(landing.submitted)}: ${landing.result}`);
     writeState(fx.layout.state, state);
+    if (bench) releaseBenchmarkRef(fx, bench);
     return false;
   }
+  if (mode === "settle-only") return false;
+  if (answer) landing.answer = answer;
   const why = !landing.submitted ? `nothing was submitted (${landing.result})` : answer ? `${answer.state}: ${answer.message}` : "the landing queue has no record of it";
   const attempts = landing.attempts ?? 1, kept = existsSync(follow.source), main = fx.git.commit("refs/heads/main")!;
   if (attempts >= RECORDS_ATTEMPTS || !kept) {
@@ -1399,7 +1458,14 @@ async function followLanding(fx: Effects, state: State, landing: Landing, follow
     landing.outcome = "given-up";
     task(fx, state, follow.given(landing.result));
     writeState(fx.layout.state, state);
+    if (bench) releaseBenchmarkRef(fx, bench);
     return false;
+  }
+  if (answer?.state === "held" && bench && landing.submitted) {
+    landing.outcome = "failed";
+    bench.replacement = { submitted: landing.submitted, attempt: attempts + 1 };
+    writeState(fx.layout.state, state);
+    return resumeBenchmarkReplacement(fx, state, bench, main);
   }
   // Refused, held or lost, it is no longer in the queue: the attempt failed, and is made again.
   if (landing.outcome !== "failed") { landing.outcome = "failed"; writeState(fx.layout.state, state); }
@@ -1453,6 +1519,10 @@ function followRecordsLanding(fx: Effects, state: State, part: Part, records: Re
  * may be another measurement's for an hour, and each attempt builds first.
  */
 export const BENCH_ASK_AGAIN_MS = 10 * 60_000;
+const BENCH_FALLBACK_DURATION_MS = 3 * HOUR;
+// Allow an in-flight controller cycle to finish and give admission, build
+// variation and publication room beyond the last measured duration.
+const BENCH_DEADLINE_MARGIN_MS = 90 * 60_000;
 /**
  * The benchmarks unit's hang guard: a night's run takes two to three hours,
  * and one still going at eight never finishes. Past it the unit is stopped,
@@ -1462,9 +1532,6 @@ export const BENCH_HANG_GUARD = "8h";
 /** The benchmarks unit's outcome, and its own output, in its run's folder (measureJob). */
 export const BENCH_OUTCOME = "bench.outcome.json";
 export const BENCH_UNIT_LOG = "bench.unit.log";
-
-/** Whether the last night's run is being published: it kept a record, and nothing has settled it. */
-const publishing = (bench: BenchRun | undefined): bench is BenchRun & { record: string } => !!bench?.record && !bench.settled;
 
 /**
  * The benchmarks unit: service.ts --benchmarks in the bench tree, at the
@@ -1489,43 +1556,93 @@ export function benchmarksUnit(layout: Layout, measuring: { commit: string; run:
  * it. A slot that comes while a night's run measures is answered when it
  * ends (cycle).
  */
-function refreshNightly(fx: Effects, state: State): void {
-  const now = fx.now();
+function refreshNightly(fx: Effects, state: State, now = fx.now()): boolean {
   if (!state.nightly) { state.nightly = now.toISOString(); writeState(fx.layout.state, state); }
+  noteWideSearchBenchmarkRisk(fx, state, now);
   const night = dueNightly(fx.schedule, new Date(state.nightly), now);
-  if (night && !state.benchmarks_due?.measuring) answerNightly(fx, state, night, fx.git.commit("refs/heads/verified"));
+  if (!night || state.benchmarks_due?.measuring) return false;
+  answerNightly(fx, state, night, fx.git.commit("refs/heads/verified"), now);
+  return true;
 }
 
-/** Controller start order only: the unit retains full-check admission rank. */
-function startOverdueBenchmarks(fx: Effects, state: State): "waiting" | "done" | "started" | null {
-  refreshNightly(fx, state);
+/** Use the outcome time rather than the time the controller collected or published it. */
+function benchmarkDuration(bench: BenchRun | undefined, now: Date): { milliseconds: number; source: string } {
+  const fallback = (reason: string) => ({ milliseconds: BENCH_FALLBACK_DURATION_MS, source: `three-hour fallback: ${reason}` });
+  if (!bench?.measured || !bench.run) return fallback("no retained measured benchmark run");
+  const file = join(bench.run, BENCH_OUTCOME);
+  let outcome: Outcome | null;
+  try { outcome = readOutcome(file); }
+  catch { return fallback(`unreadable benchmark outcome ${file}`); }
+  if (!outcome) return fallback(`missing benchmark outcome ${file}`);
+  const end = Date.parse(outcome.at), milliseconds = end - Date.parse(bench.at);
+  if (!(milliseconds > 0) || end > now.getTime()) return fallback(`invalid build start or outcome timestamp in measured run ${file}`);
+  return { milliseconds, source: `measured run at ${short(bench.commit)} (${file})` };
+}
+
+/** This changes controller start order. The unit retains full-check admission rank. */
+function benchmarkStartPriority(state: State, now: Date): { nearDeadline: boolean; reason: string } | null {
   const due = state.benchmarks_due;
-  if (!state.benchmarks_overdue || !due || due.measuring || benchmarkBusy(fx, state)) return null;
-  const verified = fx.git.commit("refs/heads/verified");
-  if (!verified) return null; // A core must establish the first verified.
-  if (publishing(state.bench)) {
-    const waiting = `the run at ${short(state.bench.commit)} still waits to land (${state.bench.result})`;
+  if (!due || due.measuring) return null;
+  const duration = benchmarkDuration(state.bench_publication ?? state.bench, now);
+  const nearDeadline = Date.parse(due.until) - now.getTime() <= duration.milliseconds + BENCH_DEADLINE_MARGIN_MS;
+  if (!state.benchmarks_overdue && !nearDeadline) return null;
+  const why = state.benchmarks_overdue ? "the previous night has no measured record" : "remaining time is within the expected duration plus the 90 min margin";
+  return { nearDeadline, reason: `${why}, deadline ${due.until}, expected duration ${(duration.milliseconds / 60_000).toFixed(1)} min (${duration.source})` };
+}
+
+function noteWideSearchBenchmarkRisk(fx: Effects, state: State, now: Date): void {
+  const due = state.benchmarks_due, search = state.searching;
+  if (search?.part !== "wide" || !due || !benchmarkStartPriority(state, now)?.nearDeadline) return;
+  const waiting = `wide culprit search at ${short(search.commit)} is still active; benchmark deadline ${due.until} is at risk`;
+  if (due.waiting === waiting) return;
+  due.waiting = waiting;
+  fx.log(waiting);
+  writeState(fx.layout.state, state);
+}
+
+/** A core probe has its own ranked unit before the controller builds the benchmark beside it. */
+async function followBenchmarksDuringProbe(fx: Effects, state: State, part: Part): Promise<void> {
+  // Settle terminal publications here. Leave retries to the main schedule.
+  if (part === "core") await followBenchmarks(fx, state, "settle-only");
+  refreshNightly(fx, state);
+  if (part === "wide") return;
+  const now = fx.now(), priority = benchmarkStartPriority(state, now);
+  if (priority && !benchmarkBusy(fx, state)) {
+    beforeRun(fx);
+    startDueBenchmarks(fx, state, fx.git.commit("refs/heads/verified"), now, priority.reason);
+  }
+}
+
+/** One night's run in flight at a time, including publication. */
+function startDueBenchmarks(fx: Effects, state: State, verified: string | null, now: Date, priority?: string): "waiting" | "done" | "started" | null {
+  const due = state.benchmarks_due;
+  if (!due || due.measuring || !verified || state.searching?.part === "wide") return null;
+  const publication = state.bench_publication;
+  if (publication && !publication.settled) {
+    const waiting = publication.replacement?.failed_on ? publication.result
+      : `the run at ${short(publication.commit)} still waits to land (${publication.result})`;
     if (due.waiting !== waiting) { due.waiting = waiting; writeState(fx.layout.state, state); }
     return "waiting";
   }
-  if (due.asked && fx.now().getTime() - Date.parse(due.asked) < BENCH_ASK_AGAIN_MS) return "waiting";
+  if (due.asked && now.getTime() - Date.parse(due.asked) < BENCH_ASK_AGAIN_MS) return "waiting";
+  if (priority) fx.log(`benchmarks at ${short(verified)} go first: ${priority}`);
   return startBenchmarks(fx, state, verified);
 }
 
-function answerNightly(fx: Effects, state: State, night: Date, verified: string | null): void {
-  const now = fx.now().toISOString(), left = state.benchmarks_due;
+function answerNightly(fx: Effects, state: State, night: Date, verified: string | null, observedAt: Date): void {
+  const now = observedAt.toISOString(), left = state.benchmarks_due;
   const previousSlotEnd = nextNightly(fx.schedule, lastNightly(fx.schedule, new Date(state.nightly!)));
   if (left || (state.bench && !state.bench.measured) || night.getTime() > previousSlotEnd.getTime()) state.benchmarks_overdue = true;
   state.nightly = now;
   if (left) {
-    endNight(fx, state, { commit: verified ?? "", at: now, run: "", outcome: "not-run",
+    setNightResult(fx, state, { commit: verified ?? "", at: now, run: "", outcome: "not-run",
       result: `not run: ${left.waiting ?? "no cycle reached them"}; the nightly slot at ${night.toISOString()} replaced the night` });
   }
   if (verified && state.bench?.measured && state.bench.commit === verified) fx.log(`benchmarks: nts-bench already measured verified ${short(verified)}`);
   else {
     const until = nextNightly(fx.schedule, night).toISOString();
     state.benchmarks_due = { since: now, until };
-    fx.log(`benchmarks due until ${until}: nts-bench measures the newest verified ${state.benchmarks_overdue ? "before another core, wide or records start (the previous night has no measured record)" : "once the core has nothing to do"}, once the measurement lock admits it`);
+    fx.log(`benchmarks due until ${until}: nts-bench measures the newest verified ${state.benchmarks_overdue ? "at the next available start (the previous night has no measured record)" : "once the core has nothing to do or the deadline requires a start"}, once the measurement lock admits it`);
   }
   writeState(fx.layout.state, state);
 }
@@ -1542,11 +1659,18 @@ function holds(state: State, what: string): void {
 /** The night has its answer: the benchmarks are no longer due, and the status says how they ended. */
 const budgetText = (budget: MeasureOutcome["budget"]) => budget ? `; session time budget exhausted; unreached: ${budget.unreached.join(", ") || "(none)"}` : "";
 
-function endNight(fx: Effects, state: State, bench: Pick<BenchRun, "commit" | "at" | "run" | "result" | "outcome"> & Partial<BenchRun>): "done" {
+type NightResult = Pick<BenchRun, "commit" | "at" | "run" | "result" | "outcome"> & Partial<BenchRun>;
+
+/** Prepare the result for a save that also carries any next slot, task or publication. */
+function setNightResult(fx: Effects, state: State, bench: NightResult): void {
   state.bench = { submitted: null, measured: false, ...bench };
   delete state.benchmarks_due;
   if (bench.measured) delete state.benchmarks_overdue;
   fx.log(`benchmarks at ${bench.commit ? short(bench.commit) : "nothing verified"}: ${bench.result}${budgetText(bench.budget)}`);
+}
+
+function endNight(fx: Effects, state: State, bench: NightResult): "done" {
+  setNightResult(fx, state, bench);
   writeState(fx.layout.state, state);
   return "done";
 }
@@ -1625,7 +1749,7 @@ function startMeasuring(fx: Effects, state: State, measuring: Measuring, again =
  * Returns whether it did work the cycle counts: a night answered, or a record
  * published.
  */
-async function followBenchmarks(fx: Effects, state: State): Promise<boolean> {
+async function followBenchmarks(fx: Effects, state: State, publication: "all" | "settle-only" = "all"): Promise<boolean> {
   const due = state.benchmarks_due, measuring = due?.measuring;
   if (due && measuring && !measuring.job) {
     // An attempt from before the benchmarks ran in a unit of their own, which a stopped controller cut short.
@@ -1644,6 +1768,15 @@ async function followBenchmarks(fx: Effects, state: State): Promise<boolean> {
     }
     if (seen.state === "running") return false;
     if (seen.state === "lost" && seen.again) {
+      if (state.searching?.part === "wide") {
+        const waiting = `${seen.why}. Retry waits for the wide culprit search at ${short(state.searching.commit)}`;
+        if (due.waiting !== waiting) {
+          due.waiting = waiting;
+          fx.log(`benchmarks at ${short(measuring.commit)}: ${waiting}`);
+          writeState(fx.layout.state, state);
+        }
+        return false;
+      }
       fx.log(`benchmarks at ${short(measuring.commit)}: ${seen.why}; it is started once more`);
       startMeasuring(fx, state, measuring, true);
       return false;
@@ -1653,27 +1786,37 @@ async function followBenchmarks(fx: Effects, state: State): Promise<boolean> {
     rmSync(join(measuring.run, "nts"), { force: true });
     for (const binary of ["nts-bench", "nts"]) rmSync(join(measuring.run, `${binary}.d`), { force: true });
     if (seen.state === "lost") {
-      endNight(fx, state, { commit: measuring.commit, at: measuring.at, run: measuring.run, outcome: "interrupted",
+      setNightResult(fx, state, { commit: measuring.commit, at: measuring.at, run: measuring.run, outcome: "interrupted",
         result: `${seen.why}, started ${measuring.job.starts} time(s); see ${join(measuring.run, BENCH_UNIT_LOG)}` });
       task(fx, state, `- The nightly benchmarks at ${short(measuring.commit)} did not finish: ${state.bench!.result}. The next nightly slot measures again.`);
       writeState(fx.layout.state, state);
       return true;
     }
-    delete due.measuring;
-    writeState(fx.layout.state, state);
     return measured(fx, state, measuring, seen.outcome);
   }
-  const bench = state.bench;
-  if (!publishing(bench)) return false;
+  const bench = state.bench_publication;
+  if (!bench || bench.settled) return false;
   return followLanding(fx, state, bench, {
+    bench,
     named: submitted => `benchmark run ${submitted ? short(submitted) : "(none submitted)"} at ${short(bench.commit)}`,
     source: bench.record,
     again: main => `its record is published again on main ${short(main)}`,
     not: "not published again",
     gone: `its record ${bench.record} is gone`,
-    given: result => `- The nightly benchmark run at ${short(bench.commit)} did not land: ${result}. Its record ${bench.record} is kept with its run's logs; publish it on main with tooling/bench/run-record.ts publish.`,
-    remake: main => publishAndSubmit(fx, state, bench, main),
-  });
+    given: result => benchmarkPublicationTask(bench, result),
+    remake: main => publishBenchmark(fx, state, bench, main),
+  }, publication);
+}
+
+/** Replay the withdrawal before rendering the reserved attempt on main. */
+async function resumeBenchmarkReplacement(fx: Effects, state: State, bench: BenchPublication, main: string): Promise<boolean> {
+  const replacement = bench.replacement!;
+  if (replacement.failed_on === main) return false;
+  const withdrawn = fx.queue.withdraw(replacement.submitted, { once: true });
+  if (withdrawn === "requested" || withdrawn === "too-late") return false;
+  fx.log(`benchmark run ${short(replacement.submitted)} at ${short(bench.commit)}: its held record is published again on main ${short(main)}`);
+  await publishBenchmark(fx, state, bench, main);
+  return true;
 }
 
 /**
@@ -1691,72 +1834,121 @@ async function measured(fx: Effects, state: State, measuring: Measuring, outcome
       endNight(fx, state, { commit, at, run, result: why, outcome: "not-run", budget: outcome.budget });
       return true;
     }
+    delete state.benchmarks_due!.measuring;
     askLater(fx, state, commit, why);
     return false;
   }
   if (!outcome.record) {
-    endNight(fx, state, { commit, at, run, result: `nts-bench exited ${outcome.status}: ${outcome.none}`, outcome: "no-record", budget: outcome.budget });
+    setNightResult(fx, state, { commit, at, run, result: `nts-bench exited ${outcome.status}: ${outcome.none}`, outcome: "no-record", budget: outcome.budget });
     task(fx, state, `- The nightly benchmark run at ${short(commit)} kept no run record (nts-bench exited ${outcome.status}: ${outcome.none}${budget}); see ${run}.`);
     writeState(fx.layout.state, state);
     return true;
   }
-  endNight(fx, state, { commit, at, run, outcome: "record", measured: true, record: outcome.record, budget: outcome.budget,
-    result: `run record ${basename(outcome.record, ".json")}${outcome.status ? ` (nts-bench exited ${outcome.status})` : ""}, to publish on the newest main` });
-  await publishAndSubmit(fx, state, state.bench as BenchRun & { record: string }, fx.git.commit("refs/heads/main")!);
+  const night: BenchRun = { commit, at, run, outcome: "record", measured: true, submitted: null, budget: outcome.budget,
+    result: `run record ${basename(outcome.record, ".json")}${outcome.status ? ` (nts-bench exited ${outcome.status})` : ""}, to publish on the newest main` };
+  const publication = state.bench_publication = { ...night, record: outcome.record };
+  endNight(fx, state, night);
+  await publishBenchmark(fx, state, publication);
   return true;
 }
 
-/**
- * A night's run record published on `main`, the newest, by main's own
- * run-record.ts publish in the bench tree, and the results-only commit it
- * made there submitted. Each call is an attempt, whatever comes of it; one
- * that commits nothing, because main has the record already, settles it. The
- * first commit's full.md says which rows are slower than their own best: a
- * task, once.
- */
-async function publishAndSubmit(fx: Effects, state: State, bench: BenchRun & { record: string }, main: string): Promise<void> {
-  const attempt = (bench.attempts ?? 0) + 1, log = join(bench.run, `publish-${attempt}.log`);
-  Object.assign(bench, { attempts: attempt, base: main, submitted: null });
-  delete bench.answer;
+/** Render and durably retain the next attempt's queue identity. */
+function prepareBenchmark(fx: Effects, state: State, bench: BenchPublication, main: string): BenchPublication["prepared"] {
+  const replacement = bench.replacement?.submitted === bench.submitted ? bench.replacement : undefined;
+  const attempt = replacement?.attempt ?? (bench.attempts ?? 0) + 1, log = join(bench.run, `publish-${attempt}.log`);
+  const dir = fx.layout.bench, tree = new Git(dir, fx.git.env);
+  let published: ReturnType<typeof publishAt>;
   try {
-    const dir = fx.layout.bench, tree = new Git(dir, fx.git.env);
-    const published = doing(fx, state, "benchmarks", bench.commit, () => publishAt(tree, main, commit => fx.checkout(dir, commit), at => fx.publisher(at, bench.record, log)));
-    if (published.kind === "failed") {
-      bench.result = `run-record.ts publish ${published.why} on main ${short(main)} (attempt ${attempt}); see ${log}`;
-      bench.outcome = "failed";
-    } else if (published.kind === "none") {
-      bench.settled = fx.now().toISOString();
-      bench.result = `nothing left to publish on main ${short(main)}: main has its record and page already`;
-      bench.outcome = "nothing";
-    } else {
-      // Reachable until it lands: the queue holds a commit, not a branch.
-      fx.git.run(["update-ref", `refs/full-check/benchmarks/${short(bench.commit)}`, published.commit]);
-      const submitted = await submitTo(fx.queue, published.commit, { first: false });
-      bench.submitted = submitted.submitted ? published.commit : null;
-      bench.result = `run record ${basename(bench.record, ".json")} published on main ${short(main)} (attempt ${attempt}): ${submitted.line}`;
-      bench.outcome = submitted.submitted ? "submitted" : "failed";
-      const page = tree.run(["show", `${published.commit}:${FULL_MD}`]);
-      if (bench.coverage === undefined) {
-        // A missing or malformed marker is reported as unavailable coverage, never thrown past the night.
-        let unreadable: string | null = null;
-        try { bench.coverage = readCoverage(page); }
-        catch (error) { bench.coverage = null; unreadable = error instanceof Error ? error.message : String(error); }
-        if (!bench.coverage || Object.values(bench.coverage).some(c => c.verdict !== "green"))
-          task(fx, state, `- RED benchmark own-best coverage at ${short(bench.commit)}: ${bench.coverage ? coverageText(bench.coverage) : unreadable ? `unavailable (unreadable coverage marker: ${unreadable})` : "unavailable (renderer supplied no coverage)"}; minimum 80%; regression checks lack history (${FULL_MD}).`);
-      }
-      if (!bench.slower) {
-        bench.slower = slowerRows(page);
-        if (bench.slower.length) task(fx, state, `- ${bench.slower.length} benchmark row(s) slower than their own best in the nightly run at ${short(bench.commit)}: ${bench.slower.join(", ")} (${FULL_MD}); measure each before calling it a regression.`);
-      }
-    }
-    fx.log(`benchmarks at ${short(bench.commit)}: ${bench.result}`);
+    published = doing(fx, state, "benchmarks", bench.commit, () => publishAt(tree, main, revision => fx.checkout(dir, revision), at => fx.publisher(at, bench.record, log)));
   } catch (error) {
-    bench.result = `failed on main ${short(main)} (attempt ${attempt}): ${message(error)}`;
-    bench.outcome = "failed";
-    fx.log(`benchmarks: ${bench.result}`);
-  } finally {
-    writeState(fx.layout.state, state);
+    finishBenchmarkAttempt(fx, state, bench, main, attempt, "failed", `failed on main ${short(main)} (attempt ${attempt}): ${message(error)}`, null);
+    return undefined;
   }
+  if (published.kind === "failed") {
+    finishBenchmarkAttempt(fx, state, bench, main, attempt, "failed", `run-record.ts publish ${published.why} on main ${short(main)} (attempt ${attempt}); see ${log}`, null);
+    return undefined;
+  }
+  if (published.kind === "none") {
+    finishBenchmarkAttempt(fx, state, bench, main, attempt, "nothing",
+      `nothing left to publish on main ${short(main)}: main has its record and page already`, null);
+    return undefined;
+  }
+  let commit: string;
+  try {
+    // Distinguish attempts even when the renderer produces the same tree on the same base.
+    commit = tree.run(["commit-tree", `${published.commit}^{tree}`, "-p", main, "-F", "-"],
+      `${tree.run(["log", "-1", "--format=%B", published.commit])}\n\nBenchmark-Publication-Attempt: ${attempt}\n`);
+    fx.git.run(["update-ref", benchmarkRef(bench), commit]);
+  } catch (error) {
+    finishBenchmarkAttempt(fx, state, bench, main, attempt, "failed", `failed on main ${short(main)} (attempt ${attempt}): ${message(error)}`, null);
+    return undefined;
+  }
+  const prepared = bench.prepared = { commit, base: main, attempt };
+  writeState(fx.layout.state, state);
+  return prepared;
+}
+
+/** Submit or recover any attempt through the same queue path, which also wakes the landing service. */
+async function publishBenchmark(fx: Effects, state: State, bench: BenchPublication, main?: string): Promise<void> {
+  const prepared = bench.prepared ?? prepareBenchmark(fx, state, bench, main ?? fx.git.commit("refs/heads/main")!);
+  if (!prepared) return;
+  const { commit, base, attempt } = prepared;
+  const options = { first: false, once: true };
+  let submission = await submitTo(fx.queue, commit, options);
+  // A failure can arrive after enqueue. Recheck once through the same queue transaction and service startup.
+  if (!submission.submitted) submission = await submitTo(fx.queue, commit, options);
+
+  if (bench.coverage === undefined || !bench.slower) {
+    const page = fx.git.try(["show", `${commit}:${FULL_MD}`]);
+    if (bench.coverage === undefined) {
+      let unreadable = page.status === 0 ? null : page.stderr.trim() || `git show exited ${page.status}`;
+      try { bench.coverage = unreadable ? null : readCoverage(page.stdout); }
+      catch (error) { bench.coverage = null; unreadable = message(error); }
+      if (!bench.coverage || Object.values(bench.coverage).some(c => c.verdict !== "green"))
+        task(fx, state, `- RED benchmark own-best coverage at ${short(bench.commit)}: ${bench.coverage ? coverageText(bench.coverage) : unreadable ? `unavailable (unreadable coverage marker: ${unreadable})` : "unavailable (renderer supplied no coverage)"}; minimum 80%; regression checks lack history (${FULL_MD}).`);
+    }
+    if (!bench.slower && page.status === 0) {
+      bench.slower = slowerRows(page.stdout);
+      if (bench.slower.length) task(fx, state, `- ${bench.slower.length} benchmark row(s) slower than their own best in the nightly run at ${short(bench.commit)}: ${bench.slower.join(", ")} (${FULL_MD}); measure each before calling it a regression.`);
+    }
+  }
+  finishBenchmarkAttempt(fx, state, bench, base, attempt, submission.submitted ? "submitted" : "failed",
+    `run record ${basename(bench.record, ".json")} published on main ${short(base)} (attempt ${attempt}): ${submission.line}`, submission.submitted ? commit : null);
+}
+
+const benchmarkRef = (bench: BenchPublication) => `refs/full-check/benchmarks/${short(bench.commit)}`;
+
+function releaseBenchmarkRef(fx: Effects, bench: BenchPublication): void {
+  const ref = benchmarkRef(bench), commit = fx.git.commit(ref);
+  if (commit) fx.git.run(["update-ref", "-d", ref, commit]);
+}
+
+function benchmarkPublicationTask(bench: BenchPublication, result: string): string {
+  return `- The nightly benchmark run at ${short(bench.commit)} did not land: ${result}. Its record ${bench.record} is kept with its run's logs; publish it on main with tooling/bench/run-record.ts publish.`;
+}
+
+function finishBenchmarkAttempt(fx: Effects, state: State, bench: BenchPublication, base: string, attempt: number,
+  outcome: "submitted" | "failed" | "nothing", result: string, submitted: string | null): void {
+  const replacement = bench.replacement?.submitted === bench.submitted ? bench.replacement : undefined;
+  Object.assign(bench, { attempts: attempt, base, outcome, result });
+  delete bench.prepared;
+  if (replacement && outcome === "failed" && attempt < RECORDS_ATTEMPTS) {
+    bench.replacement = { submitted: replacement.submitted, attempt: attempt + 1, failed_on: base };
+    bench.result += `. Waiting for main to move before retrying attempt ${attempt + 1}`;
+  } else {
+    bench.submitted = submitted;
+    delete bench.answer;
+    delete bench.replacement;
+    if (outcome === "nothing" || (replacement && outcome === "failed")) bench.settled = fx.now().toISOString();
+    if (replacement && outcome === "failed") {
+      bench.outcome = "given-up";
+      bench.result += `; not published again: ${attempt} attempt(s) made`;
+      task(fx, state, benchmarkPublicationTask(bench, bench.result));
+    }
+  }
+  fx.log(`benchmarks at ${short(bench.commit)}: ${bench.result}`);
+  writeState(fx.layout.state, state);
+  if (bench.settled) releaseBenchmarkRef(fx, bench);
 }
 
 export type CountEffects = {
@@ -1832,10 +2024,11 @@ export function recordingPins(state: State): string[] {
  * main holds it -- the landing check rebases a commit, so it is found by its
  * subject after its parent -- or after a week, when the queue let it go.
  */
-function dropLandedRefs(fx: Effects, main: string, now: number): void {
+function dropLandedRefs(fx: Effects, main: string, now: number, retained?: string): void {
   const refs = fx.git.run(["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", "refs/full-check/"]).split("\n").filter(Boolean);
   for (const line of refs) {
     const [ref, sha, when] = line.split(" ") as [string, string, string];
+    if (ref === retained) continue;
     const parent = fx.git.commit(`${sha}^`);
     const landed = !!parent && fx.git.isAncestor(parent, main)
       && fx.git.run(["log", "--first-parent", "--format=%s", `${parent}..${main}`]).split("\n").includes(fx.git.subject(sha));
@@ -1872,8 +2065,10 @@ function housekeeping(fx: Effects, state: State): void {
     state.probes = state.probes.filter(p => now - Date.parse(p.at) <= 7 * DAY);
   }
   const main = fx.git.commit("refs/heads/main");
+  const bench = state.bench_publication;
+  if (bench?.settled) releaseBenchmarkRef(fx, bench);
   if (main) {
-    dropLandedRefs(fx, main, now);
+    dropLandedRefs(fx, main, now, bench && !bench.settled ? benchmarkRef(bench) : undefined);
   }
   pushVerified(fx, state);
   writeState(fx.layout.state, state);
@@ -2114,7 +2309,7 @@ export type FullCheckStatus = {
   wide: PartStatus & { waiting: string | null };
   culprits: Culprit[];
   /** The last attempt or night and how it ended, its slower rows, the night still due and what holds it, and when the nightly slot was last answered. */
-  benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null };
+  benchmarks: { last: State["bench"] | null; slower: string[]; coverage: OwnBestCoverage | null; due: State["benchmarks_due"] | null; slot: string | null; publication: BenchPublication | null };
   /** What the hourly count last found, from the count's own file. */
   count: CountRecord | null;
   /** The native counts: verified's accepted snapshot, and what the last core run's step found (counts.ts); null when unread. */
@@ -2140,7 +2335,9 @@ export type StatusInputs = {
 };
 
 export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckStatus {
-  const now = inputs.now.getTime(), running = inputs.controller?.alive === true;
+  const now = inputs.now.getTime(), running = inputs.controller?.alive === true, work = currentWork(state);
+  const publication = state.bench_publication;
+  const lastBench = publication && state.bench?.run === publication.run ? publication : state.bench;
   const part = (p: PartState): PartStatus => ({
     last_run: p.last_run ?? null, last_green: p.last_green ?? null, records: { listed: p.last_green?.listed ?? null, last: p.records ?? null },
   });
@@ -2149,7 +2346,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     version: 2, kind: "full-check", at: inputs.now.toISOString(),
     controller: { pid: inputs.controller?.pid ?? null, running, selection: inputs.selection ?? null },
     // What a controller that stopped was doing is not being done.
-    now: running && state.now ? { ...state.now, seconds: Math.round((now - Date.parse(state.now.since)) / 1000) } : null,
+    now: running && work ? { ...work, seconds: Math.round((now - Date.parse(work.since)) / 1000) } : null,
     measurement: inputs.measurement ? { ...inputs.measurement.progress, run: inputs.measurement.run,
       waited_now_s: inputs.measurement.progress.waiting ? Math.round((now - Date.parse(inputs.measurement.progress.waiting.observed_since)) / 1000) : null } : null,
     main: inputs.main,
@@ -2159,7 +2356,8 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     core: part(state.core),
     wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
     culprits: state.culprits,
-    benchmarks: { last: state.bench ?? null, slower: state.bench?.slower ?? [], coverage: state.bench?.coverage ?? null, due: state.benchmarks_due ?? null, slot: state.nightly ?? null },
+    benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
+      due: state.benchmarks_due ?? null, slot: state.nightly ?? null, publication: publication ?? null },
     count: inputs.count,
     native_counts: inputs.nativeCounts ?? null,
     tasks: state.tasks.filter(task => !task.answer),
@@ -2234,6 +2432,8 @@ export function statusText(s: FullCheckStatus): string {
       + `${s.benchmarks.slower.length ? `; ${s.benchmarks.slower.length} row(s) slower than their own best` : ""}${s.benchmarks.due ? `; due until ${s.benchmarks.due.until}${
         s.benchmarks.due.measuring ? `, measuring from ${s.benchmarks.due.measuring.at}${s.benchmarks.due.measuring.job ? ` in ${s.benchmarks.due.measuring.job.unit}` : ""}`
           : s.benchmarks.due.waiting ? `, waiting: ${s.benchmarks.due.waiting}` : ""}` : ""}`,
+    ...(s.benchmarks.publication && s.benchmarks.publication.run !== s.benchmarks.last?.run
+      ? [`benchmark publication: ${short(s.benchmarks.publication.commit)} (${s.benchmarks.publication.result})`] : []),
     `own-best coverage (minimum 80%): ${s.benchmarks.coverage ? coverageText(s.benchmarks.coverage)
       : s.benchmarks.last && s.benchmarks.last.coverage === undefined ? "not recorded for the last night" : "unavailable"}`,
     ...(s.native_counts ? nativeCountsText(s.native_counts) : []),
@@ -2255,7 +2455,7 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
     main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock), count: readCount(layout.count),
     selection: readControllerSelection(layout.controllerReceipt),
     nativeCounts: nativeCountsStatus(layout, verified, state.core.last_run?.run || null),
-    measurement: liveMeasurement(layout.runs, state.now?.commit), now,
+    measurement: liveMeasurement(layout.runs, currentWork(state)?.commit), now,
   });
 }
 
@@ -2406,8 +2606,12 @@ async function main(argv: readonly string[]): Promise<number> {
     if (process.connected) process.disconnect?.();
   }});
   const fx = production(options, selection, handoff.signal);
-  // A measurement belongs to its own unit and keeps its status across a restart.
-  if (left.now && !left.measurement) { delete left.now; writeState(layout.state, left); }
+  // The independent gate unit's receipt owns status across controller restarts.
+  if (left.now || left.measurement) {
+    if (left.measurement) left.now = measurementDoing(left.measurement);
+    else delete left.now;
+    writeState(layout.state, left);
+  }
   process.send!("ready");
   stamp(`controller code ${selection.commit} from ${selection.commit === selection.main ? "main" : "verified fallback"}`);
   stamp(`full check: core on main, wide steps follow verified when idle with a ${WIDE_MIN_GAP_MS / HOUR} h minimum gap, and ${options.schedule.nightly} nightly before benchmarks (due until the next nightly slot, measured on CPU 4 with its sibling idle); tree ${layout.tree}`);
