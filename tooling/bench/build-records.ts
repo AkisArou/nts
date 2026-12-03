@@ -74,10 +74,12 @@ export function checkCompileRecord(record: BenchmarkRecord, actual: BenchmarkRow
 }
 
 /** Every benchmark case: a directory under benchmarks/cases with a case.ts. */
-export function benchmarkCases(root: string): string[] {
-  const paths = readdirSync(join(root, CASES), { withFileTypes: true }).filter(entry => entry.isDirectory() && existsSync(join(root, CASES, entry.name, CASE_INPUTS.member)))
+export function benchmarkCases(root: string, { allowEmpty = false } = {}): string[] {
+  const directory = join(root, CASES);
+  if (allowEmpty && !existsSync(directory)) return [];
+  const paths = readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory() && existsSync(join(directory, entry.name, CASE_INPUTS.member)))
     .map(entry => `${CASES}/${entry.name}`).sort();
-  assert.ok(paths.length > 0, "no benchmark cases found; an empty run is not passing"); return paths;
+  assert.ok(allowEmpty || paths.length > 0, "no benchmark cases found; an empty run is not passing"); return paths;
 }
 
 /** Canonical options retain array order and remove checkout-specific prefixes. */

@@ -10,6 +10,22 @@ import {answerTask,emptyState,layout,newTask,readState,retainTaskHistory,writeSt
 
 const AT='2026-11-13T01:00:00.000Z';
 
+test('the core evidence retry marker survives state adoption and defaults to absent', t => {
+  const file = join(testScratch(t, 'core-approval-retry'), 'state-v2.json');
+  const state = emptyState();
+  state.core.last_run = { commit: 'a'.repeat(40), run: '/run', verdict: 'red', at: AT, failed: ['native-counts'] };
+  writeState(file, state);
+  assert.equal(readState(file).core.last_run?.approval_evidence_retry, undefined);
+
+  state.core.last_run.approval_evidence_retry = true;
+  writeFileSync(file, JSON.stringify({ ...state, version: 2 }));
+  const adopted = readState(file);
+  assert.equal(adopted.version, state.version);
+  assert.equal(adopted.core.last_run?.approval_evidence_retry, true);
+  writeState(file, adopted);
+  assert.equal(readState(file).core.last_run?.approval_evidence_retry, true);
+});
+
 test('older state has no wide postponement and a full verified SHA survives restart', t => {
   const file = join(testScratch(t, 'wide-postponement'), 'state-v2.json');
   writeState(file, emptyState());

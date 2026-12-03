@@ -36,7 +36,7 @@ export type RunRecord = {
   interrupted?: true;
   /** What the culprit search made of a red run, and when. Held searches keep their probe history until resumed and decided. */
   search?: { result: string; at: string; probe_runs?: string[] };
-  /** This red core can retry its own revision once approval evidence validates. */
+  /** This red core retries its revision when approval evidence validates. Absent means no evidence retry. */
   approval_evidence_retry?: true;
   /** A green run's pending cases, accepted changes and native refresh requests, as its checks listed them (tooling/records/pending.ts's listedIn). */
   listed?: { pending: number; accepted: number; refresh?:number };

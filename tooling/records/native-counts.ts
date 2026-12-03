@@ -176,8 +176,15 @@ interface CountApprovalVerdict {
   acceptedRises: CountLine[];
   droppedAcceptances: DroppedCountAcceptance[];
   absorbedAcceptances: CountLine[];
+  inertAcceptances: CountLine[];
   /** Receipts carried by the accepted snapshot for approvals still in the policy. */
   absorbed: string[];
+}
+export interface CountApprovalScope {
+  /** The measured checkout's entire case inventory, before selecting rows. */
+  cases: ReadonlySet<string>;
+  /** The checkout that owns the policy. Ordinary runs use the measured checkout. */
+  ownerCases: ReadonlySet<string>;
 }
 /** Only verified's own green verdict can consume an approval. */
 export function absorbedCountApprovals(backend: CountBackend, base: Pick<ReturnType<typeof readSnapshots>, "revision" | "verdict"> | null | undefined): readonly string[] {
@@ -185,23 +192,33 @@ export function absorbedCountApprovals(backend: CountBackend, base: Pick<ReturnT
     ? base.verdict.backends.find(one => one.backend === backend)?.absorbed ?? [] : [];
 }
 
-/** With no candidate identities, only the external evidence can be checked. */
+/** Controller preflight checks scope and evidence before identities are measured. */
 export function checkCountAcceptances(backend: CountBackend, acceptances: readonly CountAcceptance[], absorbed: readonly string[],
-  identities?: ReadonlyMap<string, CountIdentity>, readEvidence = readAcceptanceEvidence) {
+  identities?: ReadonlyMap<string, CountIdentity>, readEvidence = readAcceptanceEvidence, scope?: CountApprovalScope) {
   const matching = new Map<string, { entry: CountAcceptance; evidenceValid: boolean }>();
-  const verdict: CountApprovalVerdict = { acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [] };
+  const verdict: CountApprovalVerdict = { acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], inertAcceptances: [], absorbed: [] };
   for (const entry of acceptances) {
     if (entry.backend !== backend) continue;
     const { path } = entry, name = acceptanceName(entry), digest = acceptanceDigest(entry);
-    if (absorbed.includes(digest)) {
-      verdict.absorbed.push(digest);
+    const consumed = absorbed.includes(digest);
+    if (consumed) verdict.absorbed.push(digest);
+    const identity = identities?.get(path);
+    if (scope && !scope.ownerCases.has(path)) {
+      verdict.inertAcceptances.push({ path, text: `${name}; case absent from the policy's tree; removable` });
+      continue;
+    }
+    if ((scope && !scope.cases.has(path)) || (identities && !identity)) {
+      const reason = scope?.cases.has(path) ? "case not selected" : "case absent from the measured tree";
+      verdict.inertAcceptances.push({ path, text: `${name}; ${reason}` });
+      continue;
+    }
+    if (consumed) {
       verdict.absorbedAcceptances.push({ path, text: `${name}; absorbed by verified's snapshot and removable` });
       continue;
     }
-    const identity = identities?.get(path);
     const changed = identity
       ? [entry.source !== identity.source && "source", entry.driver !== identity.driver && "driver"].filter(Boolean).join(" and ") : "";
-    const identityProblem = identities && !identity ? "benchmark case is missing" : changed ? `${changed} identity changed` : undefined;
+    const identityProblem = changed ? `${changed} identity changed` : undefined;
     const problem = identityProblem ?? evidenceProblem(entry, readEvidence);
     if (problem) verdict.droppedAcceptances.push({ path, text: `${name}; ${problem}`, cause: identityProblem ? "identity" : "evidence" });
     if (!identityProblem) matching.set(path, { entry, evidenceValid: !problem });
@@ -232,7 +249,7 @@ export interface CountComparison extends CountApprovalVerdict {
 
 export function emptyCountComparison(backend: CountBackend, revision: string): CountComparison {
   return { backend, rose: [], lost: [], held: [], dropped: [], pending: [], invalidated: [], gone: [], unmeasured: [], unsteady: [], stuck: [], streaks: {}, kept: 0,
-    acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [],
+    acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], inertAcceptances: [], absorbed: [],
     snapshot: { metadata: { version: 1, backend, revision }, rows: [] } };
 }
 
@@ -282,17 +299,17 @@ export function movedRows({ base, identities, observations, band }: {
  * change from moving its base.
  */
 export function compareCounts({ backend, base, revision, identities, observations, repeats = new Map(), streaks = {}, known = new Map(), band,
-  acceptances = [], absorbed = [], readEvidence = readAcceptanceEvidence }: {
+  acceptances = [], absorbed = [], readEvidence = readAcceptanceEvidence, approvalScope }: {
   backend: CountBackend; base: CountSnapshot | null; revision: string;
   identities: ReadonlyMap<string, CountIdentity>;
   observations: ReadonlyMap<string, CountObservation>; repeats?: ReadonlyMap<string, CountObservation>;
   streaks?: Readonly<Record<string, number>>; known?: ReadonlyMap<string, KnownUnsteady>; band: number;
-  acceptances?: readonly CountAcceptance[]; absorbed?: readonly string[]; readEvidence?: (path: string) => Uint8Array;
+  acceptances?: readonly CountAcceptance[]; absorbed?: readonly string[]; readEvidence?: (path: string) => Uint8Array; approvalScope?: CountApprovalScope;
 }): CountComparison {
   hex(revision, 40, "the measured revision");
   assert.ok(Number.isSafeInteger(band) && band >= 0, `native counts: band ${band} is not a whole number of basis points`);
   if (base) assert.equal(base.metadata.backend, backend, `native counts: a ${base.metadata.backend} base for ${backend}`);
-  const approval = checkCountAcceptances(backend, acceptances, absorbed, identities, readEvidence);
+  const approval = checkCountAcceptances(backend, acceptances, absorbed, identities, readEvidence, approvalScope);
   const result = { ...emptyCountComparison(backend, revision), ...approval.verdict };
   const recorded = new Map((base?.rows ?? []).map(row => [row.path, row.value]));
   for (const [path, row] of recorded) if (!identities.has(path)) result.gone.push({ path, text: `no longer a benchmark case; its row at ${row.commit.slice(0, 12)} is dropped` });

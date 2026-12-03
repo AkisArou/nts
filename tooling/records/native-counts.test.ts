@@ -127,6 +127,36 @@ test("a changed identity or damaged or missing evidence makes the approval red b
   assert.deepEqual(missing.rose, []);
 });
 
+test("absent and unselected cases have one inert approval finding and read no evidence", () => {
+  const input = approvalInput(), both = new Set([towers, loop]), other = new Set([loop]);
+  const observations = new Map([[loop, counted(100, 1)]]);
+  const readEvidence = () => { throw new Error("an inert approval must not read its evidence"); };
+  for (const [cases, ownerCases, note] of [
+    [other, other, "case absent from the policy's tree; removable"],
+    [other, both, "case absent from the measured tree"],
+    [both, both, "case not selected"],
+  ] as const) {
+    const result = compareCounts({ ...input, base: null, identities: identities(loop), observations, readEvidence,
+      approvalScope: { cases, ownerCases } });
+    assert.equal(verdictOf([result]), "pass");
+    assert.deepEqual(result.droppedAcceptances, []);
+    assert.deepEqual(result.acceptedRises, []);
+    assert.deepEqual(result.inertAcceptances.map(line => line.path), [towers]);
+    assert.ok(result.inertAcceptances[0]!.text.includes("approval #1337"));
+    assert.ok(result.inertAcceptances[0]!.text.endsWith(note));
+  }
+});
+
+test("a selected, present case is still a failure when the approved backend loses its count", () => {
+  const input = approvalInput(), cases = new Set([towers]);
+  const result = compareCounts({ ...input, approvalScope: { cases, ownerCases: cases },
+    observations: new Map([[towers, { kind: "absent", reason: "runtime abort" }]]) });
+  assert.equal(verdictOf([result]), "fail");
+  assert.deepEqual(result.inertAcceptances, []);
+  assert.deepEqual(result.acceptedRises, []);
+  assert.match(result.lost[0]!.text, /no count now: runtime abort/);
+});
+
 test("malformed acceptance data refuses the entire named file", t => {
   const file = join(testScratch(t, "native-count-acceptances"), "acceptances.json");
   const record = { version: 1, acceptances: [approval] };

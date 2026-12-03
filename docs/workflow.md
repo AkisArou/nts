@@ -889,11 +889,16 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   the case source and count driver identities, and the measuring commit. It also
   names the owner decision and issue and the evidence file in the issue's kept
   scratch, with its SHA-256. Core and culprit probes read the file beside their
-  running comparison policy. An approval can rebase a comparable rise when the
-  equal-work repeat agrees and both displayed counts are at or below the approved
-  count. A higher reproduced count stays red. A changed identity or missing or
-  mismatched evidence drops an active approval by name and is red. A dropped
-  approval is reported before an incompatible driver can hold the probe. A
+  running comparison policy. An approval applies to a selected case present
+  in the measured checkout. The verdict names each inert approval and why the
+  case is absent or unselected. An entry for a case gone from the policy's own
+  tree is removable. A selected case that yields no count keeps its ordinary
+  failure or unmeasured outcome. An approval can rebase a comparable rise
+  when the equal-work repeat agrees and both displayed counts are at or below
+  the approved count. A higher reproduced count stays red. A changed identity,
+  missing evidence, or mismatched evidence drops an active approval by name
+  and is red. The verdict reports the drop before an incompatible driver can
+  hold the probe. A
   malformed approval file reds the count step by name and holds the search.
   A core that failed solely on approval evidence stays red and waits for
   the evidence to validate. It then retries the full core at the same tip.

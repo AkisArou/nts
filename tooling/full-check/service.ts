@@ -343,7 +343,7 @@ async function retryCulprit(fx: Effects, state: State, part: Part, now: Date): P
   if (!heldCulpritSearch(red)) return false;
   const approvalSite = HELD_APPROVAL_SITE.exec(red.search.result)?.[1];
   if (approvalSite) {
-    const inputs = probeCountInputs(fx);
+    const inputs = probeCountInputs(fx, approvalSite);
     if ("reason" in inputs) {
       const result = `held: ${approvalHoldReason(approvalSite, inputs.reason)}`;
       if (result !== red.search.result) {
@@ -1063,17 +1063,22 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
 }
 
 const APPROVAL_HOLD = "native-counts approval policy at ";
-const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{12}): `);
-const approvalHoldReason = (base: string, reason: string) => `${APPROVAL_HOLD}${short(base)}: ${reason}`;
+const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{40}): `);
+const approvalHoldReason = (commit: string, reason: string) => `${APPROVAL_HOLD}${commit}: ${reason}`;
 type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
 
 /** Recheck the approvals of the revision that owns the count policy. */
-function countApprovalPolicy(fx: Effects, policy: string, snapshot: ReturnType<typeof readSnapshots> | null):
+function countApprovalPolicy(fx: Effects, policy: string, candidate: string, snapshot: ReturnType<typeof readSnapshots> | null):
   { key: string | undefined } | { reason: string } {
   try {
     const acceptances = readCountAcceptancesAt(policy, args => fx.git.output(args));
+    if (!acceptances.length) return { key: undefined };
+    const files = [...new Set(acceptances.map(entry => `${entry.path}/case.ts`))];
+    const present = (commit: string) => new Set(fx.git.output(["ls-tree", "-z", "--name-only", commit, "--", ...files])
+      .split("\0").filter(Boolean).map(file => dirname(file)));
+    const ownerCases = present(policy), cases = candidate === policy ? ownerCases : present(candidate);
     const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
-      absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
+      absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence, { ownerCases, cases }).verdict.droppedAcceptances
       .map(({ path, text }) => `${backend} ${path}: ${text}`));
     if (dropped.length) return { reason: dropped.join("; ") };
     return { key: countApprovalKey(acceptances) };
@@ -1087,11 +1092,11 @@ function coreApprovalEvidenceReady(fx: Effects, commit: string, verified: string
     try { snapshot = readSnapshots(snapshotOf(fx.layout, verified)); }
     catch { /* The full core seeds an unavailable base. No receipt can be read from it. */ }
   }
-  return "key" in countApprovalPolicy(fx, commit, snapshot);
+  return "key" in countApprovalPolicy(fx, commit, commit, snapshot);
 }
 
 /** Recheck pinned policy data without preparing or running a candidate. */
-function probeCountInputs(fx: Effects): { options: CountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
+function probeCountInputs(fx: Effects, candidate: string): { options: CountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
   const verified = fx.git.commit("refs/heads/verified");
   const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
   const countController = fx.measurement?.code() ?? fx.git.commit("HEAD");
@@ -1099,7 +1104,7 @@ function probeCountInputs(fx: Effects): { options: CountProbeInputs } | { verdic
   let snapshot: ReturnType<typeof readSnapshots>;
   try { snapshot = readSnapshots(countBase); }
   catch (error) { return { verdict: "skip", reason: `comparison base ${countBase} cannot be read: ${message(error)}` }; }
-  const policy = countApprovalPolicy(fx, countController, snapshot);
+  const policy = countApprovalPolicy(fx, countController, candidate, snapshot);
   if ("reason" in policy) return { verdict: "held", reason: policy.reason };
   return { options: { countBase, countController, countSnapshot: snapshot.fingerprint, ...(policy.key ? { countApprovals: policy.key } : {}) } };
 }
@@ -1117,13 +1122,19 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
+    // Count evidence is scoped to the clean composition, including cases restored or removed by a revert.
+    const compose = () => reverts.length
+      ? composeReverts(fx.git, base, reverts, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`)
+      : { commit: base };
     // A count's verdict belongs to its own verified snapshot.
     const counts = steps.includes(NATIVE_COUNTS);
+    const countLine = counts ? compose() : undefined;
     let countProbe: CountProbeInputs = {};
-    if (counts) {
-      const inputs = probeCountInputs(fx);
+    if (countLine) {
+      if ("conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
+      const inputs = probeCountInputs(fx, countLine.commit);
       if ("reason" in inputs) return result(inputs.verdict, "", [],
-        inputs.verdict === "held" ? approvalHoldReason(base, inputs.reason) : `native-counts: ${inputs.reason}`);
+        inputs.verdict === "held" ? approvalHoldReason(countLine.commit, inputs.reason) : `native-counts: ${inputs.reason}`);
       countProbe = inputs.options;
     }
     // A fresh proof is reusable only at the same call in this interrupted
@@ -1138,12 +1149,9 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
     // another on 2026-11-26/27.
-    let commit = base;
-    if (reverts.length) {
-      const composed = composeReverts(fx.git, base, reverts, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`);
-      if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
-      commit = composed.commit;
-    }
+    const composed = countLine ?? compose();
+    if ("conflict" in composed) return { ...result("blocked", "", [], composed.conflict), blockedBy: composed.culprit };
+    const commit = composed.commit;
     const tooling = steps.includes("tooling") ? toolingAt?.(base) : undefined;
     const on = tooling?.length ? toolingNamesOn(fx.git, tooling, commit, reverts) : undefined;
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
@@ -1215,7 +1223,7 @@ function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const probe = { base, reverts, steps, failed, run: m.run };
   const result: Probe = approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
-    ? approvalHoldReason(base, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
+    ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
     : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
     : m.verdict === "green" ? { ...probe, verdict: "green" }
     : m.verdict === "interrupted" ? { ...probe, verdict: "skip", reason: `interrupted: ${m.reason}` }

@@ -4769,7 +4769,7 @@ const approvalFingerprint = (...entries: typeof towersApproval[]) => sha256(JSON
 
 function countReuseFixture(t: TestContext, policy: string, all = countSteps) {
   const repo = repository(t), gate = fakeGate(repo, { all, wide: [] });
-  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  const good = repo.commit({ "src.txt": "good\n", [`${towersApproval.path}/case.ts`]: "export const work = () => 1;\n" }, "good");
   repo.git.run(["update-ref", "refs/heads/verified", good]);
   writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({ metadata: { version: 1, backend, revision: good }, rows: [] })),
     { version: 1, revision: good, base: null, verdict: "pass", backends: [], walls: {} });
@@ -4914,7 +4914,7 @@ test("native count evidence lost mid-search holds with status and no builds unti
   loseEvidenceAfterCountRise(f);
   assert.equal(await cycle(f.fx), "core");
   const held = readState(f.repo.layout.state);
-  const reason = new RegExp(`native-counts approval policy at ${f.controller.slice(0, 12)}: .*approval #1337 .*cannot read evidence .*1337/core\\.log`);
+  const reason = new RegExp(`native-counts approval policy at ${f.controller}: .*approval #1337 .*cannot read evidence .*1337/core\\.log`);
   assert.match(held.core.last_run!.search!.result, reason);
   const status = fullCheckStatus(held, { main: tip, verified: f.good, unverified: null, landedAt: () => "", controller: null, count: null, now: f.fx.now() });
   assert.match(statusText(status), /culprit search held: native-counts approval policy .*approval #1337 .*cannot read evidence .*1337\/core\.log/);
@@ -4993,6 +4993,20 @@ test("a native count runner without a verdict uses the ordinary held-search back
   assert.deepEqual(held.culprits, []);
   assert.equal(await cycle(f.fx), "idle");
   assert.equal(f.measured.length, 1);
+});
+
+test("native count preflight checks approval evidence only for cases in the composed candidate", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  const file = `${towersApproval.path}/case.ts`;
+  const historical = f.repo.commit({ [file]: null }, "candidate without towers");
+  const measure = probe(measuredInline(f.fx, f.controller), f.state, "core");
+  rmSync(f.evidence);
+  const withRestoredCase = await measure(historical, [historical], countSteps, true);
+  assert.equal(withRestoredCase.verdict, "held");
+  assert.match(withRestoredCase.reason!, /approval #1337 .*cannot read evidence/);
+  assert.equal(f.measured.length, 0);
+  assert.equal((await measure(historical, [], countSteps, true)).verdict, "green");
+  assert.deepEqual(f.measured.map(run => run.commit), [historical]);
 });
 
 test("native count evidence from an uninterrupted held probe is retained without replay", async t => {
