@@ -1,9 +1,9 @@
 //! Call a closure at its selected entry and implement Function.call/apply argument and receiver semantics.
 
 use super::{
-    Argument, ArrayFill, Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType,
-    NodeId, OpKind, TypeId, UniformArguments, UniformSite, ValueId, absent_of_result,
-    closure_names, receiving_call_name, signature_key, syntax,
+    ArrayFill, Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    TypeId, UniformArguments, UniformSite, ValueId, absent_of_result, closure_names,
+    receiving_call_name, signature_key, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -21,7 +21,11 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let receiver = self.lower_expression(callee_node)?;
-        self.call_through_closure(id, callee_node, receiver, None, arguments)
+        let this = self
+            .read_from
+            .get(&self.through_assertions(callee_node))
+            .copied();
+        self.call_through_closure(id, callee_node, receiver, this, arguments)
     }
 
     /// The checker's function type for the receiver of a `.call`.
@@ -510,27 +514,11 @@ impl FuncBuilder<'_> {
         this: Option<ValueId>,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let arguments: Vec<_> = arguments
-            .iter()
-            .copied()
-            .map(Argument::expression)
-            .collect();
-        self.call_through_closure_values(id, callee_node, receiver, this, &arguments)
-    }
-
-    pub(super) fn call_through_closure_values(
-        &mut self,
-        id: NodeId,
-        callee_node: NodeId,
-        receiver: ValueId,
-        this: Option<ValueId>,
-        arguments: &[Argument],
-    ) -> Result<ValueId, Diagnostic> {
         let callee = self.closure_callee(id, callee_node, receiver)?;
         let mut args = vec![receiver];
         self.argument_sources
             .insert(id, UniformArguments::default());
-        args.extend(self.lower_argument_values(id, arguments, None, Some(receiver))?);
+        args.extend(self.lower_arguments_on(id, arguments, receiver)?);
         // Through a function type, the callee is any function of the type, so
         // the type's parameter kinds are what a call must fit -- which every
         // function of the type writes too (Q1). A direct call is obliged by

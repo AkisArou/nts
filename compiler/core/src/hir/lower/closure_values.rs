@@ -1092,7 +1092,22 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn arguments_of(&self, id: NodeId) -> Vec<NodeId> {
-        self.children(id)
+        let children = self.children(id);
+        if self.kind_of(id) == Some(syntax::TAGGED_TEMPLATE_EXPRESSION) {
+            let Some(&template) = children.last().filter(|_| children.len() > 1) else {
+                return Vec::new();
+            };
+            // The first argument is the template object. Its substitutions
+            // are separate arguments and run after that object is available.
+            return std::iter::once(template)
+                .chain(self.children(template).into_iter().filter_map(|span| {
+                    (self.kind_of(span) == Some(syntax::TEMPLATE_SPAN))
+                        .then(|| self.children(span).first().copied())
+                        .flatten()
+                }))
+                .collect();
+        }
+        children
             .into_iter()
             .skip(1)
             .filter(|child| !syntax::is_type_node(self.kind_of(*child).unwrap_or(0)))

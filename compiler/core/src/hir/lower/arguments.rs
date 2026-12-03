@@ -6,8 +6,7 @@ use super::{
     in_a_slot, syntax,
 };
 
-/// A supplied expression, or the implicit template array already computed at
-/// the same call site. The node keeps coercion/default diagnostics at the source.
+/// A supplied expression, optionally evaluated during native argument preparation.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Argument {
     pub(super) node: NodeId,
@@ -85,8 +84,6 @@ impl FuncBuilder<'_> {
     }
 
     /// Evaluate every supplied argument before applying parameter defaults.
-    /// A template contributes one already computed array, then ordinary source
-    /// expressions; both use this same arity, coercion and rest convention.
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn lower_argument_values(
         &mut self,

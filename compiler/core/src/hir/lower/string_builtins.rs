@@ -1,27 +1,28 @@
 //! Lower strings, string conversion and printing requests, and template literals and methods.
 
 use super::{
-    Absent, Argument, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType,
-    MethodsOf, NodeId, NumericBuiltin, OpKind, Origin, Terminator, TypeId, TypeKind, UnOp, ValueId,
-    access, claimed_reads, printed, syntax,
+    Absent, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MethodsOf,
+    NodeId, NumericBuiltin, OpKind, Origin, Terminator, TypeId, TypeKind, UnOp, ValueId, access,
+    claimed_reads, printed, syntax,
 };
 
 impl FuncBuilder<'_> {
-    fn computed_template_qualification(&self, tag: NodeId) -> bool {
-        self.value_receiver_chain(tag)
-            .any(|access| self.computed_member_key(access).is_some())
+    pub(super) fn template_argument_site(&self, template: NodeId) -> Option<NodeId> {
+        if !matches!(
+            self.kind_of(template),
+            Some(syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL | syntax::TEMPLATE_EXPRESSION)
+        ) {
+            return None;
+        }
+        let call = self.node(template).parent?;
+        if self.kind_of(call) != Some(syntax::TAGGED_TEMPLATE_EXPRESSION) {
+            return None;
+        }
+        let children = self.children(call);
+        (children.first() != Some(&template) && children.last() == Some(&template)).then_some(call)
     }
 
-    pub(super) fn computed_template_uses_value(&self, template: NodeId) -> bool {
-        self.kind_of(template) == Some(syntax::TAGGED_TEMPLATE_EXPRESSION)
-            && self.children(template).first().is_some_and(|&tag| {
-                let tag = self.through_assertions(tag);
-                self.computed_template_qualification(tag)
-                    && self.namespace_export_symbol(tag).is_none()
-            })
-    }
-
-    /// Cooked literal pieces and substitutions in source order. An empty piece
+    /// Cooked literal pieces in source order. An empty piece
     /// is a real string; raw-string access remains a separate named boundary.
     fn template_cooked(&self, token: NodeId) -> Result<nts_semantic_schema::JsText, Diagnostic> {
         self.node(token).text.clone().ok_or_else(|| {
@@ -32,12 +33,12 @@ impl FuncBuilder<'_> {
         })
     }
 
-    fn template_parts(
+    pub(super) fn lower_template_object(
         &mut self,
+        site: NodeId,
         template: NodeId,
-    ) -> Result<(Vec<nts_semantic_schema::JsText>, Vec<NodeId>), Diagnostic> {
+    ) -> Result<ValueId, Diagnostic> {
         let mut pieces = Vec::new();
-        let mut substitutions: Vec<NodeId> = Vec::new();
         match self.kind_of(template) {
             Some(syntax::NO_SUBSTITUTION_TEMPLATE_LITERAL) => {
                 pieces.push(self.template_cooked(template)?);
@@ -50,12 +51,11 @@ impl FuncBuilder<'_> {
                         }
                         Some(syntax::TEMPLATE_SPAN) => {
                             let inner = self.children(part);
-                            let [expression, literal] = inner.as_slice() else {
+                            let [_, literal] = inner.as_slice() else {
                                 return Err(
                                     self.unsupported(part, "a template span of unexpected shape")
                                 );
                             };
-                            substitutions.push(*expression);
                             pieces.push(self.template_cooked(*literal)?);
                         }
                         _ => {
@@ -68,110 +68,15 @@ impl FuncBuilder<'_> {
             }
             _ => return Err(self.unsupported(template, "a tagged template over this literal")),
         }
-        Ok((pieces, substitutions))
-    }
-
-    pub(super) fn lower_tagged_template(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        let children = self.children(id);
-        let [tag, template] = children.as_slice() else {
-            return Err(self.unsupported(id, "a tagged template of unexpected shape"));
-        };
-        let (tag, template) = (*tag, *template);
-        self.check_value_identity(tag)?;
-        self.a_raising_body_carries_this_call(id)?;
-        let bare = self.through_assertions(tag);
-        let computed = self.computed_template_qualification(bare);
-        let tag = if computed || self.snapshot.ambient_values.contains_key(&bare) {
-            bare
-        } else {
-            tag
-        };
-        let computed_declaration = if computed
-            && self.ambient_member_kind(bare)
-                == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
-        {
-            Some(self.read_computed_tag(bare)?)
-        } else if computed && let Some(symbol) = self.namespace_export_symbol(bare) {
-            let checked_qualification = self.namespace_qualification_has_ambient_key(bare);
-            self.check_class_binding(bare)?;
-            if !checked_qualification {
-                let chain: Vec<_> = self.value_receiver_chain(bare).collect();
-                for access in chain.into_iter().rev() {
-                    self.evaluate_selected_member_key(access)?;
-                }
-            }
-            Some(self.referenced_declaration(symbol))
-        } else if computed {
-            let value = self.lower_expression(bare)?;
-            let receiver = self.read_from.get(&bare).copied();
-            if receiver.is_none() {
-                self.check_this_is_passed(id)?;
-            }
-            let arguments = self.template_arguments(id, template)?;
-            return self.call_through_closure_values(id, bare, value, receiver, &arguments);
-        } else {
-            None
-        };
-        if !computed && self.ambient_member_kind(bare).is_some() {
-            self.check_class_binding(bare)?;
-        }
-        let target = self
-            .snapshot
-            .call_targets
-            .get(&id)
-            .copied()
-            .ok_or_else(|| self.unresolved_call(id))?;
-        let declaration =
-            computed_declaration.unwrap_or_else(|| self.direct_callee(target.callee, tag));
-        let declaration = declaration
-            .filter(|declaration| {
-                self.kind_of(*declaration) == Some(syntax::FUNCTION_DECLARATION)
-                    && self.defines(*declaration)
-            })
-            .filter(|_| {
-                !self
-                    .node(tag)
-                    .symbol
-                    .is_some_and(|symbol| self.bindings.contains_key(&symbol.0))
-            })
-            .ok_or_else(|| {
-                self.unsupported(
-                    id,
-                    "a tagged template whose tag is not a plain declared function",
-                )
-            })?;
-
-        let arguments = self.template_arguments(id, template)?;
-        let args = self.lower_argument_values(id, &arguments, None, None)?;
-        let name = self.emitted_callee_name(Some(declaration), tag)?;
-        let specialization = self.calls.suffix(id).map_or("", String::as_str);
-        let name = format!("{name}{specialization}{}", self.raising_suffix_of(id));
-        self.push_call(id, Callee::Direct(name), args, Some(declaration), None)
-    }
-
-    fn template_arguments(
-        &mut self,
-        id: NodeId,
-        template: NodeId,
-    ) -> Result<Vec<Argument>, Diagnostic> {
-        let (pieces, substitutions) = self.template_parts(template)?;
-
-        let origin = self.origin(id);
-        let strings = self.push(
+        let origin = self.origin(site);
+        Ok(self.push(
             OpKind::ConstTemplate {
-                site: id.0,
+                site: site.0,
                 cooked: pieces,
             },
             HirType::Managed(ManagedType::Template),
             origin,
-        );
-
-        Ok(std::iter::once(Argument {
-            node: template,
-            value: Some(strings),
-        })
-        .chain(substitutions.into_iter().map(Argument::expression))
-        .collect())
+        ))
     }
 
     pub(super) fn lower_template(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {

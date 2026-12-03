@@ -406,11 +406,12 @@ impl FuncBuilder<'_> {
         // `JsonValue.Parse(x)` — a function a namespace declares. The thing
         // before the dot is a namespace, which has no value to be a receiver,
         // so this is a call to the function, as `Parse(x)` would be.
-        let in_namespace = self.ambient_member_kind(self.through_assertions(callee_node))
+        let member = self.through_assertions(callee_node);
+        let in_namespace = self.ambient_member_kind(member)
             == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
-            || self
-                .ambient_key_namespace_export(self.through_assertions(callee_node))
-                .is_some()
+            || self.ambient_key_namespace_export(member).is_some()
+            || self.kind_of(member) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+                && self.namespace_export_symbol(member).is_some()
             || target
                 .callee
                 .is_some_and(|callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
@@ -426,6 +427,9 @@ impl FuncBuilder<'_> {
         // argument, which is what a method is once it is explicit.
         if !in_namespace && self.names_a_property(callee_node) {
             return self.lower_method_call(id, callee_node, &arguments);
+        }
+        if !in_namespace && self.kind_of(member) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            return self.lower_closure_call(id, callee_node, &arguments);
         }
 
         // `f(x)` where `f` is a parameter, a local, or `pick(1)(x)` where it is

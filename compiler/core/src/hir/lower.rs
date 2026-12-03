@@ -2131,6 +2131,9 @@ impl<'a> FuncBuilder<'a> {
     }
 
     fn type_of(&self, id: NodeId) -> Option<HirType> {
+        if self.template_argument_site(id).is_some() {
+            return Some(HirType::Managed(ManagedType::Template));
+        }
         if let Some(read) = self.actual_field_read(id)
             && read.representation(self) == Some(HirType::Erased)
             && !self.narrowing_holds(id, &read)

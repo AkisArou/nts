@@ -194,6 +194,7 @@ impl FuncBuilder<'_> {
             let key = access::index_key(self, id, index);
             access::require(self, id, &guard, &key, false)?;
         }
+        self.read_from.insert(id, array);
         self.element_of(id, array, index)
     }
 

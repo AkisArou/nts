@@ -214,21 +214,12 @@ impl FuncBuilder<'_> {
     }
 
     /// Direct export lookup omits the receiver, including its bracket keys.
-    pub(super) fn namespace_qualification_has_ambient_key(&self, access: NodeId) -> bool {
-        !self.snapshot.ambient_values.is_empty()
-            && self
-                .value_receiver_chain(access)
-                .any(|link| self.ambient_in_member_key(link))
-            && self.namespace_export_symbol(access).is_some()
-    }
-
     pub(super) fn computed_namespace_callee(&self, access: NodeId) -> bool {
         let access = self.through_assertions(access);
-        self.namespace_qualification_has_ambient_key(access)
-            || (self.ambient_member_kind(access) == Some(AmbientMemberKind::Namespace)
-                && self
-                    .value_receiver_chain(access)
-                    .any(|link| self.computed_member_key(link).is_some()))
+        self.namespace_export_symbol(access).is_some()
+            && self
+                .value_receiver_chain(access)
+                .any(|link| self.computed_member_key(link).is_some())
     }
 
     pub(super) fn computed_member_key(&self, access: NodeId) -> Option<NodeId> {
@@ -1063,14 +1054,6 @@ impl FuncBuilder<'_> {
         }
         self.evaluate_selected_member_key(operand.at)?;
         self.read_constructor_binding(operand.at, &operand.reference)
-    }
-
-    /// An erased ambient namespace tag needs the same evaluated reference as
-    /// a qualified constructor. Its checked function comes after those reads.
-    pub(super) fn read_computed_tag(&mut self, tag: NodeId) -> Result<Option<NodeId>, Diagnostic> {
-        let operand = self.constructor_operand_reference(tag, "a computed template tag")?;
-        self.read_ambient_constructor_operand(&operand)?;
-        Ok(self.referenced_declaration(operand.reference.symbol))
     }
 
     pub(super) fn source_constructor_class(&self, reference: &ReferencedValue) -> Option<u32> {

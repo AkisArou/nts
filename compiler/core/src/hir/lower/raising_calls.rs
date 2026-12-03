@@ -392,12 +392,14 @@ impl FuncBuilder<'_> {
     /// have the same problem -- and the constants stay the single source of the
     /// sentence, which is the reason they exist.
     fn calls_a_closure(&self, call: NodeId) -> bool {
-        self.computed_template_uses_value(call)
-            || !erased_calls::inline_method(self, call)
-                && self.kind_of(call) == Some(syntax::CALL_EXPRESSION)
-                && self.reason_without_a_leaf(call).is_some_and(|why| {
-                    why == THROUGH_A_FUNCTION_VALUE || why == A_FUNCTION_WRITTEN_AS_A_VALUE
-                })
+        !erased_calls::inline_method(self, call)
+            && matches!(
+                self.kind_of(call),
+                Some(syntax::CALL_EXPRESSION | syntax::TAGGED_TEMPLATE_EXPRESSION)
+            )
+            && self.reason_without_a_leaf(call).is_some_and(|why| {
+                why == THROUGH_A_FUNCTION_VALUE || why == A_FUNCTION_WRITTEN_AS_A_VALUE
+            })
     }
 
     pub(super) fn reason_without_a_leaf(&self, call: NodeId) -> Option<&'static str> {

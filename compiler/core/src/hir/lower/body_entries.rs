@@ -1141,13 +1141,18 @@ impl FuncBuilder<'_> {
         {
             self.check_class_binding(callee)?;
         }
+        if let Some(site) = self.template_argument_site(id) {
+            return self.lower_template_object(site, id);
+        }
         match self.kind_of(id) {
             Some(syntax::IDENTIFIER) => self.lower_identifier(id),
             Some(syntax::NUMERIC_LITERAL) => self.lower_number(id),
             Some(syntax::BIGINT_LITERAL) => self.lower_bigint(id),
             Some(syntax::STRING_LITERAL) => self.lower_string(id),
             Some(syntax::BINARY_EXPRESSION) => self.lower_binary(id),
-            Some(syntax::CALL_EXPRESSION) => self.lower_call(id),
+            Some(syntax::CALL_EXPRESSION | syntax::TAGGED_TEMPLATE_EXPRESSION) => {
+                self.lower_call(id)
+            }
             // Parentheses group; they compute nothing. Lowering the inner
             // expression is the whole of it — the grouping already happened when
             // the parser built the tree this shape.
@@ -1216,7 +1221,6 @@ impl FuncBuilder<'_> {
                 ))
             }
             Some(syntax::TEMPLATE_EXPRESSION) => self.lower_template(id),
-            Some(syntax::TAGGED_TEMPLATE_EXPRESSION) => self.lower_tagged_template(id),
             Some(syntax::DELETE_EXPRESSION) => self.lower_delete(id),
             Some(syntax::TYPE_OF_EXPRESSION) => {
                 if let Some(&operand) = self.children(id).first() {
