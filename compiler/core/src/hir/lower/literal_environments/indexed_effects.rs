@@ -107,15 +107,22 @@ struct Edge {
 /// routes included, and visits each function once rather than once per route.
 ///
 /// Each query is a worklist over (function, value) facts that runs until no
-/// new fact appears. Its answer is read only once the worklist is empty, and
-/// no partial answer is kept between queries, so a fact that arrives only
-/// along a recursive back edge is always part of the answer: a revisited fact
-/// adds nothing that its first visit has not already added.
+/// new fact appears, so a fact that arrives only along a recursive back edge
+/// is always part of the answer: a revisited fact adds nothing that its first
+/// visit has not already added. A query that ends without a match has
+/// explored the whole backward closure of every fact it visited, so each of
+/// those facts is a negative answer of its own; the walk keeps them, and a
+/// later query stops at them. Every fact is therefore explored at most once
+/// per question for the whole member, whatever the number of queries.
 struct Walk<'w, 'a> {
     boundary: &'w Boundary<'a>,
     budget: Budget,
     /// Effects already shown to reach no read after the member.
     unobserved: FxHashSet<(Effect, Option<Allocation>)>,
+    /// Values shown not to derive from a capture of the member.
+    uncaptured: FxHashSet<(usize, ValueId)>,
+    /// Values shown not to read a field of a storage.
+    unread: FxHashSet<(Option<Allocation>, u32, usize, ValueId)>,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -315,7 +322,7 @@ impl<'a> Walk<'_, 'a> {
     }
 
     fn reads_field(
-        &self,
+        &mut self,
         function: usize,
         value: ValueId,
         storage: Option<Allocation>,
@@ -324,7 +331,9 @@ impl<'a> Walk<'_, 'a> {
         let mut pending = vec![(function, value)];
         let mut seen = FxHashSet::default();
         while let Some((function, value)) = pending.pop() {
-            if !seen.insert((function, value)) {
+            if self.unread.contains(&(storage, field, function, value))
+                || !seen.insert((function, value))
+            {
                 continue;
             }
             let func = self.func(function);
@@ -347,18 +356,22 @@ impl<'a> Walk<'_, 'a> {
                 }
             }
         }
+        self.unread.extend(
+            seen.into_iter()
+                .map(|(function, value)| (storage, field, function, value)),
+        );
         false
     }
 
     /// Does `value` in `function` derive from a capture of `member`?
-    fn captured(&self, function: usize, value: ValueId, member: usize, depth: u8) -> bool {
+    fn captured(&mut self, function: usize, value: ValueId, member: usize, depth: u8) -> bool {
         let mut pending = vec![(function, value, depth)];
         let mut seen = FxHashSet::default();
         while let Some((function, value, depth)) = pending.pop() {
             let Some(depth) = depth.checked_sub(1) else {
                 return true;
             };
-            if !seen.insert((function, value)) {
+            if self.uncaptured.contains(&(function, value)) || !seen.insert((function, value)) {
                 continue;
             }
             let func = self.func(function);
@@ -401,11 +414,12 @@ impl<'a> Walk<'_, 'a> {
                 }
             }
         }
+        self.uncaptured.extend(seen);
         false
     }
 
     fn affected_read(
-        &self,
+        &mut self,
         function: usize,
         value: ValueId,
         effect: Effect,
@@ -727,6 +741,8 @@ impl<'a> Boundary<'a> {
             boundary: self,
             budget: Budget(self.budget),
             unobserved: FxHashSet::default(),
+            uncaptured: FxHashSet::default(),
+            unread: FxHashSet::default(),
         }
         .effects_reach_read(member)
     }
