@@ -118,6 +118,8 @@ export type Probe = {
   blockedBy?: string;
   /** The step-owned canonical regression detail; absence is unknown. */
   failures?: Record<string, string[]>;
+  /** Steps with no verdict in a probe that also failed another step. */
+  unmeasured?: string[];
 };
 
 export type Measure = (base: string, reverts: string[], steps: string[], fresh: boolean) => Probe;
@@ -185,7 +187,7 @@ type HistoryResult =
   | { kind: "explained"; probes: Probe[] }
   | { kind: "flaky"; probes: Probe[] }
   | { kind: "held"; reason: string; probes: Probe[] };
-export type SearchResult = (HistoryResult & { main?: MainProbe; range?: { tip: string; candidates: number }; note?: string })
+export type SearchResult = (HistoryResult & { main?: MainProbe; range?: { tip: string; candidates: number }; note?: string; fixed?: string[] })
   | { kind: "fixed-forward"; commit: string; through: string; probes: Probe[]; main: MainProbe };
 
 /** A search pins main at entry and can observe it again after a green start. */
@@ -272,9 +274,33 @@ export function aimedAt(p: Probe, targets: Record<string, string[]> | undefined)
     if (!identity?.length) unknown.push(step);
     else if (identity.some(row => target.includes(row))) failed.push(step);
   }
-  if (failed.length) return { ...p, verdict: "red", failed };
   if (unknown.length) return { ...p, verdict: "skip", failed: [], reason: `no failure identity for ${unknown.join(", ")}, which the search is aimed at` };
+  if (failed.length) return { ...p, verdict: "red", failed };
+  if (p.unmeasured?.length) return { ...p, verdict: "skip", failed: [], reason: `no verdict for ${p.unmeasured.join(", ")}` };
   return { ...p, verdict: "green", failed: [] };
+}
+
+/** A new failure outside the targets must still reach the newest-main identity check. */
+export function aimedAtMain(p: Probe, failures: Probe["failures"], targets: SearchInput["targets"]): Probe {
+  const aimed = aimedAt(p, targets);
+  if (aimed.verdict !== "red" && aimed.verdict !== "green") return aimed;
+  const failed = p.failed.filter(step => aimed.failed.includes(step) || p.failures?.[step]?.some(row => !failures?.[step]?.includes(row)));
+  return failed.length ? { ...aimed, verdict: "red", failed } : aimed;
+}
+
+/** A newer red can extend a range only if the failed steps still report the same failures. */
+export function compareFailures(before: readonly string[], failures: Probe["failures"], after: Probe): { kind: "missing" | "changed"; reason: string } | undefined {
+  const changed: string[] = [], missing: string[] = [];
+  for (const step of [...new Set(after.failed)].sort()) {
+    if (!before.includes(step)) { changed.push(`newest main added a failed step ${step}`); continue; }
+    const was = failures?.[step], now = after.failures?.[step];
+    if (!was?.length || !now?.length) { missing.push(step); continue; }
+    const oldIdentity = JSON.stringify([...new Set(was)].sort()), currentIdentity = JSON.stringify([...new Set(now)].sort());
+    if (oldIdentity !== currentIdentity) changed.push(`newest main changed the failure identity for ${step}: old ${oldIdentity}, current ${currentIdentity}`);
+  }
+  if (changed.length) return { kind: "changed", reason: changed.join("; ") };
+  if (missing.length) return { kind: "missing", reason: `no failure identity for ${missing.join(", ")}: range not extended` };
+  return undefined;
 }
 
 /** A culprit whose revert could not be made: its fix forward is awaited on its steps and failures. */
@@ -365,25 +391,14 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
     return p;
   };
   const held = (reason: string): SearchResult => ({ kind: "held", reason, probes });
-  const compare = (before: string[], failures: Record<string, string[]> | undefined, after: Probe): { kind: "missing" | "changed"; reason: string } | undefined => {
-    const changed: string[] = [], missing: string[] = [];
-    for (const step of [...new Set(after.failed)].sort()) {
-      if (!before.includes(step)) { changed.push(`newest main added a failed step ${step}`); continue; }
-      const was = failures?.[step], now = after.failures?.[step];
-      if (!was?.length || !now?.length) { missing.push(step); continue; }
-      const oldIdentity = JSON.stringify([...new Set(was)].sort()), currentIdentity = JSON.stringify([...new Set(now)].sort());
-      if (oldIdentity !== currentIdentity) changed.push(`newest main changed the failure identity for ${step}: old ${oldIdentity}, current ${currentIdentity}`);
-    }
-    if (changed.length) return { kind: "changed", reason: changed.join("; ") };
-    if (missing.length) return { kind: "missing", reason: `no failure identity for ${missing.join(", ")}: range not extended` };
-    return undefined;
-  };
   const originalTip = input.candidates.at(-1)!;
   const start = input.start ?? main.commit();
-  const current = yield* measure(start, [], input.steps, true);
+  const measured = yield [start, [], input.steps, true];
+  const current = start === originalTip ? aimedAt(measured, input.targets) : aimedAtMain(measured, input.failures, input.targets);
   probes.push(current); remember(current, true);
   if (current.verdict === "held") return held(current.reason ?? "the probe is held");
   if (current.verdict === "skip") return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
+  if (current.unmeasured?.length) return held(`newest main ${start.slice(0, 12)} has no verdict for ${current.unmeasured.join(", ")}`);
   const evidence = (p: Probe): MainProbe => ({ commit: p.base, through: p.base, run: p.run });
   if (current.verdict === "green") {
     let green = current;
@@ -392,7 +407,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
       // The pinned red is gone. Check one newly landed tip for a fix forward;
       // a fresh red or a further landing belongs to the next core cycle.
       main.rememberDecision?.(latest);
-      const followUp = yield* measure(latest, [], input.steps, true);
+      const followUp = aimedAtMain(yield [latest, [], input.steps, true], input.failures, input.targets);
       probes.push(followUp);
       if (followUp.verdict === "held") return held(followUp.reason ?? "the probe is held");
       if (followUp.verdict === "green") green = followUp;
@@ -403,7 +418,8 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
 
   const steps = input.steps.filter(step => current.failed.includes(step));
   if (!steps.length) return held(`newest main ${start.slice(0, 12)} was red without naming a failed step`);
-  const initialChange = start === originalTip ? undefined : compare(input.steps, input.failures, current);
+  const cleared = input.steps.filter(step => !steps.includes(step));
+  const initialChange = start === originalTip ? undefined : compareFailures(input.steps, input.failures, current);
   let range = input;
   if (start !== originalTip && !initialChange) {
     try {
@@ -418,11 +434,12 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   // A different or unknown initial identity cannot move the historical tip.
   // Confirm that original tip freshly: a flake must stay a flake.
   const result = yield* searchHistory({ ...range, steps }, historical, current, reach, initialChange?.kind === "changed" ? initialChange.reason : undefined);
-  if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes };
-  if (result.kind === "culprit") result.flaky = [...new Set([...result.flaky, ...input.steps.filter(step => !steps.includes(step))])];
+  const fixed = start === originalTip ? [] : cleared;
+  if (initialChange?.kind === "changed" && result.kind === "held") return { ...result, probes, ...(fixed.length ? { main: evidence(current), fixed } : {}) };
+  if (result.kind === "culprit" && start === originalTip) result.flaky = [...new Set([...result.flaky, ...cleared])];
   const note = initialChange?.kind === "missing" ? initialChange.reason : undefined;
   return { ...result, probes, main: evidence(current),
-    range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}) };
+    range: { tip: range.candidates.at(-1)!, candidates: range.candidates.length }, ...(note ? { note } : {}), ...(fixed.length ? { fixed } : {}) };
 }
 
 /** A line that cannot be built: the search stops at it. */

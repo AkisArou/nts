@@ -94,7 +94,7 @@ import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcom
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Measure, type Probe, type Reach } from "./culprit.ts";
+import { aim, aimedAtMain, changedCountInputs, compareFailures, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -632,11 +632,16 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
-  if (fx.measurement && !state.searching?.start) {
-    state.searching = {...beginSearch(fx, part, red), ...state.searching};
-    writeState(fx.layout.state, state);
+  const start = fx.git.commit("refs/heads/main") ?? red.commit;
+  if (fx.measurement) {
+    const search = state.searching ??= { part, commit: red.commit, run: red.run, probes: {} };
+    if (search.start !== start) {
+      search.start = start;
+      delete search.decision;
+      writeState(fx.layout.state, state);
+    }
   }
-  const outcome = await searchAndRevert(fx, state, part, red, state.searching ? state.searching.reach ??= {} : {});
+  const outcome = await searchAndRevert(fx, state, part, red, start, state.searching ? state.searching.reach ??= {} : {});
   recordCulpritSearch(fx, state, red, outcome.result, outcome.heldRuns);
   await followCulpritAction(fx, state);
 }
@@ -667,7 +672,7 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  * the range reaches this red run's searches have selected, kept across its
  * stand-downs.
  */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Record<string, Reach[]>):
+async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, newest: string, asked: Record<string, Reach[]>):
   Promise<{ result: string; heldRuns?: string[] }> {
   const good = state[part].last_green?.commit;
   if (!good) {
@@ -701,7 +706,6 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   }
   // A red file's own history: each probe runs it under its name on the
   // probed line, and a commit owes it under any name it had since good.
-  const newest = state.searching?.start ?? fx.git.commit("refs/heads/main") ?? red.commit;
   const histories = new Map<string, ToolingChain[]>();
   const toolingAt = toolingFiles && ((base: string) => {
     const tip = fx.git.isAncestor(red.commit, base) ? base : red.commit;
@@ -713,9 +717,10 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const chains = toolingAt?.(newest);
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
+  const measure = probe(fx, state, part, toolingAt);
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
     ...(moved.length ? { toolingNames: moved } : {}), start: newest, ...(state.searching?.decision ? {decision: state.searching.decision} : {}) },
-    probe(fx, state, part, toolingAt), {
+    measure, {
     rememberDecision: tip => {
       if (state.searching && state.searching.decision !== tip) {
         state.searching.decision = tip;
@@ -755,21 +760,29 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const evidence = result.main;
   if (evidence) fx.log(`fix-forward decision: main ${short(evidence.commit)}, valid through ${short(evidence.through)}; probe ${evidence.run}`);
   const runs = result.probes.map(p => p.run).filter(Boolean);
+  const fixed: string[] = [];
+  const fixedForwardAt = (steps: string[], commit: string, run: string) => {
+    if (!steps.length) return;
+    const decision = `${steps.join(", ")} fixed forward at ${short(commit)}${run ? ` (probe ${run})` : ""}`;
+    fixed.push(decision);
+    fx.log(`${decision}. The next core checks main again`);
+  };
+  const outcome = (result: string, heldRuns?: string[]) => ({ result: [result, ...fixed].filter(Boolean).join("; "), heldRuns });
+  if ("fixed" in result && result.fixed && evidence) fixedForwardAt(result.fixed, evidence.commit, evidence.run);
   switch (result.kind) {
     case "fixed-forward": {
-      const decision = `fixed forward at ${short(result.commit)} (probe ${result.main.run})`;
-      fx.log(`${red.failed.join(", ")} ${decision}; no revert or reopened issue; the next core checks main again`);
-      return { result: decision };
+      fixedForwardAt(aimed.steps, result.commit, result.main.run);
+      return outcome("");
     }
     case "flaky":
       task(fx, state, `- ${red.failed.join(", ")} went red once in the full check's ${part} run at ${short(red.commit)} (${red.run}) and green when measured again: a flaky step.`);
-      return { result: "flaky" };
+      return outcome("flaky");
     case "explained":
       fx.log(`the red at ${short(red.commit)} is explained: it is green with the pending reverts taken out`);
-      return { result: "explained by pending reverts" };
+      return outcome("explained by pending reverts");
     case "held":
       fx.log(`culprit search held: ${result.reason}${result.reason.startsWith(APPROVAL_HOLD) ? "; it resumes when approval inputs validate" : "; it is taken up again in half an hour"}`);
-      return { result: `held: ${result.reason}`, heldRuns: runs };
+      return outcome(`held: ${result.reason}`, runs);
     case "blocked": {
       fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
       // A pending revert that no longer applies on main can never land: its
@@ -781,7 +794,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
           await standDown(fx, state, blocker, main, onMain.conflict);
-          const next = await searchAndRevert(fx, state, part, red, asked);
+          const next = await searchAndRevert(fx, state, part, red, newest, asked);
           if (next.result.startsWith("held:")) return next;
           return { result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
         }
@@ -790,29 +803,62 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       // person is told once, and the steps wait for a green run or a person.
       fx.log(`blocked in the search from ${red.run}`);
       taskOnce(fx, state, `- The full check's ${part} culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
-      return { result: `blocked: ${result.reason}` };
+      return outcome(`blocked: ${result.reason}`);
     }
     case "ambiguous":
       task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them: find and revert it by hand.`);
-      return { result: `ambiguous: ${result.commits.map(short).join(" ")}` };
+      return outcome(`ambiguous: ${result.commits.map(short).join(" ")}`);
     case "culprit": {
-      if (!evidence) return { result: "held: the culprit has no newest-main probe", heldRuns: runs };
-      if (result.failed.includes("gate-inputs")) {
+      if (!evidence) return outcome("held: the culprit has no newest-main probe", runs);
+      let main = evidence;
+      let steps = result.failed;
+      let note = result.note;
+      const tip = fx.git.commit("refs/heads/main");
+      if (!tip) return outcome("held: current main is unavailable", runs);
+      if (tip !== evidence.commit) {
+        if (!fx.git.isAncestor(evidence.commit, tip)) return outcome(`held: current main does not extend measured ${short(evidence.commit)}`, runs);
+        // The clean-line proof stays pinned. Refresh its as-is main evidence
+        // once and give the revert to the landing check at that measured tip.
+        const previous = result.probes[0]?.failures;
+        const checked = aimedAtMain(await measure(tip, [], steps, true), previous, aimed.targets);
+        if (checked.run) runs.push(checked.run);
+        if (checked.verdict === "held") return outcome(`held: ${checked.reason ?? "the probe is held"}`, runs);
+        if (checked.unmeasured?.length) {
+          return outcome(`held: newest main ${short(tip)} has no verdict for ${checked.unmeasured.join(", ")}`, runs);
+        }
+        if (checked.verdict !== "red" && checked.verdict !== "green") {
+          return outcome(`held: newest main ${short(tip)} could not be measured: ${checked.reason ?? "no verdict"}`, runs);
+        }
+        const stillRed = steps.filter(step => checked.failed.includes(step));
+        if (checked.verdict === "red" && !stillRed.length) return outcome(`held: newest main ${short(tip)} was red without naming a failed step`, runs);
+        fixedForwardAt(steps.filter(step => !stillRed.includes(step)), tip, checked.run);
+        if (checked.verdict === "green") return outcome("");
+        const changed = compareFailures(steps, previous, checked);
+        if (changed) {
+          fx.log(`culprit search at newest main ${short(tip)}: ${changed.reason}`);
+          if (changed.kind === "changed") return outcome(`held: ${changed.reason}`, runs);
+          note ??= changed.reason;
+        }
+        steps = stillRed;
+        main = { commit: tip, through: tip, run: checked.run };
+        fx.log(`revert confirmation: main ${short(tip)} still red in ${steps.join(", ")} (probe ${checked.run})`);
+      }
+      if (steps.includes("gate-inputs")) {
         const message = fx.git.run(["log", "-1", "--format=%B", result.commit]);
         const measured = message.match(/^Records-measured-at: ([0-9a-f]{40,64})$/m)?.[1];
         if (measured && carriedCensus(fx.git, result.commit, message)) {
           const reason = `census reintroduction raced a retirement record; culprit is a source commit after ${short(measured)}`;
           fx.log(`culprit search held: ${reason}`);
           taskOnce(fx, state, `- ${reason} (${red.run}).`);
-          return { result: `held: ${reason}`, heldRuns: runs };
+          return outcome(`held: ${reason}`, runs);
         }
       }
       const finding: Finding = {
-        part, culprit: result.commit, subject: fx.git.subject(result.commit), steps: result.failed,
+        part, culprit: result.commit, subject: fx.git.subject(result.commit), steps,
         run: result.range && result.range.tip !== red.commit ? evidence.run : red.run,
         tip: result.range?.tip ?? red.commit, good, candidates: result.range?.candidates ?? candidates.length,
-        probes: runs, main: evidence, ...(result.note ? { note: result.note } : {}),
-        ...(result.failures ? { failures: result.failures } : {}),
+        probes: runs, main, ...(note ? { note } : {}),
+        ...(result.failures ? { failures: Object.fromEntries(Object.entries(result.failures).filter(([step]) => steps.includes(step))) } : {}),
       };
       if (result.flaky.length) fx.log(`also red at ${short(red.commit)} once, green when measured again: ${result.flaky.join(", ")}`);
       if (result.dropped) {
@@ -821,9 +867,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
         fx.log(`culprit search held: ${deferred}`);
-        return { result: `held: ${deferred}`, heldRuns: runs };
+        return outcome(`held: ${deferred}`, runs);
       }
-      return { result: `culprit ${short(result.commit)}` };
+      return outcome(`culprit ${short(result.commit)}`);
     }
   }
 }
@@ -1252,7 +1298,8 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
     }
   }
   const failed = present.filter(step => m.steps[step] === "FAIL");
-  const probe = { base, reverts, steps, failed, run: m.run };
+  const unmeasured = present.filter(step => m.steps[step] === "HELD");
+  const probe = { base, reverts, steps, failed, run: m.run, ...(failed.length && unmeasured.length ? { unmeasured } : {}) };
   const result: Probe = approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
     ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
     : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
@@ -2540,7 +2587,7 @@ export function statusText(s: FullCheckStatus): string {
     if (r.verdict === "held" && r.interrupted) return `${r.reason ?? "interrupted"}; ${short(r.commit)} (${r.at}); ${r.run}`;
     return `${r.verdict} at ${short(r.commit)} (${r.at})${r.failed.length ? `: ${r.failed.join(", ")}` : ""}${r.reason ? `: ${r.reason}` : ""}; ${r.run}`;
   };
-  const heldSearch = (r: RunRecord | null) => r && heldCulpritSearch(r) ? [`      culprit search ${r.search.result}`] : [];
+  const search = (r: RunRecord | null) => r?.search ? [`      culprit search ${r.search.result}`] : [];
   const records = (r: PartStatus["records"]) => `${r.listed ? `${r.listed.pending} pending and ${r.listed.accepted} accepted${r.listed.refresh?` and ${r.listed.refresh} refresh requests`:""} listed` : "none listed"}`
     + `; last ${r.last ? `${short(r.last.commit)} ${r.last.outcome ? `${r.last.outcome}: ` : ""}${r.last.result}` : "none"}`;
   const doing = s.now ? `${s.now.doing} at ${short(s.now.commit)} for ${minutes(s.now.seconds)}` : "between cycles";
@@ -2558,9 +2605,9 @@ export function statusText(s: FullCheckStatus): string {
         ? `; controller handoff exceeds the ${bounds ? "measurement inactivity bound" : "measurement lifecycle floor"} (${handoffBound} s)` : ""}`] : []),
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
-    ...heldSearch(s.core.last_run),
+    ...search(s.core.last_run),
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
-    ...heldSearch(s.wide.last_run),
+    ...search(s.wide.last_run),
     ...(s.wide.waiting ? [`      waiting: ${s.wide.waiting}`] : []),
     s.verified.commit && s.behind
       ? `verified ${short(s.verified.commit)}: ${s.behind.commits} commit(s) behind main${s.behind.delay_s === null ? "" : `, the oldest landed ${minutes(s.behind.delay_s)} ago`}`

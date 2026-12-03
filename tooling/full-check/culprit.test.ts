@@ -225,7 +225,37 @@ test("a partial fix searches only the steps still red on newest main", () => {
   { commit: () => latest, reaches: () => false });
   assert.equal(result.kind === "culprit" && result.commit, m.candidates[5]);
   assert.deepEqual(result.kind === "culprit" && result.failed, ["clippy"]);
+  assert.deepEqual(result.kind === "culprit" && result.fixed, ["tests"]);
+  assert.deepEqual(result.kind === "culprit" && result.flaky, []);
   assert.ok(result.probes.slice(1).every(p => p.steps.join() === "clippy"));
+});
+
+test("a failed step without its targeted identity cannot look fixed alongside another red", () => {
+  const m = model(8, { 2: ["tests", "clippy"] }), latest = "f".repeat(40);
+  const input = { ...m.input(["tests", "clippy"]), targets: { tests: ["tests: case-a"] } };
+  const result = search(input, (base, reverts, steps, fresh) => base === latest
+    ? { base, reverts, steps, verdict: "red", failed: steps, run: "missing tests identity" }
+    : m.measure(base, reverts, steps, fresh), { commit: () => latest, reaches: () => false });
+  assert.equal(result.kind, "held");
+  assert.match(result.reason, /no failure identity for tests/);
+  assert.deepEqual(result.probes.map(p => p.base), [latest]);
+});
+
+test("newest main distinguishes a standing red from a changed targeted failure", () => {
+  for (const changed of [false, true]) {
+    const m = model(8, { 2: ["tests"] }), latest = "f".repeat(40);
+    const input = { ...m.input(["tests"]), failures: { tests: ["tests: standing", "tests: case-a"] }, targets: { tests: ["tests: case-a"] } };
+    const result = search(input, (base, reverts, steps, fresh) => base === latest
+      ? { base, reverts, steps, verdict: "red", failed: steps, failures: { tests: ["tests: standing", ...(changed ? ["tests: case-b"] : [])] }, run: "newest" }
+      : m.measure(base, reverts, steps, fresh), { commit: () => latest, reaches: () => false });
+    if (changed) {
+      assert.equal(result.kind, "held");
+      assert.match(result.reason, /newest main changed the failure identity for tests/);
+    } else {
+      assert.equal(result.kind, "fixed-forward");
+      assert.deepEqual(result.probes.map(p => p.base), [latest]);
+    }
+  }
 });
 
 test("a landing during every probe preserves the pinned range and the full proof", () => {
