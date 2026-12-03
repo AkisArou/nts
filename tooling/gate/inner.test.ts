@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { copyModuleClosure } from "./module-closure-fixture.ts";
 import {gateEnvironment} from './canonical-environment.ts';
 import {hostEnvironment} from './host-environment.ts';
@@ -112,6 +113,10 @@ test("the configured signal keeps its number even without a Node signal name", (
   })), 40);
 });
 
+/** Written by the stand-in admission when it receives a stop signal: it has
+ * handled its stop and keeps joining its command. */
+const admissionReceipt = (calls: string) => calls + ".admission-stopped";
+
 type InnerTree = { root: string; memory: string; tree: string; calls: string; script: string; unit: string; env: NodeJS.ProcessEnv; unitArgs: (args: readonly string[]) => string[]; cargoCalls: () => string[][] };
 
 type InnerFixtureOptions = {
@@ -175,7 +180,7 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   writeFileSync(join(tree, ".gitignore"), "target/\n");
   const fresh = `if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
   writeFileSync(join(bin, "cargo"), `#!${process.execPath}
-import {appendFileSync,existsSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
+import {appendFileSync,existsSync,mkdirSync,watch,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
 import {durableRecord} from '../tree/tooling/gate/durable-record.ts';
 ${fixtureCargoEvidence}
 const testTarget=fixtureTarget('fixture','test');
@@ -219,8 +224,9 @@ if(args[1]==='inner-agree') {
 }
 // The command shares our phase group and receives its stop directly. Join
 // it before exiting, as real admission does, so phase cleanup cannot kill
-// a command that is still handling the stop.
-for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) process.on(signal, () => {});
+// a command that is still handling the stop. The receipt says this
+// admission has handled its stop; a stopped build waits for it (below).
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) process.on(signal, received => durableRecord(${JSON.stringify(admissionReceipt(calls))}, received));
 const child = spawn(command[0], command.slice(1), {stdio: 'inherit'});
 const [status] = await once(child, 'close');
 process.exitCode = status ?? 1;
@@ -232,9 +238,8 @@ process.exitCode = status ?? 1;
   const env = gateEnvironment(hostEnvironment(process.env),
     { run: join(root, "run"), owned: { ...memory, NTS_TOOLING_SLICE: slice, PATH: bin + ":" + process.env.PATH }, standalone: true }).env;
   const setenv = Object.entries(env).filter((entry): entry is [string,string] => entry[1] !== undefined).map(([key,value]) => `--setenv=${key}=${value}`);
-  // A run that ignores its stop is killed by its unit five seconds later, not ninety.
   const unitArgs = (args: readonly string[]) => [...toolingSliceArgs(env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    "--property=TimeoutStopSec=5s", "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
+    `--property=TimeoutStopSec=${UNIT_STOP_TIMEOUT_MS}ms`, "--property=Nice=19", "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31",
     ...(killSignal ? [`--property=KillSignal=${killSignal}`] : []),
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script, ...args])];
   const cargoCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
@@ -258,9 +263,18 @@ for (const [initial, fails, keepGoing] of [["stale", false, false], ["fresh", fa
   });
 }
 
-/** Within this bound of its stop a stopped run has exited, far inside the
- * unit's own TimeoutStopSec (5 s here) plus the phase's 1 s drain. */
+/** Within this bound of its stop a stopped run has exited: inner's drain of
+ * its running phase, its summary, its run temporary's close and its exit.
+ * Unloaded that takes about 0.1 s. Every fixture's phase drains at its
+ * signal, so a stop that needed PHASE_STOP_GRACE_MS (45 s) to kill a phase is
+ * itself a failure here: this bound is deliberately below that grace. */
 const STOPPED_WITHIN_MS = 20_000;
+/** The fixture unit's TimeoutStopSec, derived so systemd's kill only backs
+ * up STOPPED_WITHIN_MS: a run that ignores its stop fails by the deadline
+ * assertion's message, never by systemd's bare status 1 first. A 5 s value
+ * here killed a run that had drained and was exiting under a loaded landing
+ * (#1331), before the test's own bound could decide. */
+const UNIT_STOP_TIMEOUT_MS = STOPPED_WITHIN_MS + 5_000;
 
 /** Sends the stop the way `how` says: to inner.ts alone (`systemctl kill
  * --kill-whom=main`, so nothing else of the unit hears it), or as the unit's stop. */
@@ -271,12 +285,24 @@ function stopUnit(t: TestContext, unit: string, how: "main" | "unit"): HangDeadl
   return hangDeadline(STOPPED_WITHIN_MS);
 }
 
-for (const { how, admit, holdInnerSignal, signal, status } of [
-  { how: "main", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143 },
-  { how: "unit", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143 },
-  { how: "unit", admit: "stand-in", holdInnerSignal: true, signal: "SIGTERM", status: 143 },
-  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGTERM", status: 143 },
-  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGINT", status: 130 },
+const ONCE = [["SIGTERM"]] as const;
+// Standard signals are not queued: a SIGTERM still pending when a second
+// arrives is one delivery. A unit stop sends systemd's SIGTERM to every
+// process of the unit, and inner's handler forwards one more to the phase
+// group, so the build receives one or two: whether the two coalesce is the
+// kernel's and the scheduler's choice, not inner's. Never three, never
+// another signal.
+const ONCE_OR_FORWARDED = [["SIGTERM"], ["SIGTERM", "SIGTERM"]] as const;
+for (const { how, admit, holdInnerSignal, signal, status, received } of [
+  // inner's forward alone: systemd signals only the main process.
+  { how: "main", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143, received: ONCE },
+  { how: "unit", admit: "stand-in", holdInnerSignal: false, signal: "SIGTERM", status: 143, received: ONCE_OR_FORWARDED },
+  // systemd's alone: inner's handler is held.
+  { how: "unit", admit: "stand-in", holdInnerSignal: true, signal: "SIGTERM", status: 143, received: ONCE },
+  // A real admission's scope is outside the unit: its build hears only the
+  // admission's SIGTERM (observed in #1331's 20-run proof).
+  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGTERM", status: 143, received: ONCE },
+  { how: "unit", admit: "real", holdInnerSignal: true, signal: "SIGINT", status: 130, received: ONCE },
 ] as const) {
   const description = holdInnerSignal
     ? `a unit ${signal} whose build finishes before inner's signal handler exits ${status} (${admit} admission)`
@@ -288,10 +314,25 @@ for (const { how, admit, holdInnerSignal, signal, status } of [
     // A real admission has its own scope with the default SIGTERM. The
     // enclosing service's KillSignal can differ from what the build receives.
     const buildSignal = admit === "real" ? "SIGTERM" : signal;
+    // Under the stand-in the build finishes its drain only once the admission
+    // has handled its own stop: the order in which #1320's landing found an
+    // admission that ended at its stop, and the phase cleanup that followed
+    // killed the build mid-record. The wait is the receipt's file event,
+    // checked again once the watch is armed so an earlier receipt counts.
+    const waitsForAdmission = admit === "stand-in";
     const f = innerTree(t, { admit, holdInnerSignal, killSignal: signal === "SIGINT" ? signal : undefined, build: ({ calls, fresh }) => `  ${fresh}
-  process.on(${JSON.stringify(buildSignal)}, received => {
+  const received = [];
+  const drain = () => {
     durableRecord(${JSON.stringify(calls + ".build-drained")}, received);
     process.exit(0);
+  };
+  process.on(${JSON.stringify(buildSignal)}, signal => {
+    received.push(signal);
+    if (received.length > 1) return;
+    ${waitsForAdmission ? `
+    const receipt = ${JSON.stringify(admissionReceipt(calls))};
+    watch(${JSON.stringify(dirname(calls))}, () => { if (existsSync(receipt)) drain(); });
+    if (existsSync(receipt)) drain();` : "drain();"}
   });
   const {MessageChannel}=await import('node:worker_threads');new MessageChannel().port1.on('message',()=>{});
   durableRecord(${JSON.stringify(calls + ".build-started")}, process.pid);` });
@@ -299,9 +340,15 @@ for (const { how, admit, holdInnerSignal, signal, status } of [
     await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped });
     const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
-    assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
+    const state = (path: string) => existsSync(path) ? readFileSync(path, "utf8").trim() : "absent";
+    assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop; ` +
+      (waitsForAdmission ? `the build waits for the admission's stop receipt (${state(admissionReceipt(f.calls))}); ` : "") +
+      `drained: ${state(f.calls + ".build-drained")}\n` + result.stdout + result.stderr);
     assert.equal(result.status, status, result.stdout + result.stderr);
-    assert.equal(JSON.parse(readFileSync(f.calls + ".build-drained", "utf8")), buildSignal, "the build received the stop and drained");
+    const drained: unknown = JSON.parse(readFileSync(f.calls + ".build-drained", "utf8"));
+    t.diagnostic(`the build received ${JSON.stringify(drained)}`);
+    assert.ok(received.some(list => isDeepStrictEqual(list, drained)),
+      `the build received the stop and drained: ${JSON.stringify(drained)} is none of ${JSON.stringify(received)}`);
     assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
     assert.doesNotMatch(result.stdout, /^== tests/m, "the loop did not ask for tests after the stop");
     assert.match(result.stdout, /STOPPED\s+build/);
