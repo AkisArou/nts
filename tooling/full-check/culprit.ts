@@ -55,7 +55,7 @@ export function countProbeKey(controller: string | undefined, snapshot: string |
 }
 
 /** `blocked`: the line could not be built, because `blockedBy`'s revert does not apply; nothing was run. */
-export type ProbeVerdict = "red" | "green" | "skip" | "blocked";
+export type ProbeVerdict = "red" | "green" | "skip" | "blocked" | "held";
 
 /** One measurement: a base commit with culprits reverted on top, on some steps. */
 export type Probe = {
@@ -333,6 +333,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   const start = input.start ?? main.commit();
   const current = yield* measure(start, [], input.steps, true);
   probes.push(current); remember(current, true);
+  if (current.verdict === "held") return held(current.reason ?? "the probe is held");
   if (current.verdict === "skip") return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
   const evidence = (p: Probe): MainProbe => ({ commit: p.base, through: p.base, run: p.run });
   if (current.verdict === "green") {
@@ -344,6 +345,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
       main.rememberDecision?.(latest);
       const followUp = yield* measure(latest, [], input.steps, true);
       probes.push(followUp);
+      if (followUp.verdict === "held") return held(followUp.reason ?? "the probe is held");
       if (followUp.verdict === "green") green = followUp;
     }
     return green.base === originalTip ? { kind: "flaky", probes, main: evidence(green) }
@@ -380,6 +382,8 @@ class Blocked extends Error {
   constructor(culprit: string, at: string, why: string) { super(why); this.culprit = culprit; this.at = at; this.why = why; }
 }
 
+class HeldProbe extends Error {}
+
 /**
  * Bisection over the commits that reach the red steps, on the clean line,
  * and the proof of what it finds. Only steps that still fail on main with
@@ -396,11 +400,12 @@ function* searchHistory(input: SearchInput, measure: (...args: ProbeRequest) => 
   // The line of candidate `index` takes out only culprits that reach the steps.
   const line = (index: number, steps: string[]) => takenOut(input, index, culprit => reaches(position.get(culprit)!, steps));
   // A measurement on a line that could be built; one that could not stops the search.
-  const at = function*(index: number, steps: string[], fresh: boolean): ProbeFlow<Probe & { verdict: Exclude<ProbeVerdict, "blocked"> }> {
+  const at = function*(index: number, steps: string[], fresh: boolean): ProbeFlow<Probe & { verdict: Exclude<ProbeVerdict, "blocked" | "held"> }> {
     const p = yield* measure(sha(index), line(index, steps), steps, fresh);
     if (p.verdict === "blocked") {
       throw new Blocked(p.blockedBy ?? "", p.base, `the line at ${p.base.slice(0, 12)} cannot be built: ${p.reason ?? `the revert of ${(p.blockedBy ?? "a culprit").slice(0, 12)} does not apply`}`);
     }
+    if (p.verdict === "held") throw new HeldProbe(p.reason ?? "the probe is held");
     const verdict = p.verdict;
     probes.push(p);
     return { ...p, verdict };
@@ -439,6 +444,7 @@ function* searchHistory(input: SearchInput, measure: (...args: ProbeRequest) => 
     return { ...again.result, flaky, dropped: [sha(hidden)] };
   } catch (error) {
     if (error instanceof Blocked) return { kind: "blocked", culprit: error.culprit, at: error.at, reason: error.why, probes };
+    if (error instanceof HeldProbe) return { kind: "held", reason: error.message, probes };
     throw error;
   }
 

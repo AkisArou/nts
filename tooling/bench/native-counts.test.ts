@@ -226,7 +226,7 @@ test("the bands are count-bands.json's for each backend's column, and each kind 
   assert.throws(() => readBands(JSON.stringify({ columns: [{ name: "nts C", band_basis_points: 1 }] })), /no band for nts LLVM/);
   assert.deepEqual(comparisonLines({ backend: "llvm", rose: [{ path: "p", text: "1 -> 2" }], lost: [], held: [], dropped: [], pending: [{ path: "q", text: "new" }], invalidated: [], gone: [], unmeasured: [], unsteady: [], stuck: [], streaks: {}, kept: 0,
     acceptedRises: [{ path: "r", text: "approved" }], absorbedAcceptances: [{ path: "s", text: "removable" }],
-    droppedAcceptances: [{ path: "t", text: "source identity changed" }], absorbed: [],
+    droppedAcceptances: [{ path: "t", text: "source identity changed", cause: "identity" }], absorbed: [],
     snapshot: { metadata: { version: 1, backend: "llvm", revision: "a".repeat(40) }, rows: [] } }), [
     "nts LLVM ROSE past its band: p: 1 -> 2", "nts LLVM approved rise, recorded: r: approved",
     "nts LLVM dropped approval: t: source identity changed", "nts LLVM absorbed approval: s: removable", "nts LLVM pending, recorded: q: new",

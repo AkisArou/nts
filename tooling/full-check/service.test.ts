@@ -26,7 +26,7 @@ const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(opti
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
-import {countProbeKey,reachesAny} from "./culprit.ts";
+import {countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
@@ -61,8 +61,8 @@ import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
-import {snapshotOf} from './counts.ts';
-import {COUNT_BACKENDS,readSnapshots,storedRevisions,writeSnapshots} from '../records/native-counts.ts';
+import {runCounts,snapshotOf} from './counts.ts';
+import {COUNT_BACKENDS,compareCounts,emptyCountComparison,readSnapshots,storedRevisions,verdictOf as countVerdictOf,writeSnapshots} from '../records/native-counts.ts';
 
 const originalRenameSync = fs.renameSync;
 
@@ -4759,7 +4759,7 @@ const countSteps = ["native-counts"];
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const towersEvidence = "two measurements at 657,380\n";
 const towersApproval = {
-  path: "benchmarks/cases/awfy-towers", backend: "llvm", perOp: 657_380, source: "b".repeat(64), driver: "c".repeat(64),
+  path: "benchmarks/cases/awfy-towers", backend: "llvm" as const, perOp: 657_380, source: "b".repeat(64), driver: "c".repeat(64),
   commit: "a".repeat(40), evidence: "~/.cache/nts-scratch/1337/core.log", sha256: sha256(towersEvidence), decision: "towers decision", issue: 1337,
 };
 const approvalPolicy = (...acceptances: typeof towersApproval[]) => JSON.stringify({ version: 1, acceptances });
@@ -4790,7 +4790,7 @@ function countReuseFixture(t: TestContext, policy: string) {
     } else state.probes.push({ key: `${probeKey(good, [])} counts:${key}`, step: "native-counts", verdict: "green",
       run: reply.run, at: fx.now().toISOString() });
   };
-  return { evidence, remember, controller, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
+  return { repo, fx, state, good, evidence, remember, controller, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
 }
 
 for (const fresh of [false, true]) {
@@ -4800,12 +4800,12 @@ for (const fresh of [false, true]) {
     assert.equal((await f.measure(fresh)).run, "recorded-green");
     writeFileSync(f.evidence, "altered\n");
     const changed = await f.measure(fresh);
-    assert.equal(changed.verdict, "red");
-    assert.deepEqual(changed.failed, countSteps);
+    assert.equal(changed.verdict, "held");
+    assert.deepEqual(changed.failed, []);
     assert.match(changed.reason!, /approval #1337 .*has SHA-256/);
     rmSync(f.evidence);
     const missing = await f.measure(fresh);
-    assert.equal(missing.verdict, "red");
+    assert.equal(missing.verdict, "held");
     assert.match(missing.reason!, /approval #1337 .*cannot read evidence/);
     assert.equal(f.measured.length, 0);
   });
@@ -4830,8 +4830,163 @@ test("native count probes refuse a malformed pinned approval record without reus
   f.remember(false);
   for (const fresh of [false, true]) {
     const result = await f.measure(fresh);
-    assert.equal(result.verdict, "red");
+    assert.equal(result.verdict, "held");
     assert.match(result.reason!, /native-count-acceptances\.json: unsupported acceptance version/);
   }
   assert.equal(f.measured.length, 0);
+});
+
+type CountFixture = ReturnType<typeof countReuseFixture>;
+type CountRun = ReturnType<Effects["gate"]["run"]>;
+
+function writeProbeCountVerdict(run: CountRun, base: string, comparisons: ReturnType<typeof compareCounts>[]) {
+  const directory = runCounts(run.run);
+  mkdirSync(directory, { recursive: true });
+  durableRecord(join(directory, "verdict.json"), {
+    version: 1, revision: run.commit, base, verdict: countVerdictOf(comparisons),
+    backends: comparisons.map(({ snapshot: _, ...backend }) => backend), walls: {},
+  });
+}
+
+function failCountWithAlteredEvidence(f: CountFixture, m: CountRun): CountRun {
+  writeFileSync(f.evidence, "altered after controller preflight\n");
+  const llvm = compareCounts({ backend: "llvm", base: null, revision: m.commit, band: 1,
+    identities: new Map([[towersApproval.path, towersApproval]]), observations: new Map(),
+    acceptances: [towersApproval], readEvidence: f.fx.readCountEvidence });
+  writeProbeCountVerdict(m, f.good, [emptyCountComparison("c", m.commit), llvm]);
+  writeFileSync(f.evidence, towersEvidence);
+  return { commit: m.commit, run: m.run, verdict: "red", steps: { "native-counts": "FAIL" }, reasons: { "native-counts": "exit 1" } };
+}
+
+for (const fresh of [false, true]) {
+  test(`native count ${fresh ? "resume" : "cache"} measures again after runner evidence is restored`, async t => {
+    const f = countReuseFixture(t, approvalPolicy(towersApproval));
+    f.remember(true, approvalFingerprint(towersApproval));
+    f.state.searching!.probes = {};
+    const run = f.fx.gate.run;
+    f.fx.gate.run = (...args) => {
+      const m = run(...args);
+      return f.measured.length === 1 ? failCountWithAlteredEvidence(f, m) : m;
+    };
+    const failed = await f.measure(fresh);
+    assert.equal((await f.measure(fresh)).verdict, "green", "the red from damaged evidence is not replayed");
+    assert.equal(failed.verdict, "held");
+    assert.deepEqual(failed.failed, []);
+    assert.match(failed.reason!, /approval #1337 .*has SHA-256/);
+    assert.equal(f.measured.length, 2);
+    assert.ok(f.state.probes.every(p => p.verdict === "green"));
+    assert.ok(Object.values(f.state.searching!.probes).every(p => p.verdict === "green"));
+  });
+}
+
+function seedRedCountSearch(f: CountFixture, tip: string) {
+  const at = f.fx.now().toISOString();
+  f.state.core.last_green = { commit: f.good, run: "initial-green", verdict: "green", failed: [], at };
+  f.state.core.last_run = { commit: tip, run: "initial-red", verdict: "red", failed: countSteps, at,
+    search: { result: "held: starting the fixture search", at: new Date(f.fx.now().getTime() - 3_600_000).toISOString() } };
+  writeState(f.repo.layout.state, f.state);
+}
+
+function loseEvidenceAfterCountRise(f: CountFixture) {
+  const run = f.fx.gate.run;
+  f.fx.gate.run = (...args) => {
+    const m = run(...args);
+    if (f.measured.length === 1) {
+      const llvm = emptyCountComparison("llvm", m.commit);
+      llvm.rose.push({ path: towersApproval.path, text: "runner measured a rise" });
+      writeProbeCountVerdict(m, f.good, [emptyCountComparison("c", m.commit), llvm]);
+      rmSync(f.evidence);
+      return m;
+    }
+    return { commit: m.commit, run: m.run, verdict: "green", steps: { "native-counts": "PASS" }, reasons: {} };
+  };
+}
+
+test("native count evidence lost mid-search holds with status and no builds until restoration", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  f.repo.commit({ "src.txt": "middle\n" }, "unrelated middle");
+  const tip = f.repo.commit({ "RED/native-counts": "rose\n" }, "count tip");
+  seedRedCountSearch(f, tip);
+  loseEvidenceAfterCountRise(f);
+  assert.equal(await cycle(f.fx), "core");
+  const held = readState(f.repo.layout.state);
+  const reason = new RegExp(`native-counts approval policy at ${f.controller.slice(0, 12)}: .*approval #1337 .*cannot read evidence .*1337/core\\.log`);
+  assert.match(held.core.last_run!.search!.result, reason);
+  const status = fullCheckStatus(held, { main: tip, verified: f.good, unverified: null, landedAt: () => "", controller: null, count: null, now: f.fx.now() });
+  assert.match(statusText(status), /culprit search held: native-counts approval policy .*approval #1337 .*cannot read evidence .*1337\/core\.log/);
+  assert.match(status.core.last_run!.search!.result, reason);
+  assert.deepEqual(held.culprits, []);
+  assert.deepEqual(f.fx.submitted, []);
+  assert.equal(verified(f.repo), f.good);
+  const countsAndBuilds = () => [f.measured.length, f.measured.filter(run => run.steps.includes("native-counts")).length];
+  assert.deepEqual(countsAndBuilds(), [1, 1], "the search stops before measuring the candidate or its parent");
+  const readEvidence = f.fx.readCountEvidence!;
+  let rereads = 0;
+  f.fx.readCountEvidence = path => { rereads++; return readEvidence(path); };
+  for (let cycleNumber = 0; cycleNumber < 3; cycleNumber++) assert.equal(await cycle(f.fx), "idle");
+  assert.equal(rereads, 3);
+  assert.deepEqual(countsAndBuilds(), [1, 1]);
+  writeFileSync(f.evidence, "altered\n");
+  assert.equal(await cycle(f.fx), "idle");
+  assert.match(readState(f.repo.layout.state).core.last_run!.search!.result, /approval #1337 .*1337\/core\.log has SHA-256/);
+  assert.deepEqual(countsAndBuilds(), [1, 1]);
+  writeFileSync(f.evidence, towersEvidence);
+  assert.equal(await cycle(f.fx), "core", "validation resumes without waiting for the ordinary held-search interval");
+  assert.deepEqual(countsAndBuilds(), [2, 2]);
+  assert.deepEqual(readState(f.repo.layout.state).culprits, []);
+  assert.deepEqual(f.fx.submitted, []);
+});
+
+test("native count policy failure cannot be certified by a green parent after restoration", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  const tip = f.repo.commit({ "RED/native-counts": "rose\n" }, "count tip");
+  const candidates = [f.controller, tip], reverted = new Map<string, string>();
+  loseEvidenceAfterCountRise(f);
+  const measured = probe(f.fx, f.state, "core");
+  const result = await searchAsync({ good: f.good, start: tip, candidates, steps: countSteps, pending: [], reverted },
+    (...args) => {
+      if (args[0] === f.good) writeFileSync(f.evidence, towersEvidence);
+      return measured(...args);
+    }, { commit: () => tip, reaches: () => true, range: () => ({ candidates, reverted }), reach: (_, commits) => commits.map(() => null) });
+  assert.equal(result.kind, "held", JSON.stringify(result));
+  assert.match(result.reason, /approval #1337 .*cannot read evidence/);
+  assert.deepEqual(result.probes.map(p => p.base), [tip, f.controller]);
+  assert.equal(f.measured.length, 1, "the search never reaches the parent that could be green");
+});
+
+test("native count evidence loss in an adopted runner holds before the search can continue", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  const tip = f.repo.commit({ "RED/native-counts": "rose\n" }, "count tip");
+  seedRedCountSearch(f, tip);
+  const fx = detached(f.fx, tip);
+  const pending = cycle(fx);
+  await waitFor("the count probe unit to start", () => fx.units.running(TEST_MEASUREMENT));
+  const active = readState(f.repo.layout.state).measurement!;
+  const run = fx.gate.run;
+  fx.gate.run = (...args) => failCountWithAlteredEvidence(f, run(...args));
+  fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, tip, fx.gate));
+  assert.equal(await cycle(fx), "core");
+  const held = readState(f.repo.layout.state);
+  assert.equal(held.measurement, undefined);
+  assert.equal(held.searching, undefined);
+  assert.match(held.core.last_run!.search!.result, /held: native-counts approval policy .*approval #1337 .*1337\/core\.log has SHA-256/);
+  assert.equal(held.core.last_run!.search!.probe_runs?.length, 1, "the failed worker's log is retained");
+  assert.deepEqual(held.probes, []);
+  assert.deepEqual(held.culprits, []);
+  assert.deepEqual(fx.submitted, []);
+  assert.equal(f.measured.length, 1);
+  void pending;
+});
+
+test("a native count runner without a verdict uses the ordinary held-search backoff", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  const tip = f.repo.commit({ "RED/native-counts": "rose\n" }, "count tip");
+  seedRedCountSearch(f, tip);
+  assert.equal(await cycle(f.fx), "core");
+  const held = readState(f.repo.layout.state);
+  assert.match(held.core.last_run!.search!.result, /held: native-counts probe at .*cannot identify the approval-bearing count failure/);
+  assert.deepEqual(held.probes, []);
+  assert.deepEqual(held.culprits, []);
+  assert.equal(await cycle(f.fx), "idle");
+  assert.equal(f.measured.length, 1);
 });

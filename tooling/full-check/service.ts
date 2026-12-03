@@ -113,7 +113,7 @@ import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRow
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
-import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
+import { acceptCounts, countApprovalProbeFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -200,7 +200,14 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
         await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m, active.request.options.countBase);
         return active.owner;
       }
-      finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m);
+      const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m);
+      if (observed.verdict === "held" && state.searching) {
+        const { part, commit, run } = state.searching;
+        const red = state[part].last_run;
+        if (red?.commit !== commit || red.run !== run || red.verdict !== "red") throw Error("the held culprit probe has no matching red run");
+        recordCulpritSearch(fx, state, red, `held: ${observed.reason}`, [observed.run]);
+        return part;
+      }
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
@@ -332,7 +339,21 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
 
 async function retryCulprit(fx: Effects, state: State, part: Part, now: Date): Promise<boolean> {
   const red = state[part].last_run;
-  if (!heldCulpritSearch(red) || !(now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS)) return false;
+  if (!heldCulpritSearch(red)) return false;
+  const approvalSite = HELD_APPROVAL_SITE.exec(red.search.result)?.[1];
+  if (approvalSite) {
+    const inputs = probeCountInputs(fx);
+    if ("reason" in inputs) {
+      const result = `held: ${approvalHoldReason(approvalSite, inputs.reason)}`;
+      if (result !== red.search.result) {
+        red.search.result = result;
+        writeState(fx.layout.state, state);
+      }
+      return false;
+    }
+  } else if (!(now.getTime() - Date.parse(red.search.at) >= HELD_RETRY_MS)) {
+    return false;
+  }
   holds(state, `the ${part} culprit search goes first`);
   await findCulprit(fx, state, part, red);
   writeState(fx.layout.state, state);
@@ -607,13 +628,17 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
     writeState(fx.layout.state, state);
   }
   const result = await searchAndRevert(fx, state, part, red, state.searching ? state.searching.reach ??= {} : {});
+  recordCulpritSearch(fx, state, red, result);
+  await followCulpritAction(fx, state);
+}
+
+function recordCulpritSearch(fx: Effects, state: State, red: RunRecord, result: string, runs: string[] = []): void {
   const probeRuns = result.startsWith('held') ? [...new Set([
-    ...(red.search?.probe_runs ?? []), ...Object.values(state.searching?.probes ?? {}).map(probe=>probe.run).filter(Boolean),
+    ...(red.search?.probe_runs ?? []), ...[...Object.values(state.searching?.probes ?? {}).map(probe => probe.run), ...runs].filter(Boolean),
   ])] : [];
   red.search = { result, at: fx.now().toISOString(), ...(probeRuns.length ? {probe_runs:probeRuns} : {}) };
   delete state.searching;
   writeState(fx.layout.state, state);
-  await followCulpritAction(fx, state);
 }
 
 function beginSearch(fx: Effects, part: Part, red: RunRecord): NonNullable<State["searching"]> {
@@ -733,7 +758,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       fx.log(`the red at ${short(red.commit)} is explained: it is green with the pending reverts taken out`);
       return "explained by pending reverts";
     case "held":
-      fx.log(`culprit search held: ${result.reason}; it is taken up again in half an hour`);
+      fx.log(`culprit search held: ${result.reason}${result.reason.startsWith(APPROVAL_HOLD) ? "; it resumes when approval inputs validate" : "; it is taken up again in half an hour"}`);
       return `held: ${result.reason}`;
     case "blocked": {
       fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
@@ -1022,6 +1047,31 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
   return [...new Set([...chain.before ? [chain.before] : [], ...chain.events.flatMap(one => one.name ? [one.name] : [])])].filter(name => name !== chain.file).sort();
 }
 
+const APPROVAL_HOLD = "native-counts approval policy at ";
+const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{12}): `);
+const approvalHoldReason = (base: string, reason: string) => `${APPROVAL_HOLD}${short(base)}: ${reason}`;
+type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
+
+/** Recheck pinned policy data without preparing or running a candidate. */
+function probeCountInputs(fx: Effects): { options: CountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
+  const verified = fx.git.commit("refs/heads/verified");
+  const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
+  const countController = fx.measurement?.code() ?? fx.git.commit("HEAD");
+  if (!countBase || !countController) return { verdict: "skip", reason: "no verified snapshot or pinned controller for the probe" };
+  let snapshot: ReturnType<typeof readSnapshots>;
+  try { snapshot = readSnapshots(countBase); }
+  catch (error) { return { verdict: "skip", reason: `comparison base ${countBase} cannot be read: ${message(error)}` }; }
+  try {
+    const acceptances = readCountAcceptancesAt(countController, args => fx.git.output(args));
+    const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
+      absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
+      .map(({ path, text }) => `${backend} ${path}: ${text}`));
+    if (dropped.length) return { verdict: "held", reason: dropped.join("; ") };
+    const countApprovals = countApprovalKey(acceptances);
+    return { options: { countBase, countController, countSnapshot: snapshot.fingerprint, ...(countApprovals ? { countApprovals } : {}) } };
+  } catch (error) { return { verdict: "held", reason: message(error) }; }
+}
+
 /**
  * The probe the search measures with: a composition, its steps, cached per
  * step. `tooling`, the chains of the red run's failed tooling test files,
@@ -1037,32 +1087,16 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
     // A count's verdict belongs to its own verified snapshot.
     const counts = steps.includes(NATIVE_COUNTS);
-    const verified = counts ? fx.git.commit("refs/heads/verified") : null;
-    const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
-    const countController = counts ? fx.measurement?.code() ?? fx.git.commit("HEAD") ?? undefined : undefined;
-    let countProbe: Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals"> = {};
+    let countProbe: CountProbeInputs = {};
     if (counts) {
-      if (!countBase || !countController) return result("skip", "", [], "native-counts: no verified snapshot or pinned controller for the probe");
-      let snapshot: ReturnType<typeof readSnapshots>;
-      try { snapshot = readSnapshots(countBase); }
-      catch (error) { return result("skip", "", [], `native-counts: comparison base ${countBase} cannot be read: ${message(error)}`); }
-      const approvalRed = (reason: string): Probe => {
-        fx.log(`native-counts probe at ${short(base)} red: ${reason}`);
-        return result("red", "", [NATIVE_COUNTS], reason);
-      };
-      try {
-        const acceptances = readCountAcceptancesAt(countController, args => fx.git.output(args));
-        const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
-          absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
-          .map(({ path, text }) => `${backend} ${path}: ${text}`));
-        if (dropped.length) return approvalRed(dropped.join("; "));
-        const countApprovals = countApprovalKey(acceptances);
-        countProbe = { countBase, countController, countSnapshot: snapshot.fingerprint, ...(countApprovals ? { countApprovals } : {}) };
-      } catch (error) { return approvalRed(message(error)); }
+      const inputs = probeCountInputs(fx);
+      if ("reason" in inputs) return result(inputs.verdict, "", [],
+        inputs.verdict === "held" ? approvalHoldReason(base, inputs.reason) : `native-counts: ${inputs.reason}`);
+      countProbe = inputs.options;
     }
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countController, countProbe.countSnapshot, countProbe.countApprovals) : null]);
+    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countProbe.countController, countProbe.countSnapshot, countProbe.countApprovals) : null]);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -1133,7 +1167,10 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
 function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], options: MeasurementRequest["options"], m: Measurement): Probe {
   const { base, reverts, steps, slot } = owner;
   const at = fx.now().toISOString();
+  const approvalFault = options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
+    ? countApprovalProbeFault(m.run, m.commit, options.countBase) : undefined;
   for (const step of present) {
+    if (approvalFault && step === NATIVE_COUNTS) continue;
     const key = probeCacheKey(base, reverts, step, options);
     // Imported observations are revalidated against the candidate's contract
     // on the next search, so they cannot become unqualified cached probes.
@@ -1145,13 +1182,15 @@ function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present
   }
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const probe = { base, reverts, steps, failed, run: m.run };
-  const result: Probe = failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
+  const result: Probe = approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
+    ? approvalHoldReason(base, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
+    : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
     : m.verdict === "green" ? { ...probe, verdict: "green" }
     : m.verdict === "interrupted" ? { ...probe, verdict: "skip", reason: `interrupted: ${m.reason}` }
     : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
   if (m.verdict === "interrupted") fx.log(`probe at ${short(base)} interrupted: ${m.reason}; logs ${m.run}`);
   else if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
-  if (state.searching) state.searching.probes[slot] = result;
+  if (state.searching && !approvalFault) state.searching.probes[slot] = result;
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
   return result;
@@ -2419,6 +2458,7 @@ export function statusText(s: FullCheckStatus): string {
     if (r.verdict === "held" && r.interrupted) return `${r.reason ?? "interrupted"}; ${short(r.commit)} (${r.at}); ${r.run}`;
     return `${r.verdict} at ${short(r.commit)} (${r.at})${r.failed.length ? `: ${r.failed.join(", ")}` : ""}${r.reason ? `: ${r.reason}` : ""}; ${r.run}`;
   };
+  const heldSearch = (r: RunRecord | null) => r && heldCulpritSearch(r) ? [`      culprit search ${r.search.result}`] : [];
   const records = (r: PartStatus["records"]) => `${r.listed ? `${r.listed.pending} pending and ${r.listed.accepted} accepted${r.listed.refresh?` and ${r.listed.refresh} refresh requests`:""} listed` : "none listed"}`
     + `; last ${r.last ? `${short(r.last.commit)} ${r.last.outcome ? `${r.last.outcome}: ` : ""}${r.last.result}` : "none"}`;
   const doing = s.now ? `${s.now.doing} at ${short(s.now.commit)} for ${minutes(s.now.seconds)}` : "between cycles";
@@ -2435,7 +2475,9 @@ export function statusText(s: FullCheckStatus): string {
         ? `; controller handoff exceeds the ${bounds ? "measurement inactivity bound" : "measurement lifecycle floor"} (${handoffBound} s)` : ""}`] : []),
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
+    ...heldSearch(s.core.last_run),
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
+    ...heldSearch(s.wide.last_run),
     ...(s.wide.waiting ? [`      waiting: ${s.wide.waiting}`] : []),
     s.verified.commit && s.behind
       ? `verified ${short(s.verified.commit)}: ${s.behind.commits} commit(s) behind main${s.behind.delay_s === null ? "" : `, the oldest landed ${minutes(s.behind.delay_s)} ago`}`

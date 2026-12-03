@@ -64,7 +64,7 @@ test("a dropped approval alone appears as red in text and JSON", t => {
   mkdirSync(runCounts(run), { recursive: true });
   const failed = verdict(B, A, "fail");
   failed.backends.find(one => one.backend === "llvm")!.droppedAcceptances = [{
-    path: "benchmarks/cases/awfy-towers", text: "approval #1337; evidence core.log has SHA-256 other, expected original",
+    path: "benchmarks/cases/awfy-towers", text: "approval #1337; evidence core.log has SHA-256 other, expected original", cause: "evidence",
   }];
   durableRecord(join(runCounts(run), "verdict.json"), failed);
   const status = nativeCountsStatus({ counts: join(home, "counts") }, null, run);

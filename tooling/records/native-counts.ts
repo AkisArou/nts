@@ -171,9 +171,10 @@ export type CountObservation =
   | { kind: "missing"; reason: string };
 
 export interface CountLine { path: string; text: string }
+type DroppedCountAcceptance = CountLine & { cause: "identity" | "evidence" | "count" };
 interface CountApprovalVerdict {
   acceptedRises: CountLine[];
-  droppedAcceptances: CountLine[];
+  droppedAcceptances: DroppedCountAcceptance[];
   absorbedAcceptances: CountLine[];
   /** Receipts carried by the accepted snapshot for approvals still in the policy. */
   absorbed: string[];
@@ -200,9 +201,9 @@ export function checkCountAcceptances(backend: CountBackend, acceptances: readon
     const identity = identities?.get(path);
     const changed = identity
       ? [entry.source !== identity.source && "source", entry.driver !== identity.driver && "driver"].filter(Boolean).join(" and ") : "";
-    const problem = identities && !identity ? "benchmark case is missing"
-      : changed ? `${changed} identity changed` : evidenceProblem(entry, readEvidence);
-    if (problem) verdict.droppedAcceptances.push({ path, text: `${name}; ${problem}` });
+    const identityProblem = identities && !identity ? "benchmark case is missing" : changed ? `${changed} identity changed` : undefined;
+    const problem = identityProblem ?? evidenceProblem(entry, readEvidence);
+    if (problem) verdict.droppedAcceptances.push({ path, text: `${name}; ${problem}`, cause: identityProblem ? "identity" : "evidence" });
     else active.set(path, entry);
   }
   return { active, verdict };
@@ -348,7 +349,7 @@ export function compareCounts({ backend, base, revision, identities, observation
           result.absorbed.push(acceptanceDigest(entry));
           result.snapshot.rows.push({ path, value: fresh(observed) });
         } else {
-          if (entry) result.droppedAcceptances.push({ path, text: `${acceptanceName(entry)}; observed count exceeds the approved count` });
+          if (entry) result.droppedAcceptances.push({ path, text: `${acceptanceName(entry)}; observed count exceeds the approved count`, cause: "count" });
           result.rose.push({ path, text: line });
         }
       } else if (direction < 0) { result.dropped.push({ path, text }); result.snapshot.rows.push({ path, value: fresh(observed) }); }
