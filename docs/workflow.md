@@ -2599,7 +2599,7 @@ the tooling strict checker owns the source's type checking.
   table of what each rank gets from the kernel, its memory admission order,
   its OOM score and its CPU weight. The full check starts the measurement unit
   in the run's rank slice and with that rank's OOM score. The controller
-  retains full-check rank. The rank travels in `NTS_MEMORY_PRIORITY`. Every rank's work runs under `nts.slice`, where
+  retains full-check rank for memory and the CPU, with an OOM score of its own. The rank travels in `NTS_MEMORY_PRIORITY`. Every rank's work runs under `nts.slice`, where
   siblings share a saturated machine by weight: each run's root slice
   carries its rank's `CPUWeight` (`startBoundSlice`, which refuses a root
   whose launcher names no rank), and so does a unit or gate command scope
@@ -2678,12 +2678,27 @@ the tooling strict checker owns the source's type checking.
     reading leaves the cut-over sample count as it was.
   - Each rank's work runs in its own slice under `nts.slice` (ranks.ts's
     `RANK_SLICES`). `tooling/gate/rank-slices.ts` gives each slice its rank's
-    CPU weight, and the landing's slice and `nts.slice` MemoryLow at the
-    landing p90, so under pressure the kernel reclaims the lower ranks first;
-    no rank carries a MemoryHigh. Only the landing service writes these
-    properties, persistently, when it starts serving and after each landing;
-    the source audit (`rank-slice-writers.ts`) refuses any other writer. The
-    system units above carry the owner's MemoryLow.
+    CPU weight. While a landing runs, the landing's slice and `nts.slice`
+    carry MemoryLow at the landing p90, so under pressure the kernel reclaims
+    the lower ranks first; while none runs, every slice's MemoryLow is zero.
+    No rank carries a MemoryHigh. Only the landing service writes these
+    properties, persistently: it raises the protection before a landing's
+    first job (on taking an entry and before recovering an interrupted one)
+    and releases it only where nothing is checking and nothing can be taken.
+    A held or restarting landing keeps it. A raise that fails is shown on the
+    `checking:` line of `check.ts status` and appended to the landing's
+    answer as `LANDING UNPROTECTED`. The source audit (`rank-slice-writers.ts`)
+    refuses any other writer. The system units above carry the owner's
+    MemoryLow.
+  - If the machine itself runs out, the kernel's OOM killer takes, first to
+    last: the full check's ordinary work, agents' work, a culprit search's or
+    stale-verified core's, the full check's controller, the interactive
+    sessions (tmux, shells, Signalbox, agent harnesses, at the user manager's
+    200 in `app.slice`), and a landing's work. `OOM_SCORES` in ranks.ts holds
+    that order in one table. The controller's unit runs at its own score above
+    the runs it supervises; the work it starts places itself at its rank.
+    Sessions outside `app.slice` run at the user manager's 0 and outlast a
+    landing.
   - A gate step's slice is bounded only against runaways: at twice the step's
     measured peak, at least a block and never past what the machine could
     give the run, or at half that for a step never measured
@@ -2720,6 +2735,17 @@ snapshot before running the first, holding about 17 GB of disk at once) is
 the first node task.
 
 ## Decisions
+
+- **The landing is protected only while it runs, and the controller outlasts
+  the work it supervises** (12-03). The landing service raises the landing's
+  MemoryLow before a landing's first job and releases it at the idle point. With
+  `memory_recursiveprot`, the part of `nts.slice`'s protection the landing does
+  not hold spreads over the other ranks in proportion to what they hold. While
+  a landing runs, the spread shrinks as the landing grows, and it ends with the
+  landing. The OOM order is fixed in one table (`OOM_SCORES`), checked by a pure
+  test. Sessions outside `app.slice` run at the user manager's 0 and outlast a
+  landing; the user manager's and `app.slice`'s scores are the owner's.
+  [Decision record](records/notebooks/decisions-log.md#landing-protection-lives-with-the-landing-12-03)
 
 - **TypeScript records are a worker proof.** When a task change owes any
   TypeScript record step, the worker runs all three backends and their shared

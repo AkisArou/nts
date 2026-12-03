@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gateEnvironment } from "./canonical-environment.ts";
-import { CPU_WEIGHT, oomRank, oomScoreProperty, OOM_SCORE, placeScopedOom, PRIORITIES, PRIORITY_ENV, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "./ranks.ts";
+import { CPU_WEIGHT, OOM_HOLDERS, oomRank, oomScoreProperty, OOM_SCORE, OOM_SCORES, placeScopedOom, PRIORITIES, PRIORITY_ENV, RANK_SLICE, RANK_SLICES, rankOfSlice, type Priority } from "./ranks.ts";
 import { rankedScopeArgs, rankProperties, rankRoot, requireOwnUnit, startBoundSlice, underRankSlice } from "./scopes/bound-slice.ts";
 import { cpuControls } from "./scopes/cpu-limits.ts";
 import { scopeArgs } from "./affinity.ts";
@@ -43,6 +43,26 @@ test("the ranks are ordered the same way for memory, the OOM killer and the CPU"
   for (const weight of weights) assert.ok(Number.isInteger(weight) && weight >= 1 && weight <= 10000, "cgroup v2 cpu.weight's range");
 });
 
+// The kernel kills the process of highest badness: resident and swapped
+// pages plus page tables, plus oom_score_adj x (RAM + swap) / 1000. Here RAM +
+// swap is 65,591,752 kB, so one score point weighs about 64 MB. Adjacent
+// holders keep their order unless the earlier-killed one is that much smaller:
+// full-check work (700) is taken before an agent's (500) while it is under
+// about 12.8 GB; agent work before a culprit search's (350) under 9.6 GB; a
+// culprit search's before the controller (250) under 6.4 GB (the controller
+// has peaked near 185 MB); the controller before a 200 session under 3.2 GB
+// (1-2 GB sessions stay below it); a session before a landing's work (100)
+// under 6.4 GB. Sessions outside app.slice sit at 0 and outlast a landing.
+test("the OOM killer takes holders in their fixed order, each from one table", () => {
+  assert.deepEqual([...OOM_HOLDERS], ["full-check", "agent", "culprit-search", "controller", "session", "landing"]);
+  const scores = OOM_HOLDERS.map(holder => OOM_SCORES[holder]);
+  for (let i = 1; i < scores.length; i++) assert.ok(scores[i - 1]! > scores[i]!, `${OOM_HOLDERS[i - 1]} is killed before ${OOM_HOLDERS[i]}`);
+  assert.equal(OOM_SCORES.session, 200, "the user manager's DefaultOOMScoreAdjust: nts sets no session's score");
+  assert.equal(OOM_SCORES.landing, 100, "the user manager's floor: a user unit cannot ask lower");
+  for (const rank of PRIORITIES) assert.equal(OOM_SCORE[rank], OOM_SCORES[rank]);
+  for (const score of scores) assert.ok(Number.isInteger(score) && score >= 0 && score <= 1000);
+});
+
 test("OOM rank follows a recognised enclosing slice and reports an unknown rank slice", () => {
   const diagnostics: string[] = [], report = (line: string) => diagnostics.push(line);
   assert.equal(oomRank("agent", report, AGENT_SHELL), "agent");
@@ -64,7 +84,6 @@ test("a gate command's cpuset scope goes where its launcher places it, at the la
   // The delegated-cpuset path: the landing's build and runner keep the landing's weight, the full check's its own.
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: {} }).slice(0, 4), ["--user", "--scope", `--slice=${RANK_SLICES.landing}`, `--property=CPUWeight=${CPU_WEIGHT.landing}`]);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "agent", env: {} }).slice(2, 4), ["--slice=nts-ragentjob.slice", "--property=CPUWeight=100"]);
-  assert.equal(OOM_SCORE.agent, 300);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "full-check", env: {} }).slice(2, 4), [`--slice=${RANK_SLICES["full-check"]}`, `--property=CPUWeight=${CPU_WEIGHT["full-check"]}`]);
   assert.deepEqual(scopeArgs("0-3,6-31", { rank: "landing", env: { NTS_TOOLING_SLICE: "nts-r12345678.slice" } }).slice(2, 4), ["--slice=nts-r12345678.slice", "--quiet"]);
 });
@@ -286,7 +305,7 @@ process.stdout.write(JSON.stringify({caller: score(), callerGroup: fixtureCgroup
     if (route === "refused") {
       assert.equal(seen.status, 125);
       assert.equal(seen.stdout, "", "the refused shim did not run the payload");
-      assert.match(seen.stderr, /cannot place scope OOM score from full-check to landing: wanted 100, actual 500: write refused: Error: EACCES/);
+      assert.match(seen.stderr, /cannot place scope OOM score from full-check to landing: wanted 100, actual 700: write refused: Error: EACCES/);
       assert.ok(existsSync(marker), "the refusal came from the scope's shim");
       return;
     }
@@ -302,7 +321,7 @@ process.stdout.write(JSON.stringify({caller: score(), callerGroup: fixtureCgroup
 
 test("scope OOM placement refuses a write that reads back the caller's score", () => {
   assert.throws(() => placeScopedOom("landing", "full-check", { write: () => {}, read: () => "100\n" }),
-    /cannot place scope OOM score from landing to full-check: wanted 500, actual 100/);
+    /cannot place scope OOM score from landing to full-check: wanted 700, actual 100/);
 });
 
 for (const rank of PRIORITIES) test(`a ${rank} parent passes its OOM score to a test service and an admitted job scope`, async t => {

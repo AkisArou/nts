@@ -37,18 +37,30 @@ export function priorityOf(env: NodeJS.ProcessEnv = process.env): Priority {
 }
 
 /**
- * The kernel's OOM score adjustment of each rank's work, lowest first to
- * keep: if the machine itself runs out of memory, its OOM killer takes the
- * full check's ordinary work first, then agents', then a culprit search's
- * or stale-verified core's, and a landing's last. A user unit cannot go below
- * the user manager's own 100 (it asks 0 and is given 100), so the landing check's unit asks 100; an
- * agent's shell, started outside the manager, sits at 0, so agents' work
- * raises itself (`rankForOom`). A culprit-search run
- * starts inside the full check's unit at 500 and is placed at its own 200 by
- * the controller's measurement (`placeForOom`), which may lower a score as far
- * as the manager's 100.
+ * Every holder of the machine's memory the kernel's OOM killer chooses
+ * among, first killed first: the full check's ordinary work, agents' work, a
+ * culprit search's or stale-verified core's, the full check's controller,
+ * the interactive sessions (tmux, shells, Signalbox, agent harnesses), and a
+ * landing's work last. The controller ranks above the work it starts, since
+ * killing it ends every run it supervises (#1351: a global OOM took it as the
+ * largest holder at the full check's score). A user unit cannot go below the
+ * user manager's own 100 (it asks 0 and is given 100), so the landing check's
+ * unit asks 100. A session the user manager starts in app.slice gets the
+ * manager's DefaultOOMScoreAdjust, 200, and one started outside app.slice
+ * sits at 0 and outlasts even a landing; nts sets no session's score. Since an
+ * agent's shell may sit at 0, agents' work raises itself (`rankForOom`). A culprit-search run starts inside the full check's unit and
+ * is placed at its own score by the controller's measurement (`placeForOom`),
+ * which may lower a score as far as the manager's 100.
  */
-export const OOM_SCORE: Readonly<Record<Priority, number>> = { landing: 100, "culprit-search": 200, agent: 300, "full-check": 500 };
+export const OOM_HOLDERS = ["full-check", "agent", "culprit-search", "controller", "session", "landing"] as const;
+export type OomHolder = (typeof OOM_HOLDERS)[number];
+/** Each holder's `oom_score_adj`; one table, ordered by OOM_HOLDERS (ranks.test.ts checks the order). */
+export const OOM_SCORES: Readonly<Record<OomHolder, number>> = {
+  "full-check": 700, agent: 500, "culprit-search": 350, controller: 250, session: 200, landing: 100,
+};
+/** Each rank's work's score, from OOM_SCORES. */
+export const OOM_SCORE: Readonly<Record<Priority, number>> =
+  Object.fromEntries(PRIORITIES.map(rank => [rank, OOM_SCORES[rank]])) as Record<Priority, number>;
 
 const oomScoreFile = (pid: number | "self" = "self"): string => `/proc/${pid}/oom_score_adj`;
 
@@ -57,8 +69,8 @@ export function readOomScore(pid?: number): number {
   return Number(readFileSync(oomScoreFile(pid), "utf8"));
 }
 
-export function oomScoreProperty(rank: Priority): string {
-  return `OOMScoreAdjust=${OOM_SCORE[rank]}`;
+export function oomScoreProperty(holder: OomHolder): string {
+  return `OOMScoreAdjust=${OOM_SCORES[holder]}`;
 }
 
 /** Give a service's existing properties the OOM score of its actual placement. */
@@ -167,8 +179,8 @@ export function placeScopedOom(caller: Priority, destination: Priority, score = 
  * Sets this process's OOM score adjustment, which its children inherit, to
  * `priority`'s, lowering it where needed, for a launcher whose code places
  * the work it starts at a rank of its own: the full check's measurement
- * places a culprit-search probe, started inside the full check's unit at its
- * 500, at the probe's 200. The kernel lets an unprivileged process lower its
+ * places a culprit-search probe, started inside the full check's units, at
+ * the probe's own score. The kernel lets an unprivileged process lower its
  * score only as far as its manager's floor (the user manager's 100); below
  * that it says why, and the work runs at the score it has, which the OOM
  * killer reaches sooner, never later.

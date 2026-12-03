@@ -1,24 +1,36 @@
 // The rank slices' kernel properties (ranks.ts's RANK_SLICES), with exactly
 // one writer: the landing service (landing/service.ts), which runs main's
-// code, at its start and after each landing, the only time the landing p90
-// changes. Admission in a worker tree only reads the kernel and the line: no
+// code. Admission in a worker tree only reads the kernel and the line: no
 // other module may reach a slice's properties (the test-host audit's
-// rank-slice writer rule). Each rank's slice carries its
-// rank's CPU weight, so ranks share a contended CPU by weight. The landing's
-// slice is protected from reclaim up to its measured p90 (MemoryLow), and
-// `nts.slice` carries the same protection: the kernel caps a child's effective
+// rank-slice writer rule). Each rank's slice carries its rank's CPU weight, so
+// ranks share a contended CPU by weight.
+//
+// **The landing's protection exists only while a landing runs.** The service
+// raises it, to the landing p90, before a landing's first job starts, and
+// releases it to zero only once nothing is checking and nothing can be taken
+// (service.ts's protectLanding and releaseLanding). The landing's slice and
+// `nts.slice` carry the same MemoryLow: the kernel caps a child's effective
 // protection at its parent's (mm/memcontrol.c's effective_protection). The
-// ancestors above `nts.slice` belong to the system manager; their MemoryLow is
-// the owner's drop-in. The lower ranks carry no MemoryHigh: under pressure the
-// kernel already reclaims them before the protected landing, while a fixed cap
-// throttled every agent job and full-check run into swap with no landing running
-// (2026-11-28: a 10.24 GiB cap stalled the machine and turned a core run red).
+// cgroup hierarchy is mounted with memory_recursiveprot, so `nts.slice`'s
+// protection that the landing does not claim -- the p90 less what the landing
+// holds -- is shared by the other ranks' slices in proportion to what they
+// hold. Kept on with no landing running, that spread protected about 12 GiB
+// of agents' and the full check's memory from reclaim, and on 2026-12-03 the
+// kernel's OOM reports named exactly that ("low protection 12582912kB") at
+// every global OOM (#1351). While a landing runs the spread remains, shrinking
+// as the landing grows, and ends with it. The ancestors above `nts.slice`
+// belong to the system manager; their MemoryLow is the owner's drop-in. No rank
+// carries a MemoryHigh: under pressure the kernel already reclaims the lower
+// ranks before the protected landing, while a fixed cap throttled every agent
+// job and full-check run into swap with no landing running (2026-11-28: a
+// 10.24 GiB cap stalled the machine and turned a core run red).
 //
 // The properties are set with `systemctl --user set-property`, a persistent
 // drop-in the user manager keeps across a reboot, whether the slice is
 // running or not; the slices are not transient, so the hourly count never
-// stops one. A slice is written only when its properties differ from what the
-// manager holds.
+// stops one. A service that stops mid-landing therefore leaves the landing
+// protected until a later drain finds nothing checking. A slice is written
+// only when its properties differ from what the manager holds.
 import { spawnSync } from "node:child_process";
 import { CPU_WEIGHT, PRIORITIES, RANK_SLICE, RANK_SLICES } from "./ranks.ts";
 
@@ -27,9 +39,13 @@ export type SliceProperties = { CPUWeight?: string; MemoryLow: string; MemoryHig
 const MiB = 2 ** 20;
 const mib = (bytes: number) => String(Math.ceil(Math.max(0, bytes) / MiB) * MiB);
 
-/** What each rank slice, and `nts.slice`, should carry for a landing p90 of `landingP90Bytes`. */
-export function rankSliceProperties(landingP90Bytes: number): Record<string, SliceProperties> {
-  const low = mib(landingP90Bytes);
+/**
+ * What each rank slice, and `nts.slice`, should carry when the landing is
+ * protected for `landingProtectionBytes`: its p90 while a landing runs, zero
+ * while none does.
+ */
+export function rankSliceProperties(landingProtectionBytes: number): Record<string, SliceProperties> {
+  const low = mib(landingProtectionBytes);
   const properties: Record<string, SliceProperties> = { [RANK_SLICE]: { MemoryLow: low, MemoryHigh: "infinity" } };
   for (const rank of PRIORITIES) properties[RANK_SLICES[rank]] = rank === "landing"
     ? { CPUWeight: String(CPU_WEIGHT[rank]), MemoryLow: low, MemoryHigh: "infinity" }
@@ -65,12 +81,13 @@ const systemctl: Run = args => {
 };
 
 /**
- * Sets the rank slices' properties for a landing p90 of `landingP90Bytes`.
- * Returns the units it changed. A failure is named and thrown: the caller
- * reports it and admits on, since the slices still hold their last values.
+ * Sets the rank slices' properties for a landing protection of
+ * `landingProtectionBytes` (rankSliceProperties). Returns the units it
+ * changed. A failure is named and thrown: the caller reports it loudly, and
+ * the slices still hold their last values.
  */
-export function ensureRankSlices(landingP90Bytes: number, run: Run = systemctl): string[] {
-  const wanted = rankSliceProperties(landingP90Bytes), units = Object.keys(wanted);
+export function ensureRankSlices(landingProtectionBytes: number, run: Run = systemctl): string[] {
+  const wanted = rankSliceProperties(landingProtectionBytes), units = Object.keys(wanted);
   const shown = run(["show", "--property=Id,CPUWeight,MemoryLow,MemoryHigh", ...units]);
   if (shown.status !== 0) throw new Error(`systemctl show of the rank slices failed: ${shown.stderr.trim()}`);
   const changes = sliceChanges(wanted, parseShown(shown.stdout, units));

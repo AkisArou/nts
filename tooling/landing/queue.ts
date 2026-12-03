@@ -46,11 +46,13 @@ export type Entry = {
   /** The latest completed selection for this queue id. */
   selected_at?: string;
 };
-export type Checking = Entry & { started_at: string; base?: string; tip?: string; run?: string; phase?: "checking" | "landing"; inventoryPublication?: InventoryPublication | null };
+export type Checking = Entry & { started_at: string; base?: string; tip?: string; run?: string; phase?: "checking" | "landing"; inventoryPublication?: InventoryPublication | null;
+  /** Why the landing's kernel protection could not be raised for this check (service.ts's protectLanding); its answer carries it. */
+  unprotected?: string };
 /** The current run belongs to checking; its queue history follows the entry. */
 function entryOf(current:Entry | Checking):Entry{
   if (!("started_at" in current)) return current;
-  const {started_at,base:_b,tip:_t,run:_r,phase:_p,inventoryPublication:_inventory,...entry}=current;
+  const {started_at,base:_b,tip:_t,run:_r,phase:_p,inventoryPublication:_inventory,unprotected:_unprotected,...entry}=current;
   return {...entry,first_checking_at:entry.first_checking_at??started_at};
 }
 export type State = "landed" | "refused" | "withdrawn" | "held";
@@ -66,6 +68,8 @@ export type Result = {
   base?: string; tip?: string; commits?: string[]; run?: string;
   /** The authenticated culprit that this landing reverted. */
   censusRevert?: string;
+  /** The check ran without the landing's kernel protection, and why (Checking.unprotected). */
+  unprotected?: string;
   landing?: string[]; deferred?: string[]; estimate_s?: number; wall_s?: number;
   /** The slow-listed tooling test files this change reached, which only the full check runs. */
   deferred_tests?: string[];
@@ -274,7 +278,9 @@ export class Queue {
         }
       }
       const history = entryOf(checking?.id === entry.id ? checking : entry);
-      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result,answerNonce:this.effects.uuid(),
+      const unprotected = checking?.id === entry.id ? checking.unprotected : undefined;
+      const loud = unprotected ? { message: `${result.message}; LANDING UNPROTECTED: ${unprotected}`, unprotected } : {};
+      const full: Result = { version: 1, id: entry.id, sha: entry.sha, at: this.effects.now(), task: entry.branch, ...result, ...loud, answerNonce:this.effects.uuid(),
         submitted_at: history.submitted_at, first_checking_at: history.first_checking_at ?? null, selected_at: history.selected_at ?? null };
       this.record(this.path("results", `${entry.id}.json`), full);
       if (cleanup) {

@@ -655,7 +655,7 @@ test("the service retains a checked withdrawal while its alternate waiting row i
           },
           queue: home => new Queue(home), lock: () => ({ release() {} }), disk: () => ({ read: unexpected }),
           wallNow: unexpected, waitForDisk: unexpected, closeRecovered: unexpected, recordCosts: unexpected,
-          verdict: unexpected, prune: () => [], slices: () => [],
+          verdict: unexpected, prune: () => [], slices: () => [], landingProtection: () => 0,
         },
       };
       const first = await drain(config);

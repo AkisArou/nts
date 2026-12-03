@@ -350,6 +350,8 @@ test("the rank slices: weights by rank, the landing and nts.slice protected to t
   assert.deepEqual(wanted[RANK_SLICES.agent], { CPUWeight: "100", MemoryLow: "0", MemoryHigh: "infinity" }, "a lower rank is reclaimed first under pressure, never capped");
   assert.equal(wanted[RANK_SLICES["full-check"]]!.CPUWeight, "10");
   for (const rank of ["agent", "full-check", "culprit-search"] as const) assert.equal(rankSliceProperties(30 * GiB)[RANK_SLICES[rank]]!.MemoryHigh, "infinity", `${rank} is never capped, whatever the landing p90`);
+  const released = rankSliceProperties(0);
+  for (const slice of [RANK_SLICE, ...Object.values(RANK_SLICES)]) assert.equal(released[slice]!.MemoryLow, "0", `${slice}: no landing runs, so nts.slice has no protection to spread`);
   const shown = parseShown(`Id=nts.slice\nCPUWeight=[not set]\nMemoryLow=0\nMemoryHigh=infinity\n\nId=${RANK_SLICES.landing}\nCPUWeight=1000\nMemoryLow=${p90}\nMemoryHigh=infinity\n`, Object.keys(wanted));
   const changes = sliceChanges(wanted, shown);
   assert.deepEqual(changes.get(RANK_SLICE), [`MemoryLow=${p90}`]);

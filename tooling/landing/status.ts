@@ -32,7 +32,7 @@ export type LandingStatus = {
   version: 2; kind: "landing"; at: string;
   service: { running: boolean; pid: number | null; unit: string; state: Status["state"]; since: string; message: string | null;run:string|null };
   startFailure?: StartFailure;
-  checking: (Change & { phase: Checking["phase"] | null; base: string | null; tip: string | null; run: string | null; started_at: string; seconds: number }) | null;
+  checking: (Change & { phase: Checking["phase"] | null; base: string | null; tip: string | null; run: string | null; started_at: string; seconds: number; unprotected: string | null }) | null;
   waiting: Change[];
   /** Named waiting records whose version this reader cannot decode. */
   waitingDiagnostics?: string[];
@@ -73,7 +73,7 @@ export function describeLandingStatus(queue: Queue, pid: number | null, now: num
     service: { running: pid !== null, pid, unit: SERVICE_UNIT, state: s.state, since: s.since ?? s.at, message: s.message ?? null,run:s.run??null },
     ...(startFailure && { startFailure }),
     checking: checking && { ...change(checking), phase: checking.phase ?? null, base: checking.base ?? null, tip: checking.tip ?? null, run: checking.run ?? null,
-      started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000) },
+      started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000), unprotected: checking.unprotected ?? null },
     waiting,
     ...(waitingDiagnostics.length ? { waitingDiagnostics } : {}),
     held: queue.held().map(e => {const answer=queue.result(e.id);return { ...change(e), message: answer?.message ?? "",...(answer?.diskHold?{retryWhen:'disk-capacity' as const}:{}) };}),
@@ -95,7 +95,7 @@ export function statusText(m: LandingStatus): string {
   const lines = [`service: ${m.service.running ? `draining (process ${m.service.pid}, unit ${m.service.unit})` : "not running"}; ${m.service.state} since ${m.service.since}${m.service.message ? `: ${m.service.message}` : ""}`];
   if (m.startFailure) lines.push(`  ${describeStartFailure(m.startFailure)}`);
   const c = m.checking;
-  if (c) lines.push(`checking: ${c.id} ${c.branch ?? "(no branch)"} ${c.phase ?? ""}${c.tip ? ` as ${short(c.tip)}` : ""}${c.run ? `, logs ${c.run}` : ""}`);
+  if (c) lines.push(`checking: ${c.id} ${c.branch ?? "(no branch)"} ${c.phase ?? ""}${c.tip ? ` as ${short(c.tip)}` : ""}${c.run ? `, logs ${c.run}` : ""}${c.unprotected ? `; LANDING UNPROTECTED: ${c.unprotected}` : ""}`);
   lines.push(`waiting (${m.waiting.length}):${m.waiting.length ? "" : " none"}`);
   m.waiting.forEach((e, i) => lines.push(`  ${i + 1}. ${e.id} ${e.branch ?? "(no branch)"} by ${e.by}${e.first ? ", first" : ""}${e.note ? ` -- ${e.note}` : ""}`));
   for (const diagnosis of m.waitingDiagnostics ?? []) lines.push(`  unreadable waiting record: ${diagnosis}`);

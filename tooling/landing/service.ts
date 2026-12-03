@@ -116,11 +116,13 @@ export type ServiceEffects = {
   inventories?: { policy: typeof prepareInventoryPolicy; publish: typeof publishInventories; assert: typeof assertInventoryPublication };
   prune: typeof prune;
   /**
-   * Gives the rank slices their kernel properties for a landing p90
-   * (rank-slices.ts's ensureRankSlices). The service is their one writer: it
-   * runs main's code, and the p90 only changes when a landing records its peak.
+   * Gives the rank slices their kernel properties for a landing protection:
+   * the p90 while a landing runs, zero while none does (rank-slices.ts's
+   * ensureRankSlices). The service is their one writer: it runs main's code.
    */
-  slices: (landingP90Bytes: number) => string[];
+  slices: (landingProtectionBytes: number) => string[];
+  /** The protection a landing gets now: the p90 the line's log holds (live-admission.ts's landingProtection). */
+  landingProtection(config: Config): number;
 };
 const liveServiceEffects: ServiceEffects = {
   git: {
@@ -143,19 +145,41 @@ const liveServiceEffects: ServiceEffects = {
   inventories: { policy: prepareInventoryPolicy, publish: publishInventories, assert: assertInventoryPublication },
   prune,
   slices: ensureRankSlices,
+  landingProtection: config => landingProtection(lineDir(config.env ?? process.env)),
 };
 const effectsOf = (config: Config) => config.effects ?? liveServiceEffects;
 
 /**
- * The rank slices' properties from the landing p90 the line's log holds now:
- * at the service's start, and after each landing, which may have recorded a
- * peak. A failure is said; the slices keep what they hold.
+ * The landing's kernel protection lives exactly as long as a landing can run
+ * (rank-slices.ts). `protectLanding` raises it to the p90 the line's log holds
+ * now, before the landing's first job: when an entry is taken, and before an
+ * interrupted landing is recovered. A raise that fails is loud: it is kept on
+ * the checking entry, so `check.ts status` shows it while the check runs and
+ * its answer carries it (queue.ts). `releaseLanding` lowers it to zero only
+ * at the idle point, where nothing is checking and nothing can be taken; a
+ * drain that returns with a checking entry (held, restarting) keeps it raised.
  */
-function keepRankSlices(config: Config): void {
+function protectLanding(config: Config, queue: Queue): void {
   try {
-    const changed = effectsOf(config).slices(landingProtection(lineDir(config.env ?? process.env)));
-    if (changed.length) config.log(`rank slices set: ${changed.join(" ")}`);
-  } catch (error) { config.log(`rank slices keep their last properties: ${error instanceof Error ? error.message : String(error)}`); }
+    const effects = effectsOf(config), changed = effects.slices(effects.landingProtection(config));
+    if (changed.length) config.log(`rank slices set: ${changed.join(" ")} (landing protected)`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    config.log(`LANDING UNPROTECTED: the rank slices keep their last properties: ${reason}`);
+    if (queue.checking()) queue.update({ unprotected: reason });
+  }
+}
+
+function releaseLanding(config: Config): string | null {
+  try {
+    const changed = effectsOf(config).slices(0);
+    if (changed.length) config.log(`rank slices set: ${changed.join(" ")} (no landing runs; protection released)`);
+    return null;
+  } catch (error) {
+    const reason = `the landing's protection could not be released: ${error instanceof Error ? error.message : String(error)}`;
+    config.log(reason);
+    return reason;
+  }
 }
 
 export type Drained = { state: "drained" | "busy" | "restart" | "held"; answered: Result[] };
@@ -179,6 +203,7 @@ export async function drain(config: Config): Promise<Drained> {
     const watcherFailed=(error:Error)=>reportHold(undefined,error);
     try{withdrawals=config.watchWithdrawals(queue,watcherFailed);}
     catch(error){watcherFailed(error as Error);throw error;}
+    if (queue.checking()) protectLanding(config, queue);
     const recovered = await recoverInterruptedLanding(config, queue, withdrawals, reportHold);
     if (recovered) answered.push(recovered);
     if (recovered?.state === "held" && queue.checking()) {
@@ -186,7 +211,6 @@ export async function drain(config: Config): Promise<Drained> {
       return { state: "held", answered };
     }
     pushIfBehind(config);
-    keepRankSlices(config);
     const disk=effectsOf(config).disk(config);
     for (;;) {
       if(withdrawals.error){watcherFailed(withdrawals.error);return {state:'held',answered};}
@@ -214,6 +238,7 @@ export async function drain(config: Config): Promise<Drained> {
         break;
       }
       currentHold=undefined;
+      protectLanding(config, queue);
       const cancellation=withdrawals.entry(entry.id);
       let result: Result;
       try { result = await landOne(config, queue, entry,{...cancellation,hold:reportHold},disk); }
@@ -225,7 +250,6 @@ export async function drain(config: Config): Promise<Drained> {
       finally{cancellation.close();currentHold=undefined;}
       answered.push(result);
       config.log(`${result.state.toUpperCase()} ${short(entry.sha)}: ${result.message}`);
-      keepRankSlices(config);
       if (result.state === "held" && queue.checking()?.inventoryPublication) {
         reportHold(result.message);
         return { state: "held", answered };
@@ -240,7 +264,8 @@ export async function drain(config: Config): Promise<Drained> {
     }
     pushIfBehind(config);
     effects.prune(join(config.home, "runs"), KEEP_DAYS);
-    queue.setStatus({ state: "idle" });
+    const kept = queue.checking() ? null : releaseLanding(config);
+    queue.setStatus({ state: "idle", ...(kept ? { message: kept } : {}) });
     return { state: "drained", answered };
   } catch (error) {
     if (!(error instanceof UnreadableWaitingSubmissionError)) throw error;

@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {FIXED_AMBIENT,hostEnvironment} from '../gate/host-environment.ts';
-import { CPU_WEIGHT, oomScoreProperty, PRIORITY_ENV, RANK_SLICES, type Priority } from "../gate/ranks.ts";
+import { CPU_WEIGHT, oomScoreProperty, PRIORITY_ENV, RANK_SLICES, type OomHolder, type Priority } from "../gate/ranks.ts";
 import { hostTool } from "../gate/toolchain.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { linkInputs } from "../landing/pool.ts";
@@ -44,10 +44,12 @@ export const BENCH_UNIT = `${UNIT}-bench`;
 /** The slice the full check's own units run in: its rank's (ranks.ts's RANK_SLICES). */
 export const UNIT_SLICE = `Slice=${RANK_SLICES["full-check"]}`;
 
-/** CPU weight and OOM adjustment follow the unit's rank. Every unit uses low
- * I/O weight, excludes the measurement CPUs and disables core dumps. */
-export function lowPriority(cpus = "0-3 6-31", rank: Priority = "full-check"): string[] {
-  return ["Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, "IOWeight=20", `CPUAffinity=${cpus}`, oomScoreProperty(rank), "LimitCORE=0"];
+/** CPU weight follows the unit's rank, and its OOM adjustment the holder it
+ * is: its rank's work, or the controller that supervises that work (ranks.ts's
+ * OOM_SCORES). Every unit uses low I/O weight, excludes the measurement CPUs
+ * and disables core dumps. */
+export function lowPriority(cpus = "0-3 6-31", rank: Priority = "full-check", holder: OomHolder = rank): string[] {
+  return ["Nice=19", `CPUWeight=${CPU_WEIGHT[rank]}`, "IOWeight=20", `CPUAffinity=${cpus}`, oomScoreProperty(holder), "LimitCORE=0"];
 }
 
 export type UnitOptions = { node: string; layout: Layout; schedule: Schedule; env: NodeJS.ProcessEnv };
@@ -82,7 +84,8 @@ export function unitText(options: UnitOptions): string {
     "Restart=always",
     "RestartSec=60",
     UNIT_SLICE,
-    ...lowPriority(),
+    // Its own processes are the controller's; the work it starts places itself at its rank.
+    ...lowPriority(undefined, "full-check", "controller"),
     "KillMode=control-group",
     "TimeoutStopSec=120",
     ...environment(options.env),

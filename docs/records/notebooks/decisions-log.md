@@ -5841,3 +5841,42 @@ full core evaluates current main and decides whether to advance verified.
 After a handoff, the search keeps its pin only when the exact starting
 request has complete, usable evidence. A red proof can establish a revert
 only while its starting pin is current.
+
+## Landing protection lives with the landing (12-03)
+
+On 2026-12-03 the coordinator approved #1351's design. Five global OOMs
+(17:53:54Z, 18:17, 18:54, 19:17 and 19:33Z) killed the full-check controller
+and other work. At each one, swap and inactive page cache were still
+plentiful, and the line saw 13–16 GiB available just before. Each OOM fell
+inside an episode where the kernel had marked the node hopeless. Kernel 7.3
+clears that mark only when kswapd balances the zone against a high watermark
+that includes the watermark boost. Only kswapd clears the boost, so while it
+is skipped the boost stays at its cap and every allocation goes to direct
+reclaim. Under MGLRU, the reclaim protection each cgroup gets is computed only
+by kswapd, so it went stale. Three settings of ours made this hurt:
+
+| Factor | Evidence | Change |
+|---|---|---|
+| With no landing running, `nts.slice`'s MemoryLow (the landing p90, capped at 12 GiB) spread over every rank through `memory_recursiveprot` | Every OOM report says `low protection 12582912kB` | Protection only while a landing runs (`rank-slices.ts`, `landing/service.ts`) |
+| The controller, at 500, was the largest holder at the full check's score | The OOM kills and their scores | One ordered table: full-check work 700, agent 500, culprit/stale core 350, controller 250, sessions 200 (the user manager's), landing 100 |
+| `MemorySwapMax=0` on bounded steps left most anonymous memory unswappable | 10.3 of 14.9 GB anon in a snapshot | Kept; revisited if the vmscan trace implicates it |
+
+The owner set `vm.watermark_boost_factor=0`
+(`/etc/sysctl.d/40-nts-no-watermark-boost.conf`).
+
+A wrong accept was named: releasing the protection anywhere a landing can
+still run. The service keeps it raised through holds, retries and restarts,
+and releases it only where nothing is checking and nothing can be taken.
+While a landing runs, the spread to other ranks remains, shrinking as the
+landing grows.
+
+Evidence is in `~/.cache/nts-scratch/1351/`:
+
+| File | SHA-256 |
+|---|---|
+| `kernel.log` (17:53Z OOM) | `f351dcdd00fcc5dafa48086ed062072ded58afcf285394bdd4e09bd5244aae50` |
+| `kernel-2017.log` | `4ca3d4e32098ad9a6264c942eb51c11ee766b96a42c6bb21f898aad9f8e73fe1` |
+| `kernel-2054.log` | `236f9e61651bbf701cfd9b1e38ba03e261036953fee660b57bb13259b57994e7` |
+| `host-hopeless-episodes.txt` | `cf24d93f4ea9adfa41e401bfdbdd32488c7abbc5d89b82d196c4a9983b8adeb3` |
+| `oom-adj-snapshot.tsv` | `0acde35bf708f6a6aa5ba0f5facbd531535de6231e689c0d51d25244108ea36c` |
+| `vm-matrix.tsv` (VM cells; the latch did not reproduce) | `ca471fcb77679e60c22b0c77432bf43a5846831164b50608b5a56b18744181e8` |

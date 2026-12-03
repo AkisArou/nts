@@ -30,6 +30,9 @@ function selection(steps: string[]): Selection {
     inCorpus: () => false, rows: new Map(), cost: () => ({ cpu: 10, measured: true, source: "test" }), budget: { slots: 24, frontends: 24, seconds: 600 } });
 }
 
+/** The landing protection the fixture's line log holds. */
+const PROTECTION = 16 * 2 ** 30;
+
 const choice = (steps:string[])=>({selection:selection(steps),kind:"other" as const,interop:null,doctests:null});
 
 function observedService(overrides: Partial<Config> = {}) {
@@ -99,12 +102,13 @@ function observedService(overrides: Partial<Config> = {}) {
     recordCosts:(_home,ran,kind)=>{updateLandingCosts(new Map(),ran,kind);},
     verdict:(home,input)=>writeLandingVerdict(home,input,store),
     prune:()=>[],
-    slices:p90=>{slices.push(p90);return [];},
+    slices:bytes=>{slices.push(bytes);return [];},
+    landingProtection:()=>PROTECTION,
   };
   const release=pool.release.bind(pool);
   pool.release=(...args)=>{trace.push("release tree");return release(...args);};
   const reservations=new Map<string,{what:string;priority:string;held:ReturnType<typeof testReservation>}>();
-  // The rank slices' p90s the service set, in order (its one writer).
+  // The landing protections the service set on the rank slices, in order (its one writer).
   const slices:number[]=[];
   const runSteps = async (options:RunOptions):Promise<Ran>=>{
     trace.push("check");
@@ -273,6 +277,36 @@ test("a successful landing migrates held trees' presence while the verified cont
   assert.ok(f.logs.some(line => line.includes("worker presence (task worker) in the version-1 shape: detached")), f.logs.join("\n"));
 });
 
+test("the landing's protection is raised before each check runs and released only once nothing can run", async t => {
+  const f = service(t), green = f.config.runSteps, during: number[] = [];
+  // The wrong accept: a release anywhere before a check's run resolves leaves that landing unprotected.
+  f.config.runSteps = async options => { during.push(f.slices.at(-1)!); await Promise.resolve(); during.push(f.slices.at(-1)!); return green(options); };
+  const a = f.task("fix/a", { "src/a.txt": "a\n" }), b = f.task("fix/b", { "src/b.txt": "b\n" });
+  f.submit("fix/a", a.sha); f.submit("fix/b", b.sha);
+  const drained = await drain(f.config);
+  assert.deepEqual(drained.answered.map(r => r.state), ["landed", "landed"]);
+  assert.deepEqual(during, [PROTECTION, PROTECTION, PROTECTION, PROTECTION], "every check runs protected");
+  assert.deepEqual(f.slices, [PROTECTION, PROTECTION, 0], "raised for each landing, released once at the idle point");
+  const idle = service(t);
+  await drain(idle.config);
+  assert.deepEqual(idle.slices, [0], "an idle service holds no protection, whatever an earlier process left");
+});
+
+test("a protection that cannot be raised is in the check's status line and in its answer", async t => {
+  const f = service(t), green = f.config.runSteps;
+  let line = "";
+  f.effects.slices = bytes => { if (bytes > 0) throw new Error("set-property refused"); return []; };
+  f.config.runSteps = async options => { line = statusText(f.status()); return green(options); };
+  const a = f.task("fix/a", { "src/a.txt": "a\n" }), ea = f.submit("fix/a", a.sha);
+  await drain(f.config);
+  assert.match(line, /^checking: .*; LANDING UNPROTECTED: set-property refused$/m);
+  const answer = f.queue.result(ea.id)!;
+  assert.equal(answer.state, "landed");
+  assert.equal(answer.unprotected, "set-property refused");
+  assert.match(answer.message, /; LANDING UNPROTECTED: set-property refused$/);
+  assert.ok(f.logs.some(entry => entry.startsWith("LANDING UNPROTECTED")), f.logs.join("\n"));
+});
+
 test("the service's selection starts at the landing's rank and ends before the run it chose; a selection that stops a change ends it too", async t => {
   const open: number[] = [];
   const f=service(t);
@@ -288,7 +322,6 @@ test("the service's selection starts at the landing's rank and ends before the r
   const tip = f.queue.result(landed.answered[0]!.id)!.tip!;
   assert.deepEqual(open, [0], `the selection of ${tip.slice(0, 12)} ended before its run started`);
   assert.equal(f.reservations.size,0);
-  assert.equal(f.slices.length,2,"the service sets the rank slices at its start and after each landing");
   // A selection that refuses, holds or owes nothing ends too.
   for (const select of [() => { throw new Error("broken rules"); }, () => ({ selection: selection([]), kind: "other" as const, interop: null, doctests: null })]) {
     const g = service(t, { select });
@@ -442,6 +475,7 @@ test('withdrawing a disk-held entry answers it immediately and the idle service 
   };
   assert.equal((await drain(f.config)).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');assert.equal(built,0);
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
+  assert.deepEqual(f.slices,[PROTECTION,0],'a landing waiting for disk keeps its protection until the idle point');
 });
 
 test('a tests-only landing waits for disk before prepare and lets a docs landing pass',async t=>{
@@ -555,6 +589,7 @@ test('a retained closer with no proof stays held across service activity without
   assert.equal(answered,false);assert.equal(f.main(),base);
   assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(f.queue.checking()?.id,ea.id);
   assert.equal(f.queue.status().state,'held');assert.equal(f.queue.withdrawRequested(ea.id),true);
+  assert.deepEqual(f.slices,[PROTECTION],'a held check keeps its protection');
   release();assert.deepEqual((await pending).answered.map(row=>row.state),['withdrawn']);
 });
 
@@ -582,6 +617,7 @@ test('a restarted service certifies a persisted held entry whose group is gone a
   assert.deepEqual(prepared,[b.sha],'the cancelled tree was never prepared or replayed');
   assert.equal(readFileSync(pendingFact,'utf8'),'{"unfinished','recovery leaves unpublished durable-record bytes untouched');
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
+  assert.deepEqual(f.slices,[PROTECTION,PROTECTION,0],'recovery runs protected before the next landing and the idle release');
 });
 
 test('a watcher fault leaves the current verdict intact, fences a later marker, and takes no next entry',async t=>{
