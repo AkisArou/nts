@@ -3707,6 +3707,12 @@ death; an absent timestamp remains explicit after forced termination.
   before using the existing count band. New rows and changed identities
   calibrate their work
   ([log](records/notebooks/decisions-log.md#native-count-comparisons-replay-equal-work-12-02)).
+- **Culprit count probes use the pinned controller's instrument.** The
+  controller supplies the count driver, bands and comparison policy. The
+  candidate supplies the compiler, runtime and benchmark sources and runs
+  every other culprit step. Count verdict reuse requires the same controller
+  revision and verified snapshot digest
+  ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

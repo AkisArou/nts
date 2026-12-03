@@ -5757,3 +5757,22 @@ from the accepted snapshot, which already carries them. Every counted
 repeat for a comparable cell is checked against that work size, including a
 repeat prompted by another column. New or incompatible rows still
 calibrate. The decision keeps the existing bands and snapshot format.
+
+## Culprit count probes use the pinned controller's instrument (12-03)
+
+On 2026-12-03 the coordinator approved #1320. After #1313, historical probes
+still used each candidate's count driver and could reproduce the `event-state`
+C false rise that the controller had already fixed.
+
+The pinned controller supplies the count driver, bands and comparison policy.
+The candidate supplies the compiler, runtime, benchmark sources and
+the runner for every other probe step. Probe reuse binds the controller
+revision and a digest of the accepted snapshot's contents. A mismatch in
+the snapshot digest or the count instrument's identity holds the probe.
+
+Modern benchmark binaries take the count driver path directly. Older binaries
+use a private Node launcher that redirects the exact driver command and
+delegates other calls from the candidate checkout. Each reported native count
+requires a matching redirect receipt. A launch-only selection can finish
+with zero redirects. The gate's run temporary owns the launcher and its
+receipts, including cleanup after a forced stop.
