@@ -19,7 +19,17 @@ import {readLimits} from './memory-limits.ts';
 
 const CGROUP = "/sys/fs/cgroup";
 const DRAIN_HANG_MS = 30_000;
-export type ScopeDrain = { version: 1; slice: string; unit: string; group: string; device: string; inode: string; populated: 0; observed_at: string; cpu_measure:typeof STEP_CPU_MEASURE; cpu:CgroupCpu };
+/**
+ * A step scope's drain proof. `populated: 0` is either a live read of the
+ * acquired cgroup or, when `departed` is set, the kernel's own: cgroup v2
+ * refuses to remove a cgroup holding a task or a child (EBUSY) and has no
+ * rename, so the acquired cgroup's absence, with its slice inactive in the
+ * manager, proves it was removed empty. A departed scope was stopped with its
+ * run's root (`departed.root`, `stopped` or `stopping`); its final counters
+ * went with it and are null, never zero.
+ */
+export type ScopeDrain = { version: 1; slice: string; unit: string; group: string; device: string; inode: string; populated: 0; observed_at: string; cpu_measure:typeof STEP_CPU_MEASURE; cpu:CgroupCpu|null;
+  departed?: { root: string; state: "stopped" | "stopping" } };
 const checked = (command: string, args: string[]): string => {
   const result = spawnSync(command, args, { encoding: "utf8", timeout: DRAIN_HANG_MS });
   if (result.error || result.signal || result.status !== 0) throw new Error(`${command} ${args[0]}: ${result.stderr || result.error?.message || result.signal || result.status}`);
@@ -152,8 +162,8 @@ export class StepScope {
   readonly supervisorGroup: string;
   readonly workerSlice: string;
   readonly workerGroup: string;
-  private readonly device: bigint;
-  private readonly inode: bigint;
+  private readonly identity: RootIdentity;
+  private readonly root: { slice: string; group: string };
   private closed = false;
   private launched = false;
   private readonly nonce = randomUUID();
@@ -194,8 +204,8 @@ export class StepScope {
       throw error;
     }
     this.wanted = this.held = limits;
-    const identity = statSync(`${CGROUP}${this.group}`, { bigint: true });
-    this.device = identity.dev; this.inode = identity.ino;
+    this.identity = acquireCgroup(this.group);
+    this.root = { slice: root.slice, group: root.group };
   }
   /** The limits the kernel holds the slice to: the last ones it was seen to take. */
   get limits(): StepLimits { return this.held; }
@@ -245,7 +255,11 @@ export class StepScope {
     const all = memoryEvents(this.group);
     return { ...all, own_oom: memoryEvents(this.supervisorGroup).own_oom + memoryEvents(this.workerGroup).own_oom };
   }
-  memoryEvents(): MemoryEvents { return this.events ?? this.boundaryEvents(); }
+  memoryEvents(): MemoryEvents {
+    if (this.events) return this.events;
+    if (this.closed) throw new Error("step cgroup departed before its memory events were read");
+    return this.boundaryEvents();
+  }
   command(command: string, args: string[]): { command: string; args: string[] } {
     if (this.launched) throw new Error("step scope launched twice");
     this.launched = true;
@@ -260,26 +274,64 @@ export class StepScope {
       "taskset", "-c", cpus, command, ...args] };
   }
   entry(): StepEntry { return readStepEntry(this.entryPath, { nonce: this.nonce, unit: this.unit, group: `${this.supervisorGroup}/${this.unit}` }); }
-  kill(): void { if (!this.closed) control("kill", "--kill-whom=all", "--signal=SIGKILL", this.slice); }
+  /** A slice already gone with its run's stop has nothing left to kill: the observation proves it, never a refused kill alone. */
+  kill(): void {
+    if (this.closed) return;
+    try { control("kill", "--kill-whom=all", "--signal=SIGKILL", this.slice); }
+    catch (error) { if (!this.stopping()) throw error; }
+  }
+  /** Whether a stop has the step: its cgroup departed, or the manager
+   * stopping its slice (the stop removes `-s` and `-w` before the slice). */
+  private stopping(): boolean { return this.observe().state === "departed" || sliceStop(this.slice) !== undefined; }
+  /** The acquired step cgroup, read through the one owned-cgroup observation. */
+  private observe(): OwnedCgroupObservation {
+    return observeOwnedCgroup("step cgroup", this.identity, { identity: () => cgroupIdentity(this.group), populated: () => populated(this.group), manager: () => sliceManager(this.slice) });
+  }
   /** The step's measured peak: the slice's memory.peak, which `drain` reads once its last process has exited; null before, or unread. */
   get memoryPeakBytes(): number | null { return this.peak; }
   /** Live counters for explicit kernel controls, final counters after drain. */
-  cpuCounters():CgroupCpu { return this.cpu??this.host.cgroupCpu(this.group); }
+  cpuCounters():CgroupCpu {
+    if (this.cpu) return this.cpu;
+    if (this.closed) throw new Error("step cgroup departed before its CPU counters were read");
+    return this.host.cgroupCpu(this.group);
+  }
   async drain(): Promise<ScopeDrain> {
     if (this.closed) throw new Error("step scope drained twice");
-    if (populated(this.group)) this.kill();
-    await waitForEmptyCgroup(() => populated(this.group));
-    const identity = statSync(`${CGROUP}${this.group}`, { bigint: true });
-    if (identity.dev !== this.device || identity.ino !== this.inode) throw new Error("step cgroup identity changed before drain");
-    this.cpu=this.host.cgroupCpu(this.group);
-    const proof: ScopeDrain = { version: 1, slice: this.slice, unit: this.unit, group: this.group,
-      device: String(this.device), inode: String(this.inode), populated: 0, observed_at: new Date().toISOString(),cpu_measure:STEP_CPU_MEASURE,cpu:this.cpu };
-    // Nothing of the step runs any more, and stopping the slice removes its cgroup.
-    this.peak = memoryPeak(this.group);
-    this.events = this.boundaryEvents();
-    control("stop", this.slice);
+    let state = this.observe();
+    if (state.state === "present" && state.populated) this.kill();
+    await waitForEmptyCgroup(() => { state = this.observe(); return state.state === "present" ? state.populated : 0; });
+    if (state.state === "departed") return this.departed();
+    let cpu: CgroupCpu, peak: number | null, events: MemoryEvents;
+    try {
+      // Nothing of the step runs any more; its final counters are read before
+      // the slice is stopped, and a stop from outside can still remove them.
+      cpu = this.host.cgroupCpu(this.group);
+      peak = memoryPeak(this.group);
+      events = this.boundaryEvents();
+      if (this.observe().state === "departed") return this.departed();
+      control("stop", this.slice);
+    } catch (error) {
+      if (!this.stopping()) throw error;
+      return this.departed();
+    }
+    this.cpu = cpu; this.peak = peak; this.events = events;
     this.closed = true;
-    return proof;
+    return this.proof(cpu);
+  }
+  private proof(cpu: CgroupCpu | null, departed?: ScopeDrain["departed"]): ScopeDrain {
+    return { version: 1, slice: this.slice, unit: this.unit, group: this.group, device: this.identity.device, inode: this.identity.inode, populated: 0,
+      observed_at: new Date().toISOString(), cpu_measure: STEP_CPU_MEASURE, cpu, ...(departed ? { departed } : {}) };
+  }
+  /**
+   * The step cgroup is gone, removed empty (`ScopeDrain`). Only its run's own
+   * root going too explains that: a step slice stopped while its root stays
+   * live was stopped from outside the run, and fails by name.
+   */
+  private departed(): ScopeDrain {
+    const state = sliceStop(this.root.slice);
+    if (!state) throw new Error(`step slice ${this.slice} was stopped from outside its run while its root ${this.root.slice} stays live`);
+    this.closed = true;
+    return this.proof(null, { root: this.root.slice, state });
   }
 }
 
@@ -309,21 +361,12 @@ export class GateScopes {
     this.owner = ownerFile ? claimRunOwner(ownerFile, this.slice, reapPreviousRoot) : undefined;
     const owner = requireOwnUnit();
     this.group = startBoundSlice(this.slice, owner, { rank });
-    const identity = statSync(`${CGROUP}${this.group}`, { bigint: true });
-    this.identity={group:this.group,device:String(identity.dev),inode:String(identity.ino)};
+    this.identity=acquireCgroup(this.group);
     this.owner?.complete(this.identity);
   }
   step(limits: StepLimits): StepScope { if(this.closed)throw Error('gate scopes are closed');return new StepScope(this, limits); }
-  private currentIdentity():RootIdentity|undefined{
-    try{const value=statSync(`${CGROUP}${this.group}`,{bigint:true});return {group:this.group,device:String(value.dev),inode:String(value.ino)};}
-    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
-  }
-  private observation():OwnedRootObservation{
-    return observeOwnedRoot(this.identity,{identity:()=>this.currentIdentity(),populated:()=>populated(this.group),manager:()=>{
-      const text=control('show',this.slice,'--property=LoadState','--property=ActiveState','--property=ControlGroup');
-      const field=(name:string):string=>{const rows=text.split('\n').filter(row=>row.startsWith(name+'='));if(rows.length!==1)throw Error('gate root manager lacks '+name);return rows[0]!.slice(name.length+1);};
-      return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup')};
-    }});
+  private observation():OwnedCgroupObservation{
+    return observeOwnedCgroup('gate root',this.identity,{identity:()=>cgroupIdentity(this.group),populated:()=>populated(this.group),manager:()=>sliceManager(this.slice)});
   }
   /** Only an acquired root whose manager and path both prove departure may
    * retire a diagnostic endpoint. Missing live roots remain failed reads. */
@@ -331,7 +374,7 @@ export class GateScopes {
   pressureEndpoint():OwnedPressureEndpoint{
     if(this.closed)throw Error('gate scopes are closed');
     return Object.freeze({group:this.group,departed:this.departed,
-      read:()=>readOwnedRootPressure(this.identity,()=>this.currentIdentity(),()=>this.host.cgroupPressure(this.group))});
+      read:()=>readOwnedRootPressure(this.identity,()=>cgroupIdentity(this.group),()=>this.host.cgroupPressure(this.group))});
   }
   close(): void {
     if(this.closed)return;
@@ -358,19 +401,53 @@ export function readOwnedRootPressure(acquired:RootIdentity,identity:()=>RootIde
   verify();const value=read();verify();return value;
 }
 
-export type OwnedRootObservation={state:'present';populated:0|1}|{state:'departed'};
-type RootEffects={identity:()=>RootIdentity|undefined;populated:()=>0|1;manager:()=>{loadState:string;activeState:string;group:string}};
-/** Root absence alone is not a close proof. Preserve the acquired identity,
- * and require the manager's terminal state plus a second absent-path answer. */
-export function observeOwnedRoot(acquired:RootIdentity,effects:RootEffects):OwnedRootObservation{
+/** The identity of a cgroup that exists now: the only way to acquire one, so
+ * a path never seen present can never later read as departed. */
+export function acquireCgroup(group:string):RootIdentity{
+  const value=statSync(`${CGROUP}${group}`,{bigint:true});
+  return {group,device:String(value.dev),inode:String(value.ino)};
+}
+/** The acquired cgroup's identity now, or undefined once its path is gone. */
+function cgroupIdentity(group:string):RootIdentity|undefined{
+  try{return acquireCgroup(group);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+}
+/**
+ * Whether the manager is stopping a slice: inactive, deactivating, or
+ * holding a queued stop job for it. Stopping an owner unit queues stop jobs
+ * for every slice bound beneath it in one transaction, so a step slice the
+ * stop has removed always finds its root's job, while the root's other steps
+ * may still be emptying. Undefined while the slice stays live.
+ */
+export function sliceStop(slice:string,manager=sliceManager,jobs=(name:string)=>control('list-jobs','--plain','--no-legend',name)):'stopped'|'stopping'|undefined{
+  const state=manager(slice);
+  if(['loaded','not-found'].includes(state.loadState)&&state.activeState==='inactive')return 'stopped';
+  if(state.activeState==='deactivating')return 'stopping';
+  return jobs(slice).split('\n').some(row=>{const [,unit,type]=row.trim().split(/\s+/);return unit===slice&&type==='stop';})?'stopping':undefined;
+}
+/** A slice's state as its manager holds it. */
+function sliceManager(slice:string):{loadState:string;activeState:string;group:string}{
+  const text=control('show',slice,'--property=LoadState','--property=ActiveState','--property=ControlGroup');
+  const field=(name:string):string=>{const rows=text.split('\n').filter(row=>row.startsWith(name+'='));if(rows.length!==1)throw Error(`${slice} manager lacks ${name}`);return rows[0]!.slice(name.length+1);};
+  return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup')};
+}
+
+export type OwnedCgroupObservation={state:'present';populated:0|1}|{state:'departed'};
+type CgroupEffects={identity:()=>RootIdentity|undefined;populated:()=>0|1;manager:()=>{loadState:string;activeState:string;group:string}};
+/** Absence alone is not a departure proof. Preserve the acquired identity,
+ * and require the manager's terminal state plus a second absent-path answer.
+ * The kernel removes a cgroup v2 only when it holds no task and no child, and
+ * never renames one, so a departed cgroup was empty when it went. `what`
+ * names the owned cgroup (the gate root, a step cgroup) in every refusal. */
+export function observeOwnedCgroup(what:string,acquired:RootIdentity,effects:CgroupEffects):OwnedCgroupObservation{
   const same=(value:RootIdentity)=>{
-    if(value.group!==acquired.group||value.device!==acquired.device||value.inode!==acquired.inode)throw Error('gate root identity changed');
+    if(value.group!==acquired.group||value.device!==acquired.device||value.inode!==acquired.inode)throw Error(`${what} identity changed`);
   };
-  const departed=():OwnedRootObservation=>{
+  const departed=():OwnedCgroupObservation=>{
     const manager=effects.manager();
-    if(manager.group&&manager.group!==acquired.group)throw Error('gate root manager changed groups');
-    if(!['loaded','not-found'].includes(manager.loadState)||manager.activeState!=='inactive')throw Error('gate root path is missing while its unit remains live or unknown');
-    const after=effects.identity();if(after){same(after);throw Error('gate root reappeared while checking departure');}
+    if(manager.group&&manager.group!==acquired.group)throw Error(`${what} manager changed groups`);
+    if(!['loaded','not-found'].includes(manager.loadState)||manager.activeState!=='inactive')throw Error(`${what} path is missing while its unit remains live or unknown`);
+    const after=effects.identity();if(after){same(after);throw Error(`${what} reappeared while checking departure`);}
     return {state:'departed'};
   };
   const first=effects.identity();if(!first)return departed();same(first);

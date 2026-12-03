@@ -8,7 +8,7 @@ import {RunDiagnostics,pressureDelta} from './run-diagnostics.ts';
 import {ownMemory} from './test-memory.ts';
 import {testScratch} from './test-scratch.ts';
 import {waitFor} from './test-wait.ts';
-import {observeOwnedRoot,readOwnedRootPressure} from './scopes/step-scope.ts';
+import {observeOwnedCgroup,readOwnedRootPressure} from './scopes/step-scope.ts';
 
 const reading=(identity:string,total=0):PressureReading=>{
   const resource=()=>({some:{avg10:12.5,totalUsec:total},full:{avg10:2.5,totalUsec:total/2}});
@@ -157,7 +157,7 @@ test('owned pressure acquisition rejects replacement and discards removal during
   for(const mutation of ['replace-first','remove-first','remove-later'] as const){
     let current:typeof acquired|undefined=acquired,mutate=mutation!=='remove-later';
     const endpoint={group:acquired.group,
-      departed:()=>observeOwnedRoot(acquired,{identity:()=>current,populated:()=>0,manager:()=>({loadState:'not-found',activeState:'inactive',group:''})}).state==='departed',
+      departed:()=>observeOwnedCgroup('gate root',acquired,{identity:()=>current,populated:()=>0,manager:()=>({loadState:'not-found',activeState:'inactive',group:''})}).state==='departed',
       read:()=>readOwnedRootPressure(acquired,()=>current,()=>{
         if(mutate){current=mutation==='replace-first'?{...acquired,inode:'456'}:undefined;return reading('foreign-pressure-root',900);}
         return reading('accepted-pressure-root',100);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerHooks } from "node:module";
 import { gateCpus, inheritedCpus } from "../affinity.ts";
-import { waitForEmptyCgroup,observeOwnedRoot } from "./step-scope.ts";
+import { acquireCgroup,sliceStop,waitForEmptyCgroup,observeOwnedCgroup } from "./step-scope.ts";
 import {readLimits} from './memory-limits.ts';
 
 test('a changed sibling bound produces one manager write and equal requests produce none',async()=>{
@@ -49,20 +49,46 @@ test("a cleanup deadline and a failed cgroup read cannot become a drain proof", 
 test('owned root departure needs the acquired identity, inactive manager and absent path',()=>{
   const own={group:'/owned/root.slice',device:'28',inode:'123'};
   const manager={loadState:'loaded',activeState:'inactive',group:''};
-  assert.deepEqual(observeOwnedRoot(own,{identity:()=>({...own}),populated:()=>0,manager:()=>{throw Error('present root needs no manager fallback');}}),{state:'present',populated:0});
-  assert.deepEqual(observeOwnedRoot(own,{identity:()=>({...own}),populated:()=>1,manager:()=>manager}),{state:'present',populated:1});
-  for(const loadState of ['loaded','not-found'])assert.deepEqual(observeOwnedRoot(own,{identity:()=>undefined,populated:()=>{throw Error('absent root supplies no populated zero');},manager:()=>({...manager,loadState})}),{state:'departed'});
+  assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>({...own}),populated:()=>0,manager:()=>{throw Error('present root needs no manager fallback');}}),{state:'present',populated:0});
+  assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>({...own}),populated:()=>1,manager:()=>manager}),{state:'present',populated:1});
+  for(const loadState of ['loaded','not-found'])assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>{throw Error('absent root supplies no populated zero');},manager:()=>({...manager,loadState})}),{state:'departed'});
   let reads=0;
-  assert.deepEqual(observeOwnedRoot(own,{identity:()=>reads++===0?own:undefined,populated:()=>{throw Object.assign(Error('removed during events read'),{code:'ENOENT'});},manager:()=>manager}),{state:'departed'});
-  assert.throws(()=>observeOwnedRoot(own,{identity:()=>({...own,inode:'456'}),populated:()=>0,manager:()=>manager}),/identity changed/);
-  for(const activeState of ['active','activating','deactivating','failed',''])assert.throws(()=>observeOwnedRoot(own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,activeState})}),/remains live or unknown/);
-  assert.throws(()=>observeOwnedRoot(own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,group:'/foreign/root.slice'})}),/manager changed groups/);
+  assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?own:undefined,populated:()=>{throw Object.assign(Error('removed during events read'),{code:'ENOENT'});},manager:()=>manager}),{state:'departed'});
+  assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>({...own,inode:'456'}),populated:()=>0,manager:()=>manager}),/identity changed/);
+  for(const activeState of ['active','activating','deactivating','failed',''])assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,activeState})}),/remains live or unknown/);
+  assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,group:'/foreign/root.slice'})}),/manager changed groups/);
   const denied=Object.assign(Error('events unreadable'),{code:'EACCES'});
-  assert.throws(()=>observeOwnedRoot(own,{identity:()=>own,populated:()=>{throw denied;},manager:()=>manager}),error=>error===denied);
+  assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>own,populated:()=>{throw denied;},manager:()=>manager}),error=>error===denied);
   const missing=Object.assign(Error('events missing inside live root'),{code:'ENOENT'});
-  assert.throws(()=>observeOwnedRoot(own,{identity:()=>own,populated:()=>{throw missing;},manager:()=>manager}),error=>error===missing);
-  reads=0;assert.throws(()=>observeOwnedRoot(own,{identity:()=>reads++===0?undefined:own,populated:()=>0,manager:()=>manager}),/reappeared/);
-  reads=0;assert.throws(()=>observeOwnedRoot(own,{identity:()=>reads++===0?own:{...own,inode:'456'},populated:()=>0,manager:()=>manager}),/identity changed/);
+  assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>own,populated:()=>{throw missing;},manager:()=>manager}),error=>error===missing);
+  reads=0;assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?undefined:own,populated:()=>0,manager:()=>manager}),/reappeared/);
+  reads=0;assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?own:{...own,inode:'456'},populated:()=>0,manager:()=>manager}),/identity changed/);
+});
+
+test('a departed step cgroup needs its acquired identity: a re-created slice or a path never seen is no departure',()=>{
+  const own={group:'/owned/root-rstep.slice',device:'28',inode:'123'};
+  const manager={loadState:'not-found',activeState:'inactive',group:''};
+  assert.deepEqual(observeOwnedCgroup('step cgroup',own,{identity:()=>undefined,populated:()=>{throw Error('no populated read once gone');},manager:()=>manager}),{state:'departed'});
+  // The same name made again by the manager is another cgroup: a new inode.
+  assert.throws(()=>observeOwnedCgroup('step cgroup',own,{identity:()=>({...own,inode:'124'}),populated:()=>0,manager:()=>manager}),/^Error: step cgroup identity changed$/);
+  let reads=0;
+  assert.throws(()=>observeOwnedCgroup('step cgroup',own,{identity:()=>reads++===0?undefined:{...own,inode:'124'},populated:()=>0,manager:()=>manager}),/step cgroup identity changed/);
+  assert.throws(()=>observeOwnedCgroup('step cgroup',own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,loadState:'loaded',activeState:'active',group:own.group})}),/step cgroup path is missing while its unit remains live or unknown/);
+  // Only a path seen present is acquired; one never present fails to acquire.
+  assert.throws(()=>acquireCgroup('/nts-never-created-'+process.pid+'.slice'),(error:NodeJS.ErrnoException)=>error.code==='ENOENT');
+});
+
+test('a run root is stopping only when the manager says so: inactive, deactivating or a queued stop job',()=>{
+  const slice='nts-ragentjob-rroot.slice',state=(loadState:string,activeState:string)=>()=>({loadState,activeState,group:''});
+  const none=()=>'',job=(unit:string,type:string)=>()=>`17 ${unit} ${type} waiting`;
+  assert.equal(sliceStop(slice,state('loaded','inactive'),none),'stopped');
+  assert.equal(sliceStop(slice,state('not-found','inactive'),none),'stopped');
+  assert.equal(sliceStop(slice,state('loaded','deactivating'),none),'stopping');
+  assert.equal(sliceStop(slice,state('loaded','active'),job(slice,'stop')),'stopping');
+  assert.equal(sliceStop(slice,state('loaded','active'),none),undefined);
+  assert.equal(sliceStop(slice,state('loaded','active'),job(slice,'start')),undefined);
+  assert.equal(sliceStop(slice,state('loaded','active'),job('nts-ragentjob-rother.slice','stop')),undefined);
+  assert.equal(sliceStop(slice,state('loaded','failed'),none),undefined);
 });
 
 test("a delegated cpuset is applied to the owned scope without creating a sibling scope", async () => {

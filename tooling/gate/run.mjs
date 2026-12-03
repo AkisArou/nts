@@ -95,7 +95,7 @@ import {gateBinaryPinRoot, gateBinarySources, NATIVE_COUNTS_STEP, PREPARED_COMPI
   pinBinaries as leaseBinaries, verifyPreparedCompiler} from "./binary-pins.ts";
 import {RunDiagnostics} from "./run-diagnostics.ts";
 import {clippyTarget} from "./build-targets.ts";
-import {HostObservationError,sampleCgroup} from "./host-observations.ts";
+import {CgroupDeparted,HostObservationError,sampleCgroup} from "./host-observations.ts";
 import {ToolingInstrumentError, completedStep, failedParentCapture, readStepInstrument} from "./step-result.ts";
 import {acceptsLegacyNativeCountsSkip} from "./verdict-policy.ts";
 import {GateScopes, ancestorOoms, killCause} from "./scopes/step-scope.ts";
@@ -1367,7 +1367,11 @@ function start(step, slots, rider = false) {
   const checkBound = () => {
     let sample;
     try { sample = sampleCpu(); }
-    catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
+    catch (error) {if(isCommandExit(error))throw error;
+      // An emptied slice removed by a stop: its command's exit follows, and
+      // the drain says who stopped it.
+      if (error instanceof CgroupDeparted && error.group === scope.group) return;
+      stop(`host observation: ${step.name}'s CPU: ${error}`); return; }
     owned.observeBound(sample.atMs, used(), sample.cpu);
     if (boundState.expired) {
       boundFailure = boundState.expired === "wall_s" ? `step exceeded the landing wall ceiling of ${STEP_CEILING} s`
@@ -1391,10 +1395,12 @@ function start(step, slots, rider = false) {
     completed = true;
     clearTimeout(boundTimer);
     delete owned.observeBound;
-    // A last sample of its slice, whose processes have exited: it still exists until the drain.
-    let last;
+    // A last sample of its slice, whose processes have exited: it exists
+    // until the drain, unless a stop from outside the run removed it, which
+    // only the drain can prove (step-scope.ts); a failed sample waits for it.
+    let last, lastFailure;
     try { last = sampleCpu(); }
-    catch (error) {if(isCommandExit(error))throw error; stop(`host observation: ${step.name}'s CPU: ${error}`); }
+    catch (error) {if(isCommandExit(error))throw error; lastFailure = `host observation: ${step.name}'s CPU: ${error}`; }
     boundState = last ? boundClock.observe(last.atMs, undefined, last.cpu) : boundClock.observe(host.now());
     // A last sample, of whatever of the step still runs: a step shorter than
     // the sampling interval is measured by it.
@@ -1408,6 +1414,10 @@ function start(step, slots, rider = false) {
       scopeCleanup = { state: "error", reason: cleanupError };
       stop(cleanupError);
     }
+    // Its run's root went with its slice: the run was stopped from outside,
+    // never a step's verdict or a cleanup failure. Its final counters went too.
+    if (drained?.departed) stop(`the run was stopped from outside: its root ${drained.departed.root} is ${drained.departed.state}`);
+    else if (lastFailure) stop(lastFailure);
     try{await checkStream?.reaped(step.name);}catch(error){if(isCommandExit(error))throw error;caseCosts?.errors.push(`check telemetry drain: ${String(error)}`);}
     // Nothing of the step can write its temporary now.
     try { if (drained) releaseDisk(step.name); }
@@ -1431,7 +1441,7 @@ function start(step, slots, rider = false) {
     if (scanned && !stopping && code === 0 && !signal && !spawnError) schedule();
     let gnuTime,measurement;
     try { gnuTime=parseGnuTime(readFileSync(timeFile,'utf8')); } catch(__ntsCommandExit) {if(isCommandExit(__ntsCommandExit))throw __ntsCommandExit;}
-    if(drained){
+    if(drained?.cpu){
       try{
         measurement=measuredStepTime(drained.cpu,wall,gnuTime);
         writeFileSync(join(RUN_DIR,`${step.name}.time`),JSON.stringify(measurement)+'\n');
@@ -1523,7 +1533,8 @@ function start(step, slots, rider = false) {
     auditPending.delete(step.name);
     // A step that ran to its own end, whatever its verdict, measured what it
     // holds; one stopped at its bound or with the run measured only a part.
-    if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && results.get(step.name).verdict !== "NOT RUN") {
+    // A departed scope's peak is a part, its final counters unread: it adds nothing.
+    if (peak > 0 && !owned.overBound && !cleanupError && !spawnError && !drained?.departed && results.get(step.name).verdict !== "NOT RUN") {
       observations.set(step.name, { unit: step.elastic ? "token" : "step", peak: Math.ceil(peak / units) });
     }
     report(step.name);
@@ -1769,10 +1780,12 @@ async function writeSummary() {
   }
   if (RECORD_TIMES) recordTimes();
   const rust = results.get("tests");
+  // A tests step whose slice departed with the run was not measured to its end.
+  const rustMeasured = !rust?.scope?.departed;
   const charge = rust?.memory?.peak_bytes;
   const test = rust?.test_units;
   let rustTestCharge;
-  if (test && rustTests && charge > 0 && (rust.verdict === "PASS" || rust.verdict === "FAIL") && rust.signal === null) {
+  if (rustMeasured && test && rustTests && charge > 0 && (rust.verdict === "PASS" || rust.verdict === "FAIL") && rust.signal === null) {
     const forecast = test.charge_forecast_bytes;
     const miss = forecast !== null && charge > forecast;
     const train = rust.verdict === "PASS" && !interrupted && Boolean(identities.commit) &&
@@ -1788,7 +1801,7 @@ async function writeSummary() {
     const warning = writeCostHistory(HISTORY_FILE, { steps: wholeSteps(plan, env).filter(name=>name!=='tests').map(name => {
       const r = results.get(name);
       return { name, verdict: r.verdict, cpu: r.cpu, cpu_measure:r.cpu_measure,memory: observations.get(name) };
-    }),rustTests:rust?.verdict==='PASS'||rust?.verdict==='FAIL'?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY);
+    }),rustTests:rustMeasured&&(rust?.verdict==='PASS'||rust?.verdict==='FAIL')?rust.test_units?.observed:undefined, rustTestCharge }, CPU_HISTORY);
     if (warning) process.stderr.write(`scheduling history unavailable: ${warning}\n`);
   }
   process.exitCode = interrupted && interrupted.startsWith("signal") ? 130 : green ? 0 : 1;
