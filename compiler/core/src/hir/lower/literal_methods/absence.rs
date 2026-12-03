@@ -111,9 +111,7 @@ fn fresh_owners(
             depth + 1,
         );
     }
-    if probe.call_site(value).is_none() {
-        return None;
-    }
+    probe.call_site(value)?;
     let declaration = probe.implementation_of(probe.snapshot.call_targets.get(&value)?.callee?);
     if !matches!(
         probe.kind_of(declaration),

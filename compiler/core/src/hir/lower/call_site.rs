@@ -132,9 +132,9 @@ impl FuncBuilder<'_> {
             _ => return None,
         };
         let children = &self.node(access).children;
-        let (receiver, key, optional) = match children.as_slice() {
-            &[receiver, key] => (receiver, key, false),
-            &[receiver, dot, key] if self.kind_of(dot) == Some(syntax::QUESTION_DOT_TOKEN) => {
+        let (receiver, key, optional) = match *children.as_slice() {
+            [receiver, key] => (receiver, key, false),
+            [receiver, dot, key] if self.kind_of(dot) == Some(syntax::QUESTION_DOT_TOKEN) => {
                 (receiver, key, true)
             }
             _ => return None,

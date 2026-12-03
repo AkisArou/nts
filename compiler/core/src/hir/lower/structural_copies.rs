@@ -201,10 +201,8 @@ pub(super) fn planned_callee(probe: &FuncBuilder, call: NodeId) -> Option<NodeId
         return constructor;
     }
     let checker = probe.snapshot.call_targets.get(&call)?.callee?;
-    let named = probe
-        .invocation(call)
-        .map(|site| site.callee)
-        .filter(|callee| probe.kind_of(*callee) == Some(syntax::IDENTIFIER))
+    let named = (probe.kind_of(site.callee) == Some(syntax::IDENTIFIER))
+        .then_some(site.callee)
         .and_then(|callee| probe.node(callee).symbol)
         .and_then(|symbol| match probe.initializer_settles(symbol.0) {
             Settled::Names(declaration) => Some(declaration),

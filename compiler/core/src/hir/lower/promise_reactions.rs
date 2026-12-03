@@ -183,7 +183,6 @@ impl FuncBuilder<'_> {
     /// read from the checker's types rather than from values, which is what lets
     /// two builders that share no values agree -- and why a generic's site, whose
     /// types the copy substitutes, is refused before this is asked.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     fn reaction_shape(&self, site: NodeId) -> Result<ReactionShape, Diagnostic> {
         let Some((receiver, method)) = self
             .call_site(site)
