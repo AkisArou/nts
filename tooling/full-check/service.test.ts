@@ -1172,7 +1172,7 @@ test("a fix forward landing during bisection prevents the revert", async t => {
   assert.equal(await cycle(fx), "core");
   const state = readState(repo.layout.state);
   assert.ok(fixed);
-  assert.match(state.core.last_run?.search?.result ?? "", new RegExp(`^held: main advanced .*${fixed.slice(0, 12)}`));
+  assert.match(state.core.last_run?.search?.result ?? "", new RegExp(`^deferred: main advanced .*${fixed.slice(0, 12)}`));
   assert.deepEqual(state.culprits, []);
   assert.deepEqual(fx.submitted, []);
   assert.deepEqual(fx.told, []);
@@ -1379,7 +1379,7 @@ for (const moving of [false, true]) {
     const retried = readState(repo.layout.state);
     assert.equal(retried.core.last_run?.commit, latest);
     assert.equal(retried.core.last_run?.search?.result, `culprit ${culprit.slice(0, 12)}`);
-    assert.match(state.core.last_run?.search?.result ?? "", /^held: main advanced from pinned /);
+    assert.match(state.core.last_run?.search?.result ?? "", /^deferred: main advanced from pinned /);
     assert.deepEqual(state.culprits, []);
     assert.deepEqual(state.tasks, []);
     assert.deepEqual(toldBeforeRetry, []);
@@ -1419,7 +1419,7 @@ test("a proved reach miss keeps one task across a deferred revert, replay, and a
   const held = readState(repo.layout.state), red = held.core.last_run!;
   assert.notEqual(latest, pinned);
   assert.equal(red.commit, pinned);
-  assert.match(red.search?.result ?? "", /^held: main advanced from pinned /);
+  assert.match(red.search?.result ?? "", /^deferred: main advanced from pinned /);
   assert.deepEqual(held.culprits, []);
   assert.equal(verified(repo), good);
   assert.equal(held.tasks.length, 1);
@@ -1432,7 +1432,7 @@ test("a proved reach miss keeps one task across a deferred revert, replay, and a
   writeState(repo.layout.state, held);
   assert.equal(await cycle(fx), "core");
   const retried = readState(repo.layout.state);
-  assert.match(retried.core.last_run?.search?.result ?? "", /^held: main advanced from pinned /);
+  assert.match(retried.core.last_run?.search?.result ?? "", /^deferred: main advanced from pinned /);
   assert.deepEqual(landings, []);
   assert.deepEqual(retried.tasks, [selection]);
   assert.equal(fx.told.length, 0);
@@ -4640,7 +4640,7 @@ test('controller cycle and error naps drain on a named unit stop',async t=>{
 
 test("a landing during the clean-line proof leaves the new tip to the next full core", async t => {
   const runHistory = async (moving: boolean) => {
-    const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tests"], wide: [] }), fx = harness(repo, gate);
+    const repo = repository(t), gate = fakeGate(repo, { all: ["build", "tests"], wide: [] }), fx = harness(repo, gate, { now: BEFORE });
     const good = repo.commit({ "src.txt": "base" }, "good");
     await cycle(fx);
     const details = censusReport(["test/split/separator-undef.js: pass -> no-verdict (crash)"]);
@@ -4669,14 +4669,22 @@ test("a landing during the clean-line proof leaves the new tip to the next full 
     const pinnedRequests = [...requests];
     if (moving) {
       assert.ok(latest);
-      assert.match(state.core.last_run?.search?.result ?? "", /^held: main advanced from pinned /);
       assert.deepEqual(state.culprits, []);
       assert.deepEqual(fx.submitted, []);
       assert.deepEqual(fx.told, []);
       assert.ok(!gate.measured.some(m => m.commit === latest));
 
+      const late = new Date(SLOT_END.getTime() - 4 * 60 * MINUTE);
+      assert.ok(late.getTime() - Date.parse(state.core.last_run!.search!.at) >= 30 * MINUTE);
+      const restarted = harness(repo, gate, { now: late, units: fx.units, queue: fx.queue, idle: true });
+      const afterProof = gate.measured.length;
+      assert.equal(await cycle(restarted), "benchmarks", "the old search cannot retry ahead of the deadline benchmark");
+      assert.deepEqual(gate.measured.slice(afterProof).map(p => [p.label, p.commit]), [["bench-build", good]]);
+      assert.deepEqual(restarted.submitted, []);
+      assert.match(state.core.last_run?.search?.result ?? "", /^deferred: main advanced from pinned /);
+
       const before = gate.measured.length;
-      assert.equal(await cycle(fx), "core");
+      assert.equal(await cycle(restarted), "core");
       const next = gate.measured[before]!;
       assert.deepEqual([next.commit, next.label, next.steps], [latest, "core", ["build", "tests"]]);
     } else {
@@ -5092,7 +5100,7 @@ function countReuseFixture(t: TestContext, policy: string, all = countSteps) {
     } else state.probes.push({ key: `${probeKey(good, [])} counts:${key}`, step: "native-counts", verdict: "green",
       run: reply.run, at: fx.now().toISOString() });
   };
-  return { repo, fx, state, good, evidence, remember, controller, instrument, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
+  return { repo, gate, fx, state, good, evidence, remember, controller, instrument, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
 }
 
 for (const fresh of [false, true]) {
@@ -5258,17 +5266,56 @@ test("native count policy failure cannot be certified by a green parent after re
   assert.equal(f.measured.length, 1, "the search never reaches the parent that could be green");
 });
 
-test("native count evidence loss in an adopted runner holds before the search can continue", async t => {
-  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+for (const moved of [false, true]) test(`native count evidence loss in an adopted runner ${moved ? "leaves an advanced main to the narrowed search" : "holds at the current pin"}`, async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval), ["build", ...countSteps]);
   const tip = f.repo.commit({ "RED/native-counts": "rose\n" }, "count tip");
   seedRedCountSearch(f, tip);
   const fx = detached(f.fx, tip);
   const pending = cycle(fx);
   await waitFor("the count probe unit to start", () => fx.units.running(TEST_MEASUREMENT));
   const active = readState(f.repo.layout.state).measurement!;
+  assert.equal(active.request.commit, tip);
+  assert.ok(typeof active.owner !== "string");
+  const previous = { base: f.good, reverts: [], steps: countSteps, verdict: "green" as const, failed: [], run: join(f.repo.layout.runs, "previous-probe") };
+  let latest = tip;
+  if (moved) {
+    const searching = readState(f.repo.layout.state);
+    searching.searching!.probes.previous = previous;
+    writeState(f.repo.layout.state, searching);
+    latest = f.repo.commit({ [`${towersApproval.path}/case.ts`]: null, "RED/native-counts": null }, "remove the case and fix the count red");
+  }
   const run = fx.gate.run;
-  fx.gate.run = (...args) => failCountWithAlteredEvidence(f, run(...args));
+  fx.gate.run = (...args) => {
+    const observed = run(...args);
+    return observed.commit === tip ? failCountWithAlteredEvidence(f, observed) : observed;
+  };
   fx.units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, tip, fx.gate));
+  if (moved) {
+    rmSync(f.evidence);
+    fx.restartTarget = () => latest;
+    assert.equal(await cycle(fx), "restart");
+    const adopted = readState(f.repo.layout.state);
+    assert.equal(adopted.measurement, undefined);
+    assert.equal(adopted.searching?.start, tip);
+    assert.deepEqual(adopted.searching?.probes.previous, previous);
+    assert.equal(adopted.searching?.probes[active.owner.slot]?.verdict, "held");
+    assert.deepEqual(adopted.probes, [], "the failed worker has no cached count verdict");
+
+    const next = measuredInline(harness(f.repo, f.gate, { units: fx.units, queue: fx.queue }), latest);
+    next.readCountEvidence = fx.readCountEvidence;
+    assert.equal(await cycle(next), "core");
+    assert.deepEqual(f.measured.map(p => [p.label, p.commit, p.steps]), [["core-probe", tip, countSteps], ["core-probe", latest, countSteps]]);
+    const finished = readState(f.repo.layout.state);
+    assert.match(finished.core.last_run!.search!.result, new RegExp(`native-counts fixed forward at ${latest.slice(0, 12)}`));
+    assert.equal(finished.searching, undefined);
+    assert.deepEqual(finished.culprits, []);
+    assert.deepEqual(next.submitted, []);
+    assert.equal(verified(f.repo), f.good);
+    assert.equal(await cycle(next), "core");
+    assert.deepEqual(f.measured.slice(2).map(p => [p.label, p.commit, p.steps]), [["core", latest, ["build", ...countSteps]]]);
+    assert.equal(verified(f.repo), latest);
+    return;
+  }
   assert.equal(await cycle(fx), "core");
   const held = readState(f.repo.layout.state);
   assert.equal(held.measurement, undefined);

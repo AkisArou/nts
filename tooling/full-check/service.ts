@@ -203,8 +203,8 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
         return active.owner;
       }
       const searchPart = state.searching?.part;
-      const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m);
-      if (observed.verdict === "held" && searchPart) return searchPart;
+      const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m, true);
+      if (observed.verdict === "held" && searchPart && !state.searching) return searchPart;
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
@@ -833,8 +833,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       }
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
-        fx.log(`culprit search held: ${deferred}`);
-        return outcome(`held: ${deferred}`, runs);
+        const result = `${deferred.kind}: ${deferred.reason}`;
+        fx.log(`culprit search ${result}`);
+        return outcome(result, runs);
       }
       return outcome(`culprit ${short(result.commit)}`);
     }
@@ -862,22 +863,22 @@ function reportSelectionMiss(fx: Effects, state: State, { culprit, part, steps }
 }
 
 /** Save the finding and exact revert while the proof's pin is still main. */
-function prepareRevert(fx: Effects, state: State, finding: Finding): string | undefined {
+function prepareRevert(fx: Effects, state: State, finding: Finding): { kind: "deferred" | "held"; reason: string } | undefined {
   if (state.culprits.some(c => c.commit === finding.culprit)) {
     fx.log(`${short(finding.culprit)} was already found; its revert is on the way`);
     return undefined;
   }
   const base = finding.main.through;
   const tip = fx.git.commit("refs/heads/main");
-  if (!tip) return "current main is unavailable";
-  if (tip !== base) return `main advanced from pinned ${short(base)} to ${short(tip)}. The next core checks main`;
+  if (!tip) return { kind: "held", reason: "current main is unavailable" };
+  // A moved pin ends this search. Only the next full core can start a search for the new tip.
+  if (tip !== base) return { kind: "deferred", reason: `main advanced from pinned ${short(base)} to ${short(tip)}. The next core checks main` };
   const made = makeRevert(fx.git, base, finding);
   const revert = "commit" in made ? made.commit : null, why = "conflict" in made ? made.conflict : undefined;
   if (why !== undefined) {
     const main = fx.git.commit("refs/heads/main");
-    if (main !== base) {
-      return `conflict at pinned ${short(base)} (${why}). ${main ? `Main is now ${short(main)}` : "Current main is unavailable"}`;
-    }
+    if (!main) return { kind: "held", reason: `conflict at pinned ${short(base)} (${why}). Current main is unavailable` };
+    if (main !== base) return { kind: "deferred", reason: `conflict at pinned ${short(base)} (${why}). The next core checks ${short(main)}` };
   }
   state.culprits.push({ commit: finding.culprit, part: finding.part, steps: finding.steps, run: finding.run,
     found_at: fx.now().toISOString(), revert, ...(why === undefined ? {} : { reason: why, found_on: base }),
@@ -1175,7 +1176,8 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
     const resumed = state.searching?.probes[slot];
-    if (resumed) return resumed;
+    // A held receipt can explain an adopted interruption, but it does not measure the line.
+    if (resumed && resumed.verdict !== "held") return resumed;
     // The clean line: every culprit the search takes out, reverted on top.
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
@@ -1249,7 +1251,7 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
   return { ...failures, tooling: [...new Set(failures.tooling.map(file => redNames.get(file) ?? file))].sort() };
 }
 
-function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement): Probe {
+function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement, adopted = false): Probe {
   const { base, reverts, steps, slot, count } = owner;
   const at = fx.now().toISOString();
   const approvalFault = options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
@@ -1281,12 +1283,15 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   else if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
   consumeMeasurement(state);
   const search = state.searching;
-  if (result.verdict === "held" && search) {
+  const main = result.verdict === "held" && search && adopted ? fx.git.commit("refs/heads/main") : null;
+  if (result.verdict === "held" && search && (!main || main === (search.start ?? search.commit))) {
     const red = state[search.part].last_run;
     if (red?.commit !== search.commit || red.run !== search.run || red.verdict !== "red") throw Error("the held culprit probe has no matching red run");
     // The run's retention reference replaces the measurement reference in one save.
     recordCulpritSearch(fx, state, red, `held: ${result.reason}`, [result.run]);
   } else {
+    // On handoff to a newer main, retain the old hold with the other receipts
+    // and let findCulprit pin and measure the new tip.
     if (search) search.probes[slot] = result;
     writeState(fx.layout.state, state);
   }
