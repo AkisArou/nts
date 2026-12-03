@@ -431,10 +431,12 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
   const ea=f.submit('fix/disk',a.sha),eb=f.submit('fix/docs',b.sha);
   const green=f.config.runSteps;let built=0;
   f.config.select=(_base,_tip,paths)=>choice(paths.every(path=>path.startsWith('docs/'))?[]:['build']);
-  f.config.runSteps=async options=>{if(options.steps.includes('build'))built++;return green(options);};
+  const during:number[]=[];
+  f.config.runSteps=async options=>{if(options.steps.includes('build'))built++;during.push(f.slices.at(-1)!);return green(options);};
   let before=0;
   f.effects.waitForDisk=async ms=>{
     assert.equal(ms,20);
+    assert.equal(f.slices.at(-1),0,'no landing runs while the disk is below its floor, so nothing is protected');
     if(++waits===1){
       assert.equal(f.queue.result(eb.id)?.state,'landed');
       assert.equal(f.queue.result(ea.id)?.state,'held');assert.equal(built,0,'no build starts below the floor');
@@ -457,6 +459,9 @@ test('a disk-held entry lets a no-build landing pass and returns at its original
   assert.equal(result.state,'drained');assert.equal(built,1);
   assert.deepEqual(result.answered.map(row=>[row.id,row.state]),[[ea.id,'held'],[eb.id,'landed'],[ea.id,'landed']]);
   assert.ok(f.logs.some(line=>line.includes('returns at its original queue arrival')),f.logs.join('\n'));
+  assert.deepEqual(during,[PROTECTION],'the retried landing, the one that runs steps, runs protected');
+  assert.ok(f.slices.lastIndexOf(PROTECTION)>f.slices.indexOf(0),`raised again after the disk wait's release: ${f.slices}`);
+  assert.equal(f.slices.at(-1),0);
 });
 
 test('withdrawing a disk-held entry answers it immediately and the idle service exits',async t=>{
@@ -466,6 +471,7 @@ test('withdrawing a disk-held entry answers it immediately and the idle service 
   f.config.select=()=>choice(['build']);
   let built=0;const green=f.config.runSteps;f.config.runSteps=async options=>{built++;return green(options);};
   f.effects.waitForDisk=async ()=>{
+    assert.equal(f.slices.at(-1),0,'the disk wait holds no protection: nothing is checking');
     assert.match(f.queue.status().message!,new RegExp('^waiting for disk: '+ea.id));
     assert.equal(f.queue.checking(),null);assert.equal(f.queue.result(ea.id)?.state,'held');
     const messages:string[]=[];
@@ -475,7 +481,8 @@ test('withdrawing a disk-held entry answers it immediately and the idle service 
   };
   assert.equal((await drain(f.config)).state,'drained');assert.equal(f.queue.result(ea.id)?.state,'withdrawn');assert.equal(built,0);
   assert.equal(f.queue.held().length,0);assert.equal(f.queue.status().state,'idle');
-  assert.deepEqual(f.slices,[PROTECTION,0],'a landing waiting for disk keeps its protection until the idle point');
+  assert.equal(f.slices[0],PROTECTION,'raised when the entry was taken');
+  assert.ok(f.slices.slice(1).every(bytes=>bytes===0),`released for the wait and never raised again: ${f.slices}`);
 });
 
 test('a tests-only landing waits for disk before prepare and lets a docs landing pass',async t=>{
@@ -644,6 +651,8 @@ test('a watcher fault leaves the current verdict intact, fences a later marker, 
     assert.deepEqual(f.queue.waiting().map(entry=>entry.id),[eb.id]);
     assert.match(f.queue.status().message!,/service held: withdrawal watcher failed:.*controlled inotify failure.*restart nts-landing-check/);
     if(arm!=='green')assert.equal(f.main(),base);
+    assert.equal(f.queue.checking(),null);
+    assert.deepEqual(f.slices,[PROTECTION,0],'a held drain with nothing checking releases the protection');
   }
 });
 

@@ -156,8 +156,9 @@ const effectsOf = (config: Config) => config.effects ?? liveServiceEffects;
  * interrupted landing is recovered. A raise that fails is loud: it is kept on
  * the checking entry, so `check.ts status` shows it while the check runs and
  * its answer carries it (queue.ts). `releaseLanding` lowers it to zero only
- * at the idle point, where nothing is checking and nothing can be taken; a
- * drain that returns with a checking entry (held, restarting) keeps it raised.
+ * where no landing runs: at the idle point, before waiting for the disk, and
+ * on any other way out of the drain with nothing checking. A drain that
+ * returns with a checking entry (held, interrupted) keeps it raised.
  */
 function protectLanding(config: Config, queue: Queue): void {
   try {
@@ -191,6 +192,8 @@ export async function drain(config: Config): Promise<Drained> {
   const answered: Result[] = [];
   let withdrawals:WithdrawalWatch|undefined;
   let currentHold:string|undefined;
+  // Whether this drain already released the landing's protection at its idle point.
+  let released=false;
   const reportHold=(reason?:string,error?:Error)=>{
     if(reason!==undefined)currentHold=reason;
     const current=queue.checking();
@@ -233,6 +236,8 @@ export async function drain(config: Config): Promise<Drained> {
       if(!entry){
         if(reading&&!reading.admitted){
           queue.setStatus({state:'held',id:diskHeld[0]!.id,sha:diskHeld[0]!.sha,message:`waiting for disk: ${diskHeld.map(held=>held.id).join(' ')}: ${describeReading(reading)}; automatic retry at original arrival; nothing is held`});
+          // No landing runs while the disk is below its floor; the retried entry is raised again when taken.
+          if(!queue.checking())releaseLanding(config);
           await effects.waitForDisk(config.diskRecheckMs??DISK_RECHECK_MS);continue;
         }
         break;
@@ -265,6 +270,7 @@ export async function drain(config: Config): Promise<Drained> {
     pushIfBehind(config);
     effects.prune(join(config.home, "runs"), KEEP_DAYS);
     const kept = queue.checking() ? null : releaseLanding(config);
+    released = true;
     queue.setStatus({ state: "idle", ...(kept ? { message: kept } : {}) });
     return { state: "drained", answered };
   } catch (error) {
@@ -272,7 +278,12 @@ export async function drain(config: Config): Promise<Drained> {
     // Keep the checking owner so recovery can finish the withdrawal after repair.
     reportHold(`service held: ${error.message}; restore the original bytes at that path, then restart nts-landing-check`);
     return { state: "held", answered };
-  } finally { withdrawals?.close();lock.release(); }
+  } finally {
+    // Every other way out (held, restart, an error) keeps the protection only for a checking entry.
+    try { if (!released && !queue.checking()) releaseLanding(config); }
+    catch (error) { config.log(`the landing's protection was not settled: ${error instanceof Error ? error.message : String(error)}`); }
+    withdrawals?.close();lock.release();
+  }
 }
 
 /** A statfs reading in words. */

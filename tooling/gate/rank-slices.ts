@@ -7,8 +7,9 @@
 //
 // **The landing's protection exists only while a landing runs.** The service
 // raises it, to the landing p90, before a landing's first job starts, and
-// releases it to zero only once nothing is checking and nothing can be taken
-// (service.ts's protectLanding and releaseLanding). The landing's slice and
+// releases it to zero whenever nothing is checking: at the idle point, during a
+// disk wait, and on any other way out of the drain (service.ts's protectLanding
+// and releaseLanding). The landing's slice and
 // `nts.slice` carry the same MemoryLow: the kernel caps a child's effective
 // protection at its parent's (mm/memcontrol.c's effective_protection). The
 // cgroup hierarchy is mounted with memory_recursiveprot, so `nts.slice`'s

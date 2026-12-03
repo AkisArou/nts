@@ -2684,8 +2684,9 @@ the tooling strict checker owns the source's type checking.
     No rank carries a MemoryHigh. Only the landing service writes these
     properties, persistently: it raises the protection before a landing's
     first job (on taking an entry and before recovering an interrupted one)
-    and releases it only where nothing is checking and nothing can be taken.
-    A held or restarting landing keeps it. A raise that fails is shown on the
+    and releases it whenever no landing runs: when the queue is empty, while
+    a disk-held change waits for the disk, and when the drain stops with
+    nothing checking. A landing held with its check still open keeps it. A raise that fails is shown on the
     `checking:` line of `check.ts status` and appended to the landing's
     answer as `LANDING UNPROTECTED`. The source audit (`rank-slice-writers.ts`)
     refuses any other writer. The system units above carry the owner's

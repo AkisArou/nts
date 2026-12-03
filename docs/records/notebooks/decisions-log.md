@@ -5865,8 +5865,9 @@ The owner set `vm.watermark_boost_factor=0`
 (`/etc/sysctl.d/40-nts-no-watermark-boost.conf`).
 
 A wrong accept was named: releasing the protection anywhere a landing can
-still run. The service keeps it raised through holds, retries and restarts,
-and releases it only where nothing is checking and nothing can be taken.
+still run. The service keeps it raised while a check is open, through holds,
+retries and restarts, and releases it whenever nothing is checking: when the
+queue is empty, during a disk wait, and when the drain stops.
 While a landing runs, the spread to other ranks remains, shrinking as the
 landing grows.
 
