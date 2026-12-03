@@ -47,6 +47,7 @@ import type {StepResult} from './measure.ts';
 import {durableRecord} from '../gate/durable-record.ts';
 import { versionedRecord } from "../gate/state-file.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
+import { failureIdentityFrame } from "../gate/failure-identity.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import { answerOf, landingQueue, type LandingQueue } from "./queue.ts";
@@ -715,6 +716,323 @@ test("wide keeps its slot at the stale boundary and without usable advancing lan
   }
 });
 
+function oweNightlyWide(repo: Repository, verified: string): State {
+  const state = readState(repo.layout.state);
+  state.nightly = new Date(2026, 10, 6, 2).toISOString();
+  state.wide.last_run = { commit: verified, at: state.nightly, run: "previous wide", verdict: "green", failed: [] };
+  return state;
+}
+
+async function nightlyCoreSearch(t: TestContext, mode: "flaky" | "fixed-forward" | "fresh" | "red again" | "held",
+  now = new Date(2026, 10, 6, 5, 1)) {
+  const repo = repository(t);
+  const gate = fakeGate(repo, { all: ["build", "benches", "integrity"], wide: ["integrity"] });
+  const memoryWaiter = () => "fixture agent waits";
+  const first = repo.commit({ "a.txt": "verified" }, "verified");
+  const fx = harness(repo, gate, { now: mode === "fresh" ? new Date(now.getTime() - 120_000) : now, memoryWaiter });
+  assert.equal(await cycle(fx), "core");
+
+  const red = repo.commit(mode === "fixed-forward" ? { "RED/benches": "broken" } : { "a.txt": "candidate" }, "candidate");
+  const age = (mode === "fresh" ? 1 : 3) * 3_600_000;
+  const landedTimes = () => new Map([[red, new Date(now.getTime() - age).toISOString()]]);
+  fx.landedTimes = landedTimes;
+  writeState(repo.layout.state, oweNightlyWide(repo, first));
+
+  let target = red, fullRuns = 0;
+  const run = gate.run;
+  gate.run = (commit, steps, label, ...rest) => {
+    const observed = run(commit, steps, label, ...rest);
+    if (commit !== red || label !== "core" || observed.verdict === "interrupted") return observed;
+    ++fullRuns;
+    if (mode === "fixed-forward" && fullRuns === 1) target = repo.commit({ "RED/benches": null }, "fix benches forward");
+    if (fullRuns === 1 || mode === "red again") return { ...observed, verdict: "red", steps: { ...observed.steps, benches: "FAIL" } };
+    if (mode === "held") return { ...observed, verdict: "held", steps: { ...observed.steps, benches: "HELD" }, reasons: { benches: "fixture hold" } };
+    return observed;
+  };
+  assert.equal(await cycle(fx), "core");
+  assert.equal(verified(repo), first, "a green probe of benches cannot verify the full core");
+  assert.deepEqual(gate.measured.slice(-1).map(({ label, commit, steps }) => ({ label, commit, steps })),
+    [{ label: "core-probe", commit: target, steps: ["benches"] }]);
+  return { repo, gate, first, red, target, now, options: { now, memoryWaiter, landedTimes } };
+}
+
+test("nightly wide follows a stale core confirmation at newest main", async t => {
+  for (const mode of ["flaky", "fixed-forward", "fresh", "moved", "red again", "held"] as const) await t.test(mode, async t => {
+    const { repo, gate, first, red, target, now, options } = await nightlyCoreSearch(t, mode === "moved" ? "flaky" : mode);
+    const saved = readState(repo.layout.state);
+    if (mode !== "fresh") assert.equal(saved.wide.postponed_for_verified, first, "the red core already used the ordinary postponement");
+    const main = mode === "moved" ? repo.commit({ "a.txt": "new main" }, "main moves before confirmation") : target;
+    const restarted = harness(repo, gate, options);
+    const before = gate.measured.length;
+    const status = fullCheckStatus(saved, { main, verified: first, unverified: null, landedAt: () => "", controller: null, count: null, now });
+    assert.equal(await cycle(restarted), mode === "fresh" ? "wide" : "core");
+    const pending = { commit: target, reason: mode === "fixed-forward" ? "fixed-forward" : "flaky" };
+    assert.deepEqual(status.core.confirmation, pending);
+    assert.ok(statusText(status).includes(`confirmation pending after ${pending.reason} search at ${target}`));
+    if (mode !== "fresh") assert.ok(restarted.lines.some(line => line.startsWith(`core first: confirming ${pending.reason} search at ${target}`)));
+    const green = mode !== "red again" && mode !== "held";
+    assert.equal(verified(repo), mode !== "fresh" && green ? main : first);
+    assert.equal(await cycle(restarted), mode === "fresh" ? "core" : "wide");
+    assert.equal(verified(repo), green ? main : first);
+    const runs = gate.measured.slice(before).filter(row => row.label !== "core-probe");
+    const core = { label: "core", commit: main, steps: ["build", "benches"], rank: mode === "fresh" ? "full-check" : "culprit-search" };
+    const wide = { label: "wide", commit: mode !== "fresh" && green ? main : first, steps: ["integrity"], rank: "full-check" };
+    assert.deepEqual(runs, mode === "fresh" ? [wide, core] : [core, wide]);
+    assert.ok(restarted.lines.some(line => line.includes("nightly wide idle deadline passed")));
+    const final = readState(repo.layout.state);
+    assert.equal(final.core.confirmation, undefined);
+    assert.equal(final.core.confirmation_attempted, main);
+    assert.equal(final.wide.postponed_by_confirmation, undefined);
+    if (mode === "red again") {
+      assert.equal(final.core.last_run?.search?.result, "flaky");
+      await cycle(restarted);
+      assert.equal(gate.measured.filter(row => row.commit === red && row.label === "core").length, 2);
+    }
+  });
+});
+
+test("a handoff before the core confirmation request leaves its priority available", async t => {
+  for (const point of ["part preparation", "worker preparation"] as const) await t.test(point, async t => {
+    const { repo, gate, first, target, options } = await nightlyCoreSearch(t, "flaky");
+    const units = stubUnits();
+    const outgoing = detached(harness(repo, gate, { ...options, units }), first);
+    let handingOff = false;
+    outgoing.restartTarget = () => handingOff ? target : null;
+    if (point === "part preparation") {
+      const stepList = outgoing.gate.steps;
+      outgoing.gate = { ...outgoing.gate, steps: commit => {
+        handingOff = true;
+        return stepList(commit);
+      } };
+    } else {
+      const worker = outgoing.measurement!;
+      const source = worker.source;
+      worker.source = commit => {
+        handingOff = true;
+        return source(commit);
+      };
+    }
+    assert.equal(await cycle(outgoing), "restart");
+    const saved = readState(repo.layout.state);
+    assert.equal(saved.measurement, undefined);
+    assert.equal(units.specs.length, 0);
+    assert.deepEqual(saved.core.confirmation, { commit: target, reason: "flaky" });
+    assert.equal(saved.wide.postponed_for_verified, first);
+
+    const restarted = measuredInline(harness(repo, gate, { ...options, units }), target);
+    assert.equal(await cycle(restarted), "core");
+    assert.equal(saved.wide.postponed_by_confirmation, undefined);
+    assert.equal(verified(repo), target);
+    assert.equal(await cycle(restarted), "wide");
+    assert.deepEqual(gate.measured.slice(-2).map(row => [row.label, row.commit]), [["core", target], ["wide", target]]);
+  });
+});
+
+test("a confirmation held during preparation saves the owed wide turn with its outcome", async t => {
+  const { repo, gate, first, target, options } = await nightlyCoreSearch(t, "flaky");
+  const fx = harness(repo, gate, options);
+  const stepList = fx.gate.steps;
+  fx.gate = { ...fx.gate, steps: commit => commit === target ? { all: [], wide: [] } : stepList(commit) };
+  assert.equal(await cycle(fx), "core");
+  const saved = readState(repo.layout.state);
+  assert.equal(saved.measurement, undefined);
+  assert.equal(saved.core.last_run?.verdict, "held");
+  assert.equal(saved.core.confirmation, undefined);
+  assert.equal(saved.wide.postponed_for_verified, first);
+  assert.equal(saved.wide.postponed_by_confirmation, true);
+  assert.equal(await cycle(harness(repo, gate, options)), "wide");
+  assert.equal(gate.measured.at(-1)?.commit, first);
+  assert.equal(verified(repo), first);
+});
+
+test("a restarted controller adopts the in-flight nightly core confirmation once", async t => {
+  const { repo, gate, first, target, options } = await nightlyCoreSearch(t, "flaky");
+  const units = stubUnits();
+  const waiting = cycle(detached(harness(repo, gate, { ...options, units }), first));
+  await waitFor("the confirmation unit to start", () => units.running(TEST_MEASUREMENT));
+  const saved = readState(repo.layout.state);
+  const active = saved.measurement!;
+  assert.equal(active.owner, "core");
+  assert.equal(active.request.commit, target);
+  assert.equal(saved.wide.postponed_for_verified, first);
+  assert.equal(saved.wide.postponed_by_confirmation, true);
+  const restarted = detached(harness(repo, gate, { ...options, units }), first);
+  assert.equal(await cycle(restarted), "idle");
+  assert.equal(verified(repo), first);
+  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, first, gate));
+  assert.equal(await cycle(restarted), "core");
+  assert.equal(verified(repo), target);
+  assert.equal(readState(repo.layout.state).core.confirmation, undefined);
+  assert.equal(readState(repo.layout.state).wide.postponed_by_confirmation, undefined);
+  assert.equal(units.specs.length, 1);
+  assert.equal(await cycle(harness(repo, gate, options)), "wide");
+  assert.equal(gate.measured.at(-1)?.commit, target);
+  void waiting;
+});
+
+test("a red core confirmation gives nightly wide its turn after a green probe at moving main", async t => {
+  for (const waiting of [false, true]) await t.test(waiting ? "waiting for the nightly deadline" : "already eligible", async t => {
+    const deadlinePassed = new Date(2026, 10, 6, 5, 1);
+    let now = waiting ? new Date(2026, 10, 6, 4, 59) : deadlinePassed;
+    const { repo, gate, first, target, options } = await nightlyCoreSearch(t, "red again", now);
+    const before = readState(repo.layout.state);
+    assert.equal(before.wide.postponed_for_verified, waiting ? undefined : first);
+    if (waiting) assert.equal(before.wide.waiting, options.memoryWaiter());
+
+    const run = gate.run;
+    let latest = "";
+    gate.run = (commit, steps, label, ...rest) => {
+      const result = run(commit, steps, label, ...rest);
+      if (commit === target && label === "core") {
+        assert.equal(result.verdict, "red");
+        latest = repo.commit({ "a.txt": "new main" }, "fix benches during the full confirmation");
+        now = deadlinePassed;
+      }
+      return result;
+    };
+    const confirming = harness(repo, gate, options);
+    confirming.now = () => now;
+    assert.equal(await cycle(confirming), "core");
+    assert.ok(latest);
+    assert.equal(verified(repo), first);
+    const saved = readState(repo.layout.state);
+    assert.equal(saved.core.confirmation_attempted, target);
+    assert.ok(saved.core.last_run?.search?.result.includes(`benches fixed forward at ${latest.slice(0, 12)}`));
+    assert.deepEqual(saved.wide.last_run, before.wide.last_run);
+
+    const restarted = harness(repo, gate, { ...options, now });
+    assert.equal(await cycle(restarted), "wide");
+    assert.equal(saved.wide.postponed_for_verified, first);
+    assert.equal(gate.measured.at(-1)?.commit, first);
+    assert.ok(restarted.lines.some(line => line.includes("nightly wide idle deadline passed")));
+    assert.equal(verified(repo), first);
+    assert.equal(await cycle(restarted), "core");
+    assert.equal(gate.measured.at(-1)?.commit, latest);
+    assert.equal(verified(repo), latest);
+  });
+});
+
+test("a later core confirmation leaves wide its reserved turn when the nightly deadline passes", async t => {
+  for (const mode of ["core ends after the deadline", "core ends before the deadline", "wide holds at the deadline"] as const) await t.test(mode, async t => {
+    let now = new Date(2026, 10, 6, 4, 45);
+    const { repo, gate, first, target, options } = await nightlyCoreSearch(t, "red again", now);
+    const deadline = new Date(2026, 10, 6, 5, 0);
+    const deadlinePassed = new Date(2026, 10, 6, 5, 1);
+    const beforeDeadline = mode !== "core ends after the deadline";
+    const ordinaryEnd = beforeDeadline ? new Date(2026, 10, 6, 4, 55) : deadlinePassed;
+    const run = gate.run;
+    let latest = "";
+    gate.run = (commit, steps, label, ...rest) => {
+      const observed = run(commit, steps, label, ...rest);
+      if (label !== "core" || observed.verdict === "interrupted") return observed;
+      if (commit === target) {
+        assert.equal(observed.verdict, "red");
+        latest = repo.commit({ "a.txt": "new main" }, "main moves during the first confirmation");
+        now = new Date(2026, 10, 6, 4, 50);
+      } else if (commit === latest && now < ordinaryEnd) {
+        now = ordinaryEnd;
+        return { ...observed, verdict: "red", steps: { ...observed.steps, benches: "FAIL" } };
+      } else if (commit === latest && now < deadline) {
+        now = deadlinePassed;
+      }
+      return observed;
+    };
+    const fx = harness(repo, gate, options);
+    fx.now = () => now;
+    assert.equal(await cycle(fx), "core");
+    assert.ok(latest);
+    const afterFirst = readState(repo.layout.state);
+    assert.equal(afterFirst.wide.waiting, options.memoryWaiter());
+    assert.equal(afterFirst.wide.postponed_for_verified, first);
+    assert.equal(afterFirst.core.confirmation, undefined);
+    assert.ok(afterFirst.core.last_run?.search?.result.includes(`benches fixed forward at ${latest.slice(0, 12)}`));
+
+    // Wide still waits at 04:50, so the ordinary core at the newer main can run.
+    assert.equal(await cycle(fx), "core");
+    const beforeWide = readState(repo.layout.state);
+    const confirmation = { commit: latest, reason: "flaky" };
+    assert.deepEqual(beforeWide.core.confirmation, confirmation);
+    assert.equal(verified(repo), first);
+
+    const restarted = harness(repo, gate, { ...options, now });
+    restarted.now = () => now;
+    if (beforeDeadline) {
+      const measurements = gate.measured.length;
+      assert.equal(await cycle(restarted), "idle");
+      assert.equal(gate.measured.length, measurements);
+      assert.deepEqual(readState(repo.layout.state).core.confirmation, confirmation);
+      now = deadline;
+    }
+    if (mode === "wide holds at the deadline") {
+      const stepList = restarted.gate.steps;
+      restarted.gate = { ...restarted.gate, steps: commit => commit === first ? { all: [], wide: [] } : stepList(commit) };
+    }
+    assert.equal(await cycle(restarted), "wide");
+    assert.equal(beforeWide.wide.postponed_by_confirmation, true);
+    assert.ok(restarted.lines.some(line => line.includes("nightly wide idle deadline passed")));
+    const afterWide = readState(repo.layout.state);
+    assert.equal(afterWide.wide.last_run?.commit, first);
+    assert.equal(afterWide.wide.last_run?.at, now.toISOString());
+    assert.equal(afterWide.wide.last_run?.verdict, mode === "wide holds at the deadline" ? "held" : "green");
+    assert.deepEqual(afterWide.core.confirmation, confirmation);
+    assert.equal(afterWide.wide.postponed_for_verified, undefined);
+    assert.equal(afterWide.wide.postponed_by_confirmation, undefined);
+    assert.equal(await cycle(restarted), "core");
+    assert.equal(verified(repo), latest);
+  });
+});
+
+test("nightly core confirmation requires a completed green probe covering the original failures", async t => {
+  for (const mode of ["whole benches", "filtered red", "narrowed tooling", "all failed tooling files"] as const) await t.test(mode, async t => {
+    const repo = repository(t), now = new Date(2026, 10, 6, 5, 1);
+    const tooling = mode === "narrowed tooling" || mode === "all failed tooling files";
+    const step = tooling ? "tooling" : "benches";
+    const mayConfirm = mode === "whole benches" || mode === "all failed tooling files";
+    const gate = fakeGate(repo, { all: ["build", step, "integrity"], wide: ["integrity"] });
+    const memoryWaiter = () => "fixture agent waits";
+    const options = { now, memoryWaiter };
+    const fx = harness(repo, gate, options);
+    const first = repo.commit({ "a.txt": "verified", ...(tooling ? testFiles : {}) }, "verified");
+    assert.equal(await cycle(fx), "core");
+
+    const firstFailure = ["runtime", "first"] as const;
+    const standing = repo.commit({ "a.txt": "first failure" }, "standing culprit for the first failure");
+    const logPath = tooling ? "LOG/tooling-raw" : "LOG/benches";
+    const log = tooling ? toolingRaw(["a", "b"]) : failureIdentityFrame("benches", [firstFailure, ["runtime", "second"]]);
+    const red = repo.commit({ [`RED/${step}`]: "broken", [logPath]: log }, "reports both failures");
+    const state = oweNightlyWide(repo, first);
+    if (mode !== "all failed tooling files") state.culprits.push({ commit: standing, part: "core", steps: [step], run: "seed",
+      found_at: now.toISOString(), found_on: standing, revert: null, failures: { [step]: tooling ? files("a") : [JSON.stringify(firstFailure)] } });
+    writeState(repo.layout.state, state);
+    fx.landedTimes = () => new Map([[standing, new Date(now.getTime() - 3 * 3_600_000).toISOString()]]);
+
+    let latest = "";
+    const run = gate.run;
+    gate.run = (commit, steps, label, ...rest) => {
+      const observed = run(commit, steps, label, ...rest);
+      if (commit === red && label === "core") {
+        latest = repo.commit(mode === "filtered red" ? { "LOG/benches": failureIdentityFrame("benches", [firstFailure]) }
+          : { [`RED/${step}`]: null }, "the additional failure no longer reproduces");
+      }
+      return observed;
+    };
+    assert.equal(await cycle(fx), "core");
+    assert.equal(verified(repo), first);
+    const saved = readState(repo.layout.state);
+    assert.equal(saved.wide.postponed_for_verified, first);
+    assert.ok(saved.core.last_run?.search?.result.includes(`${step} fixed forward at ${latest.slice(0, 12)}`));
+    assert.deepEqual(gate.measured.at(-1), { label: "core-probe", commit: latest, steps: [step], rank: "culprit-search",
+      ...(tooling ? { tooling: mode === "narrowed tooling" ? files("b") : files("a", "b") } : {}) });
+
+    const restarted = harness(repo, gate, { ...options, landedTimes: fx.landedTimes });
+    assert.equal(await cycle(restarted), mayConfirm ? "core" : "wide");
+    assert.deepEqual(saved.core.confirmation, mayConfirm ? { commit: latest, reason: "fixed-forward" } : undefined);
+    assert.equal(verified(repo), mayConfirm ? latest : first);
+    if (mayConfirm) assert.equal(await cycle(restarted), "wide");
+    assert.equal(gate.measured.at(-1)?.commit, mayConfirm ? latest : first);
+  });
+});
+
 test("three red stale cores with moving main give the owed wide its turn after the first, across restart", async t => {
   const repo = repository(t), gate = fakeGate(repo), now = new Date(2026, 10, 6, 12);
   const first = repo.commit({"a.txt": "verified"}, "verified");
@@ -748,10 +1066,13 @@ test("restart ignores a displacement for an older verified and runs wide on the 
   repo.git.run(["update-ref", "refs/heads/verified", next]);
   const state = readState(repo.layout.state);
   state.wide.postponed_for_verified = first;
+  state.wide.postponed_by_confirmation = true;
   writeState(repo.layout.state, state);
   const run = gate.run;
   gate.run = (...args) => {
-    assert.equal(readState(repo.layout.state).wide.postponed_for_verified, undefined);
+    const { wide } = readState(repo.layout.state);
+    assert.equal(wide.postponed_for_verified, undefined);
+    assert.equal(wide.postponed_by_confirmation, undefined);
     return run(...args);
   };
   assert.equal(await cycle(harness(repo, gate, {now, idle: true})), "wide");

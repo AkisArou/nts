@@ -113,7 +113,7 @@ import { ghIn, issueComment, makeRevert, reopenIssue, standDownComment, standDow
 import { issuesNamed } from "../tasks/links.ts";
 import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRows, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -290,21 +290,19 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   }
   const main = fx.git.commit("refs/heads/main");
   if (!main) throw new Error("no main");
+  const confirmation = coreConfirmationAt(fx, state, main);
   const last = state.core.last_run;
-  const coreDue = main !== last?.commit || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
+  const postponed = state.wide.postponed_for_verified === verified;
+  if (!postponed && (state.wide.postponed_for_verified || state.wide.postponed_by_confirmation)) {
+    clearWidePostponement(state);
+    writeState(fx.layout.state, state);
+  }
+  const wideReserved = wide.due !== null && postponed && state.wide.postponed_by_confirmation === true;
+  const confirmationDue = confirmation !== undefined && !wideReserved;
+  const coreDue = confirmationDue || main !== last?.commit || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
     (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified));
-  if (state.wide.postponed_for_verified && state.wide.postponed_for_verified !== verified) {
-    delete state.wide.postponed_for_verified;
-    writeState(fx.layout.state, state);
-  }
   const coreFirst = coreDue && verified && wide.due && !wide.waiting
-    && state.wide.postponed_for_verified !== verified && coreRank(fx, main) === CULPRIT_SEARCH_RANK;
-  if (coreFirst) {
-    state.wide.postponed_for_verified = verified;
-    state.wide.waiting = `wide owed, waiting for core ${main} (stale-verified rank)`;
-    fx.log(state.wide.waiting);
-    writeState(fx.layout.state, state);
-  }
+    && (!postponed || confirmationDue) && coreRank(fx, main) === CULPRIT_SEARCH_RANK;
   if (wide.due && !wide.waiting && verified && !coreFirst) {
     if (wide.due === "nightly" && busy) fx.log(`nightly wide idle deadline passed (${busy}); entering admission at full-check priority`);
     fx.log(`wide steps due (${wide.due === "nightly" ? "the nightly run" : "verified advanced and the machine is idle"}) on verified ${short(verified)}`);
@@ -313,8 +311,18 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
     return "wide";
   }
   if (coreDue) {
+    // Publish the postponement in the same save as the core request or its held outcome.
+    const postponeWide = verified && wide.due && (coreFirst || confirmation) ? () => {
+      state.wide.postponed_for_verified = verified;
+      if (confirmation) state.wide.postponed_by_confirmation = true;
+      if (coreFirst) {
+        if (confirmation) fx.log(`core first: confirming ${confirmation.reason} search at ${confirmation.commit}${main === confirmation.commit ? "" : `; checking newer main ${main}`}`);
+        state.wide.waiting = `wide owed, waiting for core ${main} (stale-verified rank)`;
+        fx.log(state.wide.waiting);
+      }
+    } : undefined;
     if (!earlyBench) holds(state, `the core on main ${short(main)} goes first`);
-    await runPart(fx, state, "core", main);
+    await runPart(fx, state, "core", main, postponeWide);
     return "core";
   }
   // A search that could not finish is taken up again; what it measured is kept.
@@ -388,37 +396,54 @@ function coreRank(fx: Effects, commit: string, log: Effects["log"] = () => {}): 
   return rank;
 }
 
-async function runPart(fx: Effects, state: State, part: Part, commit: string): Promise<void> {
+/** A full core at a newer main can take the place of the scheduled confirmation. */
+function coreConfirmationAt(fx: Effects, state: State, commit: string): CoreConfirmation | undefined {
+  const pending = state.core.confirmation;
+  if (pending && (pending.commit === commit || fx.git.isAncestor(pending.commit, commit))) return pending;
+  return undefined;
+}
+
+function finishCoreConfirmation(fx: Effects, state: State, part: Part, commit: string): void {
+  if (part !== "core" || !coreConfirmationAt(fx, state, commit)) return;
+  delete state.core.confirmation;
+  state.core.confirmation_attempted = commit;
+}
+
+function clearWidePostponement(state: State): void {
+  delete state.wide.postponed_for_verified;
+  delete state.wide.postponed_by_confirmation;
+}
+
+async function runPart(fx: Effects, state: State, part: Part, commit: string, postponeWide?: () => void): Promise<void> {
   if(part==="wide")beforeWideMeasurement(fx,state);
   const at = fx.now().toISOString();
+  const hold = (reason: string) => {
+    postponeWide?.();
+    held(fx, state, part, { commit, run: "", verdict: "held", at, failed: [], reason });
+  };
   let lists: { all: string[]; wide: string[] };
   try { lists = fx.gate.steps(commit); }
   catch (error) {
-    held(fx, state, part, { commit, run: "", verdict: "held", at, failed: [], reason: `no step list: ${error instanceof Error ? error.message : String(error)}` });
-    return;
+    return hold(`no step list: ${error instanceof Error ? error.message : String(error)}`);
   }
   const steps = partSteps(part, lists);
   // NTS_GATE_STEPS empty is every step: never let an empty list ask for that.
   if (!steps.length) {
-    held(fx, state, part, { commit, run: "", verdict: "held", at, failed: [], reason: `${commit.slice(0, 12)} lists no ${part} steps` });
-    return;
+    return hold(`${commit.slice(0, 12)} lists no ${part} steps`);
   }
   const countBase = part === "core" && steps.includes(NATIVE_COUNTS) ? await countBaseFor(fx, state, at) : undefined;
   fx.log(`${part}: ${steps.length} step(s) at ${short(commit)} (${fx.git.subject(commit)})`);
   beforeRun(fx);
   if(part==="wide")beforeWideMeasurement(fx,state);
   const rank = part === "core" ? coreRank(fx, commit, fx.log) : FULL_CHECK_RANK;
-  if (part === "wide") {
-    delete state.wide.postponed_for_verified;
-    writeState(fx.layout.state, state);
-  }
   const m = await measureGate(fx, state, part, at, { commit, steps, label: part,
-    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank, ...(countBase ? { countBase } : {}) } });
+    lastGreen: state[part].last_green, options: { reuseLanding: part === "core", rank, ...(countBase ? { countBase } : {}) } }, { postponeWide });
   await finishPart(fx, state, part, steps, at, m, countBase);
 }
 
 async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["owner"], at: string,
-  work: Omit<MeasurementRequest, "id" | "version" | "controller">, probePart?: Part): Promise<Measurement> {
+  work: Omit<MeasurementRequest, "id" | "version" | "controller">,
+  { probePart, postponeWide }: { probePart?: Part; postponeWide?: () => void } = {}): Promise<Measurement> {
   if (work.steps.includes("gate-inputs")) {
     const reverts = fx.queue.censusReverts?.() ?? [];
     if (reverts.length) {
@@ -433,7 +458,9 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   }
   const what = typeof owner === "string" ? owner : "probe";
   const worker = fx.measurement;
+  const saveWideTurn = owner === "wide" ? () => clearWidePostponement(state) : postponeWide;
   if (!worker) {
+    saveWideTurn?.();
     const result = doing(fx, state, what, work.commit,
       () => fx.gate.run(work.commit, work.steps, work.label, work.lastGreen, work.options), at);
     if (probePart) await followBenchmarksDuringProbe(fx, state, probePart);
@@ -445,6 +472,7 @@ async function measureGate(fx: Effects, state: State, owner: ActiveMeasurement["
   beforeRun(fx);
   const spec = measurementUnit(source, active, node);
   const error = start(fx.units, spec, active.job, () => {
+    saveWideTurn?.();
     state.measurement = active;
     state.now = measurementDoing(active);
     writeState(fx.layout.state, state);
@@ -477,6 +505,7 @@ function consumeMeasurement(state: State): void {
  */
 async function finishPart(fx: Effects, state: State, part: Part, steps: readonly string[], at: string, m: Measurement, countBase: string | undefined): Promise<void> {
   const { commit } = m;
+  if (m.verdict !== "held") finishCoreConfirmation(fx, state, part, commit);
   if (m.verdict === "interrupted") {
     const reason = `interrupted: ${m.reason}`;
     state[part].last_run = { commit, run: m.run, verdict: "held", at, failed: [], interrupted: true, reason };
@@ -574,6 +603,8 @@ function acceptVerifiedCounts(fx: Effects, commit: string, run: string, previous
 }
 
 function held(fx: Effects, state: State, part: Part, record: RunRecord): void {
+  if (part === "wide") clearWidePostponement(state);
+  finishCoreConfirmation(fx, state, part, record.commit);
   state[part].last_run = record;
   writeState(fx.layout.state, state);
   fx.log(`${part} held at ${short(record.commit)}: ${record.reason}; nothing moves, and it runs again when main moves or in half an hour`);
@@ -587,7 +618,7 @@ function moveVerified(fx: Effects, state: State, commit: string): void {
       return;
     }
     fx.git.run(["update-ref", "-m", "full check: the core is green", "refs/heads/verified", commit, old ?? "0".repeat(40)]);
-    delete state.wide.postponed_for_verified;
+    clearWidePostponement(state);
     fx.log(`verified -> ${short(commit)}`);
   }
   pushVerified(fx, state);
@@ -635,6 +666,11 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
   const main = fx.git.commit("refs/heads/main") ?? red.commit;
   const search = fx.measurement ? state.searching ??= { part, commit: red.commit, run: red.run, probes: {} } : undefined;
   const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {});
+  const attempted = state.core.confirmation_attempted;
+  // The confirmation's own search cannot displace wide again, even if it proves a newer main.
+  if (outcome.confirmation && red.commit !== attempted && outcome.confirmation.commit !== attempted) {
+    state.core.confirmation = outcome.confirmation;
+  }
   recordCulpritSearch(fx, state, red, outcome.result, outcome.heldRuns);
   await followCulpritAction(fx, state);
 }
@@ -666,7 +702,7 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  * stand-downs.
  */
 async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, main: string, asked: Record<string, Reach[]>):
-  Promise<{ result: string; heldRuns?: string[] }> {
+  Promise<{ result: string; heldRuns?: string[]; confirmation?: CoreConfirmation }> {
   const good = state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
@@ -771,6 +807,18 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   if ("note" in result && result.note) fx.log(`culprit search: ${result.note}`);
   const evidence = result.main;
   if (evidence) fx.log(`fix-forward decision: main ${short(evidence.commit)}, valid through ${short(evidence.through)}; probe ${evidence.run}`);
+  let confirmation: CoreConfirmation | undefined;
+  if (part === "core" && (result.kind === "flaky" || result.kind === "fixed-forward") && evidence &&
+      evidence.commit === fx.git.commit("refs/heads/main") && evidence.commit !== fx.git.commit("refs/heads/verified")) {
+    const initial = result.probes[0];
+    const coverage = initial?.greenCoverage;
+    const tooling = coverage?.tooling;
+    if (initial?.base === evidence.commit && !initial.reverts.length && coverage &&
+        red.failed.every(step => coverage.steps.includes(step)) &&
+        (!tooling || (failures.tooling?.length && failures.tooling.every(file => tooling.includes(file))))) {
+      confirmation = { commit: evidence.commit, reason: result.kind };
+    }
+  }
   const runs = result.probes.map(p => p.run).filter(Boolean);
   const fixed: string[] = [];
   const fixedForwardAt = (steps: string[], commit: string, run: string) => {
@@ -784,11 +832,11 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   switch (result.kind) {
     case "fixed-forward": {
       fixedForwardAt(aimed.steps, result.commit, result.main.run);
-      return outcome("");
+      return { ...outcome(""), confirmation };
     }
     case "flaky":
       task(fx, state, `- ${result.steps.join(", ")} went red once in the full check's ${part} run at ${short(red.commit)} (${red.run}) and green when measured again: a flaky step.`);
-      return outcome("flaky");
+      return { ...outcome("flaky"), confirmation };
     case "explained":
       fx.log(`the red at ${short(red.commit)} is explained: it is green with the pending reverts taken out`);
       return outcome("explained by pending reverts");
@@ -808,7 +856,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
           await standDown(fx, state, blocker, main, onMain.conflict);
           const next = await searchAndRevert(fx, state, part, red, start, asked);
           if (next.result.startsWith("held:")) return next;
-          return { result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
+          return { ...next, result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
         }
       }
       // Blocked only at an older commit: nothing the search can decide. A
@@ -1250,7 +1298,7 @@ export function probe(fx: Effects, state: State, part: Part) {
       ...(files?.length ? { tooling: files } : {}), ...countProbe,
       ...(reverts.length && present.includes("gate-inputs") ? { censusReverts: reverts } : {}) };
     const m = await measureGate(fx, state, owner, fx.now().toISOString(), { commit, steps: present, label: `${part}-probe`,
-      lastGreen: state[part].last_green, options }, part);
+      lastGreen: state[part].last_green, options }, { probePart: part });
     return finishProbe(fx, state, owner, present, options, m);
   };
   return { initialReceipt, measure };
@@ -1309,7 +1357,10 @@ function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: read
   const result: Probe = approvalFault ? { ...probe, failed: [], verdict: "held", reason: approvalFault.kind === "evidence"
     ? approvalHoldReason(m.commit, approvalFault.reason) : `native-counts probe at ${short(base)}: ${approvalFault.reason}` }
     : failed.length ? { ...probe, verdict: "red", failures: probeFailures(owner, m.failures) }
-    : m.verdict === "green" ? { ...probe, verdict: "green" }
+    : m.verdict === "green" ? { ...probe, verdict: "green", greenCoverage: {
+      steps: present.filter(step => m.steps[step] === "PASS" && !m.reused?.includes(step)),
+      ...(options.tooling ? { tooling: owner.names?.map(([file]) => file) ?? [] } : {}),
+    } }
     : m.verdict === "interrupted" ? { ...probe, verdict: "skip", reason: `interrupted: ${m.reason}` }
     : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
   if (m.verdict === "interrupted") fx.log(`probe at ${short(base)} interrupted: ${m.reason}; logs ${m.run}`);
@@ -2502,7 +2553,7 @@ export type FullCheckStatus = {
   verified: { commit: string | null; pushed: string | null };
   /** The commits on main that verified has not reached, and how long the oldest has waited since it landed; null with nothing verified. */
   behind: { commits: number; oldest_landed_at: string | null; delay_s: number | null } | null;
-  core: PartStatus;
+  core: PartStatus & { confirmation: CoreConfirmation | null };
   wide: PartStatus & { waiting: string | null };
   culprits: Culprit[];
   /** The last attempt or night and how it ended, its slower rows, the night still due and what holds it, and when the nightly slot was last answered. */
@@ -2552,7 +2603,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
     verified: { commit: inputs.verified, pushed: state.pushed ?? null },
     behind: inputs.unverified === null ? null
       : { commits: inputs.unverified.length, oldest_landed_at: oldest, delay_s: oldest === null ? null : Math.round((now - Date.parse(oldest)) / 1000) },
-    core: part(state.core),
+    core: { ...part(state.core), confirmation: state.core.confirmation ?? null },
     wide: { ...part(state.wide), waiting: state.wide.waiting ?? null },
     culprits: state.culprits,
     benchmarks: { last: lastBench ?? null, slower: lastBench?.slower ?? [], coverage: lastBench?.coverage ?? null,
@@ -2621,6 +2672,7 @@ export function statusText(s: FullCheckStatus): string {
     ...(s.measurement ? [`measuring: ${measurementText(s.measurement)}`] : []),
     `core: last ${run(s.core.last_run)}`, `      green ${run(s.core.last_green)}`,
     ...search(s.core.last_run),
+    ...(s.core.confirmation ? [`      confirmation pending after ${s.core.confirmation.reason} search at ${s.core.confirmation.commit}`] : []),
     `wide: last ${run(s.wide.last_run)}`, `      green ${run(s.wide.last_green)}`,
     ...search(s.wide.last_run),
     ...(s.wide.waiting ? [`      waiting: ${s.wide.waiting}`] : []),

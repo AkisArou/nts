@@ -120,6 +120,9 @@ export type Probe = {
   failures?: Record<string, string[]>;
   /** Steps with no verdict in a probe that also failed another step. */
   unmeasured?: string[];
+  /** Passing steps in a completed green measurement, before judging search targets.
+   * A narrowed tooling run lists the measured files under their names in the red run. */
+  greenCoverage?: { steps: string[]; tooling?: string[] };
 };
 
 export type Measure = (base: string, reverts: string[], steps: string[], fresh: boolean) => Probe;

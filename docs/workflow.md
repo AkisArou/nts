@@ -760,7 +760,23 @@ they cannot poison the reusable baseline for unchanged artifacts.
   next eligible wide start goes first even when main moves again. The full
   verified SHA of that postponement survives controller restart. A different
   verified ignores and clears it; advancing verified or starting wide clears
-  it too. Postponement consumes no wide start, minimum gap or nightly idle
+  it too. When a core culprit search ends flaky or fixed forward with a
+  completed green probe at main covering every failed step and every failed
+  tooling file, one full core confirmation is due and survives controller
+  restart. A confirmation eligible for stale-verified
+  rank goes before wide, including nightly wide, even after the ordinary
+  postponement. If main advances, the next full core checks the newer main
+  and answers the confirmation. An adopted full core also answers it. A red
+  or held confirmation gives owed wide the next eligible start even if wide
+  was waiting for eligibility when the confirmation started. The reservation
+  is saved with the full-core request or a terminal held outcome. That start
+  takes precedence over later confirmations until wide starts or verified
+  advances. While wide waits, a core due independently can still run, and
+  a confirmation that is the sole reason for a core stays pending. A red
+  confirmation's search leaves wide's turn owed even if a
+  probe passes on newer main. Only a green full core advances verified.
+  Status shows a pending confirmation and its search commit. Postponement
+  consumes no wide start, minimum gap or nightly idle
   deadline. Status names the owed wide and the core it waits for. After a
   green core, wide follows the new verified under the same schedule. With
   verified current or no eligible stale core due, wide keeps its usual slot.

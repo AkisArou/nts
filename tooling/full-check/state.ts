@@ -199,6 +199,9 @@ export type BenchmarksDue = {
  */
 export type PartState = { last_run?: RunRecord; last_green?: RunRecord; records?: RecordsRun; waiting?: string; since?: string };
 
+/** A core search's green probe on main calls for one complete core verdict. */
+export type CoreConfirmation = { commit: string; reason: "flaky" | "fixed-forward" };
+
 /** One gate-tree user across controller restarts. The request owns the original commit and steps. */
 /** `count-seed`: the explicit seeding of verified's native-count snapshot before a core run (service.ts `countBaseFor`). */
 export type ActiveMeasurement = MeasurementJob & { owner: Part | "count-seed" | ProbeMeasurement };
@@ -228,10 +231,16 @@ const STATE_VERSION = 3;
 
 export type State = {
   version: typeof STATE_VERSION;
-  core: PartState;
+  core: PartState & {
+    confirmation?: CoreConfirmation;
+    /** A full core already answered the confirmation at this pin, whatever its verdict. */
+    confirmation_attempted?: string;
+  };
   wide: PartState & {
-    /** Full verified SHA whose owed wide has already yielded once to a stale core. */
+    /** Verified pin whose owed wide has the next eligible turn over an ordinary stale core. */
     postponed_for_verified?: string;
+    /** A confirmation used the postponement, so the owed wide also precedes later confirmations. */
+    postponed_by_confirmation?: true;
   };
   culprits: Culprit[];
   probes: ProbeRecord[];
