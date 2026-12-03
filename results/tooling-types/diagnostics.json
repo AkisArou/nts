@@ -1061,6 +1061,7 @@
         "tooling/gate/scopes/cpu-accounting.test.ts",
         "tooling/gate/scopes/cpu-limits.test.ts",
         "tooling/gate/scopes/cpu-limits.ts",
+        "tooling/gate/scopes/departed-drain.test.ts",
         "tooling/gate/scopes/departure.test.ts",
         "tooling/gate/scopes/host-infrastructure.test.ts",
         "tooling/gate/scopes/memory-limits.ts",
@@ -1511,7 +1512,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:e3c52675903fa2a45fd730b23624583b381e94f97e6f657a856b2c79703413dd"
+      "source": "sha256:223b49d5db31a63630e501e74ed64aa52530aad672ea2ea2ffdae1d512fbd95d"
     }
   }
 }
