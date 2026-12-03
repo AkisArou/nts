@@ -137,7 +137,7 @@
       "counts": {
         "runtime/web-platform/test/wpt/harness.ts": 38
       },
-      "source": "sha256:e0eada49126f4abd5f0b4cc8887c2ec9f71d6303a04952a64165f7f1ac4aa391"
+      "source": "sha256:b698badcd3dbdd96e9d29e0cf044189f3e6918683633d49842d9e8aecc3ad51d"
     },
     "tooling/conformance/ecmascript/icu-compiled/tsconfig.c.json": {
       "modules": [
@@ -968,6 +968,7 @@
         "tooling/gate/project-environment.ts",
         "tooling/gate/project-inputs.test.ts",
         "tooling/gate/project-inputs.ts",
+        "tooling/gate/psi-spinner-fixture.ts",
         "tooling/gate/rank-slice-writers.test.ts",
         "tooling/gate/rank-slice-writers.ts",
         "tooling/gate/rank-slices.ts",
@@ -1125,6 +1126,8 @@
         "tooling/gate/test-timing-reviewed.ts",
         "tooling/gate/test-timing.test.ts",
         "tooling/gate/test-timing.ts",
+        "tooling/gate/test-unit-guard.ts",
+        "tooling/gate/test-unit.test.ts",
         "tooling/gate/test-unit.ts",
         "tooling/gate/test-wait.test.ts",
         "tooling/gate/test-wait.ts",
@@ -1512,7 +1515,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:a03a896ee8e9bc1234bae24bb1991b05cacdf8e0bc84eec95d5fc9d1f0d15357"
+      "source": "sha256:fc380abaf129f4ab9ed3e8c8000cd20b0542cec62621922b69b6b8ce45c020f3"
     }
   }
 }
