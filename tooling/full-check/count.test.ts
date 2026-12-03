@@ -931,7 +931,7 @@ test("keep.json declares every cargo target the services' layouts, pin.ts and pi
   const cache='/fixture/.cache',declared=new Map(declaredTargets(cache,readKeep()).map(row=>[row.target,row.tree]));
   const landing=landingLayout(join(cache,'nts-landing')),full=fullCheckLayout(cache);
   const expected:[string,string][]=[[landing.target,landing.tree],[join(landing.tree,'target'),landing.tree],
-    [full.target,full.tree],[join(full.tree,'target'),full.tree],[join(full.bench,'target'),full.bench],
+    [full.target,full.tree],[join(full.tree,'target'),full.tree],[full.benchTarget,full.bench],[join(full.bench,'target'),full.bench],
     ...Object.values(full.records).map(tree=>[join(tree,'target'),tree] as [string,string]),
     [join(cache,'nts-pins/target'),join(cache,'nts-pins/tree')],[join(cache,'nts-gate/target'),join(cache,'nts-gate/tree')]];
   for(const [target,tree] of expected)assert.equal(declared.get(target),tree,target);

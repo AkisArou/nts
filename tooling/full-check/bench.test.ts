@@ -1,6 +1,7 @@
 import { testUserManager, spawnTestUnit } from "../gate/test-unit.ts";
 import {fixedMembersUnitCommand} from '../gate/test-cgroup-members.ts';
 import {fixtureEnvironment} from "../gate/test-environment.ts";
+import { copyModuleClosure } from "../gate/module-closure-fixture.ts";
 // node --test tooling/full-check/bench.test.ts
 //
 // How the benchmarks unit asks for joint memory and CPU admission in its
@@ -11,14 +12,14 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { look, newJob, readOutcome } from "./background.ts";
 import { admission, FULL_MD, measureJob, publishAt, publishRecord, resultsCommit, RUNS, slowerRows, type MeasureJob, type MeasureOutcome } from "./bench.ts";
 import { Git } from "./git.ts";
-import { checkoutIn, publishEveryRun, repository, stubBench } from "./repository-fixture.ts";
+import { checkoutIn, fakeGate, publishEveryRun, repository, stubBench } from "./repository-fixture.ts";
 import { candidateEnvironmentFixture } from "./run-environment-fixture.ts";
 import {hostEnvironment} from '../gate/host-environment.ts';
 import { lineView } from "../gate/live-admission.ts";
@@ -32,6 +33,7 @@ import { COLUMNS, COMPARATORS, POLICY, renderFull, sealRun, type Cell } from "..
 import { OWN_BEST_REGRESSION } from '../bench/own-best-marker.ts';
 import { removable } from "../gate/run-temporary.ts";
 import {runSession,type SessionBudgetObservation} from './bench-session.ts';
+import { digestOf, requireCoveredDepInfo, sourceDigest } from "../bench/source-identity.ts";
 
 test('a partial session budget observation fails before accessing a live unit',async()=>{
   await assert.rejects(runSession('/unused','/unused','/unused','/unused','unused',500,'/unused',{} as SessionBudgetObservation),/session budget observation is incomplete/);
@@ -42,6 +44,54 @@ function scratch(t: TestContext, prefix: string): string {
   t.after(() => { removable(dir); rmSync(dir, { recursive: true, force: true }); });
   return dir;
 }
+
+test("the session verifies Cargo's build checkout and refuses wrong or dirty sources", t => {
+  const repo = repository(t), gate = fakeGate(repo);
+  const entry = "tooling/bench/run-session.ts", source = "tooling/bench/src/main.rs";
+  copyModuleClosure([entry], repo.dir);
+  repo.git.run(["add", "--", "."]);
+  const commit = repo.commit({
+    "Cargo.lock": "lock\n",
+    [source]: "fn main() {}\n",
+    "tooling/cli/source-roots.txt": `nts: Cargo.lock\nnts-bench: Cargo.lock ${source}\npinned: third_party/node-source\n`,
+  }, "verified benchmark sources");
+  assert.equal(gate.run(commit, ["build"], "core").verdict, "green");
+  assert.equal(gate.forLayout({ tree: repo.layout.bench, target: repo.layout.benchTarget }).run(commit, ["build"], "bench-build").verdict, "green");
+
+  const run = join(repo.root, "benchmark-run"), binary = join(run, "nts-bench");
+  mkdirSync(run);
+  const copy = (target: string) => {
+    for (const file of ["nts-bench", "nts-bench.d", "nts", "nts.d"])
+      copyFileSync(join(target, "release", file), join(run, file));
+  };
+  const env = { ...fixtureEnvironment(t), NTS_BENCH_COMPARATOR_CACHE: join(repo.root, "comparators") };
+  const tree = repo.layout.bench, digest = sourceDigest(tree, commit, "nts-bench");
+  const begin = (named = digest) => spawnSync(process.execPath, [join(tree, entry), "begin", tree, binary, named],
+    { cwd: tree, env, encoding: "utf8" });
+  const refused = (named: string, reason: RegExp) => {
+    const result = begin(named);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, reason);
+  };
+
+  copy(repo.layout.target); // Main's route built at this same commit in the core checkout.
+  refused(digest, /dep-info names no Cargo\.lock/);
+  copy(repo.layout.benchTarget);
+  const accepted = begin();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(JSON.parse(accepted.stdout).compiler.commit, commit);
+  requireCoveredDepInfo(join(run, "nts"), "nts", tree, commit);
+
+  const later = repo.commit({ [source]: "fn main() { println!(\"different commit\"); }\n" }, "other benchmark sources");
+  const mismatch = new RegExp(`nts-bench was not built from ${commit.slice(0, 12)}'s sources`);
+  refused(sourceDigest(repo.dir, later, "nts-bench"), mismatch);
+  const dirty = Buffer.from("fn main() { println!(\"dirty build\"); }\n");
+  const dirtyDigest = digestOf([{ path: "Cargo.lock", content: readFileSync(join(tree, "Cargo.lock")) }, { path: source, content: dirty }]);
+  writeFileSync(join(tree, source), dirty);
+  refused(dirtyDigest, /benchmark source tree is dirty: tooling\/bench\/src\/main\.rs/);
+  writeFileSync(join(tree, source), "fn main() {}\n");
+  refused(dirtyDigest, mismatch);
+});
 
 function inUnit(t: TestContext, root: string, body: (unit: string) => string) {
   const unit = `nts-test-bench-session-${randomUUID()}`, script = join(root, "unit.ts");

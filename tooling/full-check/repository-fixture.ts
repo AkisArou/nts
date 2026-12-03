@@ -61,12 +61,15 @@ export function repository(t: TestContext): Repository {
   return { root, dir, origin, git, layout: layout(join(root, "cache")), commit };
 }
 
-export type FakeGate = Gate & { measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string; countController?: string }[] };
+export type FakeGate = Gate & {
+  forLayout: (layout: Pick<Layout, "tree" | "target">) => Gate;
+  measured: { commit: string; steps: string[]; label: string; rank: Priority; tooling?: readonly string[]; countBase?: string; countController?: string }[];
+};
 
 /**
  * The stand-in gate. Like pinned.sh it checks the measured commit out in the
- * full check's tree and leaves a compiler at target/release/nts, and an
- * nts-bench beside it. `flaky` names steps that FAIL only the first time they
+ * chosen tree and leaves both binaries and their dep-info in that tree's
+ * Cargo target. `flaky` names steps that FAIL only the first time they
  * are measured. A commit's LOG/<step> is that step's log, and LOG/tooling-raw
  * the tooling runner's raw log; a failed step's identity is read from them as
  * the real gate's summary reader does. A green `native-counts` leaves the
@@ -80,20 +83,22 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
   const measured: FakeGate["measured"] = [];
   const files = (commit: string, under: string) => repo.git.run(["ls-tree", "-r", "--name-only", commit, "--", `${under}/`]).split("\n").filter(Boolean);
   let runs = 0;
-  return {
-    measured,
+  const gate = ({ tree, target }: Pick<Layout, "tree" | "target">): Gate => ({
     steps: () => ({ all, wide }),
     run(commit, steps, label, _lastGreen, options): Measurement {
       measured.push({ commit, steps: [...steps], label, rank: options?.rank ?? FULL_CHECK_RANK, ...(options?.tooling ? { tooling: [...options.tooling] } : {}),
         ...(options?.countBase ? { countBase: options.countBase } : {}),
         ...(options?.countController ? { countController: options.countController } : {}) });
-      const tree = repo.layout.tree;
       if (repo.git.ok(["-C", tree, "rev-parse", "--git-dir"])) new Git(tree, repo.git.env).run(["checkout", "--detach", "-q", "--force", commit]);
       else repo.git.run(["worktree", "add", "--detach", "-q", tree, commit]);
-      mkdirSync(join(repo.layout.target, "release"), { recursive: true });
-      writeFileSync(join(repo.layout.target, "release/nts"), `compiler at ${commit}\n`);
-      writeFileSync(join(repo.layout.target, "release/nts-bench"), `nts-bench at ${commit}\n`);
-      for (const binary of ["nts", "nts-bench"]) writeFileSync(join(repo.layout.target, `release/${binary}.d`), `dep-info of ${binary} at ${commit}\n`);
+      const release = join(target, "release");
+      mkdirSync(release, { recursive: true });
+      writeFileSync(join(release, "nts"), `compiler at ${commit}\n`);
+      writeFileSync(join(release, "nts-bench"), `nts-bench at ${commit}\n`);
+      for (const binary of ["nts", "nts-bench"]) {
+        const file = join(release, binary);
+        writeFileSync(file + ".d", `${file}: ${join(tree, "Cargo.lock")}\n`);
+      }
       const run = join(repo.layout.runs, `${label}-${commit.slice(0, 12)}-${++runs}`);
       mkdirSync(run, { recursive: true });
       const red = files(commit, "RED"), heldAt = files(commit, "HELD");
@@ -114,7 +119,8 @@ export function fakeGate(repo: Repository, options: { all?: string[]; wide?: str
       const failures = readFailureIdentities(run, steps.filter(step => results[step] === "FAIL"));
       return { commit, run, steps: results, reasons, verdict: verdictOf(results), ...(Object.keys(failures).length ? { failures } : {}) };
     },
-  };
+  });
+  return { ...gate(repo.layout), measured, forLayout: gate };
 }
 
 /**

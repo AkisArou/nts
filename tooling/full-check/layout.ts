@@ -32,6 +32,8 @@ export type Layout = {
    * verified, and the controller publishes the run's record there on main.
    */
   bench: string;
+  /** The bench tree's exclusive target, expected to hold 15–40 GiB of release artifacts. */
+  benchTarget: string;
   runs: string;
   state: string;
   /** The hourly count's own result (service.ts --count). */
@@ -61,6 +63,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     measurementCode: join(home, "measurement-code"),
     records: { core: join(home, "records", "core"), wide: join(home, "records", "wide") },
     bench: join(home, "bench"),
+    benchTarget: join(home, "bench-target"),
     runs: join(home, "runs"),
     state: join(home, "state-v2.json"),
     count: join(home, "count.json"),

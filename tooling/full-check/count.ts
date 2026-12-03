@@ -533,7 +533,8 @@ function lastRetention(last: RetentionOutcome | undefined): string {
  * since it means retention stopped working.
  */
 function incrementalLines(input: CountInput, keep: Record<string, Keep>, context: Context, red: string[], notes: string[]): void {
-  const retained = new Set([landingLayout(join(input.cache, "nts-landing")).target, fullCheckLayout(input.cache).target]);
+  const full = fullCheckLayout(input.cache);
+  const retained = new Set([landingLayout(join(input.cache, "nts-landing")).target, full.target, full.benchTarget]);
   for (const declared of declaredTargets(input.cache, keep, input.folderStat)) {
     if (!retained.has(declared.target) || !existsSync(declared.target)) continue;
     for (const { name, profile } of retainedProfiles(declared.target)) {

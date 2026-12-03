@@ -125,6 +125,8 @@ export type Effects = {
   /** Git in a tree of the repository: refs are shared by every worktree. */
   git: Git;
   gate: Gate;
+  /** Build both nightly binaries at verified in the bench tree's release target. */
+  buildBench: (commit: string) => Measurement;
   /** The landing check's queue (queue.ts). */
   queue: LandingQueue;
   /** When each commit reached main, from the landing results; no Git-time proxy. */
@@ -1468,8 +1470,8 @@ const publishing = (bench: BenchRun | undefined): bench is BenchRun & { record: 
  * The benchmarks unit: service.ts --benchmarks in the bench tree, at the
  * commit it measures, on that tree's own code and Node, with the run's own
  * copy of nts-bench. The session's memory is reserved by the scheduling
- * history of the gate's target, where the build step made that nts-bench and
- * where earlier sessions' peaks are kept.
+ * history of the full check's core target, where earlier sessions' peaks
+ * are kept.
  */
 export function benchmarksUnit(layout: Layout, measuring: { commit: string; run: string }, node: string): UnitSpec {
   const tree = layout.bench;
@@ -1558,31 +1560,30 @@ function askLater(fx: Effects, state: State, commit: string, why: string): "wait
 }
 
 /**
- * nts-bench on `verified`, built by pinned.sh in the full check's gate tree
- * (its `build` step: nts-bench links the compiler crates, so it is built from
- * the commit it measures), copied into the run's folder before the next core
- * run builds over it, and measured in the benchmarks unit beside the core
- * (startMeasuring). `waiting` when its build was held: the benchmarks stay
- * due, asked again later. `done` when the night has its answer at once: the
- * build red at verified, or no nts-bench to measure with. `started` once the
- * unit is.
+ * nts-bench on `verified`, built by pinned.sh in the bench tree so Cargo's
+ * dep-info names the session's workspace. The session keeps the build tree
+ * at that commit while the core runs in its own tree. The unit runs from a
+ * per-run copy of the binaries and their dep-info. `waiting` keeps the
+ * benchmarks due after a held build. `done` gives the night its answer after
+ * a red build or missing binaries. `started` hands the run to the unit.
  */
 function startBenchmarks(fx: Effects, state: State, verified: string): "waiting" | "done" | "started" {
   const due = state.benchmarks_due!, at = fx.now().toISOString();
-  const built = doing(fx, state, "benchmarks", verified, () => fx.gate.run(verified, ["build"], "bench-build"), at);
+  const built = doing(fx, state, "benchmarks", verified, () => fx.buildBench(verified), at);
   if (built.verdict === "interrupted") return askLater(fx, state, verified, `build at verified interrupted: ${built.reason}; see ${built.run}`);
   if (built.verdict === "held") return askLater(fx, state, verified, `the build at verified was held (${built.reasons.build ?? "no reason given"}); see ${built.run}`);
   if (built.verdict !== "green") return endNight(fx, state, { commit: verified, at, run: built.run, result: `not run: the build at verified is ${built.verdict}`, outcome: "not-run" });
-  const run = join(fx.layout.runs, `bench-${short(verified)}-${Date.parse(at)}`), bench = join(run, "nts-bench");
+  const run = join(fx.layout.runs, `bench-${short(verified)}-${Date.parse(at)}`);
+  const release = join(fx.layout.benchTarget, "release");
   mkdirSync(run, { recursive: true });
   try {
-    copyFileSync(join(fx.layout.target, "release/nts-bench"), bench);
-    chmodSync(bench, 0o755);
-    // Beside it, the nts its launch rows build with (`nts build`, tooling/bench/README.md "Launch rows"),
-    // and each one's dep-info, which says what its source digest must cover.
-    copyFileSync(join(fx.layout.target, "release/nts"), join(run, "nts"));
-    chmodSync(join(run, "nts"), 0o755);
-    for (const binary of ["nts-bench", "nts"]) copyFileSync(join(fx.layout.target, `release/${binary}.d`), join(run, `${binary}.d`));
+    // Keep the nts for the launch rows beside nts-bench, with both Cargo sidecars.
+    for (const binary of ["nts-bench", "nts"]) {
+      const copy = join(run, binary);
+      copyFileSync(join(release, binary), copy);
+      chmodSync(copy, 0o755);
+      copyFileSync(join(release, binary + ".d"), copy + ".d");
+    }
   } catch (error) {
     return endNight(fx, state, { commit: verified, at, run, result: `not run: the build at verified left no nts-bench and nts to measure with (${message(error)})`, outcome: "not-run" });
   }
@@ -1592,8 +1593,8 @@ function startBenchmarks(fx: Effects, state: State, verified: string): "waiting"
 }
 
 /**
- * The benchmarks unit started at the commit it measures, in the bench tree set
- * up there afresh: what an earlier start that stopped left in it is gone. The
+ * The benchmarks unit starts in the tree the build prepared. A retry clears
+ * the earlier attempt's changes at the same commit before starting. The
  * job is in the state before the unit exists (background.ts's start). A start
  * that fails is a start all the same: the next cycle finds the unit gone with
  * no outcome, and starts it once more or gives the night up (followBenchmarks).
@@ -1602,7 +1603,9 @@ function startMeasuring(fx: Effects, state: State, measuring: Measuring, again =
   const tree = fx.layout.bench, now = fx.now(), save = () => writeState(fx.layout.state, state);
   let spec: UnitSpec | null = null, error: string | null = null;
   try {
-    fx.checkout(tree, measuring.commit);
+    if (again) fx.checkout(tree, measuring.commit);
+    const head = new Git(tree, fx.git.env).run(["rev-parse", "HEAD"]);
+    if (head !== measuring.commit) throw new Error(`the bench tree is at ${short(head)}, expected ${short(measuring.commit)}`);
     spec = benchmarksUnit(fx.layout, measuring, fx.node(tree));
   } catch (cause) { error = `its tree could not be set up: ${message(cause)}`; }
   if (!again || !measuring.job) measuring.job = newJob(BENCH_UNIT, join(measuring.run, BENCH_OUTCOME), now);
@@ -1968,6 +1971,14 @@ export function rangeReachEach(git: Git, base: string, tip: string, commits: str
   });
 }
 
+/** Both gate checkouts own their targets. The benchmark build uses the session's checkout. */
+export function controllerGates(layout: Layout, controller: string, log: Effects["log"],
+  create: typeof pinnedGate = pinnedGate): Pick<Effects, "gate" | "buildBench"> {
+  const gate = create(layout, controller, log);
+  const bench = create({ ...layout, tree: layout.bench, target: layout.benchTarget }, controller, log);
+  return { gate, buildBench: commit => bench.run(commit, ["build"], "bench-build") };
+}
+
 function production(options: { schedule: Schedule }, selection: ControllerSelection & {commit: string}, handoff: AbortSignal): Effects {
   const layout = defaultLayout();
   mkdirSync(layout.runs, { recursive: true });
@@ -1975,7 +1986,7 @@ function production(options: { schedule: Schedule }, selection: ControllerSelect
   let measurementCode: string | undefined;
   return {
     layout, git,
-    gate: pinnedGate(layout, ROOT, stamp),
+    ...controllerGates(layout, ROOT, stamp),
     queue: landingQueue(),
     landedTimes,
     memoryWaiter: () => wideMemoryWaiter(readLine(lineDir(), alive)),

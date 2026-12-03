@@ -23,7 +23,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {countProbeKey,reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
@@ -74,7 +74,8 @@ function harness(repo: Repository, gate: FakeGate, options: { reachEach?: Effect
   return {
     layout: repo.layout,
     git: repo.git,
-    gate,
+    ...controllerGates(repo.layout, repo.dir, line => lines.push(line), paths =>
+      paths.tree === repo.layout.tree && paths.target === repo.layout.target ? gate : gate.forLayout(paths)),
     queue,
     landedTimes: options.landedTimes ?? (() => new Map()),
     // Core controls own a waiting agent; wide/benchmark controls select idle explicitly.
@@ -2330,13 +2331,24 @@ test("the nightly slot makes the benchmarks due; nts-bench measures verified in 
   const night = at(NIGHT);
   assert.equal(await cycle(night), "wide");
   assert.equal(bench.calls.length, 0, "the slot makes the benchmarks due; it does not run them");
+  const coreBinary = join(repo.layout.target, "release/nts-bench");
+  const originalDepInfo = readFileSync(coreBinary + ".d", "utf8");
+  assert.equal(originalDepInfo, `${coreBinary}: ${join(repo.layout.tree, "Cargo.lock")}\n`);
   assert.equal(await cycle(night), "benchmarks", "built at verified, and its unit started");
   assert.deepEqual(gate.measured.map(m => `${m.label} ${m.steps.join(" ")}`).slice(-2), ["wide integrity", "bench-build build"], "nts-bench is built from the commit it measures");
-  const measuring = readState(repo.layout.state).benchmarks_due!.measuring!;
+  const starting = readState(repo.layout.state), measuring = starting.benchmarks_due?.measuring;
+  assert.ok(measuring, starting.bench?.result ?? "the benchmark did not start");
+  assert.equal(measuring.commit, first);
   assert.ok(night.units.running(BENCH_UNIT));
   assert.equal(readFileSync(join(measuring.run, "nts-bench"), "utf8"), `nts-bench at ${first}\n`, "with the run's own copy of that build, which the next core run cannot build over");
   assert.equal(readFileSync(join(measuring.run, "nts"), "utf8"), `compiler at ${first}\n`, "and the nts its launch rows build with, from the same build");
-  for (const binary of ["nts", "nts-bench"]) assert.equal(readFileSync(join(measuring.run, `${binary}.d`), "utf8"), `dep-info of ${binary} at ${first}\n`, "each with the dep-info its digest is held to");
+  for (const binary of ["nts", "nts-bench"]) {
+    const built = join(repo.layout.benchTarget, "release", binary);
+    const depInfo = readFileSync(built + ".d", "utf8");
+    assert.equal(depInfo, `${built}: ${join(repo.layout.bench, "Cargo.lock")}\n`);
+    assert.equal(readFileSync(join(measuring.run, binary + ".d"), "utf8"), depInfo);
+  }
+  assert.equal(readFileSync(coreBinary + ".d", "utf8"), originalDepInfo, "the bench build leaves the core target alone");
   assert.equal(new Git(repo.layout.bench, repo.git.env).commit("HEAD"), first, "in the bench tree, at verified");
   // Main moves on while it measures.
   const moved = repo.commit({ "b.txt": "2\n" }, "lands while it measures");
@@ -2377,6 +2389,8 @@ test("a controller that restarts while nts-bench measures adopts its unit by nam
   const after = at(new Date(2026, 10, 7, 4, 0)), moved = repo.commit({ "b.txt": "2\n" }, "lands while it measures");
   assert.equal(await cycle(after), "core");
   assert.equal(gate.measured.at(-1)!.commit, moved);
+  assert.equal(verified(repo), moved);
+  assert.equal(new Git(repo.layout.bench, repo.git.env).commit("HEAD"), first, "a live session keeps the checkout that built it");
   assert.equal(after.units.specs.length, 1, "no second benchmarks unit");
   assert.equal(await cycle(after), "idle", "nothing holds it, and nothing waits for it");
   // Stopped by hand part way: gone, with no outcome. Started once more, in its tree set up afresh.

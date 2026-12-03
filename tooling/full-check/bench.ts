@@ -12,8 +12,9 @@
 // The run is background work (background.ts): the benchmarks unit measures in
 // the bench tree, a tree of its own at verified, on that tree's own code --
 // admit.ts, and with-lock.sh, a shell script read as it runs -- which nothing
-// changes while it measures, with the nts-bench the controller's build step
-// made at verified copied into the run's folder. nts-bench keeps every run
+// changes while it measures. The controller builds nts-bench and nts in
+// that tree's exclusive release target at verified and copies both binaries
+// and their Cargo dep-info into the run's folder. nts-bench keeps every run
 // itself: it writes one immutable record under results/benchmarks/runs/,
 // renders full.md and commits the two as a results-only commit on the tree's
 // HEAD, verified. That commit does not land: main's renderer and results move
