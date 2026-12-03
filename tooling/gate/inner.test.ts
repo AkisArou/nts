@@ -176,6 +176,7 @@ function innerTree(t: TestContext, { initial = "stale", fails = false, build, ad
   const fresh = `if(!readFileSync(${JSON.stringify(compiler)},'utf8').includes('fresh')) writeFileSync(${JSON.stringify(compiler)},${JSON.stringify(executable("fresh"))},{mode:0o755});`;
   writeFileSync(join(bin, "cargo"), `#!${process.execPath}
 import {appendFileSync,existsSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';import {spawnSync} from 'node:child_process';import assert from 'node:assert/strict';
+import {durableRecord} from '../tree/tooling/gate/durable-record.ts';
 ${fixtureCargoEvidence}
 const testTarget=fixtureTarget('fixture','test');
 const args=process.argv.slice(2);appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args)+'\\n');
@@ -208,14 +209,21 @@ if(args[0]==='test') {
   // The real admission runner is not under test here. Its private stand-in
   // runs only fake cargo, while the real inner CLI builds its normal commands.
   if (holdFmt) { const made = spawnSync("mkfifo", [calls + ".fmt-go"], { env: fixtureEnvironment(t), encoding: "utf8" }); assert.equal(made.status, 0, made.stderr); }
-  if (admit === "stand-in") writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawnSync} from 'node:child_process';
+  if (admit === "stand-in") writeFileSync(join(tree, "tooling/gate/admit.ts"), `import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {durableRecord} from './durable-record.ts';
 const args=process.argv.slice(2),command=args.slice(args.indexOf('--')+1);
 if(args[1]==='inner-agree') {
   durableRecord(${JSON.stringify(calls + ".agree-")}+process.env.NTS_BACKEND, command);
   process.exit(0);
 }
-process.exit(spawnSync(command[0],command.slice(1),{stdio:'inherit'}).status??1);
+// The command shares our phase group and receives its stop directly. Join
+// it before exiting, as real admission does, so phase cleanup cannot kill
+// a command that is still handling the stop.
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) process.on(signal, () => {});
+const child = spawn(command[0], command.slice(1), {stdio: 'inherit'});
+const [status] = await once(child, 'close');
+process.exitCode = status ?? 1;
 `);
   for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=inner-test", "-c", "user.email=inner@example.invalid", "commit", "-qm", "fixture"]]) {
     const ran = spawnSync("git", gitArguments(args), {env:fixtureEnvironment(t), cwd: tree, encoding: "utf8" }); assert.equal(ran.status, 0, ran.stderr);
@@ -281,21 +289,24 @@ for (const { how, admit, holdInnerSignal, signal, status } of [
     // enclosing service's KillSignal can differ from what the build receives.
     const buildSignal = admit === "real" ? "SIGTERM" : signal;
     const f = innerTree(t, { admit, holdInnerSignal, killSignal: signal === "SIGINT" ? signal : undefined, build: ({ calls, fresh }) => `  ${fresh}
-  process.on(${JSON.stringify(buildSignal)},()=>{writeFileSync(${JSON.stringify(calls + ".build-drained")},${JSON.stringify(buildSignal)});process.exit(0);});
+  process.on(${JSON.stringify(buildSignal)}, received => {
+    durableRecord(${JSON.stringify(calls + ".build-drained")}, received);
+    process.exit(0);
+  });
   const {MessageChannel}=await import('node:worker_threads');new MessageChannel().port1.on('message',()=>{});
-  writeFileSync(${JSON.stringify(calls + ".build-started")},String(process.pid));` });
+  durableRecord(${JSON.stringify(calls + ".build-started")}, process.pid);` });
     const { ended, stopped } = startTestUnit(f.unitArgs(["--no-agree", "--keep-going"]), {env:fixtureEnvironment(t)});
     await waitFor("the build to start", () => existsSync(f.calls + ".build-started"), { stopped });
     const deadline = stopUnit(t, f.unit, how);
     const result = await ended;
     assert.ok(deadline.remaining() > 0, `not stopped within ${STOPPED_WITHIN_MS} ms of its stop`);
     assert.equal(result.status, status, result.stdout + result.stderr);
-    assert.equal(readFileSync(f.calls + ".build-drained", "utf8"), buildSignal, "the build received the stop and drained");
+    assert.equal(JSON.parse(readFileSync(f.calls + ".build-drained", "utf8")), buildSignal, "the build received the stop and drained");
     assert.equal(f.cargoCalls().some(args => args[0] === "test"), false, "no phase started after the stop: " + result.stdout + result.stderr);
     assert.doesNotMatch(result.stdout, /^== tests/m, "the loop did not ask for tests after the stop");
     assert.match(result.stdout, /STOPPED\s+build/);
     assert.ok(result.stdout.includes(`stopped by ${signal}; not started: tests`), result.stdout);
-    assert.throws(() => process.kill(Number(readFileSync(f.calls + ".build-started", "utf8")), 0), /ESRCH/, "nothing of the build outlives the run");
+    assert.throws(() => process.kill(JSON.parse(readFileSync(f.calls + ".build-started", "utf8")), 0), /ESRCH/, "nothing of the build outlives the run");
   });
 }
 
