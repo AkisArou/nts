@@ -3203,6 +3203,7 @@ struct OutsideAliases<'a, 'p> {
     demanded: BTreeSet<Node>,
     publications: BTreeSet<Object>,
     arrays: BTreeSet<Object>,
+    layouts_by_type: BTreeMap<super::super::TypeId, Vec<usize>>,
     published_layouts: Vec<BTreeSet<Object>>,
     receivers: Vec<Vec<usize>>,
     slots: BTreeMap<(OutsideObject, Slot), usize>,
@@ -3227,6 +3228,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             demanded: BTreeSet::new(),
             publications: result_publications(build),
             arrays: BTreeSet::new(),
+            layouts_by_type: BTreeMap::new(),
             published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
             receivers: vec![Vec::new(); build.program.layouts.len()],
             slots: BTreeMap::new(),
@@ -3365,10 +3367,20 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
     fn index_layouts(&mut self) -> Option<()> {
         let build = self.build;
         let graph = &build.graph;
+        // A type can name more than one layout on the published surface.
+        // Keep all of them when choosing a receiver for an outside entry.
+        for (at, layout) in build.program.layouts.iter().enumerate() {
+            self.charge(layout.types.len())?;
+            for &ty in &layout.types {
+                self.layouts_by_type.entry(ty).or_default().push(at);
+            }
+        }
         for (at, layout) in build.program.layouts.iter().enumerate() {
             self.charge(1 + layout.interfaces.len())?;
             for ty in layout.base.iter().chain(&layout.interfaces) {
-                if let Some(&parent) = build.layouts.get(ty) {
+                let parents = self.layouts_by_type.get(ty).cloned().unwrap_or_default();
+                self.charge(parents.len())?;
+                for parent in parents {
                     self.receivers[parent].push(at);
                 }
             }
@@ -3380,10 +3392,13 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     .flatten()
                     .chain(access.other_receivers(ty).into_iter().flatten())
                 {
-                    self.charge(1)?;
-                    if let Some(&child) = build.layouts.get(receiver) {
-                        self.receivers[at].push(child);
-                    }
+                    let children = self
+                        .layouts_by_type
+                        .get(receiver)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.charge(1 + children.len())?;
+                    self.receivers[at].extend(children);
                 }
             }
         }
@@ -3410,8 +3425,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         let published = self.publications.contains(&object);
         match Self::payload_type(ty) {
             HirType::Managed(ManagedType::Object(ty)) => {
-                if published && let Some(&layout) = self.build.layouts.get(ty) {
-                    self.published_layouts[layout].insert(object);
+                if published {
+                    for &layout in self.layouts_by_type.get(ty).into_iter().flatten() {
+                        self.published_layouts[layout].insert(object);
+                    }
                 }
             }
             HirType::Managed(ManagedType::Array(_)) | HirType::Erased if published => {
@@ -3432,10 +3449,9 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         let place = OutsidePlace::Value(node);
         match ty.map(Self::payload_type) {
             Some(HirType::Managed(ManagedType::Object(ty))) => {
-                let Some(&layout) = self.build.layouts.get(ty) else {
+                let Some(mut pending) = self.layouts_by_type.get(ty).cloned() else {
                     return self.insert(place, OutsideObject::Unknown);
                 };
-                let mut pending = vec![layout];
                 let mut seen = BTreeSet::new();
                 while let Some(receiver) = pending.pop() {
                     self.charge(1)?;
@@ -3505,13 +3521,18 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             }
             let ty = Self::payload_type(&self.build.program.layouts[layout].fields[field].ty);
             let alias = match ty {
-                HirType::Managed(ManagedType::Object(ty)) => self
-                    .build
-                    .layouts
-                    .get(ty)
-                    .map_or(OutsideObject::Unknown, |&receiver| {
-                        OutsideObject::Receiver(receiver)
-                    }),
+                HirType::Managed(ManagedType::Object(ty)) => {
+                    if let Some(receivers) = self.layouts_by_type.get(ty).cloned() {
+                        for receiver in receivers {
+                            self.insert(
+                                OutsidePlace::Value(into),
+                                OutsideObject::Receiver(receiver),
+                            )?;
+                        }
+                        continue;
+                    }
+                    OutsideObject::Unknown
+                }
                 HirType::Managed(ManagedType::Array(_)) => {
                     let (owner, field) = self.build.array_field_owner(layout, field);
                     OutsideObject::Array(OutsideArray::Field(owner, field))
