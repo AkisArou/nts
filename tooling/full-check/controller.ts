@@ -1,7 +1,7 @@
 // The installed entry selects code. Only the selected child runs the check.
 import {spawn, spawnSync} from "node:child_process";
 import {existsSync, readFileSync} from "node:fs";
-import {join, relative} from "node:path";
+import {basename, dirname, join, relative} from "node:path";
 import {fileURLToPath} from "node:url";
 import {nodePin} from "../bootstrap/node.ts";
 import {prepareCommandExec, registerCommandCloser} from "../differential/command-entry/main.ts";
@@ -19,11 +19,14 @@ export const CONTROLLER_FAILURES = 3;
 export const STABLE_MS = 5 * 60_000;
 const STARTUP_MS = 2 * 60_000;
 const POLL_MS = 5_000;
+const MAX_HOLD_MS = 60_000;
 const entry = fileURLToPath(new URL("./service.ts", import.meta.url));
 const supervisor = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(import.meta.url));
+const stateSource = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(new URL("./state.ts", import.meta.url)));
 const entryIn = (tree: string) => join(tree, relative(fileURLToPath(new URL("../..", import.meta.url)), entry));
 
 type Refs = {main: string; verified: string | null};
+type StateHeader = {version: number | null} | {error: string};
 export type ControllerSelection = {
   version: 1;
   main: string;
@@ -36,6 +39,7 @@ export type ControllerSelection = {
   rejected: readonly string[];
   prepared?: string;
   handoff?: {target: string; since: string};
+  hold?: {mainReason: string | null};
 };
 
 export function readControllerSelection(file: string): ControllerSelection | null {
@@ -73,7 +77,7 @@ export function selectController(refs: Refs, previous: ControllerSelection | nul
 function recordFailure(state: ControllerSelection, reason: string): ControllerSelection {
   const failures = Math.min(state.failures + 1, CONTROLLER_FAILURES);
   return {...state, ready: false, stable: false, failures, reason,
-    commit: failures === CONTROLLER_FAILURES ? state.rescue : state.commit,
+    commit: failures === CONTROLLER_FAILURES ? null : state.commit,
     rejected: failures === CONTROLLER_FAILURES ? [...new Set([...state.rejected, state.main])] : state.rejected};
 }
 
@@ -125,6 +129,8 @@ export function controllerChild(now: () => number) {
 
 type SupervisorEffects = {
   refs: () => Refs;
+  stateHeader: () => StateHeader;
+  supportedStateVersion: (commit: string) => number | null;
   update: (target: string) => boolean;
   updateTarget: (state: ControllerSelection, refs: Refs) => string | null;
   lockTree: () => (() => void) | null;
@@ -134,38 +140,131 @@ type SupervisorEffects = {
   save: (selection: ControllerSelection) => void;
   now: () => number;
   wallNow: () => number;
-  wait: () => Promise<void>;
+  wait: (milliseconds?: number) => Promise<void>;
   log: (line: string) => void;
   stopping: () => boolean;
 };
 
+export function supportedStateVersion(git: Git, commit: string): number | null {
+  const blob = git.try(["cat-file", "blob", `${commit}:${stateSource}`]);
+  if (blob.status !== 0) return null;
+  const declarations = [...blob.stdout.matchAll(/^(?:export )?const STATE_VERSION = ([1-9][0-9]*);\r?$/gm)];
+  // The v2 reader used a literal guard before it had a version declaration.
+  const literalGuards = [...blob.stdout.matchAll(/^  assertStateVersion\(value,([1-9][0-9]*),source\);\r?$/gm)];
+  const version = Number((declarations[0] ?? literalGuards[0])?.[1]);
+  return declarations.length + literalGuards.length === 1 && Number.isSafeInteger(version) ? version : null;
+}
+
+export function readStateHeader(file: string): number | null {
+  // Match readState's lookup order, including its import of state written before v2.
+  const sources = basename(file) === "state-v2.json" ? [file, join(dirname(file), "state.json")] : [file];
+  for (const source of sources) {
+    let body: string;
+    try { body = readFileSync(source, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const version: unknown = JSON.parse(body)?.version;
+    if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1)
+      throw Error(`${source}: invalid state version ${String(version)}`);
+    return version;
+  }
+  return null;
+}
+
+function incompatible(fx: SupervisorEffects, commit: string, header: StateHeader): string | null {
+  if ("error" in header) return `cannot read the full-check state header: ${header.error}`;
+  const supported = fx.supportedStateVersion(commit);
+  if (supported === null) return "has unknown state schema capability (no unique state version declaration or reader guard)";
+  if (header.version !== null && header.version > supported)
+    return `cannot read persisted state v${header.version} (supports through v${supported})`;
+  return null;
+}
+
+function compatibleUpdate(fx: SupervisorEffects, state: ControllerSelection, refs: Refs, header?: StateHeader): string | null {
+  const target = fx.updateTarget(state, refs);
+  return target && !incompatible(fx, target, header ?? fx.stateHeader()) ? target : null;
+}
+
 export async function followMain(fx: SupervisorEffects, state: ControllerSelection | null): Promise<boolean> {
   let unlock: (() => void) | null = null;
+  let lastHoldReason = state?.hold ? state.reason : null;
+  let backoff: {key: string; delay: number} | null = null;
+  const waitAfterAttempt = (selection: ControllerSelection, refs: Refs, header?: StateHeader) => {
+    if (!selection.hold) return fx.wait();
+    header ??= fx.stateHeader();
+    const key = JSON.stringify([refs.main, refs.verified, header]);
+    const delay = backoff?.key === key ? Math.min(backoff.delay * 2, MAX_HOLD_MS) : 2 * POLL_MS;
+    backoff = {key, delay};
+    return fx.wait(delay);
+  };
+
+  function holdFallback(selection: ControllerSelection, why: string): ControllerSelection {
+    const mainReason = selection.hold ? selection.hold.mainReason : selection.reason;
+    const fallback = selection.commit ? `verified fallback ${selection.commit} ${why}` : "verified fallback unavailable";
+    const reason = `held: main ${selection.main} ${mainReason ?? "unavailable"}; ${fallback}`;
+    if (reason !== lastHoldReason) fx.log(reason);
+    lastHoldReason = reason;
+    const held = {...selection, ready: false, commit: null, reason, hold: {mainReason}, handoff: undefined};
+    fx.save(held);
+    return held;
+  }
+
+  function controllerFailed(selection: ControllerSelection, reason: string, beforeReady: boolean): ControllerSelection {
+    const onMain = selection.commit === selection.main;
+    if (!onMain && beforeReady) return holdFallback(selection, reason);
+    fx.log(`controller ${selection.commit}: ${reason}`);
+    const failed = onMain ? recordFailure(selection, reason) : {...selection, ready: false};
+    if (onMain && failed.failures === CONTROLLER_FAILURES) {
+      const current = fx.refs();
+      if (current.main === failed.main) {
+        const fallback = selectController(current, failed);
+        const refusal = fallback.commit ? incompatible(fx, fallback.commit, fx.stateHeader()) : "";
+        if (refusal !== null) return holdFallback(fallback, refusal);
+        failed.rescue = fallback.rescue;
+      }
+    }
+    fx.save(failed);
+    return failed;
+  }
+
   try {
     supervise: while (!fx.stopping()) {
       const refs = fx.refs();
       state = {...selectController(refs, state), ready: false};
       let child: Running | undefined;
       const {commit} = state;
-      const update = fx.updateTarget(state, refs);
-      const checkout = commit && fx.needsCheckout(commit);
+      const header = state.failures >= CONTROLLER_FAILURES ? fx.stateHeader() : undefined;
+      if (!header) {
+        backoff = null;
+        lastHoldReason = null;
+      }
+      const update = compatibleUpdate(fx, state, refs, header);
+      const refusal = header && commit ? incompatible(fx, commit, header) : null;
+      const checkout = commit && !refusal && fx.needsCheckout(commit);
       if (update || checkout) unlock ??= fx.lockTree();
       if (checkout && !unlock) { await fx.wait(); continue; }
       try {
         if (update && unlock && fx.update(update)) return true;
         delete state.handoff;
-        if (commit) {
+        if (refusal || !commit) state = holdFallback(state, refusal ?? "");
+        else {
           try {
             fx.prepare(commit);
             if (fx.refs().main !== state.main || fx.stopping()) continue;
+            if (state.hold) state = {...state, reason: state.hold.mainReason, hold: undefined};
             fx.save(state);
             child = fx.start();
           } catch (error) {
-            state = controllerFailed(fx, state, `failed to start: ${String(error)}`);
+            state = controllerFailed(state, `failed to start: ${String(error)}`, true);
           }
-        } else fx.save(state);
+        }
       } finally { unlock?.(); unlock = null; }
-      if (!child) { await fx.wait(); continue; }
+      if (!child) {
+        await waitAfterAttempt(state, refs, header);
+        continue;
+      }
 
       const start = fx.now();
       let stable = false;
@@ -173,7 +272,7 @@ export async function followMain(fx: SupervisorEffects, state: ControllerSelecti
         const exit = await child.poll();
         if (fx.stopping()) return false;
         const current = fx.refs();
-        const update = fx.updateTarget(state, current);
+        const update = compatibleUpdate(fx, state, current);
         const next = selectController(current, state);
         const target: string | null = current.main !== state.main ? current.main : update;
         if (target && state.handoff?.target !== target) {
@@ -182,6 +281,10 @@ export async function followMain(fx: SupervisorEffects, state: ControllerSelecti
           fx.save(state);
         }
         const ready = child.ready();
+        if (ready !== null) {
+          backoff = null;
+          lastHoldReason = null;
+        }
         if (exit === null && target && ready !== null && child.handoff) {
           const needsLock = update || (next.commit && fx.needsCheckout(next.commit));
           if (!needsLock || (unlock = fx.lockTree())) {
@@ -198,29 +301,23 @@ export async function followMain(fx: SupervisorEffects, state: ControllerSelecti
           fx.save(state);
         }
         if (exit !== null) {
-          if (child.handoff || exit !== "exit 0") state = controllerFailed(fx, state, `${ready === null ? "failed to start" : "crashed"}: ${exit}`);
+          if (child.handoff || exit !== "exit 0" || (header && ready === null))
+            state = controllerFailed(state, `${ready === null ? "failed to start" : "crashed"}: ${exit}`, ready === null);
           break;
         }
         if (ready === null && fx.now() - start >= STARTUP_MS) {
           child.stop();
           await child.closed;
-          state = controllerFailed(fx, state, "failed to start: readiness timed out");
+          state = controllerFailed(state, "failed to start: readiness timed out", true);
           break;
         }
         if (!state.ready && ready !== null) fx.save(state = {...state, ready: true});
       }
-      await fx.wait();
+      await waitAfterAttempt(state, refs, header);
     }
     return false;
   }
   finally { unlock?.(); }
-}
-
-function controllerFailed(fx: SupervisorEffects, state: ControllerSelection, reason: string): ControllerSelection {
-  fx.log(`controller ${state.commit}: ${reason}`);
-  const failed = state.commit === state.main ? recordFailure(state, reason) : {...state, ready: false};
-  fx.save(failed);
-  return failed;
 }
 
 export function newerSupervisor(git: Git, verified: string | null, blocked: readonly string[]): string | null {
@@ -261,6 +358,11 @@ export async function runSupervisor(layout: Layout, root: string, args: readonly
   };
   const fx: SupervisorEffects = {
     refs,
+    stateHeader: () => {
+      try { return {version: readStateHeader(layout.state)}; }
+      catch (error) { return {error: String(error)}; }
+    },
+    supportedStateVersion: commit => supportedStateVersion(git, commit),
     updateTarget: (state, current) => {
       const verified = current.verified;
       if (verified === refused || (verified === state.main && !state.stable)) return null;
@@ -302,7 +404,7 @@ export async function runSupervisor(layout: Layout, root: string, args: readonly
       return started;
     },
     save: selection => versionedRecord(layout.controllerReceipt, 1, {...selection, prepared}),
-    now, wallNow, wait: () => new Promise(resolve => setTimeout(resolve, POLL_MS)), log, stopping: () => stopping,
+    now, wallNow, wait: (milliseconds = POLL_MS) => new Promise(resolve => setTimeout(resolve, milliseconds)), log, stopping: () => stopping,
   };
   let update: boolean;
   try {

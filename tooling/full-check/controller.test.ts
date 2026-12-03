@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {existsSync} from "node:fs";
+import {existsSync, readFileSync} from "node:fs";
 import {test} from "node:test";
 import {fileURLToPath} from "node:url";
 import {generatedJavaScript} from "../gate/generated-javascript.ts";
@@ -7,7 +7,7 @@ import {versionedRecord} from "../gate/state-file.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {spawnTest, waitFor} from "../gate/test-wait.ts";
 import {scratchRepo} from "../landing/scratch-repo.ts";
-import {admitController, CONTROLLER_FAILURES, controllerChild, followMain, newerSupervisor, selectController, STABLE_MS, type ControllerSelection} from "./controller.ts";
+import {admitController, CONTROLLER_FAILURES, controllerChild, followMain, newerSupervisor, readStateHeader, selectController, STABLE_MS, supportedStateVersion, type ControllerSelection} from "./controller.ts";
 import {Git} from "./git.ts";
 import {layout} from "./layout.ts";
 import {newMeasurement, RUN_LIFECYCLE_FLOOR_S} from "./measure.ts";
@@ -15,6 +15,8 @@ import {fullCheckStatus, statusText} from "./service.ts";
 import {emptyState, readState, writeState} from "./state.ts";
 
 const GOOD = "a".repeat(40), BAD = "b".repeat(40), NEXT = "c".repeat(40);
+const stateVersion = emptyState().version;
+const v2ReaderGuard = "  assertStateVersion(value,2,source);\n";
 type Effects = Parameters<typeof followMain>[0];
 
 function fixture() {
@@ -22,6 +24,8 @@ function fixture() {
   const receipts: ControllerSelection[] = [], prepared: string[] = [];
   const fx: Effects = {
     refs: () => refs,
+    stateHeader: () => ({version: stateVersion}),
+    supportedStateVersion: () => stateVersion,
     update: () => assert.fail("unexpected supervisor update"),
     updateTarget: () => null,
     lockTree: () => () => {},
@@ -74,6 +78,141 @@ for (const crash of [false, true]) test(`main ${crash ? "crash loops" : "fails t
   assert.equal(receipts.at(-1)?.rescue, GOOD, "verified can have advanced onto the rejected main");
 });
 
+for (const advance of ["main", "verified", null]) test(
+  advance ? `the supervisor holds an incompatible verified fallback until ${advance} advances`
+    : "the historical v2 reader can run as fallback with persisted v2 state",
+  async t => {
+    const repo = scratchRepo(t, "supervisor-state-schema"), paths = layout(repo.dir);
+    const stateSource = "tooling/full-check/state.ts";
+    const unknown = repo.git(["rev-parse", "HEAD"]);
+    const legacy = repo.commit({[stateSource]: v2ReaderGuard}, "historical v2 reader");
+    const v3Source = readFileSync(new URL("./state.ts", import.meta.url), "utf8");
+    const current = repo.commit({[stateSource]: v3Source}, "current reader");
+    const ambiguous = repo.commit({[stateSource]: v3Source + v2ReaderGuard}, "ambiguous reader capability");
+    const git = new Git(repo.root, repo.env);
+    assert.equal(supportedStateVersion(git, unknown), null);
+    assert.equal(supportedStateVersion(git, legacy), 2);
+    assert.equal(supportedStateVersion(git, current), stateVersion);
+    assert.equal(supportedStateVersion(git, ambiguous), null);
+    if (advance) writeState(paths.state, emptyState());
+    else versionedRecord(paths.state, 2, {...emptyState(), version: 2});
+
+    const {fx, receipts, prepared, move, stop} = fixture();
+    const logs: string[] = [], delays: Array<number | undefined> = [], starts: string[] = [];
+    const recovery = advance === "main" ? NEXT : advance === "verified" ? current : legacy;
+    let recoveries = 0;
+    let updateAttempts = 0;
+    move(BAD, legacy);
+    fx.stateHeader = () => ({version: readStateHeader(paths.state)});
+    fx.supportedStateVersion = commit => supportedStateVersion(git, commit);
+    fx.updateTarget = (_state, refs) => advance && refs.verified === legacy ? legacy : null;
+    fx.update = () => { updateAttempts++; return false; };
+    fx.log = line => { logs.push(line); };
+    fx.wait = async delay => {
+      delays.push(delay);
+      assert.ok(delays.length <= (advance === "verified" ? 11 : 10), "the supervisor did not recover after the ref changed");
+      if (delays.length === 10) {
+        if (advance === "main") move(recovery, legacy);
+        if (advance === "verified") move(BAD, recovery);
+      }
+    };
+    fx.start = () => {
+      const commit = prepared.at(-1)!;
+      starts.push(commit);
+      const failsBeforeReady = commit === recovery && ++recoveries === 1 && advance === "verified";
+      let polls = 0;
+      return {closed: Promise.resolve("exit 1"), ready: () => failsBeforeReady || (advance && commit === legacy) ? null : 0, stop: () => {},
+        poll: async () => {
+          if (commit !== recovery || failsBeforeReady) return "exit 1";
+          if (++polls === 2) stop();
+          return null;
+        }};
+    };
+
+    await followMain(fx, null);
+    const retriedRecovery = advance === "verified" ? [recovery] : [];
+    assert.deepEqual(starts, [BAD, BAD, BAD, recovery, ...retriedRecovery], "the refusing fallback never starts");
+    assert.equal(receipts.at(-1)?.commit, recovery);
+    assert.equal(receipts.at(-1)?.ready, true);
+    assert.equal(receipts.at(-1)?.hold, undefined);
+    const holds = logs.filter(line => line.startsWith("held:"));
+    if (!advance) {
+      assert.deepEqual(holds, []);
+      assert.deepEqual(delays, [undefined, undefined, undefined]);
+      return;
+    }
+
+    assert.equal(updateAttempts, 0, "an incompatible revision cannot replace the supervisor");
+    const reason = `held: main ${BAD} crashed: exit 1; verified fallback ${legacy} cannot read persisted state v${stateVersion} (supports through v2)`;
+    const rejected = receipts.find(row => row.failures === CONTROLLER_FAILURES)!;
+    assert.equal(rejected.commit, null, "the first rejected receipt holds the incompatible fallback");
+    assert.equal(rejected.reason, reason);
+    assert.equal(rejected.ready, false);
+    assert.equal(rejected.hold?.mainReason, "crashed: exit 1");
+    const retriedDelay = advance === "verified" ? [10_000] : [];
+    assert.deepEqual(delays, [undefined, undefined, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000, 60_000, 60_000, ...retriedDelay]);
+    if (advance === "verified") {
+      const launch = receipts.find(row => row.commit === recovery)!;
+      assert.equal(launch.ready, false);
+      assert.equal(launch.hold, undefined);
+      assert.equal(launch.reason, "crashed: exit 1", "the launch receipt names main's failure");
+      assert.deepEqual(holds, [reason, `held: main ${BAD} crashed: exit 1; verified fallback ${recovery} failed to start: exit 1`]);
+    } else assert.deepEqual(holds, [reason]);
+    const status = fullCheckStatus(emptyState(), {
+      main: BAD, verified: legacy, unverified: [], landedAt: () => assert.fail("no landing time"),
+      controller: null, count: null, selection: rejected, now: new Date(0),
+    });
+    assert.ok(statusText(status).split("\n")[0]?.includes(reason));
+  },
+);
+
+for (const timedOut of [false, true]) test(`a fallback that ${timedOut ? "times out" : "exits"} before ready backs off until inputs change`, async () => {
+  const {fx, receipts, prepared, move, time, stop} = fixture();
+  const replacementMain = "d".repeat(40);
+  const logs: string[] = [], delays: number[] = [];
+  let version: number = stateVersion;
+  fx.stateHeader = () => ({version});
+  fx.log = line => { logs.push(line); };
+  fx.wait = async delay => {
+    assert.ok(prepared.length <= 16, "the fallback kept restarting");
+    if (delay === undefined) return;
+    delays.push(delay);
+    if (delays.length === 5) version--;
+    if (delays.length === 7) move(BAD, NEXT);
+    if (delays.length === 9) move(replacementMain, NEXT);
+    if (delays.length === 10) stop();
+  };
+  fx.start = () => {
+    const onMain = [BAD, replacementMain].includes(prepared.at(-1)!);
+    const closed = Promise.withResolvers<string>();
+    return {
+      closed: closed.promise, ready: () => onMain ? fx.now() : null, stop: () => closed.resolve("signal SIGTERM"),
+      poll: async () => {
+        if (onMain || !timedOut) {
+          closed.resolve("exit 1");
+          return closed.promise;
+        }
+        time(120_000);
+        return null;
+      },
+    };
+  };
+
+  await followMain(fx, null);
+  assert.deepEqual(delays, [10_000, 20_000, 40_000, 60_000, 60_000, 10_000, 20_000, 10_000, 20_000, 10_000]);
+  assert.deepEqual(prepared, [
+    BAD, BAD, BAD, GOOD, GOOD, GOOD, GOOD, GOOD, GOOD, GOOD, NEXT, NEXT,
+    replacementMain, replacementMain, replacementMain, NEXT,
+  ]);
+  const failure = timedOut ? "readiness timed out" : "exit 1";
+  assert.deepEqual(logs.filter(line => line.startsWith("held:")), [
+    `held: main ${BAD} crashed: exit 1; verified fallback ${GOOD} failed to start: ${failure}`,
+    `held: main ${BAD} crashed: exit 1; verified fallback ${NEXT} failed to start: ${failure}`,
+    `held: main ${replacementMain} crashed: exit 1; verified fallback ${NEXT} failed to start: ${failure}`,
+  ]);
+  assert.equal(receipts.at(-1)?.commit, null);
+});
+
 test("a stable controller clears earlier crashes before the next unexpected exit", async () => {
   const {fx, receipts, prepared, time, stop} = fixture();
   let attempts = 0;
@@ -96,7 +235,10 @@ test("a stable controller clears earlier crashes before the next unexpected exit
 test("verified replaces the supervisor after the controller closes, with its measurement still in flight", async t => {
   const repo = scratchRepo(t, "supervisor-update"), boot = repo.git(["rev-parse", "HEAD"]);
   const legacy = repo.commit({"README.md": "legacy"}, "verified before the supervisor");
-  const newer = repo.commit({"tooling/full-check/controller.ts": "// supervisor entry"}, "new supervisor");
+  const newer = repo.commit({
+    "tooling/full-check/controller.ts": "// supervisor entry",
+    "tooling/full-check/state.ts": readFileSync(new URL("./state.ts", import.meta.url), "utf8"),
+  }, "new supervisor");
   const installed = layout(repo.dir), git = new Git(installed.controller, repo.env);
   repo.git(["worktree", "add", "--detach", installed.controller, boot]);
   assert.equal(newerSupervisor(git, legacy, []), null);
@@ -110,6 +252,8 @@ test("verified replaces the supervisor after the controller closes, with its mea
   }), owner: "core" as const};
   state.measurement = measurement;
   writeState(installed.state, state);
+  fx.stateHeader = () => ({version: readStateHeader(installed.state)});
+  fx.supportedStateVersion = commit => supportedStateVersion(git, commit);
   fx.updateTarget = (state, refs) => newerSupervisor(git, refs.verified, state.rejected);
   fx.start = () => {
     childAlive = true;
