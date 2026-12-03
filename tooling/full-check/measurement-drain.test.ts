@@ -20,7 +20,7 @@ import {candidateEnvironmentFixture} from './run-environment-fixture.ts';
 import {layout} from './state.ts';
 import {MEASUREMENT_HOLD,MEASUREMENT_INTERRUPTION,readMeasurementProgress} from './measure-command.ts';
 import {lineView} from '../gate/live-admission.ts';
-import {historyFile,readCostHistory} from '../gate/step-scheduling.ts';
+import {historyFile,readCostHistory,writeCostHistory} from '../gate/step-scheduling.ts';
 import {OOM_SCORE,oomScoreProperty,RANK_SLICES,type Priority} from '../gate/ranks.ts';
 
 for(const target of ['controller','scope'] as const)test(`a named ${target} stop interrupts an active synchronous pinned measurement`,async t=>{
@@ -110,16 +110,35 @@ runAsCommand(import.meta.url,async()=>{
   }
 });
 
-function measureCommand(run:string,env:NodeJS.ProcessEnv,payload:readonly string[],rank:Priority='agent',parentRank?:Priority){
+function measureCommand(run:string,env:NodeJS.ProcessEnv,payload:readonly string[],rank:Priority='agent',parentRank?:Priority,
+  history:string|null=env.NTS_GATE_COSTS_DIR!){
   const slice=newToolingSlice(true,env,rank);mkdirSync(run);
+  mkdirSync(env.NTS_GATE_COSTS_DIR!,{recursive:true});
   const command=fileURLToPath(new URL('./measure-command.ts',import.meta.url));
   // The user manager starts a service with its own environment.
   const setenv=Object.entries(env).flatMap(([name,value])=>value===undefined?[]:[`--setenv=${name}=${value}`]);
   return spawnTestUnit(['--wait','--pipe','--collect','--unit=nts-test-measure-exit-'+randomUUID(),...toolingSliceArgs(env,parentRank??rank),
     ...(parentRank===undefined?[]:[`--property=${oomScoreProperty(parentRank)}`]),
     '--property=LimitCORE=0',...setenv,
-    '--',process.execPath,command,'60','none','none',run,slice,rank,'full-check-drain',...payload],{env});
+    '--',process.execPath,command,'60','none','none',run,slice,rank,'full-check-drain',
+    ...(history===null?[]:[`--history=${history}`]),...payload],{env});
 }
+
+test('a measurement requires an explicit, existing history directory before starting the scope',t=>{
+  const root=testScratch(t,'measurement-missing-history');
+  const env=fixtureEnvironment(t,ownMemory(join(root,'machine')));
+  const missing=join(root,'missing-history');
+  for(const [name,history,reason] of [
+    ['omitted',null,'full check full-check-drain: missing or invalid --history'],
+    ['missing',missing,`full check full-check-drain scheduling history ${missing}: directory unavailable`],
+  ] as const){
+    const result=measureCommand(join(root,name),env,['sh','-c','printf "scope ran"'],'agent',undefined,history);
+    assert.equal(result.status,1,result.stderr);
+    assert.ok(result.stderr.includes(reason),result.stderr);
+    assert.equal(result.stdout,'');
+    assert.equal(readMeasurementProgress(join(root,name)),null);
+  }
+});
 
 for(const rank of ['full-check','culprit-search'] as const)test(`a rooted ${rank} measurement places the scope at its destination's OOM rank`,t=>{
   const root=testScratch(t,'measurement-oom'),env=fixtureEnvironment(t,{...ownMemory(join(root,'machine')),NTS_TOOLING_SLICE:undefined});
@@ -162,6 +181,9 @@ test('a measured run is one started job of the machine line under its kind, meas
   const root=testScratch(t,'measurement-registered'),{slice: parent}=fixtureToolingSlice(t);
   const memory=ownMemory(join(root,'machine'),{resident:{kind:'live'}});
   const env=fixtureEnvironment(t,{...memory,NTS_TOOLING_SLICE:parent});
+  const history=join(root,'selected-history'), file=historyFile({NTS_GATE_COSTS_DIR:history});
+  const key='full-check-drain', previousPeak=192*2**20;
+  assert.equal(writeCostHistory(file,{jobs:[{key,peak:previousPeak}]}),undefined);
   // The run prints the register while it runs, then holds 96 MiB until its
   // sampler has published that it saw them beside its entry.
   const hold=join(root,'hold.mjs');
@@ -173,15 +195,16 @@ const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;
 const done=()=>{if(sampled()){watch.close();process.exitCode=0;}};
 const watch=fs.watch(dir,done);done();
 `));
-  const run=join(root,'run'),result=measureCommand(run,env,[process.execPath,hold]);
+  const run=join(root,'run'),result=measureCommand(run,env,[process.execPath,hold],'agent',undefined,history);
   assert.equal(result.status,0,result.stderr);
   const entries=result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.equal(entries.length,1,result.stdout);
   const [entry]=entries;
-  assert.deepEqual([entry.key,entry.rank,entry.what],['full-check-drain','agent',`full check run ${run}`]);
+  assert.deepEqual([entry.key,entry.rank,entry.what,entry.peakBytes],[key,'agent',`full check run ${run}`,previousPeak]);
   assert.match(entry.measure.cgroup,/\/nts-[^/]+\.slice$/,'measured as its slice once the slice exists');
   assert.deepEqual(lineView(memory.NTS_MEMORY_LEDGER).started,[],'the run left the register when it ended');
-  const kept=readCostHistory(historyFile(memory)).jobs.get('full-check-drain');
-  assert.equal(kept?.observations.length,1,result.stderr);
-  assert.ok(kept!.observations[0]!.peak>=96*2**20,JSON.stringify(kept));
+  const kept=readCostHistory(file).jobs.get(key);
+  assert.equal(kept?.observations.length,2,result.stderr);
+  assert.ok(kept!.observations[1]!.peak>=96*2**20,JSON.stringify(kept));
+  assert.equal(readCostHistory(historyFile(memory)).jobs.has(key),false);
 });

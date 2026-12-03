@@ -5,7 +5,7 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { NATIVE_COUNT_PROTOCOL, PLATFORM_PROGRAMS, PLATFORMS_UNRUN_OK, unrunPlatforms, type UnrunPolicy } from "../gate/verdict-policy.ts";
@@ -14,7 +14,8 @@ import type { Layout, RunRecord } from "./state.ts";
 import {readStepBaseline} from "../gate/step-time.ts";
 import { newToolingSlice, toolingSlice } from "../gate/tooling-slice.ts";
 import { MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, readMeasurementProgress, runKey, runLedger, type RunBounds } from "./measure-command.ts";
-import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
+import { HOST_OBSERVATION_ENVIRONMENT, hostObservations, type HostObservations } from "../gate/host-observations.ts";
+import { historyFile } from "../gate/step-scheduling.ts";
 import {nodePin} from "../bootstrap/node.ts";
 import {hostTool, nodeToolchain} from "../gate/toolchain.ts";
 import {candidateCommand} from '../landing/candidate-environment.ts';
@@ -708,12 +709,25 @@ export function pinnedGate(layout: Layout, controller: string, log: (line: strin
         + `${bounds.cpu_s === null ? "no CPU bound (no measured basis)" : `CPU ${bounds.cpu_s} cpu-s`}; at the ${placed} rank; logs ${run}`);
       const countArguments = countMode?.kind === "probe" ? ["--count-probe", join(controller, COUNT_PROBE_ENTRY), countMode.snapshot]
         : countMode?.kind === "seed" ? ["--count-seed"] : [];
+      // The supervisor admits the run before the candidate reads its request.
+      // Pinned setup has already created the request's target.
+      const history = dirname(historyFile(owned));
+      try { mkdirSync(history); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !statSync(history, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new Error(`full check ${label} scheduling history ${history}: ${String(error)}`);
+        }
+      }
+      const observations = Object.fromEntries(HOST_OBSERVATION_ENVIRONMENT
+        .filter(name => name !== "NTS_GATE_COSTS_DIR" && options.owned?.[name] !== undefined)
+        .map(name => [name, options.owned?.[name]]));
+      const grants = Object.keys(observations).length ? [`--observations=${JSON.stringify(observations)}`] : [];
       return candidateCommand(selected.node, {
         tree: layout.tree, run, owned: { ...ranked, NTS_TOOLING_SLICE: slice, ...(toolingFiles ? { NTS_TOOLING_FILES: toolingFiles } : {}),
           ...countEnvironment, ...inventoryEnvironment }, standalone: true,
         command: ['sh', pinned, '--environment-ready', ...countArguments, commit],
       }, launcher, { output: out, treeLock: lock.fd, supervisor: [selected.node, measure, String(bounds.stall_s), bounds.lifecycle_s === null ? "none" : String(bounds.lifecycle_s),
-        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label)] });
+        bounds.cpu_s === null ? "none" : String(bounds.cpu_s), run, slice, placed, runKey(label), `--history=${history}`, ...grants] });
       });
     } finally {
       // After the run, still under the gate-tree lock its builds ran in:

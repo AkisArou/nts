@@ -52,7 +52,7 @@ import {registerCommandCloser,runAsCommand} from "../differential/command-entry/
 // `service.ts --status`.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 
@@ -63,6 +63,7 @@ import { HOST_OBSERVATIONS, hostObservations } from "../gate/host-observations.t
 import { FIXTURE_ENVIRONMENT } from "../gate/cache-environment.ts";
 import { durableBytes } from "../gate/durable-record.ts";
 import { candidateExitReceipt } from "../landing/candidate-environment.ts";
+import { launcherEnvironment } from "../landing/run.ts";
 import { HostStateError } from "../gate/host-state.ts";
 import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { admitLive, alive, leaveStarted, LINE_DIR, LINE_ENV, lineWait, processIdentity, writeStarted, type LineWait, type ProcessIdentity } from "../gate/live-admission.ts";
@@ -243,12 +244,15 @@ export const runKey = (label: string): string => {
   return key;
 };
 
-async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, key: string, command: string[]): Promise<number> {
+async function measure(bounds: RunBounds, run: string, slice: string, rank: Priority, key: string, history: string,
+  observations: NodeJS.ProcessEnv, command: string[]): Promise<number> {
   if (!toolingSlice({ NTS_TOOLING_SLICE: slice }) || !isAbsolute(run) || !validBounds(bounds) || !PRIORITIES.includes(rank) || !KEY.test(key) || !command.length) {
     throw new Error("a full-check measurement needs a run, its own slice, positive bounds, a rank and a key");
   }
   const unit = `nts-full-check-measure-${randomUUID()}`;
-  const env = process.env, host = hostObservations(env);
+  const env = { ...launcherEnvironment(), ...observations }, host = hostObservations(env);
+  // Keep the supervisor's grants out of the candidate's launcher environment.
+  const historyEnv = { NTS_GATE_COSTS_DIR: history };
   // The line this controller admits the run in, and the line the run's own code waits in.
   const ownedLine = env[LINE_ENV];
   if ((env[FIXTURE_ENVIRONMENT] !== undefined || env[HOST_OBSERVATIONS] !== undefined) && !ownedLine) {
@@ -258,7 +262,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
   const writer = processIdentity(process.pid)!;
   // The run as the machine's line counts it once started.
   const what = `full check run ${run}`, id = randomUUID();
-  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, keyPeak(key, env));
+  const entry = startedEntry(id, { key, what }, rank, { tree: process.pid }, keyPeak(key, historyEnv));
   let registered = false, sampler: ReturnType<typeof samplePeak> | undefined;
   const unregister = () => {
     let peak = 0;
@@ -271,7 +275,7 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
     sampler = undefined;
     if (registered) { registered = false; leaveStarted(line, id); }
     if (peak <= 0) return;
-    const warning = recordJobPeak(key, peak, env);
+    const warning = recordJobPeak(key, peak, historyEnv);
     if (warning) console.error(`memory: ${key}'s peak is not in its history: ${warning}`);
   };
   const publish = (file: string, reason: string): boolean => {
@@ -477,8 +481,16 @@ async function measure(bounds: RunBounds, run: string, slice: string, rank: Prio
 }
 
 runAsCommand(import.meta.url,async()=>{
-  const [, , stall, lifecycle, cpu, run, slice, rank, key, ...command] = process.argv;
+  const [, , stall, lifecycle, cpu, run, slice, rank, key, historyArgument, ...command] = process.argv;
   const optional = (value: string | undefined) => value === "none" ? null : Number(value);
-  try { process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) }, run!, slice!, rank as Priority, key!, command); }
+  try {
+    const history = historyArgument?.startsWith("--history=") ? historyArgument.slice("--history=".length) : "";
+    if (!isAbsolute(history)) throw new Error(`full check ${key}: missing or invalid --history=<absolute directory>`);
+    if (!statSync(history, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`full check ${key} scheduling history ${history}: directory unavailable`);
+    const observations = command[0]?.startsWith("--observations=")
+      ? JSON.parse(command.shift()!.slice("--observations=".length)) as NodeJS.ProcessEnv : {};
+    process.exitCode = await measure({ stall_s: Number(stall), lifecycle_s: optional(lifecycle), cpu_s: optional(cpu) },
+      run!, slice!, rank as Priority, key!, history, observations, command);
+  }
   catch (error) { console.error(error); process.exitCode = 1; }
 });

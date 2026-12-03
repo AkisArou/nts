@@ -484,9 +484,11 @@ runAsCommand(import.meta.url, async () => {
       mkdirSync(run, { recursive: true });
       appendFileSync(join(layout.home, "starts"), commit + "\\n");
       const slice = newToolingSlice(false, p.env, options.rank);
+      mkdirSync(p.memory.NTS_GATE_COSTS_DIR, { recursive: true });
       const invoked = spawnSync(process.execPath, [
         fileURLToPath(new URL(${JSON.stringify(new URL("./measure-command.ts", import.meta.url).href)})),
-        "60", "none", "none", run, slice, options.rank, "full-check-" + label, process.execPath, script, "payload", packet,
+        "60", "none", "none", run, slice, options.rank, "full-check-" + label, "--history=" + p.memory.NTS_GATE_COSTS_DIR,
+        process.execPath, script, "payload", packet,
       ], { env: { ...p.env, ...p.memory }, stdio: "inherit" });
       if (invoked.status === 0) durableRecord(join(run, "summary.json"), {
         identities: { commit }, environment: { canonical: true }, steps: [{ name: "tests", verdict: "PASS" }],

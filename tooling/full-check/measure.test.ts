@@ -13,8 +13,10 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test,type TestContext } from "node:test";
 import {rejectLiveTestEffects,suppliedHost} from "../gate/reject-live-test-effects.ts";
 import { cachedCensusRevert, candidateDiskCapacity, candidateLedger, censusFailureIdentity, fullCheckBound, measurementResult, newMeasurement, pinnedGate, readFailureIdentities, readMeasuredRun, readSummary, RUN_BOUND_FLOOR_S, runDiskCapacity, runMeasurementJob, TOOLING_RAW_LOG, toolingFailureIdentity, verdictOf, type Gate, type MeasurementRequest } from "./measure.ts";
-import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runLedger, type MeasurementProgress } from "./measure-command.ts";
+import { MeasurementBound,measurementFailure,measuring,scopeStatus, MEASUREMENT_HOLD, MEASUREMENT_INTERRUPTION, MEASUREMENT_INTERRUPTED_STATUS, MEASUREMENT_PROGRESS, MEASUREMENT_SETUP_HANG_MS, runKey, runLedger, type MeasurementProgress } from "./measure-command.ts";
 import { admitLive,enterLine, readLine } from "../gate/live-admission.ts";
+import { keyPeak, recordJobPeak } from "../gate/job-admission.ts";
+import { historyFile } from "../gate/step-scheduling.ts";
 import { standalonePolicy } from "../gate/canonical-environment.ts";
 import {EventEmitter} from "node:events";
 import {PassThrough} from "node:stream";
@@ -386,19 +388,23 @@ test("a run that spins after its last step is held at its lifecycle bound, with 
 type ObservedCandidate = {
   ranks?:string[];
   slice?:string;
-  run?:(request:CandidateCommand)=>number|SpawnSyncReturns<string>;
+  run?:(request:CandidateCommand, launcher:NodeJS.ProcessEnv, supervisor:readonly string[])=>number|SpawnSyncReturns<string>;
 };
 
 function spawnResult(status:number|null,stdout="",signal:NodeJS.Signals|null=null):SpawnSyncReturns<string>{
   return {pid:1,status,signal,stdout,stderr:"",output:[null,stdout,""]};
 }
 
-function observedGate(t:TestContext,parentSlice?:string){
-  const repo=observedRepository(t),paths=repo.layout,installed=join(repo.root,"installed"),lines:string[]=[];
-  const launches:{kind:"setup"|"ranks"|"slice-name"|"run";commit:string;node?:string;request?:CandidateCommand;parent?:string;supervisor?:readonly string[]}[]=[];
+function observedGate(t:TestContext,parentSlice?:string, configuration:{bench?:boolean;skipTarget?:boolean;ownHistory?:boolean}={}){
+  const repo=observedRepository(t), installed=join(repo.root,"installed"),lines:string[]=[];
+  const paths=configuration.bench?{...repo.layout,tree:repo.layout.bench,target:repo.layout.benchTarget}:repo.layout;
+  const controller=configuration.bench?paths.controllerRun:repo.dir;
+  mkdirSync(controller,{recursive:true});
+  const owned=configuration.ownHistory?ownMemory(join(repo.root,"observations")):undefined;
+  const launches:{kind:"setup"|"ranks"|"slice-name"|"run";commit:string;node?:string;request?:CandidateCommand;parent?:string;supervisor?:readonly string[];env?:NodeJS.ProcessEnv}[]=[];
   const variants=new Map<string,ObservedCandidate&{node:string}>();
   let at="";
-  const launch=(node:string,args:readonly string[],options:{input?:string;stdio?:unknown[]})=>{
+  const launch=(node:string,args:readonly string[],options:{input?:string;stdio?:unknown[];env?:NodeJS.ProcessEnv})=>{
     if(args[0]==="--version")return spawnResult(0,"v"+node.split("/").at(-3)+"\n");
     const request=JSON.parse(options.input!) as CandidateCommand;
     assert.equal(request.tree,paths.tree);
@@ -407,7 +413,7 @@ function observedGate(t:TestContext,parentSlice?:string){
     if(request.command.includes("--input-type=module")){
       const ranks=request.command[3]?.includes("PRIORITIES")??false;
       const parent=ranks?undefined:(JSON.parse(request.command.at(-2)!) as {NTS_TOOLING_SLICE:string}).NTS_TOOLING_SLICE;
-      launches.push({kind:ranks?"ranks":"slice-name",commit:at,node,request,parent});
+      launches.push({kind:ranks?"ranks":"slice-name",commit:at,node,request,parent,env:options.env});
       const receipt=request.command.at(-1)!;
       mkdirSync(dirname(receipt),{recursive:true});
       const variant=variants.get(at);
@@ -415,9 +421,9 @@ function observedGate(t:TestContext,parentSlice?:string){
         variant?.slice??childSlice(parent,"run"+"a".repeat(32)));
       return spawnResult(0);
     }
-    launches.push({kind:"run",commit:at,node,request,supervisor:args});
+    launches.push({kind:"run",commit:at,node,request,supervisor:args,env:options.env});
     assert.equal(request.command.at(-1),at);
-    const outcome=variants.get(at)?.run?.(request)??0;
+    const outcome=variants.get(at)?.run?.(request,options.env!,args)??0;
     const completed=typeof outcome==="number"?spawnResult(outcome):outcome;
     if(completed.status!==null&&completed.status!==124&&completed.signal===null){
       const selected=request.owned.NTS_GATE_STEPS?.split(" ")??[];
@@ -433,10 +439,11 @@ function observedGate(t:TestContext,parentSlice?:string){
   repo.commands.set("rustup",(_exe,args)=>{assert.deepEqual(args,["override","list"]);return spawnResult(0,"no overrides\n");});
   repo.commands.set("sh",(_exe,args,options)=>{
     at=args[1]!;
-    assert.equal(args[0],join(repo.dir,"tooling/gate/pinned.sh"));
+    assert.equal(args[0],join(controller,"tooling/gate/pinned.sh"));
     assert.equal(options.env?.NTS_GATE_SETUP_ONLY,"1");
     assert.equal(typeof options.stdio?.[8],"number");
     launches.push({kind:"setup",commit:at});
+    if(!configuration.skipTarget)mkdirSync(options.env!.CARGO_TARGET_DIR!,{recursive:true});
     for(const module of ["tooling/gate/ranks.ts","tooling/gate/tooling-slice.ts","tooling/gate/run-lifecycle.ts"]){
       mkdirSync(dirname(join(paths.tree,module)),{recursive:true});
       writeFileSync(join(paths.tree,module),"provided");
@@ -444,12 +451,12 @@ function observedGate(t:TestContext,parentSlice?:string){
     return spawnResult(0);
   });
   const host=suppliedHost({machineWidth:()=>24,now:()=>0,wallNow:()=>1_790_000_000_000});
-  const gate=pinnedGate(paths,repo.dir,line=>lines.push(line),{host,nodeInstallations:installed,
+  const gate=pinnedGate(paths,controller,line=>lines.push(line),{host,owned,nodeInstallations:installed,
     pin:(_root,commit)=>variants.get(commit!)!.node,
     env:{HOME:repo.root,CARGO_HOME:join(repo.root,"cargo"),RUSTUP_HOME:join(repo.root,"rustup"),NTS_TOOLING_SLICE:parentSlice},
   });
   return {
-    gate,lines,paths,launches,controller:repo.dir,
+    gate,lines,paths,launches,controller,owned,
     add(version:string,options:ObservedCandidate&{available?:boolean}={}){
       const commit=repo.commit({".tool-versions":"nodejs "+version+"\n"},"candidate "+variants.size);
       variants.set(commit,{node:version,...options});
@@ -527,6 +534,93 @@ test("the full check launches each measured commit with its pin, including histo
     assert.equal(heldGrandchild.reasons.tooling,`Error: measurement slice ${grandchild} must be a direct child of ${parent}`);
     assert.equal(standalone.launches.some(row=>row.commit===tooDeep.commit&&row.kind==="run"),false);
   });
+});
+
+function supervisorHistory(args:readonly string[], launcher:NodeJS.ProcessEnv, controller:string): NodeJS.ProcessEnv {
+  const argument=args[8];
+  // The main control uses the supervisor's old module-relative history.
+  return {NTS_GATE_COSTS_DIR:argument?.startsWith("--history=")
+    ? argument.slice("--history=".length) : dirname(historyFile(launcher,controller))};
+}
+
+test("the nightly bench build persists its peak for the next admission from controller-run",t=>{
+  const f=observedGate(t,undefined,{bench:true});
+  const key=runKey("bench-build"), peak=128*GiB;
+  const first=f.add("99.1.0",{run:(request, launcher, supervisor)=>{
+    const env=supervisorHistory(supervisor,launcher,f.controller);
+    const history=historyFile(env);
+    assert.equal(keyPeak(key,env),null);
+    const warning=recordJobPeak(key,peak,env);
+    assert.equal(warning,undefined,`memory: ${key}'s peak is not in its history ${history}: ${warning}`);
+    assert.equal(history,historyFile(request.owned));
+    return 0;
+  }});
+  const firstRun=f.gate.run(first.commit,["build"],"bench-build");
+  assert.equal(firstRun.verdict,"green",JSON.stringify(firstRun.reasons));
+  const next=f.add("99.1.1",{run:(request, launcher, supervisor)=>{
+    const history=supervisorHistory(supervisor,launcher,f.controller);
+    assert.equal(historyFile(history),historyFile(request.owned));
+    assert.equal(keyPeak(key,history),peak);
+    return 0;
+  }});
+  const nextRun=f.gate.run(next.commit,["build"],"bench-build");
+  assert.equal(nextRun.verdict,"green",JSON.stringify(nextRun.reasons));
+  assert.equal(existsSync(join(f.controller,"target")),false);
+});
+
+test("the history handoff leaves the candidate launcher's environment byte-identical",t=>{
+  const f=observedGate(t,undefined,{bench:true,ownHistory:true});
+  const {commit,node}=f.add("99.1.0");
+  const run=f.gate.run(commit,["build"],"bench-build");
+  assert.equal(run.verdict,"green",JSON.stringify(run.reasons));
+  const supervised=f.launches.find(row=>row.kind==="run")!;
+  const launcher=f.launches.find(row=>row.kind==="slice-name")!.env!;
+  const direct=candidateCommand(node,supervised.request!,launcher,{},(_program,_args,options)=>
+    spawnResult(0,JSON.stringify(options.env)));
+  assert.equal(JSON.stringify(supervised.env),direct.stdout);
+});
+
+test("core, wide and probes admit against the same target history as their candidate", t=>{
+  const f=observedGate(t);
+  const {commit}=f.add("99.1.0",{run:(request, launcher, supervisor)=>{
+    const history=historyFile(supervisorHistory(supervisor,launcher,f.controller));
+    assert.equal(request.owned.CARGO_TARGET_DIR,f.paths.target);
+    assert.equal(history,historyFile(request.owned));
+    assert.ok(existsSync(dirname(history)));
+    return 0;
+  }});
+  for(const label of ["core","wide","core-probe","wide-probe"]){
+    const run=f.gate.run(commit,["build"],label);
+    assert.equal(run.verdict,"green",JSON.stringify(run.reasons));
+  }
+});
+
+test("the supervisor uses the history explicitly owned by its fixture",t=>{
+  const f=observedGate(t,undefined,{ownHistory:true});
+  const {commit}=f.add("99.1.0",{run:(request, launcher, supervisor)=>{
+    assert.equal(request.owned.NTS_GATE_COSTS_DIR,f.owned!.NTS_GATE_COSTS_DIR);
+    assert.equal(historyFile(supervisorHistory(supervisor,launcher,f.controller)),historyFile(request.owned));
+    const observations=JSON.parse(supervisor[9]!.slice("--observations=".length)) as NodeJS.ProcessEnv;
+    assert.equal(observations.NTS_HOST_OBSERVATIONS,f.owned!.NTS_HOST_OBSERVATIONS);
+    assert.equal(observations.NTS_MEMORY_LEDGER,f.owned!.NTS_MEMORY_LEDGER);
+    assert.equal(launcher.NTS_HOST_OBSERVATIONS,undefined);
+    assert.equal(launcher.NTS_MEMORY_LEDGER,undefined);
+    return 0;
+  }});
+  const run=f.gate.run(commit,["build"],"core");
+  assert.equal(run.verdict,"green",JSON.stringify(run.reasons));
+});
+
+test("a missing bench target holds the build by name before starting the supervisor",t=>{
+  const f=observedGate(t,undefined,{bench:true,skipTarget:true});
+  const {commit}=f.add("99.1.0");
+  const run=f.gate.run(commit,["build"],"bench-build");
+  assert.equal(run.verdict,"held");
+  assert.ok(run.reasons.build?.includes(`full check bench-build scheduling history ${join(f.paths.target,"gate-costs")}`),JSON.stringify(run.reasons));
+  assert.match(run.reasons.build!,/ENOENT/);
+  assert.equal(f.launches.some(row=>row.kind==="run"),false);
+  assert.equal(existsSync(f.paths.target),false);
+  assert.equal(existsSync(join(f.controller,"target")),false);
 });
 
 test("after a measured run, still under its gate-tree lock, the full check retains its target's incremental state and the verdict stands",t=>{
