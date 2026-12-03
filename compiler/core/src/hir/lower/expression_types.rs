@@ -720,6 +720,16 @@ impl FuncBuilder<'_> {
                 let Some(argument) = at.checked_sub(1) else {
                     return self.contextual_type(parent, depth + 1);
                 };
+                // Map construction reads the initializer's actual entry layout.
+                // The constructor signature describes an iterable of pairs, but
+                // that type cannot supply a layout for the arrays stored in it.
+                if site.construct
+                    && self
+                        .builtin_global_reference(site.callee)
+                        .is_some_and(|global| global.name == "Map")
+                {
+                    return None;
+                }
                 let signature = self
                     .snapshot
                     .call_targets
