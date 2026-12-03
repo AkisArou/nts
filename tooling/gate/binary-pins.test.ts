@@ -24,7 +24,7 @@ import {fileInput,fixtureInput} from './reader-inputs/main.ts';
 import {scratchRepo} from '../landing/scratch-repo.ts';
 import {linkFixtureInputs} from '../conformance/fixture-workspace.ts';
 import {sourceDigest} from '../bench/source-identity.ts';
-import {benchmarkIdentities} from '../bench/build-records.ts';
+import {benchmarkIdentities} from '../bench/case-inputs.ts';
 import {readSnapshots,type CountVerdict} from '../records/native-counts.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';

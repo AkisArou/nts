@@ -8,7 +8,7 @@ import type {DeltaRow} from '../records/delta.ts';
 const SOURCE_ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 const label=(transition:OutcomeTransition)=>improves(transition)?'improved':'refuses differently';
-import {benchmarkCases,benchmarkIdentities} from './build-records.ts';
+import {benchmarkCases,benchmarkIdentities} from './case-inputs.ts';
 import {compileKey} from './compile-producer.ts';
 import {parseBenchmarkRecord,compareBenchmarkOutcome,mergeBenchmarkRecord,parseBenchmarkOutcome} from './outcomes.ts';
 import {BACKENDS,benchmarkRecord} from '../records/record-paths.ts';
@@ -17,7 +17,7 @@ import {mkdirSync,mkdtempSync} from 'node:fs';
 import {homedir} from 'node:os';
 export type BenchmarkDigests = (root: string, paths: readonly string[]) => Promise<Map<string, { source: string; driver: string }>>;
 
-/** build-records.ts's own identities of these benchmarks, computed in `root`. */
+/** The compile recorder's source and driver identities, computed in `root`. */
 export const benchmarkDigests: BenchmarkDigests = async (root, paths) => {
   const base = process.env.TMPDIR ?? join(homedir(), ".cache/nts/benchmark-records");
   mkdirSync(base, { recursive: true });

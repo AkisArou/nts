@@ -37,7 +37,14 @@
 //     skip` does, and a culprit hidden among skipped candidates is reported as
 //     a range.
 
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { moduleClosure } from "../gate/module-closure.ts";
+import { installationCatalogTrust } from "../inputs/dependency-inputs.ts";
+import { sharedCheckout } from "../landing/git.ts";
 import { NATIVE_COUNTS } from "./counts.ts";
+import type { Git } from "./git.ts";
 
 /** Counts compare candidate artifacts using the controller's measurement code.
  * The other steps test the candidate's own rules, fixtures and tooling. */
@@ -49,9 +56,51 @@ export function probeInstruments(steps: readonly string[], controller: string | 
   };
 }
 
+export type CountInstrument = { files: [path: string, blob: string][]; buildRecipe: string };
+export type CountProbeIdentity = { instrument: CountInstrument; snapshot: string; approvals?: string };
+
+/** Read the declared closure on the controller's pinned source, then identify its committed bytes. */
+export function countInstrumentAt(git: Git, controller: string, source: string): CountInstrument {
+  if (git.run(["-C", source, "rev-parse", "HEAD"]) !== controller)
+    throw Error(`count instrument source ${source} is not at ${controller}`);
+  const dependencyCatalog = existsSync(join(source, "pnpm-lock.yaml"))
+    ? installationCatalogTrust(sharedCheckout(source), source, git.env) : null;
+  const files = moduleClosure(["tooling/bench/native-counts.ts", "tooling/bench/count-driver.ts"],
+    { sourceRoot: source, dependencyCatalog, unavailableInputs: "refuse" });
+  const tree = new Map<string, string>();
+  for (const row of git.output(["ls-tree", "-r", "-z", controller]).split("\0")) {
+    const match = /^\d+ blob ([0-9a-f]+)\t([\s\S]+)$/.exec(row);
+    if (match) tree.set(match[2]!, match[1]!);
+  }
+  return {
+    files: files.map(path => {
+      const blob = tree.get(path);
+      if (!blob) throw Error(`count instrument input ${path} has no blob at ${controller}`);
+      return [path, blob];
+    }),
+    buildRecipe: createHash("sha256").update(git.output(["show", `${controller}:tooling/gate/build.ts`])).digest("hex"),
+  };
+}
+
+/** Hash the pinned instrument's declared inputs in path order. */
+export function countInstrumentKey({ files, buildRecipe }: CountInstrument): string {
+  return JSON.stringify([createHash("sha256").update(JSON.stringify(files)).digest("hex"), buildRecipe]);
+}
+
 /** Native-count verdicts bind the instrument, base and any approval policy. */
-export function countProbeKey(controller: string | undefined, snapshot: string | undefined, approvals?: string) {
-  return JSON.stringify(approvals === undefined ? [controller, snapshot] : [controller, snapshot, approvals]);
+export function countProbeKey(instrument: string, snapshot: string, approvals?: string): string {
+  return JSON.stringify(approvals === undefined ? [instrument, snapshot] : [instrument, snapshot, approvals]);
+}
+
+export function changedCountInputs(before: CountProbeIdentity, after: CountProbeIdentity): string[] {
+  const oldFiles = new Map(before.instrument.files), newFiles = new Map(after.instrument.files);
+  const changed = [...new Set([...oldFiles.keys(), ...newFiles.keys()])].sort().find(path => oldFiles.get(path) !== newFiles.get(path));
+  return [
+    ...(changed ? [`count instrument input ${changed} changed`] : []),
+    ...(before.instrument.buildRecipe !== after.instrument.buildRecipe ? ["count build recipe tooling/gate/build.ts changed"] : []),
+    ...(before.snapshot !== after.snapshot ? ["verified count snapshot changed"] : []),
+    ...(before.approvals !== after.approvals ? ["count approval policy changed"] : []),
+  ];
 }
 
 /** `blocked`: the line could not be built, because `blockedBy`'s revert does not apply; nothing was run. */

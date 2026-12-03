@@ -6,29 +6,27 @@ import {UserManagerError} from "../gate/user-manager.ts";
 import assert,{AssertionError} from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {fileURLToPath} from "node:url";
-import {dataDirectory,fileInput,projectMembers} from "../gate/reader-inputs/main.ts";
+import { fileInput } from "../gate/reader-inputs/main.ts";
 import { closeMemoryRun, memoryRun } from "../census/worker-memory.ts";
 import type { Backend } from "../census/typescript-record.ts";
 import { provenanceOf } from "../conformance/pin.ts";
-import { createFeed, type CaseToken } from "../gate/admission.ts";
 import { admitJob, type JobAdmission, type JobRequest } from "../gate/job-admission.ts";
-import { acquireToken,runWithToken,releaseToken } from "../gate/tokens.mjs";
 import { CommandNotMeasuredError } from "../gate/active-command.ts";
 import { failureIdentityFrame } from "../gate/failure-identity.ts";
 import { ToolingInstrumentError, publishToolingFailure } from "../gate/step-result.ts";
 import { acceptedChange, type TransitionWord } from "../conformance/outcome-transition.ts";
 import { acceptedLine, pendingLine } from "../records/pending.ts";
-import { compileEnvironment, compileKey, observeCompile, projectFor, regularFiles } from "./compile-producer.ts";
+import { compileEnvironment, compileKey, observeCompile, projectFor } from "./compile-producer.ts";
+import { benchmarkCases, benchmarkIdentities } from "./case-inputs.ts";
+import { runCells } from "./run-cells.ts";
 import { benchmarkInventory, benchmarkKey, compareBenchmarkOutcome, mergeBenchmarkRecord, parseBenchmarkOutcome, parseBenchmarkRecord, requireBenchmarkScopes,
   serializeBenchmarkRecord, type BenchmarkOutcome, type BenchmarkRecord, type BenchmarkRow } from "./outcomes.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const CASE_INPUTS=projectMembers(new URL("../../benchmarks/cases/",import.meta.url),"","compiled-program",{member:"case.ts",defaultConfig:"../../tsconfig.fixtures.json",include:"directory"});
-const CASES=relative(ROOT,fileURLToPath(dataDirectory(new URL("../../benchmarks/cases/",import.meta.url))));
 const COMPILE_RECORDS={
   c:fileInput(new URL("../../results/benchmarks/c/outcomes.tsv",import.meta.url)),
   llvm:fileInput(new URL("../../results/benchmarks/llvm/outcomes.tsv",import.meta.url)),
@@ -71,74 +69,6 @@ export function checkCompileRecord(record: BenchmarkRecord, actual: BenchmarkRow
     else if (acceptedChange(change)) result.accepted.push({ row, line: acceptedLine(change, row.path, file, JSON.stringify(before), JSON.stringify(row.outcome)) });
   }
   return result;
-}
-
-/** Every benchmark case: a directory under benchmarks/cases with a case.ts. */
-export function benchmarkCases(root: string, { allowEmpty = false } = {}): string[] {
-  const directory = join(root, CASES);
-  if (allowEmpty && !existsSync(directory)) return [];
-  const paths = readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory() && existsSync(join(directory, entry.name, CASE_INPUTS.member)))
-    .map(entry => `${CASES}/${entry.name}`).sort();
-  assert.ok(allowEmpty || paths.length > 0, "no benchmark cases found; an empty run is not passing"); return paths;
-}
-
-/** Canonical options retain array order and remove checkout-specific prefixes. */
-function compilerIdentityValue(root: string, value: unknown): unknown {
-  if (typeof value === "string" && isAbsolute(value)) {
-    const local = relative(root, value);
-    return local === "" ? "$root" : !local.startsWith("../") && !isAbsolute(local) ? "$root/" + local.split(sep).join("/") : value;
-  }
-  if (Array.isArray(value)) return value.map(entry => compilerIdentityValue(root, entry));
-  if (value !== null && typeof value === "object") return Object.fromEntries(
-    Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, entry]) => [key, compilerIdentityValue(root, entry)]),
-  );
-  return value;
-}
-
-/** Source identity comes from the SDK's resolved options, roots and sources,
- * plus case-local data. Config syntax only selects those inputs. This is identity validation,
- * not a cache: measured modes still execute every selected cell on every run.
- */
-export async function benchmarkIdentities(root: string, paths: string[], scratch: string): Promise<Map<string, string>> {
-  const { API } = await import("typescript/sync");
-  const api = new API({ cwd: root });
-  const identities = new Map<string, string>();
-  try {
-    for (const path of paths) {
-      const config = projectFor(root, path, scratch);
-      const snapshot = api.createSnapshot({ openProjects: [config] });
-      try {
-        const project = snapshot.getConfiguredProject(config);
-        assert.ok(project, `benchmark identity cannot resolve project: ${path}`);
-        const program = project.program;
-        const sources = program.getSourceFileNames();
-        const configs = new Set<string>(program.getConfigFileNames());
-        const options = { ...program.getCompilerOptions() };
-        // This records where options were read, including a generated scratch
-        // config. Resolved options and roots carry its compiler-facing meaning.
-        delete options.configFilePath;
-        assert.ok(sources.includes(join(root, path, "case.ts") as typeof sources[number]), `benchmark identity has no checked entry: ${path}`);
-        // The oracle's call population is not a compile input. An actual
-        // source import still enters through the checked graph above.
-        const data = regularFiles(join(root, path)).filter(file => file !== join(root, path, "case.domains.json") && !configs.has(file));
-        const labelOf = (file: string): string => {
-          const local = relative(root, file);
-          const library = program.getSourceFileMetadata(file)?.isDefaultLibrary;
-          const label = library ? `$typescript/lib/${basename(file)}` : !local.startsWith("../") && !isAbsolute(local) ? local : undefined;
-          assert.ok(label, `benchmark identity has an undeclared external source: ${file}`);
-          return label.split(sep).join("/");
-        };
-        // A config imported by the program remains a source, even though its
-        // role as configuration does not contribute raw bytes.
-        const entries: [string, string][] = [...new Set([...sources, ...data])].map(file => [labelOf(file), hash(readFileSync(file))]);
-        entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-        identities.set(path, hash(JSON.stringify(compilerIdentityValue(root, {
-          version: 2, options, roots: project.parsedCommandLine.fileNames.map(labelOf), files: entries,
-        }))));
-      } finally { snapshot.dispose(); api.clearSourceFileCache(); }
-    }
-  } finally { api.close(); }
-  return identities;
 }
 
 const compileRecordFile=(output:string,backend:Backend)=>join(output,backend,basename(fileURLToPath(COMPILE_RECORDS[backend])));
@@ -193,48 +123,6 @@ export interface CompileCell { path: string; backend: Backend }
 /** The job `lanes` compiles at once are outside a gate: its peak goes to the key's history. */
 export function recordsJob(lanes: number, what: string): JobRequest {
   return { key: "bench-compile-records", what: `${what} (${lanes} lane${lanes === 1 ? "" : "s"})` };
-}
-
-/**
- * Run `cells` (a benchmark case's compile on a backend, or its count) on up
- * to `lanes` at once, taken in their order: each holds one of the gate's
- * tokens while it runs (`token`, tokens.mjs's; none outside a gate). The
- * outcomes come back in the cells' order, whatever order the cells ended in,
- * and `ended` hears each as it ends. The first cell that throws stops the
- * feed: the ones running then end, and it is thrown, so nothing is measured
- * past it, as one at a time.
- */
-export async function runCells<Cell extends { path: string; backend: string }, Outcome>(cells: readonly Cell[], lanes: number, compile: (cell: Cell, lane: number) => Promise<Outcome>,
-  { token = (cell, signal) => acquireToken({ project: cell.path, backend: cell.backend }, signal), ended = () => {} }: {
-    token?: (cell: Cell, signal: AbortSignal) => Promise<(() => void) | null>;
-    ended?: (cell: Cell, outcome: Outcome) => void;
-  } = {}): Promise<Outcome[]> {
-  assert.ok(Number.isSafeInteger(lanes) && lanes >= 1, `compile lanes are a whole number of at least 1, not ${lanes}`);
-  const outcomes: Outcome[] = new Array(cells.length), stop = new AbortController();
-  let failure: { error: unknown } | undefined;
-  const failed = (error: unknown) => { failure ??= { error }; stop.abort(); };
-  const cellToken: CaseToken = (entry, signal) => token(cells[Number(entry)]!, signal);
-  const feed = createFeed(cells.map((_, index) => String(index)), { token: cellToken });
-  const lane = async (index: number) => {
-    for (;;) {
-      let taken: { cell: number; release: () => void } | undefined;
-      await feed.feed({ write: (entry, release) => { taken = { cell: Number(entry), release }; }, end: () => {}, exited: () => failure !== undefined, signal: stop.signal });
-      if (taken === undefined) return;
-      const active=taken;
-      try {
-        const outcome = await runWithToken(active.release,()=>compile(cells[active.cell]!, index));
-        outcomes[taken.cell] = outcome;
-        ended(cells[taken.cell]!, outcome);
-      } catch (error) {
-        failed(error);
-      } finally { await releaseToken(taken.release); }
-    }
-  };
-  // Admission and token-release errors must drain the other lanes too:
-  // callers own sources and output directories for their whole lifetime.
-  await Promise.all(Array.from({ length: Math.min(lanes, cells.length) }, (_, index) => lane(index).catch(failed)));
-  if (failure) throw failure.error;
-  return outcomes;
 }
 
 /**

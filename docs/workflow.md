@@ -3748,9 +3748,14 @@ death; an absent timestamp remains explicit after forced termination.
 - **Culprit count probes use the pinned controller's instrument.** The
   controller supplies the count driver, bands and comparison policy. The
   candidate supplies the compiler, runtime and benchmark sources and runs
-  every other culprit step. Count verdict reuse requires the same controller
-  revision and verified snapshot digest
-  ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03)).
+  every other culprit step. The count probe key binds the declared closure of
+  the count instrument as sorted path and blob pairs, the controller's build
+  recipe digest, the verified snapshot digest and the approval fingerprint.
+  The controller revision identifies the execution. A controller restart
+  with the same inputs can reuse a finished verdict. Compile outcome tables
+  belong to the compile recorder
+  ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03),
+  [reuse](records/notebooks/decisions-log.md#culprit-count-probe-reuse-follows-instrument-inputs-12-03)).
 - **Owner approvals rebase native counts one cell at a time.** A reviewed
   count, identity and evidence binding applies in both the core and its culprit
   probes. Reusing a probe also requires the same approval record and matching

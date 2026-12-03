@@ -36,7 +36,8 @@ import { durableRecord } from "../gate/durable-record.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
 import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, absorbedCountApprovals, checkCountAcceptances, compareCounts, emptyCountComparison, movedRows, readCountAcceptances, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
   type CountAcceptance, type CountApprovalScope, type CountBackend, type CountComparison, type CountIdentity, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
-import { benchmarkCases, benchmarkIdentities, runCells } from "./build-records.ts";
+import { benchmarkCases, benchmarkIdentities } from "./case-inputs.ts";
+import { runCells } from "./run-cells.ts";
 import { COUNT_REPLAY_REQUEST, fixedRepetitions } from "./count-driver.ts";
 import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
 import { sourceDigest } from "./source-identity.ts";

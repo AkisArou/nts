@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { testScratch } from "../gate/test-scratch.ts";
-import { benchmarkCases } from "./build-records.ts";
+import { benchmarkCases } from "./case-inputs.ts";
 import { peakRssProgram, readLaunchMarker } from "./launch-marker.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));

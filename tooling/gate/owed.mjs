@@ -2891,13 +2891,15 @@ export function selfTest(options) {
   if(readDependencyCatalog(trust.dependencyCatalog??null,trust.committedSource?.tree??selectorTree()).state==='current'&&ordinaryOrder[ordinaryPrefixLength]!=='benches')
     return `the LLVM backend does not owe benches immediately after its ordinary prefix with a current catalog: ${order.join(" ")}`;
   // #546 adds production reach for benches and benchmark-identities, and
-  // #1083 for native-counts, which reads the cases through the same recorder.
-  // tooling is reached through the tests' imports of the shared recorder.
+  // #1083 for native-counts, which uses the same benchmark case inputs.
+  // The controller's count probe reaches services-smoke, and the test
+  // imports reach tooling.
+  const caseInputSteps = 'benches benchmark-identities native-counts services-smoke tooling';
   if(trust.dependencyCatalog===null)for(const project of ['benchmarks/cases/node-buffer-alloc-small/tsconfig.json','benchmarks/cases/node-buffer-string-small/tsconfig.json']){
-    const inputs=[...graph.unavailableInputs.values()].filter(row=>row.kind==='installed-package-reach'&&row.reader==='tooling/bench/build-records.ts'
+    const inputs=[...graph.unavailableInputs.values()].filter(row=>row.kind==='installed-package-reach'&&row.reader==='tooling/bench/case-inputs.ts'
       &&row.context.entry==='<entry>'&&row.project===project&&row.reason==='installation catalog is missing');
     const steps=[...new Set(inputs.flatMap(row=>[...row.steps]))].sort();
-    if(steps.join(' ')!=='benches benchmark-identities native-counts tooling')return `missing-catalog unavailable input ${project} read by tooling/bench/build-records.ts forces ${steps.join(' ')||'(nothing)'}; expected exactly the production steps benches and benchmark-identities (#546) and native-counts (#1083), and tooling reached through the tests' imports of the shared recorder`;
+    if(steps.join(' ')!==caseInputSteps)return `missing-catalog unavailable input ${project} read by tooling/bench/case-inputs.ts forces ${steps.join(' ')||'(nothing)'}; expected ${caseInputSteps}`;
   }
   // A step without its question could not say what it asks.
   for (const r of [...RULES, ALWAYS]) for (const st of r.steps) if (!ASKS[st]) return `rule "${r.name}" names gate step "${st}", which ASKS does not describe`;

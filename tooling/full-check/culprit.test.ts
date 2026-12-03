@@ -9,6 +9,7 @@ import {readProfileBaseline} from "../census/profile-refusal-pairs.ts";
 import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
+import {fileURLToPath} from "node:url";
 import { test, type TestContext } from "node:test";
 import {copyModuleClosure} from "../gate/module-closure-fixture.ts";
 import {failureIdentityFrame} from "../gate/failure-identity.ts";
@@ -20,16 +21,46 @@ import {fileInput, fixtureInput} from "../gate/reader-inputs/main.ts";
 import {fixtureEnvironment} from "../gate/test-environment.ts";
 import {testScratch} from "../gate/test-scratch.ts";
 import {spawnTest} from "../gate/test-wait.ts";
-import { aim, aimedAt, bisect, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
+import { aim, aimedAt, bisect, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, probeInstruments, reachesAny, search as searchAtMain, takenOut, type CountProbeIdentity, type Main, type Measure, type Probe, type SearchInput } from "./culprit.ts";
 import { assertFramedSearch, elevenTwentySix, GOOD, STEPS, undeclaredReader, type History } from "./culprit-history-fixture.ts";
+import {Git} from "./git.ts";
 
 test("a culprit's native counts use the controller instrument while tooling tests the candidate", () => {
   const steps = ["tooling", "native-counts", "llvm"];
-  const controller = "a".repeat(40), next = "b".repeat(40);
+  const controller = "a".repeat(40);
   assert.deepEqual(probeInstruments(steps, controller), { candidate: ["tooling", "llvm"], counts: ["native-counts"] });
   assert.deepEqual(probeInstruments(steps, undefined), { candidate: steps, counts: [] });
-  assert.notEqual(countProbeKey(controller, "/verified"), countProbeKey(next, "/verified"));
-  assert.notEqual(countProbeKey(controller, "/verified"), countProbeKey(controller, "/earlier"));
+});
+
+test("the count instrument declares comparison, snapshot and approval inputs independently of compile outcomes", t => {
+  const root = fileURLToPath(new URL("../..", import.meta.url));
+  const git = new Git(root, fixtureEnvironment(t));
+  const instrument = countInstrumentAt(git, git.run(["rev-parse", "HEAD"]), root);
+  const files = new Set(instrument.files.map(([path]) => path));
+  for (const path of ["tooling/bench/native-counts.ts", "tooling/bench/count-driver.ts", "tooling/records/native-counts.ts",
+    "tooling/records/native-count-acceptances.json", "results/benchmarks/count-bands.json"])
+    assert.ok(files.has(path), `count closure is missing ${path}`);
+  for (const backend of ["c", "jvm", "llvm"]) {
+    const path = `results/benchmarks/${backend}/outcomes.tsv`;
+    assert.ok(!files.has(path), `count closure includes compile outcomes at ${path}`);
+  }
+});
+
+test("count keys bind the declared input blobs, recipe, snapshot and approvals", () => {
+  const original: CountProbeIdentity = { instrument: { files: [["a.ts", "first"], ["b.ts", "second"]], buildRecipe: "recipe" },
+    snapshot: "verified", approvals: "approved" };
+  const key = ({ instrument, snapshot, approvals }: CountProbeIdentity) => countProbeKey(countInstrumentKey(instrument), snapshot, approvals);
+  const cases: [CountProbeIdentity, string][] = [
+    [{ ...original, instrument: { ...original.instrument, files: [["b.ts", "changed"]] } }, "count instrument input a.ts changed"],
+    [{ ...original, instrument: { ...original.instrument, buildRecipe: "another recipe" } }, "count build recipe tooling/gate/build.ts changed"],
+    [{ ...original, snapshot: "reseeded" }, "verified count snapshot changed"],
+    [{ ...original, approvals: "new policy" }, "count approval policy changed"],
+  ];
+  assert.deepEqual(changedCountInputs(original, structuredClone(original)), []);
+  for (const [changed, reason] of cases) {
+    assert.notEqual(key(original), key(changed));
+    assert.deepEqual(changedCountInputs(original, changed), [reason]);
+  }
 });
 
 /** Existing histories keep main at their tip unless a control moves it. */

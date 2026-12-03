@@ -7,7 +7,7 @@ import {acceptedChange,improves,type OutcomeTransition} from '../conformance/out
 const SOURCE_ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 const label=(transition:OutcomeTransition)=>improves(transition)?'improved':'refuses differently';
-import {benchmarkCases} from './build-records.ts';
+import {benchmarkCases} from './case-inputs.ts';
 import {BENCH_AGREE_BACKENDS,parseRunRecord,pendingRuns,runsRecord,parseBenchmarkRun,compareBenchmarkRun,mergeRunRecord} from './run-outcomes.ts';
 
 export const runFamily:RecordFamily={

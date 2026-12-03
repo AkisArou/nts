@@ -24,7 +24,7 @@ import { UserBusUnreachableError } from "../gate/user-manager.ts";
 const RECORD_FILE = "results/benchmarks/c/outcomes.tsv";
 
 test("executable-size whole programs enter the ordinary build inventory pending on every backend", async () => {
-  const { benchmarkCases } = await import("./build-records.ts");
+  const { benchmarkCases } = await import("./case-inputs.ts");
   const { benchmarkInventory, parseBenchmarkRecord } = await import("./outcomes.ts");
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const cases = benchmarkCases(root), products = ["size-hello", "size-json", "size-flight-planner"].map(name => "benchmarks/cases/" + name);
@@ -315,7 +315,7 @@ test("recorded compile cells execute every backend and expose outcome movement",
 });
 
 test("case identities cover resolved options, roots, sources and data independently of config syntax and scratch paths", async t => {
-  const { benchmarkIdentities } = await import("./build-records.ts");
+  const { benchmarkIdentities } = await import("./case-inputs.ts");
   const root = testScratch(t, "benchmark-record-identity");
   const a = "benchmarks/cases/control", b = "benchmarks/cases/subject";
   for (const path of [a, b, "benchmarks/common", "scratch-a", "scratch-b"]) mkdirSync(join(root, path), { recursive: true });
@@ -367,7 +367,7 @@ test("case identities cover resolved options, roots, sources and data independen
 });
 
 test("compile cells run on their lanes at once, come back in their order, and stop at the first that throws", async () => {
-  const { runCells } = await import("./build-records.ts");
+  const { runCells } = await import("./run-cells.ts");
   type Outcome = import("./outcomes.ts").BenchmarkOutcome;
   const cells = ["a", "b", "c", "d"].map(name => ({ path: `benchmarks/cases/${name}`, backend: "c" as const }));
   const name = (cell: { path: string }) => cell.path.slice("benchmarks/cases/".length);
@@ -402,7 +402,7 @@ test("compile cells run on their lanes at once, come back in their order, and st
 });
 
 test("a token error stops dispatch and drains an already running cell before returning", async () => {
-  const { runCells } = await import("./build-records.ts");
+  const { runCells } = await import("./run-cells.ts");
   const cells = ["a", "b", "c"].map(path => ({ path, backend: "c" }));
   const started = Promise.withResolvers<void>(), stopped = Promise.withResolvers<void>();
   const tried: string[] = [];
@@ -431,7 +431,7 @@ test("the records job is one key whatever its lanes, so every run's peak measure
 });
 
 test("a launch case is a benchmark case: its compile cells are enumerated and land pending, not measured at a check", async () => {
-  const { benchmarkCases } = await import("./build-records.ts");
+  const { benchmarkCases } = await import("./case-inputs.ts");
   const { benchmarkInventory, parseBenchmarkRecord } = await import("./outcomes.ts");
   const root = fileURLToPath(new URL("../..", import.meta.url));
   const cases = benchmarkCases(root), launches = cases.filter(path => existsSync(join(root, path, "launch.json")));
@@ -466,7 +466,7 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   assert.deepEqual(readdirSync(join(root,'benchmarks/cases')).sort(),['control','subject'],'the fixture has no production case population');
   assert.ok(placed.includes('tooling/bench/build-records.ts'));
   linkFixtureInputs(fileURLToPath(new URL('../../',import.meta.url)),root,["node_modules"]);
-  const {benchmarkIdentities,CASE_INPUTS}=await import('./build-records.ts'),{compileKey}=await import('./compile-producer.ts');
+  const {benchmarkIdentities,CASE_INPUTS}=await import('./case-inputs.ts'),{compileKey}=await import('./compile-producer.ts');
   const {moduleGraph}=await import('../gate/module-closure.ts');
   const {pathToFileURL}=await import('node:url');
   const validateCases=()=>{const graph=moduleGraph({sourceRoot:root,generatedTemporaryParent:join(root,'declarations')});

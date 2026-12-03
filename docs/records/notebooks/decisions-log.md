@@ -5796,3 +5796,18 @@ and raw rows are in `~/.cache/nts-scratch/1337/evidence/`.
 | `native-counts.log` | `137a5167b4ce6a63e5cbdbac024aeb3a2ac189a15f3a842d321372276a6063a9` |
 | `awfy-towers.jsonl` | `895e86d718a49dadec63fecb728d6185916645611dcd3e385de5d051204f5eb5` |
 | `awfy-towers.repeat.jsonl` | `29d2d5b63674b9ebdeea2c2a70e1a7c301887fa555e414e7e88c190b4aad80cc` |
+
+## Culprit count probe reuse follows instrument inputs (12-03)
+
+On 2026-12-03 the coordinator approved #1336, superseding the reuse rule
+in [the pinned controller decision](#culprit-count-probes-use-the-pinned-controllers-instrument-12-03).
+Controller updates had repeatedly sent the full check back to the same
+first probe. A reused verdict now binds the count instrument's declared
+closure by path and blob, the controller's build recipe digest, the verified
+snapshot digest and the approval fingerprint. The controller revision
+continues to identify which code executed the probe.
+
+The count instrument and compile recorder share benchmark discovery, source
+identity and cell scheduling. The compile recorder owns the compile outcome
+tables. Updating those tables alone, as in `58a22f3923`, leaves the count
+instrument's identity unchanged.

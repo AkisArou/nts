@@ -82,6 +82,7 @@ import {candidateCommand} from '../landing/candidate-environment.ts';
 import {launcherEnvironment} from '../landing/run.ts';
 import {nodePin} from '../bootstrap/node.ts';
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
+import { durableRecord } from "../gate/durable-record.ts";
 import { admitJob } from "../gate/job-admission.ts";
 import { alive, lineDir, readLine } from "../gate/live-admission.ts";
 import type { Priority } from "../gate/ranks.ts";
@@ -93,7 +94,7 @@ import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcom
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, countProbeKey, reachesAny, searchAsync, type Measure, type Probe, type Reach } from "./culprit.ts";
+import { aim, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Measure, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -1062,6 +1063,9 @@ const APPROVAL_HOLD = "native-counts approval policy at ";
 const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{40}): `);
 const approvalHoldReason = (commit: string, reason: string) => `${APPROVAL_HOLD}${commit}: ${reason}`;
 type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
+type PinnedCountProbeInputs = CountProbeInputs & { countController: string; countSnapshot: string };
+type ProbeOwner = ProbeMeasurement & { count?: { key: string; identity: CountProbeIdentity } };
+const COUNT_PROBE_IDENTITY = "count-probe-inputs.json";
 
 /** Recheck the approvals of the revision that owns the count policy. */
 function countApprovalPolicy(fx: Effects, policy: string, candidate: string, snapshot: ReturnType<typeof readSnapshots> | null):
@@ -1092,7 +1096,7 @@ function coreApprovalEvidenceReady(fx: Effects, commit: string, verified: string
 }
 
 /** Recheck pinned policy data without preparing or running a candidate. */
-function probeCountInputs(fx: Effects, candidate: string): { options: CountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
+function probeCountInputs(fx: Effects, candidate: string): { options: PinnedCountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
   const verified = fx.git.commit("refs/heads/verified");
   const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
   const countController = fx.measurement?.code() ?? fx.git.commit("HEAD");
@@ -1114,6 +1118,7 @@ function probeCountInputs(fx: Effects, candidate: string): { options: CountProbe
  */
 export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string) => readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
   const occurrences = new Map<string, number>();
+  let instrument: { controller: string; inputs: CountInstrument; key: string } | undefined;
   return async (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
@@ -1126,16 +1131,29 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     const counts = steps.includes(NATIVE_COUNTS);
     const countLine = counts ? compose() : undefined;
     let countProbe: CountProbeInputs = {};
+    let count: ProbeOwner["count"];
     if (countLine) {
       if ("conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
       const inputs = probeCountInputs(fx, countLine.commit);
       if ("reason" in inputs) return result(inputs.verdict, "", [],
         inputs.verdict === "held" ? approvalHoldReason(countLine.commit, inputs.reason) : `native-counts: ${inputs.reason}`);
       countProbe = inputs.options;
+      const { countController: controller, countSnapshot: snapshot, countApprovals: approvals } = inputs.options;
+      if (!instrument || instrument.controller !== controller) {
+        try {
+          const source = fx.git.commit("HEAD") === controller ? fx.git.cwd : fx.measurement?.source(controller) ?? fx.git.cwd;
+          const inputs = countInstrumentAt(fx.git, controller, source);
+          instrument = { controller, inputs, key: countInstrumentKey(inputs) };
+        } catch (error) {
+          return result("skip", "", [], `native-counts: cannot identify the pinned count instrument: ${message(error)}`);
+        }
+      }
+      count = { key: countProbeKey(instrument.key, snapshot, approvals),
+        identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } };
     }
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countProbe.countController, countProbe.countSnapshot, countProbe.countApprovals) : null]);
+    const key = JSON.stringify([base, reverts, steps, fresh, count?.key ?? null]);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -1153,10 +1171,10 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     if (on?.unmeasured.length) return result("skip", "", [], `tooling: ${on.unmeasured.join("; ")}`);
     const named = on?.named;
     const files = named ? [...new Set(named.values())].sort() : undefined;
-    const owner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}) };
+    const owner: ProbeOwner = { slot, base, reverts, steps, ...(named ? { names: [...named] } : {}), ...(count ? { count } : {}) };
     if (!fresh) {
       const cached = steps.map(step => step === "tooling" && files && !files.length ? { verdict: "green" as const, run: "", step }
-        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, { tooling: files, ...countProbe }) && p.step === step));
+        : state.probes.find(p => p.key === probeCacheKey(base, reverts, step, files, count?.key) && p.step === step));
       if (cached.every(Boolean)) {
         const failed = steps.filter((_, k) => cached[k]!.verdict === "red");
         return { base, reverts, steps, verdict: failed.length ? "red" : "green", failed, run: cached.find(p => p!.run)?.run ?? "",
@@ -1171,6 +1189,7 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     // has under no name, which a later commit added.
     const present = steps.filter(step => (all.includes(step) || step === NATIVE_COUNTS) && !(step === "tooling" && files && !files.length));
     if (!present.length) return result("green", "", []);
+    if (count) logChangedCountInputs(fx, state, base, reverts, count);
     // A probe outranks agents' work, below a landing (ranks.ts): the search
     // exists to restore verified, which records, benchmarks and every later
     // search wait on. The rank is this run's alone and ends with it.
@@ -1186,11 +1205,24 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
 }
 
 /** A cached probe verdict's key: a count's also binds its verified snapshot and approval policy. */
-function probeCacheKey(base: string, reverts: string[], step: string,
-  { tooling: files, countSnapshot, countController, countApprovals }: Pick<MeasurementRequest["options"], "tooling" | "countSnapshot" | "countController" | "countApprovals">): string {
+function probeCacheKey(base: string, reverts: string[], step: string, files?: readonly string[], countKey?: string): string {
   const composition = probeKey(base, reverts);
   return step === "tooling" && files ? `${composition} tooling:${files.join(",")}`
-    : step === NATIVE_COUNTS ? `${composition} counts:${countProbeKey(countController, countSnapshot, countApprovals)}` : composition;
+    : step === NATIVE_COUNTS ? `${composition} counts:${countKey}` : composition;
+}
+
+function logChangedCountInputs(fx: Effects, state: State, base: string, reverts: string[], count: NonNullable<ProbeOwner["count"]>): void {
+  const prefix = `${probeKey(base, reverts)} counts:`;
+  const previous = state.probes.findLast(p => p.step === NATIVE_COUNTS && p.key.startsWith(prefix));
+  if (!previous || previous.key === prefix + count.key) return;
+  let reasons: string[];
+  try {
+    const identity = JSON.parse(readFileSync(join(previous.run, COUNT_PROBE_IDENTITY), "utf8")) as CountProbeIdentity;
+    reasons = changedCountInputs(identity, count.identity);
+  } catch {
+    reasons = ["previous count instrument identity is unavailable"];
+  }
+  if (reasons.length) fx.log(`native-counts at ${short(base)}: remeasuring because ${reasons.join(", ")}`);
 }
 
 function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {
@@ -1200,21 +1232,24 @@ function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Pr
   return { ...failures, tooling: [...new Set(failures.tooling.map(file => redNames.get(file) ?? file))].sort() };
 }
 
-function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present: readonly string[], options: MeasurementRequest["options"], m: Measurement): Probe {
-  const { base, reverts, steps, slot } = owner;
+function finishProbe(fx: Effects, state: State, owner: ProbeOwner, present: readonly string[], options: MeasurementRequest["options"], m: Measurement): Probe {
+  const { base, reverts, steps, slot, count } = owner;
   const at = fx.now().toISOString();
   const approvalFault = options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
     ? countApprovalFault(m.run, m.commit, options.countBase) : undefined;
   for (const step of present) {
-    if (approvalFault && step === NATIVE_COUNTS) continue;
-    const key = probeCacheKey(base, reverts, step, options);
+    if (step === NATIVE_COUNTS && (approvalFault || !count)) continue;
+    const key = probeCacheKey(base, reverts, step, options.tooling, count?.key);
     // Imported observations are revalidated against the candidate's contract
     // on the next search, so they cannot become unqualified cached probes.
     const reused = m.reused?.includes(step);
     const verdict = m.steps[step] === "PASS" ? "green" : m.steps[step] === "FAIL" ? "red" : null;
     if (!verdict && !reused) continue;
     state.probes = state.probes.filter(p => !(p.key === key && p.step === step));
-    if (verdict && !reused) state.probes.push({ key, step, verdict, run: m.run, at });
+    if (verdict && !reused) {
+      if (step === NATIVE_COUNTS && count) durableRecord(join(m.run, COUNT_PROBE_IDENTITY), count.identity, { compact: true });
+      state.probes.push({ key, step, verdict, run: m.run, at });
+    }
   }
   const failed = present.filter(step => m.steps[step] === "FAIL");
   const probe = { base, reverts, steps, failed, run: m.run };

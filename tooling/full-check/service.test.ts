@@ -26,7 +26,7 @@ const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(opti
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
 import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
-import {countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
+import {countInstrumentAt,countInstrumentKey,countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
@@ -1630,6 +1630,16 @@ test("every probe runs only the red run's failed tooling files, and narrowed ver
   assert.ok(state.probes.filter(p => p.step === "tooling" && p.run !== "whole-step").every(p => p.key.endsWith(narrowed)), JSON.stringify(state.probes));
   assert.deepEqual(state.culprits[0]!.failures, { tooling: files("a", "b") });
   assert.ok(fx.lines.some(line => line === `tooling: the probes run only 2 test file(s): ${files("a", "b").join(" ")}`), fx.lines.join("\n"));
+
+  repo.commit({ "landing.txt": "new controller\n" }, "unrelated landing");
+  const restarted = harness(repo, gate);
+  const measure = (names: string[]) => probe(restarted, readState(repo.layout.state), "core",
+    () => names.map(file => ({ file, before: file, events: [] })))(a, [], ["tooling"], false);
+  const started = gate.measured.length;
+  assert.equal((await measure(files("a", "b"))).verdict, "green");
+  assert.equal(gate.measured.length, started, "the new controller reuses the candidate's narrowed tooling verdict");
+  assert.equal((await measure(files("a"))).verdict, "green");
+  assert.equal(gate.measured.length, started + 1, "a different selection measures again");
 });
 
 /**
@@ -4831,11 +4841,73 @@ test("native counts: a seeding in the gate unit is adopted after a restart, acce
   void core;
 });
 
+const countDriverPath = "tooling/bench/count-driver.ts";
+const importedCountPath = "tooling/bench/count-comparison.ts";
+const countInstrumentFiles = {
+  "tooling/bench/native-counts.ts": "import './count-comparison.ts';\n",
+  [countDriverPath]: "export const driver = 1;\n",
+  [importedCountPath]: "export const comparison = 1;\n",
+  "tooling/gate/build.ts": "export const recipe = 1;\n",
+};
+const countKeyAt = (repo: Repository, controller: string) => countInstrumentKey(countInstrumentAt(repo.git, controller, repo.dir));
+const compileOutcomes = (text: string) => Object.fromEntries(["c", "jvm", "llvm"].map(backend => [`results/benchmarks/${backend}/outcomes.tsv`, text]));
+
+for (const changed of [null, countDriverPath, importedCountPath]) {
+  test(`native count search resumes after controller restarts${changed ? ` and invalidates for ${changed}` : " after a compile-outcomes update"}`, async t => {
+    const repo = diskRepository(t), gate = fakeGate(repo, { all: ["native-counts"], wide: [] });
+    const good = repo.commit({ ...countInstrumentFiles, ...compileOutcomes("original compile outcomes\n") }, "green");
+    const left = repo.commit({ "left.txt": "green\n" }, "still green");
+    const bad = repo.commit({ "RED/native-counts": "rose\n" }, "first red\n\nFixes #9");
+    repo.commit({ "right.txt": "red\n" }, "still red");
+    const tip = repo.commit({ "tip.txt": "red\n" }, "red tip");
+    repo.git.run(["update-ref", "refs/heads/verified", good]);
+    writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => emptyCountComparison(backend, good).snapshot),
+      { version: 1, revision: good, base: null, verdict: "pass", backends: [], walls: {} });
+    const state = emptyState();
+    const at = "2026-11-06T11:00:00Z";
+    state.core.last_green = { commit: good, run: "green", at, verdict: "green", failed: [] };
+    state.core.last_run = { commit: tip, run: "red", at, verdict: "red", failed: ["native-counts"],
+      search: { result: "held: fixture", at } };
+    writeState(repo.layout.state, state);
+
+    const stopAfterProbe = async (now: string, units?: StubUnits) => {
+      const fx = measuredInline(harness(repo, gate, { now: new Date(now), units }), repo.git.run(["rev-parse", "HEAD"]));
+      const started = gate.measured.length;
+      fx.restartTarget = () => gate.measured.length > started ? "controller handoff" : null;
+      assert.equal(await cycle(fx), "restart");
+      return fx.lines;
+    };
+    const units = stubUnits();
+    const initial = cycle(detached(harness(repo, gate, { units, now: new Date("2026-11-06T12:00:00Z") }), tip));
+    await waitFor("the initial count probe to start", () => units.running(TEST_MEASUREMENT));
+    const active = readState(repo.layout.state).measurement!;
+    units.finish(TEST_MEASUREMENT, () => runMeasurementJob(active, tip, gate));
+    void initial;
+
+    const next = repo.commit(changed ? { [changed]: "export const revised = 2;\n" } : compileOutcomes("updated compile outcomes\n"), "new controller");
+    const lines = await stopAfterProbe("2026-11-06T12:25:00Z", units);
+    const newest = repo.commit({ "another.txt": "landed\n" }, "next controller");
+    await stopAfterProbe("2026-11-06T12:50:00Z");
+    assert.deepEqual(gate.measured.map(m => [m.commit, m.countController]),
+      [[tip, tip], [changed ? tip : bad, next], [changed ? bad : left, newest]],
+      "completed counts survive both restarts while the instrument matches");
+    if (changed) assert.ok(lines.some(line => line.includes(`remeasuring because count instrument input ${changed} changed`)), lines.join("\n"));
+    else {
+      const cached = await probe(harness(repo, gate), readState(repo.layout.state), "core")(tip, [], ["native-counts"], false);
+      assert.equal(cached.verdict, "red");
+      assert.equal(gate.measured.length, 3, "the per-step verdict also survives the compile-outcomes update");
+    }
+
+    assert.equal(await cycle(measuredInline(harness(repo, gate, { now: new Date("2026-11-06T12:51:00Z") }), newest)), "core");
+    assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [bad]);
+  });
+}
+
 test("native counts: a red count reds the core, accepts nothing, and every probe compares with verified's snapshot", async t => {
-  const repo = repository(t);
+  const repo = diskRepository(t);
   const gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
   const fx = harness(repo, gate);
-  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  const good = repo.commit({ ...countInstrumentFiles, "src.txt": "good\n" }, "good");
   await cycle(fx);
   const bad = repo.commit({ "RED/native-counts": "rose\n" }, "a count rises\n\nFixes #9");
   const controller = repo.commit({ "x.txt": "x\n" }, "harmless");
@@ -4858,13 +4930,13 @@ test("native counts: a red count reds the core, accepts nothing, and every probe
   assert.deepEqual([...new Set(probes.map(m => m.countBase))], [base]);
   assert.deepEqual([...new Set(probes.map(m => m.countController))], [controller]);
   assert.ok(state.probes.filter(p => p.step === "native-counts" && p.run !== "old-instrument")
-    .every(p => p.key.endsWith(` counts:${countProbeKey(controller, fingerprint)}`)), JSON.stringify(state.probes));
+    .every(p => p.key.endsWith(` counts:${countProbeKey(countKeyAt(repo, controller), fingerprint)}`)), JSON.stringify(state.probes));
 });
 
 test("replacing a verified snapshot invalidates disk and interrupted-search probes at the same revision", async t => {
-  const repo = repository(t), gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
+  const repo = diskRepository(t), gate = fakeGate(repo, { all: ["build", "native-counts"], wide: [] });
   const fx = harness(repo, gate);
-  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  const good = repo.commit({ ...countInstrumentFiles, "src.txt": "good\n" }, "good");
   await cycle(fx);
   const bad = repo.commit({ "RED/native-counts": "rose\n" }, "a count rises\n\nFixes #9");
   const controller = repo.commit({ "x.txt": "same controller\n" }, "tip");
@@ -4880,9 +4952,10 @@ test("replacing a verified snapshot invalidates disk and interrupted-search prob
   const state = readState(repo.layout.state);
   const steps = ["native-counts"], at = fx.now().toISOString();
   state.core.last_run = { commit: controller, run: recorded.run, verdict: "red", failed: steps, at };
-  state.probes.push({ key: `${probeKey(bad, [])} counts:${countProbeKey(controller, old)}`, step: "native-counts",
+  const oldKey = countProbeKey(countKeyAt(repo, controller), old);
+  state.probes.push({ key: `${probeKey(bad, [])} counts:${oldKey}`, step: "native-counts",
     verdict: "green", run: "pre-reseed-cache", at });
-  const oldSlot = JSON.stringify([controller, [], steps, true, countProbeKey(controller, old)]) + ":1";
+  const oldSlot = JSON.stringify([controller, [], steps, true, oldKey]) + ":1";
   state.searching = { part: "core", commit: controller, run: recorded.run, start: controller,
     probes: { [oldSlot]: { base: controller, reverts: [], steps, verdict: "green", failed: [], run: "pre-reseed-resume" } } };
   writeState(repo.layout.state, state);
@@ -4908,9 +4981,10 @@ const towersIdentity = { source: towersApproval.source, driver: towersApproval.d
 const approvalPolicy = (...acceptances: typeof towersApproval[]) => JSON.stringify({ version: 1, acceptances });
 const approvalFingerprint = (...entries: typeof towersApproval[]) => sha256(JSON.stringify(entries.map(entry => sha256(JSON.stringify(entry))).sort()));
 
-function countReuseFixture(t: TestContext, policy: string, all = countSteps, repo: Repository = repository(t)) {
+function countReuseFixture(t: TestContext, policy: string, all = countSteps) {
+  const repo = diskRepository(t);
   const gate = fakeGate(repo, { all, wide: [] });
-  const good = repo.commit({ "src.txt": "good\n", [`${towersApproval.path}/case.ts`]: "export const work = () => 1;\n" }, "good");
+  const good = repo.commit({ ...countInstrumentFiles, "src.txt": "good\n", [`${towersApproval.path}/case.ts`]: "export const work = () => 1;\n" }, "good");
   repo.git.run(["update-ref", "refs/heads/verified", good]);
   writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({ metadata: { version: 1, backend, revision: good }, rows: [] })),
     { version: 1, revision: good, base: null, verdict: "pass", backends: [], walls: {} });
@@ -4924,16 +4998,17 @@ function countReuseFixture(t: TestContext, policy: string, all = countSteps, rep
   };
   const state = emptyState();
   const snapshot = readSnapshots(snapshotOf(repo.layout, good)).fingerprint;
+  const instrument = countKeyAt(repo, controller);
   const reply = { base: good, reverts: [], steps: countSteps, verdict: "green" as const, failed: [], run: "recorded-green" };
   const remember = (fresh: boolean, approvals?: string) => {
-    const key = countProbeKey(controller, snapshot, approvals);
+    const key = countProbeKey(instrument, snapshot, approvals);
     if (fresh) {
       const slot = JSON.stringify([good, [], countSteps, true, key]) + ":1";
       state.searching = { part: "core", commit: controller, start: controller, run: "previous", probes: { [slot]: reply } };
     } else state.probes.push({ key: `${probeKey(good, [])} counts:${key}`, step: "native-counts", verdict: "green",
       run: reply.run, at: fx.now().toISOString() });
   };
-  return { repo, fx, state, good, evidence, remember, controller, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
+  return { repo, fx, state, good, evidence, remember, controller, instrument, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
 }
 
 for (const fresh of [false, true]) {
@@ -4962,7 +5037,7 @@ test("native count probes key even an unrelated approval edit and preserve the e
   assert.notEqual((await f.measure(false)).run, "recorded-green");
   assert.equal(f.measured.length, 1);
   const empty = countReuseFixture(t, approvalPolicy());
-  assert.equal(countProbeKey(empty.controller, empty.snapshot), JSON.stringify([empty.controller, empty.snapshot]));
+  assert.equal(countProbeKey(empty.instrument, empty.snapshot), JSON.stringify([empty.instrument, empty.snapshot]));
   empty.remember(false);
   assert.equal((await empty.measure(false)).run, "recorded-green");
   assert.equal(empty.measured.length, 0);
@@ -5140,7 +5215,11 @@ test("native count preflight checks approval evidence only for cases in the comp
   const f = countReuseFixture(t, approvalPolicy(towersApproval));
   const file = `${towersApproval.path}/case.ts`;
   const historical = f.repo.commit({ [file]: null }, "candidate without towers");
-  const measure = probe(measuredInline(f.fx, f.controller), f.state, "core");
+  const fx = measuredInline(f.fx, f.controller);
+  const pinnedSource = join(f.repo.root, "measurement-source");
+  checkoutIn(f.repo, pinnedSource)(f.controller);
+  fx.measurement!.source = () => pinnedSource;
+  const measure = probe(fx, f.state, "core");
   rmSync(f.evidence);
   const withRestoredCase = await measure(historical, [historical], countSteps, true);
   assert.equal(withRestoredCase.verdict, "held");
@@ -5172,10 +5251,10 @@ test("native count evidence from an uninterrupted held probe is retained without
 });
 
 test("a stop when a held count probe is consumed keeps its evidence past sweep age", async t => {
-  const f = countReuseFixture(t, approvalPolicy(towersApproval), countSteps, diskRepository(t));
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
   const tip = f.repo.commit({ "RED/native-counts": "rise\n" }, "count tip");
   seedRedCountSearch(f, tip);
-  const fx = measuredInline(f.fx, f.controller), run = fx.gate.run;
+  const fx = measuredInline(f.fx, tip), run = fx.gate.run;
   const observed: string[] = [];
   fx.gate.run = (...args) => {
     const measured = failCountWithAlteredEvidence(f, run(...args));
