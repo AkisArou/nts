@@ -91,6 +91,115 @@ mod tests {
         }
     }
 
+    fn outside_path_fixture() -> Program {
+        let array = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        let holder = |id| HirType::Managed(ManagedType::Object(crate::hir::TypeId(id)));
+        let field = |name: &str| crate::hir::Field {
+            name: name.into(),
+            ty: array.clone(),
+            written: None,
+            declared_by: None,
+            readonly: false,
+        };
+        let layout = |id, name: &str| Layout {
+            types: vec![crate::hir::TypeId(id)],
+            name: name.to_owned(),
+            fields: vec![field("items"), field("snapshot")],
+            methods: Vec::new(),
+            interfaces: Vec::new(),
+            base: None,
+        };
+        let publish = |name: &str, ty: HirType| {
+            let allocate = || OpKind::ArrayNew {
+                length: ValueId(0),
+                fill: crate::hir::ArrayFill::Holes,
+            };
+            let store = |field, value| OpKind::FieldSet {
+                object: ValueId(1),
+                field,
+                value: ValueId(value),
+            };
+            let mut func = function(
+                name.to_owned(),
+                vec![
+                    OpKind::ConstFloat(2.0),
+                    OpKind::ObjectNew { frame: false },
+                    allocate(),
+                    allocate(),
+                    store(0, 2),
+                    store(1, 3),
+                ],
+            );
+            func.values[0].ty = HirType::NUMBER;
+            func.values[1].ty = ty.clone();
+            func.values[2].ty = array.clone();
+            func.values[3].ty = array.clone();
+            func.return_type = ty;
+            func.blocks[0].terminator = Terminator::Return(Some(ValueId(1)));
+            func.exported = true;
+            func
+        };
+        let mut resize = function(
+            "resize_items".to_owned(),
+            vec![
+                OpKind::Param(0),
+                OpKind::FieldGet {
+                    object: ValueId(0),
+                    field: 0,
+                },
+                OpKind::ConstFloat(1.0),
+                OpKind::Call {
+                    callee: Callee::External("nts_array_push".to_owned()),
+                    args: vec![ValueId(1), ValueId(2)],
+                    frame: None,
+                },
+            ],
+        );
+        resize.params.push(crate::hir::Param {
+            name: "holder".to_owned(),
+            ty: holder(10),
+            origin: origin(),
+            shape: crate::hir::ParamShape::Ordinary,
+            known: facts::Facts::TOP,
+            written: None,
+        });
+        resize.values[0].ty = holder(10);
+        resize.values[1].ty = array.clone();
+        resize.values[2].ty = HirType::NUMBER;
+        resize.exported = true;
+        Program {
+            layouts: vec![layout(10, "Holder"), layout(20, "Unrelated")],
+            funcs: vec![
+                publish("publish_holder", holder(10)),
+                publish("publish_unrelated", holder(20)),
+                resize,
+            ],
+            ..Program::default()
+        }
+    }
+
+    #[test]
+    fn outside_resize_keeps_the_sibling_slot_fixed() {
+        let growth = array_growth(&outside_path_fixture(), Limits::default());
+        assert_eq!(growth.value(0, ValueId(2)), ArrayGrowth::Growable);
+        assert_eq!(
+            growth.value(0, ValueId(3)),
+            ArrayGrowth::Fixed,
+            "resize_items reaches Holder.items but never Holder.snapshot"
+        );
+    }
+
+    #[test]
+    fn outside_resize_keeps_an_unrelated_receivers_same_slot_fixed() {
+        let growth = array_growth(&outside_path_fixture(), Limits::default());
+        assert_eq!(growth.value(0, ValueId(2)), ArrayGrowth::Growable);
+        assert_eq!(
+            growth.value(1, ValueId(2)),
+            ArrayGrowth::Fixed,
+            "resize_items reaches Holder.items but never Unrelated.items"
+        );
+    }
+
     fn context(effects: Effects) -> Context {
         Context {
             function: 0,
