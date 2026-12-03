@@ -313,6 +313,58 @@ test("a restarted culprit search adopts its exact fresh probe without measuring 
   void abandoned;
 });
 
+test("an interrupted starting probe is retained and cannot stand in for fresh proof at the old pin", async t => {
+  const repo = repository(t), steps = ["gate-inputs"], gate = fakeGate(repo, { all: ["build", ...steps], wide: [] });
+  const units = stubUnits(), queue = stubQueue(), options = { units, queue };
+  const good = repo.commit({ "src.txt": "green" }, "green");
+  assert.equal(await cycle(harness(repo, gate, options)), "core");
+  const red = repo.commit({ "RED/gate-inputs": "broken", "LOG/gate-inputs": "compiler/sample.ts newly owes the full gate: unplaced input\n" }, "breaks the census\n\nFixes #101");
+  const measured = gate.run(red, ["build", ...steps], "core");
+  assert.deepEqual(measured.failures, { "gate-inputs": ["compiler/sample.ts"] });
+  const state = readState(repo.layout.state), old = detached(harness(repo, gate, options), red);
+  state.core.last_run = { commit: red, run: measured.run, at: old.now().toISOString(), verdict: "red", failed: steps };
+  state.searching = { part: "core", commit: red, run: measured.run, start: red, probes: {} };
+  writeState(repo.layout.state, state);
+
+  const abandoned = cycle(old);
+  await waitFor("the fresh starting probe to launch", () => units.running(TEST_MEASUREMENT));
+  const active = readState(repo.layout.state).measurement!;
+  assert.equal(active.request.commit, red);
+  assert.equal(active.request.options.reuseLanding, false);
+  assert.ok(typeof active.owner !== "string");
+  const main = repo.commit({ "landing.txt": "unrelated" }, "advance main while the probe is active");
+  units.finish(TEST_MEASUREMENT, () => {});
+
+  const adopting = detached(harness(repo, gate, options), main);
+  adopting.restartTarget = () => main;
+  assert.equal(await cycle(adopting), "restart");
+  const adopted = readState(repo.layout.state), interrupted = adopted.searching?.probes[active.owner.slot];
+  assert.equal(adopted.measurement, undefined);
+  assert.ok(interrupted);
+  assert.equal(interrupted.verdict, "skip");
+  assert.match(interrupted.reason ?? "", /interrupted: .* is gone and wrote no outcome/);
+  assert.equal(interrupted.run, dirname(active.job.outcome));
+  assert.equal(controllerRunReferences(adopted, repo.layout.runs).get(basename(interrupted.run)), "controller's active culprit probe");
+
+  const requests: { commit: string; steps: readonly string[]; reuseLanding: boolean | undefined }[] = [];
+  const run = gate.run.bind(gate);
+  gate.run = (commit, requested, label, lastGreen, options) => {
+    if (label === "core-probe") requests.push({ commit, steps: requested, reuseLanding: options?.reuseLanding });
+    return run(commit, requested, label, lastGreen, options);
+  };
+  const resumed = measuredInline(harness(repo, gate, options), main);
+  assert.equal(await cycle(resumed), "core");
+  assert.deepEqual(requests, [
+    { commit: main, steps, reuseLanding: false }, { commit: red, steps, reuseLanding: true },
+    { commit: red, steps, reuseLanding: false }, { commit: good, steps, reuseLanding: false },
+  ]);
+  assert.deepEqual(readState(repo.layout.state).culprits.map(finding => finding.commit), [red]);
+  assert.equal(resumed.submitted.length, 1);
+  assert.equal(repo.git.run(["rev-parse", `${resumed.submitted[0]!.commit}^`]), main);
+  assert.equal(verified(repo), good);
+  void abandoned;
+});
+
 test("a restarted controller consumes a tooling probe with malformed reuse evidence", async t => {
   const repo = repository(t), gate = fakeGate(repo), units = stubUnits();
   const commit = repo.commit({ "a.txt": "candidate" }, "candidate");

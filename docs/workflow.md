@@ -942,12 +942,15 @@ failure in the first line of `service.ts --status` and in its JSON. The next
 main SHA starts a fresh trial. The supervisor can itself take newer verified
 supervisor code after joining the child. A verified revision without the
 supervisor entry leaves the installed supervisor in place. A controller
-handoff leaves the independent units running. An interrupted culprit search
-resumes with its saved main revision, range observations and probes. A red
-starting probe supplies evidence through the proof at that pin. After a green
-starting probe, the search can measure one newer tip, which it saves before
-launching the probe so the next controller resumes the same follow-up. Stop
-the active measurement with `systemctl --user stop nts-full-check-gate`.
+handoff leaves the independent units running. The next controller adopts any
+finished probe, retains the saved range observations and probe receipts, and
+captures current main before resuming an interrupted culprit search. An
+interrupted probe leaves a receipt without a verdict. A fresh confirmation of
+a request without a verdict measures again. A red starting probe supplies
+evidence through the proof at that pin. After a green starting probe, the
+search can measure one newer tip and saves that choice before launching the
+probe. Stop the active measurement with
+`systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.

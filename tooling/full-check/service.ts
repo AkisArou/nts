@@ -1176,8 +1176,8 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
     const resumed = state.searching?.probes[slot];
-    // A held receipt can explain an adopted interruption, but it does not measure the line.
-    if (resumed && resumed.verdict !== "held") return resumed;
+    // Keep unfinished receipts for the search log. Fresh confirmation needs a measured verdict.
+    if (resumed && resumed.verdict !== "held" && (!fresh || resumed.verdict === "red" || resumed.verdict === "green")) return resumed;
     // The clean line: every culprit the search takes out, reverted on top.
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
