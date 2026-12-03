@@ -2875,48 +2875,8 @@ fn project_array_growth(
         .filter(|&object| graph.representative(object) == object)
         .map(|object| (object, classify_object(object)))
         .collect();
-    let growth = |node: Node, fields: Option<&BTreeMap<(usize, usize), ArrayGrowth>>| {
-        if outside.is_some()
-            && let Some(fields) = fields
-            && let Some(loads) = build.field_loads.get(&node)
-            && let Some(layout) = loads
-                .iter()
-                .filter_map(|field| fields.get(field).copied())
-                .reduce(ArrayGrowth::join)
-        {
-            return Some(layout);
-        }
-        let ordinary = graph.values[node]
-            .objects
-            .iter()
-            .copied()
-            .filter(|&object| object != OUTSIDE || outside.is_none())
-            .map(|object| object_growth[&object]);
-        let boundary = outside.iter().flat_map(|answer| {
-            answer
-                .values
-                .get(&OutsidePlace::Value(node))
-                .into_iter()
-                .flatten()
-                .filter_map(|object| match object {
-                    OutsideObject::Published(object) => object_growth.get(object).copied(),
-                    OutsideObject::Array(origin) => match origin {
-                        OutsideArray::Field(layout, at) if fields.is_some() => fields
-                            .and_then(|fields| fields.get(&(*layout, *at)))
-                            .copied(),
-                        OutsideArray::Field(..) if !answer.resized_arrays.contains(origin) => None,
-                        _ => Some(if answer.resized_arrays.contains(origin) {
-                            ArrayGrowth::Growable
-                        } else {
-                            ArrayGrowth::Fixed
-                        }),
-                    },
-                    OutsideObject::Unknown => Some(ArrayGrowth::Mixed),
-                    OutsideObject::Receiver(_) => None,
-                })
-        });
-        ordinary.chain(boundary).reduce(ArrayGrowth::join)
-    };
+    let growth =
+        |node, fields| array_value_layout(build, node, &object_growth, outside.as_ref(), fields);
     let fields = array_fields(build, outside.as_ref(), |node| growth(node, None));
     let projected = |node| growth(node, Some(&fields));
     let mut facts = ArrayGrowthFacts {
@@ -2952,6 +2912,55 @@ fn project_array_growth(
     }
     facts.fields = fields;
     facts
+}
+
+fn array_value_layout(
+    build: &Builder<'_>,
+    node: Node,
+    object_growth: &BTreeMap<Object, ArrayGrowth>,
+    outside: Option<&OutsideAnswer>,
+    fields: Option<&BTreeMap<(usize, usize), ArrayGrowth>>,
+) -> Option<ArrayGrowth> {
+    if outside.is_some()
+        && let Some(fields) = fields
+        && let Some(loads) = build.field_loads.get(&node)
+        && let Some(layout) = loads
+            .iter()
+            .filter_map(|field| fields.get(field).copied())
+            .reduce(ArrayGrowth::join)
+    {
+        return Some(layout);
+    }
+    let ordinary = build.graph.values[node]
+        .objects
+        .iter()
+        .copied()
+        .filter(|&object| object != OUTSIDE || outside.is_none())
+        .map(|object| object_growth[&object]);
+    let boundary = outside.iter().flat_map(|answer| {
+        answer
+            .values
+            .get(&OutsidePlace::Value(node))
+            .into_iter()
+            .flatten()
+            .filter_map(|object| match object {
+                OutsideObject::Published(object) => object_growth.get(object).copied(),
+                OutsideObject::Array(origin) => match origin {
+                    OutsideArray::Field(layout, at) if fields.is_some() => fields
+                        .and_then(|fields| fields.get(&(*layout, *at)))
+                        .copied(),
+                    OutsideArray::Field(..) if !answer.resized_arrays.contains(origin) => None,
+                    _ => Some(if answer.resized_arrays.contains(origin) {
+                        ArrayGrowth::Growable
+                    } else {
+                        ArrayGrowth::Fixed
+                    }),
+                },
+                OutsideObject::Unknown => Some(ArrayGrowth::Mixed),
+                OutsideObject::Receiver(_) => None,
+            })
+    });
+    ordinary.chain(boundary).reduce(ArrayGrowth::join)
 }
 
 fn array_fields(
@@ -3250,7 +3259,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 .objects
                 .iter()
                 .enumerate()
-                .filter_map(|(object, info)| info.open.then(|| graph.representative(object))),
+                .filter(|(_, info)| info.open)
+                .map(|(object, _)| graph.representative(object)),
         );
         include_contained(graph, contained, &mut walk.publications);
         walk.index_layouts()?;
@@ -3323,10 +3333,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             for watch in watches {
                 match watch {
                     Watch::Load { slot, into } => {
-                        loads.entry(*into).or_default().push((node, slot))
+                        loads.entry(*into).or_default().push((node, slot));
                     }
                     Watch::Store { slot, from } => {
-                        stores.entry(slot).or_default().push((node, *from))
+                        stores.entry(slot).or_default().push((node, *from));
                     }
                 }
             }
