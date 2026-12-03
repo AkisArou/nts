@@ -61,8 +61,9 @@ import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
-import {runCounts,snapshotOf} from './counts.ts';
-import {COUNT_BACKENDS,compareCounts,emptyCountComparison,readSnapshots,storedRevisions,verdictOf as countVerdictOf,writeSnapshots} from '../records/native-counts.ts';
+import {nativeCountsStatus,runCounts,snapshotOf} from './counts.ts';
+import {controllerRunReferences} from './run-retention.ts';
+import {COUNT_BACKENDS,compareCounts,emptyCountComparison,readSnapshots,storedRevisions,verdictOf as countVerdictOf,writeSnapshots,type CountVerdict} from '../records/native-counts.ts';
 
 const originalRenameSync = fs.renameSync;
 
@@ -4762,11 +4763,12 @@ const towersApproval = {
   path: "benchmarks/cases/awfy-towers", backend: "llvm" as const, perOp: 657_380, source: "b".repeat(64), driver: "c".repeat(64),
   commit: "a".repeat(40), evidence: "~/.cache/nts-scratch/1337/core.log", sha256: sha256(towersEvidence), decision: "towers decision", issue: 1337,
 };
+const towersIdentity = { source: towersApproval.source, driver: towersApproval.driver };
 const approvalPolicy = (...acceptances: typeof towersApproval[]) => JSON.stringify({ version: 1, acceptances });
 const approvalFingerprint = (...entries: typeof towersApproval[]) => sha256(JSON.stringify(entries.map(entry => sha256(JSON.stringify(entry))).sort()));
 
-function countReuseFixture(t: TestContext, policy: string) {
-  const repo = repository(t), gate = fakeGate(repo, { all: countSteps, wide: [] });
+function countReuseFixture(t: TestContext, policy: string, all = countSteps) {
+  const repo = repository(t), gate = fakeGate(repo, { all, wide: [] });
   const good = repo.commit({ "src.txt": "good\n" }, "good");
   repo.git.run(["update-ref", "refs/heads/verified", good]);
   writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({ metadata: { version: 1, backend, revision: good }, rows: [] })),
@@ -4842,16 +4844,18 @@ type CountRun = ReturnType<Effects["gate"]["run"]>;
 function writeProbeCountVerdict(run: CountRun, base: string, comparisons: ReturnType<typeof compareCounts>[]) {
   const directory = runCounts(run.run);
   mkdirSync(directory, { recursive: true });
-  durableRecord(join(directory, "verdict.json"), {
+  const verdict: CountVerdict = {
     version: 1, revision: run.commit, base, verdict: countVerdictOf(comparisons),
     backends: comparisons.map(({ snapshot: _, ...backend }) => backend), walls: {},
-  });
+  };
+  durableRecord(join(directory, "verdict.json"), verdict);
+  return verdict;
 }
 
 function failCountWithAlteredEvidence(f: CountFixture, m: CountRun): CountRun {
   writeFileSync(f.evidence, "altered after controller preflight\n");
   const llvm = compareCounts({ backend: "llvm", base: null, revision: m.commit, band: 1,
-    identities: new Map([[towersApproval.path, towersApproval]]), observations: new Map(),
+    identities: new Map([[towersApproval.path, towersIdentity]]), observations: new Map(),
     acceptances: [towersApproval], readEvidence: f.fx.readCountEvidence });
   writeProbeCountVerdict(m, f.good, [emptyCountComparison("c", m.commit), llvm]);
   writeFileSync(f.evidence, towersEvidence);
@@ -4881,8 +4885,8 @@ for (const fresh of [false, true]) {
 
 function seedRedCountSearch(f: CountFixture, tip: string) {
   const at = f.fx.now().toISOString();
-  f.state.core.last_green = { commit: f.good, run: "initial-green", verdict: "green", failed: [], at };
-  f.state.core.last_run = { commit: tip, run: "initial-red", verdict: "red", failed: countSteps, at,
+  f.state.core.last_green = { commit: f.good, run: join(f.repo.layout.runs, "initial-green"), verdict: "green", failed: [], at };
+  f.state.core.last_run = { commit: tip, run: join(f.repo.layout.runs, "initial-red"), verdict: "red", failed: countSteps, at,
     search: { result: "held: starting the fixture search", at: new Date(f.fx.now().getTime() - 3_600_000).toISOString() } };
   writeState(f.repo.layout.state, f.state);
 }
@@ -4990,3 +4994,126 @@ test("a native count runner without a verdict uses the ordinary held-search back
   assert.equal(await cycle(f.fx), "idle");
   assert.equal(f.measured.length, 1);
 });
+
+test("native count evidence from an uninterrupted held probe is retained without replay", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval));
+  const tip = f.repo.commit({ "RED/native-counts": "rise\n" }, "count tip");
+  seedRedCountSearch(f, tip);
+  const run = f.fx.gate.run;
+  const observed: string[] = [];
+  f.fx.gate.run = (...args) => {
+    const m = failCountWithAlteredEvidence(f, run(...args));
+    observed.push(m.run);
+    return m;
+  };
+  assert.equal(await cycle(f.fx), "core");
+  assert.equal(observed.length, 1);
+  const held = readState(f.repo.layout.state);
+  assert.match(held.core.last_run!.search!.result, /held: native-counts approval policy .*approval #1337/);
+  assert.deepEqual(held.core.last_run!.search!.probe_runs, observed);
+  assert.equal(controllerRunReferences(held, f.repo.layout.runs).get(basename(observed[0]!)), "controller's held culprit search");
+  assert.deepEqual(held.probes, []);
+  assert.equal(held.searching, undefined);
+});
+
+const fullCountCore = ["build", "tooling", "native-counts"];
+
+function seedApprovalCore(f: CountFixture) {
+  const was = emptyCountComparison("llvm", f.good).snapshot;
+  was.rows.push({ path: towersApproval.path, value: {
+    ...towersIdentity, commit: f.good, instructions: 653_277, reps: 1,
+  } });
+  writeSnapshots(f.repo.layout.counts, [emptyCountComparison("c", f.good).snapshot, was],
+    { version: 1, revision: f.good, base: null, verdict: "pass", backends: [], walls: {} });
+  f.state.core.last_green = { commit: f.good, run: "initial-green", verdict: "green", at: f.fx.now().toISOString(), failed: [] };
+  writeState(f.repo.layout.state, f.state);
+  rmSync(f.evidence);
+  return was;
+}
+
+function approvalCoreRun(f: CountFixture, m: CountRun, base: ReturnType<typeof seedApprovalCore>, mixed?: "step" | "rise"): CountRun {
+  const count = { kind: "counted" as const, instructions: mixed === "rise" ? 657_381 : 657_380, reps: 1 };
+  const observations = new Map([[towersApproval.path, count]]);
+  const llvm = compareCounts({ backend: "llvm", base, revision: m.commit, band: 1,
+    identities: new Map([[towersApproval.path, towersIdentity]]), observations, repeats: observations,
+    acceptances: [towersApproval], readEvidence: f.fx.readCountEvidence });
+  const c = emptyCountComparison("c", m.commit);
+  const verdict = writeProbeCountVerdict(m, f.good, [c, llvm]);
+  if (verdict.verdict === "pass") writeSnapshots(join(runCounts(m.run), "snapshot"), [c.snapshot, llvm.snapshot], verdict);
+  const steps = { ...m.steps, "native-counts": verdict.verdict === "pass" ? "PASS" as const : "FAIL" as const,
+    ...(mixed === "step" ? { tooling: "FAIL" as const } : {}) };
+  return { commit: m.commit, run: m.run, steps, reasons: {}, verdict: verdictOf(steps) };
+}
+
+for (const next of ["green", "red"] as const) {
+  test(`native count evidence recovery retries a full core on the same tip and clears its marker on ${next}`, async t => {
+    const f = countReuseFixture(t, approvalPolicy(towersApproval), fullCountCore);
+    const base = seedApprovalCore(f), run = f.fx.gate.run;
+    let restored = false;
+    f.fx.gate.run = (...args) => {
+      const m = run(...args);
+      if (args[2] === "core-probe") {
+        assert.equal(readState(f.repo.layout.state).core.last_run?.approval_evidence_retry, undefined,
+          "the next red core is published without the old retry marker before its search");
+        return { commit: m.commit, run: m.run, verdict: "held", steps: { tooling: "HELD" }, reasons: { tooling: "fixture hold" } };
+      }
+      return approvalCoreRun(f, m, base, restored && next === "red" ? "step" : undefined);
+    };
+    measuredInline(f.fx, f.good);
+    assert.equal(await cycle(f.fx), "core");
+    const red = readState(f.repo.layout.state).core.last_run!;
+    assert.equal(red.verdict, "red");
+    assert.deepEqual(red.failed, countSteps);
+    assert.equal(red.approval_evidence_retry, true);
+    assert.match(red.reason!, /approval #1337 .*cannot read evidence .*1337\/core\.log/);
+    assert.equal(red.search, undefined);
+    assert.match(nativeCountsStatus(f.repo.layout, f.good, red.run).last!.red[0]!.text, /approval #1337/);
+    assert.equal(verified(f.repo), f.good);
+    assert.deepEqual(f.measured.map(m => m.label), ["core"]);
+    const readEvidence = f.fx.readCountEvidence!;
+    let reads = 0;
+    f.fx.readCountEvidence = path => { reads++; return readEvidence(path); };
+    const restarted = { ...f.fx };
+    for (let cycleNumber = 1; cycleNumber <= 3; cycleNumber++) {
+      assert.equal(await cycle(restarted), "idle");
+      assert.equal(reads, cycleNumber);
+      assert.deepEqual(f.measured.map(m => [m.label, m.steps]), [["core", fullCountCore]]);
+    }
+
+    writeFileSync(f.evidence, towersEvidence);
+    restored = true;
+    assert.equal(await cycle(restarted), "core");
+    const final = readState(f.repo.layout.state).core.last_run!;
+    assert.equal(final.commit, f.controller);
+    assert.equal(final.verdict, next);
+    assert.equal(final.approval_evidence_retry, undefined);
+    assert.deepEqual(f.measured.filter(m => m.label === "core").map(m => [m.commit, m.steps]),
+      [[f.controller, fullCountCore], [f.controller, fullCountCore]]);
+    if (next === "green") {
+      assert.equal(verified(f.repo), f.controller);
+      const accepted = readSnapshots(snapshotOf(f.repo.layout, f.controller));
+      assert.equal(accepted.snapshots.get("llvm")!.rows[0]!.value.instructions, 657_380);
+      assert.equal(await cycle(f.fx), "idle");
+    } else {
+      assert.equal(verified(f.repo), f.good);
+      assert.deepEqual(final.failed, ["tooling"]);
+      assert.ok(final.search?.result.startsWith("held:"));
+    }
+  });
+}
+
+for (const mixed of ["step", "rise"] as const) {
+  test(`native count approval evidence alongside a real ${mixed} failure still starts a culprit search`, async t => {
+    const f = countReuseFixture(t, approvalPolicy(towersApproval), fullCountCore);
+    const base = seedApprovalCore(f);
+    const run = f.fx.gate.run;
+    f.fx.gate.run = (...args) => approvalCoreRun(f, run(...args), base, mixed);
+    assert.equal(await cycle(f.fx), "core");
+    const red = readState(f.repo.layout.state).core.last_run!;
+    assert.equal(red.verdict, "red");
+    assert.equal(red.approval_evidence_retry, undefined);
+    assert.match(red.search!.result, /held: native-counts approval policy .*approval #1337/);
+    assert.ok(f.fx.lines.some(line => line.startsWith("culprit search over ")));
+    assert.deepEqual(f.measured.map(m => m.label), ["core"], "the search preflight holds before any probe");
+  });
+}

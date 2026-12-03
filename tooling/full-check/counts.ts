@@ -17,19 +17,25 @@ export const NATIVE_COUNTS = "native-counts";
 export const runCounts = (run: string) => join(run, NATIVE_COUNTS);
 
 /** An approval-bearing FAIL needs a count verdict that can distinguish policy evidence from the candidate. */
-export function countApprovalProbeFault(run: string, commit: string, base: string | undefined): { kind: "evidence" | "receipt"; reason: string } | undefined {
+export function countApprovalFault(run: string, commit: string, base: string | undefined):
+  { kind: "evidence"; reason: string; onlyEvidence: boolean } | { kind: "receipt"; reason: string } | undefined {
   const file = join(runCounts(run), "verdict.json");
   try {
     const verdict = JSON.parse(readFileSync(file, "utf8")) as CountVerdict;
-    if (verdict.version !== 1 || verdict.verdict !== "fail" || verdict.revision !== commit || base === undefined || verdict.base !== basename(base) ||
+    if (verdict.version !== 1 || verdict.verdict !== "fail" || verdict.revision !== commit || base === undefined ||
+      verdict.base !== (base === "seed" ? null : basename(base)) ||
       verdict.backends.length !== COUNT_BACKENDS.length || COUNT_BACKENDS.some(backend => !verdict.backends.some(one => one.backend === backend)))
-      throw new Error("verdict does not match the probe's failure, revision and comparison base");
+      throw new Error("verdict does not match the count run's failure, revision and comparison base");
     const dropped = verdict.backends.flatMap(one => (one.droppedAcceptances ?? [])
       .filter(drop => drop.cause === "evidence")
       .map(drop => `${one.backend} ${drop.path}: ${drop.text}`));
-    if (dropped.length) return { kind: "evidence", reason: dropped.join("; ") };
-    if (verdict.backends.some(one => one.droppedAcceptances?.some(drop => drop.cause !== "identity" && drop.cause !== "count")))
+    if (verdict.backends.some(one => one.droppedAcceptances?.some(drop => drop.cause !== "identity" && drop.cause !== "count" && drop.cause !== "evidence")))
       throw new Error("verdict lists a dropped approval without a recognized cause");
+    if (dropped.length) {
+      const onlyEvidence = verdict.backends.every(one => !one.rose.length && !one.lost.length && !one.stuck.length &&
+        !one.droppedAcceptances?.some(drop => drop.cause !== "evidence"));
+      return { kind: "evidence", reason: dropped.join("; "), onlyEvidence };
+    }
     return undefined;
   } catch (error) {
     return { kind: "receipt", reason: `cannot identify the approval-bearing count failure from ${file}: ${error instanceof Error ? error.message : String(error)}` };

@@ -114,10 +114,17 @@ test("a changed identity or damaged or missing evidence makes the approval red b
   const bad = compareCounts({ ...input, readEvidence });
   assert.equal(verdictOf([bad]), "fail");
   assert.match(bad.droppedAcceptances[0]!.text, /approval #1337 .*core\.log has SHA-256 .*expected/);
+  assert.deepEqual(bad.rose, []);
+  assert.deepEqual(bad.acceptedRises, []);
+  const higher = new Map([[towers, counted(657_381 * 154, 154)]]);
+  const higherWithBadEvidence = compareCounts({ ...input, observations: higher, repeats: higher, readEvidence });
+  assert.deepEqual(higherWithBadEvidence.rose.map(line => line.path), [towers]);
+  assert.deepEqual(higherWithBadEvidence.droppedAcceptances.map(line => line.cause), ["evidence", "count"]);
   rmSync(file);
   const missing = compareCounts({ ...input, readEvidence });
   assert.equal(verdictOf([missing]), "fail");
   assert.match(missing.droppedAcceptances[0]!.text, /approval #1337 .*cannot read evidence .*core\.log/);
+  assert.deepEqual(missing.rose, []);
 });
 
 test("malformed acceptance data refuses the entire named file", t => {

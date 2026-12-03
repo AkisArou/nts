@@ -113,7 +113,7 @@ import { benchWithLock, FULL_MD, measureJob, publishAt, publishRecord, slowerRow
 import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, type Schedule } from "./schedule.ts";
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
-import { acceptCounts, countApprovalProbeFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
+import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -294,7 +294,8 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   const main = fx.git.commit("refs/heads/main");
   if (!main) throw new Error("no main");
   const last = state.core.last_run;
-  const coreDue = main !== last?.commit || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS);
+  const coreDue = main !== last?.commit || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
+    (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified));
   if (state.wide.postponed_for_verified && state.wide.postponed_for_verified !== verified) {
     delete state.wide.postponed_for_verified;
     writeState(fx.layout.state, state);
@@ -514,10 +515,21 @@ async function finishPart(fx: Effects, state: State, part: Part, steps: readonly
     await writeRecords(fx, state, part, commit, m.run, listed);
     return;
   }
-  if (fx.measurement) state.searching = beginSearch(fx, part, record);
+  if (part === "core" && failed.length === 1 && failed[0] === NATIVE_COUNTS) {
+    const fault = countApprovalFault(m.run, commit, countBase);
+    if (fault?.kind === "evidence" && fault.onlyEvidence) {
+      record.approval_evidence_retry = true;
+      record.reason = `${NATIVE_COUNTS}: ${fault.reason}`;
+    }
+  }
+  if (fx.measurement && !record.approval_evidence_retry) state.searching = beginSearch(fx, part, record);
   consumeMeasurement(state);
   writeState(fx.layout.state, state);
   fx.log(`${part} RED at ${short(commit)}: ${failed.join(", ")}; logs ${m.run}`);
+  if (record.approval_evidence_retry) {
+    fx.log(`the core at ${short(commit)} will retry when approval evidence validates: ${record.reason}`);
+    return;
+  }
   await findCulprit(fx, state, part, record);
   writeState(fx.layout.state, state);
 }
@@ -627,8 +639,8 @@ async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord
     state.searching = {...beginSearch(fx, part, red), ...state.searching};
     writeState(fx.layout.state, state);
   }
-  const result = await searchAndRevert(fx, state, part, red, state.searching ? state.searching.reach ??= {} : {});
-  recordCulpritSearch(fx, state, red, result);
+  const outcome = await searchAndRevert(fx, state, part, red, state.searching ? state.searching.reach ??= {} : {});
+  recordCulpritSearch(fx, state, red, outcome.result, outcome.heldRuns);
   await followCulpritAction(fx, state);
 }
 
@@ -658,15 +670,16 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  * the range reaches this red run's searches have selected, kept across its
  * stand-downs.
  */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Record<string, Reach[]>): Promise<string> {
+async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, asked: Record<string, Reach[]>):
+  Promise<{ result: string; heldRuns?: string[] }> {
   const good = state[part].last_green?.commit;
   if (!good) {
     task(fx, state, `- The full check's ${part} run is red at ${short(red.commit)} in ${red.failed.join(", ")} (${red.run}), and it has no green run to search from: fix it on main.`);
-    return "no green run";
+    return { result: "no green run" };
   }
   if (!fx.git.isAncestor(good, red.commit)) {
     fx.log(`no culprit search: the last green ${part} commit ${short(good)} is not an ancestor of ${short(red.commit)}`);
-    return "no search: the last green run is not an ancestor";
+    return { result: "no search: the last green run is not an ancestor" };
   }
   fixedForward(fx, state, red.commit);
   const failures = readFailureIdentities(red.run, red.failed);
@@ -675,7 +688,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const standing = state.culprits.filter(c => c.part === part && c.revert === null && fx.git.isAncestor(c.commit, red.commit));
   const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })));
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
-  if (!aimed.steps.length) return `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}`;
+  if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
   for (const [step, rows] of Object.entries(aimed.targets)) fx.log(`${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`);
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsIn(fx.git, candidates);
@@ -749,17 +762,17 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
     case "fixed-forward": {
       const decision = `fixed forward at ${short(result.commit)} (probe ${result.main.run})`;
       fx.log(`${red.failed.join(", ")} ${decision}; no revert or reopened issue; the next core checks main again`);
-      return decision;
+      return { result: decision };
     }
     case "flaky":
       task(fx, state, `- ${red.failed.join(", ")} went red once in the full check's ${part} run at ${short(red.commit)} (${red.run}) and green when measured again: a flaky step.`);
-      return "flaky";
+      return { result: "flaky" };
     case "explained":
       fx.log(`the red at ${short(red.commit)} is explained: it is green with the pending reverts taken out`);
-      return "explained by pending reverts";
+      return { result: "explained by pending reverts" };
     case "held":
       fx.log(`culprit search held: ${result.reason}${result.reason.startsWith(APPROVAL_HOLD) ? "; it resumes when approval inputs validate" : "; it is taken up again in half an hour"}`);
-      return `held: ${result.reason}`;
+      return { result: `held: ${result.reason}`, heldRuns: runs };
     case "blocked": {
       fx.log(`culprit search stopped: ${result.reason}; nothing is measured around ${short(result.culprit)}`);
       // A pending revert that no longer applies on main can never land: its
@@ -771,20 +784,22 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
           await standDown(fx, state, blocker, main, onMain.conflict);
-          return `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${await searchAndRevert(fx, state, part, red, asked)}`;
+          const next = await searchAndRevert(fx, state, part, red, asked);
+          if (next.result.startsWith("held:")) return next;
+          return { result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
         }
       }
       // Blocked only at an older commit: nothing the search can decide. A
       // person is told once, and the steps wait for a green run or a person.
       fx.log(`blocked in the search from ${red.run}`);
       taskOnce(fx, state, `- The full check's ${part} culprit search for ${aimed.steps.join(", ")} cannot take ${short(result.culprit)} out at ${short(result.at)}: ${result.reason}. Find the culprit by hand, or fix ${short(result.culprit)} forward; the full check's log names each red run it stopped in.`);
-      return `blocked: ${result.reason}`;
+      return { result: `blocked: ${result.reason}` };
     }
     case "ambiguous":
       task(fx, state, `- One of ${result.commits.map(short).join(", ")} turned ${result.failed.join(", ")} red in the full check's ${part} run (${red.run}); the search could not measure between them: find and revert it by hand.`);
-      return `ambiguous: ${result.commits.map(short).join(" ")}`;
+      return { result: `ambiguous: ${result.commits.map(short).join(" ")}` };
     case "culprit": {
-      if (!evidence) return "held: the culprit has no newest-main probe";
+      if (!evidence) return { result: "held: the culprit has no newest-main probe", heldRuns: runs };
       if (result.failed.includes("gate-inputs")) {
         const message = fx.git.run(["log", "-1", "--format=%B", result.commit]);
         const measured = message.match(/^Records-measured-at: ([0-9a-f]{40,64})$/m)?.[1];
@@ -792,7 +807,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
           const reason = `census reintroduction raced a retirement record; culprit is a source commit after ${short(measured)}`;
           fx.log(`culprit search held: ${reason}`);
           taskOnce(fx, state, `- ${reason} (${red.run}).`);
-          return `held: ${reason}`;
+          return { result: `held: ${reason}`, heldRuns: runs };
         }
       }
       const finding: Finding = {
@@ -809,9 +824,9 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
       const deferred = prepareRevert(fx, state, finding);
       if (deferred) {
         fx.log(`culprit search held: ${deferred}`);
-        return `held: ${deferred}`;
+        return { result: `held: ${deferred}`, heldRuns: runs };
       }
-      return `culprit ${short(result.commit)}`;
+      return { result: `culprit ${short(result.commit)}` };
     }
   }
 }
@@ -1052,6 +1067,29 @@ const HELD_APPROVAL_SITE = new RegExp(`^held: ${APPROVAL_HOLD}([0-9a-f]{12}): `)
 const approvalHoldReason = (base: string, reason: string) => `${APPROVAL_HOLD}${short(base)}: ${reason}`;
 type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
 
+/** Recheck the approvals of the revision that owns the count policy. */
+function countApprovalPolicy(fx: Effects, policy: string, snapshot: ReturnType<typeof readSnapshots> | null):
+  { key: string | undefined } | { reason: string } {
+  try {
+    const acceptances = readCountAcceptancesAt(policy, args => fx.git.output(args));
+    const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
+      absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
+      .map(({ path, text }) => `${backend} ${path}: ${text}`));
+    if (dropped.length) return { reason: dropped.join("; ") };
+    return { key: countApprovalKey(acceptances) };
+  } catch (error) { return { reason: message(error) }; }
+}
+
+/** The full core uses the candidate's policy, even when the controller is pinned elsewhere. */
+function coreApprovalEvidenceReady(fx: Effects, commit: string, verified: string | null): boolean {
+  let snapshot: ReturnType<typeof readSnapshots> | null = null;
+  if (verified) {
+    try { snapshot = readSnapshots(snapshotOf(fx.layout, verified)); }
+    catch { /* The full core seeds an unavailable base. No receipt can be read from it. */ }
+  }
+  return "key" in countApprovalPolicy(fx, commit, snapshot);
+}
+
 /** Recheck pinned policy data without preparing or running a candidate. */
 function probeCountInputs(fx: Effects): { options: CountProbeInputs } | { verdict: "skip" | "held"; reason: string } {
   const verified = fx.git.commit("refs/heads/verified");
@@ -1061,15 +1099,9 @@ function probeCountInputs(fx: Effects): { options: CountProbeInputs } | { verdic
   let snapshot: ReturnType<typeof readSnapshots>;
   try { snapshot = readSnapshots(countBase); }
   catch (error) { return { verdict: "skip", reason: `comparison base ${countBase} cannot be read: ${message(error)}` }; }
-  try {
-    const acceptances = readCountAcceptancesAt(countController, args => fx.git.output(args));
-    const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
-      absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
-      .map(({ path, text }) => `${backend} ${path}: ${text}`));
-    if (dropped.length) return { verdict: "held", reason: dropped.join("; ") };
-    const countApprovals = countApprovalKey(acceptances);
-    return { options: { countBase, countController, countSnapshot: snapshot.fingerprint, ...(countApprovals ? { countApprovals } : {}) } };
-  } catch (error) { return { verdict: "held", reason: message(error) }; }
+  const policy = countApprovalPolicy(fx, countController, snapshot);
+  if ("reason" in policy) return { verdict: "held", reason: policy.reason };
+  return { options: { countBase, countController, countSnapshot: snapshot.fingerprint, ...(policy.key ? { countApprovals: policy.key } : {}) } };
 }
 
 /**
@@ -1168,7 +1200,7 @@ function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present
   const { base, reverts, steps, slot } = owner;
   const at = fx.now().toISOString();
   const approvalFault = options.countApprovals && m.steps[NATIVE_COUNTS] === "FAIL"
-    ? countApprovalProbeFault(m.run, m.commit, options.countBase) : undefined;
+    ? countApprovalFault(m.run, m.commit, options.countBase) : undefined;
   for (const step of present) {
     if (approvalFault && step === NATIVE_COUNTS) continue;
     const key = probeCacheKey(base, reverts, step, options);

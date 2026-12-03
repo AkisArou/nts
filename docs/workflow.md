@@ -820,7 +820,8 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   mismatched evidence holds the search at the probe that observed it. The
   controller rechecks the policy inputs between cycles and starts another
   probe when they validate. A runner verdict that names an evidence failure
-  is kept in its run and excluded from both the probe cache and search replay.
+  is retained with the held search and excluded from both the probe cache
+  and search replay.
   A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
@@ -894,6 +895,11 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   mismatched evidence drops an active approval by name and is red. A dropped
   approval is reported before an incompatible driver can hold the probe. A
   malformed approval file reds the count step by name and holds the search.
+  A core that failed solely on approval evidence stays red and waits for
+  the evidence to validate. It then retries the full core at the same tip.
+  A rise within the approval's count cap adds no second failure when evidence
+  is the only problem. A rise above the cap and other failures still enter the
+  culprit search.
 - **Acceptance.** A green step leaves the snapshot of its commit in its run;
   the controller accepts it only when the whole core run is green and its
   commit becomes verified. An approved rise writes the measured row and carries

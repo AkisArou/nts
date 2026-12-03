@@ -188,7 +188,7 @@ export function absorbedCountApprovals(backend: CountBackend, base: Pick<ReturnT
 /** With no candidate identities, only the external evidence can be checked. */
 export function checkCountAcceptances(backend: CountBackend, acceptances: readonly CountAcceptance[], absorbed: readonly string[],
   identities?: ReadonlyMap<string, CountIdentity>, readEvidence = readAcceptanceEvidence) {
-  const active = new Map<string, CountAcceptance>();
+  const matching = new Map<string, { entry: CountAcceptance; evidenceValid: boolean }>();
   const verdict: CountApprovalVerdict = { acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [] };
   for (const entry of acceptances) {
     if (entry.backend !== backend) continue;
@@ -204,9 +204,9 @@ export function checkCountAcceptances(backend: CountBackend, acceptances: readon
     const identityProblem = identities && !identity ? "benchmark case is missing" : changed ? `${changed} identity changed` : undefined;
     const problem = identityProblem ?? evidenceProblem(entry, readEvidence);
     if (problem) verdict.droppedAcceptances.push({ path, text: `${name}; ${problem}`, cause: identityProblem ? "identity" : "evidence" });
-    else active.set(path, entry);
+    if (!identityProblem) matching.set(path, { entry, evidenceValid: !problem });
   }
-  return { active, verdict };
+  return { matching, verdict };
 }
 
 export interface CountComparison extends CountApprovalVerdict {
@@ -342,12 +342,16 @@ export function compareCounts({ backend, base, revision, identities, observation
         }
       }
       if (direction > 0 && again?.kind === "counted") {
-        const entry = approval.active.get(path);
+        const matching = approval.matching.get(path);
+        const entry = matching?.entry;
         const line = `${text}; its repeat agrees (${perOp(again)} per op)`;
         if (entry && Math.max(perOp(observed), perOp(again)) <= entry.perOp) {
-          result.acceptedRises.push({ path, text: `${line}; ${acceptanceName(entry)}; evidence ${entry.evidence} (SHA-256 ${entry.sha256})` });
-          result.absorbed.push(acceptanceDigest(entry));
-          result.snapshot.rows.push({ path, value: fresh(observed) });
+          // A rise within the approval is already red if its evidence failed.
+          if (matching?.evidenceValid) {
+            result.acceptedRises.push({ path, text: `${line}; ${acceptanceName(entry)}; evidence ${entry.evidence} (SHA-256 ${entry.sha256})` });
+            result.absorbed.push(acceptanceDigest(entry));
+            result.snapshot.rows.push({ path, value: fresh(observed) });
+          }
         } else {
           if (entry) result.droppedAcceptances.push({ path, text: `${acceptanceName(entry)}; observed count exceeds the approved count`, cause: "count" });
           result.rose.push({ path, text: line });
