@@ -2660,6 +2660,8 @@ struct Builder<'p> {
     unsealed_targets: BTreeSet<u32>,
     layouts: BTreeMap<super::super::TypeId, usize>,
     field_slots: Vec<Vec<Slot>>,
+    array_field_owners: Option<Vec<Vec<usize>>>,
+    field_loads: BTreeMap<Node, Vec<(usize, usize)>>,
     reference_layouts: Vec<bool>,
     components: Vec<usize>,
     recursive: BTreeSet<usize>,
@@ -2779,6 +2781,37 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
     project_array_growth(&build, Some(budget), VecDeque::pop_front)
 }
 
+impl ArrayGrowthFacts {
+    /// Analyse JVM arrays using the emitter's physical field identity. Core
+    /// joins the observations before any constructor or accessor gets a row.
+    #[must_use]
+    pub fn with_field_owners(program: &Program, owner: impl Fn(usize, usize) -> usize) -> Self {
+        if !program
+            .funcs
+            .iter()
+            .flat_map(|func| &func.values)
+            .any(|op| super::is_array(&op.ty))
+        {
+            return Self::default();
+        }
+        let mut build = solved(program, Limits::default(), Purpose::ArrayLayout);
+        build.array_field_owners = Some(
+            program
+                .layouts
+                .iter()
+                .enumerate()
+                .map(|(layout, fields)| {
+                    (0..fields.fields.len())
+                        .map(|field| owner(layout, field))
+                        .collect()
+                })
+                .collect(),
+        );
+        let budget = build.graph.work_limit.saturating_sub(build.graph.work);
+        project_array_growth(&build, Some(budget), VecDeque::pop_front)
+    }
+}
+
 fn project_array_growth(
     build: &Builder<'_>,
     outside_budget: Option<usize>,
@@ -2871,7 +2904,7 @@ fn project_array_growth(
         });
         ordinary.chain(boundary).reduce(ArrayGrowth::join)
     };
-    let fields = array_fields(build, |node| growth(node, None));
+    let fields = array_fields(build, outside.as_ref(), |node| growth(node, None));
     let projected = |node| growth(node, Some(&fields));
     let mut facts = ArrayGrowthFacts {
         values: program
@@ -2910,6 +2943,7 @@ fn project_array_growth(
 
 fn array_fields(
     build: &Builder<'_>,
+    outside: Option<&OutsideAnswer>,
     growth: impl Fn(Node) -> Option<ArrayGrowth>,
 ) -> BTreeMap<(usize, usize), ArrayGrowth> {
     let fields: Vec<Vec<_>> = build
@@ -2974,6 +3008,14 @@ fn array_fields(
         }
     }
     let mut projected = BTreeMap::new();
+    for &origin in outside
+        .into_iter()
+        .flat_map(|answer| &answer.resized_arrays)
+    {
+        if let OutsideArray::Field(layout, at) = origin {
+            projected.insert((layout, at), ArrayGrowth::Growable);
+        }
+    }
     for (layout, object) in receivers {
         for &field in &fields[layout] {
             let slot = &build.field_slots[layout][field];
@@ -3146,7 +3188,6 @@ struct OutsideAliases<'a, 'p> {
     demanded: BTreeSet<Node>,
     publications: BTreeSet<Object>,
     arrays: BTreeSet<Object>,
-    object_layouts: BTreeMap<Object, BTreeSet<usize>>,
     published_layouts: Vec<BTreeSet<Object>>,
     receivers: Vec<Vec<usize>>,
     slots: BTreeMap<(OutsideObject, Slot), usize>,
@@ -3171,7 +3212,6 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             demanded: BTreeSet::new(),
             publications: result_publications(build),
             arrays: BTreeSet::new(),
-            object_layouts: BTreeMap::new(),
             published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
             receivers: vec![Vec::new(); build.program.layouts.len()],
             slots: BTreeMap::new(),
@@ -3209,15 +3249,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 walk.seed(node, global.exported.then_some(&global.ty))?;
             }
         }
-        // An open receiver's actual slot can feed an ordinary load even
-        // when no host alias was needed to identify the receiver.
-        for ((object, slot), &node) in &graph.slots {
-            if walk.demanded.contains(&node) && graph.objects[*object].open {
-                for alias in walk.incoming(OutsideObject::Published(*object), slot) {
-                    walk.insert(OutsidePlace::Value(node), alias)?;
-                }
-            }
-        }
+        walk.seed_loads()?;
         let mut resized_objects = BTreeSet::new();
         let mut resized_arrays = BTreeSet::new();
         while let Some((place, object)) = next(&mut walk.pending) {
@@ -3366,10 +3398,6 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         match self.payload_type(ty) {
             HirType::Managed(ManagedType::Object(ty)) => {
                 if let Some(&layout) = self.build.layouts.get(ty) {
-                    self.object_layouts
-                        .entry(object)
-                        .or_default()
-                        .insert(layout);
                     if published {
                         self.published_layouts[layout].insert(object);
                     }
@@ -3421,52 +3449,59 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         Some(())
     }
 
-    /// An emitted typed field has a storage contract. Its compiled writes
-    /// flow below. Erased fields and collection elements can also be filled
-    /// by an outside writer that the typed storage cannot constrain.
-    fn incoming(&self, receiver: OutsideObject, slot: &Slot) -> BTreeSet<OutsideObject> {
-        let layouts: &[usize];
-        let known;
-        match receiver {
-            OutsideObject::Published(object) => {
-                known = self
-                    .object_layouts
-                    .get(&object)
-                    .map_or_else(Vec::new, |set| set.iter().copied().collect::<Vec<_>>());
-                layouts = &known;
-            }
-            OutsideObject::Receiver(ref layout) => layouts = std::slice::from_ref(layout),
-            _ => return BTreeSet::from([OutsideObject::Unknown]),
-        }
-        if layouts.is_empty() || !matches!(slot, Slot::Field(_)) {
-            return BTreeSet::from([OutsideObject::Unknown]);
-        }
-        layouts
-            .iter()
-            .map(|&layout| {
-                let Some(field) = self.build.field_slots[layout]
-                    .iter()
-                    .position(|field| field == slot)
-                else {
-                    return OutsideObject::Unknown;
-                };
-                let ty = self.payload_type(&self.build.program.layouts[layout].fields[field].ty);
-                match ty {
-                    HirType::Managed(ManagedType::Object(ty)) => self
-                        .build
-                        .layouts
-                        .get(ty)
-                        .map_or(OutsideObject::Unknown, |&layout| {
-                            OutsideObject::Receiver(layout)
-                        }),
-                    HirType::Managed(ManagedType::Array(_)) => {
-                        let (owner, field) = self.build.array_field_owner(layout, field);
-                        OutsideObject::Array(OutsideArray::Field(owner, field))
-                    }
-                    _ => OutsideObject::Unknown,
+    fn seed_loads(&mut self) -> Option<()> {
+        let graph = &self.build.graph;
+        // The graph uses OUTSIDE in open slots even when propagation knows
+        // the receiver. Read the load's storage contract at that edge:
+        // a weak receiver class may contain layouts that cannot serve it.
+        for &base in self.demanded.clone().iter() {
+            let (_, watches) = graph.flow_from(base);
+            self.charge(watches.len())?;
+            for watch in watches {
+                if let Watch::Load { slot, into } = watch
+                    && self.demanded.contains(into)
+                    && graph.values[*into].objects.contains(&OUTSIDE)
+                {
+                    self.seed_load(slot, *into)?;
                 }
-            })
-            .collect()
+            }
+        }
+        Some(())
+    }
+
+    fn seed_load(&mut self, slot: &Slot, into: Node) -> Option<()> {
+        let Some(fields) = self.build.field_loads.get(&into) else {
+            return self.insert(OutsidePlace::Value(into), OutsideObject::Unknown);
+        };
+        for &(layout, field) in fields {
+            if &self.build.field_slots[layout][field] != slot {
+                continue;
+            }
+            let ty = self.payload_type(&self.build.program.layouts[layout].fields[field].ty);
+            let alias = match ty {
+                HirType::Managed(ManagedType::Object(ty)) => self
+                    .build
+                    .layouts
+                    .get(ty)
+                    .map_or(OutsideObject::Unknown, |&receiver| {
+                        OutsideObject::Receiver(receiver)
+                    }),
+                HirType::Managed(ManagedType::Array(_)) => {
+                    let (owner, field) = self.build.array_field_owner(layout, field);
+                    OutsideObject::Array(OutsideArray::Field(owner, field))
+                }
+                HirType::Erased
+                | HirType::Managed(
+                    ManagedType::Promise(_)
+                    | ManagedType::Map(..)
+                    | ManagedType::Table(..)
+                    | ManagedType::Set(_),
+                ) => OutsideObject::Unknown,
+                _ => continue,
+            };
+            self.insert(OutsidePlace::Value(into), alias)?;
+        }
+        Some(())
     }
 
     fn insert(&mut self, place: OutsidePlace, object: OutsideObject) -> Option<()> {
@@ -3510,9 +3545,6 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             self.connect(value, place)?;
             self.connect(place, value)?;
         }
-        for object in self.incoming(receiver, slot) {
-            self.insert(place, object)?;
-        }
         Some(place)
     }
 
@@ -3527,8 +3559,15 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         for watch in watches {
             match watch {
                 Watch::Load { slot, into } if self.demanded.contains(into) => {
-                    let slot = self.slot(object, slot)?;
-                    self.connect(slot, OutsidePlace::Value(*into))?;
+                    if object == OutsideObject::Unknown {
+                        self.insert(OutsidePlace::Value(*into), object)?;
+                    } else {
+                        let source = self.slot(object, slot)?;
+                        self.connect(source, OutsidePlace::Value(*into))?;
+                        if !matches!(object, OutsideObject::Published(_)) {
+                            self.seed_load(slot, *into)?;
+                        }
+                    }
                 }
                 Watch::Store { slot, from } if self.demanded.contains(from) => {
                     let slot = self.slot(object, slot)?;
@@ -3986,6 +4025,8 @@ impl<'p> Builder<'p> {
             unsealed_targets: calls.unsealed_targets,
             layouts,
             field_slots,
+            array_field_owners: None,
+            field_loads: BTreeMap::new(),
             reference_layouts,
             components: calls.components,
             recursive: calls.recursive,
@@ -4284,6 +4325,9 @@ impl<'p> Builder<'p> {
     }
 
     fn array_field_owner(&self, layout: usize, field: usize) -> (usize, usize) {
+        if let Some(owners) = &self.array_field_owners {
+            return (owners[layout][field], field);
+        }
         let owner = self.program.layouts[layout].fields[field]
             .declared_by
             .and_then(|ty| self.layouts.get(&ty).copied())
@@ -4292,6 +4336,27 @@ impl<'p> Builder<'p> {
             })
             .unwrap_or(layout);
         (owner, field)
+    }
+
+    fn load_field(&mut self, base: Node, ty: &HirType, field: u32, into: Node) -> bool {
+        let HirType::Managed(ManagedType::Object(ty)) = ty else {
+            return false;
+        };
+        let field = field as usize;
+        let Some(&layout) = self.layouts.get(ty) else {
+            return false;
+        };
+        let Some(slot) = self.field_slots[layout].get(field) else {
+            return false;
+        };
+        self.graph.load(base, slot.clone(), into);
+        if self.purpose == Purpose::ArrayLayout {
+            self.field_loads
+                .entry(into)
+                .or_default()
+                .push((layout, field));
+        }
+        true
     }
 
     fn opaque(&mut self, context: usize, id: ValueId, args: &[ValueId], label: &str) {
@@ -4629,9 +4694,12 @@ impl<'p> Builder<'p> {
                     .insert(format!("global:{global}"));
             }
             OpKind::FieldGet { object, field } => {
-                if let Some(slot) = self.field(&function.value(*object).ty, *field) {
-                    self.graph.load(self.value(context, *object), slot, into);
-                } else {
+                if !self.load_field(
+                    self.value(context, *object),
+                    &function.value(*object).ty,
+                    *field,
+                    into,
+                ) {
                     self.opaque(context, id, &[*object], "unresolved field read");
                 }
             }
@@ -4658,20 +4726,22 @@ impl<'p> Builder<'p> {
                 if self.purpose == Purpose::ArrayLayout =>
             {
                 for ty in arms {
-                    if let Some(slot) =
-                        self.field(&HirType::Managed(ManagedType::Object(*ty)), *field)
-                    {
-                        self.graph.load(self.value(context, *value), slot, into);
-                    }
+                    self.load_field(
+                        self.value(context, *value),
+                        &HirType::Managed(ManagedType::Object(*ty)),
+                        *field,
+                        into,
+                    );
                 }
             }
             OpKind::OpenFieldGet { object, arms } if self.purpose == Purpose::ArrayLayout => {
                 for arm in arms {
-                    if let Some(slot) =
-                        self.field(&HirType::Managed(ManagedType::Object(arm.ty)), arm.field)
-                    {
-                        self.graph.load(self.value(context, *object), slot, into);
-                    }
+                    self.load_field(
+                        self.value(context, *object),
+                        &HirType::Managed(ManagedType::Object(arm.ty)),
+                        arm.field,
+                        into,
+                    );
                 }
             }
             OpKind::OpenFieldSet {

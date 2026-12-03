@@ -258,12 +258,10 @@ impl<'a> JvmProgram<'a> {
         }
         let published = crate::entry::published(program);
         let implementation_names = crate::entry::implementation_names(program, &published);
-        let arrays = ArrayGrowthFacts::of(program);
-        let array_signatures = array_signatures(program, &arrays, &selectors);
         let mut facts = Self {
             program,
-            arrays,
-            array_signatures,
+            arrays: ArrayGrowthFacts::default(),
+            array_signatures: Vec::new(),
             array_fields: FxHashMap::default(),
             by_type,
             bases: crate::hierarchy::Bases::default(),
@@ -286,6 +284,11 @@ impl<'a> JvmProgram<'a> {
         };
         facts.bases = crate::hierarchy::Bases::new(&facts);
         facts.fields = crate::hierarchy::Fields::new(&facts);
+        facts.arrays = ArrayGrowthFacts::with_field_owners(program, |layout, field| {
+            let owner = crate::hierarchy::declares_field(&facts, &program.layouts[layout], field);
+            facts.index(owner).unwrap_or(layout)
+        });
+        facts.array_signatures = array_signatures(program, &facts.arrays, &facts.selectors);
         facts.array_fields =
             facts.array_field_storage(|layout, field| facts.arrays.field(layout, field));
         facts.positional = facts.positional_accesses();
@@ -696,12 +699,25 @@ impl<'a> JvmProgram<'a> {
                 {
                     fields
                         .entry((owner, at))
-                        .and_modify(|earlier: &mut ArrayGrowth| *earlier = earlier.join(growth))
-                        .or_insert(growth);
+                        .and_modify(|(earlier, previous): &mut (ArrayGrowth, usize)| {
+                            assert_eq!(
+                                *earlier,
+                                growth,
+                                "internal compiler error: inconsistent array layout for {}.{} through {} and {}",
+                                self.program.layouts[owner].name,
+                                self.program.layouts[owner].fields[at].name,
+                                self.program.layouts[*previous].name,
+                                layout.name,
+                            );
+                        })
+                        .or_insert((growth, index));
                 }
             }
         }
         fields
+            .into_iter()
+            .map(|(slot, (growth, _))| (slot, growth))
+            .collect()
     }
 
     fn observed_array_field(&self, layout: &Layout, at: usize) -> Option<ArrayGrowth> {
