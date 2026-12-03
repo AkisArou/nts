@@ -519,14 +519,7 @@ fn literal_constant(
             if *reference == name {
                 return true;
             }
-            // An argument's parent is its list's call.
-            let mut parent = probe.node(*reference).parent;
-            while let Some(list) = parent
-                && probe.node(list).kind == NodeKind::List
-            {
-                parent = probe.node(list).parent;
-            }
-            let Some(parent) = parent else {
+            let Some(parent) = probe.operand_parent(*reference) else {
                 return false;
             };
             match probe.kind_of(parent) {

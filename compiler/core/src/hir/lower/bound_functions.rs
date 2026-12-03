@@ -63,10 +63,10 @@ impl FuncBuilder<'_> {
         &mut self,
         site: NodeId,
     ) -> Result<(Vec<Field>, Vec<Param>, HirType), Diagnostic> {
-        let callee = *self
-            .children(site)
-            .first()
-            .ok_or_else(|| self.unsupported(site, "a `bind` with no callee"))?;
+        let callee = self
+            .call_site(site)
+            .ok_or_else(|| self.unsupported(site, "a `bind` with no callee"))?
+            .callee;
         let (function, _) = self
             .member_access(callee)
             .ok_or_else(|| self.unsupported(site, "a `bind` not on a member"))?;
@@ -252,10 +252,10 @@ impl FuncBuilder<'_> {
         }
         let own_at = args.len();
         args.extend(own);
-        let callee_node = *self
-            .children(site)
-            .first()
-            .ok_or_else(|| self.unsupported(site, "a `bind` with no callee"))?;
+        let callee_node = self
+            .call_site(site)
+            .ok_or_else(|| self.unsupported(site, "a `bind` with no callee"))?
+            .callee;
         // Inside the raising variant the call is at the raising entry, so a raise
         // goes on to this body's caller; the call has no node to ask. The test
         // after it returns a zero of this body's result, which is what

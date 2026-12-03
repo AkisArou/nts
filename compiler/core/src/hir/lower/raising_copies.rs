@@ -650,11 +650,8 @@ pub(super) fn a_raising_callee_of(
     // no flag test, so the base's `throw` left a `try` that compiled -- 10 of 29 cases.
     // `raising_suffix_of` asks `has_a_raising_copy`, which asks this, so a `None` here is
     // silently an unsuffixed name rather than a refusal.
-    if probe
-        .children(call)
-        .first()
-        .is_some_and(|callee| probe.kind_of(*callee) == Some(syntax::SUPER_KEYWORD))
-    {
+    let site = probe.invocation(call)?;
+    if probe.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD) {
         return probe
             .enclosing_class(call)
             .and_then(|class| declared_base_class(snapshot, probe, class))
@@ -671,9 +668,8 @@ pub(super) fn a_raising_callee_of(
     // typed: (n: number) => number = apply` is the annotation's signature, a
     // declaration with no copy, so a `try` around it named the ordinary entry
     // and lost the `throw`.
-    if let Some(callee) = probe.children(call).first()
-        && probe.kind_of(*callee) == Some(syntax::IDENTIFIER)
-        && let Some(symbol) = probe.node(*callee).symbol
+    if probe.kind_of(site.callee) == Some(syntax::IDENTIFIER)
+        && let Some(symbol) = probe.node(site.callee).symbol
         && let Some(function) = function_behind_const(probe, probe.denoted_symbol(symbol).0)
     {
         return Some(probe.implementation_of(function));
@@ -748,9 +744,8 @@ fn the_methods_a_union_receiver_runs(
     call: NodeId,
 ) -> Vec<NodeId> {
     let Some((receiver, key)) = probe
-        .children(call)
-        .first()
-        .and_then(|callee| probe.member_access_key(*callee))
+        .call_site(call)
+        .and_then(|site| probe.member_access_key(probe.through_assertions(site.callee)))
     else {
         return Vec::new();
     };
@@ -1342,9 +1337,8 @@ pub(super) fn describe_gate_holder(
     // Through a cast or a `!`, and an element read by what it reads from: its last
     // child is the index, so `queue[i]()` was once named `i`.
     let callee = probe
-        .children(call)
-        .first()
-        .map(|callee| probe.through_assertions(*callee))
+        .invocation(call)
+        .map(|site| probe.through_assertions(site.callee))
         .and_then(|callee| {
             let last_text = |at: NodeId| {
                 probe.children(at).last().and_then(|last| {

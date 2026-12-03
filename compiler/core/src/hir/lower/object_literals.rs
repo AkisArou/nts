@@ -35,7 +35,7 @@ impl FuncBuilder<'_> {
         if keys.len() != self.children(id).len() {
             return None;
         }
-        let parent = self.syntactic_parent(id)?;
+        let parent = self.operand_parent(id)?;
         let target = match self.kind_of(parent) {
             _ if self.invocation(parent).is_some() => {
                 let argument = self.arguments_of(parent).iter().position(|c| *c == id)?;

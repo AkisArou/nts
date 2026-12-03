@@ -613,7 +613,7 @@ impl FuncBuilder<'_> {
         if depth > 8 {
             return None;
         }
-        let parent = self.syntactic_parent(id)?;
+        let parent = self.operand_parent(id)?;
         match self.kind_of(parent) {
             Some(syntax::ARRAY_LITERAL_EXPRESSION) => {
                 self.contextual_array_element(id, parent, depth)

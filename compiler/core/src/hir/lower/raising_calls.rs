@@ -1346,12 +1346,15 @@ impl FuncBuilder<'_> {
                 ArgumentMembers::Unresolved => false,
             });
         }
-        if a_value_held_callee(self.snapshot, self, CalleeOrigin::GetterResultOf(call)) {
-            return true;
-        }
-        let Some(callee) = self.children(call).first().copied() else {
+        let Some(site) = self.invocation(call) else {
             return false;
         };
+        if a_value_held_callee(self.snapshot, self, CalleeOrigin::GetterResultOf(call))
+            || (!site.construct && self.invokes_indexed_value(site))
+        {
+            return true;
+        }
+        let callee = site.callee;
         // An indirect callee -- `fns[0]()`, `this.handler()` -- has no symbol to
         // ask, and what it reaches is exactly what cannot be known here. Treated
         // as compiled, because the alternative is to assume the one thing this

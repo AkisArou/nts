@@ -74,7 +74,7 @@ pub(super) fn an_inlined_construction(
     if probe.kind_of(call) != Some(syntax::NEW_EXPRESSION) {
         return None;
     }
-    let callee = *probe.children(call).first()?;
+    let callee = probe.call_site(call)?.callee;
     let reference = probe.referenced_value(callee)?;
     the_inlined_chain(probe, probe.referenced_declaration(reference.symbol)?)
 }

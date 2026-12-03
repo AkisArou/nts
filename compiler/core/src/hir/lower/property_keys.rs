@@ -372,31 +372,21 @@ impl FuncBuilder<'_> {
     /// computed name it really does name `"0"`; that is why this does not defer
     /// to `literal_name` for every literal kind, and why widening it to numbers
     /// would make `someGlobal[0]` refuse as a member named `0`.
-    ///
-    /// `first`/`last` rather than a two-element destructure, because `?.` is a
-    /// token of its own among the children ([`Self::ends_an_optional_chain`]
-    /// says so): `console?.error` has three, and it lowers today.
     pub(super) fn member_access(&self, access: NodeId) -> Option<(NodeId, String)> {
-        let parts = self.children(access);
-        if parts.len() < 2 {
-            return None;
-        }
-        let (object, member) = (*parts.first()?, *parts.last()?);
-        let name = match self.kind_of(access)? {
-            syntax::PROPERTY_ACCESS_EXPRESSION => self
-                .node(member)
+        let member = self.member_reference(access)?;
+        let name = if member.indexed {
+            if self.kind_of(member.key) != Some(syntax::STRING_LITERAL) {
+                return None;
+            }
+            self.literal_name(member.key)?
+        } else {
+            self.node(member.key)
                 .text
                 .as_ref()
                 .and_then(|text| text.as_utf8())
-                .map(str::to_owned)?,
-            syntax::ELEMENT_ACCESS_EXPRESSION
-                if self.kind_of(member) == Some(syntax::STRING_LITERAL) =>
-            {
-                self.literal_name(member)?
-            }
-            _ => return None,
+                .map(str::to_owned)?
         };
-        Some((object, name))
+        Some((member.receiver, name))
     }
 
     /// Semantic member access. String-only analyses project this through

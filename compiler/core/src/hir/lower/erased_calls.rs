@@ -180,7 +180,7 @@ fn uses_are_closed(
             continue;
         }
         for reference in references.get(&symbol).into_iter().flatten() {
-            let Some(parent) = walk::parent(probe.snapshot, *reference) else {
+            let Some(parent) = probe.operand_parent(*reference) else {
                 return false;
             };
             let children = probe.children(parent);

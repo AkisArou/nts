@@ -186,9 +186,8 @@ impl FuncBuilder<'_> {
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     fn reaction_shape(&self, site: NodeId) -> Result<ReactionShape, Diagnostic> {
         let Some((receiver, method)) = self
-            .children(site)
-            .first()
-            .and_then(|callee| self.member_access(*callee))
+            .call_site(site)
+            .and_then(|site| self.member_access(site.callee))
         else {
             return Err(self.unsupported(site, "a promise reaction whose method is not named"));
         };

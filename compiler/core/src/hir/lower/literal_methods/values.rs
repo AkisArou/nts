@@ -236,7 +236,7 @@ fn consume_value(
     pending: &mut Vec<(SymbolId, Value)>,
     forwarded: &mut Vec<Position>,
 ) -> bool {
-    let Some(parent) = walk::parent(probe.snapshot, expression) else {
+    let Some(parent) = probe.operand_parent(expression) else {
         return false;
     };
     let children = probe.children(parent);

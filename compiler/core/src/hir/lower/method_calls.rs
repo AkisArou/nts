@@ -3,8 +3,8 @@
 use super::interfaces::unfilled_interface_method;
 use super::{
     Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor,
-    MethodsOf, NodeId, NodeKind, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator, TypeId,
-    TypeKind, ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances, access,
+    MethodsOf, NodeId, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator, TypeId, TypeKind,
+    ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances, access,
     callable_fields, interface_family_can_raise, is_static_member, member_dispatch_key,
     named_representation, syntax,
 };

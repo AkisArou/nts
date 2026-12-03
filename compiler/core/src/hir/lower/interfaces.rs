@@ -1093,7 +1093,7 @@ pub(super) fn interface_member_of(
     hierarchy: &Hierarchy,
     call: NodeId,
 ) -> Option<(TypeId, MemberKey)> {
-    let callee = probe.children(call).first().copied()?;
+    let callee = probe.call_site(call)?.callee;
     let children = probe.children(callee);
     let (receiver, member) = (children.first()?, children.last()?);
     if receiver == member {

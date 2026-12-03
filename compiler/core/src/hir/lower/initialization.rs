@@ -969,7 +969,7 @@ impl Summaries<'_, '_> {
     /// run code. Prototype creation is excluded because its supported forms
     /// can expose inherited methods.
     fn class_is_reflected(&self, at: NodeId) -> bool {
-        let Some(call) = self.probe.syntactic_parent(at) else {
+        let Some(call) = self.probe.operand_parent(at) else {
             return false;
         };
         let Some(site) = self.probe.call_site(call) else {

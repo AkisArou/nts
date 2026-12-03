@@ -1646,7 +1646,7 @@ impl FuncBuilder<'_> {
         // `size === 0 ? null : new Array(size)` -- as its type is.
         let destination = self.past_the_choices(id);
         let context = own.or_else(|| {
-            self.syntactic_parent(destination)
+            self.operand_parent(destination)
                 .and_then(|at| self.hole_context(destination, at))
         });
         let holed = match context {

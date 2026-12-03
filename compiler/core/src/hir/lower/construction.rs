@@ -632,7 +632,7 @@ impl FuncBuilder<'_> {
     /// value typed `new (n: number) => Sized` is that type's signature, which
     /// has no body. `None` where the callee references no source class.
     pub(super) fn referenced_constructor(&self, site: NodeId) -> Option<NodeId> {
-        let callee = *self.children(site).first()?;
+        let callee = self.invocation(site)?.callee;
         let reference = self.referenced_value(callee)?;
         if self.checked_global_reference(callee).is_some() {
             return None;

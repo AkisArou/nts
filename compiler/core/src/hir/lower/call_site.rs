@@ -30,13 +30,12 @@ impl CallSite {
             // The template object is the first argument. Each substitution is
             // an independent argument, evaluated at this invocation.
             return std::iter::once(template)
-                .chain(probe.children(template).into_iter().filter_map(|span| {
-                    if probe.kind_of(span) == Some(syntax::TEMPLATE_SPAN) {
-                        probe.node(span).children.first().copied()
-                    } else {
-                        None
-                    }
-                }))
+                .chain(
+                    probe
+                        .children(template)
+                        .into_iter()
+                        .filter_map(|span| probe.template_substitution(span)),
+                )
                 .collect();
         }
         probe
@@ -104,6 +103,26 @@ impl FuncBuilder<'_> {
         }
         let site = self.call_site(self.node(template).parent?)?;
         (site.template == Some(template)).then_some(site.id)
+    }
+
+    fn template_substitution(&self, span: NodeId) -> Option<NodeId> {
+        if self.kind_of(span) != Some(syntax::TEMPLATE_SPAN) {
+            return None;
+        }
+        self.node(span).children.first().copied()
+    }
+
+    /// The expression consuming this value. A tagged substitution is consumed
+    /// by the invocation; a substitution in a plain template keeps its span.
+    pub(super) fn operand_parent(&self, operand: NodeId) -> Option<NodeId> {
+        let parent = self.syntactic_parent(operand)?;
+        if self.template_substitution(parent) == Some(operand)
+            && let Some(template) = self.syntactic_parent(parent)
+            && let Some(site) = self.template_argument_site(template)
+        {
+            return Some(site);
+        }
+        Some(parent)
     }
 
     pub(super) fn member_reference(&self, access: NodeId) -> Option<MemberReference> {

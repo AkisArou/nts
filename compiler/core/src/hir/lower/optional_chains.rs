@@ -113,19 +113,25 @@ impl FuncBuilder<'_> {
                     | syntax::NON_NULL_EXPRESSION
             )
         ) {
-            let children = self.children(at);
-            if children
-                .iter()
-                .any(|child| self.kind_of(*child) == Some(syntax::QUESTION_DOT_TOKEN))
-                && !self.chain_present.contains_key(&at)
-            {
+            let (base, optional) = self.optional_chain_link(at);
+            if optional && !self.chain_present.contains_key(&at) {
                 links.push(at);
             }
-            let Some(&base) = children.first() else { break };
+            let Some(base) = base else { break };
             at = base;
         }
         links.reverse();
         links
+    }
+
+    fn optional_chain_link(&self, id: NodeId) -> (Option<NodeId>, bool) {
+        if let Some(site) = self.call_site(id) {
+            return (Some(site.callee), site.optional);
+        }
+        if let Some(member) = self.member_reference(id) {
+            return (Some(member.receiver), member.optional);
+        }
+        (self.children(id).first().copied(), false)
     }
 
     /// Whether `id` is, or ends in, a `?.` link still to be tested.
@@ -154,7 +160,7 @@ impl FuncBuilder<'_> {
         let Some((&link, rest)) = links.split_first() else {
             return self.lower_expression(id);
         };
-        if self.kind_of(link) == Some(syntax::CALL_EXPRESSION) {
+        if self.is_optional_call(link) {
             return Err(self.unsupported(link, "an optional call `f?.()` inside a longer chain"));
         }
         let Some(&object) = self.children(link).first() else {
@@ -220,7 +226,7 @@ impl FuncBuilder<'_> {
             }
             return Ok(());
         };
-        if self.kind_of(link) == Some(syntax::CALL_EXPRESSION) {
+        if self.is_optional_call(link) {
             return Err(self.unsupported(link, "an optional call `f?.()` inside a longer chain"));
         }
         let Some(&object) = self.children(link).first() else {
@@ -326,22 +332,8 @@ impl FuncBuilder<'_> {
         ) {
             return false;
         }
-        let children = self.children(id);
-        // `?.` is a token of its own, so `a?.b`, `a?.[i]` and `a?.()` each carry
-        // one among their children.
-        children
-            .iter()
-            .any(|child| self.kind_of(*child) == Some(syntax::QUESTION_DOT_TOKEN))
-            // And the base of a chain is always child zero -- the object of an
-            // access, the callee of a call. **Recursing is what makes this a
-            // question about the chain rather than about the last link.** The
-            // first version tested only the node itself and missed
-            // `a?.p[i].q`, where the optional link is two nodes down: the
-            // example written to pin the boundary found it, by disagreeing with
-            // node on 5 of 29 cases.
-            || children
-                .first()
-                .is_some_and(|base| self.ends_an_optional_chain(*base))
+        let (base, optional) = self.optional_chain_link(id);
+        optional || base.is_some_and(|node| self.ends_an_optional_chain(node))
     }
 
     /// `a?.b` -- `a.b` unless `a` is absent, and `undefined` when it is.
@@ -527,9 +519,10 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_optional_call(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        let Some(&callee_node) = self.children(id).first() else {
+        let Some(site) = self.call_site(id) else {
             return Err(self.unsupported(id, "an optional call with no callee"));
         };
+        let callee_node = site.callee;
         // In `o?.[key]?.()`, the receiver passed as `this` belongs to the
         // present arm of the access. Keep the call in that arm so the receiver
         // is available and the absent arm skips both the key and the call.
