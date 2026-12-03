@@ -198,6 +198,7 @@
         "tooling/bench/build-details.ts",
         "tooling/bench/build-records.test.ts",
         "tooling/bench/build-records.ts",
+        "tooling/bench/case-inputs.ts",
         "tooling/bench/census-frames.test.ts",
         "tooling/bench/census-frames.ts",
         "tooling/bench/comparator-pins.test.ts",
@@ -255,6 +256,7 @@
         "tooling/bench/peak-rss-cell.test.ts",
         "tooling/bench/peak-rss-cell.ts",
         "tooling/bench/record-migrations.ts",
+        "tooling/bench/run-cells.ts",
         "tooling/bench/run-journal.ts",
         "tooling/bench/run-outcomes.test.ts",
         "tooling/bench/run-outcomes.ts",
@@ -1515,7 +1517,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:dfe1fac357b6eba724badde0c116e47bd0556dbdc64d3f5bda4c73ef0fa1ae87"
+      "source": "sha256:d37c519bc5b764207408f153b7c080ff74bc3b3e22f2c2a19cbd723565a5d0e4"
     }
   }
 }
