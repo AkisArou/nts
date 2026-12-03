@@ -13,7 +13,7 @@ import {censusReport} from "./census-log-fixture.ts";
 // is once the unit ends, and a refused records commit is applied again on the
 // newest main until it lands or its attempts run out.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs, {existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync} from "node:fs";
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
@@ -25,7 +25,7 @@ const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
 import type { Applier, Recorder } from "./records.ts";
-import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
+import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, controllerGates, countOnce, cycle, probe, rangeReachEach, toolingChains, toolingNamesOn, rangeReaches, fullCheckStatus, parseOptions, partSteps, RECORDER_LOG, recordJob, recordingPins, recordPending, RECORDS_ATTEMPTS, RECORDS_OUTCOME, RECORDS_UNIT_LOG, recordsUnit, statusText, TEST262_NEW_FAILS, waitForControllerCycle, type CountEffects, type Effects} from "./service.ts";
 import {countProbeKey,reachesAny} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
@@ -4752,4 +4752,86 @@ test("replacing a verified snapshot invalidates disk and interrupted-search prob
   assert.ok(probes.some(m => m.commit === controller), "the interrupted-search proof is measured again");
   assert.ok(probes.some(m => m.commit === bad), "the old disk cache verdict is measured again");
   assert.deepEqual(readState(repo.layout.state).culprits.map(c => c.commit), [bad]);
+});
+
+const acceptanceFile = "tooling/records/native-count-acceptances.json";
+const countSteps = ["native-counts"];
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const towersEvidence = "two measurements at 657,380\n";
+const towersApproval = {
+  path: "benchmarks/cases/awfy-towers", backend: "llvm", perOp: 657_380, source: "b".repeat(64), driver: "c".repeat(64),
+  commit: "a".repeat(40), evidence: "~/.cache/nts-scratch/1337/core.log", sha256: sha256(towersEvidence), decision: "towers decision", issue: 1337,
+};
+const approvalPolicy = (...acceptances: typeof towersApproval[]) => JSON.stringify({ version: 1, acceptances });
+const approvalFingerprint = (...entries: typeof towersApproval[]) => sha256(JSON.stringify(entries.map(entry => sha256(JSON.stringify(entry))).sort()));
+
+function countReuseFixture(t: TestContext, policy: string) {
+  const repo = repository(t), gate = fakeGate(repo, { all: countSteps, wide: [] });
+  const good = repo.commit({ "src.txt": "good\n" }, "good");
+  repo.git.run(["update-ref", "refs/heads/verified", good]);
+  writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({ metadata: { version: 1, backend, revision: good }, rows: [] })),
+    { version: 1, revision: good, base: null, verdict: "pass", backends: [], walls: {} });
+  const controller = repo.commit({ [acceptanceFile]: policy }, "controller policy");
+  const evidence = join(repo.dir, "count-evidence.log");
+  writeFileSync(evidence, towersEvidence);
+  const fx = harness(repo, gate);
+  fx.readCountEvidence = path => {
+    assert.equal(path, towersApproval.evidence);
+    return readFileSync(evidence);
+  };
+  const state = emptyState();
+  const snapshot = readSnapshots(snapshotOf(repo.layout, good)).fingerprint;
+  const reply = { base: good, reverts: [], steps: countSteps, verdict: "green" as const, failed: [], run: "recorded-green" };
+  const remember = (fresh: boolean, approvals?: string) => {
+    const key = countProbeKey(controller, snapshot, approvals);
+    if (fresh) {
+      const slot = JSON.stringify([good, [], countSteps, true, key]) + ":1";
+      state.searching = { part: "core", commit: controller, start: controller, run: "previous", probes: { [slot]: reply } };
+    } else state.probes.push({ key: `${probeKey(good, [])} counts:${key}`, step: "native-counts", verdict: "green",
+      run: reply.run, at: fx.now().toISOString() });
+  };
+  return { evidence, remember, controller, snapshot, measured: gate.measured, measure: (fresh: boolean) => probe(fx, state, "core")(good, [], countSteps, fresh) };
+}
+
+for (const fresh of [false, true]) {
+  test(`native count ${fresh ? "resume" : "cache"} rechecks approval evidence before returning green`, async t => {
+    const f = countReuseFixture(t, approvalPolicy(towersApproval));
+    f.remember(fresh, approvalFingerprint(towersApproval));
+    assert.equal((await f.measure(fresh)).run, "recorded-green");
+    writeFileSync(f.evidence, "altered\n");
+    const changed = await f.measure(fresh);
+    assert.equal(changed.verdict, "red");
+    assert.deepEqual(changed.failed, countSteps);
+    assert.match(changed.reason!, /approval #1337 .*has SHA-256/);
+    rmSync(f.evidence);
+    const missing = await f.measure(fresh);
+    assert.equal(missing.verdict, "red");
+    assert.match(missing.reason!, /approval #1337 .*cannot read evidence/);
+    assert.equal(f.measured.length, 0);
+  });
+}
+
+test("native count probes key even an unrelated approval edit and preserve the empty-policy key", async t => {
+  const unrelated = { ...towersApproval, path: "benchmarks/cases/other" };
+  const changed = { ...unrelated, perOp: 123 };
+  const f = countReuseFixture(t, approvalPolicy(towersApproval, changed));
+  f.remember(false, approvalFingerprint(towersApproval, unrelated));
+  assert.notEqual((await f.measure(false)).run, "recorded-green");
+  assert.equal(f.measured.length, 1);
+  const empty = countReuseFixture(t, approvalPolicy());
+  assert.equal(countProbeKey(empty.controller, empty.snapshot), JSON.stringify([empty.controller, empty.snapshot]));
+  empty.remember(false);
+  assert.equal((await empty.measure(false)).run, "recorded-green");
+  assert.equal(empty.measured.length, 0);
+});
+
+test("native count probes refuse a malformed pinned approval record without reusing green", async t => {
+  const f = countReuseFixture(t, JSON.stringify({ version: 2, acceptances: [] }));
+  f.remember(false);
+  for (const fresh of [false, true]) {
+    const result = await f.measure(fresh);
+    assert.equal(result.verdict, "red");
+    assert.match(result.reason!, /native-count-acceptances\.json: unsupported acceptance version/);
+  }
+  assert.equal(f.measured.length, 0);
 });

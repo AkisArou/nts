@@ -114,7 +114,7 @@ import { DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wid
 import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CountRecord, type Culprit, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type State } from "./state.ts";
 import { BENCH_UNIT, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
-import { readSnapshots } from "../records/native-counts.ts";
+import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 const HELD_RETRY_MS = HOUR / 2;
@@ -144,6 +144,8 @@ export type Effects = {
   units: Units;
   /** The production gate's independent worker. In-process gates supply their own results. */
   measurement?: { unit: string; code: () => string; source: (commit: string) => string; wait: () => Promise<void> };
+  /** Approval evidence bytes, read from issue scratch by the record owner in production. */
+  readCountEvidence?: (path: string) => Uint8Array;
   /** The Node a tree's own code runs on: the one its .tool-versions pins. */
   node: (tree: string) => string;
   /** One of the full check's trees at a commit, set up as pinned.sh sets a gate tree up: checked out, cleaned, its inputs linked. */
@@ -1027,7 +1029,7 @@ export function toolingNamesSince(chain: ToolingChain): string[] {
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string) => readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
+export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string) => readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
   const occurrences = new Map<string, number>();
   return async (base, reverts, steps, fresh) => {
     if(part==="wide")beforeWideMeasurement(fx,state);
@@ -1038,15 +1040,29 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
     const verified = counts ? fx.git.commit("refs/heads/verified") : null;
     const countBase = verified ? snapshotOf(fx.layout, verified) : undefined;
     const countController = counts ? fx.measurement?.code() ?? fx.git.commit("HEAD") ?? undefined : undefined;
-    let countProbe: Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot"> = {};
+    let countProbe: Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals"> = {};
     if (counts) {
       if (!countBase || !countController) return result("skip", "", [], "native-counts: no verified snapshot or pinned controller for the probe");
-      try { countProbe = { countBase, countController, countSnapshot: readSnapshots(countBase).fingerprint }; }
+      let snapshot: ReturnType<typeof readSnapshots>;
+      try { snapshot = readSnapshots(countBase); }
       catch (error) { return result("skip", "", [], `native-counts: comparison base ${countBase} cannot be read: ${message(error)}`); }
+      const approvalRed = (reason: string): Probe => {
+        fx.log(`native-counts probe at ${short(base)} red: ${reason}`);
+        return result("red", "", [NATIVE_COUNTS], reason);
+      };
+      try {
+        const acceptances = readCountAcceptancesAt(countController, args => fx.git.output(args));
+        const dropped = COUNT_BACKENDS.flatMap(backend => checkCountAcceptances(backend, acceptances,
+          absorbedCountApprovals(backend, snapshot), undefined, fx.readCountEvidence).verdict.droppedAcceptances
+          .map(({ path, text }) => `${backend} ${path}: ${text}`));
+        if (dropped.length) return approvalRed(dropped.join("; "));
+        const countApprovals = countApprovalKey(acceptances);
+        countProbe = { countBase, countController, countSnapshot: snapshot.fingerprint, ...(countApprovals ? { countApprovals } : {}) };
+      } catch (error) { return approvalRed(message(error)); }
     }
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countController, countProbe.countSnapshot) : null]);
+    const key = JSON.stringify([base, reverts, steps, fresh, counts ? countProbeKey(countController, countProbe.countSnapshot, countProbe.countApprovals) : null]);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
@@ -1099,12 +1115,12 @@ function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string)
   };
 }
 
-/** A cached probe verdict's key: a count's is also keyed by the snapshot it compared with. */
+/** A cached probe verdict's key: a count's also binds its verified snapshot and approval policy. */
 function probeCacheKey(base: string, reverts: string[], step: string,
-  { tooling: files, countSnapshot, countController }: Pick<MeasurementRequest["options"], "tooling" | "countSnapshot" | "countController">): string {
+  { tooling: files, countSnapshot, countController, countApprovals }: Pick<MeasurementRequest["options"], "tooling" | "countSnapshot" | "countController" | "countApprovals">): string {
   const composition = probeKey(base, reverts);
   return step === "tooling" && files ? `${composition} tooling:${files.join(",")}`
-    : step === NATIVE_COUNTS ? `${composition} counts:${countProbeKey(countController, countSnapshot)}` : composition;
+    : step === NATIVE_COUNTS ? `${composition} counts:${countProbeKey(countController, countSnapshot, countApprovals)}` : composition;
 }
 
 function probeFailures(owner: ProbeMeasurement, failures: Probe["failures"]): Probe["failures"] {

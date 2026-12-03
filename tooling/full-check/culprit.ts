@@ -49,9 +49,9 @@ export function probeInstruments(steps: readonly string[], controller: string | 
   };
 }
 
-/** Native-count verdicts are reusable only with the same instrument and base. */
-export function countProbeKey(controller: string | undefined, snapshot: string | undefined) {
-  return JSON.stringify([controller, snapshot]);
+/** Native-count verdicts bind the instrument, base and any approval policy. */
+export function countProbeKey(controller: string | undefined, snapshot: string | undefined, approvals?: string) {
+  return JSON.stringify(approvals === undefined ? [controller, snapshot] : [controller, snapshot, approvals]);
 }
 
 /** `blocked`: the line could not be built, because `blockedBy`'s revert does not apply; nothing was run. */

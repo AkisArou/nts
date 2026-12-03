@@ -34,8 +34,8 @@ import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { LEGACY_NATIVE_COUNTS_SKIP, NATIVE_COUNT_PROTOCOL } from "../gate/verdict-policy.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
-import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, compareCounts, movedRows, readCountAcceptances, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
-  type CountBackend, type CountComparison, type CountIdentity, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
+import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, absorbedCountApprovals, checkCountAcceptances, compareCounts, emptyCountComparison, movedRows, readCountAcceptances, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
+  type CountAcceptance, type CountBackend, type CountComparison, type CountIdentity, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { benchmarkCases, benchmarkIdentities, runCells } from "./build-records.ts";
 import { COUNT_REPLAY_REQUEST, fixedRepetitions } from "./count-driver.ts";
 import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
@@ -246,6 +246,30 @@ export function comparisonLines(one: CountComparison): string[] {
   return kinds.flatMap(([kind, word]) => (one[kind] as { path: string; text: string }[]).map(line => `${COUNT_COLUMNS[one.backend]} ${word}: ${line.path}: ${line.text}`));
 }
 
+function reportComparisons(output: string, revision: string, base: string | null, comparisons: CountComparison[], walls: CountVerdict["walls"]): CountVerdict {
+  const verdict: CountVerdict = { version: 1, revision, base, verdict: verdictOf(comparisons),
+    backends: comparisons.map(({ snapshot: _, ...rest }) => rest), walls };
+  for (const one of comparisons) for (const line of comparisonLines(one)) console.log(line);
+  for (const one of comparisons) console.log(`${COUNT_COLUMNS[one.backend]}: ${one.kept} kept, ${one.dropped.length} dropped, ${one.pending.length} pending, ${one.invalidated.length} invalidated, `
+    + `${one.acceptedRises.length} approved rise(s), ${one.droppedAcceptances.length} dropped approval(s), ${one.absorbedAcceptances.length} absorbed approval(s), `
+    + `${one.rose.length} rose, ${one.lost.length} lost, ${one.held.length} held, ${one.unsteady.length} unsteady, ${one.stuck.length} unsteady past ${UNSTEADY_LIMIT} mains, ${one.unmeasured.length} unmeasured, ${one.gone.length} gone`);
+  durableRecord(join(output, "verdict.json"), verdict);
+  if (verdict.verdict === "fail") console.log(`native counts RED at ${revision.slice(0, 12)} against ${base?.slice(0, 12) ?? "no base"}`);
+  return verdict;
+}
+
+/** A dropped approval is a red finding even if the driver cannot replay the base. */
+export function checkProbeBase(revision: string, base: Pick<ReturnType<typeof readBase>, "revision" | "verdict" | "snapshots">,
+  identities: ReadonlyMap<string, CountIdentity>, driver: string, acceptances: readonly CountAcceptance[]): CountComparison[] {
+  const approvals = COUNT_BACKENDS.map(backend => ({
+    ...emptyCountComparison(backend, revision),
+    ...checkCountAcceptances(backend, acceptances, absorbedCountApprovals(backend, base), identities).verdict,
+  }));
+  if (verdictOf(approvals) === "fail") return approvals;
+  requireProbeDriver(base.snapshots, identities, driver);
+  return [];
+}
+
 /** `host` supplies the step's clock and width: a test's own observations, else the live host's. */
 export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env, host?: HostObservations): Promise<number> {
   let baseFlag: string | undefined, output: string | undefined, bench: string | undefined, jobs: number | undefined, probe: string | undefined;
@@ -305,7 +329,11 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     const identities = new Map(paths.map(path => [path, { source: sources.get(path)!, driver }]));
     let inputs: BenchInputs = { root };
     if (probe && base) {
-      requireProbeDriver(base.snapshots, identities, driver);
+      const preflight = checkProbeBase(commit, base, identities, driver, acceptances);
+      if (preflight.length) {
+        reportComparisons(output, commit, base.revision, preflight, {});
+        return 1;
+      }
       const candidateBlob = git(root, "rev-parse", `${commit}:${COUNT_DRIVER_ENTRY}`);
       if (execFileSync(bench, ["--help"], { cwd: root, env, encoding: "utf8" }).includes("--count-driver <file>"))
         inputs = { root, driver: COUNT_DRIVER };
@@ -349,15 +377,9 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     assert.equal(sourceDigest(root, commit, "nts-bench"), digest, "the count sources changed during the run");
     const comparisons = COUNT_BACKENDS.map(backend => compareCounts({ backend, base: baseOf(backend), revision: commit, identities,
       observations: observed(backend, byPath), repeats: observed(backend, repeated), streaks: base?.streaks[backend] ?? {}, known: KNOWN_UNSTEADY, band: bands[backend],
-      acceptances, absorbed: base?.verdict?.verdict === "pass" && base.verdict.revision === base.revision
-        ? base.verdict.backends.find(one => one.backend === backend)?.absorbed : undefined }));
-    const verdict: CountVerdict = { version: 1, revision: commit, base: base?.revision ?? null, verdict: verdictOf(comparisons),
-      backends: comparisons.map(({ snapshot: _, ...rest }) => rest), walls: Object.fromEntries(measured.map(row => [row.path, Math.round(row.wall_s)])) };
-    for (const one of comparisons) for (const line of comparisonLines(one)) console.log(line);
-    for (const one of comparisons) console.log(`${COUNT_COLUMNS[one.backend]}: ${one.kept} kept, ${one.dropped.length} dropped, ${one.pending.length} pending, ${one.invalidated.length} invalidated, `
-      + `${one.acceptedRises.length} approved rise(s), ${one.droppedAcceptances.length} dropped approval(s), ${one.absorbedAcceptances.length} absorbed approval(s), `
-      + `${one.rose.length} rose, ${one.lost.length} lost, ${one.held.length} held, ${one.unsteady.length} unsteady, ${one.stuck.length} unsteady past ${UNSTEADY_LIMIT} mains, ${one.unmeasured.length} unmeasured, ${one.gone.length} gone`);
-    durableRecord(join(output, "verdict.json"), verdict);
+      acceptances, absorbed: absorbedCountApprovals(backend, base) }));
+    const verdict = reportComparisons(output, commit, base?.revision ?? null, comparisons,
+      Object.fromEntries(measured.map(row => [row.path, Math.round(row.wall_s)])));
     if (verdict.verdict === "pass" && selected.length) {
       console.log(`native counts green at ${commit.slice(0, 12)} over ${paths.length} selected row(s); a selection writes no snapshot`);
       return 0;
@@ -368,7 +390,6 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
       return 0;
     }
     if (verdict.verdict === "held") return hold(`${comparisons.reduce((n, one) => n + one.held.length, 0)} comparable count(s) the instrument could not take; see the held lines above`);
-    console.log(`native counts RED at ${commit.slice(0, 12)} against ${verdict.base?.slice(0, 12) ?? "no base"}`);
     return 1;
   } finally {
     reservation?.release();

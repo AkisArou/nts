@@ -57,3 +57,22 @@ test("the status names verified's snapshot, the last run's pending rows, and eac
   assert.match(nativeCountsText(nativeCountsStatus(layout, C, null))[0]!, /no usable snapshot \(no snapshot accepted at cccccccccccc\); the next core seeds it/);
   assert.equal(snapshotOf(layout, A), join(layout.counts, A));
 });
+
+test("a dropped approval alone appears as red in text and JSON", t => {
+  const home = testScratch(t, "counts-dropped-approval");
+  const run = join(home, "run");
+  mkdirSync(runCounts(run), { recursive: true });
+  const failed = verdict(B, A, "fail");
+  failed.backends.find(one => one.backend === "llvm")!.droppedAcceptances = [{
+    path: "benchmarks/cases/awfy-towers", text: "approval #1337; evidence core.log has SHA-256 other, expected original",
+  }];
+  durableRecord(join(runCounts(run), "verdict.json"), failed);
+  const status = nativeCountsStatus({ counts: join(home, "counts") }, null, run);
+  assert.deepEqual(status.last?.red, [{
+    path: "llvm benchmarks/cases/awfy-towers",
+    text: "dropped approval: approval #1337; evidence core.log has SHA-256 other, expected original",
+  }]);
+  const rendered = nativeCountsText(status).join("\n");
+  assert.match(rendered, /last run fail .*: 1 red/);
+  assert.match(rendered, /llvm benchmarks\/cases\/awfy-towers .*approval #1337; evidence core\.log/);
+});

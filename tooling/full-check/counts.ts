@@ -51,8 +51,10 @@ export type NativeCountsStatus = {
   last: { run: string; revision: string; base: string | null; verdict: CountVerdict["verdict"]; pending: CountLine[]; red: CountLine[]; held: CountLine[]; unsteady: CountLine[] } | null;
 };
 
-const linesOf = (verdict: CountVerdict, kinds: readonly ("rose" | "lost" | "stuck" | "held" | "unsteady" | "pending" | "invalidated")[]) =>
-  verdict.backends.flatMap(one => kinds.flatMap(kind => (one[kind] ?? []).map(line => ({ path: `${one.backend} ${line.path}`, text: `${kind}: ${line.text}` }))));
+const linesOf = (verdict: CountVerdict, kinds: readonly ("rose" | "lost" | "stuck" | "droppedAcceptances" | "held" | "unsteady" | "pending" | "invalidated")[]) =>
+  verdict.backends.flatMap(one => kinds.flatMap(kind => (one[kind] ?? []).map(line => ({
+    path: `${one.backend} ${line.path}`, text: `${kind === "droppedAcceptances" ? "dropped approval" : kind}: ${line.text}`,
+  }))));
 
 export function nativeCountsStatus(layout: Pick<Layout, "counts">, verified: string | null, lastCore: string | null): NativeCountsStatus {
   let accepted: NativeCountsStatus["accepted"] = null, missing: string | null = verified ? unusableBase(layout, verified) : "nothing verified yet";
@@ -67,7 +69,7 @@ export function nativeCountsStatus(layout: Pick<Layout, "counts">, verified: str
     try {
       const verdict = JSON.parse(readFileSync(file, "utf8")) as CountVerdict;
       last = { run: lastCore!, revision: verdict.revision, base: verdict.base, verdict: verdict.verdict,
-        pending: linesOf(verdict, ["pending", "invalidated"]), red: linesOf(verdict, ["rose", "lost", "stuck"]), held: linesOf(verdict, ["held"]), unsteady: linesOf(verdict, ["unsteady"]) };
+        pending: linesOf(verdict, ["pending", "invalidated"]), red: linesOf(verdict, ["rose", "lost", "stuck", "droppedAcceptances"]), held: linesOf(verdict, ["held"]), unsteady: linesOf(verdict, ["unsteady"]) };
     } catch { /* A verdict being written, or one a stopped run cut: the next status reads it. */ }
   }
   return { accepted, missing, last };

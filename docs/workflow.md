@@ -814,7 +814,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   the step's base in `NTS_COUNT_BASE`. The core and every culprit probe use
   verified's snapshot. Cached and resumed count probes bind the digest of
   the two backend snapshots and verdict they read, along with the pinned
-  controller revision. A different digest at execution holds the probe.
+  controller revision and any parsed approval entries at that revision.
+  A different base digest at execution holds the probe. The search checks
+  active approvals' evidence bytes again before reusing a verdict.
   A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared
@@ -885,8 +887,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   running comparison policy. An approval can rebase a comparable rise when the
   equal-work repeat agrees and both displayed counts are at or below the approved
   count. A higher reproduced count stays red. A changed identity or missing or
-  mismatched evidence drops an active approval by name and is red. A malformed
-  approval file refuses the step by name.
+  mismatched evidence drops an active approval by name and is red. A dropped
+  approval is reported before an incompatible driver can hold the probe. A
+  malformed approval file is red by name, including during search reuse.
 - **Acceptance.** A green step leaves the snapshot of its commit in its run;
   the controller accepts it only when the whole core run is green and its
   commit becomes verified. An approved rise writes the measured row and carries
@@ -896,7 +899,7 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   improvement lowers the baseline. A reviewed data-only landing removes the
   absorbed entry. `service.ts --status` (and `--json`'s
   `native_counts`) names verified's snapshot, the last run's pending rows and
-  each red or held row with its band.
+  each red or held row with its reason and band where applicable.
 
 The installed supervisor starts the controller child from the landed
 `refs/heads/main` and follows it after each landing. The supervisor joins the
@@ -3733,7 +3736,9 @@ death; an absent timestamp remains explicit after forced termination.
   ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03)).
 - **Owner approvals rebase native counts one cell at a time.** A reviewed
   count, identity and evidence binding applies in both the core and its culprit
-  probes. A verified snapshot absorbs the approval before its entry is removed
+  probes. Reusing a probe also requires the same approval record and matching
+  evidence for its active entries. A verified snapshot absorbs the approval
+  before its entry is removed
   ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then

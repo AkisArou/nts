@@ -12,8 +12,8 @@ import { acceptsLegacyNativeCountsSkip, LEGACY_NATIVE_COUNTS_SKIP } from "../gat
 import { spawnTest } from "../gate/test-wait.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.ts";
-import { COUNT_BACKENDS, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
-import { COUNT_DRIVER_REPLAY_COMPATIBILITY, chosenBase, comparisonLines, compatibleCountDriverTree, countDriverIdentity, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
+import { COUNT_BACKENDS, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
+import { COUNT_DRIVER_REPLAY_COMPATIBILITY, checkProbeBase, chosenBase, comparisonLines, compatibleCountDriverTree, countDriverIdentity, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });
@@ -51,6 +51,25 @@ test("replay requests only the comparable case and backend cells", () => {
   assert.throws(() => countReplayRequests(identities, snapshots), /duplicate replay for benchmarks\/cases\/event-state \(nts C\)/);
   snapshots.get("c")!.rows = [cell(event, 1.5)];
   assert.throws(() => countReplayRequests(identities, snapshots), /benchmarks\/cases\/event-state \(nts C\) repetitions must be a whole number/);
+});
+
+test("a probe reports the dropped LLVM approval before an incompatible C base driver can hold it", () => {
+  const path = "benchmarks/cases/awfy-towers", commit = "a".repeat(40);
+  const source = "b".repeat(64), driver = "c".repeat(64), incompatible = "d".repeat(64);
+  const snapshots = new Map(COUNT_BACKENDS.map((backend): [typeof backend, CountSnapshot] => [backend, {
+    metadata: { version: 1, revision: commit, backend },
+    rows: [{ path, value: { source, driver, commit, instructions: 653_277, reps: 1 } }],
+  }]));
+  const base = { revision: commit, verdict: null, snapshots };
+  const identities = new Map([[path, { source, driver: incompatible }]]);
+  const comparisons = checkProbeBase(commit, base, identities, incompatible, [{
+    path, backend: "llvm", source, driver, commit, evidence: "~/.cache/nts-scratch/1337/core.log",
+    sha256: "e".repeat(64), perOp: 657_380, decision: "towers decision", issue: 1337,
+  }]);
+  assert.equal(verdictOf(comparisons), "fail");
+  assert.equal(comparisons.flatMap(comparisonLines).filter(line => line.includes("dropped approval")).length, 1);
+  assert.match(comparisonLines(comparisons[1]!).join("\n"), /nts LLVM dropped approval: benchmarks\/cases\/awfy-towers: approval #1337 .*driver identity changed/);
+  assert.throws(() => checkProbeBase(commit, base, identities, incompatible, []), /probe driver .*differs from accepted base driver/);
 });
 
 test("the historical adapter redirects only its exact executable entry and keeps the candidate's root and imports", async t => {

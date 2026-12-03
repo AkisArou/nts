@@ -350,10 +350,11 @@ export type Gate = {
  * for an explicit seeding, passed as the code-owned NTS_COUNT_BASE.
  * `countController`: the pinned controller revision for a culprit count probe.
  * `countSnapshot`: the fingerprint the count probe must actually read.
+ * `countApprovals`: the pinned approval policy fingerprint for probe reuse.
  * The controller declares the protocol for this step even if the base is missing.
  */
 export type RunOptions = { reuseLanding?: boolean; rank?: Priority; tooling?: readonly string[]; countBase?: string;
-  countController?: string; countSnapshot?: string; censusReverts?: readonly string[] };
+  countController?: string; countSnapshot?: string; countApprovals?: string; censusReverts?: readonly string[] };
 type CountMode = { kind: "seed" } | { kind: "probe"; snapshot: string };
 
 /** The rank every full-check run has unless its controller names another, and every candidate knows. */

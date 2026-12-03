@@ -19,7 +19,8 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { durableBytes, durableRecord } from "../gate/durable-record.ts";
 import { fileInput } from "../gate/reader-inputs/main.ts";
 import { parseLineRecord, serializeLineRecord, type LineRecordFormat } from "../census/line-record.ts";
@@ -61,8 +62,20 @@ export interface CountAcceptance extends CountIdentity {
 
 /** The running policy owns this input, including when it measures a historical candidate. */
 export function readCountAcceptances(file: string | URL = ACCEPTANCES): CountAcceptance[] {
+  return readAcceptanceRecord(String(file), () => readFileSync(file, "utf8"));
+}
+
+/** A historical controller predating approvals has no record. */
+export function readCountAcceptancesAt(commit: string, git: (args: string[]) => string): CountAcceptance[] {
+  const path = relative(fileURLToPath(new URL("../..", import.meta.url)), fileURLToPath(ACCEPTANCES));
+  if (!git(["ls-tree", commit, "--", path]).trim()) return [];
+  const blob = `${commit}:${path}`;
+  return readAcceptanceRecord(blob, () => git(["show", blob]));
+}
+
+function readAcceptanceRecord(file: string, read: () => string): CountAcceptance[] {
   try {
-    const record = object(JSON.parse(readFileSync(file, "utf8")), "acceptance file");
+    const record = object(JSON.parse(read()), "acceptance file");
     fields(record, ["version", "acceptances"], "acceptance file");
     assert.equal(record.version, 1, "unsupported acceptance version");
     assert.ok(Array.isArray(record.acceptances), "acceptances must be an array");
@@ -92,6 +105,12 @@ export function readCountAcceptances(file: string | URL = ACCEPTANCES): CountAcc
 const acceptanceDigest = (entry: CountAcceptance): string => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
 const acceptanceName = (entry: CountAcceptance): string => `approval #${entry.issue} (${entry.decision}), ${entry.perOp} per op measured at ${entry.commit}`;
 const readAcceptanceEvidence = (path: string): Uint8Array => readFileSync(join(homedir(), path.slice(2)));
+
+/** An empty policy keeps the original probe key. Entry order has no effect on comparison. */
+export function countApprovalKey(entries: readonly CountAcceptance[]): string | undefined {
+  if (entries.length) return createHash("sha256").update(JSON.stringify(entries.map(acceptanceDigest).sort())).digest("hex");
+  return undefined;
+}
 
 function evidenceProblem(entry: CountAcceptance, read: (path: string) => Uint8Array): string | undefined {
   let actual: string;
@@ -159,6 +178,36 @@ interface CountApprovalVerdict {
   /** Receipts carried by the accepted snapshot for approvals still in the policy. */
   absorbed: string[];
 }
+/** Only verified's own green verdict can consume an approval. */
+export function absorbedCountApprovals(backend: CountBackend, base: Pick<ReturnType<typeof readSnapshots>, "revision" | "verdict"> | null | undefined): readonly string[] {
+  return base?.verdict?.verdict === "pass" && base.verdict.revision === base.revision
+    ? base.verdict.backends.find(one => one.backend === backend)?.absorbed ?? [] : [];
+}
+
+/** With no candidate identities, only the external evidence can be checked. */
+export function checkCountAcceptances(backend: CountBackend, acceptances: readonly CountAcceptance[], absorbed: readonly string[],
+  identities?: ReadonlyMap<string, CountIdentity>, readEvidence = readAcceptanceEvidence) {
+  const active = new Map<string, CountAcceptance>();
+  const verdict: CountApprovalVerdict = { acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [] };
+  for (const entry of acceptances) {
+    if (entry.backend !== backend) continue;
+    const { path } = entry, name = acceptanceName(entry), digest = acceptanceDigest(entry);
+    if (absorbed.includes(digest)) {
+      verdict.absorbed.push(digest);
+      verdict.absorbedAcceptances.push({ path, text: `${name}; absorbed by verified's snapshot and removable` });
+      continue;
+    }
+    const identity = identities?.get(path);
+    const changed = identity
+      ? [entry.source !== identity.source && "source", entry.driver !== identity.driver && "driver"].filter(Boolean).join(" and ") : "";
+    const problem = identities && !identity ? "benchmark case is missing"
+      : changed ? `${changed} identity changed` : evidenceProblem(entry, readEvidence);
+    if (problem) verdict.droppedAcceptances.push({ path, text: `${name}; ${problem}` });
+    else active.set(path, entry);
+  }
+  return { active, verdict };
+}
+
 export interface CountComparison extends CountApprovalVerdict {
   backend: CountBackend;
   /** Red: a rise past the band, or a comparable count lost by the row's own run. */
@@ -178,6 +227,12 @@ export interface CountComparison extends CountApprovalVerdict {
   kept: number;
   /** The snapshot this comparison accepts at the measured revision, when nothing is red or held. */
   snapshot: CountSnapshot;
+}
+
+export function emptyCountComparison(backend: CountBackend, revision: string): CountComparison {
+  return { backend, rose: [], lost: [], held: [], dropped: [], pending: [], invalidated: [], gone: [], unmeasured: [], unsteady: [], stuck: [], streaks: {}, kept: 0,
+    acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [],
+    snapshot: { metadata: { version: 1, backend, revision }, rows: [] } };
 }
 
 /** A row declared unsteady: its count is known not to be a function of the binary alone, until its open issue is fixed. */
@@ -236,26 +291,9 @@ export function compareCounts({ backend, base, revision, identities, observation
   hex(revision, 40, "the measured revision");
   assert.ok(Number.isSafeInteger(band) && band >= 0, `native counts: band ${band} is not a whole number of basis points`);
   if (base) assert.equal(base.metadata.backend, backend, `native counts: a ${base.metadata.backend} base for ${backend}`);
-  const result: CountComparison = { backend, rose: [], lost: [], held: [], dropped: [], pending: [], invalidated: [], gone: [], unmeasured: [], unsteady: [], stuck: [], streaks: {}, kept: 0,
-    acceptedRises: [], droppedAcceptances: [], absorbedAcceptances: [], absorbed: [],
-    snapshot: { metadata: { version: 1, backend, revision }, rows: [] } };
+  const approval = checkCountAcceptances(backend, acceptances, absorbed, identities, readEvidence);
+  const result = { ...emptyCountComparison(backend, revision), ...approval.verdict };
   const recorded = new Map((base?.rows ?? []).map(row => [row.path, row.value]));
-  const active = new Map<string, CountAcceptance>();
-  for (const entry of acceptances) {
-    if (entry.backend !== backend) continue;
-    const { path } = entry, name = acceptanceName(entry), digest = acceptanceDigest(entry);
-    if (absorbed.includes(digest)) {
-      result.absorbed.push(digest);
-      result.absorbedAcceptances.push({ path, text: `${name}; absorbed by verified's snapshot and removable` });
-      continue;
-    }
-    const identity = identities.get(path);
-    const changed = !identity ? "benchmark case is missing"
-      : [entry.source !== identity.source && "source", entry.driver !== identity.driver && "driver"].filter(Boolean).join(" and ");
-    const problem = changed ? (identity ? `${changed} identity changed` : changed) : evidenceProblem(entry, readEvidence);
-    if (problem) result.droppedAcceptances.push({ path, text: `${name}; ${problem}` });
-    else active.set(path, entry);
-  }
   for (const [path, row] of recorded) if (!identities.has(path)) result.gone.push({ path, text: `no longer a benchmark case; its row at ${row.commit.slice(0, 12)} is dropped` });
   for (const [path, identity] of [...identities].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const observed = observations.get(path) ?? { kind: "missing", reason: "the count run named no result for this row" };
@@ -303,7 +341,7 @@ export function compareCounts({ backend, base, revision, identities, observation
         }
       }
       if (direction > 0 && again?.kind === "counted") {
-        const entry = active.get(path);
+        const entry = approval.active.get(path);
         const line = `${text}; its repeat agrees (${perOp(again)} per op)`;
         if (entry && Math.max(perOp(observed), perOp(again)) <= entry.perOp) {
           result.acceptedRises.push({ path, text: `${line}; ${acceptanceName(entry)}; evidence ${entry.evidence} (SHA-256 ${entry.sha256})` });
