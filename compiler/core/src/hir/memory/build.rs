@@ -155,24 +155,42 @@ mod tests {
                 },
             ],
         );
-        resize.params.push(crate::hir::Param {
+        let param = |ty| crate::hir::Param {
             name: "holder".to_owned(),
-            ty: holder(10),
+            ty,
             origin: origin(),
             shape: crate::hir::ParamShape::Ordinary,
             known: facts::Facts::TOP,
             written: None,
-        });
+        };
+        resize.params.push(param(holder(10)));
         resize.values[0].ty = holder(10);
         resize.values[1].ty = array.clone();
         resize.values[2].ty = HirType::NUMBER;
         resize.exported = true;
+        let mut read = function(
+            "read_unrelated".to_owned(),
+            vec![
+                OpKind::Param(0),
+                OpKind::FieldGet {
+                    object: ValueId(0),
+                    field: 0,
+                },
+            ],
+        );
+        read.params.push(param(holder(20)));
+        read.values[0].ty = holder(20);
+        read.values[1].ty = array.clone();
+        read.return_type = array.clone();
+        read.blocks[0].terminator = Terminator::Return(Some(ValueId(1)));
+        read.exported = true;
         Program {
             layouts: vec![layout(10, "Holder"), layout(20, "Unrelated")],
             funcs: vec![
                 publish("publish_holder", holder(10)),
                 publish("publish_unrelated", holder(20)),
                 resize,
+                read,
             ],
             ..Program::default()
         }
@@ -198,6 +216,43 @@ mod tests {
             ArrayGrowth::Fixed,
             "resize_items reaches Holder.items but never Unrelated.items"
         );
+    }
+
+    #[test]
+    fn outside_resize_projects_the_same_fixed_field_to_its_getter() {
+        let growth = array_growth(&outside_path_fixture(), Limits::default());
+        assert_eq!(growth.value(1, ValueId(2)), ArrayGrowth::Fixed);
+        assert_eq!(growth.field(1, 0), Some(ArrayGrowth::Fixed));
+        assert_eq!(growth.value(3, ValueId(1)), ArrayGrowth::Fixed);
+        assert_eq!(growth.returned(3), ArrayGrowth::Fixed);
+    }
+
+    #[test]
+    fn outside_resize_budget_exhaustion_keeps_the_whole_legacy_projection() {
+        let program = outside_path_fixture();
+        let build = solved(&program, Limits::default(), Purpose::ArrayLayout);
+        let legacy = project_array_growth(&build, None, VecDeque::pop_front);
+        let capped = project_array_growth(&build, Some(1), VecDeque::pop_front);
+        assert_eq!(legacy.returned(3), ArrayGrowth::Growable);
+        assert_eq!(legacy.field(1, 0), Some(ArrayGrowth::Growable));
+        assert_eq!(capped.values, legacy.values);
+        assert_eq!(capped.returns, legacy.returns);
+        assert_eq!(capped.fields, legacy.fields);
+        assert_eq!(capped.globals, legacy.globals);
+    }
+
+    #[test]
+    fn outside_resize_projection_is_independent_of_worklist_order() {
+        let program = outside_path_fixture();
+        let build = solved(&program, Limits::default(), Purpose::ArrayLayout);
+        let budget = Some(build.graph.work_limit - build.graph.work);
+        let fifo = project_array_growth(&build, budget, VecDeque::pop_front);
+        let lifo = project_array_growth(&build, budget, VecDeque::pop_back);
+        assert_eq!(fifo.returned(3), ArrayGrowth::Fixed);
+        assert_eq!(fifo.values, lifo.values);
+        assert_eq!(fifo.returns, lifo.returns);
+        assert_eq!(fifo.fields, lifo.fields);
+        assert_eq!(fifo.globals, lifo.globals);
     }
 
     fn context(effects: Effects) -> Context {
@@ -2720,6 +2775,16 @@ fn solved(program: &Program, limits: Limits, purpose: Purpose) -> Builder<'_> {
 
 pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFacts {
     let build = solved(program, limits, Purpose::ArrayLayout);
+    let budget = build.graph.work_limit.saturating_sub(build.graph.work);
+    project_array_growth(&build, Some(budget), VecDeque::pop_front)
+}
+
+fn project_array_growth(
+    build: &Builder<'_>,
+    outside_budget: Option<usize>,
+    next: impl FnMut(&mut VecDeque<OutsideFact>) -> Option<OutsideFact>,
+) -> ArrayGrowthFacts {
+    let program = build.program;
     if build.graph.failure.is_some() {
         return ArrayGrowthFacts {
             failed: true,
@@ -2728,7 +2793,10 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
     }
 
     let graph = &build.graph;
-    let resized = resized_objects(&build, graph.work_limit.saturating_sub(graph.work));
+    let ResizeAnswer {
+        objects: resized,
+        outside,
+    } = resized_objects(build, outside_budget, next);
 
     // Each emitted allocation instruction has one layout, including when
     // only one calling context reaches the resize.
@@ -2771,14 +2839,40 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
         .filter(|&object| graph.representative(object) == object)
         .map(|object| (object, classify_object(object)))
         .collect();
-    let growth = |node: Node| {
-        graph.values[node]
+    let growth = |node: Node, fields: Option<&BTreeMap<(usize, usize), ArrayGrowth>>| {
+        let ordinary = graph.values[node]
             .objects
             .iter()
             .copied()
-            .map(|object| object_growth[&object])
-            .reduce(ArrayGrowth::join)
+            .filter(|&object| object != OUTSIDE || outside.is_none())
+            .map(|object| object_growth[&object]);
+        let boundary = outside.iter().flat_map(|answer| {
+            answer
+                .values
+                .get(&OutsidePlace::Value(node))
+                .into_iter()
+                .flatten()
+                .filter_map(|object| match object {
+                    OutsideObject::Published(object) => object_growth.get(object).copied(),
+                    OutsideObject::Array(origin) => match origin {
+                        OutsideArray::Field(layout, at) if fields.is_some() => fields
+                            .and_then(|fields| fields.get(&(*layout, *at)))
+                            .copied(),
+                        OutsideArray::Field(..) if !answer.resized_arrays.contains(origin) => None,
+                        _ => Some(if answer.resized_arrays.contains(origin) {
+                            ArrayGrowth::Growable
+                        } else {
+                            ArrayGrowth::Fixed
+                        }),
+                    },
+                    OutsideObject::Unknown => Some(ArrayGrowth::Mixed),
+                    OutsideObject::Receiver(_) => None,
+                })
+        });
+        ordinary.chain(boundary).reduce(ArrayGrowth::join)
     };
+    let fields = array_fields(build, |node| growth(node, None));
+    let projected = |node| growth(node, Some(&fields));
     let mut facts = ArrayGrowthFacts {
         values: program
             .funcs
@@ -2786,8 +2880,7 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
             .map(|func| vec![None; func.values.len()])
             .collect(),
         returns: vec![None; program.funcs.len()],
-        globals: build.globals.iter().map(|&node| growth(node)).collect(),
-        fields: array_fields(&build, growth),
+        globals: build.globals.iter().map(|&node| projected(node)).collect(),
         ..ArrayGrowthFacts::default()
     };
     for body in &build.contexts {
@@ -2801,16 +2894,17 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
                     ArrayGrowth::Fixed
                 });
             } else if super::is_array(&op.ty)
-                && let Some(layout) = growth(node)
+                && let Some(layout) = projected(node)
             {
                 *entry = Some(entry.map_or(layout, |earlier| layout.join(earlier)));
             }
         }
-        if let Some(layout) = growth(body.result) {
+        if let Some(layout) = projected(body.result) {
             let entry = &mut facts.returns[body.function];
             *entry = Some(entry.map_or(layout, |earlier| layout.join(earlier)));
         }
     }
+    facts.fields = fields;
     facts
 }
 
@@ -2890,16 +2984,38 @@ fn array_fields(
                 .and_then(|&node| growth(node))
             {
                 projected
-                    .entry((layout, field))
+                    .entry(build.array_field_owner(layout, field))
                     .and_modify(|earlier: &mut ArrayGrowth| *earlier = earlier.join(layout_growth))
                     .or_insert(layout_growth);
             }
         }
     }
-    projected
+    fields
+        .iter()
+        .enumerate()
+        .flat_map(|(layout, fields)| {
+            let projected = &projected;
+            fields.iter().filter_map(move |&field| {
+                let owner = build.array_field_owner(layout, field);
+                projected
+                    .get(&owner)
+                    .copied()
+                    .map(|growth| ((layout, field), growth))
+            })
+        })
+        .collect()
 }
 
-fn resized_objects(build: &Builder<'_>, outside_budget: usize) -> BTreeSet<Object> {
+struct ResizeAnswer {
+    objects: BTreeSet<Object>,
+    outside: Option<OutsideAnswer>,
+}
+
+fn resized_objects(
+    build: &Builder<'_>,
+    outside_budget: Option<usize>,
+    next: impl FnMut(&mut VecDeque<OutsideFact>) -> Option<OutsideFact>,
+) -> ResizeAnswer {
     let graph = &build.graph;
     let program = build.program;
     let mut resized = BTreeSet::new();
@@ -2943,11 +3059,16 @@ fn resized_objects(build: &Builder<'_>, outside_budget: usize) -> BTreeSet<Objec
     let opaque_outside = opaque.contains(&OUTSIDE);
     resized.extend(opaque);
 
-    if !opaque_outside && !subjects.is_empty() {
-        if let Some(reached) = OutsideAliases::solve(build, &contained, &subjects, outside_budget) {
-            resized.extend(reached);
-            return resized;
-        }
+    if !opaque_outside
+        && !subjects.is_empty()
+        && let Some(budget) = outside_budget
+        && let Some(outside) = OutsideAliases::solve(build, &contained, &subjects, budget, next)
+    {
+        resized.extend(outside.resized_objects.iter().copied());
+        return ResizeAnswer {
+            objects: resized,
+            outside: Some(outside),
+        };
     }
 
     // Unknown routes and exhausted queries take the whole publication set.
@@ -2972,7 +3093,10 @@ fn resized_objects(build: &Builder<'_>, outside_budget: usize) -> BTreeSet<Objec
         }
     }
 
-    resized
+    ResizeAnswer {
+        objects: resized,
+        outside: None,
+    }
 }
 
 fn result_publications(build: &Builder<'_>) -> BTreeSet<Object> {
@@ -2989,7 +3113,7 @@ enum OutsideObject {
     /// Host-created instances of a concrete receiver layout. Different
     /// entries can receive the same instance and see one another's stores.
     Receiver(usize),
-    Array,
+    Array(OutsideArray),
     Unknown,
 }
 
@@ -2997,6 +3121,20 @@ enum OutsideObject {
 enum OutsidePlace {
     Value(Node),
     Slot(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OutsideArray {
+    Input(Node),
+    Field(usize, usize),
+}
+
+type OutsideFact = (OutsidePlace, OutsideObject);
+
+struct OutsideAnswer {
+    resized_objects: BTreeSet<Object>,
+    resized_arrays: BTreeSet<OutsideArray>,
+    values: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
 }
 
 /// Replay the part of the solved graph that can feed a resize. A fact is
@@ -3014,7 +3152,8 @@ struct OutsideAliases<'a, 'p> {
     slots: BTreeMap<(OutsideObject, Slot), usize>,
     edges: BTreeMap<OutsidePlace, BTreeSet<OutsidePlace>>,
     facts: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
-    pending: VecDeque<(OutsidePlace, OutsideObject)>,
+    forwarded: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
+    pending: VecDeque<OutsideFact>,
 }
 
 impl<'a, 'p> OutsideAliases<'a, 'p> {
@@ -3023,7 +3162,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         contained: &BTreeMap<Object, Vec<Node>>,
         subjects: &BTreeSet<Node>,
         budget: usize,
-    ) -> Option<BTreeSet<Object>> {
+        mut next: impl FnMut(&mut VecDeque<OutsideFact>) -> Option<OutsideFact>,
+    ) -> Option<OutsideAnswer> {
         let graph = &build.graph;
         let mut walk = Self {
             build,
@@ -3037,6 +3177,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             slots: BTreeMap::new(),
             edges: BTreeMap::new(),
             facts: BTreeMap::new(),
+            forwarded: BTreeMap::new(),
             pending: VecDeque::new(),
         };
         walk.demand(subjects)?;
@@ -3077,33 +3218,35 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 }
             }
         }
-        while let Some((place, object)) = walk.pending.pop_front() {
-            if let OutsidePlace::Value(node) = place {
-                if subjects.contains(&node) && object == OutsideObject::Unknown {
-                    return None;
-                }
-                walk.replay(node, object)?;
-            }
+        let mut resized_objects = BTreeSet::new();
+        let mut resized_arrays = BTreeSet::new();
+        while let Some((place, object)) = next(&mut walk.pending) {
             let edges = walk.edges.get(&place).cloned().unwrap_or_default();
             for into in edges {
                 walk.insert(into, object)?;
             }
+            walk.forwarded.entry(place).or_default().insert(object);
+            if let OutsidePlace::Value(node) = place {
+                if subjects.contains(&node) {
+                    match object {
+                        OutsideObject::Unknown => return None,
+                        OutsideObject::Published(object) => {
+                            resized_objects.insert(object);
+                        }
+                        OutsideObject::Array(origin) => {
+                            resized_arrays.insert(origin);
+                        }
+                        OutsideObject::Receiver(_) => {}
+                    }
+                }
+                walk.replay(node, object)?;
+            }
         }
-        Some(
-            subjects
-                .iter()
-                .flat_map(|&node| {
-                    walk.facts
-                        .get(&OutsidePlace::Value(node))
-                        .into_iter()
-                        .flatten()
-                })
-                .filter_map(|&object| match object {
-                    OutsideObject::Published(object) => Some(object),
-                    _ => None,
-                })
-                .collect(),
-        )
+        Some(OutsideAnswer {
+            resized_objects,
+            resized_arrays,
+            values: walk.facts,
+        })
     }
 
     fn charge(&mut self, work: usize) -> Option<()> {
@@ -3138,6 +3281,26 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             }
         }
         let mut pending: Vec<_> = subjects.iter().copied().collect();
+        // The same closure also owns the layout of observable array values.
+        // A getter on an outside receiver must agree with the code that
+        // stores the array, even if the getter never changes its length.
+        for body in &self.build.contexts {
+            let func = &self.build.program.funcs[body.function];
+            pending.extend(body.values.iter().filter_map(|(&value, &node)| {
+                (super::is_array(&func.value(value).ty)
+                    && graph.values[node].objects.contains(&OUTSIDE))
+                .then_some(node)
+            }));
+            if super::is_array(&func.return_type)
+                && graph.values[body.result].objects.contains(&OUTSIDE)
+            {
+                pending.push(body.result);
+            }
+        }
+        pending.extend(graph.slots.iter().filter_map(|((_, slot), &node)| {
+            (matches!(slot, Slot::Field(_)) && graph.values[node].objects.contains(&OUTSIDE))
+                .then_some(node)
+        }));
         while let Some(node) = pending.pop() {
             self.charge(1)?;
             if !self.demanded.insert(node) {
@@ -3248,7 +3411,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                 }
             }
             Some(HirType::Managed(ManagedType::Array(_))) => {
-                self.insert(place, OutsideObject::Array)?;
+                self.insert(place, OutsideObject::Array(OutsideArray::Input(node)))?;
                 for object in self.arrays.clone() {
                     self.insert(place, OutsideObject::Published(object))?;
                 }
@@ -3281,20 +3444,25 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         layouts
             .iter()
             .map(|&layout| {
-                let ty = self.build.field_slots[layout]
+                let Some(field) = self.build.field_slots[layout]
                     .iter()
                     .position(|field| field == slot)
-                    .map(|field| &self.build.program.layouts[layout].fields[field].ty)
-                    .map(|ty| self.payload_type(ty));
+                else {
+                    return OutsideObject::Unknown;
+                };
+                let ty = self.payload_type(&self.build.program.layouts[layout].fields[field].ty);
                 match ty {
-                    Some(HirType::Managed(ManagedType::Object(ty))) => self
+                    HirType::Managed(ManagedType::Object(ty)) => self
                         .build
                         .layouts
                         .get(ty)
                         .map_or(OutsideObject::Unknown, |&layout| {
                             OutsideObject::Receiver(layout)
                         }),
-                    Some(HirType::Managed(ManagedType::Array(_))) => OutsideObject::Array,
+                    HirType::Managed(ManagedType::Array(_)) => {
+                        let (owner, field) = self.build.array_field_owner(layout, field);
+                        OutsideObject::Array(OutsideArray::Field(owner, field))
+                    }
                     _ => OutsideObject::Unknown,
                 }
             })
@@ -3319,7 +3487,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     }
                 }
             }
-            for object in self.facts.get(&from).cloned().unwrap_or_default() {
+            for object in self.forwarded.get(&from).cloned().unwrap_or_default() {
                 self.insert(into, object)?;
             }
         }
@@ -4113,6 +4281,17 @@ impl<'p> Builder<'p> {
             .get(*self.layouts.get(id)?)?
             .get(index as usize)
             .cloned()
+    }
+
+    fn array_field_owner(&self, layout: usize, field: usize) -> (usize, usize) {
+        let owner = self.program.layouts[layout].fields[field]
+            .declared_by
+            .and_then(|ty| self.layouts.get(&ty).copied())
+            .filter(|&owner| {
+                self.field_slots[owner].get(field) == self.field_slots[layout].get(field)
+            })
+            .unwrap_or(layout);
+        (owner, field)
     }
 
     fn opaque(&mut self, context: usize, id: ValueId, args: &[ValueId], label: &str) {
