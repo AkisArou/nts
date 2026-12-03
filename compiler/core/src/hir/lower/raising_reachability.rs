@@ -1011,7 +1011,9 @@ pub(super) fn a_copy_can_contain(
     // and the caller's `try` compiled with no handler edge because
     // `throwing_symbols` does not see a parameter-held callee: the `TypeError`
     // escaped, which is the wrong answer that record was written to catch and did.
+    // Both checks raise in the current body and have no raising entry to name.
     if probe.array_constructor_may_raise(call)
+        || probe.data_view_property_can_raise(call)
         || !a_call_that_can_raise(snapshot, probe, throwing, call)
     {
         return true;
