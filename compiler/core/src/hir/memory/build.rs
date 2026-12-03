@@ -232,7 +232,10 @@ mod tests {
         let program = outside_path_fixture();
         let build = solved(&program, Limits::default(), Purpose::ArrayLayout);
         let legacy = project_array_growth(&build, None, VecDeque::pop_front);
-        let capped = project_array_growth(&build, Some(1), VecDeque::pop_front);
+        let complete = resized_objects(&build, Some(usize::MAX), VecDeque::pop_front)
+            .outside
+            .expect("unbounded query must solve the getter and resize paths");
+        let capped = project_array_growth(&build, Some(complete.work - 1), VecDeque::pop_front);
         assert_eq!(legacy.returned(3), ArrayGrowth::Growable);
         assert_eq!(legacy.field(1, 0), Some(ArrayGrowth::Growable));
         assert_eq!(capped.values, legacy.values);
@@ -3187,6 +3190,8 @@ struct OutsideAnswer {
     resized_objects: BTreeSet<Object>,
     resized_arrays: BTreeSet<OutsideArray>,
     values: BTreeMap<OutsidePlace, BTreeSet<OutsideObject>>,
+    #[cfg(test)]
+    work: usize,
 }
 
 /// Replay the part of the solved graph that can feed a resize. A fact is
@@ -3288,6 +3293,8 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             resized_objects,
             resized_arrays,
             values: walk.facts,
+            #[cfg(test)]
+            work: budget - walk.remaining,
         })
     }
 
