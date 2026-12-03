@@ -1087,6 +1087,80 @@ mod member_contract_tests {
     }
 
     #[test]
+    fn a_foreign_getter_and_constructor_agree_on_fixed_array_storage() {
+        let Some(javac) = crate::test_common::tool("javac") else {
+            eprintln!("SKIP fixed array getter: javac unavailable");
+            return;
+        };
+        let java = crate::test_common::tool("java").expect("Java alongside javac");
+        let project = crate::scratch::ScratchDir::in_target("jvm-fixed-array-getter");
+        let config = project.join("tsconfig.json");
+        std::fs::write(
+            &config,
+            r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+        )
+        .expect("write project configuration");
+        std::fs::write(
+            project.join("case.ts"),
+            r#"
+            export class Counter { values: number[] = [1, 2]; }
+            export class Box { items: number[] = [0]; }
+            export function make(): Counter { return new Counter(); }
+            export function snapshot(counter: Counter): number[] { return counter.values; }
+            export function grow(box: Box): number { return box.items.push(17); }
+        "#,
+        )
+        .expect("write field layout control");
+        let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .expect("capture field layout control");
+        assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+        let prepared = crate::test_common::prepare(&snapshot).expect("valid HIR");
+        let emitted = crate::emit(&prepared.program);
+        assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
+        for class in emitted.classes {
+            let path = project.join(class.path());
+            std::fs::create_dir_all(path.parent().expect("class parent")).unwrap();
+            std::fs::write(path, class.bytes).unwrap();
+        }
+        std::fs::write(project.join("nts-runtime.jar"), crate::runtime_jar()).unwrap();
+        std::fs::write(
+            project.join("Driver.java"),
+            r#"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    double[] values = Program.snapshot(Program.make());
+                    if (values.length != 2 || values[1] != 2) throw new AssertionError();
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        let compiled = crate::toolchain::command(javac)
+            .current_dir(&project)
+            .args(["-cp", ".:nts-runtime.jar", "-d", ".", "Driver.java"])
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = crate::toolchain::command(java)
+            .current_dir(&project)
+            .args(["-Xverify:all", "-cp", ".:nts-runtime.jar", "nts.gen.Driver"])
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[test]
     fn a_growing_alias_keeps_a_same_typed_sibling_bare() {
         let project = crate::scratch::ScratchDir::in_target("jvm-array-layouts");
         let config = project.join("tsconfig.json");

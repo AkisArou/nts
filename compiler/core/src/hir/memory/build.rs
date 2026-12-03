@@ -2986,7 +2986,7 @@ fn array_fields(
         .collect();
     // Values supplied by an outside caller have no allocation site. The
     // layouts in which the graph observes them still own physical storage.
-    let outside: BTreeSet<_> = build
+    let outside_receivers: BTreeSet<_> = build
         .graph
         .objects
         .iter()
@@ -3001,7 +3001,7 @@ fn array_fields(
                 receivers.extend(
                     build.graph.values[node]
                         .objects
-                        .intersection(&outside)
+                        .intersection(&outside_receivers)
                         .map(|&object| (layout, object)),
                 );
             }
