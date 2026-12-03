@@ -1123,7 +1123,7 @@ impl FuncBuilder<'_> {
             .object_types_a_value_may_be(ty)
             .into_iter()
             .map(|object| {
-                if calls {
+                if site.is_some() {
                     let Some(TypeKind::Object { properties }) = self
                         .snapshot
                         .types
