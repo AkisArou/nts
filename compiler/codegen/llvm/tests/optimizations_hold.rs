@@ -58,6 +58,15 @@ fn read_only_literals_carry_settled_native_hashes() {
 
 /// The LLVM module for one small program, and the HIR behind it.
 fn rendered(case: &str, source: &str) -> (String, crate::scratch::ScratchValue<hir::Program>) {
+    rendered_under(case, source, hir::Memory::NoGc)
+}
+
+/// [`rendered`], under one memory provider.
+fn rendered_under(
+    case: &str,
+    source: &str,
+    provider: hir::Memory,
+) -> (String, crate::scratch::ScratchValue<hir::Program>) {
     // Per case, because `cargo test` runs these in parallel.
     let dir = crate::scratch::StdScratchDir::path_in_std_target(&format!("nts-opt-{case}"));
     let src = dir.join("src");
@@ -78,10 +87,15 @@ fn rendered(case: &str, source: &str) -> (String, crate::scratch::ScratchValue<h
         Frontend::new(env!("CARGO_MANIFEST_DIR")).with_checkers(std::num::NonZeroU16::MIN);
     let snapshot = api.snapshot(&tsconfig).expect("snapshot should succeed");
     assert!(!snapshot.has_errors(), "the fixture should typecheck");
-    let prepared = hir::prepare(
+    let prepared = hir::prepare_with(
         &snapshot,
-        nts_core::hir::backend::Backend::Llvm,
-        nts_core::hir::EntryUnwind::Terminal,
+        &hir::Options {
+            provider,
+            ..hir::Options::new(
+                nts_core::hir::backend::Backend::Llvm,
+                nts_core::hir::EntryUnwind::Terminal,
+            )
+        },
     )
     .expect("prepared HIR should verify");
     let emitted =
@@ -267,5 +281,176 @@ fn the_check_for_a_check_can_see_one() {
     assert!(
         body.contains("@nts_check_fn") || body.contains("@nts_index_fn"),
         "the control found no check, so the test above proves nothing:\n{body}"
+    );
+}
+
+/// The bounds helpers that take their index as a word, each of which returns
+/// only with the slot its index names.
+const CHECKS: [&str; 3] = ["nts_check_fn", "nts_check_or_grow_fn", "nts_view_check_fn"];
+
+/// The lines of the function the module defines as `@name`.
+fn defined<'m>(module: &'m str, name: &str) -> Vec<&'m str> {
+    let head = format!(" @{name}(");
+    module
+        .lines()
+        .skip_while(|line| !(line.starts_with("define") && line.contains(&head)))
+        .take_while(|line| *line != "}")
+        .collect()
+}
+
+/// The checks in `body`, each as its call line, after asserting the call is a
+/// guard: its result is used nowhere, so every slot comes from its index.
+fn guards<'b>(body: &[&'b str]) -> Vec<&'b str> {
+    let calls: Vec<&str> = body
+        .iter()
+        .copied()
+        .filter(|line| {
+            CHECKS
+                .iter()
+                .any(|check| line.contains(&format!("@{check}(")))
+        })
+        .collect();
+    for call in &calls {
+        let result = call
+            .trim()
+            .split(" = ")
+            .next()
+            .expect("a check's call names its result");
+        let uses = body
+            .iter()
+            .filter(|line| !std::ptr::eq(**line, *call))
+            .flat_map(|line| {
+                line.match_indices(result)
+                    .map(move |(at, _)| &line[at + result.len()..])
+            })
+            .filter(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            })
+            .count();
+        assert_eq!(
+            uses,
+            0,
+            "{call}: the slot is the index, so a check's result goes unused:\n{}",
+            body.join("\n")
+        );
+    }
+    calls
+}
+
+/// **A checked read and the store it proves name one slot**: the index, the
+/// same way in both, with the check a guard whose result is unused.
+///
+/// The helper returns that slot whenever it returns, but LLVM sees through it
+/// only once the link inlines it. When the read took its slot from the call,
+/// it and a store `hir::bounds` proved after it (`read_slots`) named two
+/// different slots until then, and the optimizer arranged loops and inlining
+/// around the difference: str-compare rose from 141962 to 147737 instructions
+/// an operation when the proof removed a check (#1321). C reads the same fact
+/// out of `nts_check`'s `static inline` body.
+#[test]
+fn a_read_and_the_store_it_proves_name_one_slot() {
+    let (module, _) = rendered(
+        "one-slot",
+        "export function bump(xs: number[], j: number): void {\n\
+         const i = j | 0;\n\
+         const v = xs[i];\n\
+         xs[i] = v + 1;\n}",
+    );
+    let body = defined(&module, "bump");
+    assert_eq!(
+        guards(&body).len(),
+        1,
+        "the read keeps its check and the store has none:\n{}",
+        body.join("\n")
+    );
+    let slots: Vec<&str> = body
+        .iter()
+        .filter_map(|line| line.split_once(".i = ").map(|(_, slot)| slot))
+        .collect();
+    assert_eq!(slots.len(), 2, "a read and a store:\n{}", body.join("\n"));
+    assert_eq!(
+        slots[0],
+        slots[1],
+        "the read and the store it proves name one slot:\n{}",
+        body.join("\n")
+    );
+}
+
+/// The control: a `pop` between them may shorten the array, so the store keeps
+/// a check of its own, a growing one -- and it too is a guard, with the slot
+/// still the index. `nts_append_slot` grows only at `index == length` and
+/// returns that old length, so the index is the slot on its growing path too;
+/// `tests/programs/an-array-grown-by-index` runs that path.
+#[test]
+fn a_pop_between_leaves_the_store_its_own_guard() {
+    let (module, _) = rendered(
+        "one-slot-control",
+        "export function bump(xs: number[], j: number): void {\n\
+         const i = j | 0;\n\
+         const v = xs[i];\n\
+         xs.pop();\n\
+         xs[i] = v + 1;\n}",
+    );
+    let body = defined(&module, "bump");
+    let checks = guards(&body);
+    assert_eq!(
+        checks.len(),
+        2,
+        "the read's check and the store's own:\n{}",
+        body.join("\n")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|call| call.contains("@nts_check_or_grow_fn(")),
+        "the store after a pop may grow the array:\n{}",
+        body.join("\n")
+    );
+}
+
+/// A counted store splits into a guard and a store (`hir::rc`), and the guard
+/// is a bounds helper too: its slot is the index, so the slot it reads the old
+/// reference from and the one it stores into are the store's own index.
+#[test]
+fn a_counted_store_guards_its_slot() {
+    let (module, _) = rendered_under(
+        "counted-store",
+        "export function put(xs: string[], j: number, s: string): void {\n\
+         const i = j | 0;\n\
+         xs[i] = s;\n}",
+        hir::Memory::ReferenceCounting,
+    );
+    let body = defined(&module, "put");
+    assert_eq!(
+        guards(&body).len(),
+        1,
+        "the store's guard:\n{}",
+        body.join("\n")
+    );
+}
+
+/// The other side of the rule: a helper that takes its index as a double
+/// returns the slot it converted, and the read keeps that result. Converting
+/// the double again after the call would keep it live across a call that saves
+/// no vector register (json-parse-builtin spilled it, +7.28 bp).
+#[test]
+fn a_double_index_keeps_its_helpers_slot() {
+    let (module, _) = rendered(
+        "double-slot",
+        "export function bump(xs: number[], i: number): void {\n\
+         const v = xs[i];\n\
+         xs[i] = v + 1;\n}",
+    );
+    let body = defined(&module, "bump");
+    assert!(
+        body.iter()
+            .any(|line| line.contains(".i = call i32 @nts_index_fn(")),
+        "the read takes its slot from the helper:\n{}",
+        body.join("\n")
+    );
+    assert!(
+        guards(&body).is_empty() && !body.iter().any(|line| line.contains(".guard = ")),
+        "no guard for a double's helper:\n{}",
+        body.join("\n")
     );
 }

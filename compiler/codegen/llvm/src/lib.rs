@@ -2047,6 +2047,42 @@ fn foreign_slots(
     (slots.len(), format!("ptr @__nts_foreign_{tag}"))
 }
 
+/// The bounds helpers that take their index as a word, whose call this backend
+/// makes a guard: **the slot is the index**, and the call's result goes unused.
+///
+/// Each returns only with the slot its index names. Out of range it stops the
+/// program; a growing one appends only at `index == length` (`nts_append_slot`
+/// stops on any other index) and returns that old length. So the index is what
+/// the call would return, on every path it returns from.
+///
+/// Taking the slot from the call hid that from LLVM until the link inlined the
+/// helper. A checked read and an access `hir::bounds` proved after it (the same
+/// slot, `read_slots`), or the write a counted store splits into a guard and a
+/// store (`hir::rc`), named two different slots in the module LLVM optimized
+/// first, and it chose loops and inlining around the difference (#1321:
+/// str-compare 141962 -> 147737 instructions an operation when a proof removed
+/// a check). C reads the same fact out of `nts_check`'s `static inline` body.
+/// The call keeps its effects: it can stop the program or grow the array.
+///
+/// The helpers that take a double (`nts_index_fn`, `nts_slot_or_grow_fn`,
+/// `nts_view_index_fn`) keep their result as the slot. Their call did the
+/// conversion already, and converting the double again after it keeps the
+/// double live across a call that saves no vector register: json-parse-builtin
+/// spilled it on every `jsonRead32` element, +7.28 bp. A proven access after
+/// such a read converts the same double with `fptoui`, which LLVM folds to the
+/// read's slot only once the helper is inlined at the link.
+const BOUNDS_GUARDS: [&str; 3] = ["nts_check_fn", "nts_check_or_grow_fn", "nts_view_check_fn"];
+
+/// The slot a word bounds helper returns, from the index operand it was handed
+/// (`BOUNDS_GUARDS`).
+fn guarded_slot(helper: &str, operands: &[Operand<'_>]) -> Option<String> {
+    let [_, index] = operands else {
+        return None;
+    };
+    (BOUNDS_GUARDS.contains(&helper) && &*index.ty == "i32")
+        .then(|| format!("add i32 {}, 0", index.value))
+}
+
 /// The address of an array's element block, and the index into it.
 ///
 /// Leaves `%out.blk` holding the address of the `elements` field and `%out.i`
@@ -2122,16 +2158,26 @@ fn index_lines(
             (false, false, true) => "nts_slot_or_grow_fn",
         };
         let at = helper_operand(func, out, helper, 1, index, &mut lines)?;
-        lines.push(format!(
-            "{out}.i = {}",
-            runtime_call::call(
-                Site::function(func),
-                platform,
-                helper,
-                &[Operand::new("ptr", name(array)), at]
-            )?
-        ));
-    } else if integral {
+        let call = runtime_call::call(
+            Site::function(func),
+            platform,
+            helper,
+            &[Operand::new("ptr", name(array)), at],
+        )?;
+        if !word {
+            // A double's helper returns the slot it converted, and the read
+            // keeps it. Not a guard on purpose: converting the double again
+            // after the call keeps it live across a call that saves no vector
+            // register, a spill per access (json-parse-builtin +7.28 bp, #1321).
+            // `BOUNDS_GUARDS` lists the helpers that take a word only.
+            lines.push(format!("{out}.i = {call}"));
+            lines.extend(block);
+            return Ok(lines);
+        }
+        // The check is a guard and the slot is the index: see `BOUNDS_GUARDS`.
+        lines.push(format!("{out}.guard = {call}"));
+    }
+    if integral {
         let have = ty_of(held, func)?;
         lines.push(if have == "i32" {
             format!("{out}.i = add i32 {}, 0", name(index))
@@ -6536,7 +6582,12 @@ fn call(
                     runtime_call::operands_text(&rendered),
                 ),
             };
-            let call = if returns == "void" && call_returns != "void" {
+            let guarded = (into_c && returns == "i32" && call_returns == "i32")
+                .then(|| guarded_slot(&called, &rendered))
+                .flatten();
+            let call = if let Some(slot) = guarded {
+                format!("{out}.guard = {call}\n  {out} = {slot}")
+            } else if returns == "void" && call_returns != "void" {
                 format!("{out}.unused = {call}")
             } else if returns == "void" {
                 call
