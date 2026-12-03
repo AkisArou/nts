@@ -1136,10 +1136,8 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_expression(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        if self.kind_of(id) == Some(syntax::NEW_EXPRESSION)
-            && let Some(callee) = self.children(id).first().copied()
-        {
-            self.check_class_binding(callee)?;
+        if let Some(site) = self.invocation(id).filter(|site| site.construct) {
+            self.check_class_binding(site.callee)?;
         }
         if let Some(site) = self.template_argument_site(id) {
             return self.lower_template_object(site, id);

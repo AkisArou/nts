@@ -177,9 +177,10 @@ impl FuncBuilder<'_> {
         else {
             return Ok(None);
         };
-        let Some(&callee) = self.children(id).first() else {
+        let Some(site) = self.call_site(id) else {
             return Ok(None);
         };
+        let callee = site.callee;
         let ty = self
             .type_of(callee)
             .ok_or_else(|| self.unrepresentable(callee, "a field holding a function"))?;

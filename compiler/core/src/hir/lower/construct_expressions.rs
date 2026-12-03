@@ -503,10 +503,11 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_new(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
-        let children = self.children(id);
-        let callee = *children
-            .first()
+        let site = self
+            .invocation(id)
+            .filter(|site| site.construct)
             .ok_or_else(|| self.unsupported(id, "a `new` with no callee"))?;
+        let callee = site.callee;
         self.check_value_identity(callee)?;
         // **A bound Java class is constructed on the other side, and this has
         // to come before the name is required.** Everything below -- the
@@ -553,7 +554,7 @@ impl FuncBuilder<'_> {
         {
             let ty = self.type_of(id);
             let ty = self.widened(id, ty.ok_or_else(|| self.unrepresentable(id, "a `new`"))?);
-            let arguments = self.arguments_of(id);
+            let arguments = site.arguments(self);
             let args = self.lower_arguments(id, &arguments)?;
             let origin = self.origin(id);
             return Ok(self.push(
@@ -601,7 +602,7 @@ impl FuncBuilder<'_> {
         // shares the row with it does not.
         self.constructed_from_a_value(id, callee, &class)?;
 
-        let arguments = self.arguments_of(id);
+        let arguments = site.arguments(self);
         if self.references_what_it_builds(callee, id)
             && let Some(constructor) = self.delegated_constructor(id, &arguments)
         {

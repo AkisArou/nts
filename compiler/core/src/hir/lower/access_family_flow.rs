@@ -523,8 +523,8 @@ impl<'p, 's> Graph<'p, 's> {
                 }
             }
             if let Some(this_type) = signature.this_type
-                && let Some(callee) = probe.children(at).first()
-                && let Some((receiver, _)) = probe.member_access(*callee)
+                && let Some(site) = probe.call_site(at)
+                && let Some((receiver, _)) = probe.member_access(site.callee)
             {
                 self.transfer(self.expression(receiver, literals), Some(this_type));
             }

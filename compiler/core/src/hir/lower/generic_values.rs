@@ -120,9 +120,10 @@ fn pin_alias_calls(
         if found.at_call.contains_key(call) {
             continue;
         }
-        let Some(callee) = probe.children(*call).first().copied() else {
+        let Some(site) = probe.invocation(*call) else {
             continue;
         };
+        let callee = site.callee;
         if probe.kind_of(callee) != Some(syntax::IDENTIFIER) {
             continue;
         }

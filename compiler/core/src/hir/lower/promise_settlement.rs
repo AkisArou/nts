@@ -3,8 +3,8 @@
 use super::{
     Absent, ArrayFill, AsyncResult, Copy, Diagnostic, Facts, Func, FuncBuilder, HirType,
     LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NO_FOREIGN, NodeId, NodeKind, OpKind,
-    Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId, provided,
-    representation, syntax,
+    Param, ParamShape, SemanticSnapshot, Shared, Terminator, TypeKind, ValueId,
+    call_site::CallSite, provided, representation, syntax,
 };
 
 /// A resolving function's pair number, as `nts_promise_claim` takes it.
@@ -44,17 +44,13 @@ pub(super) fn settler_symbols(
     probe: &FuncBuilder,
 ) -> rustc_hash::FxHashMap<u32, bool> {
     let mut found = rustc_hash::FxHashMap::default();
-    for (index, node) in snapshot.nodes.iter().enumerate() {
-        if node.kind != NodeKind::Syntax(syntax::NEW_EXPRESSION) {
-            continue;
-        }
+    for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
-        let children = probe.children(id);
-        let Some(callee) = children.first().copied() else {
+        let Some(site) = probe.invocation(id).filter(|site| site.construct) else {
             continue;
         };
         if probe
-            .builtin_global_reference(callee)
+            .builtin_global_reference(site.callee)
             .is_none_or(|global| global.name != "Promise")
         {
             continue;
@@ -70,7 +66,7 @@ pub(super) fn settler_symbols(
         // `lower_new_promise` reads the executor the same way, which is the
         // point: two derivations of "which argument is the executor" would
         // disagree exactly here.
-        let arguments = probe.arguments_of(id);
+        let arguments = site.arguments(probe);
         let Some(executor) = arguments.first().copied() else {
             continue;
         };
@@ -833,13 +829,15 @@ impl FuncBuilder<'_> {
     ///
     /// `None` when this call is an ordinary one, which is every call in a
     /// program that is not inside an executor.
-    pub(super) fn lower_settler_call(&mut self, id: NodeId) -> Result<Option<ValueId>, Diagnostic> {
+    pub(super) fn lower_settler_call(
+        &mut self,
+        site: CallSite,
+    ) -> Result<Option<ValueId>, Diagnostic> {
         if self.settlers.is_empty() {
             return Ok(None);
         }
-        let Some(&callee) = self.children(id).first() else {
-            return Ok(None);
-        };
+        let id = site.id;
+        let callee = site.callee;
         if self.kind_of(callee) != Some(syntax::IDENTIFIER) {
             return Ok(None);
         }
@@ -851,7 +849,7 @@ impl FuncBuilder<'_> {
         };
 
         self.request_capture(symbol.0);
-        let arguments = self.arguments_of(id);
+        let arguments = site.arguments(self);
         let value = match arguments.as_slice() {
             [] => None,
             [one] => Some(self.lower_expression(*one)?),

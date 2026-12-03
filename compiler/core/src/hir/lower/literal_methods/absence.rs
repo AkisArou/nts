@@ -32,21 +32,18 @@ impl Effects {
                     nested: false,
                 });
             }
-            if probe.invocation(at).is_none() || authored_body(probe, at).is_some() {
+            let Some(site) = probe.invocation(at) else {
+                continue;
+            };
+            if authored_body(probe, at).is_some() {
                 continue;
             }
             // Unknown calls can mutate their receiver and anything reachable
             // from an argument. This includes reflection/merge intrinsics
             // without relying on a list of their names.
-            let mut inputs = probe.arguments_of(at);
-            if let Some(callee) = probe.children(at).first().copied() {
-                if let Some((receiver, _)) = probe.member_access(callee) {
-                    inputs.push(receiver);
-                } else if probe.kind_of(callee) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
-                    && let Some(receiver) = probe.children(callee).first()
-                {
-                    inputs.push(*receiver);
-                }
+            let mut inputs = site.arguments(probe);
+            if let Some(member) = probe.member_reference(site.callee) {
+                inputs.push(member.receiver);
             }
             effects.extend(inputs.into_iter().map(|receiver| Effect {
                 receiver,

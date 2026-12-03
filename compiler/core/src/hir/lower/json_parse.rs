@@ -367,10 +367,11 @@ fn call_observers(
     id: NodeId,
     add: &mut impl FnMut(NodeId, bool, &'static str),
 ) {
-    let Some(callee) = probe.children(id).first().copied() else {
+    let Some(site) = probe.call_site(id) else {
         return;
     };
-    let arguments = probe.arguments_of(id);
+    let callee = site.callee;
+    let arguments = site.arguments(probe);
     let named = probe.builtin_global_member(callee);
     let (own, deep, what) = match named.as_ref().map(|(g, m)| (g.name.as_str(), m.as_str())) {
         Some((

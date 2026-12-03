@@ -1096,10 +1096,10 @@ impl FuncBuilder<'_> {
         if self.hierarchy.access_families.at(node).next().is_some() {
             return None;
         }
-        let calls = self.call_site(node).is_some();
+        let site = self.call_site(node);
         // Static calls still lower to the checker's bound (#915). Keep that
         // same answer here until lowering selects the constructor argument.
-        if calls
+        if site.is_some()
             && self
                 .snapshot
                 .call_targets
@@ -1113,11 +1113,7 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        let access = if calls {
-            self.children(node).first().copied()?
-        } else {
-            node
-        };
+        let access = site.map_or(node, |site| site.callee);
         let (receiver, key) = self.member_access_key(access)?;
         let ty = *self.snapshot.node_types.get(&receiver)?;
         if !self.a_type_parameter_a_copy_binds(ty) {
@@ -1245,12 +1241,9 @@ impl FuncBuilder<'_> {
     /// Whether any of the accessors a member access runs can raise, given their
     /// symbols from [`Self::accessor_symbols_run_by`].
     ///
-    /// **The member's symbols, not the receiver's**. [`a_call_that_can_raise`](super::raising_reachability::a_call_that_can_raise) reads
-    /// `children(call).first()`, which for a call is the callee and for an access is the
-    /// *object* -- so an access answered about whatever `box` happens to be, which was
-    /// harmless only while an accessor was refused before anything asked. A getter that
-    /// cannot throw needs no copy and no flag test, and saying otherwise refused
-    /// `return box.plain` beside the throwing one.
+    /// Ask about the accessor's own symbols. An access's first child is its
+    /// receiver, which says nothing about whether the accessor can throw. A
+    /// quiet getter needs neither a raising copy nor a flag test.
     fn an_accessor_that_can_raise(&self, symbols: &[u32]) -> bool {
         // An accessor with no symbol to ask about is answered "can", as an unresolved
         // callee is: a wrong "cannot" is the escape, a wrong "can" a refusal.

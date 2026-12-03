@@ -271,7 +271,7 @@ impl FuncBuilder<'_> {
         // Before the target lookup, because `resolve` is a parameter rather
         // than a function: the frontend has nothing to resolve it to, and the
         // call is not a call at all once the executor is inlined.
-        if let Some(settled) = self.lower_settler_call(id)? {
+        if let Some(settled) = self.lower_settler_call(site)? {
             return Ok(settled);
         }
         let check = self
