@@ -63,6 +63,7 @@ import { OOM_SCORE, rankOfSlice, readOomScore } from "../gate/ranks.ts";
 import { readMeasurementProgress } from "./measure-command.ts";
 import {nativeCountsStatus,runCounts,snapshotOf} from './counts.ts';
 import {controllerRunReferences} from './run-retention.ts';
+import {count,readKeep,sweep,type CountInput} from './count.ts';
 import {COUNT_BACKENDS,compareCounts,emptyCountComparison,readSnapshots,storedRevisions,verdictOf as countVerdictOf,writeSnapshots,type CountVerdict} from '../records/native-counts.ts';
 
 const originalRenameSync = fs.renameSync;
@@ -835,7 +836,7 @@ function measureIn(fx: Harness): void {
 }
 
 /** Recover the exact persisted state at a simulated process death, even if JS unwinds a finally block. */
-async function benchmarkSaves(t: TestContext, fx: Harness, stopAfter?: number): Promise<State[]> {
+async function controllerSaves(t: TestContext, fx: Harness, stopAfter?: number | ((saved: State, previous?: State) => boolean)): Promise<State[]> {
   const saves: State[] = [], stopped = Error("controller stopped after a state save");
   if (stopAfter === undefined) {
     t.after(() => assert.equal(fs.renameSync, originalRenameSync, "the checkpoint and filesystem fixture restore renameSync"));
@@ -845,8 +846,9 @@ async function benchmarkSaves(t: TestContext, fx: Harness, stopAfter?: number): 
   fs.renameSync = (from, to) => {
     rename(from, to);
     if (to !== fx.layout.state || checkpoint !== undefined) return;
-    saves.push(readState(fx.layout.state));
-    if (saves.length === stopAfter) {
+    const previous = saves.at(-1), saved = readState(fx.layout.state);
+    saves.push(saved);
+    if (typeof stopAfter === "function" ? stopAfter(saved, previous) : saves.length === stopAfter) {
       checkpoint = readFileSync(fx.layout.state, "utf8");
       throw stopped;
     }
@@ -859,7 +861,7 @@ async function benchmarkSaves(t: TestContext, fx: Harness, stopAfter?: number): 
     syncBuiltinESMExports();
   }
   if (stopAfter !== undefined) {
-    assert.equal(saves.length, stopAfter, "the interruption reached the selected state save");
+    if (typeof stopAfter === "number") assert.equal(saves.length, stopAfter, "the interruption reached the selected state save");
     assert.ok(checkpoint, "the state writer reached the rename hook");
     writeFileSync(fx.layout.state, checkpoint);
   }
@@ -2444,13 +2446,13 @@ test("replaying a replacement accepted before service startup wakes the idle que
 });
 
 test("a completed benchmark survives a controller stop at every state save", async t => {
-  const trial = await benchmarkLandingFixture(t), saves = await benchmarkSaves(t, trial.fx);
+  const trial = await benchmarkLandingFixture(t), saves = await controllerSaves(t, trial.fx);
   assert.equal(saves.length, 7, "the state writer reached every first-publication save");
   assert.deepEqual([trial.queue.waiting().length, trial.ensureCalls.length, trial.starts.length], [1, 1, 1]);
   t.diagnostic(`restarting at ${saves.length} completion and publication saves through the landing adapter`);
   for (let stop = 1; stop <= saves.length; stop++) {
     const { repo, gate, fx, at, queue, ensureCalls, starts, commit, measuring, record } = await benchmarkLandingFixture(t);
-    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    const saved = (await controllerSaves(t, fx, stop)).at(-1)!;
     const owners = Number(saved.benchmarks_due?.measuring?.job?.outcome === measuring.job!.outcome)
       + Number(benchmarkPublication(saved)?.record === record);
     const restarted = at(NIGHT), publish = restarted.publisher;
@@ -2475,13 +2477,13 @@ test("a completed benchmark survives a controller stop at every state save", asy
 
 test("benchmark replacement after a held answer survives every state save", async t => {
   const trial = await heldBenchmarkFixture(t);
-  const saves = await benchmarkSaves(t, trial.fx);
+  const saves = await controllerSaves(t, trial.fx);
   assert.ok(saves.length >= 6, `observed ${saves.length} held replacement saves`);
   assert.equal(trial.fx.queue.submitted.length, 2);
   const observed = [];
   for (let stop = 1; stop <= saves.length; stop++) {
     const { repo, gate, at, fx, queue, entry, publication } = await heldBenchmarkFixture(t);
-    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    const saved = (await controllerSaves(t, fx, stop)).at(-1)!;
     const before = queue.result(entry.id)?.state;
     const intent = saved.bench_publication?.replacement;
     const restarted = at(NIGHT), publish = restarted.publisher;
@@ -2632,12 +2634,12 @@ for (const outcome of ["cooldown", "no-record", "interrupted"] as const) test(`a
     } else measureIn(fixture.fx);
     return fixture;
   }
-  const trial = await setup(), count = (await benchmarkSaves(t, trial.fx)).length;
+  const trial = await setup(), count = (await controllerSaves(t, trial.fx)).length;
   assert.ok(count >= 3, `observed ${count} ${outcome} saves`);
   t.diagnostic(`restarting at ${count} ${outcome} saves`);
   for (let stop = 1; stop <= count; stop++) {
     const { repo, gate, at, fx, measuring } = await setup();
-    const saved = (await benchmarkSaves(t, fx, stop)).at(-1)!;
+    const saved = (await controllerSaves(t, fx, stop)).at(-1)!;
     if (!saved.benchmarks_due?.measuring) {
       if (outcome === "cooldown") assert.equal(saved.benchmarks_due?.asked, NIGHT.toISOString());
       else assert.equal(saved.tasks.filter(report => report.line.includes(measuring.run)).length, 1);
@@ -2684,13 +2686,13 @@ for (const transition of ["rollover", "settlement", "retry", "adoption"] as cons
     }
     return { ...fixture, next, now, newest, publication, state };
   }
-  const trial = await setup(), count = (await benchmarkSaves(t, trial.next)).length;
+  const trial = await setup(), count = (await controllerSaves(t, trial.next)).length;
   const minimum = { rollover: 4, settlement: 3, retry: 6, adoption: 1 }[transition];
   assert.ok(count >= minimum, `observed ${count} ${transition} saves`);
   t.diagnostic(`restarting at ${count} ${transition} saves`);
   for (let stop = 1; stop <= count; stop++) {
     const { repo, gate, at, next, now, newest, publication, state } = await setup();
-    const saved = (await benchmarkSaves(t, next, stop)).at(-1)!;
+    const saved = (await controllerSaves(t, next, stop)).at(-1)!;
     assert.equal(saved.bench_publication?.record, publication.record, `record owner at save ${stop} of ${count}`);
     assert.equal(saved.benchmarks_due?.measuring, undefined);
     if (transition === "rollover" && saved.nightly === now.toISOString()) {
@@ -2720,11 +2722,11 @@ test("a stopped controller can spend a benchmark retry recorded before dispatch"
     fixture.fx.units.stop(BENCH_UNIT);
     return fixture;
   }
-  const trial = await setup(), saves = await benchmarkSaves(t, trial.fx);
+  const trial = await setup(), saves = await controllerSaves(t, trial.fx);
   const retry = saves.findIndex(state => state.benchmarks_due?.measuring?.job?.starts === 2) + 1;
   assert.ok(retry >= 3, "the save hook sees the durable retry intent");
   const { repo, gate, at, fx } = await setup();
-  await benchmarkSaves(t, fx, retry);
+  await controllerSaves(t, fx, retry);
   assert.equal(fx.units.running(BENCH_UNIT), false, "the unit has not been dispatched at the cutoff");
   assert.equal(await cycle(at(NIGHT)), "benchmarks");
   assert.equal(readState(repo.layout.state).bench?.outcome, "interrupted");
@@ -4767,8 +4769,8 @@ const towersIdentity = { source: towersApproval.source, driver: towersApproval.d
 const approvalPolicy = (...acceptances: typeof towersApproval[]) => JSON.stringify({ version: 1, acceptances });
 const approvalFingerprint = (...entries: typeof towersApproval[]) => sha256(JSON.stringify(entries.map(entry => sha256(JSON.stringify(entry))).sort()));
 
-function countReuseFixture(t: TestContext, policy: string, all = countSteps) {
-  const repo = repository(t), gate = fakeGate(repo, { all, wide: [] });
+function countReuseFixture(t: TestContext, policy: string, all = countSteps, repo: Repository = repository(t)) {
+  const gate = fakeGate(repo, { all, wide: [] });
   const good = repo.commit({ "src.txt": "good\n", [`${towersApproval.path}/case.ts`]: "export const work = () => 1;\n" }, "good");
   repo.git.run(["update-ref", "refs/heads/verified", good]);
   writeSnapshots(repo.layout.counts, COUNT_BACKENDS.map(backend => ({ metadata: { version: 1, backend, revision: good }, rows: [] })),
@@ -4865,8 +4867,8 @@ function failCountWithAlteredEvidence(f: CountFixture, m: CountRun): CountRun {
 for (const fresh of [false, true]) {
   test(`native count ${fresh ? "resume" : "cache"} measures again after runner evidence is restored`, async t => {
     const f = countReuseFixture(t, approvalPolicy(towersApproval));
-    f.remember(true, approvalFingerprint(towersApproval));
-    f.state.searching!.probes = {};
+    seedRedCountSearch(f, f.controller);
+    f.state.searching = { part: "core", commit: f.controller, run: f.state.core.last_run!.run, probes: {} };
     const run = f.fx.gate.run;
     f.fx.gate.run = (...args) => {
       const m = run(...args);
@@ -4879,7 +4881,7 @@ for (const fresh of [false, true]) {
     assert.match(failed.reason!, /approval #1337 .*has SHA-256/);
     assert.equal(f.measured.length, 2);
     assert.ok(f.state.probes.every(p => p.verdict === "green"));
-    assert.ok(Object.values(f.state.searching!.probes).every(p => p.verdict === "green"));
+    assert.equal(f.state.searching, undefined);
   });
 }
 
@@ -5028,6 +5030,53 @@ test("native count evidence from an uninterrupted held probe is retained without
   assert.equal(controllerRunReferences(held, f.repo.layout.runs).get(basename(observed[0]!)), "controller's held culprit search");
   assert.deepEqual(held.probes, []);
   assert.equal(held.searching, undefined);
+});
+
+test("a stop when a held count probe is consumed keeps its evidence past sweep age", async t => {
+  const f = countReuseFixture(t, approvalPolicy(towersApproval), countSteps, diskRepository(t));
+  const tip = f.repo.commit({ "RED/native-counts": "rise\n" }, "count tip");
+  seedRedCountSearch(f, tip);
+  const fx = measuredInline(f.fx, f.controller), run = fx.gate.run;
+  const observed: string[] = [];
+  fx.gate.run = (...args) => {
+    const measured = failCountWithAlteredEvidence(f, run(...args));
+    rmSync(f.evidence);
+    observed.push(measured.run);
+    return measured;
+  };
+  await controllerSaves(t, fx, (saved, previous) => !!previous?.measurement && !saved.measurement);
+  assert.equal(observed.length, 1);
+  const retained = observed[0]!, paths = f.repo.layout;
+  const persisted = () => readState(paths.state);
+  const references = () => controllerRunReferences(persisted(), paths.runs);
+  const assertRetained = () => {
+    const state = persisted();
+    assert.equal(state.measurement, undefined);
+    assert.equal(state.searching, undefined);
+    assert.deepEqual(state.probes, []);
+    assert.deepEqual(state.core.last_run?.search?.probe_runs, [retained]);
+    assert.equal(references().get(basename(retained)), "controller's held culprit search");
+  };
+  assertRetained();
+  assert.equal(await cycle(fx), "idle");
+  assert.match(persisted().core.last_run!.search!.result, /approval #1337 .*cannot read evidence/);
+  assert.deepEqual(fx.submitted, []);
+  assert.equal(observed.length, 1, "the restart takes no new measurement");
+  assertRetained();
+
+  mkdirSync(join(paths.runs, "later"));
+  fs.symlinkSync("later", join(paths.runs, "latest"));
+  const cache = dirname(paths.home), now = fx.now().getTime(), old = new Date(now - 4 * 86_400_000);
+  for (const path of fs.readdirSync(retained, { recursive: true, encoding: "utf8" })) utimesSync(join(retained, path), old, old);
+  utimesSync(retained, old, old);
+  const input: CountInput = { cache, now, root: f.repo.root, shared: f.repo.root,
+    plan: "", local: [], remote: [], pulls: [], issues: [], worktrees: [], slices: [], activeUnits: [], main: tip, verified: f.good,
+    fullCheckRuns: { citations: () => ({ records: [], issues: [] }), references: () => new Map(), assertUnused: () => {} } };
+  const removable = count(input, { "nts-full-check": readKeep()["nts-full-check"]! }).removable.find(candidate => candidate.path === retained);
+  assert.ok(removable, "the run is an aged candidate in a sweep plan without references");
+  input.fullCheckRuns!.references = references;
+  assert.match(sweep([removable], cache)[0]!, /^kept .*controller's held culprit search$/);
+  assert.ok(existsSync(retained));
 });
 
 const fullCountCore = ["build", "tooling", "native-counts"];

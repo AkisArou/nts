@@ -819,9 +819,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   active approvals' evidence bytes again before reusing a verdict. Missing or
   mismatched evidence holds the search at the probe that observed it. The
   controller rechecks the policy inputs between cycles and starts another
-  probe when they validate. A runner verdict that names an evidence failure
-  is retained with the held search and excluded from both the probe cache
-  and search replay.
+  probe when they validate. The controller retains the runner's evidence
+  with the held search in the same state write that consumes the measurement.
+  The verdict is excluded from the probe cache and search replay.
   A base whose files name another revision, or whose rows were measured off its history,
   is refused. Verified with no usable snapshot (never accepted, lost or
   unreadable) is measured again first, explicitly seeded, never compared

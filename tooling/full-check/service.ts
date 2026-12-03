@@ -200,14 +200,9 @@ export async function cycle(fx: Effects): Promise<Part | "records" | "benchmarks
         await finishPart(fx, state, active.owner, active.request.steps, active.job.at, m, active.request.options.countBase);
         return active.owner;
       }
+      const searchPart = state.searching?.part;
       const observed = finishProbe(fx, state, active.owner, active.request.steps, active.request.options, m);
-      if (observed.verdict === "held" && state.searching) {
-        const { part, commit, run } = state.searching;
-        const red = state[part].last_run;
-        if (red?.commit !== commit || red.run !== run || red.verdict !== "red") throw Error("the held culprit probe has no matching red run");
-        recordCulpritSearch(fx, state, red, `held: ${observed.reason}`, [observed.run]);
-        return part;
-      }
+      if (observed.verdict === "held" && searchPart) return searchPart;
     }
     await followCulpritAction(fx, state);
     beforeRun(fx);
@@ -1230,9 +1225,17 @@ function finishProbe(fx: Effects, state: State, owner: ProbeMeasurement, present
     : { ...probe, verdict: "skip", reason: present.filter(step => m.steps[step] === "HELD").map(step => `${step}: ${m.reasons[step]}`).join("; ") };
   if (m.verdict === "interrupted") fx.log(`probe at ${short(base)} interrupted: ${m.reason}; logs ${m.run}`);
   else if (result.reason) fx.log(`probe at ${short(base)} held: ${result.reason}`);
-  if (state.searching && !approvalFault) state.searching.probes[slot] = result;
   consumeMeasurement(state);
-  writeState(fx.layout.state, state);
+  const search = state.searching;
+  if (result.verdict === "held" && search) {
+    const red = state[search.part].last_run;
+    if (red?.commit !== search.commit || red.run !== search.run || red.verdict !== "red") throw Error("the held culprit probe has no matching red run");
+    // The run's retention reference replaces the measurement reference in one save.
+    recordCulpritSearch(fx, state, red, `held: ${result.reason}`, [result.run]);
+  } else {
+    if (search) search.probes[slot] = result;
+    writeState(fx.layout.state, state);
+  }
   return result;
 }
 
