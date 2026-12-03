@@ -94,7 +94,7 @@ import { look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcom
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache, type NodeCacheRetention } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, gather, stopSlices as stopCountedSlices, sweep as sweepLeftovers, type CountResult, type Removable, type Stoppable } from "./count.ts";
-import { aim, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Measure, type Probe, type Reach } from "./culprit.ts";
+import { aim, changedCountInputs, countInstrumentAt, countInstrumentKey, countProbeKey, judgeInitialProbe, reachesAny, searchAsync, type CountInstrument, type CountProbeIdentity, type Probe, type Reach } from "./culprit.ts";
 import {selectEach,selectRange,type RangeSelection} from '../gate/owed-range.ts';
 import {owedReach} from '../landing/selection.ts';
 import { composeReverts, firstParents, Git, revertedBy, revertsIn } from "./git.ts";
@@ -632,16 +632,9 @@ function task(fx: Effects, state: State, line: string): void {
 
 /** The red's culprit, its revert submitted first, and the task line. */
 async function findCulprit(fx: Effects, state: State, part: Part, red: RunRecord): Promise<void> {
-  const start = fx.git.commit("refs/heads/main") ?? red.commit;
-  if (fx.measurement) {
-    const search = state.searching ??= { part, commit: red.commit, run: red.run, probes: {} };
-    if (search.start !== start) {
-      search.start = start;
-      delete search.decision;
-      writeState(fx.layout.state, state);
-    }
-  }
-  const outcome = await searchAndRevert(fx, state, part, red, start, state.searching ? state.searching.reach ??= {} : {});
+  const main = fx.git.commit("refs/heads/main") ?? red.commit;
+  const search = fx.measurement ? state.searching ??= { part, commit: red.commit, run: red.run, probes: {} } : undefined;
+  const outcome = await searchAndRevert(fx, state, part, red, main, search ? search.reach ??= {} : {});
   recordCulpritSearch(fx, state, red, outcome.result, outcome.heldRuns);
   await followCulpritAction(fx, state);
 }
@@ -672,7 +665,7 @@ function carriedCensus(git: Git, commit: string, message: string): boolean {
  * the range reaches this red run's searches have selected, kept across its
  * stand-downs.
  */
-async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, newest: string, asked: Record<string, Reach[]>):
+async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRecord, main: string, asked: Record<string, Reach[]>):
   Promise<{ result: string; heldRuns?: string[] }> {
   const good = state[part].last_green?.commit;
   if (!good) {
@@ -691,6 +684,25 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const aimed = aim(red.failed, failures, standing.map(c => ({ commit: c.commit, steps: c.steps, ...(c.failures ? { failures: c.failures } : {}) })));
   if (aimed.awaiting.length) fx.log(`awaiting the fix forward of ${aimed.awaiting.map(a => `${short(a.culprit)} on ${a.step}`).join(", ")}: not searched`);
   if (!aimed.steps.length) return { result: `awaiting the fix forward of ${[...new Set(aimed.awaiting.map(a => short(a.culprit)))].join(" ")}` };
+  const probes = probe(fx, state, part);
+  const search = state.searching;
+  let start = main;
+  let replay: ReturnType<typeof probes.initialReceipt>;
+  if (search?.start && search.start !== main) {
+    const receipt = probes.initialReceipt(search.start, aimed.steps);
+    if (receipt) {
+      const observed = judgeInitialProbe(receipt.probe, red.commit, failures, aimed.targets);
+      if ((observed.verdict === "green" || observed.verdict === "red") && !observed.unmeasured?.length) {
+        start = search.start;
+        replay = receipt;
+      }
+    }
+  }
+  if (search && search.start !== start) {
+    search.start = start;
+    delete search.decision;
+    writeState(fx.layout.state, state);
+  }
   for (const [step, rows] of Object.entries(aimed.targets)) fx.log(`${step}: searching only the ${rows.length} failure(s) beyond the standing culprits' own`);
   const candidates = firstParents(fx.git, good, red.commit);
   const reverted = revertsIn(fx.git, candidates);
@@ -709,24 +721,24 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
   const histories = new Map<string, ToolingChain[]>();
   const toolingAt = toolingFiles && ((base: string) => {
     const tip = fx.git.isAncestor(red.commit, base) ? base : red.commit;
-    const through = fx.git.isAncestor(tip, newest) ? newest : tip;
+    const through = fx.git.isAncestor(tip, start) ? start : tip;
     let chains = histories.get(through);
     if (!chains) histories.set(through, chains = toolingChains(fx.git, good, red.commit, through, toolingFiles));
     return chains;
   });
-  const chains = toolingAt?.(newest);
+  const chains = toolingAt?.(start);
   const moved = [...new Set(chains?.flatMap(toolingNamesSince) ?? [])].sort();
   if (moved.length) fx.log(`tooling: the red files had other names since ${short(good)}: ${moved.join(" ")}`);
-  const measure = probe(fx, state, part, toolingAt);
   const result = await searchAsync({ good, candidates, steps: aimed.steps, failures, pending, reverted, ...(Object.keys(aimed.targets).length ? { targets: aimed.targets } : {}),
-    ...(moved.length ? { toolingNames: moved } : {}), start: newest, ...(state.searching?.decision ? {decision: state.searching.decision} : {}) },
-    measure, {
-    rememberDecision: tip => {
-      if (state.searching && state.searching.decision !== tip) {
-        state.searching.decision = tip;
-        writeState(fx.layout.state, state);
+    ...(moved.length ? { toolingNames: moved } : {}), start },
+    async (...args) => {
+      if (replay) {
+        const first = replay;
+        replay = undefined;
+        return first.consume();
       }
-    },
+      return probes.measure(...args, toolingAt);
+    }, {
     commit: () => {
       const main = fx.git.commit("refs/heads/main");
       if (!main) throw Error("no main for fix-forward probe");
@@ -794,7 +806,7 @@ async function searchAndRevert(fx: Effects, state: State, part: Part, red: RunRe
         const onMain = composeReverts(fx.git, main, [blocker.commit], culprit => `full check: does the revert of ${short(culprit)} apply on main\n`);
         if ("conflict" in onMain) {
           await standDown(fx, state, blocker, main, onMain.conflict);
-          const next = await searchAndRevert(fx, state, part, red, newest, asked);
+          const next = await searchAndRevert(fx, state, part, red, start, asked);
           if (next.result.startsWith("held:")) return next;
           return { result: `${short(blocker.commit)} fixed forward: ${onMain.conflict}; then ${next.result}` };
         }
@@ -1083,6 +1095,7 @@ const approvalHoldReason = (commit: string, reason: string) => `${APPROVAL_HOLD}
 type CountProbeInputs = Pick<MeasurementRequest["options"], "countBase" | "countController" | "countSnapshot" | "countApprovals">;
 type PinnedCountProbeInputs = CountProbeInputs & { countController: string; countSnapshot: string };
 type ProbeOwner = ProbeMeasurement & { count?: { key: string; identity: CountProbeIdentity } };
+type CountProbeRequest = { options: CountProbeInputs; count?: ProbeOwner["count"] } | { verdict: "skip" | "held"; reason: string };
 const COUNT_PROBE_IDENTITY = "count-probe-inputs.json";
 
 /** Recheck the approvals of the revision that owns the count policy. */
@@ -1128,16 +1141,55 @@ function probeCountInputs(fx: Effects, candidate: string): { options: PinnedCoun
 }
 
 /**
- * The probe the search measures with: a composition, its steps, cached per
- * step. `tooling`, the chains of the red run's failed tooling test files,
+ * The search's probes and their receipts. `toolingAt`, the chains of the
+ * red run's failed tooling test files,
  * narrows the tooling step to those files as named on the probed line
  * (toolingNamesOn); its failures are read back under the red run's names, and
  * its cached verdicts are keyed by the list that ran.
  */
-export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: string) => readonly ToolingChain[]): (...args: Parameters<Measure>) => Promise<Probe> {
+export function probe(fx: Effects, state: State, part: Part) {
   const occurrences = new Map<string, number>();
   let instrument: { controller: string; inputs: CountInstrument; key: string } | undefined;
-  return async (base, reverts, steps, fresh) => {
+  function countRequest(commit: string): CountProbeRequest {
+    const inputs = probeCountInputs(fx, commit);
+    if ("reason" in inputs) return { verdict: inputs.verdict,
+      reason: inputs.verdict === "held" ? approvalHoldReason(commit, inputs.reason) : `native-counts: ${inputs.reason}` };
+    const { countController: controller, countSnapshot: snapshot, countApprovals: approvals } = inputs.options;
+    if (!instrument || instrument.controller !== controller) {
+      try {
+        const source = fx.git.commit("HEAD") === controller ? fx.git.cwd : fx.measurement?.source(controller) ?? fx.git.cwd;
+        const inputs = countInstrumentAt(fx.git, controller, source);
+        instrument = { controller, inputs, key: countInstrumentKey(inputs) };
+      } catch (error) {
+        return { verdict: "skip", reason: `native-counts: cannot identify the pinned count instrument: ${message(error)}` };
+      }
+    }
+    return { options: inputs.options, count: { key: countProbeKey(instrument.key, snapshot, approvals),
+      identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } } };
+  }
+
+  const requestKey = (base: string, reverts: string[], steps: string[], fresh: boolean, count?: ProbeOwner["count"]) =>
+    JSON.stringify([base, reverts, steps, fresh, count?.key ?? null]);
+  function savedProbe(slot: string): Probe | undefined {
+    const saved = state.searching?.probes[slot];
+    return saved?.verdict === "red" || saved?.verdict === "green" ? saved : undefined;
+  }
+  function initialReceipt(base: string, steps: string[]) {
+    if (!state.searching || !Object.keys(state.searching.probes).length) return undefined;
+    const request: CountProbeRequest = steps.includes(NATIVE_COUNTS) ? countRequest(base) : { options: {} };
+    if ("reason" in request) return undefined;
+    const key = requestKey(base, [], steps, true, request.count);
+    const saved = savedProbe(`${key}:1`);
+    if (!saved || saved.unmeasured?.length) return undefined;
+    return { probe: saved, consume() {
+      if (part === "wide") beforeWideMeasurement(fx, state);
+      // The replay fills the first request. A later fresh request still measures.
+      occurrences.set(key, 1);
+      return saved;
+    } };
+  }
+
+  const measure = async (base: string, reverts: string[], steps: string[], fresh: boolean, toolingAt?: (base: string) => readonly ToolingChain[]): Promise<Probe> => {
     if(part==="wide")beforeWideMeasurement(fx,state);
     const result = (verdict: Probe["verdict"], run: string, failed: string[] = [], reason?: string): Probe =>
       ({ base, reverts, steps, verdict, failed, run, ...(reason ? { reason } : {}) });
@@ -1145,39 +1197,19 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
     const compose = () => reverts.length
       ? composeReverts(fx.git, base, reverts, culprit => `full check: ${short(base)} without ${short(culprit)}\n\nThis reverts commit ${culprit}.\n`)
       : { commit: base };
-    // A count's verdict belongs to its own verified snapshot.
-    const counts = steps.includes(NATIVE_COUNTS);
-    const countLine = counts ? compose() : undefined;
-    let countProbe: CountProbeInputs = {};
-    let count: ProbeOwner["count"];
-    if (countLine) {
-      if ("conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
-      const inputs = probeCountInputs(fx, countLine.commit);
-      if ("reason" in inputs) return result(inputs.verdict, "", [],
-        inputs.verdict === "held" ? approvalHoldReason(countLine.commit, inputs.reason) : `native-counts: ${inputs.reason}`);
-      countProbe = inputs.options;
-      const { countController: controller, countSnapshot: snapshot, countApprovals: approvals } = inputs.options;
-      if (!instrument || instrument.controller !== controller) {
-        try {
-          const source = fx.git.commit("HEAD") === controller ? fx.git.cwd : fx.measurement?.source(controller) ?? fx.git.cwd;
-          const inputs = countInstrumentAt(fx.git, controller, source);
-          instrument = { controller, inputs, key: countInstrumentKey(inputs) };
-        } catch (error) {
-          return result("skip", "", [], `native-counts: cannot identify the pinned count instrument: ${message(error)}`);
-        }
-      }
-      count = { key: countProbeKey(instrument.key, snapshot, approvals),
-        identity: { instrument: instrument.inputs, snapshot, ...(approvals !== undefined ? { approvals } : {}) } };
-    }
+    const countLine = steps.includes(NATIVE_COUNTS) ? compose() : undefined;
+    if (countLine && "conflict" in countLine) return { ...result("blocked", "", [], countLine.conflict), blockedBy: countLine.culprit };
+    const request: CountProbeRequest = countLine ? countRequest(countLine.commit) : { options: {} };
+    if ("reason" in request) return result(request.verdict, "", [], request.reason);
+    const { count, options: countProbe } = request;
     // A fresh proof is reusable only at the same call in this interrupted
     // search. A later fresh measurement on the same line still runs again.
-    const key = JSON.stringify([base, reverts, steps, fresh, count?.key ?? null]);
+    const key = requestKey(base, reverts, steps, fresh, count);
     const occurrence = (occurrences.get(key) ?? 0) + 1;
     occurrences.set(key, occurrence);
     const slot = `${key}:${occurrence}`;
-    const resumed = state.searching?.probes[slot];
-    // Both bisection and proof need a measured verdict to replay the request.
-    if (resumed?.verdict === "red" || resumed?.verdict === "green") return resumed;
+    const resumed = savedProbe(slot);
+    if (resumed) return resumed;
     // The clean line: every culprit the search takes out, reverted on top.
     // One whose revert does not apply blocks it, and nothing is measured:
     // measuring with that culprit left in named one innocent commit after
@@ -1221,6 +1253,7 @@ export function probe(fx: Effects, state: State, part: Part, toolingAt?: (base: 
       lastGreen: state[part].last_green, options }, part);
     return finishProbe(fx, state, owner, present, options, m);
   };
+  return { initialReceipt, measure };
 }
 
 /** A cached probe verdict's key: a count's also binds its verified snapshot and approval policy. */

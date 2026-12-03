@@ -311,24 +311,21 @@ test("a landing during every probe preserves the pinned range and the full proof
   assert.deepEqual(run(true), run(false), "movement cannot add or change a probe request");
 });
 
-for (const verdict of ["green", "red", "skip"] as const) {
-  test(`a green pinned tip checks a moving main once even when the follow-up is ${verdict}`, () => {
-    const m = model(8, {}), pinned = m.candidates.at(-1)!, latest = "fix-forward", later = "later";
+for (const fixed of [true, false]) {
+  test(`a green pinned tip ends the moving-main search as ${fixed ? "fixed forward" : "flaky"}`, () => {
+    const m = model(8, {}), pinned = m.candidates.at(-1)!;
+    const input = m.input(["tests"]);
+    if (fixed) input.candidates = input.candidates.slice(0, -1);
     let tip = pinned;
-    const requests: string[] = [], remembered: string[] = [];
-    const result = search(m.input(["tests"]), (base, reverts, steps, fresh) => {
-      requests.push(base);
-      assert.equal(fresh, true);
-      assert.deepEqual(reverts, []);
-      if (base === pinned) { tip = latest; return m.measure(base, reverts, steps, fresh); }
-      assert.equal(base, latest);
-      tip = later;
-      return { base, reverts, steps, verdict, failed: verdict === "red" ? steps : [], run: "follow-up" };
-    }, { commit: () => tip, reaches: () => true, rememberDecision: sha => remembered.push(sha) });
-    assert.deepEqual(requests, [pinned, latest]);
-    assert.deepEqual(remembered, [latest]);
-    assert.equal(result.kind, verdict === "green" ? "fixed-forward" : "flaky");
-    assert.equal(result.main?.through, verdict === "green" ? latest : pinned);
+    const requests: Parameters<Measure>[] = [];
+    const result = search(input, (base, reverts, steps, fresh) => {
+      requests.push([base, reverts, steps, fresh]);
+      tip = "later";
+      return m.measure(base, reverts, steps, fresh);
+    }, { commit: () => tip, reaches: () => true });
+    assert.deepEqual(requests, [[pinned, [], ["tests"], true]]);
+    assert.equal(result.kind, fixed ? "fixed-forward" : "flaky");
+    assert.deepEqual(result.main, { commit: pinned, through: pinned, run: "run-1" });
   });
 }
 

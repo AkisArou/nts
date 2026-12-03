@@ -946,14 +946,15 @@ main SHA starts a fresh trial. The supervisor can itself take newer verified
 supervisor code after joining the child. A verified revision without the
 supervisor entry leaves the installed supervisor in place. A controller
 handoff leaves the independent units running. The next controller adopts any
-finished probe, retains the saved range observations and probe receipts, and
-captures current main before resuming an interrupted culprit search. An
-interrupted probe leaves a receipt without a verdict. A repeated request
-measures again and the search retains the interrupted receipt when it saves
-the replacement. A red starting probe supplies evidence through the proof at
-that pin. After a green starting probe, the search can measure one newer tip
-and saves that choice before launching the probe. Stop the active measurement
-with `systemctl --user stop nts-full-check-gate`.
+finished probe and retains the saved range observations and probe receipts.
+It keeps the saved pin when the exact starting request has complete,
+usable evidence for the aimed steps, including the current count instrument,
+snapshot and approval policy when the request includes native counts. If
+the evidence cannot be replayed and main has advanced, the search starts
+at current main. An interrupted probe leaves a receipt without a verdict.
+A repeated request measures again and retains the interrupted receipt
+when it saves the replacement. Stop the active measurement with
+`systemctl --user stop nts-full-check-gate`.
 
 The landing receipt names the checked commit and tree, actual outcomes and
 coverage, environment identity, producer profile and binary identities.
@@ -988,11 +989,10 @@ What follows from a run:
   compiler use `verified`, not the tip of `main`.
 - **Red.** The culprit search captures the tip of `main` at entry and
   measures the failed steps there with pending culprits left in. A green
-  result ends the historical search. If main advanced during that probe,
-  the search measures the latest tip once. A green at a commit newer than
-  the original red records a fix forward with the measured commit and probe.
-  Any red or unmeasured follow-up and any further landings belong to the next
-  core cycle.
+  result ends the search at the measured pin even if main has advanced.
+  A green at a commit newer than the original red records a fix forward
+  with the aimed steps, measured commit and probe receipt. The next full
+  core checks current main, and only a green full core advances `verified`.
 
   The search bisects the first-parent range from the last green commit
   (`verified` for the core) to the starting tip. The initial probe extends
@@ -3249,10 +3249,11 @@ death; an absent timestamp remains explicit after forced termination.
   invoking the shared Cargo owner with the touched crates and all backends
   ([log](records/notebooks/decisions-log.md#contributor-proof-uses-the-prepared-inner-loop-11-12)).
 
-- **A revert requires a fresh as-is main probe.** A historical red can already
-  be fixed forward. Search only steps still red on newest main, carry its
-  probe only across changes that cannot reach those steps, and bound changed-
-  input retries. The deciding commit and run stay with the finding.
+- **A revert requires proof on current main.** The search proves the steps
+  that are still red at its pinned main and defers the revert if main
+  advances. A green probe records the fix at the measured pin and ends
+  the search. The deciding commit and run stay with the result
+  ([log](records/notebooks/decisions-log.md#green-culprit-probes-end-the-search-at-the-pin-12-03)).
 
 - **Count bands are empirical per column:** the calibration owner writes the
   samples, observed ranges and cohort provenance into results. Native

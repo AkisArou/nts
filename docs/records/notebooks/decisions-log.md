@@ -5831,3 +5831,13 @@ The tooling-only proof uses both `check.ts <commit> --dry-run` for the
 tree audits and `check.ts <commit> --owed-tests` for the tests. The latter
 uses the landing selection, slow-list deferrals and tooling runner at agent
 rank in the caller's clean pool tree. The landing runs its own tooling step.
+
+## Green culprit probes end the search at the pin (12-03)
+
+On 2026-12-03 the coordinator approved #1350, refining
+[the fresh main proof decision](#a-revert-requires-a-fresh-as-is-main-probe-11-12).
+A green starting probe ends the search at its measured commit. The next
+full core evaluates current main and decides whether to advance verified.
+After a handoff, the search keeps its pin only when the exact starting
+request has complete, usable evidence. A red proof can establish a revert
+only while its starting pin is current.

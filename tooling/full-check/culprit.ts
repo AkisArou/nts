@@ -28,8 +28,8 @@
 // than a red that waits for the next run:
 //   - pin main before the first probe and measure it as-is. A red result
 //     selects the historical range and holds it through proof. A green
-//     result ends the history and can check one newer tip for a fix forward;
-//     observations are retained per step within the search;
+//     result ends the search at that pin. The next full core checks current
+//     main; observations are retained per step within the search;
 //   - the tip is measured again, on its line: green means the red is
 //     explained (their reverts are on the way) or did not repeat (flaky), and
 //     nothing is reverted;
@@ -127,9 +127,8 @@ type ProbeRequest = Parameters<Measure>;
 type ProbeFlow<T> = Generator<ProbeRequest, T, Probe>;
 
 export type SearchInput = {
-  /** The main tip pinned at search entry and the optional green follow-up, for replay after handoff. */
+  /** The main tip pinned at search entry, for replay after handoff. */
   start?: string;
-  decision?: string;
   /** The last commit the part was green at. */
   good: string;
   /** The first-parent commits after `good`, oldest first; the last is the red tip. */
@@ -190,10 +189,9 @@ type HistoryResult =
 export type SearchResult = (HistoryResult & { main?: MainProbe; range?: { tip: string; candidates: number }; note?: string; fixed?: string[] })
   | { kind: "fixed-forward"; commit: string; through: string; probes: Probe[]; main: MainProbe };
 
-/** A search pins main at entry and can observe it again after a green start. */
+/** A search pins main at entry. */
 export type Main = {
   commit(): string;
-  rememberDecision?(tip: string): void;
   /** The endpoint-union owed rules, including wide reach. Unknown reach throws. */
   reaches(base: string, tip: string, steps: string[]): boolean;
   /** The complete first-parent range and its reverted culprits at this immutable tip. */
@@ -294,6 +292,11 @@ function aimedAtMain(p: Probe, failures: Probe["failures"], targets: SearchInput
   // The missing identity belongs in the comparison. Until it is known, the
   // failure cannot establish that its target is red or green on main.
   return failed.length ? { ...aimed, verdict: "red", failed, ...(unknown.length ? { unmeasured: [...p.unmeasured ?? [], ...unknown] } : {}) } : aimed;
+}
+
+/** Judge the first probe against the red run's targets and original tip. */
+export function judgeInitialProbe(p: Probe, originalTip: string, failures: Probe["failures"], targets: SearchInput["targets"]): Probe {
+  return p.base === originalTip ? aimedAt(p, targets) : aimedAtMain(p, failures, targets);
 }
 
 /** A newer red can extend a range only if the failed steps still report the same failures. */
@@ -403,7 +406,7 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   const originalTip = input.candidates.at(-1)!;
   const start = input.start ?? main.commit();
   const measured = yield [start, [], input.steps, true];
-  const current = start === originalTip ? aimedAt(measured, input.targets) : aimedAtMain(measured, input.failures, input.targets);
+  const current = judgeInitialProbe(measured, originalTip, input.failures, input.targets);
   probes.push(current); remember(current, true);
   if (current.verdict === "held") return held(current.reason ?? "the probe is held");
   if (current.verdict === "skip") return held(`newest main ${start.slice(0, 12)} could not be measured: ${current.reason ?? "no verdict"}`);
@@ -413,19 +416,9 @@ function* searching(input: SearchInput, main: Main): ProbeFlow<SearchResult> {
   }
   const evidence = (p: Probe): MainProbe => ({ commit: p.base, through: p.base, run: p.run });
   if (current.verdict === "green") {
-    let green = current;
-    const latest = input.decision ?? main.commit();
-    if (latest !== start) {
-      // The pinned red is gone. Check one newly landed tip for a fix forward;
-      // a fresh red or a further landing belongs to the next core cycle.
-      main.rememberDecision?.(latest);
-      const followUp = aimedAtMain(yield [latest, [], input.steps, true], input.failures, input.targets);
-      probes.push(followUp);
-      if (followUp.verdict === "held") return held(followUp.reason ?? "the probe is held");
-      if (followUp.verdict === "green") green = followUp;
-    }
-    return green.base === originalTip ? { kind: "flaky", steps: green.steps, probes, main: evidence(green) }
-      : { kind: "fixed-forward", commit: green.base, through: green.base, probes, main: evidence(green) };
+    // The full core checks the current main after this search ends.
+    return start === originalTip ? { kind: "flaky", steps: current.steps, probes, main: evidence(current) }
+      : { kind: "fixed-forward", commit: start, through: start, probes, main: evidence(current) };
   }
 
   const steps = input.steps.filter(step => current.failed.includes(step));
