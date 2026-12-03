@@ -1020,6 +1020,9 @@ impl<'s, S: ViewPhase> File<'s, S> {
     pub(crate) fn native_scope(self) -> tsrs_core::arena::RegionScope {
         self.project.strings.enter()
     }
+    pub(crate) fn preserves_const_enums(self) -> bool {
+        self.project.program.options().should_preserve_const_enums()
+    }
     pub(crate) fn intern_string(self, bytes: &[u8]) -> crate::JsString<'s> {
         self.project.strings.intern(bytes)
     }
@@ -1121,10 +1124,6 @@ impl<'s> File<'s> {
         self.project
             .program
             .get_emit_module_format_of_file(self.native_source())
-    }
-
-    pub(crate) fn preserves_const_enums(self) -> bool {
-        self.project.program.options().should_preserve_const_enums()
     }
 
     pub(crate) fn emits_import_alias(self, symbol: P<tsrs_ast::Symbol>) -> bool {

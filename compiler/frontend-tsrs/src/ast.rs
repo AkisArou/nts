@@ -61,9 +61,16 @@ impl<'p, S: ViewPhase> Node<'p, S> {
     #[must_use]
     pub fn value_declaration(self) -> Option<bool> {
         let _scope = self.file.native_scope();
-        if !tsrs_ast::get_meaning_from_declaration(self.native)
-            .intersects(tsrs_ast::SemanticMeaning::Value)
-        {
+        let is_value = if self.native.kind() == Kind::ModuleDeclaration {
+            // The emitter can instantiate a const-enum-only namespace even
+            // though its checked declaration has only namespace meaning.
+            tsrs_ast::is_ambient_module(self.native)
+                || tsrs_ast::is_instantiated_module(self.native, self.file.preserves_const_enums())
+        } else {
+            tsrs_ast::get_meaning_from_declaration(self.native)
+                .intersects(tsrs_ast::SemanticMeaning::Value)
+        };
+        if !is_value {
             return None;
         }
         let ambient = self.file.is_declaration()

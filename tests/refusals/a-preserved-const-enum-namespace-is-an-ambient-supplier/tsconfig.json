@@ -1,0 +1,5 @@
+{
+  "extends": "../../../tsconfig.fixtures.json",
+  "include": ["src"],
+  "compilerOptions": { "verbatimModuleSyntax": true }
+}
