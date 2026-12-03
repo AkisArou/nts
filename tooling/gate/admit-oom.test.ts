@@ -16,7 +16,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generatedJavaScript } from "./generated-javascript.ts";
 import { killCause } from "./scopes/step-scope.ts";
-import { MACHINE_KILL_RUNS, retriesMachineKill, runKill } from "./admit.ts";
+import { MACHINE_KILL_RUNS, parseLineStatus, retriesMachineKill, runKill } from "./admit.ts";
 import { LOG_DIR } from "./live-admission.ts";
 import { fixtureEnvironment } from "./test-environment.ts";
 import { ownMemory, withoutHanded } from "./test-memory.ts";
@@ -27,6 +27,21 @@ import { toolingSliceArgs } from "./tooling-slice.ts";
 const ADMIT = fileURLToPath(new URL("./admit.ts", import.meta.url));
 const events = (oomKill: number, oom = 0) => `low 0\nhigh 0\nmax 0\noom ${oom}\noom_kill ${oomKill}\noom_group_kill 0\n`;
 const quiet = { "memory.events": events(0), "memory.events.local": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", "memory.stat": "anon 0\nkernel 0\nshmem 0\nfile 0\n" };
+
+test("the admit status reader names unsupported versions before reading the payload", () => {
+  const gibibyte = 2 ** 30;
+  const ledger = {
+    version: 1, kind: "memory", at: "2026-01-01T00:00:00.000Z",
+    ledger: "/home/test/.cache/nts-gate/admission-trial", admission: "live", line: [],
+    machine: { total_bytes: 8 * gibibyte, available_bytes: 6 * gibibyte, floor_bytes: 2 * gibibyte },
+    pending_bytes: 0, room_bytes: 4 * gibibyte, admitted: [], waiting: [],
+    holders: { unavailable: "memory holders: own cgroup / is under no user's systemd manager" },
+  };
+  assert.throws(() => parseLineStatus(JSON.stringify(ledger)),
+    { message: "admit status JSON version 1 is unsupported (expected 2)" });
+  assert.throws(() => parseLineStatus(JSON.stringify({ version: 3, kind: "memory" })),
+    { message: "admit status JSON version 3 is unsupported (expected 2)" });
+});
 
 test("only a kill with no limit reached is the machine's, and it runs again once", () => {
   const none = { max: 0, oom: 0, oom_kill: 0, own_oom: 0 };
@@ -92,7 +107,11 @@ test("an injected machine OOM kill of a job's scope runs it once more, recorded,
     ...Object.entries(ran.env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, ADMIT, "--status", "--json"], { env: ran.env });
   assert.equal(status.status, 0, status.stdout + status.stderr);
-  const shown = JSON.parse(status.stdout) as { oom_retries: { key: string; retried: boolean }[]; started: unknown[]; line: unknown[] };
+  const shown = parseLineStatus(status.stdout);
+  assert.equal(shown.version, 2, "admit status JSON version");
+  assert.deepEqual(Object.keys(shown).sort(), [
+    "at", "holders", "kind", "line", "line_dir", "machine", "oom_retries", "rust_test_forecast_misses", "started", "version",
+  ], "admit status JSON version 2 fields");
   assert.deepEqual(shown.oom_retries.map(row => [row.key, row.retried]), [["oom-probe", true]], "the retry is visible in --status");
   assert.deepEqual([shown.started, shown.line], [[], []], "nothing of the job is left in the line or the register");
 });

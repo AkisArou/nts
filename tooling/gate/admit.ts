@@ -48,8 +48,8 @@
 // how long it has waited), the started jobs (what each holds now, its
 // measured peak and the growth still to come the line counts for it), the
 // OOM retries of the last day, and who holds the machine's memory by cgroup
-// (memory-holders.ts); `--json`, the same as `check.ts status --json`'s
-// envelope: version, kind ("memory") and at, numbers as numbers.
+// (memory-holders.ts). `--json` gives a versioned "memory" envelope with
+// an ISO timestamp and numeric measurements.
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -389,8 +389,11 @@ async function main(argv: readonly string[]): Promise<number | undefined> {
 // --status.
 // ---------------------------------------------------------------------------
 
+// Bump this version whenever a serialized field is added, removed or retyped.
+const LINE_STATUS_VERSION = 2;
+
 export type LineStatus = {
-  version: 1; kind: "memory"; at: string; line_dir: string;
+  version: typeof LINE_STATUS_VERSION; kind: "memory"; at: string; line_dir: string;
   machine: { total_bytes: number; available_bytes: number };
   line: { id: string; what: string; rank: Priority; pid: number; waited_s: number }[];
   started: { id: string; what: string; rank: Priority; key: string | null; owner_pid: number; since: string; charge_bytes: number | null; peak_bytes: number | null;
@@ -399,6 +402,22 @@ export type LineStatus = {
   rust_test_forecast_misses: number;
   holders: MemoryHolders | { unavailable: string };
 };
+
+/** Read the admission status envelope before using any of its payload fields. */
+export function parseLineStatus(input: string): LineStatus {
+  const value: unknown = JSON.parse(input);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("admit status JSON must be an object");
+  }
+  const version = "version" in value ? value.version : undefined;
+  if (version !== LINE_STATUS_VERSION) {
+    throw new Error(`admit status JSON version ${JSON.stringify(version) ?? "missing"} is unsupported (expected ${LINE_STATUS_VERSION})`);
+  }
+  if (!("kind" in value) || value.kind !== "memory") {
+    throw new Error('admit status JSON requires kind "memory"');
+  }
+  return value as LineStatus;
+}
 
 /** The line, its started jobs, the last day's OOM retries and who holds the machine's memory. */
 export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
@@ -416,7 +435,7 @@ export function lineStatus(env: NodeJS.ProcessEnv = process.env): LineStatus {
     holders = memoryHolders(host, jobs);
   } catch (error) { holders = { unavailable: error instanceof Error ? error.message : String(error) }; }
   const machine = host.memory();
-  return { version: 1, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
+  return { version: LINE_STATUS_VERSION, kind: "memory", at: new Date(now).toISOString(), line_dir: dir,
     machine: { total_bytes: machine.totalBytes, available_bytes: machine.availableBytes },
     line: readLine(dir, alive).map(waiter => ({ id: waiter.id, what: waiter.what, rank: waiter.rank, pid: waiter.pid, waited_s: Math.max(0, (now - waiter.arrived) / 1000) })),
     started: started.map(({ job, charge }) => ({ id: job.id, what: job.what, rank: job.rank, key: job.key, owner_pid: job.owner.pid, since: job.since,

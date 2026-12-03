@@ -2583,8 +2583,11 @@ the tooling strict checker owns the source's type checking.
   and what) and the unattributed rest. A last figure is what is not available
   outside every row. A job's measure arrives as parts, each in the cgroup
   that holds it, and each part counts once, in the deepest row that contains
-  it. `--json` prints the same. Charges and the one-level listing come
-  through `HostObservations` (`cgroupCharge`, `cgroupChildren`); a missing
+  it. `--json` prints the same in a `kind: "memory"` envelope at version 2.
+  Readers check the version before reading the payload and name the received
+  and expected versions when they differ. Adding, removing or retyping a
+  serialized field requires a version bump. Charges and the one-level listing
+  come through `HostObservations` (`cgroupCharge`, `cgroupChildren`); a missing
   observation is printed by name in place of the census. A gate run is
   measured as its run slice. The status shows the last day's Rust test
   forecast miss count beside the OOM retries.
