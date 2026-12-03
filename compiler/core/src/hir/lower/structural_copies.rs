@@ -189,15 +189,13 @@ pub(super) fn member_symbols(
 /// the checker resolves `new C(n)` to the annotation's signature, and the site,
 /// unplanned, called a declared constructor lowered only as its copies.
 pub(super) fn planned_callee(probe: &FuncBuilder, call: NodeId) -> Option<NodeId> {
-    let constructor = match probe.kind_of(call) {
-        Some(syntax::NEW_EXPRESSION) => probe.referenced_constructor(call),
-        _ if probe
-            .call_site(call)
-            .is_some_and(|site| probe.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD)) =>
-        {
-            probe.super_constructor(call)
-        }
-        _ => None,
+    let site = probe.invocation(call)?;
+    let constructor = if site.construct {
+        probe.referenced_constructor(call)
+    } else if probe.kind_of(site.callee) == Some(syntax::SUPER_KEYWORD) {
+        probe.super_constructor(call)
+    } else {
+        None
     };
     if constructor.is_some() {
         return constructor;

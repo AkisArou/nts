@@ -732,8 +732,7 @@ impl FuncBuilder<'_> {
                     // the other end, and it is how a node-style callback is
                     // always invoked -- seven of the sites in the profile.
                     .or_else(|| {
-                        let callee = *self.children(parent).first()?;
-                        let ty = *self.snapshot.node_types.get(&callee)?;
+                        let ty = *self.snapshot.node_types.get(&site.callee)?;
                         match self.snapshot.types.get(ty.0 as usize)?.kind {
                             TypeKind::Function(signature) => Some(signature),
                             #[expect(

@@ -71,11 +71,8 @@ pub(super) fn an_inlined_construction(
     probe: &FuncBuilder,
     call: NodeId,
 ) -> Option<InlinedConstruction> {
-    if probe.kind_of(call) != Some(syntax::NEW_EXPRESSION) {
-        return None;
-    }
-    let callee = probe.call_site(call)?.callee;
-    let reference = probe.referenced_value(callee)?;
+    let site = probe.invocation(call).filter(|site| site.construct)?;
+    let reference = probe.referenced_value(site.callee)?;
     the_inlined_chain(probe, probe.referenced_declaration(reference.symbol)?)
 }
 

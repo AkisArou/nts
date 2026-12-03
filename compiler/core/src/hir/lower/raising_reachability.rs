@@ -1164,20 +1164,16 @@ pub(super) fn a_call_that_can_raise(
             ArgumentMembers::Unresolved => false,
         });
     }
+    let Some(site) = probe.invocation(call) else {
+        return false;
+    };
     if a_value_held_callee(snapshot, probe, CalleeOrigin::GetterResultOf(call))
-        || probe
-            .call_site(call)
-            .is_some_and(|site| probe.invokes_indexed_value(site))
+        || (!site.construct && probe.invokes_indexed_value(site))
     {
         return true;
     }
     // `f.call(r)` can raise what `f` can ([`FuncBuilder::through_call_or_apply`]).
-    let Some(callee) = probe
-        .through_call_or_apply(call)
-        .or_else(|| probe.invocation(call).map(|site| site.callee))
-    else {
-        return false;
-    };
+    let callee = probe.through_call_or_apply(call).unwrap_or(site.callee);
     // **A symbol is not a function, and asking the set about one that names no body is
     // how this said "cannot raise" about a call to a closure.** `walk_one_declaration`
     // classifies a callee into [`Reached`] -- a body, the walked declaration's own
@@ -1209,7 +1205,7 @@ pub(super) fn a_call_that_can_raise(
     // "can raise" for those was measured at **+32 refusals per module** (`stream`
     // 1,037 -> 1,069) with nothing gained -- what a builtin does is the runtime's,
     // and where it runs a callback of ours the uniform entry carries that.
-    let constructs = probe.kind_of(call) == Some(syntax::NEW_EXPRESSION);
+    let constructs = site.construct;
     // Through an import to what it names, as `walk_one_declaration` does: asked of the
     // alias, `() => thrower(n)` with `thrower` imported read as unable to raise, no
     // copy of `thrower` was offered, and the closure's raising variant -- which does

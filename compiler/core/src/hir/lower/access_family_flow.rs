@@ -446,11 +446,10 @@ impl<'p, 's> Graph<'p, 's> {
         // The first argument is received by the underlying function's `this`
         // contract, not by the library wrapper's callable receiver contract.
         let function = probe.through_call_or_apply(at).or_else(|| {
-            let callee = probe.through_assertions(probe.call_site(at)?.callee);
-            let (function, name) = probe.member_access(callee)?;
-            let member = *probe.children(callee).last()?;
+            let member = probe.call_site(at)?.member(probe)?;
+            let (function, name) = probe.member_access(member.access)?;
             let ty = *probe.snapshot.node_types.get(&function)?;
-            (name == "bind" && probe.function_type_of_receiver(member, ty).is_some())
+            (name == "bind" && probe.function_type_of_receiver(member.key, ty).is_some())
                 .then_some(function)
         });
         if let Some(function) = function

@@ -822,7 +822,7 @@ impl FuncBuilder<'_> {
         global: &CheckedGlobalReference,
     ) -> Result<ValueId, Diagnostic> {
         if global.name == "SharedArrayBuffer" {
-            let callee = self.children(id).first().copied().unwrap_or(id);
+            let callee = self.invocation(id).map_or(id, |site| site.callee);
             return Err(self.unsupported(callee, super::SHARED_BUFFER_REFUSAL));
         }
         if global.name == "Array" {
@@ -859,7 +859,7 @@ impl FuncBuilder<'_> {
             let HirType::Managed(ManagedType::Object(allocated)) = ty else {
                 return Err(self.unsupported(id, "an error constructed as something else"));
             };
-            let callee = self.children(id).first().copied().unwrap_or(id);
+            let callee = self.invocation(id).map_or(id, |site| site.callee);
             return self.lower_new_object(id, ty, allocated, callee, global.name.clone());
         }
         let ty = self

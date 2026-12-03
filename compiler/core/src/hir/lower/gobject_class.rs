@@ -1170,7 +1170,7 @@ impl FuncBuilder<'_> {
     /// (`nts_gobject_new_Counter`, one reference the caller owns, floating or
     /// not), then a setter for each property. `None` for any other `new`.
     pub(super) fn gobject_new(&mut self, id: NodeId) -> Option<Result<ValueId, Diagnostic>> {
-        let callee = *self.children(id).first()?;
+        let callee = self.invocation(id).filter(|site| site.construct)?.callee;
         // Through an import: `new EntryView()` of a class another module
         // wrote names the import's symbol, not the class's.
         let class = crate::hir::native::schema::class_declaration(

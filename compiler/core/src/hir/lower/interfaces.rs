@@ -1093,17 +1093,12 @@ pub(super) fn interface_member_of(
     hierarchy: &Hierarchy,
     call: NodeId,
 ) -> Option<(TypeId, MemberKey)> {
-    let callee = probe.call_site(call)?.callee;
-    let children = probe.children(callee);
-    let (receiver, member) = (children.first()?, children.last()?);
-    if receiver == member {
-        return None;
-    }
-    let ty = snapshot.node_types.get(receiver).copied()?;
+    let member = probe.call_site(call)?.member(probe)?;
+    let ty = snapshot.node_types.get(&member.receiver).copied()?;
     if !hierarchy.faces.contains(&ty) {
         return None;
     }
-    let key = MemberKey::method(probe.access_key(callee, "")?);
+    let key = MemberKey::method(probe.access_key(member.access, "")?);
     let root = interface_dispatch_root(hierarchy, ty, &key).unwrap_or(ty);
     Some((root, key))
 }
