@@ -866,7 +866,7 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   one stray disagreement never stops a real change from moving its base.
   The declared row is
   symbol-keyed-map, whose symbol keys hash by address (#1178). A reproduced
-  rise past the band is red, and the bisect and revert route applies to it. A comparable
+  rise past the band is red unless it matches an owner approval. A comparable
   count that disappears is red when the row ran and produced none (refused,
   failed to build, aborted, disagreed), and holds when the count instrument
   failed or the row named no result. A counted run's failure is the
@@ -877,9 +877,24 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   row whose source or driver identity changed are written at acceptance; a
   row inside its band keeps the base's row and its measured commit, so rises
   inside the band never accumulate. A case that is gone leaves the snapshot.
+- **Owner-approved rises.** The reviewed `tooling/records/native-count-acceptances.json`
+  file binds each approval to one case and backend, a whole count per operation,
+  the case source and count driver identities, and the measuring commit. It also
+  names the owner decision and issue and the evidence file in the issue's kept
+  scratch, with its SHA-256. Core and culprit probes read the file beside their
+  running comparison policy. An approval can rebase a comparable rise when the
+  equal-work repeat agrees and both displayed counts are at or below the approved
+  count. A higher reproduced count stays red. A changed identity or missing or
+  mismatched evidence drops an active approval by name and is red. A malformed
+  approval file refuses the step by name.
 - **Acceptance.** A green step leaves the snapshot of its commit in its run;
   the controller accepts it only when the whole core run is green and its
-  commit becomes verified. `service.ts --status` (and `--json`'s
+  commit becomes verified. An approved rise writes the measured row and carries
+  the approval's digest in the verified verdict. Later runs report that approval
+  as absorbed and removable and compare with the new baseline under the normal
+  band. They carry the receipt while the entry remains, including after an
+  improvement lowers the baseline. A reviewed data-only landing removes the
+  absorbed entry. `service.ts --status` (and `--json`'s
   `native_counts`) names verified's snapshot, the last run's pending rows and
   each red or held row with its band.
 
@@ -3716,6 +3731,10 @@ death; an absent timestamp remains explicit after forced termination.
   every other culprit step. Count verdict reuse requires the same controller
   revision and verified snapshot digest
   ([log](records/notebooks/decisions-log.md#culprit-count-probes-use-the-pinned-controllers-instrument-12-03)).
+- **Owner approvals rebase native counts one cell at a time.** A reviewed
+  count, identity and evidence binding applies in both the core and its culprit
+  probes. A verified snapshot absorbs the approval before its entry is removed
+  ([log](records/notebooks/decisions-log.md#owner-approved-native-count-rises-12-03)).
 - **Landing verdict reuse** (11-11): the core accepts complete landing
   verdicts for the exact checked commit and canonical environment, then
   executes its remaining obligations. The combined result keeps each

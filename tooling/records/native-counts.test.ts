@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
-import { UNSTEADY_LIMIT, changeBasisPoints, compareCounts, movedRows, parseCountSnapshot, perOp, pruneSnapshots, readSnapshots, serializeCountSnapshot, storedRevisions,
-  verdictOf, writeSnapshots, type CountObservation, type CountSnapshot, type CountVerdict } from "./native-counts.ts";
+import { UNSTEADY_LIMIT, changeBasisPoints, compareCounts, movedRows, parseCountSnapshot, perOp, pruneSnapshots, readCountAcceptances, readSnapshots, serializeCountSnapshot, storedRevisions,
+  verdictOf, writeSnapshots, type CountAcceptance, type CountObservation, type CountSnapshot, type CountVerdict } from "./native-counts.ts";
 
 const BASE = "a".repeat(40), NOW = "b".repeat(40), OLDER = "c".repeat(40);
 const SOURCE = "1".repeat(64), DRIVER = "2".repeat(64), OTHER = "3".repeat(64);
@@ -27,6 +28,113 @@ test("a rise past the band is red, and nothing of the run is accepted", () => {
   assert.equal(result.rose.length, 1);
   assert.match(result.rose[0]!.text, /1000000 -> 1000200 per op \(\+2 bp, band 1 bp/);
   assert.equal(verdictOf([result]), "fail");
+});
+
+const towers = "benchmarks/cases/awfy-towers";
+const evidence = "retained count run with an agreeing repeat\n";
+const approval: CountAcceptance = {
+  path: towers, backend: "llvm", perOp: 657_380, source: SOURCE, driver: DRIVER, commit: OLDER,
+  evidence: "~/.cache/nts-scratch/1337/core.log", sha256: createHash("sha256").update(evidence).digest("hex"),
+  decision: "towers decision", issue: 1337,
+};
+
+function approvalInput() {
+  return {
+    backend: "llvm" as const, base: base({ [towers]: { instructions: 100_604_682, reps: 154 } }, "llvm"),
+    revision: NOW, identities: identities(towers), observations: new Map([[towers, counted(101_236_528, 154)]]),
+    repeats: new Map([[towers, counted(101_236_531, 154)]]), band: 1, acceptances: [approval],
+    readEvidence: (path: string) => { assert.equal(path, approval.evidence); return Buffer.from(evidence); },
+  };
+}
+
+test("the approved reproduced rise becomes the new baseline and its verified receipt outlives later drops", t => {
+  const input = approvalInput(), accepted = compareCounts(input);
+  assert.equal(verdictOf([accepted]), "pass");
+  assert.match(accepted.acceptedRises[0]!.text, /657380 per op .*approval #1337/);
+  assert.deepEqual(accepted.snapshot.rows, [{ path: towers, value: {
+    source: SOURCE, driver: DRIVER, commit: NOW, instructions: 101_236_528, reps: 154,
+  } }]);
+  const { snapshot, ...comparison } = accepted;
+  const store = testScratch(t, "native-counts-absorbed");
+  const directory = writeSnapshots(store, [{ ...base({}), metadata: { version: 1, backend: "c", revision: NOW } }, snapshot],
+    { version: 1, revision: NOW, base: BASE, verdict: "pass", backends: [comparison], walls: {} });
+  const verified = readSnapshots(directory);
+  const lower = new Map([[towers, counted(100_604_682, 154)]]);
+  const next = compareCounts({ ...input, base: verified.snapshots.get("llvm")!, absorbed: verified.verdict!.backends[0]!.absorbed,
+    observations: lower, repeats: lower });
+  assert.equal(verdictOf([next]), "pass");
+  assert.deepEqual(next.absorbed, accepted.absorbed);
+  assert.deepEqual(next.absorbedAcceptances.map(line => line.path), [towers]);
+  assert.match(next.absorbedAcceptances[0]!.text, /approval #1337 .*absorbed by verified's snapshot and removable/);
+  assert.equal(next.dropped.length, 1);
+  const riseAgain = compareCounts({ ...input, base: next.snapshot, absorbed: next.absorbed });
+  assert.equal(verdictOf([riseAgain]), "fail");
+  assert.equal(riseAgain.rose.length, 1);
+  const retired = compareCounts({ ...input, base: next.snapshot, absorbed: next.absorbed, acceptances: [], observations: lower, repeats: lower });
+  assert.equal(verdictOf([retired]), "pass");
+  assert.deepEqual(retired.absorbed, []);
+});
+
+test("an approval never excuses a higher count, an out-of-cap repeat, or the same count in another cell", () => {
+  const input = approvalInput();
+  for (const perOp of [657_381, 657_500]) {
+    const higher = new Map([[towers, counted(perOp * 154, 154)]]);
+    const result = compareCounts({ ...input, observations: higher, repeats: higher });
+    assert.equal(verdictOf([result]), "fail");
+    assert.match(result.droppedAcceptances[0]!.text, /approval #1337 .*exceeds the approved count/);
+  }
+  const higherRepeat = new Map([[towers, counted(657_381 * 154, 154)]]);
+  assert.equal(verdictOf([compareCounts({ ...input, repeats: higherRepeat })]), "fail");
+  assert.equal(verdictOf([compareCounts({ ...input, repeats: new Map() })]), "held");
+  const otherBackend = compareCounts({ ...input, backend: "c", base: { ...input.base, metadata: { ...input.base.metadata, backend: "c" } } });
+  assert.equal(verdictOf([otherBackend]), "fail");
+  assert.equal(otherBackend.rose[0]?.path, towers);
+  assert.deepEqual(otherBackend.acceptedRises, []);
+  const otherRow = compareCounts({ ...input, base: { ...input.base, rows: [...input.base.rows, { path: loop, value: input.base.rows[0]!.value }] },
+    identities: identities(towers, loop), observations: new Map([...input.observations, [loop, input.observations.get(towers)!]]),
+    repeats: new Map([...input.repeats, [loop, input.repeats.get(towers)!]]) });
+  assert.equal(verdictOf([otherRow]), "fail");
+  assert.deepEqual(otherRow.rose.map(line => line.path), [loop]);
+  assert.deepEqual(otherRow.acceptedRises.map(line => line.path), [towers]);
+});
+
+test("a changed identity or damaged or missing evidence makes the approval red by name", t => {
+  const input = approvalInput();
+  for (const changed of ["source", "driver"] as const) {
+    const result = compareCounts({ ...input, identities: new Map([[towers, { source: SOURCE, driver: DRIVER, [changed]: OTHER }]]) });
+    assert.equal(verdictOf([result]), "fail");
+    assert.deepEqual(result.droppedAcceptances.map(line => line.path), [towers]);
+    assert.match(result.droppedAcceptances[0]!.text, new RegExp(`approval #1337 .*${changed} identity changed`));
+  }
+  const file = join(testScratch(t, "native-counts-evidence"), "core.log");
+  const readEvidence = () => readFileSync(file);
+  writeFileSync(file, evidence);
+  assert.equal(verdictOf([compareCounts({ ...input, readEvidence })]), "pass");
+  writeFileSync(file, evidence + "edited\n");
+  const bad = compareCounts({ ...input, readEvidence });
+  assert.equal(verdictOf([bad]), "fail");
+  assert.match(bad.droppedAcceptances[0]!.text, /approval #1337 .*core\.log has SHA-256 .*expected/);
+  rmSync(file);
+  const missing = compareCounts({ ...input, readEvidence });
+  assert.equal(verdictOf([missing]), "fail");
+  assert.match(missing.droppedAcceptances[0]!.text, /approval #1337 .*cannot read evidence .*core\.log/);
+});
+
+test("malformed acceptance data refuses the entire named file", t => {
+  const file = join(testScratch(t, "native-count-acceptances"), "acceptances.json");
+  const record = { version: 1, acceptances: [approval] };
+  writeFileSync(file, JSON.stringify(record));
+  assert.deepEqual(readCountAcceptances(file), [approval]);
+  for (const [invalid, detail] of [
+    [{ ...record, version: 2 }, /unsupported acceptance version/],
+    [{ ...record, unexpected: true }, /acceptance file has fields/],
+    [{ ...record, acceptances: [approval, { ...approval, unknown: true }] }, /acceptance 2 has fields/],
+    [{ ...record, acceptances: [approval, { ...approval, issue: 42 }] }, /duplicate acceptance/],
+    [{ ...record, acceptances: [{ ...approval, perOp: 657_380.5 }] }, /approved count is not a positive whole number/],
+  ] as const) {
+    writeFileSync(file, JSON.stringify(invalid));
+    assert.throws(() => readCountAcceptances(file), (error: Error) => error.message.includes(file) && detail.test(error.message));
+  }
 });
 
 test("event-state compares equal work and still detects one extra instruction per event", () => {

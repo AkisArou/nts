@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "acceptances": [
+    {
+      "path": "benchmarks/cases/awfy-towers",
+      "backend": "llvm",
+      "perOp": 657380,
+      "source": "06666b4022ecce54a1b9820ad22accee48353789e823f62f4682ec757f8dea3f",
+      "driver": "93027c9ce579c5eab7c028e492a59bde22f10c941edbf0924f02a8c12f053757",
+      "commit": "273a036e8ef96969e8518ca81b9ad2d2ad9da50b",
+      "evidence": "~/.cache/nts-scratch/1337/evidence/native-counts.log",
+      "sha256": "137a5167b4ce6a63e5cbdbac024aeb3a2ac189a15f3a842d321372276a6063a9",
+      "decision": "towers-llvm-rise-1272-final, option 1",
+      "issue": 1337
+    }
+  ]
+}

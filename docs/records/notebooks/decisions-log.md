@@ -5776,3 +5776,23 @@ delegates other calls from the candidate checkout. Each reported native count
 requires a matching redirect receipt. A launch-only selection can finish
 with zero redirects. The gate's run temporary owns the launcher and its
 receipts, including cleanup after a forced stop.
+
+## Owner-approved native count rises (12-03)
+
+On 2026-12-03 the owner chose option 1 in Signalbox question
+`towers-llvm-rise-1272-final`. Keep #1272's bounds proof and rebase
+awfy-towers LLVM at 657,380 instructions per operation. #1338 tracks the
+LLVM count recovery. #1337 records this approval in the count policy
+shared by core and culprit probes.
+
+The core at `273a036e8ef96969e8518ca81b9ad2d2ad9da50b` measured the row
+against verified `fd85afd3229bc430352471e55a0eebb0b6e12cb4`. Its LLVM
+count and repeat were 101,236,528 and 101,236,531 instructions over 154
+repetitions each, both 657,380 per operation when rounded. The core log
+and raw rows are in `~/.cache/nts-scratch/1337/evidence/`.
+
+| File | SHA-256 |
+|---|---|
+| `native-counts.log` | `137a5167b4ce6a63e5cbdbac024aeb3a2ac189a15f3a842d321372276a6063a9` |
+| `awfy-towers.jsonl` | `895e86d718a49dadec63fecb728d6185916645611dcd3e385de5d051204f5eb5` |
+| `awfy-towers.repeat.jsonl` | `29d2d5b63674b9ebdeea2c2a70e1a7c301887fa555e414e7e88c190b4aad80cc` |
