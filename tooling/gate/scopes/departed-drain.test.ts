@@ -1,8 +1,10 @@
-// A step slice removed by a stop from outside its run, between the step's
-// last sample and its drain's read (#1328). The drain's own proof of
-// emptiness is then the kernel's removal of the acquired cgroup; who stopped
-// it decides the run's state, never a cleanup failure, and a departed step's
-// unread counters add nothing to the scheduling history.
+// A step slice removed by a stop from outside its run (#1328): either
+// between the step's last sample and its drain's read, or under a running
+// step the stop kills, before the runner's last sample of it. The drain's own
+// proof of emptiness is then the kernel's removal of the acquired cgroup; who
+// stopped it decides the run's state, never a cleanup failure or a host
+// observation, and a departed step's unread counters add nothing to the
+// scheduling history.
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {existsSync,mkdirSync,readFileSync,readdirSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
@@ -18,7 +20,7 @@ import {newTestScratch} from "../test-scratch.ts";
 import {removable} from "../run-temporary.ts";
 import {spawnTest} from "../test-wait.ts";
 
-type Arm = "normal" | "root" | "step";
+type Arm = "normal" | "root" | "step" | "running";
 // Every cgroup reads as having used CPU and held memory, so a step's end has
 // a measurement to add, and a departed one a sampled peak to withhold.
 const QUIET = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n";
@@ -28,10 +30,15 @@ type Row = { name: string; verdict: string; reason?: string; stopped?: boolean; 
   scope?: { populated: number; cpu: unknown; departed?: { root: string; state: string } } };
 type Summary = { verdict: string; interrupted: string | null; scope_cleanup: { state: string; reason?: string }; steps: Row[] };
 
-// The real step scopes and drain. Only the fixture's drain seam changes: for
-// the stop arms it stops the run's root slice (as an owner unit's stop does,
-// through BindsTo) or the step's own slice, after the step's last sample, and
-// lets the real drain read only once the step's cgroup is gone.
+// The real step scopes and drain. Only the fixture's seams change. For the
+// root and step arms the drain seam stops the run's root slice (as an owner
+// unit's stop does, through BindsTo) or the step's own slice, after the
+// step's last sample, and lets the real drain read only once the step's
+// cgroup is gone. For the running arm the launch seam puts a wrapper outside
+// the step's scope: once the step runs, it stops the run's root without
+// waiting, and reports the killed step's exit to the runner only once the
+// manager has removed the step's cgroup, so the runner's last sample, as its
+// bound samples meanwhile, reads a departed cgroup.
 function departureScope(gate: string, source: string, own: string, arm: Arm): void {
   const scopes = join(gate, "scopes"); mkdirSync(scopes, { recursive: true });
   for (const name of readdirSync(join(source, "scopes"))) if (name !== "step-scope.ts" && !existsSync(join(scopes, name))) symlinkSync(join(source, "scopes", name), join(scopes, name));
@@ -44,9 +51,13 @@ import {GateScopes as ActualGateScopes} from ${JSON.stringify(actual)};
 export * from ${JSON.stringify(actual)};
 export class GateScopes extends ActualGateScopes {
   step(limits) {
-    const scope=super.step(limits),drain=scope.drain.bind(scope),arm=${JSON.stringify(arm)};
+    const scope=super.step(limits),drain=scope.drain.bind(scope),command=scope.command.bind(scope),arm=${JSON.stringify(arm)};
+    if(arm==='running')scope.command=(name,args)=>{
+      const inner=command(name,args);
+      return {command:process.execPath,args:[${JSON.stringify(join(own, "outside.ts"))},this.slice,scope.slice,inner.command,...inner.args]};
+    };
     scope.drain=()=>{
-      if(arm!=='normal'){
+      if(arm==='root'||arm==='step'){
         const stopped=arm==='root'?this.slice:scope.slice;
         const result=testUserManager('systemctl',['stop',stopped]);
         assert.equal(result.status,0,result.stderr);
@@ -62,6 +73,27 @@ export class GateScopes extends ActualGateScopes {
   }
 }
 `);
+  writeFileSync(join(own, "outside.ts"), `
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {testUserManager} from ${JSON.stringify(new URL("../test-unit.ts", import.meta.url).href)};
+import {durableRecord} from ${JSON.stringify(new URL("../durable-record.ts", import.meta.url).href)};
+import {waitFor} from ${JSON.stringify(new URL("../test-wait.ts", import.meta.url).href)};
+const [root,slice,command,...args]=process.argv.slice(2);
+const child=spawn(command,args,{stdio:'inherit'});
+let ended;child.on('exit',(code,signal)=>{ended={code,signal};});
+await waitFor('the step to run',()=>existsSync(${JSON.stringify(join(own, "running"))}),{stopped:()=>ended?'the step ended before it ran':undefined});
+const stop=testUserManager('systemctl',['stop','--no-block',root]);
+assert.equal(stop.status,0,stop.stderr);
+await waitFor('the root stop to end the step',()=>ended!==undefined);
+await waitFor('the root stop to remove the step cgroup',()=>{
+  const shown=testUserManager('systemctl',['show',slice,'--property=ActiveState','--property=ControlGroup']);
+  return shown.status===0&&shown.stdout.trim().split('\\n').sort().join(' ')==='ActiveState=inactive ControlGroup=';
+});
+durableRecord(${JSON.stringify(join(own, "removed.json"))},{stopped:root,group:slice,...ended});
+if(ended.signal)process.kill(process.pid,ended.signal);else process.exit(ended.code??1);
+`);
 }
 
 function runFixture(t: { after: (fn: () => void | Promise<void>) => void }, arm: Arm) {
@@ -76,19 +108,19 @@ function runFixture(t: { after: (fn: () => void | Promise<void>) => void }, arm:
   writeFileSync(join(gate, "times.tsv"), "format\t1000\t1000\t1\n");
   const listed = spawnTest("sh", [join(source, "all.sh"), "--list"], { encoding: "utf8" });
   assert.equal(listed.status, 0, listed.stderr);
-  // The step ends by itself, passing, before the stop.
+  // The step ends by itself, passing, before the stop; or, running, is killed by it.
   writeGateFixtureScript(join(gate, "all.sh"), `#!/bin/sh
 if [ "$1" = --list ]; then
 cat <<'NAMES'
 ${listed.stdout.trim()}
 NAMES
 else
-  exit 0
+  ${arm === "running" ? `: > '${join(own, "running")}'; exec sleep 600` : "exit 0"}
 fi
 `);
   const launcher = { ...fixtureEnvironment(t), HOME: home };
   const planned = gateEnvironment(launcher, { run, owned: { NTS_GATE_STEPS: "format", NTS_GATE_SLOTS: "1",
-    ...gateFixtureMemory(join(own, "memory"), root, MEASURED), CARGO_TARGET_DIR: target } });
+    ...gateFixtureMemory(join(own, "memory"), root, arm === "running" ? { ...MEASURED, cpu: { kind: "live" as const } } : MEASURED), CARGO_TARGET_DIR: target } });
   // A history the step's own end would rewrite: a CPU and a peak no real run measures.
   const history = historyFile(planned.env, root);
   mkdirSync(join(history, ".."), { recursive: true });
@@ -143,4 +175,24 @@ test("a step slice stopped from outside while its run's root stays live fails by
   assert.equal(summary.scope_cleanup.state, "error");
   assert.notEqual(summary.verdict, "green");
   assert.deepEqual(after, before);
+});
+
+test("a running step killed by its run's root stop is NOT RUN, its last sample's departure left to the drain", t => {
+  const { actual, summary, before, after, removed, output } = runFixture(t, "running");
+  t.diagnostic(JSON.stringify({ interrupted: summary.interrupted, verdict: summary.verdict, scope_cleanup: summary.scope_cleanup,
+    steps: summary.steps.map(row => ({ name: row.name, verdict: row.verdict, reason: row.reason, departed: row.scope?.departed })) }));
+  assert.equal(actual.status, 1, output);
+  assert.equal((removed as { signal?: string } | undefined)?.signal, "SIGTERM", "the root stop killed the running step");
+  assert.doesNotMatch(output, /ENOENT|cleanup failed|host observation/);
+  const step = summary.steps.find(row => row.name === "format")!;
+  const reason = `the run was stopped from outside: its root ${removed!.stopped} is ${step.scope?.departed?.state}`;
+  assert.equal(summary.interrupted, reason);
+  assert.equal(step.verdict, "NOT RUN", JSON.stringify(step));
+  assert.equal(step.reason, `stopped: ${reason}`);
+  assert.equal(step.stopped, true);
+  assert.equal(step.scope?.cpu, null);
+  assert.equal(step.scope?.departed?.root, removed!.stopped);
+  assert.notEqual(summary.verdict, "green");
+  assert.equal(summary.scope_cleanup.state, "complete", JSON.stringify(summary.scope_cleanup));
+  assert.deepEqual(after, before, "a departed step adds nothing to its key's history");
 });

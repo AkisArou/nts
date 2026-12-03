@@ -20,13 +20,14 @@ import {readLimits} from './memory-limits.ts';
 const CGROUP = "/sys/fs/cgroup";
 const DRAIN_HANG_MS = 30_000;
 /**
- * A step scope's drain proof. `populated: 0` is either a live read of the
- * acquired cgroup or, when `departed` is set, the kernel's own: cgroup v2
+ * A step scope's drain proof. `populated: 0` is a live read of the acquired
+ * cgroup, or the kernel's own answer once the cgroup is gone: cgroup v2
  * refuses to remove a cgroup holding a task or a child (EBUSY) and has no
  * rename, so the acquired cgroup's absence, with its slice inactive in the
  * manager, proves it was removed empty. A departed scope was stopped with its
- * run's root (`departed.root`, `stopped` or `stopping`); its final counters
- * went with it and are null, never zero.
+ * run's root (`departed.root`, `stopped` or `stopping`), by either answer:
+ * its cgroup gone, or read empty live before the stop took its `-s` and `-w`
+ * boundaries and with them its final counters, which are null, never zero.
  */
 export type ScopeDrain = { version: 1; slice: string; unit: string; group: string; device: string; inode: string; populated: 0; observed_at: string; cpu_measure:typeof STEP_CPU_MEASURE; cpu:CgroupCpu|null;
   departed?: { root: string; state: "stopped" | "stopping" } };
@@ -301,7 +302,7 @@ export class StepScope {
     if (state.state === "present" && state.populated) this.kill();
     await waitForEmptyCgroup(() => { state = this.observe(); return state.state === "present" ? state.populated : 0; });
     if (state.state === "departed") return this.departed();
-    let cpu: CgroupCpu, peak: number | null, events: MemoryEvents;
+    let cpu: CgroupCpu, peak: number | null, events: MemoryEvents, stopping = false;
     try {
       // Nothing of the step runs any more; its final counters are read before
       // the slice is stopped, and a stop from outside can still remove them.
@@ -309,10 +310,15 @@ export class StepScope {
       peak = memoryPeak(this.group);
       events = this.boundaryEvents();
       if (this.observe().state === "departed") return this.departed();
+      stopping = true;
       control("stop", this.slice);
     } catch (error) {
-      if (!this.stopping()) throw error;
-      return this.departed();
+      // Its run's root stopping explains a lost read or a refused stop. Without
+      // that, a slice gone before this drain asked for its stop was stopped
+      // from outside; anything else, its own stop included, fails as itself.
+      if (sliceStop(this.root.slice)) return this.departed();
+      if (!stopping && this.stopping()) return this.departed();
+      throw error;
     }
     this.cpu = cpu; this.peak = peak; this.events = events;
     this.closed = true;
