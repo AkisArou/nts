@@ -102,6 +102,7 @@ import { FULL_CHECK_RANK, MIXED_PROBE_CANDIDATE, measurementResult, measurementU
 import { measuring, readMeasurementProgress, type MeasurementProgress } from "./measure-command.ts";
 import { describeDiskWait } from "../gate/disk-capacity.ts";
 import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQueue } from "./queue.ts";
+import { describeStartFailure, LANDING_HOME, Queue, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
 import { FULL_GATE_RECORD } from "../gate/full-gate-census.ts";
 import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
@@ -2390,6 +2391,7 @@ type PartStatus = { last_run: RunRecord | null; last_green: RunRecord | null; re
 export type FullCheckStatus = {
   version: 2; kind: "full-check"; at: string;
   controller: { pid: number | null; running: boolean; selection: ControllerSelection | null };
+  landingStartFailure?: StartFailure;
   now: (Doing & { seconds: number }) | null;
   /**
    * The measurement running now, as its run bound measures it
@@ -2422,6 +2424,7 @@ export type StatusInputs = {
   /** When a commit landed, as an ISO time. */
   landedAt: (commit: string) => string;
   controller: { pid: number; alive: boolean } | null;
+  landingStartFailure?: StartFailure | null;
   selection?: ControllerSelection | null;
   /** The count's own file, as the last count wrote it. */
   count: CountRecord | null;
@@ -2443,6 +2446,7 @@ export function fullCheckStatus(state: State, inputs: StatusInputs): FullCheckSt
   return {
     version: 2, kind: "full-check", at: inputs.now.toISOString(),
     controller: { pid: inputs.controller?.pid ?? null, running, selection: inputs.selection ?? null },
+    ...(inputs.landingStartFailure && { landingStartFailure: inputs.landingStartFailure }),
     // What a controller that stopped was doing is not being done.
     now: running && work ? { ...work, seconds: Math.round((now - Date.parse(work.since)) / 1000) } : null,
     measurement: inputs.measurement ? { ...inputs.measurement.progress, run: inputs.measurement.run,
@@ -2513,6 +2517,7 @@ export function statusText(s: FullCheckStatus): string {
     : `; ${selection.ready ? "following" : "starting"} main ${selection.main}`;
   return [
     `controller: ${s.controller.running ? `running (pid ${s.controller.pid}); ${doing}` : "not running"}${code}`,
+    ...(s.landingStartFailure ? [`landing queue: ${describeStartFailure(s.landingStartFailure)}`] : []),
     ...(selection?.handoff ? [`handoff to ${selection.handoff.target} pending since ${selection.handoff.since}${
       Date.parse(s.at) - Date.parse(selection.handoff.since) >= handoffBound * 1000
         ? `; controller handoff exceeds the ${bounds ? "measurement inactivity bound" : "measurement lifecycle floor"} (${handoffBound} s)` : ""}`] : []),
@@ -2554,6 +2559,7 @@ export function machineStatus(layout: Layout, now = new Date()): FullCheckStatus
   const state = readState(layout.state);
   return fullCheckStatus(state, {
     main, verified, unverified: main && verified ? firstParents(git, verified, main) : null, landedAt, controller: lockHolder(layout.lock), count: readCount(layout.count),
+    landingStartFailure: new Queue(LANDING_HOME).startFailure(),
     selection: readControllerSelection(layout.controllerReceipt),
     nativeCounts: nativeCountsStatus(layout, verified, state.core.last_run?.run || null),
     measurement: liveMeasurement(layout.runs, currentWork(state)?.commit), now,

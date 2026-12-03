@@ -11,6 +11,7 @@ import {withStateLock,versionedRecord,withStateWrite} from '../gate/state-file.t
 //   <home>/results/<id>.json    every answer: landed, refused, withdrawn, held
 //   <home>/withdraw/<id>        a withdrawal asked while the change is checked
 //   <home>/status.json          what the service is doing
+//   <home>/service-start.json   the latest service start and its retry, if due
 //
 // Every write is durable (durable-record.ts): a crash leaves either the old
 // file or the new one, never half of one, and the service resumes from them.
@@ -19,14 +20,17 @@ import {withStateLock,versionedRecord,withStateWrite} from '../gate/state-file.t
 // full check calls it with `first` to put a revert ahead of every change.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import {LANDING_HOME} from './layout.ts';
 export {LANDING_HOME} from './layout.ts';
 import { join } from "node:path";
 import { systemdEnvironment } from "../gate/environment.ts";
+import { INFRASTRUCTURE_PROBE_BOUND_MS } from "../gate/infrastructure-probe.ts";
+import { transientUnit, userManager, userManagerFailure } from "../gate/user-manager.ts";
+import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import { CPU_WEIGHT, OOM_SCORE, RANK_SLICES } from "../gate/ranks.ts";
 import { revParse, sharedCheckout } from "./git.ts";
-import { holder } from "./lock.ts";
+import { holder, processIdentity } from "./lock.ts";
 import type { InventoryPublication } from "./inventories.ts";
 
 export type Entry = {
@@ -74,6 +78,14 @@ export type Result = {
 /** The statfs reading a build was set aside by: its target, below its filesystem's floor. */
 export type DiskHold = { target: string; freeBytes: number; floorBytes: number; mount: string };
 export type Status = { version: 1; state: "idle" | "checking" | "landing" | "held"; at: string; id?: string; sha?: string; message?: string; run?: string; since?: string };
+export type StartFailure = { message: string; at: string; retryAt: string };
+export type ServiceWake = { state: "ready" | "failed"; message: string };
+export type Submission<E extends Entry | null = Entry | null> = { entry: E; service: ServiceWake | null };
+export const describeStartFailure = (failure: StartFailure): string =>
+  `${failure.message}; next start attempt from ${failure.retryAt}`;
+type StartReceipt = { version: 1; failure: (StartFailure & { delayMs: number }) | null; detached?: { pid: number; identity: string } };
+const FIRST_START_RETRY_MS = 5_000;
+const MAX_START_RETRY_MS = 60_000;
 
 /** A checked withdrawal cannot determine whether this waiting row belongs to it. */
 export class UnreadableWaitingSubmissionError extends Error {
@@ -322,6 +334,17 @@ export class Queue {
     for (const e of this.held()) if (match(e)) return { entry: e, where: "held" };
     return null;
   }
+
+  /** Observe ownership and the answer together, including while a disk-held
+   * ID returns to waiting with its old result still on disk. */
+  answerFor(sha: string): Result | "waiting" | null {
+    return this.mutate(() => {
+      const found = this.find(sha);
+      if (found && (found.where !== "held" || this.result(found.entry.id)?.diskHold)) return "waiting";
+      return this.results().filter(result => result.sha === sha).at(-1) ?? null;
+    });
+  }
+
   /**
    * Withdraw a change: one waiting or held is answered at once; the one being
    * checked is cancelled and answered only after its owned work drains.
@@ -382,6 +405,62 @@ export class Queue {
       this.record(this.path("status.json"), { version: 1, at: this.effects.now(), since, ...fields });
     });
   }
+
+  private startReceipt(): StartReceipt | null {
+    return this.effects.readJson<StartReceipt>(this.path("service-start.json"));
+  }
+
+  private needsService(): boolean {
+    return !!this.checking() || !this.waitingRecords().next().done ||
+      this.held().some(entry => this.result(entry.id)?.diskHold !== undefined);
+  }
+
+  /** Read the outstanding failure without contacting the user manager. */
+  startFailure(): StartFailure | null {
+    const failure = this.startReceipt()?.failure;
+    if (!failure || serviceRunning(this.home) || !this.needsService()) return null;
+    const { message, at, retryAt } = failure;
+    return { message, at, retryAt };
+  }
+
+  /** Wake the same durable work on submit or on a later poll. A separate lock
+   * serializes launchers without holding the queue's mutation lock across a
+   * user-manager call. A contending poll leaves the attempt to its owner. */
+  reconcileService(root?: string): ServiceWake | null {
+    const running: ServiceWake = { state: "ready", message: "running" };
+    try {
+      if (serviceRunning(this.home)) {
+        if (!this.startReceipt()?.failure) return running;
+      } else if (!this.needsService()) return null;
+      const receiptPath = this.path("service-start.json"), lockPath = this.path("service-launch.lock");
+      const lock = lockFileSync(lockPath, receiptPath, fileLockDeadline());
+      if (!lock) return null;
+      try {
+        const previous = this.startReceipt(), failure = previous?.failure;
+        if (serviceRunning(this.home)) {
+          if (failure) this.effects.record(receiptPath, { version: 1, failure: null } satisfies StartReceipt, receiptPath);
+          return running;
+        }
+        if (!this.needsService()) return null;
+        const observedAt = this.effects.now();
+        if (failure && observedAt >= failure.at && observedAt < failure.retryAt)
+          return { state: "failed", message: describeStartFailure(failure) };
+        const started = startService(() => root ?? sharedCheckout(), this.home, previous?.detached);
+        if (started.state === "ready") {
+          this.effects.record(receiptPath, { version: 1, failure: null, ...(started.detached && { detached: started.detached }) } satisfies StartReceipt, receiptPath);
+          return { state: "ready", message: started.message };
+        }
+        const at = this.effects.now();
+        const delayMs = failure ? Math.min(MAX_START_RETRY_MS, 2 * failure.delayMs) : FIRST_START_RETRY_MS;
+        const next = { message: started.message, at, retryAt: new Date(Date.parse(at) + delayMs).toISOString(), delayMs };
+        this.effects.record(receiptPath, { version: 1, failure: next } satisfies StartReceipt, receiptPath);
+        return { state: "failed", message: describeStartFailure(next) };
+      } finally { lock.release(); }
+    } catch (error) {
+      // Reconciliation is separate from the durable queue placement.
+      return { state: "failed", message: `could not reconcile ${SERVICE_UNIT}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
 }
 
 /** Report the queue's withdrawal effect through the command's exit status. */
@@ -408,12 +487,6 @@ export function serviceRunning(home = LANDING_HOME): boolean {
 }
 
 /**
- * Start the service unless one is draining: a user unit of its own, run from
- * the shared checkout, so it runs main's code with the host capabilities the
- * steps need, and outlives the process that asked. Without systemd it is a
- * detached process logging to the landing home.
- */
-/**
  * The systemd-run arguments of the service's unit. Its work is the last a
  * machine out of memory kills (OOM_SCORE), and the first a contended CPU
  * serves: in the landing's own slice (RANK_SLICES), at the landing's CPU
@@ -425,29 +498,62 @@ export function serviceArgs(root: string, env: NodeJS.ProcessEnv = process.env):
     `--working-directory=${root}`, ...systemdEnvironment(env), process.execPath, join(root, "tooling/landing/check.ts"), "serve"];
 }
 
-export function ensureService(root: string, home = LANDING_HOME, env: NodeJS.ProcessEnv = process.env): string {
-  if (serviceRunning(home)) return "running";
-  const script = join(root, "tooling/landing/check.ts");
-  if (spawnSync("systemd-run", ["--version"], { stdio: "ignore" }).status === 0) {
-    const r = spawnSync("systemd-run", serviceArgs(root, env), { encoding: "utf8" });
-    // A unit that exists already is one starting or draining: the lock says which soon.
-    return r.status === 0 ? `started ${SERVICE_UNIT}` : /already (exists|loaded)/.test(r.stderr ?? "") ? "starting" : `could not start ${SERVICE_UNIT}: ${(r.stderr ?? "").trim()}`;
+type ServiceStart =
+  | { state: "ready"; message: string; detached?: StartReceipt["detached"] }
+  | { state: "failed"; message: string };
+
+function startService(sharedRoot: () => string, home: string, detached: StartReceipt["detached"]): ServiceStart {
+  const failed = (reason: string): ServiceStart => ({ state: "failed", message: `could not start ${SERVICE_UNIT}: ${reason}` });
+  try {
+    if (detached && processIdentity(detached.pid) === detached.identity) return { state: "ready", message: "starting", detached };
+    const version = spawnSync("systemd-run", ["--version"], { encoding: "utf8", timeout: INFRASTRUCTURE_PROBE_BOUND_MS });
+    if (version.status === 0) {
+      const unit = userManager("systemctl", ["show", "--property=ActiveState", "--value", `${SERVICE_UNIT}.service`], {
+        phase: "tooling-setup", timeoutMs: INFRASTRUCTURE_PROBE_BOUND_MS,
+      });
+      if (unit.status !== 0) return failed(userManagerFailure(unit));
+      const active = unit.stdout.trim();
+      if (["active", "activating", "reloading", "refreshing", "deactivating"].includes(active)) return { state: "ready", message: active === "active" ? "running" : "starting" };
+      if (active !== "inactive" && active !== "failed") return failed(`unknown systemd ActiveState ${JSON.stringify(active)}`);
+      const args = serviceArgs(sharedRoot()).slice(1);
+      if (serviceRunning(home)) return { state: "ready", message: "running" };
+      // The manager's fixed unit name also fences starts by older clients.
+      const r = transientUnit(args, { timeout: INFRASTRUCTURE_PROBE_BOUND_MS });
+      if (r.status === 0) return { state: "ready", message: `started ${SERVICE_UNIT}` };
+      if (/already (exists|loaded)/.test(r.stderr)) return { state: "ready", message: "starting" };
+      return failed(userManagerFailure({ ...r, retried: false }));
+    }
+    if ((version.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+      return failed(userManagerFailure({ ...version, stderr: version.stderr ?? "", retried: false }));
+    }
+    const root = sharedRoot();
+    if (serviceRunning(home)) return { state: "ready", message: "running" };
+    const log = openSync(join(home, "serve.log"), "a");
+    try {
+      const child = spawn(process.execPath, [join(root, "tooling/landing/check.ts"), "serve"], {
+        cwd: root, detached: true, stdio: ["ignore", log, log],
+      });
+      child.once("error", error => console.error(`could not start ${SERVICE_UNIT}: ${error.message}`));
+      child.unref();
+      if (child.pid === undefined) return failed(`detached process could not be spawned; see ${join(home, "serve.log")}`);
+      const identity = processIdentity(child.pid);
+      return identity
+        ? { state: "ready", message: `started process ${child.pid}`, detached: { pid: child.pid, identity } }
+        : failed(`detached process ${child.pid} exited; see ${join(home, "serve.log")}`);
+    } finally { closeSync(log); }
+  } catch (error) {
+    return failed(error instanceof Error ? error.message : String(error));
   }
-  mkdirSync(home, { recursive: true });
-  const log = openSync(join(home, "serve.log"), "a");
-  const child = spawn(process.execPath, [script, "serve"], { cwd: root, env, detached: true, stdio: ["ignore", log, log] });
-  child.unref();
-  return `started process ${child.pid}`;
 }
 
 /**
  * Queue `commit` to land, and make sure a service drains the queue. The full
  * check submits a revert with `first`, ahead of every change waiting.
  */
-export function submit(commit: string, options: { first?: boolean; branch?: string | null; tree?: string | null; by?: string; note?: string; root?: string; home?: string } = {}): Entry {
+export function submit(commit: string, options: { first?: boolean; branch?: string | null; tree?: string | null; by?: string; note?: string; root?: string; home?: string } = {}): Submission<Entry> {
   const root = options.root ?? sharedCheckout(), home = options.home ?? LANDING_HOME;
   const sha = revParse({ root }, commit);
-  const entry = new Queue(home).submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note });
-  ensureService(root, home);
-  return entry;
+  const queue = new Queue(home);
+  const entry = queue.submit(sha, { branch: options.branch ?? null, tree: options.tree ?? null, first: options.first, by: options.by ?? (options.first ? "full-check" : "agent"), note: options.note });
+  return { entry, service: queue.reconcileService(root) };
 }

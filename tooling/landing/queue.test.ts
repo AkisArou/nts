@@ -2,16 +2,18 @@ import {fixtureEnvironment} from "../gate/test-environment.ts";
 // The durable landing queue and its owner lock.
 //
 //   node --test tooling/landing/queue.test.ts
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import childProcess, { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquire, holder, withLock } from "./lock.ts";
-import { ensureService, Queue, serviceRunning, submit } from "./queue.ts";
+import { liveQueueEffects, Queue, serviceRunning, submit } from "./queue.ts";
 import {WithdrawalRequested,WithdrawalWatch} from './withdrawal-watch.ts';
 import { scratchRepo } from "./scratch-repo.ts";
+import { landingQueue, submitTo } from "../full-check/queue.ts";
 
 const home = (t: { after: (f: () => void) => void }) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "landing-queue-"));
@@ -238,12 +240,127 @@ test("submit, as the full check calls it, puts a revert first and starts no seco
   const revert = s.commit({ "docs/workflow.md": "reverted\n" }, "Revert \"something\"");
   const lock = acquire(join(home, "serve.lock"))!; // a service is draining
   t.after(() => lock.release());
-  const entry = submit("HEAD", { first: true, note: `revert of ${"f".repeat(12)}`, root: s.root, home });
+  const { entry } = submit("HEAD", { first: true, note: `revert of ${"f".repeat(12)}`, root: s.root, home });
   assert.equal(entry.sha, revert);
   assert.equal(entry.by, "full-check");
   assert.deepEqual(q.waiting().map(e => e.id), [entry.id, waiting.id]);
   assert.ok(serviceRunning(home));
-  assert.equal(ensureService(s.root, home), "running");
+  assert.deepEqual(q.reconcileService(s.root), { state: "ready", message: "running" });
+});
+
+type ManagerAnswer = { status?: number; stdout?: string; stderr?: string };
+function observeManager(t: TestContext, query: () => ManagerAnswer, launch: () => ManagerAnswer) {
+  const spawn = childProcess.spawnSync;
+  t.mock.method(childProcess, "spawnSync", (command: string, args: string[], options: object) => {
+    if (command !== "systemctl" && command !== "systemd-run") return spawn(command, args, options);
+    const outcome = command === "systemctl" ? query() : args[0] === "--version" ? {} : launch();
+    return { status: 0, stdout: "", stderr: "", signal: null, ...outcome };
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+test("start failures back off across queue readers, cap at one minute, and reset on success", t => {
+  const dir = home(t);
+  const start = Date.parse("2026-12-03T00:00:00Z");
+  let time = start, active = "inactive", failing = true;
+  const attempts: number[] = [];
+  const effects = { ...liveQueueEffects, now: () => new Date(time).toISOString() };
+  const q = new Queue(dir, effects);
+  const entry = q.submit(sha("a"));
+  observeManager(t, () => ({ stdout: active }), () => {
+    attempts.push(time - start);
+    if (failing) return { status: 1, stderr: "Failed to start transient service unit: Connection reset by peer" };
+    active = "activating";
+    return { status: 0 };
+  });
+
+  for (let seconds = 0; seconds < 196; seconds++) {
+    time = start + seconds * 1_000;
+    new Queue(dir, effects).reconcileService(dir);
+  }
+  assert.deepEqual(attempts, [0, 5_000, 15_000, 35_000, 75_000, 135_000, 195_000]);
+  assert.match(q.startFailure()?.message ?? "", /could not start nts-landing-check: .*Connection reset by peer/);
+  assert.equal(q.startFailure()?.retryAt, new Date(start + 255_000).toISOString());
+  time = start + 255_000;
+  failing = false;
+  assert.deepEqual(q.reconcileService(dir), { state: "ready", message: "started nts-landing-check" });
+  assert.equal(q.startFailure(), null);
+  assert.deepEqual(q.reconcileService(dir), { state: "ready", message: "starting" });
+  active = "active";
+  assert.deepEqual(q.reconcileService(dir), { state: "ready", message: "running" });
+  assert.equal(attempts.length, 8);
+
+  active = "inactive";
+  failing = true;
+  time += 1_000;
+  q.reconcileService(dir);
+  assert.equal(q.startFailure()?.retryAt, new Date(time + 5_000).toISOString());
+  assert.deepEqual(q.waiting().map(e => e.id), [entry.id]);
+  assert.equal(q.withdraw(entry.id), "withdrawn");
+  assert.equal(q.startFailure(), null, "an empty queue has no outstanding startup failure");
+  time += 60_000;
+  assert.equal(q.reconcileService(dir), null);
+  assert.equal(attempts.length, 9);
+});
+
+for (const collision of ["already exists", "already loaded"]) test(`a legacy launcher racing the start is ${collision}`, t => {
+  const dir = home(t), queue = new Queue(dir);
+  const entry = queue.submit(sha("a"));
+  let state = "inactive", attempts = 0;
+  observeManager(t, () => ({ stdout: state }), () => {
+    attempts++;
+    state = "activating"; // The old launcher wins between the query and this start.
+    return { status: 1, stderr: `Failed to start transient service unit: Unit nts-landing-check.service ${collision}` };
+  });
+  assert.deepEqual(queue.reconcileService(dir), { state: "ready", message: "starting" });
+  assert.equal(queue.startFailure(), null);
+  assert.deepEqual(queue.reconcileService(dir), { state: "ready", message: "starting" });
+  assert.equal(attempts, 1);
+  assert.equal(queue.waiting()[0]?.id, entry.id);
+});
+
+test("a lost ActiveState reply retries the read before making one start", t => {
+  const dir = home(t), queue = new Queue(dir);
+  queue.submit(sha("a"));
+  let queries = 0, attempts = 0;
+  observeManager(t, () => ++queries === 1
+    ? { status: 1, stderr: "Failed to get properties: Connection reset by peer" }
+    : { stdout: "inactive" }, () => { attempts++; return { status: 0 }; });
+  assert.deepEqual(queue.reconcileService(dir), { state: "ready", message: "started nts-landing-check" });
+  assert.deepEqual([queries, attempts], [2, 1]);
+  assert.equal(queue.startFailure(), null);
+});
+
+for (const fault of ["launch lock", "receipt temporary"]) test(`ENOSPC at the ${fault} preserves accepted submissions`, async t => {
+  const s = scratchRepo(t, "accepted-before-start"), dir = join(s.dir, "landing");
+  const queue = new Queue(dir);
+  observeManager(t, () => ({ stdout: "inactive" }), () => ({ status: 1, stderr: "fixture manager refused" }));
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (path: Parameters<typeof open>[0], flags: Parameters<typeof open>[1], mode?: Parameters<typeof open>[2]) => {
+    const refused = fault === "launch lock" ? path === join(dir, "service-launch.lock")
+      : flags === "wx" && typeof path === "string" && path.startsWith(join(dir, "service-start.json."));
+    if (refused) throw Object.assign(Error(`ENOSPC: fixture ${fault}`), { code: "ENOSPC" });
+    return open(path, flags, mode);
+  });
+  syncBuiltinESMExports();
+
+  const { entry, service } = submit("HEAD", { root: s.root, home: dir });
+  assert.deepEqual(service, { state: "failed", message: `could not reconcile nts-landing-check: ENOSPC: fixture ${fault}` });
+  assert.deepEqual(queue.waiting().map(item => item.id), [entry.id]);
+  const next = s.commit({ "results/next.tsv": "next\n" }, "next records");
+  const landing = landingQueue({ root: s.root, home: dir });
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (message: string) => warnings.push(message));
+  const result = await submitTo(landing, next, { once: true });
+  assert.deepEqual(result, { submitted: true, line: `submitted ${next} to the landing queue` });
+  assert.deepEqual(warnings, [`landing service for ${queue.waiting().find(item => item.sha === next)?.id}: ${service?.message}`]);
+  const waiting = queue.waiting().map(item => item.id);
+  assert.equal(waiting.length, 2);
+  const replay = await submitTo(landing, next, { once: true });
+  assert.deepEqual(replay, { submitted: true, line: `the landing queue already knows ${next}` });
+  assert.equal(warnings.at(-1), `landing service for ${next}: ${service?.message}`);
+  assert.deepEqual(queue.waiting().map(item => item.id), waiting);
 });
 
 test("one owner holds the lock; a dead owner's lock is taken over", t => {

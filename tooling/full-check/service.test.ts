@@ -29,6 +29,7 @@ import {BENCH_ASK_AGAIN_MS, BENCH_OUTCOME, BENCH_UNIT_LOG, benchmarksUnit, contr
 import {countProbeKey,reachesAny,searchAsync} from "./culprit.ts";
 import {FULL_MD, measureJob, RUNS, type Bench, type Publisher} from "./bench.ts";
 import {CommandLifetime} from "../differential/command-entry/main.ts";
+import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
 import {DELTA_FILE, serializeDelta} from "../records/delta.ts";
 import {refreshLine} from "../records/pending.ts";
@@ -2347,22 +2348,31 @@ async function heldBenchmarkFixture(t: TestContext, disk?: Repository) {
 }
 
 /** A private queue using the service's adapter, with an idle user manager supplied as an observation. */
-async function benchmarkLandingFixture(t: TestContext) {
+async function benchmarkLandingFixture(t: TestContext, startFails = (_attempt: number) => false) {
   const repo = repository(t), fixture = await benchmarkSaveFixture(t, undefined, repo);
   const home = join(repo.root, "benchmark-landings"), queue = new Queue(home);
   const adapter = landingQueue({ root: repo.dir, home });
-  const starts: string[][] = [], ensureCalls: string[][] = [];
+  const starts: string[][] = [];
+  let unitState = "inactive";
+  const serviceExited = () => { unitState = "inactive"; };
   const observations: Record<string, ObservedCommand> = {
     git: (_command, argv, { cwd }) => {
       assert.equal(cwd, repo.dir);
       assert.deepEqual(argv.slice(0, -1), ["--no-optional-locks", "rev-parse", "--verify", "--end-of-options"]);
       return { ...repo.git.try(argv.slice(1)), signal: null };
     },
+    systemctl: (_command, argv) => {
+      assert.deepEqual(argv, ["--user", "show", "--property=ActiveState", "--value", `${SERVICE_UNIT}.service`]);
+      return { status: 0, signal: null, stdout: unitState, stderr: "" };
+    },
     "systemd-run": (_command, argv) => {
-      if (argv[0] === "--version") ensureCalls.push([...argv]);
-      else {
+      if (argv[0] !== "--version") {
         assert.ok(argv.includes(`--unit=${SERVICE_UNIT}`) && argv.includes(`--working-directory=${repo.dir}`));
         starts.push([...argv]);
+        if (startFails(starts.length))
+          return { status: 1, signal: null, stdout: "", stderr: "Failed to start transient service unit: Connection reset by peer" };
+        assert.equal(unitState, "inactive");
+        unitState = "activating";
       }
       return { status: 0, signal: null, stdout: "", stderr: "" };
     },
@@ -2373,11 +2383,139 @@ async function benchmarkLandingFixture(t: TestContext) {
   measureIn(fx);
   const record = readOutcome<{ record: string }>(fixture.measuring.job!.outcome)?.record;
   assert.ok(record);
-  return { ...fixture, queue, adapter, starts, ensureCalls, record };
+  return { ...fixture, queue, adapter, starts, serviceExited, record };
 }
 
+test("the full check polls an accepted benchmark after a failed landing-service start", async t => {
+  let clock = NIGHT;
+  t.mock.method(liveQueueEffects, "now", () => clock.toISOString());
+  const { fx, at, repo, queue, starts } = await benchmarkLandingFixture(t, attempt => attempt === 1);
+  assert.equal(await cycle(fx), "benchmarks");
+  const entry = queue.waiting()[0]!;
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.submitted, entry.sha);
+  assert.doesNotMatch(benchmarkPublication(readState(repo.layout.state))!.result, /could not start nts-landing-check/);
+  assert.equal(starts.length, 1);
+  const next = new Date(NIGHT.getTime() + 5_000);
+  clock = next;
+  await cycle(at(next));
+  assert.equal(starts.length, 2, "polling starts the same entry without submitting again");
+  assert.deepEqual(queue.waiting().map(e => e.id), [entry.id]);
+  queue.answer(queue.take()!, { state: "landed", message: "landed" });
+  await cycle(at(next));
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+  assert.equal(starts.length, 2);
+});
+
+for (const path of ["busy", "answer"] as const) test(`the full check's ${path} poll wakes a disk-held landing without blocking wide`, async t => {
+  let clock = NIGHT;
+  t.mock.method(liveQueueEffects, "now", () => clock.toISOString());
+  const { fx, at, repo, adapter, queue, starts, serviceExited } = await benchmarkLandingFixture(t, attempt => attempt === 2);
+  assert.equal(await cycle(fx), "benchmarks");
+  const entry = queue.take()!;
+  const diskHeld = queue.answer(entry, { state: "held", message: "waiting for disk capacity",
+    diskHold: { target: repo.layout.target, freeBytes: 1, floorBytes: 2, mount: repo.root } });
+  serviceExited();
+  assert.equal(starts.length, 1);
+  assert.equal(queue.checking(), null);
+  assert.deepEqual(queue.waiting(), []);
+
+  const poll = () => path === "busy" ? adapter.busy() : adapter.answer(entry.sha);
+  const expected = path === "busy" ? null : "waiting";
+  const first = poll();
+  assert.equal(starts.length, 2, "the only disk-held entry still needs the service");
+  assert.equal(first, expected);
+  clock = new Date(NIGHT.getTime() + 5_000);
+  assert.equal(poll(), expected);
+  assert.equal(starts.length, 3, "the next poll starts the unit after the failure");
+  assert.equal(adapter.busy(), null, "automatic disk retry leaves wide work unblocked");
+  await cycle(at(clock));
+  assert.equal(queue.held()[0]?.id, entry.id, "the controller leaves the disk-held publication with the queue");
+  assert.equal(queue.retryDiskReady(entry.id, diskHeld.answerNonce!)?.id, entry.id);
+  assert.equal(queue.take()?.id, entry.id);
+  queue.answer(entry, { state: "landed", message: "landed after capacity returned" });
+  await cycle(at(clock));
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+  assert.equal(starts.length, 3);
+});
+
+test("the full check leaves a disk-held publication queued if capacity returns during its answer scan", async t => {
+  const { fx, repo, queue } = await benchmarkLandingFixture(t);
+  assert.equal(await cycle(fx), "benchmarks");
+  const entry = queue.take()!;
+  const diskHeld = queue.answer(entry, { state: "held", message: "waiting for disk capacity",
+    diskHold: { target: repo.layout.target, freeBytes: 1, floorBytes: 2, mount: repo.root } });
+  const answer = fx.queue.answer, files = liveQueueEffects.files;
+  const requeue = () => assert.equal(queue.retryDiskReady(entry.id, diskHeld.answerNonce!)?.id, entry.id);
+  let raced = false, writerWaited = false;
+  let observed: ReturnType<LandingQueue["answer"]> | undefined;
+  fx.queue.answer = commit => {
+    if (commit !== entry.sha || raced) return answer(commit);
+    const scan = t.mock.method(liveQueueEffects, "files", (path: string) => {
+      const listed = files(path);
+      if (!raced && path === join(queue.home, "queue")) {
+        assert.deepEqual(listed, []);
+        raced = true;
+        // A peer opens a separate descriptor after the reader sees the empty list.
+        const key = join(queue.home, "queue-state");
+        const peer = lockFileSync(`${key}.lock`, key, fileLockDeadline());
+        if (peer) {
+          peer.release();
+          requeue();
+        } else writerWaited = true;
+      }
+      return listed;
+    });
+    try { return observed = answer(commit); }
+    finally {
+      scan.mock.restore();
+      if (writerWaited) requeue();
+    }
+  };
+  await cycle(fx);
+  assert.ok(raced);
+  assert.equal(queue.result(entry.id)?.state, "held", "the controller did not withdraw the requeued ID");
+  assert.equal(writerWaited, true, "the reader and the automatic requeue share the queue lock");
+  assert.equal(observed, "waiting");
+  assert.deepEqual(queue.waiting().map(item => item.id), [entry.id]);
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.attempts, 1);
+  queue.answer(queue.take()!, { state: "landed", message: "landed after capacity returned" });
+  await cycle(fx);
+  assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
+});
+
+test("the full check moves on when an interrupted withdrawal leaves only the previous disk answer", async t => {
+  const { fx, repo, adapter, queue } = await benchmarkLandingFixture(t);
+  assert.equal(await cycle(fx), "benchmarks");
+  const entry = queue.take()!;
+  const diskHeld = queue.answer(entry, { state: "held", message: "waiting for disk capacity",
+    diskHold: { target: repo.layout.target, freeBytes: 1, floorBytes: 2, mount: repo.root } });
+  assert.equal(queue.retryDiskReady(entry.id, diskHeld.answerNonce!)?.id, entry.id);
+
+  const open = fs.openSync, temporary = join(queue.home, "results", `${entry.id}.json.`);
+  try {
+    fs.openSync = (path, flags, mode) => {
+      if (flags === "wx" && typeof path === "string" && path.startsWith(temporary))
+        throw Object.assign(Error("ENOSPC: fixture withdrawal answer"), { code: "ENOSPC" });
+      return open(path, flags, mode);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => queue.withdraw(entry.id), /ENOSPC: fixture withdrawal answer/);
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(queue.find(entry.id), null);
+  assert.deepEqual(queue.result(entry.id), diskHeld);
+  assert.deepEqual(adapter.answer(entry.sha), { state: "held", at: diskHeld.at, message: diskHeld.message });
+  await cycle(fx);
+  const publication = benchmarkPublication(readState(repo.layout.state))!;
+  assert.notEqual(publication.submitted, entry.sha);
+  assert.equal(publication.attempts, 2);
+});
+
 for (const moved of [false, true]) test(`the first benchmark publication accepted before a stop is adopted on ${moved ? "moved" : "unchanged"} main`, async t => {
-  const { repo, fx, at, queue, adapter, starts, ensureCalls, commit } = await benchmarkLandingFixture(t);
+  const { repo, fx, at, queue, adapter, starts, commit } = await benchmarkLandingFixture(t);
   const accepted = Promise.withResolvers<string>();
   const effect: LandingQueue = fx.queue;
   effect.submit = (sha, options) => {
@@ -2389,7 +2527,7 @@ for (const moved of [false, true]) test(`the first benchmark publication accepte
   const stopped = cycle(fx);
   const submitted = await Promise.race([accepted.promise, stopped.then(() => assert.fail("the queue never accepted the first publication"))]);
   const saved = readState(repo.layout.state);
-  assert.deepEqual([queue.waiting().length, ensureCalls.length, starts.length], [1, 1, 1]);
+  assert.deepEqual([queue.waiting().length, starts.length], [1, 1]);
   effect.submit = adapter.submit;
   if (moved) repo.commit({ "main.txt": "new main" }, "main moved while stopped");
   const restarted = at(NIGHT), publish = restarted.publisher;
@@ -2398,25 +2536,26 @@ for (const moved of [false, true]) test(`the first benchmark publication accepte
   await cycle(restarted);
   const final = benchmarkPublication(readState(repo.layout.state))!;
   t.diagnostic(JSON.stringify({ waiting: queue.waiting().map(entry => entry.sha), submitted: final.submitted, attempt: final.attempts,
-    ensureCalls: ensureCalls.length, starts: starts.length, renders }));
+    starts: starts.length, renders }));
   assert.deepEqual(queue.waiting().map(entry => entry.sha), [submitted]);
   assert.deepEqual([final.submitted, final.base, final.attempts, renders], [submitted, commit, 1, 0]);
   assert.deepEqual(saved.bench_publication?.prepared, { commit: submitted, base: commit, attempt: 1 });
   assert.equal(readState(repo.layout.state).bench_publication?.prepared, undefined);
-  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "recovery ensures the service once for the accepted row");
+  assert.equal(starts.length, 1, "recovery observes the activating unit for the accepted row");
   queue.answer(queue.take()!, { state: "landed", message: "landed" });
   await cycle(restarted);
   await cycle(restarted);
   assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
-  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "settlement and later ticks leave the service alone");
+  assert.equal(starts.length, 1, "settlement and later ticks leave the service alone");
 });
 
 test("replaying a replacement accepted before service startup wakes the idle queue", async t => {
-  const { repo, fx, at, queue, starts, ensureCalls } = await benchmarkLandingFixture(t);
+  const { repo, fx, at, queue, starts, serviceExited } = await benchmarkLandingFixture(t);
   assert.equal(await cycle(fx), "benchmarks");
   const first = queue.take()!;
   queue.answer(first, { state: "held", message: "fixture landing was held and the service drained" });
-  assert.deepEqual([ensureCalls.length, starts.length], [1, 1]);
+  serviceExited();
+  assert.equal(starts.length, 1);
   const submitOnce = Queue.prototype.submitOnce;
   let checkpoint: string | undefined;
   const hook = t.mock.method(Queue.prototype, "submitOnce", function (this: Queue, ...args: Parameters<typeof submitOnce>) {
@@ -2432,26 +2571,26 @@ test("replaying a replacement accepted before service startup wakes the idle que
   writeFileSync(repo.layout.state, checkpoint);
   const waiting = queue.waiting()[0]!;
   assert.ok(waiting && waiting.sha !== first.sha);
-  assert.deepEqual([queue.waiting().length, ensureCalls.length, starts.length], [1, 1, 1], "the stopped replacement never reached service startup");
+  assert.deepEqual([queue.waiting().length, starts.length], [1, 1], "the stopped replacement never reached service startup");
   const restarted = at(NIGHT);
   assert.equal(await cycle(restarted), "benchmarks");
   await cycle(restarted);
   assert.deepEqual(queue.waiting().map(entry => entry.id), [waiting.id]);
   assert.equal(benchmarkPublication(readState(repo.layout.state))?.submitted, waiting.sha);
-  assert.deepEqual([ensureCalls.length, starts.length], [2, 2], "restart starts the idle landing service exactly once");
+  assert.equal(starts.length, 2, "restart starts the idle landing service exactly once");
   queue.answer(queue.take()!, { state: "landed", message: "landed" });
   await cycle(restarted);
   assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
-  assert.deepEqual([ensureCalls.length, starts.length], [2, 2]);
+  assert.equal(starts.length, 2);
 });
 
 test("a completed benchmark survives a controller stop at every state save", async t => {
   const trial = await benchmarkLandingFixture(t), saves = await controllerSaves(t, trial.fx);
   assert.equal(saves.length, 7, "the state writer reached every first-publication save");
-  assert.deepEqual([trial.queue.waiting().length, trial.ensureCalls.length, trial.starts.length], [1, 1, 1]);
+  assert.deepEqual([trial.queue.waiting().length, trial.starts.length], [1, 1]);
   t.diagnostic(`restarting at ${saves.length} completion and publication saves through the landing adapter`);
   for (let stop = 1; stop <= saves.length; stop++) {
-    const { repo, gate, fx, at, queue, ensureCalls, starts, commit, measuring, record } = await benchmarkLandingFixture(t);
+    const { repo, gate, fx, at, queue, starts, commit, measuring, record } = await benchmarkLandingFixture(t);
     const saved = (await controllerSaves(t, fx, stop)).at(-1)!;
     const owners = Number(saved.benchmarks_due?.measuring?.job?.outcome === measuring.job!.outcome)
       + Number(benchmarkPublication(saved)?.record === record);
@@ -2464,14 +2603,14 @@ test("a completed benchmark survives a controller stop at every state save", asy
     const final = benchmarkPublication(readState(repo.layout.state))!;
     const entry = queue.take()!;
     assert.equal(final.record, record);
-    assert.deepEqual([final.attempts, final.submitted, ensureCalls.length, starts.length], [1, entry.sha, 1, 1]);
+    assert.deepEqual([final.attempts, final.submitted, starts.length], [1, entry.sha, 1]);
     if (saved.bench_publication?.prepared) {
       assert.deepEqual([renders, final.submitted], [0, saved.bench_publication.prepared.commit]);
     }
     queue.answer(entry, { state: "landed", message: "landed" });
     await cycle(restarted);
     assert.equal(benchmarkPublication(readState(repo.layout.state))?.outcome, "landed");
-    assert.deepEqual([ensureCalls.length, starts.length], [1, 1]);
+    assert.equal(starts.length, 1);
   }
 });
 

@@ -27,8 +27,7 @@ import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
 import { rankedScopeArgs } from "../gate/scopes/bound-slice.ts";
 import { gateEnvironmentError } from "../gate/environment.ts";
 import { changedPaths, isAncestor, revParse, sharedCheckout } from "./git.ts";
-import { holder } from "./lock.ts";
-import { ensureService, LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
+import { LANDING_HOME, Queue, submit, withdrawChange, type Result } from "./queue.ts";
 import {landingStatus,reportLandingStatus} from "./status.ts";
 import {Pool,POOL_HOME,registeredRunTrees} from "./pool.ts";
 import { ruleSelect } from "./rules.ts";
@@ -170,10 +169,11 @@ async function wait(root: string, id: string): Promise<number> {
     const found = queue.find(id);
     const position = found?.where === "waiting" ? queue.waiting().findIndex(e => e.id === id) + 1 : 0;
     const s = queue.status();
-    const now = found?.where === "checking" ? `${s.state}: ${s.message ?? ""}` : position ? `waiting, ${position} in the queue`
+    const service = found && (found.where !== "held" || result?.diskHold) ? queue.reconcileService(root) : null;
+    const waiting = found?.where === "checking" ? `${s.state}: ${s.message ?? ""}` : position ? `waiting, ${position} in the queue`
       :result?.diskHold?`held on disk: ${result.message}; automatically queued when capacity returns`:"waiting for the service";
+    const now = service?.state === "failed" ? `${waiting}; ${service.message}` : waiting;
     if (now !== said) { say(now); said = now; }
-    if ((found?.where === "waiting"||found?.where==='held'&&result?.diskHold) && !holder(join(LANDING_HOME, "serve.lock"))) ensureService(root);
     await new Promise(done => setTimeout(done, 2000));
   }
 }
@@ -205,7 +205,11 @@ async function main(argv: string[]): Promise<number> {
   if (first === "status") return reportLandingStatus(landingStatus(root,LANDING_HOME,Date.now()),argv.includes("--json")?{json:true}:{pool:new Pool(POOL_HOME,{root})});
   if (first === "serve") return serve(root);
   if (first === "withdraw" && second) return withdrawChange(new Queue(LANDING_HOME), second, say);
-  if (first === "retry" && second) { const entry = new Queue(LANDING_HOME).retry(second); say(`${entry.id} queued again, first; ${ensureService(root)}`); return 0; }
+  if (first === "retry" && second) {
+    const queue = new Queue(LANDING_HOME), entry = queue.retry(second), service = queue.reconcileService(root);
+    say(`${entry.id} queued again, first${service ? `; ${service.message}` : ""}`);
+    return 0;
+  }
   if (first === "rerun" && second && option(argv, "--step")) {
     try { assertLandingEnvironment(); } catch (error) { say((error as Error).message); return 2; }
     return rerun(root, second, option(argv, "--step")!, argv.includes("--trace-rust-inputs"));
@@ -224,8 +228,9 @@ async function main(argv: string[]): Promise<number> {
   const missing = gateEnvironmentError(root, ["tests", "tooling"], null);
   if (missing) { say(missing); return 2; }
   const branch = option(argv, "--branch") ?? (tree && revParse({ root: tree }, "HEAD") === sha ? currentBranch(tree) : null);
-  const entry = submit(sha, { branch, tree, by: "agent", note: option(argv, "--note"), root });
+  const { entry, service } = submit(sha, { branch, tree, by: "agent", note: option(argv, "--note"), root });
   say(`queued ${entry.id}${branch ? ` (task ${branch})` : ""}: \`check.ts status\` shows the queue; \`check.ts withdraw ${entry.id}\` takes it out`);
+  if (service?.state === "failed") say(service.message);
   return argv.includes("--no-wait") ? 0 : wait(root, entry.id);
 }
 

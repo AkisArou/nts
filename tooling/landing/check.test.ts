@@ -5,10 +5,10 @@
 //
 // Each command runs in a child with its own HOME (so the landing home and the
 // pool are the test's) and only the variables a command needs. The test holds
-// the service's lock itself, so no command starts a service.
+// the service's lock or supplies its own user manager when submitting.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,8 @@ import { STEPS } from '../gate/step-table.mjs';
 import { REVIEWED_TEST_TIMING } from '../gate/test-timing-reviewed.ts';
 import { runTreeChecks, treeCheckSteps } from './dry-run.ts';
 import type { StepRow } from './selection.ts';
+import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
+import { spawnTest, waitFor } from "../gate/test-wait.ts";
 
 const CHECK = fileURLToPath(new URL("./check.ts", import.meta.url));
 
@@ -46,6 +48,121 @@ function cli(t: TestContext) {
   };
   return { s, home, landing, env, queue: new Queue(landing), run };
 }
+
+function cliWithManager(t: TestContext, failFirst: boolean) {
+  const c = cli(t), bin = join(c.s.dir, "manager");
+  mkdirSync(bin);
+  mkdirSync(join(c.s.root, "tooling/gate"), { recursive: true });
+  writeFileSync(join(c.s.root, "tooling/gate/run.mjs"), 'process.stdout.write(JSON.stringify({tests:[],tooling:[]}));\n');
+  const launches = join(bin, "launches"), barrier = join(bin, "continue");
+  const active = join(bin, "active");
+  writeFileSync(launches, "");
+  writeFileSync(active, "inactive\n");
+  writeFileSync(join(bin, "systemctl"), '#!/bin/sh\ncat "$(dirname "$0")/active"\n', { mode: 0o755 });
+  writeFileSync(join(bin, "systemd-run"), `#!/bin/sh
+[ "$1" != "--version" ] || exit 0
+[ "$1" = "--user" ] && [ "$2" = "--unit=nts-landing-check" ] || exit 2
+cd "$(dirname "$0")" || exit 2
+printf 'start\\n' >> launches
+case "$(wc -l < launches)" in
+  1) ${failFirst ? "printf 'Failed to start transient service unit: Connection reset by peer\\n' >&2; exit 1" : "printf 'activating\\n' > active"} ;;
+  2) flock continue sh -c 'printf "activating\\n" > active' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+  const env = { ...c.env, PATH: `${bin}:${c.env.PATH}` };
+  const attempts = () => readFileSync(launches, "utf8").trim().split("\n").filter(Boolean).length;
+  const observeFullCheck = (now?: string) => {
+    const adapter = new URL("../full-check/queue.ts", import.meta.url).href;
+    const queue = new URL("./queue.ts", import.meta.url).href;
+    const script = `import {landingQueue} from ${JSON.stringify(adapter)};
+import {liveQueueEffects} from ${JSON.stringify(queue)};
+if (process.argv[1]) liveQueueEffects.now = () => process.argv[1];
+console.log(landingQueue({root:process.cwd()}).busy());`;
+    const result = spawnTest(process.execPath, ["--input-type=module", "-e", script, ...(now ? [now] : [])], { cwd: c.s.root, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /landing .* is queued/);
+  };
+  return { c, barrier, env, attempts, observeFullCheck };
+}
+
+for (const failFirst of [true, false]) test(`a no-wait submit exits before the full check polls (${failFirst ? "failed" : "healthy"} first start)`, t => {
+  const { c, env, attempts, observeFullCheck } = cliWithManager(t, failFirst);
+  const submitted = c.run(["HEAD", "--no-wait"], c.s.root, env);
+  assert.equal(submitted.status, 0, submitted.out);
+  const [entry] = c.queue.waiting();
+  assert.ok(entry);
+  assert.match(submitted.out, new RegExp(`queued ${entry.id}`));
+  assert.equal(attempts(), 1);
+  const listed = JSON.parse(c.run(["status", "--json"]).out);
+  assert.equal(listed.waiting[0].id, entry.id);
+
+  observeFullCheck(new Date(Date.parse(listed.at) + 60_000).toISOString());
+  assert.equal(attempts(), failFirst ? 2 : 1, "the full check wakes the idle queue after the CLI has exited");
+  if (failFirst) {
+    assert.match(submitted.out, /could not start nts-landing-check: .*Connection reset by peer/);
+    assert.match(listed.startFailure?.message ?? "", /Connection reset by peer/);
+  } else {
+    assert.doesNotMatch(submitted.out, /could not start/);
+    assert.equal(listed.startFailure, undefined);
+  }
+  assert.equal(JSON.parse(c.run(["status", "--json"]).out).startFailure, undefined);
+  assert.equal(c.queue.take()?.id, entry.id);
+  c.queue.answer(entry, { state: "landed", message: "LANDED" });
+  assert.equal(c.queue.result(entry.id)?.state, "landed");
+});
+
+test("the CLI names a failed start and its waiter and the full check start the same entry once", async t => {
+  const { c, barrier, env, attempts, observeFullCheck } = cliWithManager(t, true);
+  const launch = lockFileSync(barrier, "fixture service startup", fileLockDeadline())!;
+  const child = spawn(process.execPath, [CHECK, "HEAD"], { cwd: c.s.root, env, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "", closed: number | null | undefined;
+  child.stdout.setEncoding("utf8").on("data", data => { output += data; });
+  child.stderr.setEncoding("utf8").on("data", data => { output += data; });
+  const done = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => { closed = code; resolve(code); });
+  });
+  const stopped = () => closed === undefined ? undefined : `check.ts exited ${closed}: ${output}`;
+  try {
+    await waitFor("the CLI to report the failed start", () => output.includes("Connection reset by peer"), { stopped });
+    const [entry] = c.queue.waiting();
+    assert.ok(entry);
+    assert.match(c.run(["status"]).out, /could not start nts-landing-check: .*Connection reset by peer/);
+    const failed = JSON.parse(c.run(["status", "--json"]).out);
+    assert.match(failed.startFailure.message, /Connection reset by peer/);
+    assert.equal(failed.waiting[0].id, entry.id);
+    const fullStatus = fileURLToPath(new URL("../full-check/service.ts", import.meta.url));
+    const full = spawnTest(process.execPath, [fullStatus, "--status", "--json"], { env, encoding: "utf8" });
+    assert.equal(full.status, 0, full.stderr);
+    assert.deepEqual(JSON.parse(full.stdout).landingStartFailure, failed.startFailure);
+    const fullText = spawnTest(process.execPath, [fullStatus, "--status"], { env, encoding: "utf8" });
+    assert.equal(fullText.status, 0, fullText.stderr);
+    assert.match(fullText.stdout, /landing queue: could not start nts-landing-check: .*Connection reset by peer/);
+
+    await waitFor("the CLI waiter to enter the second start", () => attempts() === 2, { stopped });
+    observeFullCheck();
+    assert.equal(attempts(), 2, "the concurrent full check leaves the in-flight start to the CLI");
+    launch.release();
+    await waitFor("the successful start to clear the receipt", () => c.queue.startFailure() === null, { stopped });
+    observeFullCheck();
+    assert.equal(attempts(), 2, "the named unit is activating before it owns serve.lock");
+    assert.equal(JSON.parse(c.run(["status", "--json"]).out).startFailure, undefined);
+    assert.equal(c.queue.take()?.id, entry.id);
+    c.queue.answer(entry, { state: "landed", message: "LANDED after retry" });
+    await waitFor("the CLI waiter to finish", () => closed !== undefined);
+    assert.equal(await done, 0, output);
+    assert.match(output, /LANDED after retry/);
+  } finally {
+    launch.release();
+    // Let a CLI still waiting after a failed assertion observe a terminal answer.
+    const checking = c.queue.checking();
+    if (checking) c.queue.answer(checking, { state: "withdrawn", message: "fixture finished" });
+    for (const waiting of c.queue.waiting()) c.queue.withdraw(waiting.id);
+    await waitFor("the fixture CLI to exit", () => closed !== undefined);
+    await done;
+  }
+});
 
 test("status shows the service, the queue, held changes, recent answers and the pool", t => {
   const c = cli(t);

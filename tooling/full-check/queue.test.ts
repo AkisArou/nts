@@ -12,6 +12,8 @@ test("a queued or running landing blocks wide, and a held result alone does not"
   const commit = repo.commit({ "a.txt": "a\n" }, "change");
   const landing = landingQueue({ root: repo.dir, home });
   assert.equal(landing.busy(), null);
+  const service = acquire(join(home, "serve.lock"))!;
+  t.after(() => service.release());
   const entry = queue.submit(commit);
   assert.equal(landing.busy(), `landing ${entry.id} is queued`);
   queue.take();

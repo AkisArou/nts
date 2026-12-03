@@ -12,7 +12,6 @@ import {testScratch} from '../gate/test-scratch.ts';
 const users=[
   {name:'landing service',reader:new URL('./service.ts',import.meta.url),path:'serve.lock'},
   {name:'landing queue',reader:new URL('./queue.ts',import.meta.url),path:'serve.lock'},
-  {name:'landing check',reader:new URL('./check.ts',import.meta.url),path:'serve.lock'},
   {name:'disk capacity',reader:new URL('../gate/disk-capacity.ts',import.meta.url),path:'.lock'},
   {name:'Node cache retention',reader:new URL('../full-check/node-cache-retention.ts',import.meta.url),path:'retention.lock'},
 ];

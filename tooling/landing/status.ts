@@ -5,7 +5,7 @@ import {FutureStateVersionError} from '../gate/state-version.ts';
 import {revParse} from './git.ts';
 import {holder} from './lock.ts';
 import {describePool,type Pool} from './pool.ts';
-import {Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type Status} from './queue.ts';
+import {describeStartFailure,Queue,SERVICE_UNIT,type Checking,type Entry,type Result,type StartFailure,type Status} from './queue.ts';
 const short=(sha:string)=>sha.slice(0,12);
 
 /** A change as the status gives it, with the issue its task's branch names. */
@@ -31,6 +31,7 @@ export type Answer = {
 export type LandingStatus = {
   version: 2; kind: "landing"; at: string;
   service: { running: boolean; pid: number | null; unit: string; state: Status["state"]; since: string; message: string | null;run:string|null };
+  startFailure?: StartFailure;
   checking: (Change & { phase: Checking["phase"] | null; base: string | null; tip: string | null; run: string | null; started_at: string; seconds: number }) | null;
   waiting: Change[];
   /** Named waiting records whose version this reader cannot decode. */
@@ -66,9 +67,11 @@ export function describeLandingStatus(queue: Queue, pid: number | null, now: num
   const count = (state: Result["state"]) => day.filter(r => r.state === state).length;
   const ref = (name: string) => { try { return readRef(name); } catch { return null; } };
   const main = ref("refs/heads/main"), remote = ref("refs/remotes/origin/main");
+  const startFailure = pid === null ? queue.startFailure() : null;
   return {
     version: 2, kind: "landing", at: new Date(now).toISOString(),
     service: { running: pid !== null, pid, unit: SERVICE_UNIT, state: s.state, since: s.since ?? s.at, message: s.message ?? null,run:s.run??null },
+    ...(startFailure && { startFailure }),
     checking: checking && { ...change(checking), phase: checking.phase ?? null, base: checking.base ?? null, tip: checking.tip ?? null, run: checking.run ?? null,
       started_at: checking.started_at, seconds: Math.round((now - Date.parse(checking.started_at)) / 1000) },
     waiting,
@@ -90,6 +93,7 @@ const minutes = (seconds: number) => `${(seconds / 60).toFixed(1)} min`;
 /** The landing part of the text `status`, from the same model `--json` prints. */
 export function statusText(m: LandingStatus): string {
   const lines = [`service: ${m.service.running ? `draining (process ${m.service.pid}, unit ${m.service.unit})` : "not running"}; ${m.service.state} since ${m.service.since}${m.service.message ? `: ${m.service.message}` : ""}`];
+  if (m.startFailure) lines.push(`  ${describeStartFailure(m.startFailure)}`);
   const c = m.checking;
   if (c) lines.push(`checking: ${c.id} ${c.branch ?? "(no branch)"} ${c.phase ?? ""}${c.tip ? ` as ${short(c.tip)}` : ""}${c.run ? `, logs ${c.run}` : ""}`);
   lines.push(`waiting (${m.waiting.length}):${m.waiting.length ? "" : " none"}`);
