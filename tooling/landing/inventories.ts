@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { checkedInventoryOutput, inventoryDigest, type InventoryPolicy } from "../gate/landing-inventory-output.ts";
 import { TYPE_PROJECTS, typeProjectName } from "../gate/tooling-type-projects.ts";
 import { parseDiagnosticRecord, serializeDiagnosticRecord } from "../gate/tooling-type-records.ts";
-import { checkTypeInventory, checkTypeProjects } from "../gate/tooling-types.ts";
+import { checkTypeInventory, checkTypeProjects } from "../gate/tooling-type-checker.ts";
 import { changedPaths, committedInventory, commitMessage, commitParents, fullCheckOwns, INVENTORY_PATHS, inventoryCommit,
   isAncestor, revParse, type Git } from "./git.ts";
 import type { Entry } from "./queue.ts";
@@ -46,7 +46,8 @@ export function landingInventoryPolicy(git: Git, base: string, entry?: Entry): I
   return { baseline: { "tooling-types": baseline }, pendingTypes, emit: entry !== undefined };
 }
 
-/** Use this checker's project registry against the historical root's inputs. */
+/** Use the installed checker's registry for both historical roots.
+ * The project paths in that registry resolve inside the supplied root. */
 export function observeToolingTypes(root: string): string {
   const definitions = TYPE_PROJECTS.filter(project => lstatSync(join(root, typeProjectName(project)), { throwIfNoEntry: false }) !== undefined);
   const observation = checkTypeInventory(checkTypeProjects(root, definitions), { version: 2, projects: {} }, [], true);

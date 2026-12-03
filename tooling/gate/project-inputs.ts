@@ -30,6 +30,28 @@ export type ProjectInputs={configs:string[];roots:string[];modules:{path:string;
 /** The Program's own external-library classification, named by its resolved
  * package identity where an import supplies one, else its package directory. */
 export type InstallationReach={reason:string;packages:{package:string;file:string}[]};
+
+type ProjectTransaction = {
+  filesystem: OracleFilesystem;
+  configs: Set<string>;
+  generated: ReturnType<typeof prepareGeneratedProject>[];
+  configEntries: Set<string> | null;
+  referenceEntries: ReadonlySet<string> | null;
+  matchingEntries: Set<string>;
+  ordinaryEntries: Set<string>;
+};
+
+// An automatic-type lookup can reuse a reference glob's directory listing.
+// The compiler's cache may report only the earlier filesystem callback.
+function wildcardTypeRoots(options:import('typescript/sync').RawCompilerOptions,cwd:string):Set<string>{
+  if(!options.types?.includes('*'))return new Set();
+  if(options.typeRoots)return new Set(options.typeRoots.map(path=>resolve(cwd,path)));
+  const roots=new Set<string>();
+  for(let directory=options.configFilePath?dirname(options.configFilePath):cwd;;directory=dirname(directory)){
+    roots.add(join(directory,'node_modules','@types'));
+    if(dirname(directory)===directory)return roots;
+  }
+}
 /** One graph owns one lazy SDK process. Every read still constructs a fresh
  * Program and filesystem transaction; no result or observation is cached.
  * `corpus` is a selector's policy for compiled-program reads
@@ -38,7 +60,7 @@ export type InstallationReach={reason:string;packages:{package:string;file:strin
 export function projectInputOwner(source:string,installed?:()=>Capture,generatedTemporaryParent?:string,dependencyCatalog:DependencyCatalogTrust|null=null,corpus?:CorpusProjects){
   const require=createRequire(import.meta.url);
   let api:import('typescript/sync').API|undefined,closed=false;
-  let active:{filesystem:OracleFilesystem;configs:Set<string>;readingConfig:boolean;generated:ReturnType<typeof prepareGeneratedProject>[];matchingEntries:Set<string>;ordinaryEntries:Set<string>} |undefined;
+  let active:ProjectTransaction|undefined;
   const state=()=>{if(!active)throw Error('project input API has no active filesystem transaction');return active;};
   const owned=(path:string):string=>{
     const name=relative(source,path);
@@ -52,13 +74,19 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
     return api=new API({cwd:source,fs:{
       directoryExists:path=>state().filesystem.directoryExists(path),fileExists:path=>state().filesystem.fileExists(path),
       getAccessibleEntries:path=>{
-        const transaction=state();(transaction.readingConfig?transaction.matchingEntries:transaction.ordinaryEntries).add(path);
+        const transaction=state();
+        if(transaction.configEntries){
+          transaction.configEntries.add(path);
+          transaction.matchingEntries.add(path);
+        }else if(!transaction.referenceEntries?.has(path)){
+          transaction.ordinaryEntries.add(path);
+        }
         return {...transaction.filesystem.getAccessibleEntries(path),symlinks:undefined};
       },
       realpath:path=>state().filesystem.realpath(path),stat:path=>state().filesystem.stat(path),writeFile:serverFS.error,removeFile:serverFS.error,
       readFile(path){
         const transaction=state(),bytes=transaction.filesystem.readFile(path);
-        if(transaction.readingConfig&&bytes!==null&&!path.split(sep).includes('node_modules')&&!transaction.generated.some(row=>row.config===path))transaction.configs.add(owned(path));
+        if(transaction.configEntries&&bytes!==null&&!path.split(sep).includes('node_modules')&&!transaction.generated.some(row=>row.config===path))transaction.configs.add(owned(path));
         return bytes??undefined;
       },
     }});
@@ -76,11 +104,11 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
     };
     let programContext:ProjectProgramProvenance|undefined;
     const hostContexts=new Map<string,Set<ProjectProgramProvenance>>();
-    const transaction={filesystem:new OracleFilesystem(observation=>{
+    const transaction:ProjectTransaction={filesystem:new OracleFilesystem(observation=>{
       if(!programContext||!projectAncestorAbsence(source,observation))return;
       const key=JSON.stringify([observation.kind,observation.path]),contexts=hostContexts.get(key)??new Set();
       contexts.add(programContext);hostContexts.set(key,contexts);
-    }),configs:new Set<string>(),readingConfig:false,generated:[] as ReturnType<typeof prepareGeneratedProject>[],matchingEntries:new Set<string>(),ordinaryEntries:new Set<string>()};active=transaction;
+    }),configs:new Set(),configEntries:null,referenceEntries:null,generated:[],matchingEntries:new Set(),ordinaryEntries:new Set()};active=transaction;
     const matches:ProjectMatch[]=[];
     const {filesystem,configs}=transaction,roots=new Set<string>(),modules=new Map<string,Set<string>>();
     const externalFiles=new Map<string,string>(),externalPackages=new Map<string,string>();
@@ -91,6 +119,45 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
       const dependencies=projectDependencies(source,dependencyCatalog);
       const api=acquire(),ast=require('typescript/ast') as typeof import('typescript/ast');
       const projects = new Set<string>();
+      const acquired = new Map<string,{parsed:ReturnType<typeof api.parseConfigFile>;entries:Set<string>;references:string[]}>();
+      function acquireConfig(project:string){
+        const existing=acquired.get(project);
+        if(existing)return existing;
+        const entries=new Set<string>();
+        transaction.configEntries=entries;
+        let parsed:ReturnType<typeof api.parseConfigFile>;
+        try{parsed=api.parseConfigFile(project);}finally{transaction.configEntries=null;}
+        if(policy){
+          for(const file of parsed.fileNames)region(file,'includes');
+          for(const reference of parsed.projectReferences??[])region(reference.path,'references');
+          const options=parsed.options as {baseUrl?:unknown;typeRoots?:unknown;rootDir?:unknown;rootDirs?:unknown;paths?:unknown};
+          const directory=dirname(project),base=typeof options.baseUrl==='string'?resolve(directory,options.baseUrl):directory;
+          for(const root of [options.baseUrl,options.rootDir,...(Array.isArray(options.typeRoots)?options.typeRoots:[]),...(Array.isArray(options.rootDirs)?options.rootDirs:[])])
+            if(typeof root==='string')region(resolve(directory,root),'resolves modules under');
+          // A mapping's target resolves under its directory before the first wildcard.
+          for(const targets of Object.values(options.paths&&typeof options.paths==='object'?options.paths as Record<string,unknown>:{}))
+            for(const target of Array.isArray(targets)?targets:[])if(typeof target==='string')region(resolve(base,target.split('*')[0]!),'maps modules to');
+        }
+        const references=(parsed.projectReferences??[]).map(reference=>
+          filesystem.runtimeKind(reference.path)==='directory'?join(reference.path,'tsconfig.json'):reference.path);
+        const config={parsed,entries,references};
+        acquired.set(project,config);
+        return config;
+      }
+      function referencedEntries(project:string):Set<string>{
+        const entries=new Set<string>(),seen=new Set([project]);
+        const visit=(references:readonly string[])=>{
+          for(const reference of references){
+            if(seen.has(reference))continue;
+            seen.add(reference);
+            const config=acquireConfig(reference);
+            for(const path of config.entries)entries.add(path);
+            visit(config.references);
+          }
+        };
+        visit(acquireConfig(project).references);
+        return entries;
+      }
       function compile(parsed:ReturnType<typeof api.parseConfigFile>,selected:readonly string[],description:string,request:ProjectRequest):void {
         if (parsed.errors.length) throw new Error("compiled input cannot be parsed: " + description + "\n" +
           parsed.errors.map(error => `TS${error.code}: ${error.text}`).join("\n"));
@@ -99,6 +166,12 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
         // package goal, type attributes, ambient roots and actual resolved edges.
         // Installed SDK facts are retained below as a separate authenticated capability.
         const provenance:ProjectProgramProvenance={request:structuredClone(request),config:transaction.generated.some(row=>row.config===description)?request.path:owned(description),imports:[],types:[...(parsed.options.types??[])]};
+        // createProgram opens the reachable reference configs again. Their
+        // already observed glob directories keep the config acquisition role.
+        const references=referencedEntries(description);
+        const typeRoots=selected.length?wildcardTypeRoots(parsed.options,source):new Set<string>();
+        for(const path of typeRoots)if(references.has(path))transaction.ordinaryEntries.add(path);
+        transaction.referenceEntries=references;
         programContext=provenance;
         let program:ReturnType<typeof api.createProgram>|undefined;
         try{
@@ -134,32 +207,20 @@ export function projectInputOwner(source:string,installed?:()=>Capture,generated
               if(program.getSourceFile(target))edges.add(owned(target));
             }
           }
-        }finally{try{program?.dispose();}finally{programContext=undefined;}}
+        }finally{
+          try{program?.dispose();}
+          finally{programContext=undefined;transaction.referenceEntries=null;}
+        }
       }
       function add(project: string,request:ProjectRequest): void {
         if (projects.has(project)) return;
         projects.add(project); if(!transaction.generated.some(row=>row.config===project))configs.add(owned(project));
-        let parsed:ReturnType<typeof api.parseConfigFile>;
-        transaction.readingConfig=true;try{parsed=api.parseConfigFile(project);}finally{transaction.readingConfig=false;}
+        const {parsed,references}=acquireConfig(project);
         const generated=transaction.generated.find(row=>row.config===project);
         matches.push(projectMatch(source,generated?request:{kind:'config',path:owned(project)},parsed.fileNames));
-        if(policy){
-          for(const file of parsed.fileNames)region(file,'includes');
-          for(const reference of parsed.projectReferences??[])region(reference.path,'references');
-          const options=parsed.options as {baseUrl?:unknown;typeRoots?:unknown;rootDir?:unknown;rootDirs?:unknown;paths?:unknown};
-          const directory=dirname(project),base=typeof options.baseUrl==='string'?resolve(directory,options.baseUrl):directory;
-          for(const root of [options.baseUrl,options.rootDir,...(Array.isArray(options.typeRoots)?options.typeRoots:[]),...(Array.isArray(options.rootDirs)?options.rootDirs:[])])
-            if(typeof root==='string')region(resolve(directory,root),'resolves modules under');
-          // A mapping's target resolves under its directory before the first wildcard.
-          for(const targets of Object.values(options.paths&&typeof options.paths==='object'?options.paths as Record<string,unknown>:{}))
-            for(const target of Array.isArray(targets)?targets:[])if(typeof target==='string')region(resolve(base,target.split('*')[0]!),'maps modules to');
-        }
         if(policy==='declared')for(const file of parsed.fileNames)roots.add(owned(file));
         else compile(parsed,parsed.fileNames,project,request);
-        for (const reference of parsed.projectReferences ?? []) {
-          const path = filesystem.runtimeKind(reference.path)==='directory' ? join(reference.path, "tsconfig.json") : reference.path;
-          add(path,request);
-        }
+        for(const reference of references)add(reference,request);
       }
       for(const entry of entries){
         const path=resolve(source,entry.path);owned(path);

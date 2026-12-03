@@ -1,0 +1,41 @@
+{
+  "compilerOptions": { "types": [] },
+  "files": [],
+  "references": [
+    {
+      "path": "../tsconfig.json",
+      "policy": "tooling",
+      "population": [{ "directory": "tooling", "recursive": true }]
+    },
+    {
+      "path": "../../runtime/node/tsconfig.bindings.json",
+      "policy": "javascript",
+      "population": [{ "directory": "runtime/node", "member": "bindings.node.mjs", "recursive": true }]
+    },
+    {
+      "path": "../../runtime/web-platform/test/wpt/tsconfig.json",
+      "policy": "product",
+      "population": [{ "directory": "runtime/web-platform/test/wpt", "recursive": true }]
+    },
+    {
+      "path": "../conformance/ecmascript/icu-compiled/tsconfig.c.json",
+      "policy": "product",
+      "population": [{ "directory": "runtime/ecmascript/providers/icu/c" }]
+    },
+    {
+      "path": "../conformance/ecmascript/icu-compiled/tsconfig.jvm.json",
+      "policy": "product",
+      "population": [{ "directory": "runtime/ecmascript/providers/icu/java", "recursive": true }]
+    },
+    {
+      "path": "../../compiler/codegen/jvm/tsconfig.json",
+      "policy": "product",
+      "population": [{ "directory": "compiler/codegen/jvm" }]
+    },
+    {
+      "path": "../differential/runtime-paths/tsconfig.json",
+      "policy": "product",
+      "population": [{ "directory": "tooling/differential/runtime-paths" }]
+    }
+  ]
+}

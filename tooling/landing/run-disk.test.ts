@@ -65,25 +65,26 @@ test("the real tooling-types gate rejects a forged baseline and publishes the em
   const stub = join(f.own, "fixture-all.sh"), nodePin = join(f.tree, ".tool-versions");
   renameSync(runner, stub);
   renameSync(nodePin, join(f.own, "fixture-node-pin"));
-  const registry = "tooling/gate/tooling-type-projects.ts";
-  const registrySource = readFileSync(fileInput(new URL("../gate/tooling-type-projects.ts", import.meta.url)), "utf8");
-  const api = new API({ cwd: f.tree }), syntax = api.createSourceFile(join(f.tree, registry), registrySource);
-  const declarations = new SourceFacts(registry, registrySource, syntax.sourceFile).moduleDeclarations();
+  const checker = "tooling/gate/tooling-types.ts";
+  const checkerSource = readFileSync(fileInput(new URL("../gate/tooling-types.ts", import.meta.url)), "utf8");
+  const api = new API({ cwd: f.tree }), syntax = api.createSourceFile(join(f.tree, checker), checkerSource);
+  const declarations = new SourceFacts(checker, checkerSource, syntax.sourceFile).moduleDeclarations();
   syntax.dispose();
   api.close();
   // The fixture supplies its own strict Program. Its copied runtime modules
   // still come from the production entry's parsed import and data graph.
-  const registryImports = { ...declarations, assets: declarations.assets.filter(asset => asset.kind !== "project-config") };
+  const checkerInputs = { ...declarations, assets: declarations.assets.filter(asset => asset.kind !== "project-config") };
   copyModuleClosure([{ kind: "file", url: fileInput(new URL("../gate/all.sh", import.meta.url)) },
-    { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) }, "tooling/gate/tooling-types.ts"],
-  f.tree, { declarations: new Map([[registry, registryImports]]) });
+    { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) }, checker],
+  f.tree, { declarations: new Map([[checker, checkerInputs]]) });
   const real = join(gate, "inventory-all.sh");
   renameSync(runner, real);
   renameSync(stub, runner);
   f.control("tooling-types", `exec sh ${JSON.stringify(real)} --call tooling-types`);
-  const projects = join(f.tree, registry);
-  const privateRegistry = replaceOnce(readFileSync(projects, "utf8"), "directory:'tooling',recursive:true", "directory:'fixture-types',recursive:true");
-  writeFileSync(projects, replaceOnce(privateRegistry, "];\n\nexport const typeProjectName", "].slice(0,1) as readonly TypeProject[];\n\nexport const typeProjectName"));
+  const registry = join(gate, "tsconfig.tooling-types.json");
+  const solution = JSON.parse(readFileSync(registry, "utf8"));
+  solution.references = [{ ...solution.references[0], population: [{ directory: "fixture-types", recursive: true }] }];
+  writeFileSync(registry, JSON.stringify(solution));
   const module = "fixture-types/subject.ts";
   mkdirSync(join(f.tree, "fixture-types"));
   writeFileSync(join(f.tree, TOOLING_PROJECT), JSON.stringify({ extends: "../tsconfig.base.json", compilerOptions: {

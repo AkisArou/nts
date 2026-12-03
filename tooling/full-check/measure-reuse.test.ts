@@ -88,18 +88,18 @@ test("a pinned core gives its census policy to gate-inputs and checks the publis
   const bin = join(installations, process.versions.node, "bin");
   mkdirSync(bin, { recursive: true });
   symlinkSync(process.execPath, join(bin, "node"));
-  const registry = "tooling/gate/tooling-type-projects.ts";
-  const registrySource = readFileSync(fileInput(new URL("../gate/tooling-type-projects.ts", import.meta.url)), "utf8");
+  const checker = "tooling/gate/tooling-types.ts";
+  const checkerSource = readFileSync(fileInput(new URL("../gate/tooling-types.ts", import.meta.url)), "utf8");
   const api = new API({ cwd: repo.root });
-  const syntax = api.createSourceFile(join(repo.root, registry), registrySource);
-  const declarations = new SourceFacts(registry, registrySource, syntax.sourceFile).moduleDeclarations();
+  const syntax = api.createSourceFile(join(repo.root, checker), checkerSource);
+  const declarations = new SourceFacts(checker, checkerSource, syntax.sourceFile).moduleDeclarations();
   syntax.dispose();
   api.close();
   // Keep the production checker and give it a single, private strict project.
-  const registryImports = { ...declarations, assets: declarations.assets.filter(asset => asset.kind !== "project-config") };
+  const checkerInputs = { ...declarations, assets: declarations.assets.filter(asset => asset.kind !== "project-config") };
   copyModuleClosure([
-    "tooling/gate/tooling-types.ts", { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) },
-  ], repo.root, { declarations: new Map([[registry, registryImports]]) });
+    checker, { kind: "file", url: fileInput(new URL("../../tsconfig.base.json", import.meta.url)) },
+  ], repo.root, { declarations: new Map([[checker, checkerInputs]]) });
   candidateEnvironmentFixture(repo.root);
   mkdirSync(join(paths.tree, "node_modules"), { recursive: true });
   symlinkSync(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), join(paths.tree, "node_modules/typescript"));
@@ -110,10 +110,12 @@ test("a pinned core gives its census policy to gate-inputs and checks the publis
   const record = serializeDiagnosticRecord({ version: 2, projects: {
     [TOOLING_PROJECT]: { modules: [module], counts: {}, source: "sha256:" + "a".repeat(64) },
   } });
-  const privateRegistry = replaceOnce(registrySource, "directory:'tooling',recursive:true", "directory:'fixture-types',recursive:true");
+  const registry = "tooling/gate/tsconfig.tooling-types.json";
+  const solution = JSON.parse(readFileSync(join(repo.root, registry), "utf8"));
+  solution.references = [{ ...solution.references[0], population: [{ directory: "fixture-types", recursive: true }] }];
   const clean = repo.commit({
     "tooling/gate/pinned.sh": PINNED_FIXTURE,
-    [registry]: replaceOnce(privateRegistry, "];\n\nexport const typeProjectName", "].slice(0,1) as readonly TypeProject[];\n\nexport const typeProjectName"),
+    [registry]: JSON.stringify(solution),
     [TOOLING_PROJECT]: JSON.stringify({ extends: "../tsconfig.base.json", compilerOptions: {
       rootDir: "..", types: [], allowJs: true, checkJs: true, composite: false, incremental: false, declaration: false,
       declarationMap: false, emitDeclarationOnly: false, noEmit: true,

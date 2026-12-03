@@ -1,23 +1,21 @@
-// Project declarations and pending discovery have no checker execution dependency.
+// The checker's registry is shared by checkout and historical-root checks.
 import {existsSync,readFileSync,lstatSync} from 'node:fs';
 import {join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {projectConfig,moduleMembers,type ProjectConfig} from './reader-inputs/main.ts';
+import {fileInput} from './reader-inputs/main.ts';
 import {TOOLING_DIAGNOSTICS,parseDiagnosticRecord,type DiagnosticRecord} from './tooling-type-records.ts';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
-export type TypeProject={project:ProjectConfig;policy:'tooling'|'product'|'javascript';population:{directory:string;member?:string;recursive?:boolean}[]};
-export const NODE_BINDINGS=moduleMembers(new URL('../../runtime/node/',import.meta.url),'bindings.node.mjs');
-export const TYPE_PROJECTS:readonly TypeProject[]=[
-  {project:projectConfig(new URL('../tsconfig.json',import.meta.url),'type-check'),policy:'tooling',population:[{directory:'tooling',recursive:true}]},
-  {project:projectConfig(new URL('../../runtime/node/tsconfig.bindings.json',import.meta.url),'type-check'),policy:'javascript',population:[{directory:relative(ROOT,fileURLToPath(NODE_BINDINGS.url)).split(sep).join('/'),member:NODE_BINDINGS.member,recursive:true}]},
-  {project:projectConfig(new URL('../../runtime/web-platform/test/wpt/tsconfig.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'runtime/web-platform/test/wpt',recursive:true}]},
-  {project:projectConfig(new URL('../conformance/ecmascript/icu-compiled/tsconfig.c.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'runtime/ecmascript/providers/icu/c'}]},
-  {project:projectConfig(new URL('../conformance/ecmascript/icu-compiled/tsconfig.jvm.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'runtime/ecmascript/providers/icu/java',recursive:true}]},
-  {project:projectConfig(new URL('../../compiler/codegen/jvm/tsconfig.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'compiler/codegen/jvm'}]},
-  {project:projectConfig(new URL('../differential/runtime-paths/tsconfig.json',import.meta.url),'type-check'),policy:'product',population:[{directory:'tooling/differential/runtime-paths'}]},
-];
+export const TYPE_PROJECT_REGISTRY = fileInput(new URL('./tsconfig.tooling-types.json', import.meta.url));
+export type TypeProject={config:string;policy:'tooling'|'product'|'javascript';population:{directory:string;member?:string;recursive?:boolean}[]};
+type ProjectReference = Omit<TypeProject, 'config'> & { path: string };
+const { references } = JSON.parse(readFileSync(TYPE_PROJECT_REGISTRY, 'utf8')) as { references: ProjectReference[] };
+export const TYPE_PROJECTS: readonly TypeProject[] = references.map(({ path, policy, population }) => ({
+  config: relative(ROOT, fileURLToPath(new URL(path, TYPE_PROJECT_REGISTRY))).split(sep).join('/'),
+  policy,
+  population,
+}));
 
-export const typeProjectName=(definition:TypeProject)=>relative(ROOT,fileURLToPath(definition.project.url)).split(sep).join('/');
+export const typeProjectName=(definition:TypeProject)=>definition.config;
 /** Only the owner observing no directory entry can discharge a lost inventory member. */
 export function absentTypeModules(root:string,actual:readonly string[],previous:readonly string[]):ReadonlySet<string>{
   const present=new Set(actual),absent=new Set<string>();

@@ -32,6 +32,89 @@ test('matching never narrows the same directory ordinary traversal in either acq
   }}finally{owner.close();}
 });
 
+for (const files of [[], ['main.ts']]) {
+  test(`reference glob reads stay matching-only with ${files.length ? 'source roots' : 'an empty solution'}`, t => {
+    const root = testScratch(t, 'reference-matching');
+    const put = (path: string, text: string) => writeFileSync(join(root, path), text);
+    mkdirSync(join(root, 'ref/deep'), { recursive: true });
+    mkdirSync(join(root, 'outside'));
+    put('tsconfig.json', JSON.stringify({
+      compilerOptions: { types: [], module: 'esnext', moduleResolution: 'bundler' },
+      files, references: [{ path: './ref/tsconfig.json' }],
+    }));
+    put('ref/tsconfig.json', JSON.stringify({
+      compilerOptions: { types: [], composite: true },
+      include: ['input*.ts'], exclude: ['input-excluded.ts'], references: [{ path: './deep/tsconfig.json' }],
+    }));
+    put('ref/deep/tsconfig.json', '{"compilerOptions":{"types":[],"composite":true},"include":["*.ts"]}');
+    put('ref/input.ts', 'export const input = 1;');
+    put('ref/deep/source.ts', 'export {};');
+    put('main.ts', "import { input } from './ref/input'; import './ref/missing'; export const value = input;");
+    put('outside/note.txt', 'module data');
+    const reader = 'outside-reader.ts';
+    put(reader, "import {readdirSync} from 'node:fs'; export const names=readdirSync(new URL('./outside/',import.meta.url));");
+    const graph = moduleGraph({ sourceRoot: root, declarations: new Map([[reader, {
+      imports: [], assets: [{ kind: 'conservative', path: './outside/' }],
+    }]]) });
+    try {
+      const entry = projectConfig(pathToFileURL(join(root, 'tsconfig.json')), 'type-check');
+      const before = graph.describe([entry, reader]);
+      for (const dir of ['ref', 'ref/deep']) {
+        assert.ok(before.observations.some(row => row.observation.kind === 'entries' &&
+          row.observation.path === join(root, dir) && row.observationOnly), dir);
+      }
+      assert.ok(before.files.includes('ref/input.ts'));
+      assert.ok(before.files.includes('ref/deep/source.ts'));
+      const affected = readerObservationIndex(root, before.observations, before.files);
+      const outside = before.observations.find(row => row.observation.kind === 'runtimeEntries' &&
+        row.observation.path === join(root, 'outside'));
+      assert.ok(outside && !outside.observationOnly);
+      assert.ok(affected.affected([{ path: 'outside/added.txt', added: true }]).has(outside));
+
+      if (files.length) {
+        const inputs = projectInputs([{ kind: 'config', path: 'tsconfig.json' }], root);
+        assert.deepEqual(inputs.modules.find(row => row.path === 'main.ts')?.imports, ['ref/input.ts']);
+        const failed = before.observations.find(row => row.observation.kind === 'fileExists' &&
+          row.observation.path === join(root, 'ref/missing.ts') && row.observation.value === false);
+        assert.ok(failed && !failed.observationOnly);
+        assert.ok(affected.affected([{ path: 'ref/missing.ts', added: true }]).has(failed));
+      }
+
+      for (const path of ['ref/input-new.ts', 'ref/input-excluded.ts', 'ref/other.ts', 'ref/missing.ts'])
+        put(path, 'export {};');
+      const after = graph.describe([entry, reader]);
+      assert.ok(after.files.includes('ref/input-new.ts'));
+      assert.equal(after.files.includes('ref/missing.ts'), files.length > 0);
+      for (const path of ['ref/input-excluded.ts', 'ref/other.ts']) {
+        assert.ok(!after.files.includes(path), path);
+        assert.equal(affected.affected([{ path, added: true }]).size, 0, path);
+      }
+    } finally { graph.close(); }
+  });
+}
+
+test('a project can reuse a glob listing for ordinary wildcard type discovery', t => {
+  const root = testScratch(t, 'reference-type-roots');
+  mkdirSync(join(root, 'ref/ambient'), { recursive: true });
+  writeFileSync(join(root, 'ref/ambient/index.d.ts'), 'declare const ambientValue: number;');
+  writeFileSync(join(root, 'ref/input.ts'), 'export {};');
+  writeFileSync(join(root, 'main.ts'), 'export const value = ambientValue;');
+  writeFileSync(join(root, 'ref/tsconfig.json'), '{"compilerOptions":{"types":[],"composite":true},"include":["*.ts"]}');
+  for (const references of [[], [{ path: './ref/tsconfig.json' }]]) {
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { types: ['*'], typeRoots: ['./ref'] }, files: ['main.ts'], references,
+    }));
+    const entries = [{ kind: 'config' as const, path: 'tsconfig.json' }];
+    // In the first arm the matching config is a separate entry, outside the
+    // Program's reference graph, even though both read the same directory.
+    if (!references.length) entries.unshift({ kind: 'config', path: 'ref/tsconfig.json' });
+    const inputs = projectInputs(entries, root);
+    assert.ok(inputs.modules.some(row => row.path === 'ref/ambient/index.d.ts'));
+    const listing = inputs.readerInputs.find(row => row.observation.kind === 'entries' && row.observation.path === join(root, 'ref'));
+    assert.ok(listing && !listing.observationOnly);
+  }
+});
+
 test('compiled Programs retain the emitter nearest-config probes while type checks keep the declared config',t=>{
   const root=testScratch(t,'project-nearest-owner');mkdirSync(join(root,'src'));
   writeFileSync(join(root,'package.json'),'{"type":"module"}');writeFileSync(join(root,'tsconfig.json'),'{"compilerOptions":{"types":[]},"include":["src/*.ts"]}');

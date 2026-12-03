@@ -6,6 +6,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assertLandingEnvironment } from "../gate/canonical-environment.ts";
 import { unionChecks } from "../gate/checks.ts";
+import { moduleClosure } from "../gate/module-closure.ts";
+import { gateSteps, owed, toolingOwed } from "../gate/owed.mjs";
+import { rustSelectorTrust } from "../gate/rust-selector-selection.ts";
 import { deferredSteps, describeSelection, landingSelection, machineBudget, owedToolingScope, readToolingSlow, toolingScope, type Table } from "./selection.ts";
 
 const budget = machineBudget(32);
@@ -68,4 +71,29 @@ test("endpoint scopes union by line, and either endpoint's whole suite is the wh
   assert.equal(unionChecks(a, b).tooling, "tooling/b.test.ts\ntooling/c.test.ts\ntooling/new folder/a.test.ts");
   assert.equal(unionChecks(a, { ...b, tooling: null }).tooling, null);
   assert.equal(unionChecks(a, { steps: ["old-paths"], interop: null }).tooling, a.tooling, "an endpoint that owes no tooling leaves the other's scope");
+});
+
+test("the historical checker and registry reach their readers without widening tooling leaves", () => {
+  const checker = "tooling/gate/tooling-type-checker.ts";
+  const registry = "tooling/gate/tsconfig.tooling-types.json";
+  const inputs = moduleClosure([checker]);
+  assert.ok(inputs.includes(registry));
+  assert.ok(!inputs.includes("tooling/tsconfig.json"));
+
+  const options = { ...rustSelectorTrust(process.cwd()), corpusProjects: "declared" as const };
+  const selectPath = (path: string) => owed([{ path, added: false }], options);
+  for (const path of [registry, checker]) {
+    const rules = selectPath(path);
+    assert.ok(gateSteps(rules).includes("tooling-types"), path);
+    const files = toolingOwed(rules);
+    assert.ok(Array.isArray(files) && files.includes("tooling/landing/inventories.test.ts"), path);
+  }
+  const leaf = "tooling/gate/rank-slice-writers.ts";
+  const rules = selectPath(leaf);
+  const steps = gateSteps(rules);
+  assert.ok(steps.includes("tooling-types"), leaf);
+  assert.ok(!steps.includes("services-smoke"), leaf);
+  const files = toolingOwed(rules);
+  assert.ok(Array.isArray(files) && files.includes("tooling/gate/rank-slice-writers.test.ts"), leaf);
+  assert.ok(!files.includes("tooling/gate/state-version.test.ts"), leaf);
 });
