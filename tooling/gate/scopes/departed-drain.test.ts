@@ -117,7 +117,7 @@ cat <<'NAMES'
 ${listed.stdout.trim()}
 NAMES
 else
-  ${arm === "running" ? `: > '${join(own, "running")}'; exec sleep 600` : "exit 0"}
+  ${arm === "running" ? `: > '${join(own, "running")}'; exec tail -f /dev/null` : "exit 0"}
 fi
 `);
   const launcher = { ...fixtureEnvironment(t), HOME: home };
