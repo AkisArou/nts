@@ -64,6 +64,7 @@ impl FuncBuilder<'_> {
         };
         let (tag, template) = (*tag, *template);
         self.check_value_identity(tag)?;
+        self.a_raising_body_carries_this_call(id)?;
         let bare = self.through_assertions(tag);
         let computed = self
             .value_receiver_chain(bare)
@@ -73,15 +74,35 @@ impl FuncBuilder<'_> {
         } else {
             tag
         };
-        let computed_declaration = if computed {
-            Some(self.read_computed_tag(tag)?)
+        let computed_declaration = if computed
+            && self.ambient_member_kind(bare)
+                == Some(nts_semantic_schema::AmbientMemberKind::Namespace)
+        {
+            Some(self.read_computed_tag(bare)?)
+        } else if computed && let Some(symbol) = self.namespace_export_symbol(bare) {
+            let checked_qualification = self.namespace_qualification_has_ambient_key(bare);
+            self.check_class_binding(bare)?;
+            if !checked_qualification {
+                let chain: Vec<_> = self.value_receiver_chain(bare).collect();
+                for access in chain.into_iter().rev() {
+                    self.evaluate_selected_member_key(access)?;
+                }
+            }
+            Some(self.referenced_declaration(symbol))
+        } else if computed {
+            let value = self.lower_expression(bare)?;
+            let receiver = self.read_from.get(&bare).copied();
+            if receiver.is_none() {
+                self.check_this_is_passed(id)?;
+            }
+            let arguments = self.template_arguments(id, template)?;
+            return self.call_through_closure_values(id, bare, value, receiver, &arguments);
         } else {
             None
         };
         if !computed && self.ambient_member_kind(bare).is_some() {
             self.check_class_binding(bare)?;
         }
-        self.a_raising_body_carries_this_call(id)?;
         let target = self
             .snapshot
             .call_targets
@@ -108,6 +129,19 @@ impl FuncBuilder<'_> {
                 )
             })?;
 
+        let arguments = self.template_arguments(id, template)?;
+        let args = self.lower_argument_values(id, &arguments, None, None)?;
+        let name = self.emitted_callee_name(Some(declaration), tag)?;
+        let specialization = self.calls.suffix(id).map_or("", String::as_str);
+        let name = format!("{name}{specialization}{}", self.raising_suffix_of(id));
+        self.push_call(id, Callee::Direct(name), args, Some(declaration), None)
+    }
+
+    fn template_arguments(
+        &mut self,
+        id: NodeId,
+        template: NodeId,
+    ) -> Result<Vec<Argument>, Diagnostic> {
         let (pieces, substitutions) = self.template_parts(template)?;
 
         let origin = self.origin(id);
@@ -120,17 +154,12 @@ impl FuncBuilder<'_> {
             origin,
         );
 
-        let arguments: Vec<Argument> = std::iter::once(Argument {
+        Ok(std::iter::once(Argument {
             node: template,
             value: Some(strings),
         })
         .chain(substitutions.into_iter().map(Argument::expression))
-        .collect();
-        let args = self.lower_argument_values(id, &arguments, None, None)?;
-        let name = self.emitted_callee_name(Some(declaration), tag)?;
-        let specialization = self.calls.suffix(id).map_or("", String::as_str);
-        let name = format!("{name}{specialization}{}", self.raising_suffix_of(id));
-        self.push_call(id, Callee::Direct(name), args, Some(declaration), None)
+        .collect())
     }
 
     pub(super) fn lower_template(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {

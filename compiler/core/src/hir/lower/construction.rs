@@ -191,7 +191,7 @@ impl FuncBuilder<'_> {
 
     /// A named namespace provides its export directly. A structural namespace
     /// type on an arbitrary expression does not establish that identity.
-    fn namespace_export_symbol(&self, access: NodeId) -> Option<SymbolId> {
+    pub(super) fn namespace_export_symbol(&self, access: NodeId) -> Option<SymbolId> {
         if let Some(member) = self.snapshot.ambient_members.get(&access) {
             return (member.kind == AmbientMemberKind::Namespace)
                 .then_some(member.target)
@@ -1065,8 +1065,8 @@ impl FuncBuilder<'_> {
         self.read_constructor_binding(operand.at, &operand.reference)
     }
 
-    /// A tag with a computed qualification needs the same evaluated reference
-    /// as a qualified constructor. Its checked function comes after those reads.
+    /// An erased ambient namespace tag needs the same evaluated reference as
+    /// a qualified constructor. Its checked function comes after those reads.
     pub(super) fn read_computed_tag(&mut self, tag: NodeId) -> Result<Option<NodeId>, Diagnostic> {
         let operand = self.constructor_operand_reference(tag, "a computed template tag")?;
         self.read_ambient_constructor_operand(&operand)?;
