@@ -284,10 +284,15 @@ impl<'a> JvmProgram<'a> {
         };
         facts.bases = crate::hierarchy::Bases::new(&facts);
         facts.fields = crate::hierarchy::Fields::new(&facts);
-        facts.arrays = ArrayGrowthFacts::with_field_owners(program, |layout, field| {
-            let owner = crate::hierarchy::declares_field(&facts, &program.layouts[layout], field);
-            facts.index(owner).unwrap_or(layout)
-        });
+        facts.arrays = ArrayGrowthFacts::with_storage(
+            program,
+            |layout, field| {
+                let owner =
+                    crate::hierarchy::declares_field(&facts, &program.layouts[layout], field);
+                facts.index(owner).unwrap_or(layout)
+            },
+            crate::types::wrapper,
+        );
         facts.array_signatures = array_signatures(program, &facts.arrays, &facts.selectors);
         facts.array_fields =
             facts.array_field_storage(|layout, field| facts.arrays.field(layout, field));

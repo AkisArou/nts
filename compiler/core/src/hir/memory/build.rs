@@ -2665,6 +2665,7 @@ struct Builder<'p> {
     layouts: BTreeMap<super::super::TypeId, usize>,
     field_slots: Vec<Vec<Slot>>,
     array_field_owners: Option<Vec<Vec<usize>>>,
+    array_element_family: Option<fn(&HirType) -> Option<&'static str>>,
     field_loads: BTreeMap<Node, Vec<(usize, usize)>>,
     reference_layouts: Vec<bool>,
     components: Vec<usize>,
@@ -2789,7 +2790,11 @@ impl ArrayGrowthFacts {
     /// Analyse JVM arrays using the emitter's physical field identity. Core
     /// joins the observations before any constructor or accessor gets a row.
     #[must_use]
-    pub fn with_field_owners(program: &Program, owner: impl Fn(usize, usize) -> usize) -> Self {
+    pub fn with_storage(
+        program: &Program,
+        owner: impl Fn(usize, usize) -> usize,
+        element_family: fn(&HirType) -> Option<&'static str>,
+    ) -> Self {
         if !program
             .funcs
             .iter()
@@ -2799,6 +2804,7 @@ impl ArrayGrowthFacts {
             return Self::default();
         }
         let mut build = solved(program, Limits::default(), Purpose::ArrayLayout);
+        build.array_element_family = Some(element_family);
         build.array_field_owners = Some(
             program
                 .layouts
@@ -2922,16 +2928,8 @@ fn array_value_layout(
     outside: Option<&OutsideAnswer>,
     fields: Option<&BTreeMap<(usize, usize), ArrayGrowth>>,
 ) -> Option<ArrayGrowth> {
-    if outside.is_some()
-        && let Some(fields) = fields
-        && let Some(loads) = build.field_loads.get(&node)
-        && let Some(layout) = loads
-            .iter()
-            .filter_map(|field| fields.get(field).copied())
-            .reduce(ArrayGrowth::join)
-    {
-        return Some(layout);
-    }
+    // A field descriptor joins every instance of that field. The reader
+    // still uses the classes and outside origins reaching this value.
     let ordinary = build.graph.values[node]
         .objects
         .iter()
@@ -2946,16 +2944,15 @@ fn array_value_layout(
             .flatten()
             .filter_map(|object| match object {
                 OutsideObject::Published(object) => object_growth.get(object).copied(),
+                OutsideObject::Array(origin) if answer.resized_arrays.contains(origin) => {
+                    Some(ArrayGrowth::Growable)
+                }
                 OutsideObject::Array(origin) => match origin {
                     OutsideArray::Field(layout, at) if fields.is_some() => fields
                         .and_then(|fields| fields.get(&(*layout, *at)))
                         .copied(),
-                    OutsideArray::Field(..) if !answer.resized_arrays.contains(origin) => None,
-                    _ => Some(if answer.resized_arrays.contains(origin) {
-                        ArrayGrowth::Growable
-                    } else {
-                        ArrayGrowth::Fixed
-                    }),
+                    OutsideArray::Field(..) => None,
+                    OutsideArray::Input(_) => Some(ArrayGrowth::Fixed),
                 },
                 OutsideObject::Unknown => Some(ArrayGrowth::Mixed),
                 OutsideObject::Receiver(_) => None,
@@ -3212,7 +3209,7 @@ struct OutsideAliases<'a, 'p> {
     remaining: usize,
     demanded: BTreeSet<Node>,
     publications: BTreeSet<Object>,
-    arrays: BTreeSet<Object>,
+    arrays: BTreeMap<Option<&'static str>, BTreeSet<Object>>,
     layouts_by_type: BTreeMap<super::super::TypeId, Vec<usize>>,
     published_layouts: Vec<BTreeSet<Object>>,
     receivers: Vec<Vec<usize>>,
@@ -3237,7 +3234,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             remaining: budget,
             demanded: BTreeSet::new(),
             publications: result_publications(build),
-            arrays: BTreeSet::new(),
+            arrays: BTreeMap::new(),
             layouts_by_type: BTreeMap::new(),
             published_layouts: vec![BTreeSet::new(); build.program.layouts.len()],
             receivers: vec![Vec::new(); build.program.layouts.len()],
@@ -3442,8 +3439,15 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     }
                 }
             }
-            HirType::Managed(ManagedType::Array(_)) | HirType::Erased if published => {
-                self.arrays.insert(object);
+            HirType::Managed(ManagedType::Array(element)) if published => {
+                let family = self
+                    .build
+                    .array_element_family
+                    .and_then(|family| family(element));
+                self.arrays.entry(family).or_default().insert(object);
+            }
+            HirType::Erased if published => {
+                self.arrays.entry(None).or_default().insert(object);
             }
             _ => {}
         }
@@ -3476,9 +3480,16 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
                     pending.extend(&self.receivers[receiver]);
                 }
             }
-            Some(HirType::Managed(ManagedType::Array(_))) => {
+            Some(HirType::Managed(ManagedType::Array(element))) => {
                 self.insert(place, OutsideObject::Array(OutsideArray::Input(node)))?;
-                for object in self.arrays.clone() {
+                let classifier = self.build.array_element_family;
+                let family = classifier.and_then(|classify| classify(element));
+                if classifier.is_some() && (family.is_none() || self.arrays.contains_key(&None)) {
+                    // This origin can reach an array of unknown representation.
+                    // Widen the entire answer if it reaches any resize.
+                    self.insert(place, OutsideObject::Unknown)?;
+                }
+                for object in self.arrays.get(&family).cloned().unwrap_or_default() {
                     self.insert(place, OutsideObject::Published(object))?;
                 }
             }
@@ -3498,24 +3509,9 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             for watch in watches {
                 if let Watch::Load { slot, into } = watch
                     && self.demanded.contains(into)
+                    && graph.values[*into].objects.contains(&OUTSIDE)
                 {
-                    if graph.values[*into].objects.contains(&OUTSIDE) {
-                        self.seed_load(slot, *into)?;
-                    } else if let Some(fields) = self.build.field_loads.get(into) {
-                        for &(layout, field) in fields {
-                            if &self.build.field_slots[layout][field] == slot
-                                && super::is_array(
-                                    &self.build.program.layouts[layout].fields[field].ty,
-                                )
-                            {
-                                let (owner, field) = self.build.array_field_owner(layout, field);
-                                self.insert(
-                                    OutsidePlace::Value(*into),
-                                    OutsideObject::Array(OutsideArray::Field(owner, field)),
-                                )?;
-                            }
-                        }
-                    }
+                    self.seed_load(slot, *into)?;
                 }
             }
         }
@@ -3613,13 +3609,6 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             if self.demanded.contains(&into) {
                 self.insert(OutsidePlace::Value(into), object)?;
             }
-        }
-        if matches!(object, OutsideObject::Array(_))
-            && !self.build.graph.values[node].objects.contains(&OUTSIDE)
-        {
-            // A typed load also carries its field ABI along plain copies.
-            // Actual collection contents flow from their concrete classes.
-            return Some(());
         }
         for watch in watches {
             match watch {
@@ -4091,6 +4080,7 @@ impl<'p> Builder<'p> {
             layouts,
             field_slots,
             array_field_owners: None,
+            array_element_family: None,
             field_loads: BTreeMap::new(),
             reference_layouts,
             components: calls.components,
