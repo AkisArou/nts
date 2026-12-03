@@ -1234,20 +1234,113 @@ mod member_contract_tests {
             r#"
             export function snapshot(): string[] { return ["kept"]; }
             export function feedable(): number[] { return [1]; }
+            export function relay(xs: number[]): number[] { return xs; }
             export function grow(xs: number[]): number { return xs.push(2); }
             "#,
             r#"
             package nts.gen;
+            import nts.rt.NtsArrayD;
             public class Driver {
                 public static void main(String[] args) {
                     String[] words = Program.snapshot();
+                    NtsArrayD original = Program.feedable();
                     if (words.length != 1 || !words[0].equals("kept")
-                        || Program.grow(Program.feedable()) != 2) {
+                        || Program.grow(Program.relay(original)) != 2
+                        || NtsArrayD.length(original) != 2) {
                         throw new AssertionError();
                     }
                 }
             }
             "#,
+        );
+    }
+
+    #[test]
+    fn a_reference_array_relay_keeps_numeric_snapshots_bare() {
+        verify_array_host(
+            "jvm-reference-array-relay",
+            r"
+            class Item { value: number = 1; }
+            export function snapshot(): number[] { return [7]; }
+            export function feedable(): Item[] { return [new Item()]; }
+            export function relay(xs: Item[]): Item[] { return xs; }
+            export function grow(xs: Item[]): number { return xs.push(new Item()); }
+            ",
+            r"
+            package nts.gen;
+            import nts.rt.NtsArrayL;
+            public class Driver {
+                public static void main(String[] args) {
+                    double[] snapshot = Program.snapshot();
+                    NtsArrayL original = Program.feedable();
+                    if (snapshot.length != 1 || snapshot[0] != 7
+                        || Program.grow(Program.relay(original)) != 2
+                        || NtsArrayL.length(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn an_erased_relay_keeps_the_whole_publication_fallback() {
+        verify_array_host(
+            "jvm-erased-array-relay",
+            r#"
+            export function snapshot(): string[] { return ["outside"]; }
+            export function feedable(): number[] { return [1]; }
+            export function relay(xs: unknown): unknown { return xs; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            r"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            import nts.rt.NtsArrayL;
+            import nts.rt.NtsValue;
+            public class Driver {
+                public static void main(String[] args) {
+                    NtsArrayL snapshot = Program.snapshot();
+                    NtsArrayD original = Program.feedable();
+                    NtsArrayD relayed = (NtsArrayD) Program.relay(NtsValue.ofObject(original)).ref;
+                    if (NtsArrayL.length(snapshot) != 1 || Program.grow(relayed) != 2
+                        || NtsArrayD.length(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn an_array_returned_from_a_field_can_feed_another_published_field() {
+        verify_array_host(
+            "jvm-array-field-relay",
+            r"
+            class Source { items: number[] = [1]; }
+            class Target { values: number[] = [0]; }
+            export function source(): Source { return new Source(); }
+            export function target(): Target { return new Target(); }
+            export function relay(src: Source): number[] { return src.items; }
+            export function assign(dst: Target, xs: number[]): void { dst.values = xs; }
+            export function grow(dst: Target): number { return dst.values.push(2); }
+            ",
+            r"
+            package nts.gen;
+            import nts.rt.NtsArrayD;
+            public class Driver {
+                public static void main(String[] args) {
+                    NtsArrayD original = Program.relay(Program.source());
+                    Target target = Program.target();
+                    Program.assign(target, original);
+                    if (Program.grow(target) != 2 || NtsArrayD.length(original) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
         );
     }
 
