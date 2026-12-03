@@ -210,6 +210,7 @@
         "tooling/bench/count-bands.ts",
         "tooling/bench/count-driver.test.ts",
         "tooling/bench/count-driver.ts",
+        "tooling/bench/count-probe-launcher.ts",
         "tooling/bench/executable-size-cell.ts",
         "tooling/bench/executable-size.test.ts",
         "tooling/bench/executable-size.ts",
@@ -1509,7 +1510,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:2ffe2158f9665fa1512b4cf0faf02cbc04bbd23ed03753d9c5656946313b0c47"
+      "source": "sha256:7e9464f02aa95ec3891e6d343061c46cc419c59b315aed916f786db4131e4fa8"
     }
   }
 }
