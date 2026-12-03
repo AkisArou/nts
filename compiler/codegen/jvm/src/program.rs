@@ -1291,19 +1291,18 @@ mod member_contract_tests {
             r#"
             export function snapshot(): string[] { return ["outside"]; }
             export function feedable(): number[] { return [1]; }
-            export function relay(xs: unknown): unknown { return xs; }
+            export function relay(xs: number[]): unknown { return xs; }
             export function grow(xs: number[]): number { return xs.push(2); }
             "#,
             r"
             package nts.gen;
             import nts.rt.NtsArrayD;
             import nts.rt.NtsArrayL;
-            import nts.rt.NtsValue;
             public class Driver {
                 public static void main(String[] args) {
                     NtsArrayL snapshot = Program.snapshot();
                     NtsArrayD original = Program.feedable();
-                    NtsArrayD relayed = (NtsArrayD) Program.relay(NtsValue.ofObject(original)).ref;
+                    NtsArrayD relayed = (NtsArrayD) Program.relay(original).ref;
                     if (NtsArrayL.length(snapshot) != 1 || Program.grow(relayed) != 2
                         || NtsArrayD.length(original) != 2) {
                         throw new AssertionError();
@@ -1318,15 +1317,21 @@ mod member_contract_tests {
     fn an_array_returned_from_a_field_can_feed_another_published_field() {
         verify_array_host(
             "jvm-array-field-relay",
-            r"
-            class Source { items: number[] = [1]; }
+            r#"
+            interface Face { items: number[]; }
+            class Private implements Face { items: number[] = [0]; life: number = 1; }
+            class Source implements Face { items: number[] = [1]; label: string = "source"; }
             class Target { values: number[] = [0]; }
+            export function privateLength(which: boolean): number {
+                const a: Face = which ? new Private() : new Source();
+                return a.items.length;
+            }
             export function source(): Source { return new Source(); }
             export function target(): Target { return new Target(); }
             export function relay(src: Source): number[] { return src.items; }
             export function assign(dst: Target, xs: number[]): void { dst.values = xs; }
             export function grow(dst: Target): number { return dst.values.push(2); }
-            ",
+            "#,
             r"
             package nts.gen;
             import nts.rt.NtsArrayD;
@@ -1335,7 +1340,8 @@ mod member_contract_tests {
                     NtsArrayD original = Program.relay(Program.source());
                     Target target = Program.target();
                     Program.assign(target, original);
-                    if (Program.grow(target) != 2 || NtsArrayD.length(original) != 2) {
+                    if (Program.privateLength(false) != 1 || Program.grow(target) != 2
+                        || NtsArrayD.length(original) != 2) {
                         throw new AssertionError();
                     }
                 }
