@@ -1222,8 +1222,9 @@ pub enum AmbientMemberKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmbientMember {
     pub kind: AmbientMemberKind,
-    /// Absent if the checked member would need a direct target that the
-    /// runtime supplier cannot identify.
+    /// The member selected by the supplier's checked type. For source
+    /// statics, lowering must still establish the runtime class identity
+    /// before using this declaration.
     pub target: Option<SymbolId>,
 }
 
@@ -1632,6 +1633,21 @@ impl SemanticSnapshot {
         format!("`{}` ({meanings}, {library}, {declared})", symbol.name)
     }
 
+    /// The producer uses the same name check as validation before promoting a
+    /// supplier. An identity it cannot match stays an unresolved read.
+    #[must_use]
+    pub fn matches_ambient_supplier(&self, declaration: SymbolId, supplier: SymbolId) -> bool {
+        supplier != declaration
+            && self
+                .symbols
+                .get(supplier.0 as usize)
+                .is_some_and(|supplier| {
+                    self.symbols
+                        .get(declaration.0 as usize)
+                        .is_some_and(|declaration| supplier.name == declaration.name)
+                })
+    }
+
     fn validate_ambient_values(&self) -> Result<(), SnapshotError> {
         for (&node, value) in &self.ambient_values {
             self.check_node(node.0)?;
@@ -1651,9 +1667,7 @@ impl SemanticSnapshot {
             };
             if let Some(supplier) = supplier {
                 check(supplier.0, "ambient value supplier", self.symbols.len())?;
-                if supplier == value.declaration
-                    || self.symbols[supplier.0 as usize].name != declaration.name
-                {
+                if !self.matches_ambient_supplier(value.declaration, supplier) {
                     return Err(SnapshotError::Project(format!(
                         "invalid ambient supplier for `{}`",
                         declaration.name

@@ -396,12 +396,12 @@ impl<'p> Node<'p> {
             supplier
         };
         let supplier = if let Some(local) = lexical {
-            Symbol::new(local.export_symbol().unwrap_or(local), file)
+            Symbol::new(local, file)
         } else {
             let global = file.with_checker(|checker| {
                 checker.get_global_symbol_exported(name, SymbolFlags::Value, None)
             })?;
-            Symbol::new(global, file)
+            Symbol::new(global, file).local_declaration_symbol()
         };
         if supplier == ambient {
             return None;
@@ -415,7 +415,7 @@ impl<'p> Node<'p> {
             });
         let mismatch = file.with_checker(|checker| {
             let expected = checker.get_type_of_symbol_exported(ambient.native);
-            let actual = checker.get_type_of_symbol_exported(supplier.native);
+            let actual = checker.get_type_of_symbol_exported(supplier.value_symbol());
             let matches = if source {
                 checker.is_type_identical_to(actual, expected)
                     || checker.get_base_type_of_literal_type_exported(actual) == expected
@@ -539,7 +539,8 @@ impl<'p> Symbol<'p> {
         let mut seen = std::collections::HashSet::new();
         while seen.insert((current.native.addr(), current.file.program_identity())) {
             match current
-                .alias_target()
+                .exported_declaration()
+                .or_else(|| current.alias_target())
                 .or_else(|| current.const_alias_target())
             {
                 Some(next) => current = next,
@@ -549,54 +550,60 @@ impl<'p> Symbol<'p> {
         None
     }
 
-    /// Resolve directly named storage and calls through the runtime receiver.
-    /// A structural type is insufficient evidence of the supplying declaration.
+    fn value_symbol(self) -> P<NativeSymbol> {
+        self.native.export_symbol().unwrap_or(self.native)
+    }
+
+    /// The separate checked symbol used by references to an exported
+    /// declaration. The binder's local symbol still owns the binding name.
     #[must_use]
-    pub fn runtime_member(self, checked: Self, write: bool) -> Option<(AmbientMemberKind, Self)> {
+    pub fn exported_declaration(self) -> Option<Self> {
+        self.native
+            .export_symbol()
+            .map(|symbol| Self::new(symbol, self.file))
+    }
+
+    fn local_declaration_symbol(self) -> Self {
+        self.declarations()
+            .filter_map(|declaration| declaration.native.local_symbol())
+            .find(|local| local.export_symbol() == Some(self.native))
+            .map_or(self, |local| Self::new(local, self.file))
+    }
+
+    /// Ask for the member on the supplier's checked type. For source class
+    /// statics this is a member declaration, not proof of the class value.
+    /// Lowering establishes that from the supplier binding.
+    #[must_use]
+    pub fn supplier_member(self, checked: Self) -> Option<(AmbientMemberKind, Self)> {
         use tsrs_ast::Kind;
 
+        if let Some(member) = self.member_on_value_type(checked)
+            && member.is_static_member()
+        {
+            return Some((AmbientMemberKind::Static, member));
+        }
         let owner = self.runtime_member_owner()?;
-        let class_declaration = owner.declarations().any(|declaration| {
-            declaration.native.kind() == Kind::ClassDeclaration
-                && (declaration.value_declaration() == Some(true)
-                    || declaration.source_file().is_default_library())
-        });
-        let class_expression = owner
-            .const_initializer()
-            .filter(|initializer| initializer.kind() == Kind::ClassExpression);
-        let class = class_declaration || class_expression.is_some();
         let namespace = owner.classification().module
             && owner.declarations().any(|declaration| {
                 declaration.native.kind() == Kind::SourceFile
                     || (declaration.native.kind() == Kind::ModuleDeclaration
                         && declaration.value_declaration() == Some(true))
             });
-        if !class && !namespace {
+        if !namespace {
             return None;
         }
-        let (property, class_owner) = owner.file.with_checker(|checker| {
-            let (ty, class_owner) = if let Some(expression) = class_expression {
-                let ty = checker.get_type_at_location(expression);
-                (ty, ty.symbol())
-            } else {
-                (
-                    checker.get_type_of_symbol_exported(owner.native),
-                    Some(owner.native),
-                )
-            };
-            let property = checker.get_property_of_type_exported(ty, checked.native.name())?;
-            Some((property, class_owner))
+        Some((
+            AmbientMemberKind::Namespace,
+            owner.member_on_value_type(checked)?,
+        ))
+    }
+
+    fn member_on_value_type(self, checked: Self) -> Option<Self> {
+        let property = self.file.with_checker(|checker| {
+            let ty = checker.get_type_of_symbol_exported(self.value_symbol());
+            checker.get_property_of_type_exported(ty, checked.native.name())
         })?;
-        let member = Self::new(property, owner.file);
-        if class && member.is_static_member() {
-            // An inherited data write can create a property on the receiver.
-            if write && (class_owner.is_none() || property.parent() != class_owner) {
-                return None;
-            }
-            Some((AmbientMemberKind::Static, member))
-        } else {
-            namespace.then_some((AmbientMemberKind::Namespace, member))
-        }
+        Some(Self::new(property, self.file))
     }
 
     /// A separate source-file ambient value can name a real global at runtime.

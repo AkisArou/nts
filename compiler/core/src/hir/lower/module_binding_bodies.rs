@@ -231,7 +231,15 @@ impl FuncBuilder<'_> {
         {
             let chain: Vec<_> = self.value_receiver_chain(at).collect();
             let receiver = chain.last().copied().unwrap_or(at);
-            if let Some(reference) = self.referenced_value(receiver) {
+            if let Some(member) = self.snapshot.ambient_members.get(&at)
+                && member.kind == nts_semantic_schema::AmbientMemberKind::Static
+                && let Some(target) = member.target
+            {
+                let reference = self.ambient_static_reference(at, target).ok_or_else(|| {
+                    self.unsupported(at, super::construction::UNSUPPORTED_AMBIENT_STATIC)
+                })?;
+                self.read_constructor_binding(receiver, &reference)?;
+            } else if let Some(reference) = self.referenced_value(receiver) {
                 self.read_constructor_binding(receiver, &reference)?;
             }
             for access in chain.into_iter().rev() {

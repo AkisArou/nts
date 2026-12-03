@@ -4,8 +4,8 @@ use nts_semantic_schema::{AmbientMemberKind, Library, SymbolId, TypeId};
 
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, TypeKind, ValueId, class_symbol,
-    const_alias_of, declaration_initializer, declares_a_class, instance_type_of, syntax,
-    the_constructor_declared_by,
+    const_alias_of, declaration_initializer, declares_a_class, instance_type_of,
+    names_a_class_element, syntax, the_constructor_declared_by,
 };
 
 /// A subclass of a builtin with a class in its chain that is not that
@@ -22,6 +22,9 @@ const BASE_THROUGH_A_CAST: &str =
 /// does not.
 const SITE_HOLDS_OTHERWISE: &str =
     "a `new` whose constructor builds something other than the type its site holds";
+
+pub(super) const UNSUPPORTED_AMBIENT_STATIC: &str =
+    "a static member of an erased ambient without a supported runtime target";
 
 pub(super) struct CheckedGlobalReference {
     pub(super) symbol: SymbolId,
@@ -119,9 +122,7 @@ impl FuncBuilder<'_> {
         self.check_ambient_value(root)?;
         if let Some((member, kind)) = unresolved {
             let reason = match kind {
-                AmbientMemberKind::Static => {
-                    "a static member of an erased ambient without a supported runtime target"
-                }
+                AmbientMemberKind::Static => UNSUPPORTED_AMBIENT_STATIC,
                 AmbientMemberKind::Namespace => {
                     "a namespace member of an erased ambient without a supported runtime target"
                 }
@@ -341,6 +342,110 @@ impl FuncBuilder<'_> {
 
     pub(super) fn referenced_value(&self, at: NodeId) -> Option<ReferencedValue> {
         self.reference_from_symbol(self.reference_start(at)?)
+    }
+
+    /// Resolve a checked static member through the source binding that
+    /// supplies the constructor. A checked member type alone cannot prove
+    /// which class a mutable binding holds.
+    pub(super) fn ambient_static_reference(
+        &self,
+        access: NodeId,
+        target: SymbolId,
+    ) -> Option<ReferencedValue> {
+        let receiver = self.through_assertions(*self.children(access).first()?);
+        let start = self
+            .reference_start(receiver)
+            .or_else(|| self.namespace_export_symbol(receiver))?;
+        let mut reference = self.reference_from_symbol(start)?;
+        for _ in 0..self.snapshot.symbols.len() {
+            if let Some(class) = self.referenced_declaration(reference.symbol)
+                && self.kind_of(class).is_some_and(declares_a_class)
+            {
+                if self.kind_of(class) == Some(syntax::CLASS_DECLARATION)
+                    && self
+                        .name_node(class)
+                        .is_some_and(|name| super::reassigned_anywhere(self, name))
+                {
+                    return None;
+                }
+                self.class_supplies_static_member(class, access, target)?;
+                return Some(reference);
+            }
+            let [declaration] = self.snapshot.symbols[reference.symbol.0 as usize]
+                .declarations
+                .as_slice()
+            else {
+                return None;
+            };
+            if self.kind_of(*declaration) != Some(syntax::VARIABLE_DECLARATION) {
+                return None;
+            }
+            let name = self.name_node(*declaration)?;
+            if super::reassigned_anywhere(self, name) {
+                return None;
+            }
+            let initializer = self.through_assertions(declaration_initializer(
+                &self.children(*declaration),
+                name,
+                |at| self.kind_of(at),
+            )?);
+            let next = self.reference_start(initializer).or_else(|| {
+                (self.kind_of(initializer) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+                    && self.value_receiver_chain(initializer).all(|link| {
+                        self.kind_of(link) != Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+                            && self.node(link).flags & syntax::NODE_FLAGS_OPTIONAL_CHAIN == 0
+                    }))
+                .then(|| self.namespace_export_symbol(initializer))
+                .flatten()
+            })?;
+            let next = self.reference_from_symbol(next)?;
+            reference.bindings.push(reference.symbol.0);
+            reference.bindings.extend(next.bindings);
+            reference.symbol = next.symbol;
+        }
+        None
+    }
+
+    fn class_supplies_static_member(
+        &self,
+        mut class: NodeId,
+        access: NodeId,
+        target: SymbolId,
+    ) -> Option<()> {
+        let record = &self.snapshot.symbols[target.0 as usize];
+        let owner = record
+            .declarations
+            .iter()
+            .find_map(|&node| self.enclosing_class(node))?;
+        if class == owner {
+            return Some(());
+        }
+        // An inherited data write can create a property on the receiver.
+        if self.writes_value_at(access) {
+            return None;
+        }
+        let (_, key) = self.member_access_key(access)?;
+        for _ in 0..self.snapshot.types.len() {
+            if class == owner {
+                return Some(());
+            }
+            // A checked annotation can name an inherited member even when
+            // the actual constructor shadows it with an own static.
+            if self.children(class).into_iter().any(|member| {
+                names_a_class_element(self.kind_of(member))
+                    && self
+                        .node(member)
+                        .modifiers
+                        .contains(nts_semantic_schema::DeclarationModifiers::STATIC)
+                    && self.member_key(member).is_none_or(|own_key| own_key == key)
+            }) {
+                return None;
+            }
+            let instance = instance_type_of(self.snapshot, class)?;
+            let base = *self.snapshot.base_types.get(&instance)?.first()?;
+            class = self.referenced_declaration(SymbolId(class_symbol(self.snapshot, base)?))?;
+        }
+        None
     }
 
     fn reference_from_symbol(&self, mut symbol: SymbolId) -> Option<ReferencedValue> {

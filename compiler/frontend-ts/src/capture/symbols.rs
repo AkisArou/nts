@@ -132,6 +132,41 @@ impl<'p> Capture<'p, '_> {
         })
     }
 
+    fn resolve_ambient_read(
+        &mut self,
+        node: nts_frontend_tsrs::Node<'p>,
+        ambient: Symbol<'p>,
+        declaration: SymbolId,
+    ) -> Result<(AmbientAccess, Option<Symbol<'p>>), SnapshotError> {
+        let Some(supplier) = node.ambient_supplier(ambient) else {
+            return Ok((AmbientAccess::Unbound, None));
+        };
+        let supplier_id = self.intern_symbol(supplier.symbol)?;
+        if !self
+            .snapshot
+            .matches_ambient_supplier(declaration, supplier_id)
+        {
+            return Ok((AmbientAccess::Unbound, None));
+        }
+        if let Some((expected, actual)) = supplier.mismatch {
+            return Ok((
+                AmbientAccess::Incompatible {
+                    supplier: supplier_id,
+                    expected,
+                    actual,
+                },
+                None,
+            ));
+        }
+        // Keep the local binding for validation and use the ordinary checked
+        // declaration for code, storage and initialization lookup.
+        if let Some(export) = supplier.symbol.exported_declaration() {
+            let export = self.intern_symbol(export)?;
+            self.snapshot.symbols[supplier_id.0 as usize].aliased = Some(export);
+        }
+        Ok((AmbientAccess::Read(supplier_id), Some(supplier.symbol)))
+    }
+
     pub(super) fn resolve_symbols(&mut self) -> Result<(), SnapshotError> {
         // The vector is arena/visitor order. The identity map is never iterated
         // to choose which symbol gets the next serialized ID.
@@ -151,27 +186,15 @@ impl<'p> Capture<'p, '_> {
                 };
                 let declaration = self.intern_symbol(ambient)?;
                 self.snapshot.nodes[index].symbol = Some(declaration);
-                let mut runtime = None;
-                let access = match reference {
-                    AmbientReference::Read => match node.ambient_supplier(ambient) {
-                        None => AmbientAccess::Unbound,
-                        Some(supplier) => {
-                            let supplier_id = self.intern_symbol(supplier.symbol)?;
-                            if let Some((expected, actual)) = supplier.mismatch {
-                                AmbientAccess::Incompatible {
-                                    supplier: supplier_id,
-                                    expected,
-                                    actual,
-                                }
-                            } else {
-                                self.snapshot.nodes[index].symbol = Some(supplier_id);
-                                runtime = Some(supplier.symbol);
-                                AmbientAccess::Read(supplier_id)
-                            }
-                        }
-                    },
-                    AmbientReference::Write => AmbientAccess::Write,
+                let (access, mut runtime) = match reference {
+                    AmbientReference::Read => {
+                        self.resolve_ambient_read(node, ambient, declaration)?
+                    }
+                    AmbientReference::Write => (AmbientAccess::Write, None),
                 };
+                if let AmbientAccess::Read(supplier) = access {
+                    self.snapshot.nodes[index].symbol = Some(supplier);
+                }
                 self.snapshot.ambient_values.insert(
                     NodeId(arena_index(index)?),
                     AmbientValue {
@@ -183,9 +206,7 @@ impl<'p> Capture<'p, '_> {
                 while let Some((access, key)) = receiver.enclosing_member_access() {
                     let mut next = None;
                     if let Some(checked) = key.checked_member() {
-                        let projected = runtime.and_then(|symbol| {
-                            symbol.runtime_member(checked, access.is_value_write_target())
-                        });
+                        let projected = runtime.and_then(|symbol| symbol.supplier_member(checked));
                         if let Some((kind, target)) = projected {
                             members.push((access, key, kind, Some(target)));
                             next = Some(target);

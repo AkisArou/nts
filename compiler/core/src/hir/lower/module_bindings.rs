@@ -190,7 +190,7 @@ pub(super) fn reassigned_anywhere(probe: &FuncBuilder, name_node: NodeId) -> boo
             (0..probe.snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId))
         {
             if let Some(symbol) = probe.node(id).symbol
-                && probe.stands_on_the_target_side(id)
+                && probe.writes_value_at(id)
             {
                 written.entry(symbol).or_default().push(id);
             }

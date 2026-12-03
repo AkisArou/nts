@@ -149,9 +149,25 @@ impl FuncBuilder<'_> {
     /// derivations of "which operators write" would eventually disagree, and
     /// this one is the safety-critical copy.
     pub(super) fn stands_on_the_target_side(&self, reference: NodeId) -> bool {
+        self.targets_reference(reference, true)
+    }
+
+    /// Binding reassignment stops at a member access that reads this value.
+    pub(super) fn writes_value_at(&self, reference: NodeId) -> bool {
+        self.targets_reference(reference, false)
+    }
+
+    fn targets_reference(&self, reference: NodeId, through_members: bool) -> bool {
         let mut child = reference;
         while let Some(parent) = self.node(child).parent {
             match self.kind_of(parent) {
+                // A member is written through its receiver. Its receiver and
+                // computed key remain reads even when the member is a place.
+                Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+                    if !through_members =>
+                {
+                    return false;
+                }
                 Some(syntax::BINARY_EXPRESSION) => {
                     if let [target, operator, _] = self.children(parent).as_slice() {
                         let token = self.kind_of(*operator).unwrap_or(0);
