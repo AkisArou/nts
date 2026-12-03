@@ -263,19 +263,23 @@ fn arrays_from_published_closures_can_be_passed_back_by_java() {
     )
     .unwrap();
     let dir = crate::scratch::ScratchDir::in_target("returned-closure-array");
+    let call = nts_codegen_jvm::generated_members::ERASED_CALL;
+    let read_field = nts_codegen_jvm::generated_members::storage_field("n:read");
     run_surface_driver(
         &config,
         &dir,
-        "Closure0 direct = (Closure0) Program.read();
+        &format!(
+            "Closure0 direct = (Closure0) Program.read();
          System.out.println((int) Program.resize(direct.call(), 20));
          nts.rt.NtsValue missing = nts.rt.NtsValue.UNDEFINED_VALUE;
-         nts.rt.NtsArrayD erased = (nts.rt.NtsArrayD) Program.read().¢nts$call(missing, missing).ref;
+         nts.rt.NtsArrayD erased = (nts.rt.NtsArrayD) Program.read().{call}(missing, missing).ref;
          System.out.println((int) Program.resize(erased, 20));
-         Closure1 field = (Closure1) Program.readHolder().¢nts$field$n$3a$read$payload;
+         Closure1 field = (Closure1) Program.readHolder().{read_field};
          System.out.println((int) Program.resize(field.call(0), 20));
          Closure2 argument = (Closure2) Program.readArgument().ref;
          if (!Program.accepts(argument)) throw new AssertionError(\"callable argument\");
-         System.out.println((int) Program.resize(argument.call(\"argument\"), 20));",
+         System.out.println((int) Program.resize(argument.call(\"argument\"), 20));"
+        ),
         b"3\n4\n4\n2\n",
     );
 }
@@ -287,15 +291,19 @@ fn arrays_from_callables_in_closure_results_can_be_passed_back_by_java() {
     )
     .unwrap();
     let dir = crate::scratch::ScratchDir::in_target("returned-nested-closure-array");
+    let call = nts_codegen_jvm::generated_members::ERASED_CALL;
+    let read_field = nts_codegen_jvm::generated_members::storage_field("n:read");
     run_surface_driver(
         &config,
         &dir,
-        "nts.rt.NtsValue missing = nts.rt.NtsValue.UNDEFINED_VALUE;
-         Closure0 inner = (Closure0) Program.read(true).¢nts$call(missing, missing).ref;
+        &format!(
+            "nts.rt.NtsValue missing = nts.rt.NtsValue.UNDEFINED_VALUE;
+         Closure0 inner = (Closure0) Program.read(true).{call}(missing, missing).ref;
          System.out.println((int) Program.resize((nts.rt.NtsArrayD) (Object) inner.call(\"test\"), 20));
-         Holder holder = (Holder) Program.readHolder(true).¢nts$call(missing, missing).ref;
-         Closure4 field = (Closure4) holder.¢nts$field$n$3a$read$payload;
-         System.out.println((int) Program.resize((nts.rt.NtsArrayD) (Object) field.call(0), 20));",
+         Holder holder = (Holder) Program.readHolder(true).{call}(missing, missing).ref;
+         Closure4 field = (Closure4) holder.{read_field};
+         System.out.println((int) Program.resize((nts.rt.NtsArrayD) (Object) field.call(0), 20));"
+        ),
         b"3\n4\n",
     );
 }
@@ -307,22 +315,25 @@ fn concrete_callable_results_survive_erased_and_interface_faces() {
     )
     .unwrap();
     let dir = crate::scratch::ScratchDir::in_target("concrete-closure-results");
+    let run_field = nts_codegen_jvm::generated_members::storage_field("n:run");
     run_surface_driver(
         &config,
         &dir,
-        "Object unknown = ((Closure3) Program.read(true)).call().call(\"test\");
+        &format!(
+            "Object unknown = ((Closure3) Program.read(true)).call().call(\"test\");
          System.out.println((int) Program.resize((nts.rt.NtsArrayD) unknown, 20));
          Object any = ((Closure7) Program.readAny(true)).call().call(0);
          System.out.println((int) Program.resize((nts.rt.NtsArrayD) any, 20));
          Carrier$Face carrier = ((Closure11) Program.readCarrier(true)).call();
          ArrayCarrier array = (ArrayCarrier) carrier;
-         Closure9 run = (Closure9) array.¢nts$field$n$3a$run$payload;
+         Closure9 run = (Closure9) array.{run_field};
          Object items = ((Closure8) run.call()).call(true);
          System.out.println((int) Program.resize((nts.rt.NtsArrayD) items, 20));
          carrier = ((Closure11) Program.readCarrier(false)).call();
          ScalarCarrier scalar = (ScalarCarrier) carrier;
-         Closure10 get = (Closure10) scalar.¢nts$field$n$3a$run$payload;
-         System.out.println((int) get.call());",
+         Closure10 get = (Closure10) scalar.{run_field};
+         System.out.println((int) get.call());"
+        ),
         b"3\n4\n5\n7\n",
     );
 }
