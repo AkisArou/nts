@@ -2873,6 +2873,16 @@ fn project_array_growth(
         .map(|object| (object, classify_object(object)))
         .collect();
     let growth = |node: Node, fields: Option<&BTreeMap<(usize, usize), ArrayGrowth>>| {
+        if outside.is_some()
+            && let Some(fields) = fields
+            && let Some(loads) = build.field_loads.get(&node)
+            && let Some(layout) = loads
+                .iter()
+                .filter_map(|field| fields.get(field).copied())
+                .reduce(ArrayGrowth::join)
+        {
+            return Some(layout);
+        }
         let ordinary = graph.values[node]
             .objects
             .iter()
@@ -3102,7 +3112,7 @@ fn resized_objects(
     resized.extend(opaque);
 
     if !opaque_outside
-        && !subjects.is_empty()
+        && resized.contains(&OUTSIDE)
         && let Some(budget) = outside_budget
         && let Some(outside) = OutsideAliases::solve(build, &contained, &subjects, budget, next)
     {
@@ -3319,13 +3329,9 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         for body in &self.build.contexts {
             let func = &self.build.program.funcs[body.function];
             pending.extend(body.values.iter().filter_map(|(&value, &node)| {
-                (super::is_array(&func.value(value).ty)
-                    && graph.values[node].objects.contains(&OUTSIDE))
-                .then_some(node)
+                super::is_array(&func.value(value).ty).then_some(node)
             }));
-            if super::is_array(&func.return_type)
-                && graph.values[body.result].objects.contains(&OUTSIDE)
-            {
+            if super::is_array(&func.return_type) {
                 pending.push(body.result);
             }
         }
@@ -3395,12 +3401,10 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
 
     fn index_type(&mut self, object: Object, ty: &HirType) {
         let published = self.publications.contains(&object);
-        match self.payload_type(ty) {
+        match Self::payload_type(ty) {
             HirType::Managed(ManagedType::Object(ty)) => {
-                if let Some(&layout) = self.build.layouts.get(ty) {
-                    if published {
-                        self.published_layouts[layout].insert(object);
-                    }
+                if published && let Some(&layout) = self.build.layouts.get(ty) {
+                    self.published_layouts[layout].insert(object);
                 }
             }
             HirType::Managed(ManagedType::Array(_)) | HirType::Erased if published => {
@@ -3410,7 +3414,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         }
     }
 
-    fn payload_type<'t>(&self, mut ty: &'t HirType) -> &'t HirType {
+    fn payload_type(mut ty: &HirType) -> &HirType {
         while let HirType::PossiblyUndefined(payload) = ty {
             ty = payload;
         }
@@ -3419,7 +3423,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
 
     fn seed(&mut self, node: Node, ty: Option<&HirType>) -> Option<()> {
         let place = OutsidePlace::Value(node);
-        match ty.map(|ty| self.payload_type(ty)) {
+        match ty.map(Self::payload_type) {
             Some(HirType::Managed(ManagedType::Object(ty))) => {
                 let Some(&layout) = self.build.layouts.get(ty) else {
                     return self.insert(place, OutsideObject::Unknown);
@@ -3454,15 +3458,30 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
         // The graph uses OUTSIDE in open slots even when propagation knows
         // the receiver. Read the load's storage contract at that edge:
         // a weak receiver class may contain layouts that cannot serve it.
-        for &base in self.demanded.clone().iter() {
+        for base in self.demanded.clone() {
             let (_, watches) = graph.flow_from(base);
             self.charge(watches.len())?;
             for watch in watches {
                 if let Watch::Load { slot, into } = watch
                     && self.demanded.contains(into)
-                    && graph.values[*into].objects.contains(&OUTSIDE)
                 {
-                    self.seed_load(slot, *into)?;
+                    if graph.values[*into].objects.contains(&OUTSIDE) {
+                        self.seed_load(slot, *into)?;
+                    } else if let Some(fields) = self.build.field_loads.get(into) {
+                        for &(layout, field) in fields {
+                            if &self.build.field_slots[layout][field] == slot
+                                && super::is_array(
+                                    &self.build.program.layouts[layout].fields[field].ty,
+                                )
+                            {
+                                let (owner, field) = self.build.array_field_owner(layout, field);
+                                self.insert(
+                                    OutsidePlace::Value(*into),
+                                    OutsideObject::Array(OutsideArray::Field(owner, field)),
+                                )?;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3477,7 +3496,7 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             if &self.build.field_slots[layout][field] != slot {
                 continue;
             }
-            let ty = self.payload_type(&self.build.program.layouts[layout].fields[field].ty);
+            let ty = Self::payload_type(&self.build.program.layouts[layout].fields[field].ty);
             let alias = match ty {
                 HirType::Managed(ManagedType::Object(ty)) => self
                     .build
@@ -3555,6 +3574,13 @@ impl<'a, 'p> OutsideAliases<'a, 'p> {
             if self.demanded.contains(&into) {
                 self.insert(OutsidePlace::Value(into), object)?;
             }
+        }
+        if matches!(object, OutsideObject::Array(_))
+            && !self.build.graph.values[node].objects.contains(&OUTSIDE)
+        {
+            // A typed load also carries its field ABI along plain copies.
+            // Actual collection contents flow from their concrete classes.
+            return Some(());
         }
         for watch in watches {
             match watch {
