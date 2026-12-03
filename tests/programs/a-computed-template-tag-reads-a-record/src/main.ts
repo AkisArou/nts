@@ -56,3 +56,24 @@ export function evaluationOrderControl(): number {
     readKey();
     return record.tag`text${substitute()}`;
 }
+
+function throwingTag(_parts: TemplateStringsArray): string {
+    throw new Error("tag");
+}
+const throwing = { tag: throwingTag };
+
+export function catchComputedTag(): string {
+    try {
+        return throwing[key]`text`;
+    } catch {
+        return "caught";
+    }
+}
+
+export function catchControl(): string {
+    try {
+        return throwingTag`text`;
+    } catch {
+        return "caught";
+    }
+}
