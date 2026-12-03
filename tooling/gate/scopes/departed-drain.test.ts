@@ -37,8 +37,9 @@ type Summary = { verdict: string; interrupted: string | null; scope_cleanup: { s
 // cgroup is gone. For the running arm the launch seam puts a wrapper outside
 // the step's scope: once the step runs, it stops the run's root without
 // waiting, and reports the killed step's exit to the runner only once the
-// manager has removed the step's cgroup, so the runner's last sample, as its
-// bound samples meanwhile, reads a departed cgroup.
+// manager has removed the step's cgroup and three of the runner's 500 ms bound
+// ticks have sampled it, so those samples, and the runner's last one, read a
+// departed cgroup.
 function departureScope(gate: string, source: string, own: string, arm: Arm): void {
   const scopes = join(gate, "scopes"); mkdirSync(scopes, { recursive: true });
   for (const name of readdirSync(join(source, "scopes"))) if (name !== "step-scope.ts" && !existsSync(join(scopes, name))) symlinkSync(join(source, "scopes", name), join(scopes, name));
@@ -92,6 +93,7 @@ await waitFor('the root stop to remove the step cgroup',()=>{
   return shown.status===0&&shown.stdout.trim().split('\\n').sort().join(' ')==='ActiveState=inactive ControlGroup=';
 });
 durableRecord(${JSON.stringify(join(own, "removed.json"))},{stopped:root,group:slice,...ended});
+await new Promise(resolve => setTimeout(resolve, 1500)); // three of the runner's bound ticks on the departed cgroup
 if(ended.signal)process.kill(process.pid,ended.signal);else process.exit(ended.code??1);
 `);
 }
