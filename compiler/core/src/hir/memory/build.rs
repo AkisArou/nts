@@ -2787,8 +2787,8 @@ pub(super) fn array_growth(program: &Program, limits: Limits) -> ArrayGrowthFact
 }
 
 impl ArrayGrowthFacts {
-    /// Analyse JVM arrays using the emitter's physical field identity. Core
-    /// joins the observations before any constructor or accessor gets a row.
+    /// Analyse arrays with the backend's physical field ownership and element
+    /// representation families. A missing family gives no compatibility proof.
     #[must_use]
     pub fn with_storage(
         program: &Program,

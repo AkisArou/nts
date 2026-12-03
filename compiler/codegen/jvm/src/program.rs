@@ -284,24 +284,28 @@ impl<'a> JvmProgram<'a> {
         };
         facts.bases = crate::hierarchy::Bases::new(&facts);
         facts.fields = crate::hierarchy::Fields::new(&facts);
-        facts.arrays = ArrayGrowthFacts::with_storage(
-            program,
-            |layout, field| {
-                let owner =
-                    crate::hierarchy::declares_field(&facts, &program.layouts[layout], field);
-                facts.index(owner).unwrap_or(layout)
-            },
-            crate::types::wrapper,
-        );
-        facts.array_signatures = array_signatures(program, &facts.arrays, &facts.selectors);
-        facts.array_fields =
-            facts.array_field_storage(|layout, field| facts.arrays.field(layout, field));
+        facts.prepare_array_storage();
         facts.positional = facts.positional_accesses();
         facts.declared = facts.declared_ancestry();
         facts.settle_faces();
         facts.guarded_members = crate::guarded_members::plan(&facts);
         facts.field_components = crate::field_storage::Names::new(&facts);
         facts
+    }
+
+    fn prepare_array_storage(&mut self) {
+        self.arrays = ArrayGrowthFacts::with_storage(
+            self.program,
+            |layout, field| {
+                let owner =
+                    crate::hierarchy::declares_field(self, &self.program.layouts[layout], field);
+                self.index(owner).unwrap_or(layout)
+            },
+            crate::types::wrapper,
+        );
+        self.array_signatures = array_signatures(self.program, &self.arrays, &self.selectors);
+        self.array_fields =
+            self.array_field_storage(|layout, field| self.arrays.field(layout, field));
     }
 
     /// The same first-layout rule as core's lookup, indexed once.
