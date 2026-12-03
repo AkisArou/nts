@@ -91,6 +91,37 @@ mod tests {
         }
     }
 
+    fn publish_holder(name: &str, ty: HirType, array: &HirType) -> Func {
+        let allocate = || OpKind::ArrayNew {
+            length: ValueId(0),
+            fill: crate::hir::ArrayFill::Holes,
+        };
+        let store = |field, value| OpKind::FieldSet {
+            object: ValueId(1),
+            field,
+            value: ValueId(value),
+        };
+        let mut func = function(
+            name.to_owned(),
+            vec![
+                OpKind::ConstFloat(2.0),
+                OpKind::ObjectNew { frame: false },
+                allocate(),
+                allocate(),
+                store(0, 2),
+                store(1, 3),
+            ],
+        );
+        func.values[0].ty = HirType::NUMBER;
+        func.values[1].ty = ty.clone();
+        func.values[2].ty = array.clone();
+        func.values[3].ty = array.clone();
+        func.return_type = ty;
+        func.blocks[0].terminator = Terminator::Return(Some(ValueId(1)));
+        func.exported = true;
+        func
+    }
+
     fn outside_path_fixture() -> Program {
         let array = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
         let holder = |id| HirType::Managed(ManagedType::Object(crate::hir::TypeId(id)));
@@ -108,36 +139,6 @@ mod tests {
             methods: Vec::new(),
             interfaces: Vec::new(),
             base: None,
-        };
-        let publish = |name: &str, ty: HirType| {
-            let allocate = || OpKind::ArrayNew {
-                length: ValueId(0),
-                fill: crate::hir::ArrayFill::Holes,
-            };
-            let store = |field, value| OpKind::FieldSet {
-                object: ValueId(1),
-                field,
-                value: ValueId(value),
-            };
-            let mut func = function(
-                name.to_owned(),
-                vec![
-                    OpKind::ConstFloat(2.0),
-                    OpKind::ObjectNew { frame: false },
-                    allocate(),
-                    allocate(),
-                    store(0, 2),
-                    store(1, 3),
-                ],
-            );
-            func.values[0].ty = HirType::NUMBER;
-            func.values[1].ty = ty.clone();
-            func.values[2].ty = array.clone();
-            func.values[3].ty = array.clone();
-            func.return_type = ty;
-            func.blocks[0].terminator = Terminator::Return(Some(ValueId(1)));
-            func.exported = true;
-            func
         };
         let mut resize = function(
             "resize_items".to_owned(),
@@ -187,8 +188,8 @@ mod tests {
         Program {
             layouts: vec![layout(10, "Holder"), layout(20, "Unrelated")],
             funcs: vec![
-                publish("publish_holder", holder(10)),
-                publish("publish_unrelated", holder(20)),
+                publish_holder("publish_holder", holder(10), &array),
+                publish_holder("publish_unrelated", holder(20), &array),
                 resize,
                 read,
             ],

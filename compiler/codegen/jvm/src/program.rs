@@ -1102,13 +1102,13 @@ mod member_contract_tests {
         .expect("write project configuration");
         std::fs::write(
             project.join("case.ts"),
-            r#"
+            r"
             export class Counter { values: number[] = [1, 2]; }
             export class Box { items: number[] = [0]; }
             export function make(): Counter { return new Counter(); }
             export function snapshot(counter: Counter): number[] { return counter.values; }
             export function grow(box: Box): number { return box.items.push(17); }
-        "#,
+        ",
         )
         .expect("write field layout control");
         let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
@@ -1121,13 +1121,15 @@ mod member_contract_tests {
         assert!(emitted.is_complete(), "{:?}", emitted.diagnostics);
         for class in emitted.classes {
             let path = project.join(class.path());
-            std::fs::create_dir_all(path.parent().expect("class parent")).unwrap();
-            std::fs::write(path, class.bytes).unwrap();
+            std::fs::create_dir_all(path.parent().expect("class parent"))
+                .expect("create class package");
+            std::fs::write(path, class.bytes).expect("write emitted class");
         }
-        std::fs::write(project.join("nts-runtime.jar"), crate::runtime_jar()).unwrap();
+        std::fs::write(project.join("nts-runtime.jar"), crate::runtime_jar())
+            .expect("write runtime jar");
         std::fs::write(
             project.join("Driver.java"),
-            r#"
+            r"
             package nts.gen;
             public class Driver {
                 public static void main(String[] args) {
@@ -1135,14 +1137,14 @@ mod member_contract_tests {
                     if (values.length != 2 || values[1] != 2) throw new AssertionError();
                 }
             }
-        "#,
+        ",
         )
-        .unwrap();
+        .expect("write Java control");
         let compiled = crate::toolchain::command(javac)
             .current_dir(&project)
             .args(["-cp", ".:nts-runtime.jar", "-d", ".", "Driver.java"])
             .output()
-            .unwrap();
+            .expect("start javac");
         assert!(
             compiled.status.success(),
             "{}",
@@ -1152,7 +1154,7 @@ mod member_contract_tests {
             .current_dir(&project)
             .args(["-Xverify:all", "-cp", ".:nts-runtime.jar", "nts.gen.Driver"])
             .output()
-            .unwrap();
+            .expect("start JVM verifier");
         assert!(
             ran.status.success(),
             "{}",
