@@ -1086,31 +1086,20 @@ mod member_contract_tests {
         });
     }
 
-    #[test]
-    fn a_foreign_getter_and_constructor_agree_on_fixed_array_storage() {
+    fn verify_array_host(name: &str, source: &str, driver: &str) {
         let Some(javac) = crate::test_common::tool("javac") else {
-            eprintln!("SKIP fixed array getter: javac unavailable");
+            eprintln!("SKIP {name}: javac unavailable");
             return;
         };
         let java = crate::test_common::tool("java").expect("Java alongside javac");
-        let project = crate::scratch::ScratchDir::in_target("jvm-fixed-array-getter");
+        let project = crate::scratch::ScratchDir::in_target(name);
         let config = project.join("tsconfig.json");
         std::fs::write(
             &config,
             r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
         )
         .expect("write project configuration");
-        std::fs::write(
-            project.join("case.ts"),
-            r"
-            export class Counter { values: number[] = [1, 2]; }
-            export class Box { items: number[] = [0]; }
-            export function make(): Counter { return new Counter(); }
-            export function snapshot(counter: Counter): number[] { return counter.values; }
-            export function grow(box: Box): number { return box.items.push(17); }
-        ",
-        )
-        .expect("write field layout control");
+        std::fs::write(project.join("case.ts"), source).expect("write array layout control");
         let snapshot = nts_frontend_ts::Frontend::new(env!("CARGO_MANIFEST_DIR"))
             .with_checkers(std::num::NonZeroU16::MIN)
             .snapshot(&config)
@@ -1127,19 +1116,7 @@ mod member_contract_tests {
         }
         std::fs::write(project.join("nts-runtime.jar"), crate::runtime_jar())
             .expect("write runtime jar");
-        std::fs::write(
-            project.join("Driver.java"),
-            r"
-            package nts.gen;
-            public class Driver {
-                public static void main(String[] args) {
-                    double[] values = Program.snapshot(Program.make());
-                    if (values.length != 2 || values[1] != 2) throw new AssertionError();
-                }
-            }
-        ",
-        )
-        .expect("write Java control");
+        std::fs::write(project.join("Driver.java"), driver).expect("write Java control");
         let compiled = crate::toolchain::command(javac)
             .current_dir(&project)
             .args(["-cp", ".:nts-runtime.jar", "-d", ".", "Driver.java"])
@@ -1159,6 +1136,109 @@ mod member_contract_tests {
             ran.status.success(),
             "{}",
             String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[test]
+    fn a_foreign_getter_and_constructor_agree_on_fixed_array_storage() {
+        verify_array_host(
+            "jvm-fixed-array-getter",
+            r"
+            export class Counter { values: number[] = [1, 2]; }
+            export class Box { items: number[] = [0]; }
+            export function make(): Counter { return new Counter(); }
+            export function snapshot(counter: Counter): number[] { return counter.values; }
+            export function grow(box: Box): number { return box.items.push(17); }
+            ",
+            r"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    double[] values = Program.snapshot(Program.make());
+                    if (values.length != 2 || values[1] != 2) throw new AssertionError();
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn a_public_resize_reads_growable_values_from_mixed_field_storage() {
+        verify_array_host(
+            "jvm-resize-mixed-array-field",
+            r#"
+            interface Face { items: number[]; }
+            class First implements Face { items: number[] = [1]; life: number = 1; }
+            class Second implements Face { items: number[] = [2]; label: string = "x"; }
+            export function get(which: boolean): number {
+                const a: Face = which ? new First() : new Second();
+                return a.items.length;
+            }
+            export function grow(b: Second): number { return b.items.push(3); }
+            export function makeSecond(): Second { return new Second(); }
+            "#,
+            r"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    if (Program.get(false) != 1 || Program.grow(Program.makeSecond()) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn a_read_reached_by_both_field_payloads_handles_both() {
+        verify_array_host(
+            "jvm-read-mixed-array-payloads",
+            r"
+            class Box { items: number[] = [1]; }
+            export function make(): Box { return new Box(); }
+            export function grow(box: Box): number { return box.items.push(2); }
+            export function read(box: Box, privatePath: boolean): number {
+                const chosen = privatePath ? new Box() : box;
+                return chosen.items.length;
+            }
+            ",
+            r"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    Box box = Program.make();
+                    if (Program.grow(box) != 2 || Program.read(box, false) != 2
+                        || Program.read(box, true) != 1) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            ",
+        );
+    }
+
+    #[test]
+    fn an_inbound_array_only_grows_publications_of_its_wrapper_family() {
+        verify_array_host(
+            "jvm-typed-array-publication",
+            r#"
+            export function snapshot(): string[] { return ["kept"]; }
+            export function feedable(): number[] { return [1]; }
+            export function grow(xs: number[]): number { return xs.push(2); }
+            "#,
+            r#"
+            package nts.gen;
+            public class Driver {
+                public static void main(String[] args) {
+                    String[] words = Program.snapshot();
+                    if (words.length != 1 || !words[0].equals("kept")
+                        || Program.grow(Program.feedable()) != 2) {
+                        throw new AssertionError();
+                    }
+                }
+            }
+            "#,
         );
     }
 
