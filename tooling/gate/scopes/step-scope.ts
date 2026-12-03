@@ -12,7 +12,7 @@ import { requireOwnUnit, startBoundSlice, stepWorkersSlice } from "./bound-slice
 import type { Priority } from "../ranks.ts";
 import { claimRunOwner, reapRunOwner, type RunOwner, type RootIdentity } from "./run-owner.ts";
 
-import {CgroupDeparted,HostObservationError,hostObservations,type HostObservations,type CgroupCpu,type PressureReading} from '../host-observations.ts';
+import {CgroupDeparted,HostObservationError,hostObservations,isCgroupDeparture,type HostObservations,type CgroupCpu,type PressureReading} from '../host-observations.ts';
 import type {OwnedPressureEndpoint} from '../host-pressure.ts';
 import {STEP_CPU_MEASURE} from '../step-time.ts';
 import {readLimits} from './memory-limits.ts';
@@ -414,9 +414,9 @@ export function acquireCgroup(group:string):RootIdentity{
   return {group,device:String(value.dev),inode:String(value.ino)};
 }
 /** The acquired cgroup's identity now, or undefined once its path is gone. */
-function cgroupIdentity(group:string):RootIdentity|undefined{
+export function cgroupIdentity(group:string):RootIdentity|undefined{
   try{return acquireCgroup(group);}
-  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  catch(error){if(isCgroupDeparture(error,group))return;throw error;}
 }
 /**
  * Whether the manager is stopping a slice: inactive, deactivating, or
@@ -460,7 +460,7 @@ export function observeOwnedCgroup(what:string,acquired:RootIdentity,effects:Cgr
   let count:0|1;
   try{count=effects.populated();}
   catch(error){
-    if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    if(!isCgroupDeparture(error,acquired.group))throw error;
     const after=effects.identity();if(after){same(after);throw error;}
     return departed();
   }

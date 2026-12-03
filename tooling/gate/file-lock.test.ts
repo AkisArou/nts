@@ -23,7 +23,7 @@ function startLockUnit(t: TestContext, name: string, script: string, settings: r
   const unit = `nts-test-${name}-${randomUUID()}.service`;
   const env = fixtureEnvironment(t);
   const run = startTestUnit(['--unit='+unit, '--collect', '--wait', '--pipe', '--quiet',
-    '-p', 'Nice=19', '-p', 'CPUAffinity=0-3 6-31', '-p', 'LimitCORE=0', '-p', 'RuntimeMaxSec=120s',
+    '-p', 'Nice=19', '-p', 'CPUAffinity=0-3 6-31', '-p', 'LimitCORE=0', 
     '-p', 'TimeoutStopSec=45s', ...settings, process.execPath, script], {env});
   t.after(() => { testUserManager('systemctl', ['stop', unit], {env}); });
   return {...run, stop(args: readonly string[] = ['stop', '--no-block']) {

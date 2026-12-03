@@ -103,7 +103,7 @@ process.exitCode=status;
     mkdirSync(env.TMPDIR, { recursive: true });
     const setenv = Object.entries(env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`);
     return spawnTestUnit([`--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
+      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s",
       `--working-directory=${root}`, ...setenv, process.execPath, join(root, "unit.mjs"), mode]);
   };
   return { root, out, observation, run };

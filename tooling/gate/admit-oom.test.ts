@@ -88,7 +88,7 @@ function admitInUnit(t: TestContext, root: string, kills: readonly number[], own
   const job = command(root, kills, own), unit = `nts-1147-admit-oom-${randomUUID().slice(0, 8)}`;
   t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); });
   const result = spawnTestUnit([...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=120s",
+    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", 
     ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, ADMIT, "--key", "oom-probe", "--what", "an OOM probe", "--", process.execPath, job.script], { env });
   const log = join(memory.NTS_MEMORY_LEDGER, LOG_DIR);
@@ -152,7 +152,7 @@ process.stdout.write('grew past its limit: '+kept.length+'\\n');
 `));
   t.after(() => { testUserManager("systemctl", ["stop", `${unit}.service`], { env }); });
   const result = spawnTestUnit([...toolingSliceArgs(env, "agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=120s",
+    "-p", "Nice=19", "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", 
     ...Object.entries(env).filter((row): row is [string, string] => row[1] !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, ADMIT, "--key", "oom-probe", "--what", "a real OOM probe", "--memory-max", "128M", "--", process.execPath, script], { env });
   const output = result.stdout + result.stderr;

@@ -27,7 +27,7 @@ function start(t:TestContext,root:string,env:NodeJS.ProcessEnv,entry:string,args
   const unit='nts-test-tooling-files-'+randomUUID(),membersEntry=join(root,'membership-entry.mjs');
   writeFileSync(membersEntry,generatedJavaScript(`import{declareOwnMembers}from ${JSON.stringify(new URL('./test-cgroup-members.ts',source).href)};declareOwnMembers(process.env,[process.pid]);`));
   const {child,ended,stopped}=startTestUnit(['--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(env,'agent'),
-    '-p','Nice=19','-p','CPUWeight=20','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0','-p','RuntimeMaxSec=300',
+    '-p','Nice=19','-p','CPUWeight=20','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0',
     '--working-directory='+root,...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
     process.execPath,'--import',membersEntry,entry,...args],{env:fixtureEnvironment(t)});
   if(child.pid)declareOwnMembers(env,[process.pid,child.pid]);
@@ -101,7 +101,7 @@ const env=gateEnvironment(fixtureEnvironment(t,{NTS_ORACLE_DEPENDENCIES:undefine
 if(env.NTS_MEMORY_LEDGER===process.env.NTS_MEMORY_LEDGER||env.NTS_MACHINE_JOB)throw Error('nested runner inherited the outer job');
 const unit='nts-test-file-nested-'+randomUUID();t.after(()=>testUserManager('systemctl',['stop',unit]));
 const command=fixedMembersUnitCommand([process.execPath,own.root+'/tooling/gate/run.mjs','format']);
-const child=spawnTestUnit(['--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=120','-p','LimitCORE=0','--working-directory='+own.root,...Object.entries(env).filter(([,value])=>value!==undefined).map(([key,value])=>'--setenv='+key+'='+value),...command]);
+const child=spawnTestUnit(['--collect','--wait','--pipe','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','--working-directory='+own.root,...Object.entries(env).filter(([,value])=>value!==undefined).map(([key,value])=>'--setenv='+key+'='+value),...command]);
 if(child.status!==0)throw Error(child.stdout+child.stderr);
 const observed=JSON.parse(readFileSync(own.marker,'utf8'));
 if(observed.ledger!==own.memory.NTS_MEMORY_LEDGER||!observed.job)throw Error('nested runner did not start in its private line');
@@ -179,7 +179,7 @@ import{spawnTestUnit,testUserManager}from ${JSON.stringify(join(root,'tooling/ga
 import{durableRecord}from ${JSON.stringify(join(root,'tooling/gate/durable-record.ts'))};import{toolingSliceArgs}from ${JSON.stringify(join(root,'tooling/gate/tooling-slice.ts'))};
 import{compileSync,memoryRun}from ${JSON.stringify(join(root,'tooling/census/worker-memory.ts'))};
 test('isolated entry',t=>{if(globalThis.toolingEntrySeen)throw Error('reused test process');globalThis.toolingEntrySeen=true;
-${index===0?`const unit='nts-test-file-leftover-'+randomUUID();const child=spawnTestUnit(['--collect','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','RuntimeMaxSec=120','-p','LimitCORE=0','/usr/bin/sleep','infinity']);if(child.status!==0)throw Error(child.stderr);`:
+${index===0?`const unit='nts-test-file-leftover-'+randomUUID();const child=spawnTestUnit(['--collect','--quiet','--unit='+unit,...toolingSliceArgs(process.env,'agent'),'-p','LimitCORE=0','/usr/bin/sleep','infinity']);if(child.status!==0)throw Error(child.stderr);`:
 `const previous=JSON.parse(readFileSync(${JSON.stringify(paths[0]+'.receipt')},'utf8'));const active=testUserManager('systemctl',['is-active',previous.unit]);if(active.stdout.trim()==='active')throw Error('preceding file did not drain its fixture service');const unit='';`}
 ${index===0?`const result=compileSync({memoryCapKb:64*1024},'python3',['-c','held=bytearray(128*1024**2); print(len(held))'],{encoding:'utf8'});if(!result.memoryKilled)throw Error('the helper skipped its private budget');t.after(async()=>{const run=memoryRun();run.close();await run.closed;});`:''}
 durableRecord(${JSON.stringify(path+'.receipt')},{worker:process.env.NTS_TOOLING_SLICE.replace(/-r[a-z0-9]{8}[.]slice$/,'.slice'),child:process.pid,slice:process.env.NTS_TOOLING_SLICE,unit});});`));

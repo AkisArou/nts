@@ -231,7 +231,7 @@ for (const row of targets) {
       NTS_BIN:join(target,'release/nts'),NTS_SUITE_BIN:join(target,'release/nts-suite'),
     }});
     const result=spawnTestUnit([...toolingSliceArgs(process.env,'agent'),`--unit=nts-test-count-seed-${randomUUID()}`,
-      '--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','RuntimeMaxSec=120',`--working-directory=${tree}`,
+      '--collect','--wait','--pipe','--quiet','-p','LimitCORE=0',`--working-directory=${tree}`,
       ...Object.entries(planned.env).filter(([,value])=>value!==undefined).map(([key,value])=>`--setenv=${key}=${value}`),
       '--',...command]);
     return {run,result};
@@ -562,7 +562,7 @@ for(const point of ['created','copied'] as const)test('a publisher killed after 
   writeFileSync(file,"import {readSync as __pauseRead} from 'node:fs';\n"+source.replace(anchor,anchor+'\n'+barrier));
   const env=fixtureEnvironment(t),unit='nts-907-pin-killed-'+randomUUID();
   const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,...toolingSliceArgs(env,'agent'),
-    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=300','-p','KillSignal=SIGKILL',
+    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','KillSignal=SIGKILL',
     ...Object.entries(env).filter((pair):pair is [string,string]=>typeof pair[1]==='string').map(([name,value])=>'--setenv='+name+'='+value),
     '--','taskset','-c','0-3,6-31',process.execPath,'--input-type=module','-e',PAUSED_PIN_CHILD,
     pathToFileURL(file).href,f.root,f.hash,join(f.cache,'run'),f.source],{env,stdin:'pipe'});

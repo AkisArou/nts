@@ -10,7 +10,7 @@ import { isTestCode, LINTED_TREE } from "./test-code.ts";
 
 export type TimingSite = { file: string; line: number; source: string };
 export { isTestCode };
-const timing = /\bsetTimeout\b|\bsetInterval\b|\bAtomics\s*\.\s*wait\b|\bsleep\b|\b(?:Date|performance)\s*\.\s*now\s*\(|\btimeout\s*:/;
+const timing = /\bsetTimeout\b|\bsetInterval\b|\bAtomics\s*\.\s*wait\b|\bsleep\b|\b(?:Date|performance)\s*\.\s*now\s*\(|\btimeout\s*:|\bRuntimeMax(?:Sec|USec)\s*=|\bcpuAllowance\s*:/;
 
 export function timingSites(file: string, source: string): TimingSite[] {
   return source.split(/\r?\n/).flatMap((text, index) => {

@@ -112,7 +112,7 @@ child.once('message',()=>{
   const unit='nts-test-doctest-stop-'+randomUUID();
   t.after(()=>{testUserManager('systemctl', ['stop',unit], { env:base });});
   const setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
-  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','RuntimeMaxSec=30s','-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31',
+  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31',
     '--working-directory='+root,...setenv,process.execPath,new URL('./doctests.ts',import.meta.url).pathname], { env:base });
   assert.equal(ran.status,2,ran.stdout+ran.stderr);
   assert.match(ran.stderr,/compiled an artifact instead of reusing its build preparation/);

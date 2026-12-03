@@ -70,7 +70,7 @@ export const STEPS = rows.map(row => {
   const planned = gateEnvironment({ ...hostEnvironment(process.env), HOME: join(own, "home") }, { run, owned: { NTS_GATE_STEPS: "clippy tests", CARGO_TARGET_DIR: join(own, "target"), ...ownMemory(join(own, "memory")) } });
   const unit = `nts-test-step-table-${randomUUID()}`;
   const refused = spawnTestUnit([...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
-    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=60",
+    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", 
     `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")]);
   assert.equal(refused.status, 2, refused.stdout + refused.stderr);
@@ -97,7 +97,7 @@ test("a failed build step does not cancel doctests: they run on their own prepar
     CARGO_TARGET_DIR: target, NTS_DOCTEST_PREPARATION: receipt, ...gateFixtureMemory(join(own, "memory"), root) } });
   const unit = `nts-test-step-table-doctests-${randomUUID()}`;
   const ran = spawnTestUnit([...toolingSliceArgs(process.env, "agent"), `--unit=${unit}`,
-    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=90",
+    "--collect", "--wait", "--pipe", "--quiet", "-p", "LimitCORE=0", 
     `--working-directory=${root}`, ...Object.entries(planned.env).filter(([,value]) => value !== undefined).map(([name,value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")]);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as { steps: { name: string; verdict: string; started_at: string; wall: number }[] };

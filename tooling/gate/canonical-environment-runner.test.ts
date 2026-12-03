@@ -60,7 +60,7 @@ fi
   const unit='nts-1152-canonical-canary-'+run.split('/').pop()!+'.service';
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
   const actual=spawnTestUnit(['--quiet','--pipe','--wait','--collect','--unit='+unit,
-    '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','-p','RuntimeMaxSec=90s','--working-directory='+root,
+    '-p','LimitCORE=0','-p','Nice=19','-p','CPUWeight=20','--working-directory='+root,
     ...Object.entries(env).flatMap(([key,value])=>value===undefined?[]:['--setenv='+key+'='+value]),
     'taskset','-c','0-3,6-31',process.execPath,join(gate,'run.mjs')], { env:fixtureEnvironment(t) });
   const summary=JSON.parse(readFileSync(join(directory,"summary.json"),"utf8"));

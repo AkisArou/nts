@@ -53,14 +53,17 @@ test('owned root departure needs the acquired identity, inactive manager and abs
   assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>({...own}),populated:()=>1,manager:()=>manager}),{state:'present',populated:1});
   for(const loadState of ['loaded','not-found'])assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>{throw Error('absent root supplies no populated zero');},manager:()=>({...manager,loadState})}),{state:'departed'});
   let reads=0;
-  assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?own:undefined,populated:()=>{throw Object.assign(Error('removed during events read'),{code:'ENOENT'});},manager:()=>manager}),{state:'departed'});
+  for(const code of ['ENOENT','ENODEV']){
+    const lost=Object.assign(Error('removed during events read'),{code});
+    reads=0;
+    assert.deepEqual(observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?own:undefined,populated:()=>{throw lost;},manager:()=>manager}),{state:'departed'});
+    assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>own,populated:()=>{throw lost;},manager:()=>manager}),error=>error===lost);
+  }
   assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>({...own,inode:'456'}),populated:()=>0,manager:()=>manager}),/identity changed/);
   for(const activeState of ['active','activating','deactivating','failed',''])assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,activeState})}),/remains live or unknown/);
   assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>undefined,populated:()=>0,manager:()=>({...manager,group:'/foreign/root.slice'})}),/manager changed groups/);
   const denied=Object.assign(Error('events unreadable'),{code:'EACCES'});
   assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>own,populated:()=>{throw denied;},manager:()=>manager}),error=>error===denied);
-  const missing=Object.assign(Error('events missing inside live root'),{code:'ENOENT'});
-  assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>own,populated:()=>{throw missing;},manager:()=>manager}),error=>error===missing);
   reads=0;assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?undefined:own,populated:()=>0,manager:()=>manager}),/reappeared/);
   reads=0;assert.throws(()=>observeOwnedCgroup('gate root',own,{identity:()=>reads++===0?own:{...own,inode:'456'},populated:()=>0,manager:()=>manager}),/identity changed/);
 });

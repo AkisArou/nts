@@ -168,7 +168,7 @@ import {selectRange,selectionInfrastructure} from ${JSON.stringify(selector.href
 try{process.stdout.write(JSON.stringify(selectRange(process.cwd(),process.argv[1]).checks.steps));}
 catch(error){process.stderr.write(String(error)+'\\n');process.exitCode=selectionInfrastructure(error)?75:1;}
 `;
-  const {child,ended,stopped}=startTestUnit(['--scope','--collect','--quiet',`--unit=${unit}`,...toolingSliceArgs(env,'agent'),'-p','RuntimeMaxSec=90s',
+  const {child,ended,stopped}=startTestUnit(['--scope','--collect','--quiet',`--unit=${unit}`,...toolingSliceArgs(env,'agent'),
     '--','taskset','-c','0-3,6-31',process.execPath,'--input-type=module','-e',script,`${base}..${tip}`],{env,cwd:repo,detached:mode==='interrupted'});
   const foreground=mode==='interrupted'?ownedProcessGroup(child):undefined;
   const wait={stopped};

@@ -22,6 +22,16 @@ test("the lint rejects sleeps, aliased timers, clocks and short process deadline
   assert.deepEqual(timingSites("new.test.ts", "// a sleep in a comment is documentation\nawait waitFor('ready',()=>ready); assert.ok(ready);"), []);
 });
 
+test("the lint rejects wall limits even in separately constructed fixture arguments", () => {
+  const property = ['RuntimeMax', 'Sec'].join('');
+  const sources=[
+    `startTestUnit(["--unit=x", "-p", "${property}=120s", "true"]); `,
+    `const properties=["--property=${property}=120s"];\nconst args=["--unit=x", ...properties, "true"];\nspawnTestUnit(args);`,
+    `const generated=\`spawnTestUnit(["--property=${property}=120s", "true"])\`;`,
+  ];
+  for(const source of sources)assert.equal(timingProblems(timingSites("new.test.ts",source),[]).length,1,source);
+});
+
 test("a reviewed site cannot bless a different file or an additional timer", () => {
   const source = "await sleep(10);";
   const reviewed = [{file:"one.test.ts",source,kind:"hang guard",reason:"fixture barrier",count:1}];

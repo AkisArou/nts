@@ -94,7 +94,7 @@ test('a candidate runner adopts the current service prepared tmp, runs a step an
   durableRecord(join(home,'environment.json'),planned.env);
   const unit=`nts-841-prepared-${randomUUID()}.service`;
   t.after(()=>{testUserManager('systemctl', ['stop',unit]);});
-  const actual=spawnTestUnit(['--collect','--wait','--pipe',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',...systemdEnvironment(),
+  const actual=spawnTestUnit(['--collect','--wait','--pipe',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0',...systemdEnvironment(),
     'taskset','-c','0-3,6-31',process.execPath,fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,'prepared-runner',join(home,'unused-ready')]);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);assert.equal(readFileSync(join(run,'step-ran'),'utf8'),'ran');
   const summary=JSON.parse(readFileSync(join(run,'summary.json'),'utf8'));
@@ -329,7 +329,7 @@ for(const mode of ['green','red','signal','forced','force-copy'] as const)test(`
   }
   const unit=`nts-841-tmp-${randomUUID()}.service`;
   t.after(()=>{testUserManager('systemctl', ['stop',unit], { env });});
-  const start=spawnTestUnit(['--collect',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','RuntimeMaxSec=240',
+  const start=spawnTestUnit(['--collect',`--unit=${unit}`,'-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0',
     ...(['forced','force-copy'].includes(mode)?['-p','KillSignal=SIGKILL']:[]),...systemdEnvironment(env),process.execPath,
     fileURLToPath(new URL('./run-temporary-lifetime-fixture.ts',import.meta.url)),home,mode,ready], { env });
   assert.equal(start.status,0,start.stderr);

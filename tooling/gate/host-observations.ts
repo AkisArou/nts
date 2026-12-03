@@ -23,6 +23,11 @@ export class CgroupDeparted extends HostObservationError {
   readonly group:string;
   constructor(group:string,cause:unknown){super(`host observation cgroup has departed: ${group}`,{cause});this.group=group;}
 }
+/** A read can lose an acquired kernel object after its file was opened. */
+export function isCgroupDeparture(error:unknown,group:string):boolean{
+  if(error instanceof CgroupDeparted)return error.group===group;
+  return ['ENOENT','ENODEV','ESRCH'].includes((error as NodeJS.ErrnoException)?.code??'');
+}
 /** All live cgroup operations share this provenance and errno boundary.
  * A successful stat, a parent's listing, or a retained inode proves existence.
  * Merely asking for a path does not. */
@@ -47,7 +52,7 @@ export class CgroupObservations {
     checkedGroup(group);
     try{return read();}catch(error){
       if(error instanceof HostObservationError)throw error;
-      if(this.#seen.has(group)&&['ENOENT','ENODEV','ESRCH'].includes((error as NodeJS.ErrnoException).code??''))throw new CgroupDeparted(group,error);
+      if(this.#seen.has(group)&&isCgroupDeparture(error,group))throw new CgroupDeparted(group,error);
       throw new HostObservationError(`host observation cgroup ${group} ${operation} failed: ${String(error)}`,{cause:error});
     }
   }
@@ -215,7 +220,7 @@ export interface HostObservations {
   ownCgroup():string;
   machinePressure():PressureReading;
   cgroupPressure(group:string):PressureReading;
-  cgroupCpuSample(group:string):CgroupCpuSample;
+  cgroupCpuSample(group:string,inode?:string):CgroupCpuSample;
   loopDelay():LoopDelayMeter;
   processUsers(roots:readonly string[],scope?:TreeProcessScope):TreeProcessObservation;
   /** The consumer applies its ownership guard to this explicit unit view. */
@@ -231,10 +236,10 @@ function liveOwnCgroup():string{
   if(!match)throw new HostObservationError('host observation pressure.ownCgroup is missing');
   return checkedGroup(match[1]!);
 }
-function livePressure(cgroups:CgroupObservations,group?:string):PressureReading{
+function livePressure(cgroups:CgroupObservations,group?:string,inode?:string):PressureReading{
   const root=group===undefined?'/proc/pressure':`/sys/fs/cgroup${checkedGroup(group)}`;
   const read=()=>{
-    if(group!==undefined)cgroups.inode(group);
+    if(group!==undefined)cgroups.inode(group,inode);
     const identity=statSync(root,{bigint:true}),resources={} as PressureReading['resources'];
     for(const resource of PRESSURE_RESOURCES)resources[resource]=parsePressure(readFileSync(`${root}/${resource}${group===undefined?'':'.pressure'}`,'utf8'),`pressure.${root}.${resource}`);
     const after=statSync(root,{bigint:true});
@@ -312,7 +317,7 @@ export function parseCgroupCpu(text:string):CgroupCpu {
   };
   return {usageUsec:counter('usage_usec'),userUsec:counter('user_usec'),systemUsec:counter('system_usec')};
 }
-function liveCgroupCpu(path:string,cgroups:CgroupObservations):CgroupCpu { cgroups.inode(path);return parseCgroupCpu(cgroups.text(path,'cpu.stat')); }
+function liveCgroupCpu(path:string,cgroups:CgroupObservations,inode?:string):CgroupCpu { cgroups.inode(path,inode);return parseCgroupCpu(cgroups.text(path,'cpu.stat')); }
 
 type MountEntry={id:string;device:string;path:string};
 const atOrBelow=(path:string,base:string)=>path===base||path.startsWith(base==='/'?'/':base+'/');
@@ -481,12 +486,12 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       return value;
     };
     read();
-    const cpuOf=(value:HostObservationFixture,path:string):CgroupCpu=>{
-      const cpu=value.cpu;if(cpu.kind==='live')return liveCgroupCpu(path,cgroups);
+    const cpuOf=(value:HostObservationFixture,path:string,inode?:string):CgroupCpu=>{
+      const cpu=value.cpu;if(cpu.kind==='live')return liveCgroupCpu(path,cgroups,inode);
       return cpuCounters(cpu.cgroups?.[path]??cpu.default,`cpu.cgroups.${path}`);
     };
-    const pressureOf=(value:HostObservationFixture,group:string):PressureReading=>{
-      checkedGroup(group);const pressure=value.pressure;if(pressure.kind==='live')return livePressure(cgroups,group);
+    const pressureOf=(value:HostObservationFixture,group:string,inode?:string):PressureReading=>{
+      checkedGroup(group);const pressure=value.pressure;if(pressure.kind==='live')return livePressure(cgroups,group,inode);
       return pressureReading(pressure.cgroups?.[group]??{...pressure.default,identity:group+':'+pressure.default.identity},'pressure.cgroups.'+group);
     };
     const nowOf=(value:HostObservationFixture):number=>{
@@ -644,7 +649,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
       machinePressure:()=>pressureReading(read().pressure.machine,'pressure.machine'),
       cgroupPressure:group=>pressureOf(read(),group),
       // One read: the counters and the clock of one version of the file.
-      cgroupCpuSample:group=>{const value=read(),cpu=cpuOf(value,group),pressure=pressureOf(value,group);return {cpu,pressure,atMs:nowOf(value)};},
+      cgroupCpuSample:(group,inode)=>{const value=read(),cpu=cpuOf(value,group,inode),pressure=pressureOf(value,group,inode);return {cpu,pressure,atMs:nowOf(value)};},
       loopDelay:()=>{
         const initial=read().loopDelay;if(initial.kind==='live')return liveLoopDelay();let closed=false;
         const opened=()=>{if(closed)throw new HostObservationError('host observation loopDelay meter is closed');};
@@ -684,7 +689,7 @@ export function hostObservations(env:NodeJS.ProcessEnv=process.env,readPacket=(p
     ownCgroup:liveOwnCgroup,
     machinePressure:()=>livePressure(cgroups),
     cgroupPressure:group=>livePressure(cgroups,group),
-    cgroupCpuSample:group=>{const cpu=liveCgroupCpu(group,cgroups),pressure=livePressure(cgroups,group);return {cpu,pressure,atMs:performance.now()};},
+    cgroupCpuSample:(group,inode)=>{const cpu=liveCgroupCpu(group,cgroups,inode),pressure=livePressure(cgroups,group,inode);return {cpu,pressure,atMs:performance.now()};},
     loopDelay:liveLoopDelay,
   };
 }

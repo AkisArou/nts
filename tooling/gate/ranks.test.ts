@@ -139,7 +139,7 @@ function fixture(t: TestContext) {
     const local = placement.map(arg => arg.startsWith("--slice=") ? `--slice=${scopes.slice}` : arg);
     const setenv = Object.entries({ ...env, ...options.owned }).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
     const {child,ended:done,stopped}=startTestUnit([...(options.service ? [] : ["--scope"]), `--unit=${unit}`, "--collect", "--quiet",
-      ...(options.service ? ["--wait", "--pipe", "--property=LimitCORE=0", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=300s", ...setenv] : []),
+      ...(options.service ? ["--wait", "--pipe", "--property=LimitCORE=0", "--property=TimeoutStopSec=5s", ...setenv] : []),
       ...local, "--", ...command], { env: { ...env, ...options.owned }});
     let out = "", err = "";
     child.stdout.setEncoding("utf8").on("data", data => { out += data; }); child.stderr.setEncoding("utf8").on("data", data => { err += data; });
@@ -212,7 +212,7 @@ function oomUnit(t: TestContext, caller: Priority) {
     assignTestValues(child, extra);
     const setenv = Object.entries(child).flatMap(([key, value]) => value === undefined ? [] : [`--setenv=${key}=${value}`]);
     return [`--slice=${sliceFor(rank)}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-      "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
       ...setenv, "--", ...command];
   };
   const launch = async (code: string, extra?: NodeJS.ProcessEnv) =>
@@ -351,7 +351,7 @@ import {spawnTestUnit} from ${JSON.stringify(TEST_UNIT)};
 import assert from "node:assert/strict";
 const service = spawnTestUnit(${JSON.stringify([
   `--slice=${slice}`, `--unit=${service}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-  "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+  "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
   ...setenv(privateEnv),
   "--", process.execPath, "--input-type=module", "-e", direct,
 ])});
@@ -359,7 +359,7 @@ assert.equal(service.status, 0, service.stderr);
 process.stdout.write(JSON.stringify({parent: score(), service: JSON.parse(service.stdout)}));`);
   const { ended } = startTestUnit([
     `--slice=${slice}`, `--unit=${parent}`, "--collect", "--wait", "--pipe", "--quiet", "--expand-environment=no",
-    "--property=RuntimeMaxSec=60s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
     `--property=${oomScoreProperty(rank)}`, ...setenv(env), "--", process.execPath, "--input-type=module", "-e", launch,
   ], { env });
   const result = await ended;

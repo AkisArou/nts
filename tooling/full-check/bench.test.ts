@@ -101,7 +101,7 @@ function inUnit(t: TestContext, root: string, body: (unit: string) => string) {
   const setenv = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   t.after(() => { testUserManager("systemctl", ["stop", unit], { env:fixtureEnvironment(t) }); });
   const ran = spawnTestUnit([`--slice=${slice}`, `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-    "--property=RuntimeMaxSec=300s", "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
+    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31",
     ...setenv, ...fixedMembersUnitCommand([process.execPath, script])], { env:fixtureEnvironment(t) });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);
   return memory;

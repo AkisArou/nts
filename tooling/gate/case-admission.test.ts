@@ -1,4 +1,5 @@
 import { spawnTestUnit, testUserManager } from "./test-unit.ts";
+import {userManagerExit} from './user-manager.ts';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
@@ -21,6 +22,8 @@ function runFixture(t:TestContext,{payload,live=true}:{payload:string;live?:bool
   const f=fixture(t),gate=join(f.tree,'tooling/gate');
   copyModuleClosure(['tooling/gate/tokens.mjs','tooling/census/worker-memory.ts','tooling/gate/token-command.ts','tooling/gate/case-spawn.ts','tooling/gate/json-lines.ts'],f.tree);
   const memory=ownMemory(join(f.own,'memory'),{availableKiB:4*2**20,totalKiB:4*2**20,
+    // Admission and cap wiring is independent of the private integrity step's clock.
+    clock:{kind:'fixed',now:0},
     resident:live?{kind:'live'}:{kind:'fixed',defaultBytes:0},scopePeak:{kind:'live'}});
   const table=join(gate,'step-table.mjs');
   writeFileSync(table,readFileSync(table,'utf8').replace('export const STEPS = [','const ORIGINAL = [')+'\nexport const STEPS=ORIGINAL.map(row=>row.name==="integrity"?{name:"integrity",slots:2,min:1,elastic:true,bound:60}:row);\n');
@@ -56,13 +59,23 @@ ${payload}
   const launcher=f.options(['integrity']).env;assert.ok(launcher);
   const env=gateEnvironment(launcher,{run:f.run,owned:{...memory,...f.cache.owned,
     NTS_GATE_TARGET:f.target,NTS_GATE_STEPS:'integrity',NTS_GATE_SLOTS:'2',NTS_TOOLING_SLICE:slice,NTS_CENSUS_MEMORY_CAP_KB:String(2*GiB/1024)},oracleRoot:f.tree}).env;
-  const result=spawnTestUnit(['--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
-    '--working-directory='+f.tree,'-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
-    ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])], { maxBuffer:16*MiB });
-  testUserManager('systemctl', ['stop',unit]);
+  let result:ReturnType<typeof spawnTestUnit>;
+  try {
+    result=spawnTestUnit(['--unit='+unit,'--slice='+slice,'--collect','--wait','--pipe','--quiet',
+        '--working-directory='+f.tree,'-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
+        ...Object.entries(env).filter(([,value])=>value!==undefined).map(([name,value])=>'--setenv='+name+'='+value),...fixedMembersUnitCommand([process.execPath,join(gate,'run.mjs')])], { maxBuffer:16*MiB });
+  } finally {testUserManager('systemctl',['stop',unit]);}
   const output=result.stdout+result.stderr;
-  assert.ok(result.status!==null,output);
-  const summary=JSON.parse(readFileSync(join(f.run,'summary.json'),'utf8')) as Summary;
+  const summaryPath=join(f.run,'summary.json');
+  const missingSummary=`${unit}: expected summary.json after ${userManagerExit(result)}\n${output}`;
+  assert.notEqual(result.status,null,missingSummary);
+  let summaryText:string;
+  try{summaryText=readFileSync(summaryPath,'utf8');}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    throw Error(missingSummary,{cause:error});
+  }
+  const summary=JSON.parse(summaryText) as Summary;
   const queueEvents=readFileSync(join(f.run,'costs/queue.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line) as QueueEvent);
   return {status:result.status,summary,output,events:queueEvents};
 }

@@ -444,7 +444,7 @@ fi
   } });
   const setenv = Object.entries(planned.env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   const result = spawnTestUnit([`--unit=${unit}`, `--slice=${slice}`, "--collect", "--wait", "--pipe", "--quiet",
-    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=RuntimeMaxSec=300s", "--property=TimeoutStopSec=5s",
+    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s",
     `--working-directory=${root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(gate, "run.mjs")])], { env });
   assert.ok(existsSync(join(run, "summary.json")), result.stdout + result.stderr);
   const summary = JSON.parse(readFileSync(join(run, "summary.json"), "utf8")) as {

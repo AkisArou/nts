@@ -111,7 +111,7 @@ if('module.exports' in exports)exports['module.exports']=facade;
 mock.module('node:fs',{exports});
 const {durableRecord}=await import(${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)});
 durableRecord(target,{ready:true,payload:'complete bytes'});`;
-  const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--quiet',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0','-p','RuntimeMaxSec=300s',
+  const {child,ended,stopped}=startTestUnit(['--wait','--pipe','--collect','--quiet',...toolingSliceArgs(process.env,"agent"),'--unit='+unit,'-p','LimitCORE=0',
     ...Object.entries(env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
     process.execPath,'--experimental-test-module-mocks','--input-type=module','-e',source,target,ready],{env,stdin:'pipe'});
   await waitFor('the owner to pause after writing half its temporary',()=>existsSync(ready),{stopped});

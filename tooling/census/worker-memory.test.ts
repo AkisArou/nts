@@ -983,7 +983,7 @@ try {
   const result = spawnTestUnit(["--collect", "--wait", "--pipe", "--quiet", `--unit=${unit}`,
     ...toolingSliceArgs(env, "agent"), ...systemdEnvironment(env),
     ...Object.entries(env).filter(([, value]) => value !== undefined).map(([key, value]) => `--setenv=${key}=${value}`),
-    "-p", "Nice=19", "-p", "CPUWeight=20", "-p", "RuntimeMaxSec=300", "-p", "LimitCORE=0",
+    "-p", "Nice=19", "-p", "CPUWeight=20", "-p", "LimitCORE=0",
     "taskset", "-c", "0-3,6-31", process.execPath, script], { env });
   assert.equal(result.status, 0, result.stderr);
   const actual = JSON.parse(result.stdout);
@@ -1085,14 +1085,13 @@ const run = new MemoryRun({ budgetBytes: 128 * 2 ** 20, id: "killed633" });
 const worker = run.worker(0, 64 * 2 ** 20);
 durableRecord(${JSON.stringify(ready)}, { slice: run.slice, worker: worker.slice });
 setInterval(() => {}, 60_000);`;
-  // The enclosing test slice stops this service if its test process aborts.
-  // The runtime bound also covers a plain node --test without a slice owner.
+  // The fixture stays in the test slice when granted one, and follows the
+  // calling unit's lifetime even when it runs directly in the agent rank.
   const started = spawnTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet",
-    "-p", "RuntimeMaxSec=300s", "-p", "LimitCORE=0", process.execPath, "--input-type=module", "-e", census], {}, "the killed census's unit");
+    "-p", "LimitCORE=0", process.execPath, "--input-type=module", "-e", census], {}, "the killed census's unit");
   assert.equal(started.status, 0, started.stderr);
   const parentSlice=toolingSlice();
   if(parentSlice)assert.equal(show(unit,"Slice"),parentSlice,"the run owns the fixture even if its test aborts");
-  assert.equal(show(unit,"RuntimeMaxUSec"),"5min","a plain test run still has a lifetime bound");
   await waitFor("the census's slices named in its ready file", () => existsSync(ready));
   const named = JSON.parse(readFileSync(ready, "utf8")) as { slice: string; worker: string };
   slices = [named.slice, named.worker];

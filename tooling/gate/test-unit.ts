@@ -3,17 +3,27 @@
 // UserManagerError the tooling runner holds a file for, never an assertion
 // about systemd-run's exit status. What the unit's payload did stays the
 // test's to judge.
-import {spawnSync,type SpawnOptions,type SpawnSyncOptionsWithStringEncoding} from 'node:child_process';
-import {startTransientUnit,transientUnit,userManager,type TransientUnitResult,type UserManagerCommand,type UserManagerPhase,type UserManagerResult} from './user-manager.ts';
+import {spawnSync,type SpawnOptions} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {setTimeout as poll} from 'node:timers/promises';
+import {runAsCommand} from '../differential/command-entry/main.ts';
+import {startTransientUnit,userManager,userManagerExit,UserBusUnreachableError,UserManagerError,UserManagerSignalError,type TransientUnitResult,type UserManagerCommand,type UserManagerPhase,type UserManagerResult} from './user-manager.ts';
 import {TEST_HANG_MS,testProcessResult} from './test-wait.ts';
 import {testEnvironment} from './test-environment.ts';
 import {oomRank,oomScoreProperty,priorityOf,rankOfSlice} from './ranks.ts';
 import {commandAfterPrefixes} from './shell-commands.ts';
+import {fixtureLauncherCpu,fixtureUnitNow,fixtureUnitObservation,TestUnitBudget,TEST_UNIT_CPU_SECONDS,type UnitState} from './test-unit-guard.ts';
+import {requireOwnUnit} from './scopes/bound-slice.ts';
 
-function rankedTestUnit(args:readonly string[]):readonly string[]{
+function unitOptions(args:readonly string[]):readonly string[]{
   const {at}=commandAfterPrefixes(['systemd-run',...args]);
   const separator=args.indexOf('--');
-  const options=args.slice(0,separator<0?at-1:Math.min(separator,at-1));
+  return args.slice(0,separator<0?at-1:Math.min(separator,at-1));
+}
+
+function rankedTestUnit(args:readonly string[],options:readonly string[]):readonly string[]{
   // A scope keeps the client's process. The manager forks a service and
   // needs the destination rank, or the launcher's rank when none was named.
   if(options.includes('--scope'))return args;
@@ -31,23 +41,238 @@ export function testUserManager(command:UserManagerCommand,args:readonly string[
     testProcessResult(spawnSync(file,argv,{...spawnOptions,env}),[file,...argv].join(' ')));
 }
 
-/** `systemd-run --user args`, waited for under the shared test hang guard. */
-export function spawnTestUnit(args:readonly string[],options:Omit<SpawnSyncOptionsWithStringEncoding,'encoding'|'timeout'>={},
-  what=['systemd-run',...args.filter(arg=>arg.startsWith('--unit=')).slice(0,1)].join(' ')):TransientUnitResult{
-  return transientUnit(rankedTestUnit(args),{...options,env:options.env??testEnvironment(),timeout:TEST_HANG_MS},
-    (command,argv,spawnOptions)=>testProcessResult(spawnSync(command,argv,spawnOptions),what));
+type UnitAllowance={seconds:number;reason:string};
+type UnitOptions={cpuAllowance?:UnitAllowance;maxBuffer?:number};
+type UnitLaunch={unit:string;owner:string;callingUnit:string;holder:string;waits:boolean;args:readonly string[];cpuSeconds:number};
+function unitLaunch(args:readonly string[],allowance:UnitAllowance|undefined):UnitLaunch{
+  const options=unitOptions(args),scope=options.includes('--scope');
+  if(options.some(arg=>/^(?:--property=|-p=?)?RuntimeMax(?:Sec|USec)=/.test(arg)))
+    throw Error('test units use the shared CPU and inactivity guard instead of a RuntimeMaxSec property');
+  const at=options.findIndex(arg=>arg==='--unit'||arg.startsWith('--unit='));
+  const name=at<0?undefined:options[at]==='--unit'?options[at+1]:options[at]!.slice('--unit='.length);
+  if(!name||!/^[a-zA-Z0-9_:.-]+$/.test(name))throw Error('test fixture unit needs an explicit name');
+  if(allowance&&!allowance.reason.trim())throw Error(`fixture unit ${name} needs a reason for its CPU allowance`);
+  const cpuSeconds=allowance?.seconds??TEST_UNIT_CPU_SECONDS;
+  if(!Number.isFinite(cpuSeconds)||cpuSeconds<=0)throw Error(`fixture unit ${name} needs a positive CPU allowance`);
+  const suffix=scope?'.scope':'.service';
+  const unit=name.endsWith(suffix)?name:name+suffix;
+  const owner='nts test fixture '+randomUUID();
+  const callingUnit=requireOwnUnit();
+  const holder='ntsfixturecpu'+owner.slice(-36).replaceAll('-','')+'.slice';
+  const waits=scope||options.includes('--wait')||options.includes('--pipe');
+  // Waiting for the launch client is separate from the unit's lifetime.
+  // The manager stops the fixture even if the caller and its client die.
+  const ownership=[`--property=BindsTo=${callingUnit}`,`--property=After=${callingUnit}`];
+  return {unit,owner,callingUnit,holder,waits,args:[`--description=${owner}`,...ownership,...rankedTestUnit(args,options)],cpuSeconds};
 }
 
+type ManagerState=UnitState&{owner:string;subState:string;invocation?:string;cpuUsec?:number};
+function managerState(unit:string,env:NodeJS.ProcessEnv):ManagerState{
+  const shown=testUserManager('systemctl',['show',unit,'-p','LoadState','-p','ActiveState','-p','SubState','-p','ControlGroup',
+    '-p','Description','-p','InvocationID','-p','CPUUsageNSec'],{env});
+  if(shown.status!==0)throw Error(shown.stderr.trim()||userManagerExit(shown));
+  const field=(name:string)=>{
+    const value=shown.stdout.split('\n').find(row=>row.startsWith(name+'='));
+    if(value===undefined)throw Error(`manager lacks ${name} for ${unit}`);
+    return value.slice(name.length+1);
+  };
+  const invocation=/^InvocationID=([a-f0-9]{32})$/m.exec(shown.stdout)?.[1];
+  const cpuNs=Number(/^CPUUsageNSec=(\d+)$/m.exec(shown.stdout)?.[1]);
+  return {loadState:field('LoadState'),activeState:field('ActiveState'),group:field('ControlGroup'),
+    owner:field('Description'),subState:field('SubState'),
+    ...(invocation&&!/^0+$/.test(invocation)?{invocation}:{}),
+    ...(Number.isSafeInteger(cpuNs)?{cpuUsec:cpuNs/1000}:{})};
+}
+
+function checkedManager(command:UserManagerCommand,args:readonly string[],env:NodeJS.ProcessEnv,once=false):void{
+  const ran=testUserManager(command,args,{env,once});
+  if(ran.status!==0||ran.error)throw Error(ran.stderr.trim()||userManagerExit(ran));
+}
+
+// An ordering dependency keeps the exact unit loaded after its cgroup goes
+// away. The empty slice only retains accounting and never hosts the fixture.
+function retainAccounting({unit,holder,callingUnit}:UnitLaunch,env:NodeJS.ProcessEnv):()=>void{
+  const release=()=>checkedManager('systemctl',['stop',holder],env);
+  try{
+    checkedManager('busctl',['call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
+      'StartTransientUnit','ssa(sv)a(sa(sv))',holder,'fail','4',
+      'After','as','2',callingUnit,unit,'BindsTo','as','1',callingUnit,
+      'CollectMode','s','inactive-or-failed','StopWhenUnneeded','b','false','0'],env,true);
+    checkedManager('systemctl',['start',holder],env);
+  }catch(error){
+    const what=`fixture unit ${unit}: retaining CPU accounting`;
+    const primary=error instanceof UserManagerError?error.within(what):Error(`${what}: ${String(error)}`,{cause:error});
+    throw cleanupError(primary,`releasing ${holder}`,()=>{
+      if(managerState(holder,env).loadState==='loaded')release();
+    });
+  }
+  return release;
+}
+
+type LauncherActivity={pending:boolean;pid?:number;output:number;tooMuchOutput:boolean;answer?:TransientUnitResult;failure?:unknown};
+async function monitorUnit(launch:UnitLaunch,env:NodeJS.ProcessEnv,activity:()=>LauncherActivity,
+  launcherClosed:Promise<void>,now:()=>number,handOff=false,entered=()=>{}):Promise<void>{
+  const {unit,owner,cpuSeconds}=launch,manager=()=>managerState(unit,env);
+  const budget=new TestUnitBudget(cpuSeconds,now());
+  const wake=new AbortController();
+  void launcherClosed.then(()=>wake.abort());
+  let observed:ReturnType<typeof fixtureUnitObservation>,launcherCpu=0,invocation:string|undefined;
+  try{
+    for(;;){
+      const state=activity();
+      if(state.failure!==undefined)throw state.failure;
+      if(state.tooMuchOutput)throw Error('output exceeded its capture limit');
+      const work=observed?.sample();
+      if(!observed||!work||!state.pending){
+        if(handOff&&!state.pending&&state.answer?.status===0)return;
+        const status=manager();
+        if(status.owner===owner){
+          if(invocation&&invocation!==status.invocation)throw Error('owned invocation changed before accounting completed');
+          if(!invocation&&status.invocation){invocation=status.invocation;entered();}
+          if(!observed&&status.group)observed=fixtureUnitObservation(unit,status.group,manager);
+          const terminal=status.activeState==='inactive'||status.activeState==='failed'||status.subState==='exited';
+          if(terminal&&!state.pending){
+            if(!invocation||status.cpuUsec===undefined)throw Error('terminal CPUUsageNSec is unavailable for the owned invocation');
+            const reason=budget.cpuLimit(status.cpuUsec);
+            if(reason)throw Error(reason);
+            return;
+          }
+        }else if(invocation||(!state.pending&&launch.waits&&state.answer?.status===0)){
+          throw Error('terminal CPUUsageNSec lacks the owned invocation');
+        }else if(!state.pending&&state.answer?.status!==0){
+          return; // the retained unit was never launched
+        }
+      }
+      let launchProgress=false;
+      if(!observed&&state.pending){
+        const launcher=fixtureLauncherCpu(state.pid);
+        launchProgress=launcher.runnable||launcher.cpu>launcherCpu;
+        launcherCpu=launcher.cpu;
+      }
+      const reason=budget.sample(now(),state.output,work,launchProgress);
+      if(reason)throw Error(observed&&!work?`cgroup departed before accounting completed; ${reason}`:
+        observed?reason:`launcher did not enter its cgroup; ${reason}`);
+      if(state.pending){
+        try{await poll(observed?1000:200,undefined,{signal:wake.signal});}
+        catch(error){if(!wake.signal.aborted)throw error;}
+      }else await poll(200,undefined,{ref:launch.waits});
+    }
+  }catch(error){
+    if(error instanceof UserManagerError)throw error.within(`fixture unit ${unit}`);
+    throw Error(`fixture unit ${unit}: ${error instanceof Error?error.message:String(error)}`,{cause:error});
+  }
+}
+
+function stopOwnedUnit({unit,owner}:UnitLaunch,env:NodeJS.ProcessEnv):void{
+  if(managerState(unit,env).owner===owner)checkedManager('systemctl',['stop',unit],env);
+}
+
+function cleanupError(primary:unknown,what:string,cleanup:()=>void):unknown{
+  try{cleanup();return primary;}
+  catch(error){
+    if(primary===undefined)return Error(`${what}: ${String(error)}`,{cause:error});
+    const message=`${String(primary)}; ${what}: ${String(error)}`;
+    return primary instanceof UserManagerError
+      ?primary.within(`${what} also failed (${String(error)})`)
+      :new AggregateError([primary,error],message);
+  }
+}
+
+type SyncOptions=UnitOptions&{env?:NodeJS.ProcessEnv;cwd?:string|URL};
+type UnitReply={result:Omit<TransientUnitResult,'error'>&{error?:string}}|{failure:string;phase?:UserManagerPhase;managerSignal?:boolean};
+const COMMAND=fileURLToPath(import.meta.url);
+
+/** Synchronous fixtures use the same supervisor in a private Node command. */
+export function spawnTestUnit(args:readonly string[],options:SyncOptions={},what?:string):TransientUnitResult{
+  const {env=testEnvironment(),cwd,maxBuffer=2**20,cpuAllowance}=options;
+  const launch=unitLaunch(args,cpuAllowance);
+  const release=retainAccounting(launch,env);
+  let handedOff=false,primary:unknown;
+  try{
+    const ran=spawnSync(process.execPath,[COMMAND],{env,cwd,encoding:'utf8',
+      input:JSON.stringify({launch,maxBuffer,env}),maxBuffer:12*maxBuffer+65536});
+    if(ran.error||ran.status!==0)throw Error(`fixture unit ${launch.unit} supervisor${what?` (${what})`:''}: ${userManagerExit(ran)}\n${ran.stderr}`);
+    const reply=JSON.parse(ran.stdout) as UnitReply;
+    if('failure' in reply){
+      if(reply.phase)throw reply.managerSignal?new UserManagerSignalError(reply.phase,reply.failure):new UserBusUnreachableError(reply.phase,reply.failure);
+      throw Error(reply.failure);
+    }
+    const {error,...result}=reply.result;
+    if(!launch.waits&&result.status===0){
+      handedOff=true;
+      const state=()=>({pending:false,output:0,tooMuchOutput:false,answer:result});
+      void monitorUnit(launch,env,state,Promise.resolve(),fixtureUnitNow)
+        .then(release,failure=>{
+          const stopped=cleanupError(failure,`stopping ${launch.unit}`,()=>stopOwnedUnit(launch,env));
+          throw cleanupError(stopped,`releasing ${launch.holder}`,release);
+        });
+    }
+    return {...result,...(error?{error:Error(error)}:{})};
+  }catch(error){primary=error;throw error;}
+  finally{
+    if(!handedOff){
+      const failure=cleanupError(primary,`releasing ${launch.holder}`,release);
+      if(failure!==undefined&&failure!==primary)throw failure;
+    }
+  }
+}
+
+type StartOptions=Omit<SpawnOptions,'stdio'>&UnitOptions&{stdin?:'pipe'};
+type StartedUnit=ReturnType<typeof startTransientUnit>&{holder:string;stopped():string|undefined};
 /** `systemd-run --user args` as a child whose output the test reads as it
  * comes; `ended` rejects with the manager's fault, or settles with the result. */
-export function startTestUnit(args:readonly string[],options:Omit<SpawnOptions,'stdio'>&{stdin?:'pipe'}={}):
-  ReturnType<typeof startTransientUnit>&{stopped():string|undefined}{
-  const {child,ended:result}=startTransientUnit(rankedTestUnit(args),{...options,env:options.env??testEnvironment()});
-  let terminal:TransientUnitResult|undefined,fault:unknown;
-  const ended=result.then(answer=>{
-    if(answer.error)throw answer.error;
-    terminal=answer;
-    return answer;
+export function startTestUnit(args:readonly string[],options:StartOptions={},now=fixtureUnitNow):StartedUnit{
+  const {cpuAllowance,...spawnOptions}=options;
+  return startGuardedUnit(unitLaunch(args,cpuAllowance),spawnOptions,now);
+}
+
+function startGuardedUnit(launch:UnitLaunch,options:Omit<StartOptions,'cpuAllowance'>,now:()=>number,outerAccounting=false):StartedUnit{
+  const {maxBuffer,env=testEnvironment(),...spawnOptions}=options;
+  const release=outerAccounting?()=>{}:retainAccounting(launch,env);
+  let client:ReturnType<typeof startTransientUnit>;
+  try{client=startTransientUnit(launch.args,{...spawnOptions,env});}
+  catch(error){throw cleanupError(error,`releasing ${launch.holder}`,release);}
+  const {child,ended:result}=client;
+  let pending=true,stdout=0,stderr=0;
+  child.stdout.on('data',(text:string)=>{stdout+=Buffer.byteLength(text);});
+  child.stderr.on('data',(text:string)=>{stderr+=Buffer.byteLength(text);});
+  let answer:TransientUnitResult|undefined,launchFailure:unknown,terminal:TransientUnitResult|undefined,fault:unknown;
+  const closed=result.then(value=>{answer=value;},error=>{launchFailure=error;}).finally(()=>{pending=false;});
+  const activity=()=>({pending,...(child.pid===undefined?{}:{pid:child.pid}),output:stdout+stderr,
+    tooMuchOutput:maxBuffer!==undefined&&Math.max(stdout,stderr)>maxBuffer,
+    ...(answer?{answer}:{}),...(launchFailure===undefined?{}:{failure:launchFailure})});
+  const guard=(async()=>{
+    let primary:unknown,entered=false;
+    try{
+      await monitorUnit(launch,env,activity,closed,now,outerAccounting&&!launch.waits,()=>{entered=true;});
+      return await result;
+    }catch(error){
+      primary=error;
+      if(entered)primary=cleanupError(primary,`stopping ${launch.unit}`,()=>stopOwnedUnit(launch,env));
+      const needsJoin=pending;
+      if(pending){
+        primary=cleanupError(primary,`terminating the launcher for ${launch.unit}`,()=>{
+          // Until scope entry this is just our systemd-run client. No unit
+          // may exist to stop, and only the direct child owns these pipes.
+          try{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');}
+          finally{child.stdin?.destroy();child.stdout.destroy();child.stderr.destroy();}
+        });
+        await closed;
+      }
+      if(!entered||needsJoin){
+        // A start request can have reached the manager before the client died.
+        primary=cleanupError(primary,`stopping ${launch.unit} after launcher exit`,()=>stopOwnedUnit(launch,env));
+      }
+      throw primary;
+    }finally{
+      const failure=cleanupError(primary,`releasing ${launch.holder}`,release);
+      if(failure!==undefined&&failure!==primary)throw failure;
+    }
+  })();
+  void guard.catch(error=>{fault=error;});
+  const ended=(launch.waits||outerAccounting?guard:Promise.race([result,guard])).then(value=>{
+    if(value.error&&!outerAccounting)throw value.error;
+    terminal=value;return value;
   });
   void ended.catch(error=>{fault=error;});
   const stopped=()=>{
@@ -55,5 +280,20 @@ export function startTestUnit(args:readonly string[],options:Omit<SpawnOptions,'
     if(terminal)return terminal.stderr.trim()||terminal.stdout.trim()||`unit exited ${terminal.status??terminal.signal}`;
     return undefined;
   };
-  return {child,ended,stopped};
+  return {child,ended,stopped,holder:launch.holder};
 }
+
+runAsCommand(import.meta.url,async()=>{
+  const {launch,maxBuffer,env}=JSON.parse(readFileSync(0,'utf8')) as
+    {launch:UnitLaunch;maxBuffer:number;env:NodeJS.ProcessEnv};
+  let reply:UnitReply;
+  try{
+    const {error,...result}=await startGuardedUnit(launch,{env,maxBuffer},fixtureUnitNow,true).ended;
+    reply={result:{...result,...(error?{error:error.message}:{})}};
+  }catch(error){
+    reply={failure:error instanceof Error?error.message:String(error),...(error instanceof UserManagerError?
+      {phase:error.phase,managerSignal:error instanceof UserManagerSignalError}:{})};
+  }
+  process.stdout.write(JSON.stringify(reply));
+  return 0;
+});

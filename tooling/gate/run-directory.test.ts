@@ -8,7 +8,6 @@ import {fixture} from '../landing/run-fixture.ts';
 import {gateEnvironment} from './canonical-environment.ts';
 import {fixtureEnvironment} from './test-environment.ts';
 import {ownMemory} from './test-memory.ts';
-import { TEST_HANG_MS } from './test-wait.ts';
 import {canonicalLocation,outsideSource} from './source-containment.ts';
 
 function inventory(root:string):string[] {
@@ -49,7 +48,7 @@ for(const kind of ['root','target','alias-root','alias-target','outside','siblin
     let result;
     try{
       result=spawnTestUnit(['--unit='+unit,'--collect','--wait','--quiet','--pipe',
-        '-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec='+Math.ceil(TEST_HANG_MS/1000),
+        '-p','Nice=19','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
         '--working-directory='+f.tree,...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
         process.execPath,join(f.tree,'tooling/gate/run.mjs'),'731-unknown-step'], { env:manager }, 'owned gate run directory control');
     }finally{stop();}

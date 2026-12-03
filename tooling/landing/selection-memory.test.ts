@@ -163,7 +163,7 @@ process.stdout.write(JSON.stringify({held:Number(child.stdout),status:child.stat
   const unit = `nts-test-selection-memory-${randomUUID()}`; units.push(unit);
   const setenv = Object.entries(env).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
   const {ended,stopped} = startTestUnit([...toolingSliceArgs(env, SELECTION_RANK["dry-run"]), `--unit=${unit}`, "--collect", "--quiet", "--wait", "--pipe",
-    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=200s",
+    "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", 
     ...setenv, ...fixedMembersUnitCommand([process.execPath, "--input-type=module", "-e", body])], { env: fixtureEnvironment(t) });
   await waitFor("the selector child to hold its memory", () => existsSync(ready), { stopped });
   // While it runs, the line's status charges the selection's started entry for it, at an agent's rank.

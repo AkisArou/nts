@@ -54,7 +54,7 @@ function inUnit(t:TestContext,f:ReturnType<typeof fixture>,steps:string[],commit
     ${hooks.close??''}
   `);
   const env=fixtureEnvironment(t),setenv=Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value);
-  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','RuntimeMaxSec=300s','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code], { env });
+  const ran=spawnTestUnit(['--unit='+unit,'--collect','--wait','--pipe','--quiet','-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31',...setenv,process.execPath,'--input-type=module','-e',code], { env });
   assert.equal(ran.status,0,ran.stdout+ran.stderr);
   const terminal=JSON.parse(readFileSync(output,'utf8'));assert.deepEqual(terminal.line,{waiting:[],started:[]});assert.deepEqual(terminal.context.failures,[]);
   return terminal.result;

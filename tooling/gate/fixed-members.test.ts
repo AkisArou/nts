@@ -23,7 +23,7 @@ test('a named unit declares only its logical entry PID and exec preserves its ex
   t.after(()=>{testUserManager('systemctl', ['stop',unit], { env });});
   const code=generatedJavaScript(`import{hostObservations}from ${JSON.stringify(new URL('./host-observations.ts',import.meta.url).href)};console.log(JSON.stringify({pid:process.pid,group:hostObservations({}).ownCgroup()}));process.exitCode=7;`);
   const child=spawnTestUnit([...toolingSliceArgs(env,'agent'),'--unit='+unit,'--collect','--wait','--pipe','--quiet',
-    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=120s',
+    '-p','Nice=19','-p','CPUWeight=20','-p','LimitCORE=0','-p','CPUAffinity=0-3 6-31',
     ...Object.entries(env).filter((row):row is [string,string]=>row[1]!==undefined).map(([name,value])=>'--setenv='+name+'='+value),
     ...fixedMembersUnitCommand([process.execPath,'--input-type=module','-e',code])], { env });
   assert.equal(child.status,7,child.stdout+child.stderr);

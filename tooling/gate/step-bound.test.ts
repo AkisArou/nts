@@ -1,4 +1,4 @@
-import { testUserManager, spawnTestUnit } from "./test-unit.ts";
+import { startTestUnit, testUserManager, spawnTestUnit } from "./test-unit.ts";
 import {gateFixtureMemory,writeGateFixtureScript} from './fixed-members-fixture.ts';
 // The step bound (step-bound.ts), the committed table it reads, and the runner
 // that applies it (run.mjs): a step past its bound is stopped through its own
@@ -31,6 +31,9 @@ import { ownMemory } from "./test-memory.ts";
 import { readProcessStat } from "../differential/process-stat/main.ts";
 import { cpuList, effectiveCeiling, gateCpus, inheritedCpus } from "./affinity.ts";
 import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } from "./tooling-slice.ts";
+import { startPsiSpinner } from "./psi-spinner-fixture.ts";
+import { fixtureEnvironment } from "./test-environment.ts";
+import { testScratch } from "./test-scratch.ts";
 import type { Priority } from "./ranks.ts";
 
 // These are arithmetic policy vectors, not comparisons of measured CPU.
@@ -399,7 +402,7 @@ fi
   const unit = `nts-test-step-bound-${randomUUID()}`;
   t.after(() => { testUserManager("systemctl", ["stop", unit]); });
   const result = spawnTestUnit([`--unit=${unit}`, ...(slice ? [`--slice=${slice}`] : toolingSliceArgs({}, rank!)),
-    "--collect", "--wait", "--pipe", "--quiet", `--working-directory=${root}`, "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", "-p", "RuntimeMaxSec=300s",
+    "--collect", "--wait", "--pipe", "--quiet", `--working-directory=${root}`, "-p", "LimitCORE=0", "-p", "CPUAffinity=0-3 6-31", 
     ...Object.entries(planned.env).filter(([, value]) => value !== undefined).map(([name, value]) => `--setenv=${name}=${value}`),
     process.execPath, join(gate, "run.mjs")]);
   type Row = { name: string; verdict: string; reason: string; log: string; bound_s: number; bound_basis: string; wall: number; bound_cpu_s: number;
@@ -697,11 +700,8 @@ test("a task alone in its cgroup and always runnable on one CPU is either runnin
     } catch (error) { throw placementFault(unit, cpu, reading, `cannot observe placement: ${String(error)}`); }
   };
   const start = async (unit: string, rank: Priority) => {
-    // simple reports the fork, while its '(sh)' child still has the
-    // manager's mask. exec reports successful execution setup instead.
     try {
-      const started = spawnTestUnit([`--unit=${unit}`, ...toolingSliceArgs({}, rank), "--collect", "--quiet",
-        "-p", "Type=exec", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=120s", "-p", `CPUAffinity=${cpu}`, "sh", "-c", "while :; do :; done"]);
+      const started = await startPsiSpinner(unit, rank, cpu).ended;
       if (started.status !== 0) throw Error(started.stderr || String(started.error));
     } catch (error) {
       let reading: LoopPlacement = { group: "", pids: [] };
@@ -729,6 +729,62 @@ test("a task alone in its cgroup and always runnable on one CPU is either runnin
     assert.ok(waited > 0, `the spinner took some of the CPU, excused as lost: ${seen}`);
   } finally {
     for (const unit of [looper, spinner]) testUserManager("systemctl", ["stop", unit]);
+  }
+});
+
+test("the PSI spinner refuses to launch without a named calling unit",()=>{
+  assert.throws(()=>startPsiSpinner("nts-test-unowned-psi","landing",lastGateCpu(),undefined,()=>undefined),
+    /PSI spinner nts-test-unowned-psi requires a calling user-manager service or scope/);
+});
+
+test("a ranked PSI spinner and its accounting slice unload on owner death",async t=>{
+  const root=testScratch(t,"psi-owner-death"),ready=join(root,"ready.json"),env=fixtureEnvironment(t);
+  const owner=`nts-test-psi-owner-${randomUUID()}.service`,spinner=`nts-test-psi-member-${randomUUID()}.service`;
+  const source=`
+import {watch} from 'node:fs';
+import {startPsiSpinner} from ${JSON.stringify(new URL('./psi-spinner-fixture.ts',import.meta.url).href)};
+import {durableRecord} from ${JSON.stringify(new URL('./durable-record.ts',import.meta.url).href)};
+const [unit,cpu,root,ready]=process.argv.slice(1);
+const member=startPsiSpinner(unit,'landing',cpu);
+const result=await member.ended;
+if(result.status!==0)throw Error(result.stderr);
+watch(root,()=>{});
+durableRecord(ready,{holder:member.holder});
+`;
+  const run=startTestUnit([`--unit=${owner}`,...toolingSliceArgs(env,'agent'),'--collect','--quiet','--wait','--pipe',
+    process.execPath,'--input-type=module','-e',source,spinner,lastGateCpu(),root,ready],{env});
+  const show=(unit:string)=>testUserManager('systemctl',['show',unit,'-p','LoadState','-p','ActiveState','-p','BindsTo','-p','Slice','-p','Transient'],{env}).stdout;
+  const unloaded=(unit:string)=>{
+    const state=show(unit);
+    // show synthesizes a fresh implicit slice if its transient definition
+    // has been collected. A service has no implicit definition.
+    const gone=unit.endsWith('.slice')?/^LoadState=loaded$/m.test(state)&&/^Transient=no$/m.test(state):/^LoadState=not-found$/m.test(state);
+    return gone&&/^ActiveState=inactive$/m.test(state);
+  };
+  let holder:string|undefined;
+  try{
+    await waitFor('the owned PSI spinner to enter',()=>{
+      try{
+        const receipt=JSON.parse(readFileSync(ready,'utf8')) as {holder?:string};
+        assert.ok(typeof receipt.holder==='string'&&receipt.holder,'the spinner published its accounting slice name');
+        holder=receipt.holder;
+        return true;
+      }catch(error){
+        if((error as NodeJS.ErrnoException).code==='ENOENT')return false;
+        throw error;
+      }
+    },{stopped:run.stopped});
+    assert.match(show(spinner),/^Slice=nts-rlandings\.slice$/m);
+    assert.ok(holder,'the spinner published its accounting slice name');
+    assert.match(show(holder),new RegExp(`^BindsTo=${owner}$`,'m'));
+    const killed=testUserManager('systemctl',['kill','--kill-whom=main','--signal=SIGKILL',owner],{env});
+    assert.equal(killed.status,0,killed.stderr);
+    assert.notEqual((await run.ended).status,0);
+    await waitFor('the ranked PSI spinner to unload with its owner',()=>unloaded(spinner));
+    await waitFor('the spinner accounting slice to unload with its owner',()=>unloaded(holder!));
+  }finally{
+    for(const unit of [spinner,owner,...(holder?[holder]:[])])testUserManager('systemctl',['stop',unit],{env});
+    await run.ended;
   }
 });
 

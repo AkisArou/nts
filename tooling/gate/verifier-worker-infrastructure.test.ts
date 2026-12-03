@@ -28,9 +28,8 @@ test('the verifier environment alone cannot start a user scope; infrastructure i
   assert.deepEqual(hostInfrastructure({}),{});
   assert.deepEqual(hostInfrastructure({XDG_RUNTIME_DIR:'/owned',DBUS_SESSION_BUS_ADDRESS:'unix:path=/owned/bus',BASH_ENV:'/not-an-input'}),
     {XDG_RUNTIME_DIR:'/owned',DBUS_SESSION_BUS_ADDRESS:'unix:path=/owned/bus'});
-  const result=spawnTestUnit(['--scope','--quiet','--unit=nts-verifier-no-bus-'+process.pid,'/usr/bin/true'], { env:runtime });
-  assert.notEqual(result.status,0);
-  assert.match(result.stderr,/DBUS_SESSION_BUS_ADDRESS.*XDG_RUNTIME_DIR|XDG_RUNTIME_DIR.*DBUS_SESSION_BUS_ADDRESS/);
+  assert.throws(()=>spawnTestUnit(['--scope','--quiet','--unit=nts-verifier-no-bus-'+process.pid,'/usr/bin/true'], { env:runtime }),
+    /DBUS_SESSION_BUS_ADDRESS.*XDG_RUNTIME_DIR|XDG_RUNTIME_DIR.*DBUS_SESSION_BUS_ADDRESS/);
 });
 
 test('the common worker handoff adds only declared infrastructure to a filtered caller environment',async()=>{

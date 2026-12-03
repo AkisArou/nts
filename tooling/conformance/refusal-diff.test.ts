@@ -74,7 +74,7 @@ else print();
     const unit=`nts-test-refusal-diff-${randomUUID()}`;units.push(unit);
     const setenv=Object.entries(env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>`--setenv=${key}=${value}`);
     const {child,ended:done,stopped}=startTestUnit([...toolingSliceArgs(env,'agent'),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',`--working-directory=${ROOT}`,
-      '--property=LimitCORE=0','--property=Nice=19','--property=CPUAffinity=0-3 6-31','--property=TimeoutStopSec=5s','--property=RuntimeMaxSec=300s',
+      '--property=LimitCORE=0','--property=Nice=19','--property=CPUAffinity=0-3 6-31','--property=TimeoutStopSec=5s',
       ...setenv,...fixedMembersUnitCommand(command)],{env:fixtureEnvironment(t)});
     let out='',err='';
     child.stdout.setEncoding('utf8').on('data',data=>{out+=data;});child.stderr.setEncoding('utf8').on('data',data=>{err+=data;});

@@ -55,7 +55,7 @@ function fixture(t: TestContext, availableKiB = 20 * GiB_KIB) {
     units.push(unit);
     const setenv = Object.entries({ ...env, ...extra }).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
     return ["--user", ...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", "--property=RuntimeMaxSec=300s", ...setenv, ...fixedMembersUnitCommand(command)];
+      "--property=LimitCORE=0", "--property=Nice=19", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", ...setenv, ...fixedMembersUnitCommand(command)];
   };
   const withLock = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
     spawnTestUnit(unitArgs(["sh", WITH_LOCK, ...args], extra).slice(1), {}, `with-lock.sh ${args.join(" ")}`);

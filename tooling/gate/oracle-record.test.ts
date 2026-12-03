@@ -542,7 +542,7 @@ finally{closeMemoryRun();}
     ...(inherited?{NTS_TOOLING_SLICE:inherited}:{}),
   }});
   const actual=spawnTestUnit([...toolingSliceArgs(process.env,"agent"),`--unit=${unit}`,'--collect','--quiet','--wait','--pipe',
-    '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','RuntimeMaxSec=180s','-p','TimeoutStopSec=5s',
+    '-p','LimitCORE=0','-p','Nice=19','-p','CPUAffinity=0-3 6-31','-p','TimeoutStopSec=5s',
     ...Object.entries(planned.env).filter((pair):pair is [string,string]=>pair[1]!==undefined).map(([key,value])=>'--setenv='+key+'='+value),
     process.execPath,'--experimental-test-module-mocks',control]);
   assert.equal(actual.status,0,actual.stdout+actual.stderr);
